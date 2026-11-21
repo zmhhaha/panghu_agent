@@ -1,5 +1,13 @@
 # 动态视频工作台
 
+## 2026-11-21 文档整理补充
+
+已有 WikiSkill 第 2 版的实际发布与消费，以及《雨霁江渚》五分钟静音试片的技术交付：300 秒、1280×720、24 fps、7200 帧，完整解码和静音验证通过，见[交付说明](../docs/codex-work/operations/ink-long-video-20261120/formal/attempt8/DELIVERY.md)。下文关于较早整库失败或未有新发布的文字，保留为记录时点的历史结论。
+
+试片的艺术质量尚未获认可，完整连续人工审美播放审查未完成；不得把本次技术交付扩大为所有学习、声音或创作目标通过，也不据此声明当前集群镜像状态。
+
+[通用空间、分层、自动镜头及渐进学习设计](docs/scene-space-layer-camera-design.md)尚未实现或部署。新增归档及来源、版本、验证范围见[本仓库设计档案](../docs/codex-work/README.md)。
+
 video-service 管理总文稿、整体方案、项目统一音色、资源、动画工程、候选、采用和交付；创作由通用 Agent / Pi 完成。开发者效果库积累完整表达片段，通过显式发版生成分层 WikiSkill，正式制作按需读取固定版本，为新内容创作。
 
 [当前架构与实施边界](docs/current-architecture.md)是当前实现入口，[文档导航](docs/README.md)区分操作指南、能力合同和历史验收。[统一设计](docs/agent-creation-effect-library-plan.md)记录完整目标；未完成任务以根仓库映射的 OpenSpec 项目为准。旧文档中的静态逐镜工作流、早期分支、任务计数和部署版本不覆盖当前状态。

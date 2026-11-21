@@ -1,5 +1,13 @@
 # 当前架构与实施边界
 
+## 2026-11-21 文档整理补充：历史证据与待实施设计
+
+2026-11-21 的新增证据包括 WikiSkill 第 2 版的实际发布和消费，以及《雨霁江渚》300 秒、7200 帧静音试片的完整解码技术交付，见[交付说明](../../docs/codex-work/operations/ink-long-video-20261120/formal/attempt8/DELIVERY.md)。下文 2026-11-18 及更早的编译失败、未发布和局部产品结论保留其当时范围；不再据此推断后续没有成功发布或长片交付，也不能反过来用这次交付补签所有旧任务。
+
+试片的山水艺术质量尚未获认可，完整连续五分钟的人工审美播放审查仍未完成。这些是有来源的历史执行事实，不代表当前集群部署、所有视频学习或声音能力的实时状态。
+
+后续共同空间描述、分层、网格、全自动镜头编排及图片／视频渐进学习见[新设计](scene-space-layer-camera-design.md)，目前尚未实现或部署。其他设计、运行准备和评审按版本留存在[本仓库设计档案](../../docs/codex-work/README.md)。
+
 更新于 2026-11-18。图片学习首版已上线，真实完成两轮源码创作／单帧渲染／比较及一次换内容作品与评审，见[产品验收](picture-learning-product-validation-20261118.md)。视频学习已激活真实采样帧作者／评审，运行 r5 executor 与 r6 lab；一个内部 6 秒参考实际完成独立分析、两轮复现及一次换内容作品，12 份产物下载和媒体全解码通过。详情刷新 UI 修复已部署，并通过实际输入查看、刷新展开和双媒体播放等浏览器技术验收，见[本轮验证记录](video-learning-validation-20261118.md)及[精简证据](evidence/video-learning-20261118.json)。图片渲染和看图角色各有[渲染证据](picture-learning-render-validation-20261118.md)、[角色证据](picture-learning-agent-validation-20261118.md)。完整目标见[统一设计](agent-creation-effect-library-plan.md)及[参考学习设计](reference-learning-libraries-design.md)，未完成项以 OpenSpec 原任务及其证据为准；历史验收结论保持各自范围。
 
 ## 2026-11-18：三库首版与未验证目标
