@@ -3,8 +3,8 @@
 ARG PYTHON_IMAGE=python@sha256:cf50a4f6ac4f026458b08d5222023d700ac806410dff5e9ca8728fa44f2b850f
 FROM ${PYTHON_IMAGE}
 WORKDIR /app
-COPY scientific_agent/requirements-api.lock /tmp/scientific-api-requirements.txt
-RUN pip install --no-cache-dir -r /tmp/scientific-api-requirements.txt && pip check
+COPY scientific_agent/requirements-api.lock /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && pip check
 COPY app/__init__.py /app/app/__init__.py
 COPY app/api/__init__.py app/api/scientific_agent.py app/api/scientific_workspace.py /app/app/api/
 COPY scientific_agent/__init__.py scientific_agent/pi_contracts.py scientific_agent/pi_client.py scientific_agent/pi_citations.py scientific_agent/pi_sections.py scientific_agent/storage.py /app/scientific_agent/

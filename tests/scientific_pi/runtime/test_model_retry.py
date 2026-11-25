@@ -136,7 +136,7 @@ class ActualPiRetryTests(unittest.TestCase):
             runtime = self.runtime(directory, model.base_url)
             harness = self.harness_type(runtime=runtime, runtime_revision=runtime.settings.runtime_revision)
             try:
-                task_id = harness.submit(key="bounded-http-retry", timeout_seconds=60).json()["id"]
+                task_id = harness.submit(key="bounded-http-retry", timeout_seconds=60)["id"]
                 with patch.object(PiRuntime, "_model_request_error", side_effect=observe):
                     first = harness.execute_next()
                     self.assertEqual((first["state"], first["attempt"], first["error_code"]), ("queued", 1, "model_http_transient"))
@@ -195,7 +195,7 @@ class ActualPiRetryTests(unittest.TestCase):
             runtime = self.runtime(directory, model.base_url, provider="controlled", model="controlled-fixture", key=helper.DUMMY_KEY)
             harness = self.harness_type(runtime=runtime, runtime_revision=runtime.settings.runtime_revision)
             try:
-                task_id = harness.submit(key="retry-then-research", timeout_seconds=60).json()["id"]
+                task_id = harness.submit(key="retry-then-research", timeout_seconds=60)["id"]
                 self.assertEqual(harness.execute_next()["state"], "queued")
                 final = harness.execute_next()
                 self.assertEqual((final["state"], final["attempt"]), ("publishing", 2))
@@ -203,10 +203,10 @@ class ActualPiRetryTests(unittest.TestCase):
                 self.assertEqual(model.request_count, 3)
                 self.assertEqual(model.errors, [])
                 harness.projection.reconcile()
-                snapshot = harness.public_http.get("/scientific-research/" + task_id).json()
+                snapshot = harness.worker.get(task_id)
                 self.assertEqual(snapshot["state"], "succeeded")
                 self.assertEqual(harness.transport.count("POST", "/publication-ack"), 1)
-                self.assertEqual(harness.public_http.get("/scientific-download/" + task_id).content, expected)
+                self.assertEqual(harness.db.get_report(task_id)["content"].encode("utf-8"), expected)
                 self.assertEqual(harness.db._query("SELECT * FROM scientific_notifications"), [])
             finally:
                 harness.close()

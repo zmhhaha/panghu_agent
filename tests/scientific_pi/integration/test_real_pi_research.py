@@ -150,7 +150,7 @@ class ActualPiResearchIntegrationTests(unittest.TestCase):
             raise unittest.SkipTest("Pinned Pi npm tree and Node are required; no automatic install")
         cls.node = str(Path(shutil.which("node")).resolve())
 
-    def test_actual_pi_reads_skill_validates_fixture_and_publishes_exact_download(self):
+    def test_actual_pi_reads_skill_validates_fixture_and_publishes_exact_bytes(self):
         started = time.monotonic()
         fixture = research_fixtures.abstract_only()
         fixture["report"] += "\nSynthetic mechanism test: 合成科研证据，不代表真实研究。\n"
@@ -172,8 +172,7 @@ class ActualPiResearchIntegrationTests(unittest.TestCase):
             h = IntegrationHarness(runtime=runtime, runtime_revision=RUNTIME_REVISION)
             try:
                 response = h.submit(key="actual-cli-controlled-research", timeout_seconds=60)
-                self.assertEqual(response.status_code, 200, response.text)
-                task_id = response.json()["id"]
+                task_id = response["id"]
                 snapshot = h.execute_next()
                 self.assertEqual(snapshot["state"], "publishing", {"snapshot": snapshot, "model_requests": model.request_count, "model_errors": model.errors})
                 self.assertEqual(model.errors, [])
@@ -193,32 +192,29 @@ class ActualPiResearchIntegrationTests(unittest.TestCase):
                 self.assertNotIn(h.TOKEN, json.dumps(result))
 
                 h.projection.reconcile()
-                task = h.public_http.get("/scientific-research/" + task_id).json()
+                task = h.worker.get(task_id)
                 self.assertEqual((task["state"], task["status"], task["report_id"]), ("succeeded", "done", task_id))
-                self.assertIsNone(task["notification_status"])
+                self.assertIsNone(h.projection.get(task_id)["notification_status"])
                 self.assertEqual(h.db._query("SELECT * FROM scientific_notifications"), [])
                 self.assertEqual(h.transport.count("POST", "/publication-ack"), 1)
-                download = h.public_http.get("/scientific-download/" + task_id)
-                self.assertEqual(download.status_code, 200)
-                self.assertEqual(download.content, expected_report)
-                self.assertEqual(hashlib.sha256(download.content).hexdigest(), result["report_sha256"])
+                report = h.db.get_report(task_id)["content"]
+                self.assertEqual(report.encode("utf-8"), expected_report)
+                self.assertEqual(hashlib.sha256(report.encode("utf-8")).hexdigest(), result["report_sha256"])
                 for entry in result["artifacts"]:
-                    artifact = h.public_http.get("/scientific-research/" + task_id + "/artifacts/" + entry["artifact_id"])
-                    self.assertEqual(artifact.status_code, 200, entry["artifact_id"])
-                    self.assertEqual(hashlib.sha256(artifact.content).hexdigest(), entry["sha256"])
-                # Establish explicit paper -> evidence -> claim -> numbered citation
-                # relationships in the actual bytes served by the public API.
+                    content, _ = h.worker.artifact(task_id, entry["artifact_id"])
+                    self.assertEqual(hashlib.sha256(content).hexdigest(), entry["sha256"])
                 def artifact_json(name):
-                    return h.public_http.get("/scientific-research/" + task_id + "/artifacts/" + name).json()
+                    content, _ = h.worker.artifact(task_id, name)
+                    return json.loads(content)
                 paper, evidence, claim = [artifact_json(name) for name in ("papers", "evidence", "claims")]
                 search = artifact_json("searches")
                 self.assertIn(search["source"], paper["sources"])
                 self.assertEqual(search["result_count"], 1)
                 self.assertEqual(evidence["paper_id"], paper["paper_id"])
                 self.assertEqual(claim["evidence_ids"], [evidence["evidence_id"]])
-                self.assertIn(claim["marker"], download.text)
+                self.assertIn(claim["marker"], report)
                 self.assertEqual(artifact_json("references"), [{"n": 1, "paper_id": paper["paper_id"]}])
-                self.assertIn("[1]", download.text)
+                self.assertIn("[1]", report)
             finally:
                 h.close()
         self.assertLess(time.monotonic() - started, 75)

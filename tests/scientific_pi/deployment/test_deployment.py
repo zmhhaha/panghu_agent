@@ -57,30 +57,9 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             renderer.render('bad namespace', IMAGE, 'https://example.invalid/v1', 'model')
 
-    def test_pi_api_removes_legacy_execution_credentials_and_source_overlays(self):
-        patch_value = renderer.api_patch('scientific-agent', IMAGE, execution_backend='pi')
-        template = patch_value['spec']['template']
-        pod = template['spec']
-        container = pod['containers'][0]
-        self.assertIn('app.api.scientific_agent:app', container['command'])
-        values = {item['name']: item.get('value') for item in container['env']}
-        self.assertEqual(values['SCIENTIFIC_DEFAULT_ENGINE'], 'pi')
-        self.assertEqual(values['SCIENTIFIC_EXECUTION_BACKEND'], 'pi')
-        self.assertNotIn('SCIENTIFIC_PI_MODEL_API_KEY', values)
-        self.assertTrue(values['SCIENTIFIC_PI_WORKER_URL'].startswith('http://scientific-pi-worker.'))
-        removed_env = {item['name'] for item in container['env'] if item.get('$patch') == 'delete'}
-        self.assertTrue({'LLM_BASE_URL', 'LLM_MODEL', 'LLM_SERVICE_TOKEN'} <= removed_env)
-        self.assertEqual({item['mountPath'] for item in container['volumeMounts'] if item.get('$patch') == 'delete'},
-                         {'/app/scientific_agent', '/app/app/api/agent.py', renderer.AGENT_TOKEN_PATH})
-        self.assertEqual({item['name'] for item in pod['volumes'] if item.get('$patch') == 'delete'},
-                         {'source', 'scientific-workflow', renderer.AGENT_TOKEN_VOLUME})
-        self.assertTrue({'SCIENTIFIC_AGENT_SERVICE_URL', 'SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE',
-                         'SCIENTIFIC_AGENT_GENERATION_REVISION', 'SCIENTIFIC_AGENT_REVISION_REVISION',
-                         'SCIENTIFIC_AGENT_SERVICE_TOKEN'} <= removed_env)
-        self.assertEqual(pod['initContainers'], [{'name': 'rag-sync', '$patch': 'delete'}])
-        self.assertIsNone(template['metadata']['labels']['llm-client'])
-        # API migration never replaces the verified worker spec or evidence flags.
-        self.assertNotIn('SCIENTIFIC_PI_MODEL_VERIFIED', values)
+    def test_api_renderer_rejects_retired_pi_backend(self):
+        with self.assertRaisesRegex(ValueError, 'retired'):
+            renderer.api_patch('scientific-agent', IMAGE, execution_backend='pi')
 
     def test_agent_api_uses_business_token_file_and_removes_retired_worker_dependency(self):
         patch_value = renderer.api_patch('scientific-agent', IMAGE, execution_backend='agent-service')
@@ -92,8 +71,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(values['SCIENTIFIC_AGENT_SERVICE_URL'],
                          'http://agent-service.agent-service.svc.cluster.local:8080')
         self.assertEqual(values['SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE'], renderer.AGENT_TOKEN_PATH)
-        self.assertEqual(values['SCIENTIFIC_AGENT_GENERATION_REVISION'], 'v1')
-        self.assertEqual(values['SCIENTIFIC_AGENT_REVISION_REVISION'], 'v1')
         self.assertEqual([entry for entry in pod['volumes'] if entry.get('$patch') != 'delete'], [{
             'name': renderer.AGENT_TOKEN_VOLUME, 'secret': {'secretName': 'scientific-agent-service',
             'defaultMode': 0o444, 'items': [{'key': 'token', 'path': 'token'}]}}])
@@ -103,7 +80,9 @@ class DeploymentTests(unittest.TestCase):
         credentials = [entry for entry in container['env'] if 'valueFrom' in entry]
         self.assertEqual(credentials, [])
         for name in ('SCIENTIFIC_PI_WORKER_URL', 'SCIENTIFIC_PI_WORKER_TOKEN',
-                     'SCIENTIFIC_PI_RUNTIME_REVISION', 'SCIENTIFIC_PI_SKILL_BUNDLE_REVISION'):
+                     'SCIENTIFIC_PI_RUNTIME_REVISION', 'SCIENTIFIC_PI_SKILL_BUNDLE_REVISION',
+                     'SCIENTIFIC_DEFAULT_ENGINE', 'SCIENTIFIC_AGENT_GENERATION_REVISION',
+                     'SCIENTIFIC_AGENT_REVISION_REVISION'):
             self.assertEqual(next(entry for entry in container['env'] if entry['name'] == name),
                              {'name': name, '$patch': 'delete'})
         self.assertNotIn('scientific-pi-worker', json.dumps(patch_value))
@@ -111,15 +90,12 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn('envFrom', container)
         self.assertNotIn('items', patch_value)
 
-    def test_agent_api_customizes_only_operator_owned_endpoint_and_contracts(self):
+    def test_agent_api_customizes_operator_owned_endpoint_and_credentials(self):
         result = renderer.api_patch('science', IMAGE, execution_backend='agent-service',
-            agent_namespace='agents', agent_caller_secret='science.agent-token', agent_caller_secret_key='caller',
-            agent_generation_revision='generate-v2', agent_revision_revision='revise-v3')
+            agent_namespace='agents', agent_caller_secret='science.agent-token', agent_caller_secret_key='caller')
         pod = result['spec']['template']['spec']
         values = {item['name']: item.get('value') for item in pod['containers'][0]['env']}
         self.assertEqual(values['SCIENTIFIC_AGENT_SERVICE_URL'], 'http://agent-service.agents.svc.cluster.local:8080')
-        self.assertEqual(values['SCIENTIFIC_AGENT_GENERATION_REVISION'], 'generate-v2')
-        self.assertEqual(values['SCIENTIFIC_AGENT_REVISION_REVISION'], 'revise-v3')
         secret = next(item['secret'] for item in pod['volumes'] if 'secret' in item)
         self.assertEqual(secret['secretName'], 'science.agent-token')
         self.assertEqual(secret['items'], [{'key': 'caller', 'path': 'token'}])
@@ -137,12 +113,11 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(policy, renderer.api_egress_policy('scientific-agent'))
         self.assertNotIn('ipBlock', json.dumps(policy))
 
-    def test_agent_deployment_configuration_rejects_unusable_names_and_revisions(self):
+    def test_agent_deployment_configuration_rejects_unusable_names(self):
         for overrides in ({'agent_namespace': '../agents'}, {'agent_namespace': 'a' * 64},
                           {'agent_caller_secret': '../token'}, {'agent_caller_secret': 'a' * 64},
                           {'agent_caller_secret': 'a..b'}, {'agent_caller_secret_key': '/token'},
-                          {'agent_caller_secret_key': ''}, {'agent_generation_revision': '../v1'},
-                          {'agent_revision_revision': ''}, {'agent_generation_revision': 'a' * 101}):
+                          {'agent_caller_secret_key': ''}):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 renderer.api_patch('scientific-agent', IMAGE, execution_backend='agent-service', **overrides)
         for method in (renderer.api_patch, renderer.api_egress_policy):

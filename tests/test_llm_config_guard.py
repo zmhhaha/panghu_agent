@@ -12,12 +12,6 @@ from tools import sqlite_client as db
 # 这里留下的是仍在独立运行的服务。
 API_CASES = [
     ("app.api.research_agent", "/research-health", "/research", {"topic": "test"}),
-    (
-        "app.api.scientific_agent",
-        "/scientific-health",
-        "/scientific-research",
-        {"topic": "test"},
-    ),
     ("app.api.game_review_agent", "/game-review-health", "/game_review", {"game_url": "http://test"}),
 ]
 
