@@ -9,7 +9,6 @@ from .picture_learning_http import MAX_BODY as PICTURE_MAX_BODY, PREFIX as PICTU
 from .video_learning_http import MAX_BODY as VIDEO_MAX_BODY, PREFIX as VIDEO_PREFIX
 
 _SUBJECTS = frozenset({'service:dsh', 'service:hermes', 'service:pi'})
-_LINK_FIELDS = frozenset({'url', 'media_url', 'reference_url', 'preview_url', 'frame_url'})
 
 
 def _error(code, status):
@@ -39,7 +38,7 @@ def _public_links(value, private_prefix, public_prefix):
     if isinstance(value, dict):
         return {
             key: public_prefix + row[len(private_prefix):]
-            if key in _LINK_FIELDS and isinstance(row, str) and row.startswith(private_prefix + '/')
+            if (key == 'url' or key.endswith('_url')) and isinstance(row, str) and row.startswith(private_prefix + '/')
             else _public_links(row, private_prefix, public_prefix)
             for key, row in value.items()
         }
