@@ -69,6 +69,8 @@ def test_api_build_context_excludes_private_skill_and_operator_files(tmp_path, m
     assert {name for name in names if name.startswith('scientific_skills/')} == {
         'scientific_skills/' + name for name in build_images.SKILL_FILES}
     assert 'scientific_agent/workspace.py' in names and 'app/api/scientific_workspace.py' in names
+    assert 'scientific_agent/agent_projection.py' not in names
+    assert 'scientific_agent/pi_report_versions.py' not in names
     assert not any('private' in name or 'secret' in name or '.env' in name for name in names)
 
 
@@ -128,9 +130,10 @@ def test_api_docker_copy_packages_working_business_projections(tmp_path):
         os.environ['SCIENTIFIC_EXECUTION_BACKEND'] = 'agent-service'
         os.environ['SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE'] = ''
         from app.api.scientific_agent import app
-        from scientific_agent.agent_client import ScientificAgentClient
-        assert isinstance(app.state.worker, ScientificAgentClient)
-        assert not hasattr(app.state.worker, 'legacy_worker')
+        from scientific_agent.agent_transport import WorkspaceAgentClient
+        assert isinstance(app.state.worker, WorkspaceAgentClient)
+        assert not hasattr(app.state, 'projection')
+        assert not hasattr(app.state, 'versions')
     '''), str(app_root)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 

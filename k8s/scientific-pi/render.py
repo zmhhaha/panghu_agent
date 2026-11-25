@@ -124,49 +124,34 @@ def api_egress_policy(namespace, *, execution_backend='agent-service', agent_nam
 
 
 def api_patch(namespace, image, *, execution_backend='agent-service', agent_namespace='agent-service',
-              agent_caller_secret='scientific-agent-service', agent_caller_secret_key='token',
-              agent_generation_revision='v1', agent_revision_revision='v1'):
+              agent_caller_secret='scientific-agent-service', agent_caller_secret_key='token'):
     namespace_name(namespace)
     pinned_image(image)
-    backend_name(execution_backend)
-    def value(name, text): return {'name': name, 'value': text}
-    agent_env = ('SCIENTIFIC_AGENT_SERVICE_URL', 'SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE',
-                 'SCIENTIFIC_AGENT_GENERATION_REVISION', 'SCIENTIFIC_AGENT_REVISION_REVISION')
-    worker_env = ('SCIENTIFIC_PI_WORKER_URL', 'SCIENTIFIC_PI_WORKER_TOKEN',
-                  'SCIENTIFIC_PI_RUNTIME_REVISION', 'SCIENTIFIC_PI_SKILL_BUNDLE_REVISION')
+    if execution_backend != 'agent-service':
+        raise ValueError('The dedicated scientific Pi worker is retired')
+    namespace_name(agent_namespace)
+    secret_name(agent_caller_secret)
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,253}', agent_caller_secret_key):
+        raise ValueError('Invalid Agent caller Secret key')
+
+    def value(name, text):
+        return {'name': name, 'value': text}
+
     volumes = [{'name': name, '$patch': 'delete'} for name in ('source', 'scientific-workflow')]
+    volumes.append({'name': AGENT_TOKEN_VOLUME, 'secret': {'secretName': agent_caller_secret,
+        'defaultMode': 0o444, 'items': [{'key': agent_caller_secret_key, 'path': 'token'}]}})
     mounts = [{'mountPath': path, '$patch': 'delete'} for path in ('/app/app/api/agent.py', '/app/scientific_agent')]
-    if execution_backend == 'agent-service':
-        namespace_name(agent_namespace)
-        secret_name(agent_caller_secret)
-        if not re.fullmatch(r'[A-Za-z0-9_.-]{1,253}', agent_caller_secret_key):
-            raise ValueError('Invalid Agent caller Secret key')
-        if any(not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', revision)
-               for revision in (agent_generation_revision, agent_revision_revision)):
-            raise ValueError('Invalid scientific task contract revision')
-        # Use the existing business ESO projection, never copy a token value or
-        # a model credential into generated configuration.
-        volumes.append({'name': AGENT_TOKEN_VOLUME, 'secret': {'secretName': agent_caller_secret,
-            'defaultMode': 0o444, 'items': [{'key': agent_caller_secret_key, 'path': 'token'}]}})
-        mounts.append({'name': AGENT_TOKEN_VOLUME, 'mountPath': AGENT_TOKEN_PATH, 'subPath': 'token', 'readOnly': True})
-        agent_values = [value(name, text) for name, text in zip(agent_env, (
-            f'http://agent-service.{agent_namespace}.svc.cluster.local:8080', AGENT_TOKEN_PATH,
-            agent_generation_revision, agent_revision_revision))]
-        # The dedicated worker has been retired. Remove its existing Secret
-        # reference as well as its endpoint, so normal workbench updates do not
-        # require a deleted Secret or resume calls to the obsolete service.
-        worker_values = [{'name': name, '$patch': 'delete'} for name in worker_env]
-    else:
-        # Explicit rollback removes only this renderer's Agent configuration.
-        volumes.append({'name': AGENT_TOKEN_VOLUME, '$patch': 'delete'})
-        mounts.append({'mountPath': AGENT_TOKEN_PATH, '$patch': 'delete'})
-        agent_values = [{'name': name, '$patch': 'delete'} for name in agent_env]
-        worker_values = [
-            value('SCIENTIFIC_PI_WORKER_URL', f'http://{WORKER}.{namespace}.svc.cluster.local:8080'),
-            {'name': 'SCIENTIFIC_PI_WORKER_TOKEN', 'valueFrom': {'secretKeyRef': {
-                'name': WORKER, 'key': 'SCIENTIFIC_PI_WORKER_TOKEN'}}},
-            value('SCIENTIFIC_PI_RUNTIME_REVISION', REVISION),
-            value('SCIENTIFIC_PI_SKILL_BUNDLE_REVISION', BUNDLE)]
+    mounts.append({'name': AGENT_TOKEN_VOLUME, 'mountPath': AGENT_TOKEN_PATH, 'subPath': 'token', 'readOnly': True})
+    agent_values = [
+        value('SCIENTIFIC_AGENT_SERVICE_URL', f'http://agent-service.{agent_namespace}.svc.cluster.local:8080'),
+        value('SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE', AGENT_TOKEN_PATH),
+    ]
+    retired_env = (
+        'SCIENTIFIC_DEFAULT_ENGINE', 'SCIENTIFIC_AGENT_SERVICE_TOKEN', 'SCIENTIFIC_AGENT_GENERATION_REVISION',
+        'SCIENTIFIC_AGENT_REVISION_REVISION', 'SCIENTIFIC_PI_WORKER_URL', 'SCIENTIFIC_PI_WORKER_TOKEN',
+        'SCIENTIFIC_PI_RUNTIME_REVISION', 'SCIENTIFIC_PI_SKILL_BUNDLE_REVISION',
+        'LLM_BASE_URL', 'LLM_MODEL', 'LLM_SERVICE_TOKEN', 'RAG_URL', 'RAG_TOKEN',
+    )
     return {'spec': {'template': {
         'metadata': {'labels': {'llm-client': None, 'rag-client': None}},
         'spec': {
@@ -178,9 +163,7 @@ def api_patch(namespace, image, *, execution_backend='agent-service', agent_name
         'command': ['python', '-m', 'uvicorn', 'app.api.scientific_agent:app', '--host', '0.0.0.0', '--port', '8000'],
         'volumeMounts': mounts,
         'env': [value('SCIENTIFIC_EXECUTION_BACKEND', execution_backend), *agent_values,
-                {'name': 'SCIENTIFIC_AGENT_SERVICE_TOKEN', '$patch': 'delete'},
-                value('SCIENTIFIC_DEFAULT_ENGINE', 'pi'), *worker_values,
-                *[{'name': name, '$patch': 'delete'} for name in ('LLM_BASE_URL', 'LLM_MODEL', 'LLM_SERVICE_TOKEN', 'RAG_URL', 'RAG_TOKEN')]]}]}}}}
+                *[{'name': name, '$patch': 'delete'} for name in retired_env]]}]}}}}
 
 
 def main():
@@ -192,8 +175,6 @@ def main():
     parser.add_argument('--agent-namespace', default='agent-service')
     parser.add_argument('--agent-caller-secret', default='scientific-agent-service')
     parser.add_argument('--agent-caller-secret-key', default='token')
-    parser.add_argument('--agent-generation-revision', default='v1')
-    parser.add_argument('--agent-revision-revision', default='v1')
     parser.add_argument('--model-endpoint', default='http://llm-service.llm.svc.cluster.local/v1')
     parser.add_argument('--model', default='llm-trusted')
     parser.add_argument('--assert-verified-runtime', action='store_true', help='Use only after recording real Linux/model/tool/isolation evidence; this does not perform verification')
@@ -211,8 +192,7 @@ def main():
             if not args.api_image: raise ValueError('--api-image required with --api-patch')
             output = api_patch(args.namespace, args.api_image, execution_backend=args.execution_backend,
                 agent_namespace=args.agent_namespace, agent_caller_secret=args.agent_caller_secret,
-                agent_caller_secret_key=args.agent_caller_secret_key,
-                agent_generation_revision=args.agent_generation_revision, agent_revision_revision=args.agent_revision_revision)
+                agent_caller_secret_key=args.agent_caller_secret_key)
         elif args.api_egress_policy:
             output = api_egress_policy(args.namespace, execution_backend=args.execution_backend,
                                        agent_namespace=args.agent_namespace)

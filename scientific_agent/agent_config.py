@@ -4,15 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import re
 
 
 @dataclass(frozen=True, repr=False)
 class AgentServiceSettings:
     base_url: str
     token: str
-    generation_revision: str = 'v1'
-    revision_revision: str = 'v1'
 
     @classmethod
     def from_env(cls, env=None):
@@ -27,11 +24,7 @@ class AgentServiceSettings:
                 token = source.read_text(encoding='utf-8').strip()
             except (ValueError, OSError, UnicodeError):
                 raise ValueError('Scientific Agent service credential is unavailable') from None
-        revisions = [env.get('SCIENTIFIC_AGENT_GENERATION_REVISION', 'v1'),
-                     env.get('SCIENTIFIC_AGENT_REVISION_REVISION', 'v1')]
-        if any(re.fullmatch('[A-Za-z0-9_.-]{1,100}', value) is None for value in revisions):
-            raise ValueError('Invalid scientific task contract revision')
-        return cls(env.get('SCIENTIFIC_AGENT_SERVICE_URL', ''), token, *revisions)
+        return cls(env.get('SCIENTIFIC_AGENT_SERVICE_URL', ''), token)
 
 
 def execution_backend(env=None):

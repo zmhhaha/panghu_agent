@@ -38,6 +38,9 @@ def build_context(target, destination):
         for directory in ('scientific_agent', 'app/api', 'pi_worker/research_tools', 'tools'):
             for source in (ROOT / directory).glob('*.py'):
                 files.add(source.relative_to(ROOT).as_posix())
+        files -= {'scientific_agent/agent_client.py', 'scientific_agent/agent_projection.py',
+                  'scientific_agent/pi_projection.py', 'scientific_agent/pi_report_versions.py',
+                  'tools/email_client.py'}
         files |= {'app/__init__.py', 'pi_worker/__init__.py', 'scientific_agent/requirements-api.lock'}
         files |= {'scientific_skills/' + name for name in SKILL_FILES}
     with tarfile.open(destination, 'w') as archive:

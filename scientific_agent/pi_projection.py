@@ -12,12 +12,11 @@ import hashlib
 from .pi_client import WorkerError
 from .pi_contracts import canonical_json, input_digest, report_sha256, result_digest, utc_now, parse_timestamp, ResearchJob
 
+from .storage import sql
+
 log = logging.getLogger(__name__)
 NAMESPACE = uuid.UUID('bb91b052-f393-4653-ae4a-0a4845fce498')
 REVISION_NAMESPACE = uuid.UUID('a1266b7f-2ef8-49fc-bf67-962d2c0e01d2')
-
-def sql(value):
-    return "'" + str(value).replace("'", "''") + "'" if value is not None else 'NULL'
 
 class PiProjection:
     def __init__(self, database, worker, skill_revision='', runtime_revision='', notifier=None):
