@@ -70,15 +70,14 @@ class SQLiteBackupRecoveryTests(E2ECase):
         self.addCleanup(restored_engine.dispose)
         settings = replace(self.settings, database_url=str(restored_engine.url), data_root=str(restored / 'data'))
         restored_app = create_app(settings, restored_engine)
-        restored_app.state.jwks = self.app.state.jwks
         self.assertNotEqual(restored_app.state.storage.root, self.app.state.storage.root)
         self.assertEqual(metadata_snapshot(restored_engine), manifest['metadata'])
         self.assertEqual(files_inventory(restored / 'data'), manifest['files'])
         with TestClient(restored_app, base_url=ORIGIN, client=('127.0.0.1', 12345)) as client:
             self.assertEqual(client.get(f'/api/v1/projects/{source["pid"]}').status_code, 401)
-            me = client.get('/api/v1/me', headers={'Authorization': 'Bearer ' + self.token()})
+            me = client.get('/api/v1/me', headers={'X-Forwarded-User': 'alice'})
             self.assertEqual(me.status_code, 200)
-            headers = {'Authorization': 'Bearer ' + self.token(), 'Origin': ORIGIN,
+            headers = {'X-Forwarded-User': 'alice', 'Origin': ORIGIN,
                        'X-CSRF-Token': me.json()['csrf_token']}
             detail = client.get(f'/api/v1/projects/{source["pid"]}', headers=headers)
             self.assertEqual(detail.json(), source['detail'])
@@ -90,9 +89,9 @@ class SQLiteBackupRecoveryTests(E2ECase):
                 for path in [version['download_url'], version['slides'][0]['preview_url']]:
                     self.assertEqual(client.get(path, headers=headers).status_code, 200)
                     self.assertEqual(client.get(path, headers=headers | {
-                        'Authorization': 'Bearer ' + self.token('bob')}).status_code, 404)
+                        'X-Forwarded-User': 'bob'}).status_code, 404)
             self.assertEqual(client.get(f'/api/v1/projects/{source["pid"]}', headers={
-                'Authorization': 'Bearer ' + self.token('bob')}).status_code, 404)
+                'X-Forwarded-User': 'bob'}).status_code, 404)
             replay = client.post(f'/api/v1/projects/{source["pid"]}/plans', json=source['body'],
                                  headers=headers | {'Idempotency-Key': source['key']})
             self.assertEqual(replay.status_code, 202)

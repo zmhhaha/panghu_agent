@@ -102,7 +102,7 @@ def env(tmp_path):
     app = create_app(db_path=tmp_path / 'state.sqlite', trusted_hosts={'testserver'}, background=False,
         motion_enabled=True, explanation_enabled=False, motion_gateway=gateway,
         motion_renderer=renderer, motion_runtime=RUNTIME, speech_client=speech, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = OWNER
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield SimpleNamespace(client=client, app=app, gateway=gateway, speech=speech, renderer=renderer)

@@ -8,18 +8,14 @@ to dump. Verify requires the exact other test database and a new data copy.
 from __future__ import annotations
 
 import argparse
-from datetime import timedelta
 import json
 from pathlib import Path
 import re
 import shutil
 import tempfile
-from types import SimpleNamespace
 import unittest
 
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
-import jwt
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
@@ -29,7 +25,7 @@ from ppt_service.server.auth import Settings
 from ppt_service.server.models import now
 
 from .backup_helpers import assert_quiescent, files_inventory, metadata_snapshot
-from .harness import AUDIENCE, E2ECase, ISSUER, ORIGIN, test_database_url
+from .harness import E2ECase, ISSUER, ORIGIN, test_database_url
 from .test_security import parse_sse, seed_synthetic_historical_version
 
 
@@ -121,22 +117,16 @@ def verify(evidence):
         check.assertEqual(metadata_snapshot(engine), manifest['metadata'])
         check.assertEqual(files_inventory(restored), manifest['files'])
         assert_quiescent(sessionmaker(engine))
-        settings = Settings(database_url, str(restored), oidc_issuer=ISSUER,
-                            oidc_audience=AUDIENCE, trusted_proxy_cidrs=('127.0.0.1/32',),
+        settings = Settings(database_url, str(restored), auth_issuer=ISSUER,
+                            trusted_proxy_cidrs=('127.0.0.1/32',),
                             allowed_origins=(ORIGIN,))
         app = create_app(settings, engine)
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        app.state.jwks = SimpleNamespace(get_signing_key_from_jwt=lambda _token: SimpleNamespace(key=key.public_key()))
-        def token(who='alice'):
-            return jwt.encode({'iss': ISSUER, 'sub': who, 'aud': AUDIENCE,
-                               'email': who + '@ppt.test', 'email_verified': True,
-                               'iat': now(), 'exp': now() + timedelta(minutes=5)}, key, algorithm='RS256')
         with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 12345)) as client:
             pid = manifest['project']['id']
             check.assertEqual(client.get(f'/api/v1/projects/{pid}').status_code, 401)
-            me = client.get('/api/v1/me', headers={'Authorization': 'Bearer ' + token()})
+            me = client.get('/api/v1/me', headers={'X-Forwarded-User': 'alice'})
             check.assertEqual(me.status_code, 200)
-            headers = {'Authorization': 'Bearer ' + token(), 'Origin': ORIGIN,
+            headers = {'X-Forwarded-User': 'alice', 'Origin': ORIGIN,
                        'X-CSRF-Token': me.json()['csrf_token']}
             check.assertEqual(client.get(f'/api/v1/projects/{pid}', headers=headers).json(), manifest['project'])
             check.assertEqual(client.get(f'/api/v1/projects/{pid}/versions', headers=headers).json(), manifest['versions'])
@@ -145,9 +135,9 @@ def verify(evidence):
             for version in manifest['versions']:
                 for route in [version['download_url'], version['slides'][0]['preview_url']]:
                     check.assertEqual(client.get(route, headers=headers).status_code, 200)
-                    check.assertEqual(client.get(route, headers={'Authorization': 'Bearer ' + token('bob')}).status_code, 404)
+                    check.assertEqual(client.get(route, headers={'X-Forwarded-User': 'bob'}).status_code, 404)
             check.assertEqual(client.get(f'/api/v1/projects/{pid}', headers={
-                'Authorization': 'Bearer ' + token('bob')}).status_code, 404)
+                'X-Forwarded-User': 'bob'}).status_code, 404)
             replay = client.post(f'/api/v1/projects/{pid}/plans', json=manifest['plan_body'],
                                  headers=headers | {'Idempotency-Key': manifest['idempotency_key']})
             check.assertEqual(replay.status_code, 202)

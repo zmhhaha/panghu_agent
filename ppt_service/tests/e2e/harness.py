@@ -7,21 +7,17 @@ fixtures must never be described as generated decks or official quality proof.
 """
 from __future__ import annotations
 
-from datetime import timedelta
 from contextlib import closing
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
-from types import SimpleNamespace
 import tempfile
 import unittest
 import uuid
 
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
-import jwt
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 
@@ -33,12 +29,10 @@ from ppt_service.control.staging import atomic_json, read_json
 from ppt_service.server.app import create_app
 from ppt_service.server.auth import Identity, Settings
 from ppt_service.server.migrate import migrate
-from ppt_service.server.models import now
 from ppt_service.worker.execute import read_task
 
 ORIGIN = 'https://ppt-e2e.test'
 ISSUER = 'https://identity.ppt-e2e.test'
-AUDIENCE = 'ppt-e2e'
 SYNTHETIC_SOURCE = b'# SYNTHETIC P5 FIXTURE\nThree pages; no charts; no external source or model.\n'
 
 
@@ -205,18 +199,14 @@ class E2ECase(unittest.TestCase):
         self.addCleanup(self.engine.dispose)
         self.database_kind = self.engine.dialect.name
         migrate(self.engine)
-        self.settings = Settings(str(self.engine.url), str(self.data_root), oidc_issuer=ISSUER,
-                                 oidc_audience=AUDIENCE, trusted_proxy_cidrs=('127.0.0.1/32',),
-                                 allowed_origins=(ORIGIN,))
-        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.settings = Settings(str(self.engine.url), str(self.data_root), auth_issuer=ISSUER,
+                                 trusted_proxy_cidrs=('127.0.0.1/32',), allowed_origins=(ORIGIN,))
         self.app = create_app(self.settings, self.engine)
-        self.app.state.jwks = SimpleNamespace(get_signing_key_from_jwt=lambda _token: SimpleNamespace(key=self.key.public_key()))
         self.sessions = self.app.state.sessions
         self.client = TestClient(self.app, base_url=ORIGIN, client=('127.0.0.1', 12345))
         self.addCleanup(self.client.close)
-        me = self.client.get('/api/v1/me', headers={'Authorization': 'Bearer ' + self.token()})
-        self.assertEqual(me.status_code, 200, me.text)
-        self.csrf = me.json()['csrf_token']
+        self.browser_subject = None
+        self.headers()
         self.worker = FakeWorker()
         self.sandbox = FakeSandbox()
         self.config = RuntimeConfig(self.data_root, state=RuntimeState.CONFIGURED)
@@ -248,14 +238,14 @@ class E2ECase(unittest.TestCase):
         finally:
             self._schema_engine.dispose()
 
-    def token(self, who='alice', **claims):
-        payload = {'iss': ISSUER, 'sub': who, 'aud': AUDIENCE,
-                   'email': who + '@ppt.test', 'email_verified': True,
-                   'iat': now(), 'exp': now() + timedelta(minutes=5)} | claims
-        return jwt.encode(payload, self.key, algorithm='RS256')
-
     def headers(self, who='alice'):
-        return {'Authorization': 'Bearer ' + self.token(who), 'Origin': ORIGIN, 'X-CSRF-Token': self.csrf}
+        auth = {'X-Forwarded-User': who}
+        if self.browser_subject != who:
+            me = self.client.get('/api/v1/me', headers=auth)
+            self.assertEqual(me.status_code, 200, me.text)
+            self.csrf = me.json()['csrf_token']
+            self.browser_subject = who
+        return auth | {'Origin': ORIGIN, 'X-CSRF-Token': self.csrf}
 
     def owner(self, who='alice'):
         return Identity(ISSUER, who)

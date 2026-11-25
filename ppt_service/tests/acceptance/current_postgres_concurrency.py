@@ -106,7 +106,7 @@ def main():
     receipt = {'schema': 'ppt-current-postgres-acceptance.v1', 'passed': False,
         'commit': commit, 'owner': owner, 'database': database, 'images': images,
         'selectors': list(SELECTORS), 'models_started': 0, 'production_resources_accessed': False,
-        'production_database_accessed': False, 'transport': 'in-process ASGI HTTP; synthetic signed JWT',
+        'production_database_accessed': False, 'transport': 'in-process ASGI HTTP with synthetic proxy identities',
         'execution_boundary': 'FakeWorker/FakeSandbox, no real model/worker execution or stop evidence',
         'application_origin': 'current committed Git read-only snapshot; cached image supplies dependencies',
         'not_proven': ['real Casdoor owner sessions/cross-owner cancellation',

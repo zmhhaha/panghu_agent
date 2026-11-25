@@ -41,7 +41,9 @@ if data is not None: headers['Content-Type']='application/json'
 r=urllib.request.Request('http://127.0.0.1:8089'+q['path'],data=data,headers=headers,method=q.get('method','GET'))
 try: response=urllib.request.urlopen(r,timeout=3)
 except urllib.error.HTTPError as e: response=e
-with response: print(json.dumps({'status':response.status,'body':json.loads(response.read(1048577))}))
+with response:
+    print(json.dumps({'status':response.status,'body':json.loads(response.read(1048577)),
+                      'set_cookie':response.headers.get('Set-Cookie')}))
 '''
 
 
@@ -186,6 +188,7 @@ class ContainerSmoke:
                                  '-e', 'VIDEO_AGENT_TOKEN=',
                                  '-e', 'VIDEO_AGENT_TOKEN_FILE=/run/offline-token',
                                  '-e', 'VIDEO_AGENT_PROFILE_REVISION=1',
+                                 '-e', 'SERVICE_AUTH_ISSUER=https://auth.example.invalid',
                                  '-e', 'VIDEO_WORKBENCH_DB=/data/workbench.db',
                                  '-e', 'VIDEO_WORKBENCH_HOSTS=localhost,127.0.0.1,[::1]', self.image)
                     stage = 'verify_runtime_isolation'
@@ -213,12 +216,15 @@ class ContainerSmoke:
                     require(session.get('status') == 200 and session['body']['agent_configured'] is True,
                             'synthetic_file_credential_failed')
                     csrf = session['body']['csrf_token']
-                    require(type(csrf) is str and re.fullmatch('[0-9a-f]{64}', csrf), 'csrf_response_invalid')
+                    cookie = (session.get('set_cookie') or '').split(';', 1)[0]
+                    require(type(csrf) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}', csrf)
+                            and re.fullmatch(r'__Host-service_csrf=[0-9a-f]{64}\.' + re.escape(csrf), cookie),
+                            'csrf_response_invalid')
                     stage = 'create_project_and_scene'
                     fields = dict(title='容器重启校验', script='离线持久化验证。', style='简洁')
                     require(self.request('/api/projects', method='POST', headers=owner, body=fields).get('status') == 403,
                             'csrf_validation_failed')
-                    headers = dict(owner, **{'X-CSRF-Token': csrf})
+                    headers = dict(owner, **{'X-CSRF-Token': csrf, 'Cookie': cookie, 'Origin': 'https://localhost'})
                     project = self.request('/api/projects', method='POST', headers=headers, body=fields)
                     require(project.get('status') == 200, 'project_creation_failed')
                     scene = dict(title='离线镜头', narration='验证重启后保留镜头。',
@@ -234,7 +240,7 @@ class ContainerSmoke:
                     after = self.request('/api/projects/' + before['id'], headers=owner)
                     require(after.get('status') == 200 and after.get('body') == before,
                             'database_restart_persistence_failed')
-                    restarted_session = self.request('/api/session', headers=owner)
+                    restarted_session = self.request('/api/session', headers=dict(owner, Cookie=cookie))
                     require(restarted_session.get('status') == 200
                             and restarted_session['body']['csrf_token'] == csrf, 'csrf_restart_persistence_failed')
                     report.update(status='passed', nonroot=True, readonly_root=True, network='none',

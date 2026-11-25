@@ -213,7 +213,7 @@ class Run:
 
     def tests(self):
         preflight = self.python_args('dependencies') + ['-c',
-            'import cryptography,fastapi,httpx,jwt,multipart,psycopg,pydantic,pytest,sqlalchemy,requests;'
+            'import fastapi,httpx,multipart,psycopg,pydantic,pytest,sqlalchemy,requests;'
             'import ppt_service,agent_service;print("required_offline_dependencies_present")']
         result = command(preflight, check=False)
         (self.evidence / 'dependencies.log').write_text(result.stdout, encoding='utf-8')
@@ -300,7 +300,7 @@ def main():
     write_json(evidence / 'source.json', {'commit': commit, 'files': rows, 'source': 'clean Git checkout'})
     write_json(evidence / 'images.json', images)
     write_json(evidence / 'scope.json', {'transport': 'in-process ASGI HTTP; no live socket or browser',
-        'identities': 'temporary RSA-signed JWT, synthetic issuer/users', 'data': 'new isolated PostgreSQL/tmpfs',
+        'identities': 'trusted proxy headers with synthetic issuer/users', 'data': 'new isolated PostgreSQL/tmpfs',
         'models_started': 0, 'r4_scope': 'offline contract checks, simulated Pod/mount/proc/stop boundaries',
         'r5_scope': 'real durable rows; FakeWorker/FakeSandbox and in-memory Agent-service/validator substitutes',
         'not_proven': ['Casdoor/Ingress browser sessions', 'actual Kubernetes network/UID/mount isolation',

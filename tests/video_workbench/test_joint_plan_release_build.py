@@ -18,7 +18,7 @@ def build_env(monkeypatch, tmp_path):
     root.mkdir()
     for name in ('agent_service/Dockerfile.control', 'agent_service/Dockerfile.agent-pi',
                  'video_workbench/Dockerfile', 'video_workbench/web/app.mjs',
-                 'scientific_agent/__init__.py'):
+                 'scientific_agent/__init__.py', 'service_auth/__init__.py'):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('ordinary fixture source\n', encoding='utf-8')
@@ -81,6 +81,7 @@ def test_builds_only_ordinary_control_worker_and_measured_workbench_latest(build
                              if Path(row['path']).parts[0] in release.CONTEXT_ROOTS}
     assert not (build[1]['cwd'] / env.ignored.relative_to(env.root)).exists()
     assert not (build[1]['cwd'] / 'scientific_agent').exists()
+    assert (build[1]['cwd'] / 'service_auth' / '__init__.py').is_file()
     for role in result['images']:
         receipt = json.loads((env.args.output / (role + '-build.json')).read_bytes())
         assert receipt['role'] == role

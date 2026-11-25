@@ -27,7 +27,7 @@ RUNTIME = dict(schema='video.motion-runtime.v1', hyperframes='0.8.149',
 def env(tmp_path):
     app = create_app(db_path=tmp_path / 'state.db', trusted_hosts={'testserver'},
                      background=False, motion_enabled=True, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = OWNER
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield client, app
@@ -119,7 +119,7 @@ def test_pending_dynamic_intent_never_becomes_a_valid_adoption_or_static_export(
 def test_gate_off_defaults_static_and_rejects_explicit_dynamic(tmp_path):
     app = create_app(db_path=tmp_path / 'off.db', local_mode=True, background=False,
                      motion_enabled=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         session = client.get('/api/session').json()
         client.headers['X-CSRF-Token'] = session['csrf_token']
         assert session['default_production_mode'] == 'static'

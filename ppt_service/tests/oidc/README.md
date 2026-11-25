@@ -1,7 +1,7 @@
 # P2 isolated OAuth protocol validation
 
 `synthetic_oidc.py` runs the **exact deployed oauth2-proxy binary** against
-the rebuilt website with its real authenticated-access dependency. It uses
+the rebuilt website with the shared service authentication package. It uses
 an HTTPS loopback issuer, an authorization-code/token endpoint, RSA JWKS,
 an explicitly trusted temporary CA and an isolated SQLite fixture. All keys,
 credentials, subjects, email addresses, codes and sessions are synthetic.
@@ -46,12 +46,21 @@ python panghu_agent/ppt_service/tests/oidc/package_validation.py \
   --output /root/ppt-service-p2-oidc-20261023-rN
 ```
 
+The OAuth test issuer needs Python 3.13 ARM64 fixture packages in a separate path.
+Prepare a directory on the ARM64 server before running the isolated check.
+
+```sh
+python3.13 -m pip install --only-binary=:all: --target /path/to/ppt-oidc-fixtures \
+  'PyJWT==2.10.1' 'cryptography==50.0.2'
+```
+
 The package is generated from server-side Git sources. Run the generated input
 directly on that server:
 
 ```sh
 cd /root/ppt-service-p2-oidc-20261023-rN
 PPT_SITE_IMAGE_ID=sha256:REPLACE_WITH_REBUILT_SITE_IMAGE_CONFIG_ID \
+PPT_OIDC_FIXTURE_DEPENDENCIES=/path/to/ppt-oidc-fixtures \
   bash /root/ppt-service-p2-oidc-20261023-rN/input/run_proxy_validation.sh \
   /root/ppt-service-p2-oidc-20261023-rN
 ```
@@ -68,36 +77,15 @@ oauth2-proxy ID exist locally; it does not install dependencies or pull images. 
 container exports `/bin/oauth2-proxy` and is immediately removed. A single
 nonroot validation container then runs with `--network none`, no published
 ports, a read-only root, dropped capabilities, no new privileges, bounded
-resources and writable tmpfs. It has no host credentials, business data,
-Docker socket or production mounts. Output contains input hashes, named
+resources and writable tmpfs. The fixture packages enter through a read-only mount. Output contains input hashes, named
 boolean checks, safe status and exact owned-resource cleanup receipts.
 Proxy protocol logs are discarded so callback queries, cookies and tokens
 cannot enter retained evidence. Fixture private keys, database and secrets
 exist only in tmpfs and disappear with the owned runner.
 
-The end-to-end checks cover real parsing/startup; anonymous API 401 without a
-redirect; a completed synthetic authorization-code exchange; replacement of
-caller-supplied Authorization by the session's ID token; host-only Secure,
-HttpOnly, Path=/ and SameSite=Lax cookie attributes; synthetic cookie size;
-the real API's issuer/audience/subject and signed-email checks, Origin/CSRF mutations and
-test/pending guard; invalid JWTs; accepting a new JWKS kid; unknown-kid failure
-when JWKS is unavailable; and client-cookie removal on logout.
-
-Rotation acceptance only proves a newly introduced key can be fetched. The
-current `PyJWKClient(cache_keys=True)` caches known keys; this validation does
-not prove immediate revocation of removed keys. Cookie sign-out clears that
-client's session and does not prove global revocation of copied stateless
-cookies. No claim is made about real Casdoor token lifetimes or refresh.
-
-The canonical proxy must use `email_domains = ["*"]` without an email-membership
-file. The packaged API must no longer expose `Settings.invitation_emails_file`.
-The runner completes two independent real authorization-code flows for unrelated
-synthetic subjects and emails, including an address never listed by an operator.
-Both identities can create projects; each receives 404 for the other's project.
-The new identity initially has an empty project list.
-
-Casdoor owns email verification; API admission does not depend on `email_verified`
-being present or on its value. The direct API checks cover a signed valid new
-email and a missing verification claim, and reject missing or malformed emails.
-Caller-supplied identity/email headers cannot grant access. Ownership remains
-keyed by issuer and stable subject. The proxy retains its other protocol settings.
+The checks cover proxy startup, anonymous API rejection, two independent
+authorization-code flows, forwarded `sub`, and the absence of an ID token
+in the application's Authorization header. Browser mutations are exercised
+with and without the expected Origin and CSRF Token. Each identity can
+create and read its own projects. The suite checks the session cookie
+attributes and confirms logout clears the session.

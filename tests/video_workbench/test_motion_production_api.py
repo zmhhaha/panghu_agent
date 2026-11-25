@@ -92,7 +92,7 @@ def env(tmp_path):
     app = create_app(db_path=tmp_path / 'state.db', trusted_hosts={'testserver'}, background=False,
                      motion_enabled=True, motion_gateway=gateway, motion_renderer=renderer,
                      motion_runtime=RUNTIME, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield client, app, gateway, renderer
@@ -441,7 +441,7 @@ def test_closed_gate_history_reads_and_retraction_remain_available_after_restart
     project = adopt(env, project, sid, vid)
     disabled = create_app(db_path=app.state.store.path, trusted_hosts={'testserver'}, background=False,
                           motion_enabled=False, motion_gateway=gateway, motion_renderer=renderer, motion_runtime=RUNTIME)
-    with TestClient(disabled) as other:
+    with TestClient(disabled, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as other:
         other.headers['X-Forwarded-User'] = 'alice'
         other.headers['X-CSRF-Token'] = other.get('/api/session').json()['csrf_token']
         assert other.get(f'/api/projects/{project["id"]}/motion').status_code == 200
@@ -492,7 +492,7 @@ def test_process_api_admission_has_no_business_write_when_gate_or_adapter_missin
     app = create_app(db_path=tmp_path / 'process-gates.db', trusted_hosts={'testserver'}, background=False,
                      motion_enabled=motion_on, process_enabled=process_on, motion_gateway=gateway,
                      process_gateway=gateway if connected else None)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         session = client.get('/api/session').json()
         client.headers['X-CSRF-Token'] = session['csrf_token']
@@ -518,7 +518,7 @@ def test_process_api_candidate_adoption_timing_and_frozen_draft(tmp_path):
     app = create_app(db_path=tmp_path / 'process.db', trusted_hosts={'testserver'}, background=False,
                      motion_enabled=True, process_enabled=True, motion_gateway=diagram,
                      process_gateway=process, motion_renderer=renderer, motion_runtime=RUNTIME, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='请求重试', script=SAMPLE_TEXT, style='清晰图解')).json()

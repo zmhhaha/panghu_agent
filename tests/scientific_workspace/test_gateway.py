@@ -1,10 +1,13 @@
 """Verify the public boundary without an identity-provider or model call."""
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from scientific_agent.workbench_server import create_app, COOKIE
+from scientific_agent.workbench_server import create_app
+from service_auth import CSRF_COOKIE
 
 
 class GatewayTests(unittest.TestCase):
@@ -17,7 +20,10 @@ class GatewayTests(unittest.TestCase):
             self.calls.append(args)
             return 200, {'Content-Type': 'application/json'}, b'{"projects":[]}'
 
-        self.app = create_app(static_root=self.root.name, public_origin='https://research.test', transport=transport)
+        self.credentials = Path(self.root.name, 'credentials.json')
+        self.app = create_app(static_root=self.root.name, public_origin='https://research.test',
+                              transport=transport, auth_issuer='https://identity.test',
+                              auth_tokens_file=self.credentials)
         self.client = TestClient(self.app, base_url='https://research.test')
         self.identity = {'X-Forwarded-User': 'alice'}
 
@@ -46,11 +52,11 @@ class GatewayTests(unittest.TestCase):
     def test_secure_cookie_and_minimal_forwarding(self):
         response = self.client.get('/api/v1/research/me', headers=self.identity)
         cookie = response.headers['set-cookie']
-        self.assertIn(COOKIE, cookie)
+        self.assertIn(CSRF_COOKIE, cookie)
         self.assertIn('Secure', cookie)
         self.assertIn('HttpOnly', cookie)
         self.assertNotIn('Domain=', cookie)
-        self.assertEqual(self.mutation(**{'Authorization': 'secret', 'X-Auth-Request-User': 'mallory',
+        self.assertEqual(self.mutation(**{'X-Auth-Request-User': 'mallory',
             'X-Forwarded-For': '127.0.0.1', 'Idempotency-Key': 'operation-one'}).status_code, 200)
         forwarded = self.calls[-1][3]
         self.assertEqual(forwarded['X-Forwarded-User'], 'alice')
@@ -59,6 +65,58 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn('Cookie', forwarded)
         self.assertNotIn('X-Forwarded-For', forwarded)
         self.assertNotIn('X-Auth-Request-User', forwarded)
+
+    def store_credential(self, token, service='scientific-agent', operations=('read', 'write'), enabled=True):
+        self.credentials.write_text(json.dumps({
+            'version': 1, 'principals': {'dsh': {'subject': 'service:dsh', 'enabled': enabled}},
+            'credentials': [{'id': 'dsh-current', 'principal': 'dsh',
+                             'token_hash': hashlib.sha256(token.encode()).hexdigest(),
+                             'expires_at': '2100-01-01T00:00:00Z', 'services': [service],
+                             'operations': operations}],
+        }), encoding='utf-8')
+
+    def test_service_write_uses_stable_owner_and_keeps_credentials_at_gateway(self):
+        token = 'first-machine-credential-for-testing-only'
+        self.store_credential(token)
+        credential = {'Authorization': 'Bearer ' + token}
+        profile = self.client.get('/api/v1/research/me', headers=credential)
+        self.assertEqual(profile.json(), {'user_id': 'service:dsh', 'csrf_token': ''})
+        self.assertNotIn('set-cookie', profile.headers)
+        mutation = self.client.post('/api/v1/research/projects',
+                                    headers={**credential, **self.identity, 'Idempotency-Key': 'create'},
+                                    json={'requirements': {'question': 'bounded'}})
+        self.assertEqual(mutation.status_code, 200)
+        self.assertEqual(self.calls[-1][3], {'X-Forwarded-User': 'service:dsh',
+                                            'Content-Type': 'application/json',
+                                            'Idempotency-Key': 'create', 'Accept': '*/*'})
+        replacement = 'replacement-credential-for-testing-only'
+        self.store_credential(replacement)
+        self.assertEqual(self.client.get('/api/v1/research/projects', headers=credential).status_code, 401)
+        self.assertEqual(self.client.get('/api/v1/research/projects',
+                                        headers={'Authorization': 'Bearer ' + replacement}).status_code, 200)
+        self.assertEqual(self.calls[-1][3]['X-Forwarded-User'], 'service:dsh')
+
+    def test_invalid_service_credentials_fail_before_forwarding(self):
+        token = 'machine-credential-for-other-test-service'
+        credential = {'Authorization': 'Bearer ' + token}
+        self.assertEqual(self.client.get('/api/v1/research/projects', headers=credential).status_code, 503)
+        self.store_credential(token, service='ppt-service')
+        self.assertEqual(self.client.get('/api/v1/research/projects', headers=credential).status_code, 403)
+        self.assertEqual(self.client.get('/api/v1/research/projects',
+                                        headers={**self.identity, 'Authorization': 'invalid'}).status_code, 401)
+        self.assertEqual(self.calls, [])
+
+    def test_read_only_and_disabled_credentials_cannot_write(self):
+        token = 'read-only-machine-credential-for-testing'
+        credential = {'Authorization': 'Bearer ' + token}
+        self.store_credential(token, operations=('read',))
+        self.assertEqual(self.client.get('/api/v1/research/projects', headers=credential).status_code, 200)
+        self.assertEqual(self.client.post('/api/v1/research/projects', headers=credential, json={}).status_code, 403)
+        self.store_credential(token, enabled=False)
+        response = self.client.get('/api/v1/research/projects', headers=credential)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()['detail']['code'], 'service_auth_principal_disabled')
+        self.assertEqual(len(self.calls), 1)
 
     def test_legacy_is_readonly_and_unknown_apis_do_not_become_html(self):
         self.assertEqual(self.client.get('/scientific-reports', headers=self.identity).status_code, 200)

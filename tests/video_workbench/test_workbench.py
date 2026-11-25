@@ -67,7 +67,7 @@ class FakeGateway:
 def env(tmp_path):
     gateway = FakeGateway()
     app = create_app(db_path=tmp_path / 'state.db', gateway=gateway, background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield client, app.state.store, app.state.workflow, gateway
@@ -399,7 +399,7 @@ def test_stale_edit_and_adoption_and_unconfigured(env, tmp_path):
     assert client.post('/api/scenes/' + scene['id'] + '/adopt', json=body).status_code == 200
     assert client.post('/api/scenes/' + scene['id'] + '/adopt', json=body).status_code == 409
     standalone = create_app(db_path=tmp_path / 'off.db', background=False, local_mode=True, trusted_hosts={'testserver'})
-    with TestClient(standalone) as c:
+    with TestClient(standalone, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as c:
         c.headers['X-CSRF-Token'] = c.get('/api/session').json()['csrf_token']
         p = project(c)
         assert generate(c, p).json()['detail']['code'] == 'agent_not_configured'
@@ -417,9 +417,56 @@ def test_expired_unknown_submission_stops_lookup_without_resubmitting(env):
 
 def test_authentication_and_host_required(tmp_path):
     app = create_app(db_path=tmp_path / 'auth.db', background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/api/session').status_code == 401
         assert client.get('/api/session', headers={'Host': 'evil.test'}).status_code == 400
+
+
+def test_machine_projects_use_the_stable_owner_without_browser_csrf(tmp_path, monkeypatch):
+    credentials = tmp_path / 'credentials.json'
+    monkeypatch.setenv('SERVICE_AUTH_TOKENS_FILE', str(credentials))
+    token, rotated, unrelated = 'd' * 43, 'r' * 43, 'p' * 43
+
+    def credential(value, key, service):
+        return dict(id=key, principal='dsh', token_hash=hashlib.sha256(value.encode()).hexdigest(),
+                    expires_at='2099-01-01T00:00:00Z', services=[service], operations=['read', 'write'])
+
+    def configure(values):
+        credentials.write_text(json.dumps(dict(version=1, principals={'dsh': {'subject': 'service:dsh'}},
+                                               credentials=values)), encoding='utf-8')
+
+    configure([credential(token, 'old', 'video-service'),
+               credential(rotated, 'new', 'video-service'),
+               credential(unrelated, 'other-service', 'ppt-service')])
+    app = create_app(db_path=tmp_path / 'auth.db', background=False, trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver') as client:
+        browser = {'X-Forwarded-User': 'alice', 'Origin': 'https://testserver'}
+        session = client.get('/api/session', headers=browser)
+        browser['X-CSRF-Token'] = session.json()['csrf_token']
+        body = dict(title='浏览器草稿', script='原稿')
+        assert client.post('/api/projects', headers={**browser, 'Origin': ''}, json=body).status_code == 403
+        original = client.post('/api/projects', headers=browser, json=body)
+        assert original.status_code == 200
+        human_project = original.json()['id']
+
+        bearer = {'Authorization': f'Bearer {token}'}
+        machine_session = client.get('/api/session', headers=bearer)
+        assert machine_session.json()['user_id'] == 'service:dsh'
+        assert machine_session.json()['csrf_token'] == ''
+        assert 'set-cookie' not in machine_session.headers
+        created = client.post('/api/projects', headers=bearer, json=dict(title='机器草稿', script='原稿'))
+        assert created.status_code == 200
+        machine_project = created.json()['id']
+        assert client.get(f'/api/projects/{human_project}', headers=bearer).status_code == 404
+        assert client.get(f'/api/projects/{machine_project}', headers=browser).status_code == 404
+        assert client.get('/', headers=bearer).status_code == 403
+        assert client.get('/api/projects', headers={'Authorization': f'Bearer {unrelated}'}).status_code == 403
+
+        configure([credential(rotated, 'new', 'video-service')])
+        retired = client.get('/api/projects', headers={**browser, **bearer})
+        assert retired.status_code == 401
+        assert client.get(f'/api/projects/{machine_project}',
+                          headers={'Authorization': f'Bearer {rotated}'}).status_code == 200
 
 
 def test_cancel_after_input_upload_with_stale_snapshot_never_submits(env):

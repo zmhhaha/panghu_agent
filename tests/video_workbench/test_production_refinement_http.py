@@ -42,7 +42,7 @@ def setup(tmp_path):
     service = Service()
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
                      refinement_service=service, refinement_enabled=True)
-    with TestClient(app, base_url='http://127.0.0.1') as client:
+    with TestClient(app, base_url='http://127.0.0.1', headers={'Origin': 'http://127.0.0.1'}) as client:
         token = client.get('/api/session').json()['csrf_token']
         headers = {'X-CSRF-Token': token}
         project = client.post('/api/projects', json=dict(title='作品', script='原稿'), headers=headers).json()

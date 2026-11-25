@@ -41,7 +41,7 @@ def env(tmp_path):
     app = create_app(db_path=tmp_path / 'state.sqlite', trusted_hosts={'testserver'}, background=False,
                      motion_enabled=True, motion_gateway=gateway, motion_renderer=renderer,
                      motion_runtime=RUNTIME, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield client, app, gateway, renderer

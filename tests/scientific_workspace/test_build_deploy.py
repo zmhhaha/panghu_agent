@@ -30,6 +30,18 @@ def test_workbench_update_removes_retired_worker_secret_and_keeps_agent_caller()
     assert all(item['kind'] == 'NetworkPolicy' for item in policies['items'])
     assert ui['spec']['template']['spec']['containers'][0]['command'][3] == \
         'scientific_agent.workbench_server:app'
+    ui_pod = ui['spec']['template']['spec']
+    ui_container, = ui_pod['containers']
+    assert {'name': 'service-auth', 'mountPath': '/etc/service-auth', 'readOnly': True} in ui_container['volumeMounts']
+    assert {'name': 'SERVICE_AUTH_TOKENS_FILE', 'value': '/etc/service-auth/credentials.json'} in ui_container['env']
+    assert any(volume.get('secret', {}).get('secretName') == 'service-auth-credentials'
+               for volume in ui_pod['volumes'])
+    ui_policy = next(item for item in policies['items'] if item['metadata']['name'] == 'scientific-ui-from-oauth')
+    peers = ui_policy['spec']['ingress'][0]['from']
+    assert {peer['podSelector']['matchLabels']['app'] for peer in peers} == {
+        'oauth2-proxy-scientific-agent', 'service-auth-ingress'}
+    assert all(peer['namespaceSelector']['matchLabels']['kubernetes.io/metadata.name'] == 'oauth'
+               for peer in peers)
 
 
 def write(root, name, content='fixture'):
@@ -126,12 +138,13 @@ def test_api_docker_copy_packages_working_business_projections(tmp_path):
 def test_ui_build_context_uses_reviewed_root_files_and_source_code_only(tmp_path, monkeypatch):
     root = tmp_path / 'repository'
     for name in ('Dockerfile.scientific-workbench', 'scientific_agent/__init__.py',
-        'scientific_agent/workbench_server.py', 'scientific_agent/requirements-api.lock',
+        'scientific_agent/workbench_server.py', 'scientific_agent/requirements-api.lock', 'service_auth/__init__.py',
         *('scientific_agent/web/' + name for name in build_images.UI_FILES),
         'scientific_agent/web/src/App.tsx', 'scientific_agent/web/src/styles.css'):
         write(root, name)
     for name in ('scientific_agent/web/operator-keys.json', 'scientific_agent/web/docs/private.json',
                  'scientific_agent/web/src/runtime-secrets.json', 'scientific_agent/web/.env',
+                 'service_auth/credentials.json',
                  'scientific_agent/web/node_modules/package/index.ts',
                  'scientific_agent/web/dist/generated.js'):
         write(root, name, 'private fixture must not enter context')
@@ -142,6 +155,7 @@ def test_ui_build_context_uses_reviewed_root_files_and_source_code_only(tmp_path
         names = set(archive.getnames())
     assert 'scientific_agent/web/package-lock.json' in names
     assert 'scientific_agent/web/src/App.tsx' in names
+    assert {name for name in names if name.startswith('service_auth/')} == {'service_auth/__init__.py'}
     assert not any('secret' in name or 'private' in name or 'node_modules' in name
                    or 'operator' in name or '.env' in name or '/dist/' in name for name in names)
 

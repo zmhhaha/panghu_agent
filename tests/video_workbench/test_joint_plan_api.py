@@ -26,7 +26,7 @@ def test_dedicated_joint_client_is_separate_and_closes_without_exposing_credenti
     monkeypatch.delenv('VIDEO_JOINT_PLAN_AGENT_TOKEN_FILE', raising=False)
     app = create_app(db_path=tmp_path / 'dedicated.db', gateway=object(), background=False,
         local_mode=True, joint_plan_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         session = client.get('/api/session')
         assert session.json()['joint_plan_configured'] is True and 'j' * 32 not in session.text
         assert app.state.joint_plan_workflow.gateway.client is clients[0]
@@ -89,7 +89,7 @@ def env(tmp_path):
     gateway = Gateway()
     app = create_app(db_path=tmp_path / 'db', local_mode=True, background=False,
                      joint_plan_gateway=gateway, joint_plan_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='任务旅程',
             script='任务先进入队列。执行器再处理任务。', style='清晰图解')).json()
@@ -241,7 +241,7 @@ def test_csrf_owner_and_disabled_admission_do_not_create_hidden_work(tmp_path):
     gateway = Gateway()
     app = create_app(db_path=tmp_path / 'db', background=False, joint_plan_gateway=gateway,
                      joint_plan_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='队列', script='任务先排队。')).json()

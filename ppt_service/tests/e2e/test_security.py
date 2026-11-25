@@ -9,7 +9,6 @@ import base64
 from dataclasses import replace
 import io
 import json
-import time
 import uuid
 import zipfile
 
@@ -90,18 +89,16 @@ class SecurityHTTPTests(E2ECase):
             response = self.client.get('/api/v1/projects', headers=self.headers(who))
             self.assertEqual(response.status_code, 200)
             self.assertEqual([p['id'] for p in response.json()], [expected])
-        forged = {'X-Auth-Request-User': 'alice', 'X-Auth-Request-Email': 'alice@example.test',
-                  'X-Forwarded-User': 'alice', 'X-Forwarded-For': '127.0.0.1'}
-        response = self.client.get('/api/v1/me', headers=forged)
-        self.assertEqual(response.status_code, 401)
-        response = self.client.get('/api/v1/me', headers=self.headers('bob') | forged)
+        with TestClient(self.app, base_url='https://ppt-e2e.test', client=('192.0.2.3', 12345)) as external:
+            response = external.get('/api/v1/me', headers={'X-Forwarded-User': 'alice'})
+            self.assertEqual(response.status_code, 401)
+        additional = {'X-Auth-Request-User': 'alice', 'X-Auth-Request-Email': 'alice@example.test'}
+        response = self.client.get('/api/v1/me', headers=self.headers('bob') | additional)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['sub'], 'bob')
-        for claims in ({'iss': 'https://untrusted.example.test'}, {'aud': 'some-other-client'},
-                       {'exp': int(time.time()) - 60}, {'email': 'not-an-email'}):
-            with self.subTest(claims=claims):
-                response = self.client.get('/api/v1/projects', headers={
-                    'Authorization': 'Bearer ' + self.token('alice', **claims)})
+        for sub in ('', 'with spaces', 'service:dsh'):
+            with self.subTest(sub=sub):
+                response = self.client.get('/api/v1/projects', headers={'X-Forwarded-User': sub})
                 self.assertEqual(response.status_code, 401)
 
     def test_new_authenticated_account_needs_no_invitation_and_keeps_ownership(self):
@@ -185,11 +182,10 @@ class SecurityHTTPTests(E2ECase):
         self.assertEqual(self.client.post(f'/api/v1/jobs/{job["id"]}/cancel',
             headers=self.headers() | {'Idempotency-Key': 'issuer-fixture-stop'}).status_code, 200)
         issuer = 'https://second-identity.ppt-e2e.test'
-        app = create_app(replace(self.settings, oidc_issuer=issuer), self.engine)
-        app.state.jwks = self.app.state.jwks
+        app = create_app(replace(self.settings, auth_issuer=issuer), self.engine)
         with TestClient(app, base_url='https://ppt-e2e.test',
                         client=('127.0.0.1', 12345)) as client:
-            auth = {'Authorization': 'Bearer ' + self.token('alice', iss=issuer)}
+            auth = {'X-Forwarded-User': 'alice'}
             me = client.get('/api/v1/me', headers=auth)
             self.assertEqual(me.status_code, 200)
             self.assertEqual(me.json()['issuer'], issuer)

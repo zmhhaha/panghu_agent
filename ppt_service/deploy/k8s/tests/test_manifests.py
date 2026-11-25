@@ -91,7 +91,6 @@ class ManifestContracts(unittest.TestCase):
         self.assertNotIn('allowed-emails', self.oauth_data)
         self.assertNotIn(('ConfigMap', 'ppt-owner'), self.index)
         self.assertNotIn('INVITATION_EMAILS_FILE', self.auth)
-        self.assertIn('REQUIRED_', self.auth['OIDC_AUDIENCE'])
         self.assertEqual(self.auth['ALLOWED_ORIGINS'], 'https://ppt-service.panghuer.top')
         text = yaml.safe_dump(self.all).lower()
         self.assertNotIn('control.dev_site', text)
@@ -109,16 +108,16 @@ class ManifestContracts(unittest.TestCase):
             self.assertNotIn((kind, name), self.index)
         self.assertNotIn('ppt-postgres-bootstrap', yaml.safe_dump(self.all))
 
-    def test_site_port_is_loopback_and_not_exposed_by_service(self):
+    def test_site_keeps_loopback_proxy_and_dispatcher_api_service(self):
         args = self.site_container['args']
-        self.assertEqual(args[args.index('--host') + 1], '127.0.0.1')
+        self.assertEqual(args[args.index('--host') + 1], '0.0.0.0')
         self.assertEqual(args[args.index('--port') + 1], '8000')
         self.assertIn('--no-proxy-headers', args)
         self.assertIn('ppt_service.server.site:create_site', args)
-        self.assertNotIn('ports', self.site_container)
+        self.assertEqual(self.site_container['ports'], [{'name': 'api', 'containerPort': 8000}])
         service = self.index['Service', 'ppt-site']['spec']
         self.assertEqual(service['type'], 'ClusterIP')
-        self.assertEqual([(p['port'], p['targetPort']) for p in service['ports']], [(4180, 'oauth')])
+        self.assertEqual([(p['port'], p['targetPort']) for p in service['ports']], [(4180, 'oauth'), (8000, 'api')])
         self.assertEqual(self.oauth['upstreams'], ['http://127.0.0.1:8000/'])
         self.assertEqual(self.config['TRUSTED_PROXY_CIDRS'], '127.0.0.1/32,::1/128')
 
@@ -157,6 +156,10 @@ class ManifestContracts(unittest.TestCase):
         self.assertNotIn('database', {m['name'] for m in self.proxy['volumeMounts']})
         self.assertNotIn('data', {m['name'] for m in self.proxy['volumeMounts']})
         self.assertNotIn('envFrom', self.proxy)
+        self.assertEqual(self.config['SERVICE_AUTH_TOKENS_FILE'], '/etc/service-auth/credentials.json')
+        site_mount = next(m for m in self.site_container['volumeMounts'] if m['name'] == 'service-auth-credentials')
+        self.assertEqual(site_mount, {'name': 'service-auth-credentials', 'mountPath': '/etc/service-auth', 'readOnly': True})
+        self.assertNotIn('service-auth-credentials', {m['name'] for m in self.proxy['volumeMounts']})
 
     def test_no_kubernetes_api_privilege_or_serviceaccount_token(self):
         forbidden = {'Role', 'RoleBinding', 'ClusterRole', 'ClusterRoleBinding'}
@@ -237,10 +240,13 @@ class ManifestContracts(unittest.TestCase):
                     self.assertIn(('PersistentVolumeClaim', volume['persistentVolumeClaim']['claimName']), self.index)
 
     def test_proxy_security_contract_preserves_token_and_cookie_requirements(self):
-        self.assertIs(self.oauth['pass_authorization_header'], True)
+        self.assertIs(self.oauth['pass_authorization_header'], False)
+        self.assertIs(self.oauth['pass_user_headers'], True)
+        self.assertIs(self.oauth['prefer_email_to_user'], False)
+        self.assertIs(self.oauth['skip_auth_strip_headers'], True)
         self.assertIs(self.oauth['pass_access_token'], False)
         self.assertEqual(self.oauth['api_routes'], ['^/api/'])
-        self.assertEqual(self.oauth['client_id'], self.auth['OIDC_AUDIENCE'])
+        self.assertEqual(self.oauth['oidc_issuer_url'], self.auth['SERVICE_AUTH_ISSUER'])
         self.assertEqual(self.oauth['redirect_url'], self.auth['ALLOWED_ORIGINS'] + '/oauth2/callback')
         self.assertEqual(self.oauth['cookie_name'], '__Host-ppt')
         self.assertEqual(self.oauth['cookie_path'], '/')
@@ -304,6 +310,17 @@ class ManifestContracts(unittest.TestCase):
         rule = policy['ingress'][0]
         self.assertEqual(rule['from'], [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'frpc'}}, 'podSelector': {'matchLabels': {'app': 'frpc'}}}])
         self.assertEqual(rule['ports'], [{'protocol': 'TCP', 'port': 4180}])
+
+    def test_dispatcher_can_reach_oauth_and_api(self):
+        policy = self.policies['service-auth-ingress']
+        self.assertEqual(policy['podSelector']['matchLabels'], {'app.kubernetes.io/name': 'ppt-site'})
+        self.assertEqual(policy['ingress'], [{
+            'from': [{
+                'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'oauth'}},
+                'podSelector': {'matchLabels': {'app': 'service-auth-ingress'}},
+            }],
+            'ports': [{'protocol': 'TCP', 'port': 4180}, {'protocol': 'TCP', 'port': 8000}],
+        }])
 
     def test_database_egress_requires_shared_namespace_and_postgres_pod(self):
         for name, source in (('site-postgres-egress', 'ppt-site'), ('migrator-postgres-egress', 'ppt-migrator')):

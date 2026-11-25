@@ -26,9 +26,10 @@ class PostgreSQLConcurrencyTests(E2ECase):
         def submit(request):
             pid, who, key, body = request
             with TestClient(self.app, base_url=ORIGIN, client=('127.0.0.1', 23456)) as client:
-                me = client.get('/api/v1/me', headers={'Authorization': 'Bearer ' + self.token(who)})
+                me = client.get('/api/v1/me', headers={'X-Forwarded-User': who})
                 self.assertEqual(me.status_code, 200, me.text)
-                headers = self.headers(who) | {'X-CSRF-Token': me.json()['csrf_token'], 'Idempotency-Key': key}
+                headers = {'X-Forwarded-User': who, 'Origin': ORIGIN,
+                           'X-CSRF-Token': me.json()['csrf_token'], 'Idempotency-Key': key}
                 barrier.wait(timeout=10)
                 response = client.post(f'/api/v1/projects/{pid}/plans', headers=headers, json=body)
                 return response.status_code, response.json()

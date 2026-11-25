@@ -25,7 +25,7 @@ NS = 'ppt-service'
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    for name in ('NAMESPACE', 'PPT_SITE_IMAGE', 'PPT_AUTH_CONFIG', 'PPT_CLIENT_ID', 'PPT_OWNER_CONFIG'):
+    for name in ('NAMESPACE', 'PPT_SITE_IMAGE', 'PPT_AUTH_CONFIG', 'PPT_CLIENT_ID'):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -180,7 +180,7 @@ def test_secret_owner_preflight_refuses_takeover(owner):
 def test_secret_owner_matching_current_eso_uid_is_allowed():
     name = 'ppt-database-migrator'
     runner = Runner([{'ownerReferences': [{'kind': 'ExternalSecret', 'name': name, 'uid': 'expected'}]},
-                     {'metadata': {'uid': 'expected'}}, '', ''])
+                     {'metadata': {'uid': 'expected'}}, '', '', ''])
     deploy.Deployment(runner=runner).check_secret_owners()
     assert not runner.replies
 
@@ -197,6 +197,9 @@ def eso_status(refresh, ready=True):
         'ppt-database-migrator': ('secret/ppt-service/database-migrator', 'DATABASE_URL'),
         'ppt-database-runtime': ('secret/ppt-service/database-runtime', 'DATABASE_URL'),
         'ppt-oidc': ('secret/ppt-service/oidc', 'CLIENT_SECRET', 'COOKIE_SECRET'),
+    }),
+    (('service-auth-credentials',), {
+        'service-auth-credentials': ('secret/service-auth/services/ppt-service', 'credentials.json'),
     }),
 ])
 def test_secret_wait_failure_explains_required_vault_inputs_without_exposing_stderr(names, required, capsys):
@@ -290,14 +293,19 @@ def test_secret_refresh_timeout_rejects_stale_or_unready_status(monkeypatch,late
         instance.wait_secrets('ppt-oidc')
 
 
-def test_deploy_requires_three_secrets_before_shared_database_initialization():
+def test_deploy_synchronizes_secrets_before_database_initialization():
     instance = Scenario()
     instance.deploy(image=IMAGE)
-    assert deploy.SECRET_NAMES == ('ppt-database-migrator', 'ppt-database-runtime', 'ppt-oidc')
+    assert deploy.SECRET_NAMES == ('ppt-database-migrator', 'ppt-database-runtime', 'ppt-oidc', 'service-auth-credentials')
     waits = [event for event in instance.events if event[0] == 'wait-secrets']
     assert waits == [('wait-secrets', deploy.SECRET_NAMES)]
     wait_index = instance.events.index(waits[0])
     assert wait_index < instance.events.index(('initialize-database',))
+    machine_secrets = [
+        document for document in instance.applied
+        if document['kind'] == 'ExternalSecret' and document['metadata']['name'] == 'service-auth-credentials'
+    ]
+    assert [doc['metadata']['namespace'] for doc in machine_secrets] == [NS]
     assert any(document['kind'] == 'Deployment' and document['metadata']['name'] == 'ppt-site'
                for document in instance.applied)
     assert not any(document['kind'] == 'StatefulSet' or document['metadata'].get('namespace') == 'data'
@@ -323,15 +331,6 @@ def test_deploy_does_not_create_or_update_retired_owner_list():
     instance = Scenario()
     instance.deploy(image=IMAGE)
     assert not any(d['metadata']['name'] == 'ppt-owner' for d in instance.applied)
-
-
-def test_legacy_owner_override_is_rejected_before_cluster_changes(monkeypatch):
-    instance = Scenario()
-    monkeypatch.setenv('PPT_OWNER_CONFIG', '/synthetic/private-owner.yaml')
-    with pytest.raises(deploy.DeployError, match='PPT_OWNER_CONFIG is obsolete'):
-        instance.deploy(image=IMAGE)
-    assert instance.events == []
-    assert not instance.runner.calls
 
 
 @pytest.mark.parametrize('revision', [0, 1, 2, 3])
@@ -931,28 +930,6 @@ def test_invalid_client_renderer_diagnostic_names_input_without_printing_value(m
     assert 'Traceback' not in captured.err
 
 
-@pytest.mark.parametrize('failure', ['unreadable', 'yaml', 'shape'])
-def test_owner_input_diagnostic_names_override_without_echoing_private_path_or_emails(monkeypatch, tmp_path, capsys, failure):
-    marker = 'synthetic-private-owner-input-do-not-print'
-    path = tmp_path / (marker + '.yaml')
-    if failure == 'yaml':
-        path.write_text('emails: ["' + marker + '@example.invalid', encoding='utf-8')
-    elif failure == 'shape':
-        path.write_text(yaml.safe_dump([marker + '@example.invalid']), encoding='utf-8')
-    instance = Scenario()
-    monkeypatch.setattr(deploy, 'Deployment', lambda: instance)
-    monkeypatch.setenv('PPT_SITE_IMAGE', IMAGE)
-    monkeypatch.setenv('PPT_OWNER_CONFIG', str(path))
-    assert deploy.main(['--skip-build']) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ''
-    assert 'ERROR: PPT_OWNER_CONFIG' in captured.err
-    assert 'is obsolete' in captured.err
-    assert marker not in captured.err and str(path) not in captured.err
-    assert '@example.invalid' not in captured.err and 'Traceback' not in captured.err
-    assert instance.events == []
-
-
 @pytest.mark.parametrize('failure', ['missing', 'permission', 'encoding'])
 def test_default_image_receipt_diagnostic_names_file_without_printing_exception(monkeypatch, tmp_path, capsys, failure):
     marker = 'synthetic-private-image-input-do-not-print'
@@ -1009,18 +986,19 @@ def test_dry_run_never_instantiates_command_runner(monkeypatch):
     assert deploy.main(['--dry-run'])==0
 
 
-@pytest.mark.parametrize('change', ['cookie','bypass-route','upstream','cookie-domain','access-token','jwks','extra-env',
+@pytest.mark.parametrize('change', ['cookie','bypass-route','upstream','cookie-domain','access-token','jwks','extra-env','identity','request-headers',
                                   'email-domain', 'email-file', 'invitation-env'])
 def test_auth_config_rejects_relaxed_security_fields(change):
     documents=deploy.load_documents(deploy.REPOSITORY/'oauth/k8s/ppt-proxy-configmap.yaml')
     by_name={doc['metadata']['name']:doc for doc in documents}
-    by_name['ppt-auth']['data']['OIDC_AUDIENCE']='synthetic-dedicated-client'
-    proxy=by_name['ppt-oidc']['data']['oauth2-proxy.cfg'].replace('REQUIRED_DEDICATED_PPT_CLIENT_ID','synthetic-dedicated-client')
+    proxy=by_name['ppt-oidc']['data']['oauth2-proxy.cfg']
     if change=='cookie':proxy=proxy.replace('cookie_secure = true','cookie_secure = false')
     elif change=='bypass-route':proxy+='\nskip_auth_routes = [".*"]\n'
     elif change=='upstream':proxy=proxy.replace('http://127.0.0.1:8000/','https://external.example.invalid/')
     elif change=='cookie-domain':proxy+='\ncookie_domains = [".example.invalid"]\n'
     elif change=='access-token':proxy=proxy.replace('pass_access_token = false','pass_access_token = true')
+    elif change=='identity':proxy=proxy.replace('prefer_email_to_user = false', 'prefer_email_to_user = true')
+    elif change=='request-headers':proxy=proxy.replace('skip_auth_strip_headers = true', 'skip_auth_strip_headers = false')
     elif change=='jwks':by_name['ppt-auth']['data']['OIDC_JWKS_URL']='https://external.example.invalid/jwks'
     elif change=='extra-env':by_name['ppt-auth']['data']['PPT_LOCAL_TEST_ONLY']='1'
     elif change=='email-domain':proxy=proxy.replace('email_domains = ["*"]', 'email_domains = ["example.invalid"]')

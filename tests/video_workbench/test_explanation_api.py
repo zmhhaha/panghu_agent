@@ -63,7 +63,7 @@ def env(tmp_path):
     app = create_app(db_path=tmp_path / 'db', local_mode=True, background=False,
                      explanation_gateway=gateway, explanation_enabled=True,
                      trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         p = client.post('/api/projects', json=dict(title='任务流转', style='蓝色图解',
             script='队列把任务排好。工作节点依次处理任务。')).json()
@@ -182,7 +182,7 @@ def test_disabled_or_unsigned_requests_never_admit_work(tmp_path):
     app = create_app(db_path=tmp_path / 'db', local_mode=True, background=False,
                      explanation_gateway=FakeExplanationGateway(), explanation_enabled=False,
                      trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         session = client.get('/api/session').json()
         assert session['explanation_configured'] is False
         route = '/api/projects/nonexistent/explanation'
@@ -214,7 +214,7 @@ def test_explanation_candidate_and_cancel_are_owner_scoped(tmp_path):
     gateway = FakeExplanationGateway()
     app = create_app(db_path=tmp_path / 'db', background=False,
                      explanation_gateway=gateway, explanation_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         p = client.post('/api/projects', json={'title': '标题', 'script': '队列把任务排好。'}).json()

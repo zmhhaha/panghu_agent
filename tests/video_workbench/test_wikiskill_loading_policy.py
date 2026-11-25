@@ -187,7 +187,7 @@ def test_http_boolean_and_conflict_rejection_do_not_create_hidden_work(tmp_path)
     gateway = Gateway()
     app = create_app(db_path=tmp_path / 'http.db', local_mode=True, background=False,
         joint_plan_gateway=gateway, joint_plan_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='Knowledge policy', script='A clear explanation.')).json()
         url = f'/api/projects/{project["id"]}/joint-plan'

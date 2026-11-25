@@ -160,7 +160,7 @@ def fixture_state(directory, runtime):
     path = directory / 'fixture-only.sqlite'
     with isolated_environment():
         app = app_for(path, runtime)
-        with TestClient(app) as client:
+        with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
             login(client)
             p = checked(client.post('/api/projects', json=dict(title='FIXTURE ONLY - v4 delivery',
                 script='isolated integration fixture', style='fixture', production_mode='static')))
@@ -412,7 +412,7 @@ def test_fixture_delivery_api_freezes_mixed_v4_and_human_gate_remains_explicit(t
     assert all(s['timing']['leading_seconds'] == .25 and s['timing']['trailing_seconds'] == .25 for s in snapshot['scenes'])
     with isolated_environment():
         app = app_for(root / 'fixture-only.sqlite', RUNTIME)
-        with TestClient(app) as client:
+        with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
             login(client)
             replace_current_adoptions(app, client, snapshot)
             assert stored_snapshot(app, manifest['render_id']) == snapshot
@@ -447,7 +447,7 @@ def test_real_encoded_creative_delivery_replays_frozen_history_and_original_pcm(
     endpoint = f'/api/projects/{fixture["project_id"]}/motion-renders'
     with isolated_environment():
         app = app_for(path, fixture['runtime'], composer)
-        with TestClient(app) as client:
+        with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
             login(client)
             replay = checked(client.post(endpoint, json=fixture['request'], headers={'Idempotency-Key': 'fixture-delivery'}), 202)
             assert replay['id'] == fixture['render_id'] and composer.calls == []
@@ -473,7 +473,7 @@ def test_real_encoded_creative_delivery_replays_frozen_history_and_original_pcm(
             assert checked(client.post(endpoint, json=fixture['request'], headers={'Idempotency-Key': 'fixture-delivery'}), 202)['id'] == fixture['render_id']
             assert composer.calls == [fixture['render_id']]
         restarted = app_for(path, fixture['runtime'], NeverRender())
-        with TestClient(restarted) as client:
+        with TestClient(restarted, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
             login(client)
             assert client.get(video_url).content == raw
             assert checked(client.post(endpoint, json=fixture['request'], headers={'Idempotency-Key': 'fixture-delivery'}), 202)['id'] == fixture['render_id']

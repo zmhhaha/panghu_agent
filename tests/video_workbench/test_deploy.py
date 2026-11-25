@@ -122,6 +122,12 @@ def test_sqlite_is_single_coordinator_with_durable_writable_data(settings):
     assert pvc['storageClassName'] == 'ceph-rbd'
     env = {item['name']: item['value'] for item in container['env']}
     assert env['VIDEO_WORKBENCH_DB'] == '/data/workbench.db'
+    assert env['SERVICE_AUTH_ISSUER'] == 'https://auth.panghuer.top'
+    assert env['SERVICE_AUTH_TOKENS_FILE'] == '/etc/service-auth/credentials.json'
+    assert {'name': 'service-auth', 'mountPath': '/etc/service-auth', 'readOnly': True} in container['volumeMounts']
+    auth = next(volume['secret'] for volume in pod['volumes'] if volume['name'] == 'service-auth')
+    assert auth == {'secretName': 'service-auth-credentials', 'defaultMode': 0o440,
+                    'items': [{'key': 'credentials.json', 'path': 'credentials.json'}]}
     assert {'name': 'data', 'mountPath': '/data'} in container['volumeMounts']
 
 
@@ -144,10 +150,14 @@ def test_network_peers_require_both_namespace_and_pod_and_no_public_egress(setti
     policy = resource(document, 'NetworkPolicy')['spec']
     assert set(policy['policyTypes']) == {'Ingress', 'Egress'}
     ingress, = policy['ingress']
-    proxy, = ingress['from']
+    proxy, dispatcher = ingress['from']
     assert proxy == {
         'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'identity'}},
         'podSelector': {'matchLabels': {'app': 'studio-proxy', 'role': 'authenticated'}},
+    }
+    assert dispatcher == {
+        'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'oauth'}},
+        'podSelector': {'matchLabels': {'app': 'service-auth-ingress'}},
     }
     assert ingress['ports'] == [{'protocol': 'TCP', 'port': 8089}]
     dns, agent = policy['egress']

@@ -425,7 +425,7 @@ def test_existing_production_http_route_dispatches_and_serves_new_scene_video(sc
         production_runs_enabled=True,joint_plan_enabled=True,scene_space_adapter=env.adapter,
         trusted_hosts={'testserver'})
     project=app.state.store.project(OWNER,env.project['id'])
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['x-forwarded-user']=OWNER
         session=client.get('/api/session').json()
         assert session['scene_space_production'] is True
