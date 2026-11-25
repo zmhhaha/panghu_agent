@@ -421,6 +421,15 @@ def test_authentication_and_host_required(tmp_path):
         assert client.get('/api/session').status_code == 401
         assert client.get('/api/session', headers={'Host': 'evil.test'}).status_code == 400
 
+    local = create_app(db_path=tmp_path / 'loopback.db', background=False, local_mode=True)
+    with TestClient(local, base_url='http://127.0.0.1') as client:
+        session = client.get('/api/v1/session')
+        assert session.status_code == 200 and session.json()['user_id'] == 'local-developer'
+        created = client.post('/api/v1/projects', json={'title': 'Local project', 'script': 'Fixture'},
+                              headers={'Origin': 'http://127.0.0.1', 'X-CSRF-Token': session.json()['csrf_token']})
+        assert created.status_code == 200
+        assert client.get('/api/v1/projects?deleted=true').json() == {'projects': []}
+
 
 def test_machine_projects_use_the_stable_owner_without_browser_csrf(tmp_path, monkeypatch):
     credentials = tmp_path / 'credentials.json'

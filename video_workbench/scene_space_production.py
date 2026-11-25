@@ -281,7 +281,7 @@ class SceneSpaceProductionAdapter:
             plan_sha256=row['plan_sha256'],source_sha256=row['source_sha256'],
             render_id=row['render_id'],error=row['error'],
             previews=[dict(frame=p['frame'],render_id=p['render_id'],status=p['status'],
-                url='/api/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
+                url='/api/v1/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
                     if p['render_id'] and p['status']=='completed' else None) for p in row['previews']],
             visual_review=deepcopy(row['review']['result']['review']) if row.get('review') and row['review'].get('result') else None,
             visual_evidence_scope='sampled_static_previews_only')

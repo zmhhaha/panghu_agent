@@ -116,7 +116,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     calls.push(path);
     if (options.method !== 'GET') {
       mutationCalls.push({ path, method: options.method });
-      if (path === '/api/projects' && options.method === 'POST') {
+      if (path === '/api/v1/projects' && options.method === 'POST') {
         assert.equal(allowProjectCreate, true);
         const body = JSON.parse(options.body), created = project('newly-created');
         Object.assign(created, body, { scenes: [] });
@@ -124,7 +124,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         if (listedProjects !== all) listedProjects.push(created);
         return { ok: true, status: 201, json: async () => structuredClone(created) };
       }
-      const managedProject = all.find(p => path === `/api/projects/${p.id}/trash` || path === `/api/projects/${p.id}/restore`);
+      const managedProject = all.find(p => path === `/api/v1/projects/${p.id}/trash` || path === `/api/v1/projects/${p.id}/restore`);
       if (managedProject && ['removable', 'newly-created'].includes(managedProject.id)) {
         lifecycleWrites.push({ path, body: JSON.parse(options.body) });
         assert.equal(JSON.parse(options.body).expected_revision, managedProject.revision);
@@ -135,18 +135,18 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
           deleted_at: deletedProjects.has(managedProject.id) ? 123 : null,
         } }) };
       }
-      if (path === '/api/projects/unmade/storyboard') {
+      if (path === '/api/v1/projects/unmade/storyboard') {
         storyboardWrites.push(JSON.parse(options.body)); unmade.revision++;
         return { ok: false, status: 409, json: async () => ({ detail: { code: 'revision_conflict' } }) };
       }
-      if (allowSceneSave && path === '/api/scenes/audition-scene' && options.method === 'PATCH') {
+      if (allowSceneSave && path === '/api/v1/scenes/audition-scene' && options.method === 'PATCH') {
         const body = JSON.parse(options.body);
         sceneWrites.push(body);
         const { expected_revision, base_fields, ...fields } = body;
         Object.assign(auditionScene, fields); audition.revision++;
         return { ok: true, status: 200, json: async () => structuredClone(audition) };
       }
-      if (allowVoiceSave && path === '/api/projects/audition/speech' && options.method === 'PATCH') {
+      if (allowVoiceSave && path === '/api/v1/projects/audition/speech' && options.method === 'PATCH') {
         const body = JSON.parse(options.body);
         assert.equal(body.expected_revision, audition.revision);
         assert.equal(body.voice, 'other-voice');
@@ -159,7 +159,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       }
       assert.equal(allowProjectDraft, true, `Bootstrap and switching must never submit: ${path}`);
       assert.equal(options.method, 'POST');
-      assert.equal(path, '/api/projects/audition/motion-renders');
+      assert.equal(path, '/api/v1/projects/audition/motion-renders');
       writes.push({ path, body: JSON.parse(options.body) });
       if (draftFailure === 'timing-review') {
         assert.equal(writes.at(-1).body.purpose, 'delivery');
@@ -176,14 +176,14 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       return { ok: true, status: 202, json: async () => ({ id: 'whole-project-draft', purpose: 'draft', status: 'queued' }) };
     }
     let result;
-    if (path === '/api/session') result = settings;
-    else if (path === '/api/projects') result = { projects: listedProjects.filter(p => !deletedProjects.has(p.id))
+    if (path === '/api/v1/session') result = settings;
+    else if (path === '/api/v1/projects') result = { projects: listedProjects.filter(p => !deletedProjects.has(p.id))
       .map(p => ({ id: p.id, title: p.title, revision: p.revision, scene_count: p.scenes.length })) };
-    else if (path === '/api/projects?deleted=true') result = { projects: listedProjects.filter(p => deletedProjects.has(p.id))
+    else if (path === '/api/v1/projects?deleted=true') result = { projects: listedProjects.filter(p => deletedProjects.has(p.id))
       .map(p => ({ id: p.id, title: p.title, revision: p.revision, scene_count: p.scenes.length, deleted_at: 123 })) };
-    else if (path === '/api/batches/batch-op') result = batch;
-    else if (path === '/api/motion-versions/audition-motion') result = auditionVersion;
-    else if (path === '/api/motion-versions/audition-motion/timing?audio_version_id=audition-audio') result = {
+    else if (path === '/api/v1/batches/batch-op') result = batch;
+    else if (path === '/api/v1/motion-versions/audition-motion') result = auditionVersion;
+    else if (path === '/api/v1/motion-versions/audition-motion/timing?audio_version_id=audition-audio') result = {
       scene_id: auditionScene.id, version_id: auditionVersion.id, audio_version_id: auditionAudio.id,
       project_revision: audition.revision, beats: auditionVersion.beats, audio: auditionAudio,
       alignment: { method: 'estimated', review_status: 'pending', segments: [
@@ -191,7 +191,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       alignment_sha256: 'c'.repeat(64), requires_review: true,
     };
     else {
-      const [, id, suffix] = path.match(/^\/api\/projects\/([^/]+)(?:\/(.*))?$/) ?? [];
+      const [, id, suffix] = path.match(/^\/api\/v1\/projects\/([^/]+)(?:\/(.*))?$/) ?? [];
       const p = all.find(row => row.id === id);
       assert.ok(p, `Unexpected application request ${path}`);
       if (!suffix) result = p;
@@ -332,9 +332,9 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     assert.equal($('preview-batch').disabled, false);
     await $('refresh-all').emit('click');
     healthy(idle.id);
-    assert.ok(calls.includes('/api/projects/batch-busy/batches'));
-    assert.ok(calls.includes('/api/projects/explanation-busy/explanation'));
-    assert.ok(calls.includes('/api/projects/joint-busy/joint-plan'));
+    assert.ok(calls.includes('/api/v1/projects/batch-busy/batches'));
+    assert.ok(calls.includes('/api/v1/projects/explanation-busy/explanation'));
+    assert.ok(calls.includes('/api/v1/projects/joint-busy/joint-plan'));
     const mediaIds = [...html.matchAll(/<(?:audio|video)\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
     const pauseAll = () => mediaIds.forEach(id => $(id).pause());
     await t.test('candidate narration and timing audition stop each other when native controls start playback', async () => {
@@ -414,7 +414,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('preview-batch-project').emit('click');
       await nextTurn();
       allowProjectDraft = false;
-      assert.deepEqual(writes, [{ path: '/api/projects/audition/motion-renders',
+      assert.deepEqual(writes, [{ path: '/api/v1/projects/audition/motion-renders',
         body: { expected_revision: 1, purpose: 'draft', subtitles: false, end_hold_seconds: 4 } }]);
       assert.equal($('global-error').hidden, true, $('error-text').textContent);
       assert.match($('success-message').textContent, /整片草稿制作已开始/);
@@ -446,7 +446,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       auditionScene.audio_operation = completed; audition.revision++;
       await $('refresh-all').emit('click');
       assert.equal($('audio-version-select').value, auditionAudio.id, 'Completion preserves the historical audition');
-      assert.equal(audio.src, '/api/audio-versions/audition-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/audition-audio/audio');
       assert.equal(audio.paused, false); assert.equal(audio.currentTime, 1.25);
       assert.equal(button.hidden, false); assert.equal(button.disabled, false);
       assert.equal(button.textContent, '试听本次配音 A2 · 另一音色');
@@ -455,7 +455,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('motion-timing-audio').play();
       await button.emit('click');
       assert.equal($('audio-version-select').value, changed.id);
-      assert.equal(audio.src, '/api/audio-versions/changed-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/changed-audio/audio');
       assert.equal(audio.paused, false); assert.equal(audio.currentTime, 0);
       assert.equal($('motion-timing-audio').paused, true, 'The existing media mutex handles explicit audition');
       assert.equal(button.hidden, true);
@@ -509,7 +509,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('refresh-all').emit('click');
       assert.equal(button.textContent, '试听本次配音 A3 · 上传录音', 'A later operation resolves its own exact recording without inferring a voice');
       assert.match($('audio-status-text').textContent, /^上传配音/);
-      await button.emit('click'); assert.equal(audio.src, '/api/audio-versions/unrelated-newer-audio/audio');
+      await button.emit('click'); assert.equal(audio.src, '/api/v1/audio-versions/unrelated-newer-audio/audio');
       assert.equal(auditionScene.head_audio_version_id, auditionAudio.id);
       $('audio-version-select').value = auditionAudio.id; await $('audio-version-select').emit('change');
       auditionScene.audio_operation = completed; audition.revision++;
@@ -517,14 +517,14 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       const play = audio.play;
       audio.play = async () => { throw new Error('Offline autoplay rejection'); };
       await button.emit('click'); audio.play = play;
-      assert.equal(audio.src, '/api/audio-versions/changed-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/changed-audio/audio');
       assert.match($('success-message').textContent, /已切换到配音 A2.*点击播放/);
       assert.equal($('global-error').hidden, true);
       $('audio-version-select').value = auditionAudio.id; await $('audio-version-select').emit('change');
       const secondSceneButton = $('scene-list').children.find(row => row.dataset.sceneId === secondDraftScene.id);
       await secondSceneButton.emit('click'); await nextTurn();
       assert.equal(button.hidden, true); assert.equal(audio.paused, true);
-      assert.equal(audio.src, '/api/audio-versions/audition-second-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/audition-second-audio/audio');
       assert.equal($('project-speech-voice').value, 'test-voice', 'Scene switches preserve the unsaved project voice');
       const firstSceneButton = $('scene-list').children.find(row => row.dataset.sceneId === auditionScene.id);
       await firstSceneButton.emit('click'); await nextTurn();
@@ -564,8 +564,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('preview-batch-project').emit('click'); await nextTurn();
       assert.equal(writes.length, before + 1);
       assert.equal(writes.at(-1).body.expected_revision, previousRevision);
-      assert.ok(calls.slice(beforeReads).includes('/api/projects/audition'));
-      assert.ok(calls.slice(beforeReads).includes('/api/projects/audition/renders'));
+      assert.ok(calls.slice(beforeReads).includes('/api/v1/projects/audition'));
+      assert.ok(calls.slice(beforeReads).includes('/api/v1/projects/audition/renders'));
       assert.equal($('global-error').hidden, false);
       assert.match($('error-text').textContent, /已有更新.*所选范围会保留/);
       assert.equal($('delivery-panel').open, true);
@@ -604,7 +604,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('reload-delivery').emit('click'); await $('refresh-all').emit('click'); await nextTurn();
       assert.equal($('delivery-error-text').textContent, message, 'Read-only reconciliation keeps the actionable review message');
       assert.deepEqual(mutationCalls.slice(beforeMutations), [
-        { path: '/api/projects/audition/motion-renders', method: 'POST' },
+        { path: '/api/v1/projects/audition/motion-renders', method: 'POST' },
       ], 'A rejected delivery neither retries the export nor submits timing verification');
       assert.equal($('confirm-motion-timing').checked, false);
       assert.match($('motion-timing-status').textContent, /尚未人工核对/);
@@ -632,7 +632,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         diagnostic: { scene_index: 0, motion_context: { target: 'one', kind: 'move', ordinal: 0, beat_id: 'first' } } }]);
       const before = calls.length;
       await clickProject(audition.id);
-      assert.ok(calls.slice(before).includes('/api/motion-versions/audition-motion'));
+      assert.ok(calls.slice(before).includes('/api/v1/motion-versions/audition-motion'));
       assert.match($('render-history').textContent, /第一步（one）.*移动/);
       const walk = row => [row, ...row.children.flatMap(walk)];
       const locate = walk($('render-history')).find(row => row.tagName === 'button' && row.textContent === '查看问题图元与动作');
@@ -671,7 +671,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         for (const suffix of ['', '/renders', '/motion', '/explanation', '/joint-plan', '/batches', '/continuity']) {
           // Continuity is feature-gated in this fixture; the enabled panels must all catch up.
           if (suffix === '/continuity') continue;
-          assert.equal(resumed.filter(path => path === `/api/projects/batch-busy${suffix}`).length, 1, suffix);
+          assert.equal(resumed.filter(path => path === `/api/v1/projects/batch-busy${suffix}`).length, 1, suffix);
         }
         assert.match($('batch-status').textContent, /已完成/);
         assert.match($('render-history').textContent, /已完成/);
@@ -716,7 +716,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       current.items[1].candidate_current=true;
       await $('refresh-all').emit('click');
       $('production-run-select').value=old.id;await $('production-run-select').emit('change');
-      assert.equal($('production-run-video').src,'/api/renders/older-render/video');
+      assert.equal($('production-run-video').src,'/api/v1/renders/older-render/video');
       assert.match($('production-run-review-note').textContent,/项目内容已变化/);
       assert.match($('project-meta').textContent,/整片草稿实际 24.5 秒/,'Reviewing history does not replace current project duration');
       assert.ok($('scene-list').children.every(card=>/草稿画面就绪/.test(card.textContent)));
@@ -781,8 +781,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.equal($('project-title').textContent, removable.title);
       assert.ok($('project-list').children.some(row => row.dataset.projectId === removable.id));
       assert.deepEqual(mutationCalls.slice(previousMutations), [
-        { path: '/api/projects/removable/trash', method: 'POST' },
-        { path: '/api/projects/removable/restore', method: 'POST' },
+        { path: '/api/v1/projects/removable/trash', method: 'POST' },
+        { path: '/api/v1/projects/removable/restore', method: 'POST' },
       ], 'Deletion and restore do not generate or adopt media');
     });
     await t.test('newly created empty projects release the creation lock before the first delete or planning action', async () => {
@@ -802,8 +802,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('delete-project').emit('click'); await $('confirm-delete-project').emit('click');
       assert.ok(!$('project-list').children.some(row => row.dataset.projectId === 'newly-created'));
       assert.deepEqual(mutationCalls.slice(previousMutations), [
-        { path: '/api/projects', method: 'POST' },
-        { path: '/api/projects/newly-created/trash', method: 'POST' },
+        { path: '/api/v1/projects', method: 'POST' },
+        { path: '/api/v1/projects/newly-created/trash', method: 'POST' },
       ], 'Create and delete must not require a manual refresh or trigger paid production');
     });
     for (const [id, timer] of timers) if (timer.duration === 5000) {

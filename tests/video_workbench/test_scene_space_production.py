@@ -442,10 +442,18 @@ def test_existing_production_http_route_dispatches_and_serves_new_scene_video(sc
         render=complete['draft_render_id']
         assert client.get('/api/renders/'+render+'/video').content==env.renderer.raw
         preview=complete['scene_space']['previews'][0]['url']
-        response=client.get(preview)
+        assert preview.startswith('/api/v1/production-runs/'+identity+'/scene-previews/')
+        internal_preview=preview.replace('/api/v1/', '/api/', 1)
+        response=client.get(internal_preview)
         assert response.status_code==200 and response.headers['content-type']=='image/png'
+        with app.state.store.transaction() as db:
+            saved=db.execute('SELECT document FROM production_runs WHERE id=?',(identity,)).fetchone()
+            document=json.loads(saved['document'])
+            document['scene_space']['previews'][0]['url']=internal_preview
+            db.execute('UPDATE production_runs SET document=? WHERE id=?',(json.dumps(document),identity))
+        assert client.get('/api/production-runs/'+identity).json()['scene_space']['previews'][0]['url']==preview
         rows=client.get('/api/projects/'+project['id']+'/renders').json()['renders']
         assert any(row['id']==render and row['status']=='completed' for row in rows)
         client.headers['x-forwarded-user']='another-owner'
         assert client.get('/api/renders/'+render+'/video').status_code==404
-        assert client.get(preview).status_code==404
+        assert client.get(internal_preview).status_code==404

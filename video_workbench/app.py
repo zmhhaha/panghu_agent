@@ -888,6 +888,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             host = request.headers['host'].split(']')[0] + ']'
         if host not in app.state.trusted_hosts:
             return JSONResponse({'detail': {'code': 'invalid_host', 'message': '访问域名未配置。'}}, status_code=400)
+        # The public proxy maps this prefix in production. Local development
+        # serves the same browser assets directly on the loopback listener.
+        if local_mode and request.scope['path'].startswith('/api/v1/'):
+            request.scope['path'] = '/api/' + request.scope['path'][len('/api/v1/'):]
+            raw_path = request.scope.get('raw_path')
+            if raw_path and raw_path.startswith(b'/api/v1/'):
+                request.scope['raw_path'] = b'/api/' + raw_path[len(b'/api/v1/'):]
         response = await call_next(request)
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
