@@ -36,4 +36,4 @@ RUN python -m pip check \
     && chmod -R a+rX /opt/ppt-service
 USER 10000:10000
 EXPOSE 8000
-ENTRYPOINT ["/usr/local/bin/python", "-m", "uvicorn", "ppt_service.server.site:create_site", "--factory", "--host", "127.0.0.1", "--port", "8000", "--no-proxy-headers"]
+ENTRYPOINT ["/usr/local/bin/python", "-m", "uvicorn", "ppt_service.server.site:create_site", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

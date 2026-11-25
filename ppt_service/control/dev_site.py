@@ -1,7 +1,7 @@
 """Loopback-published development site; never a production authentication entrypoint.
 
 This harness supplies a fixed local test identity through FastAPI's test override.
-The production app's JWT/proxy checks are unchanged. No model execution is enabled.
+The production site uses proxy and machine identities. Development execution is disabled.
 """
 from __future__ import annotations
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import Request, HTTPException
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
+from service_auth import Principal
 from ppt_service.server.app import create_app
 from ppt_service.server.auth import Settings, Identity, authenticate
 from ppt_service.server.migrate import migrate
@@ -32,7 +33,9 @@ def create_development_site():
             origin = request.headers.get('origin')
             if origin is not None and origin not in origins:
                 raise HTTPException(403, detail={'code':'origin_rejected'})
-        return Identity('urn:ppt:development', 'local-development-owner')
+        owner = Identity('urn:ppt:development', 'local-development-owner')
+        request.state.service_principal = Principal(owner.sub, owner.issuer, 'local')
+        return owner
 
     api.dependency_overrides[authenticate] = local_test_identity
     static = StaticFiles(directory=str(dist), follow_symlink=False)

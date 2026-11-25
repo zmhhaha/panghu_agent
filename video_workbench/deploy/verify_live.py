@@ -30,6 +30,7 @@ import httpx
 
 from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from service_auth import CSRF_COOKIE, CSRF_TOKEN
 from video_workbench.agent import VideoAgentGateway
 
 
@@ -243,6 +244,7 @@ class Runner:
         self.token = read_token(settings.agent_token_file)
         self.secrets = [self.token.encode(), json.dumps(self.token, ensure_ascii=False)[1:-1].encode()]
         self.csrf = None
+        self.csrf_cookie = None
         self.http = httpx.Client(base_url=origin(settings.workbench_url), timeout=10,
             follow_redirects=False, trust_env=False, transport=workbench_transport,
             headers={'Host': settings.host, 'Origin': origin(settings.origin),
@@ -324,6 +326,9 @@ class Runner:
         headers = {}
         if method != 'GET':
             headers['X-CSRF-Token'] = self.csrf or ''
+            if self.csrf_cookie:
+                # An authenticated operator tunnel may use an HTTP loopback endpoint.
+                headers['Cookie'] = f'{CSRF_COOKIE}={self.csrf_cookie}'
         if idem:
             headers['Idempotency-Key'] = idem
         mutation = method != 'GET'
@@ -385,10 +390,14 @@ class Runner:
             session = self.request('GET', '/api/session')
             require(session.get('user_id') == self.settings.owner and session.get('agent_configured') is True,
                     'workbench_session_invalid')
-            require(type(session.get('csrf_token')) is str and re.fullmatch(r'[a-f0-9]{64}', session['csrf_token']),
+            token = session.get('csrf_token')
+            self.csrf_cookie = self.http.cookies.get(CSRF_COOKIE)
+            binding, _, cookie_token = (self.csrf_cookie or '').partition('.')
+            require(type(token) is str and CSRF_TOKEN.fullmatch(token)
+                    and re.fullmatch(r'[a-f0-9]{64}', binding) and cookie_token == token,
                     'workbench_session_invalid')
-            self.csrf = session['csrf_token']
-            self.secrets.append(self.csrf.encode())
+            self.csrf = token
+            self.secrets.append(token.encode())
             capabilities = self.agent.capabilities()
             require(capabilities.get('api_version') == '1' and type(capabilities.get('profiles')) is list,
                     'agent_capabilities_invalid')

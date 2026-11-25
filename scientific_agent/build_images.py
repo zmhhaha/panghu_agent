@@ -24,7 +24,7 @@ def build_context(target, destination):
     files = {DOCKERFILES[target]}
     if target == 'ui':
         files |= {'scientific_agent/__init__.py', 'scientific_agent/workbench_server.py',
-                  'scientific_agent/requirements-api.lock'}
+                  'scientific_agent/requirements-api.lock', 'service_auth/__init__.py'}
         files |= {'scientific_agent/web/' + name for name in UI_FILES}
         for source in (ROOT / 'scientific_agent/web/src').rglob('*'):
             relative = source.relative_to(ROOT)

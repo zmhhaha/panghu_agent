@@ -155,23 +155,25 @@ def test_agent_api_normalization_requires_reported_currency_status_and_safe_coun
 
 
 def test_profile_and_job_expose_independent_usage_and_typed_quota_counts(accounting):
-    app = create_app(Settings('sqlite://', str(accounting.root)), accounting.engine)
-    who = [accounting.owner]
-    app.dependency_overrides[authenticate] = lambda: who[0]
+    owner = accounting.owner
+    settings = Settings('sqlite://', str(accounting.root), auth_issuer=owner.issuer,
+                        trusted_proxy_cidrs=('127.0.0.1/32',))
+    app = create_app(settings, accounting.engine)
+    auth = {'X-Forwarded-User': owner.sub}
     with accounting.sessions.begin() as session:
-        session.add(UserQuota(issuer=who[0].issuer, subject=who[0].sub, enabled=True,
+        session.add(UserQuota(issuer=owner.issuer, subject=owner.sub, enabled=True,
             period='operator-defined', generation_limit=8, generation_count=3,
             revision_limit=5, revision_count=2))
         record(session, accounting.job_id, 'profile', incoming=7)
-    client = TestClient(app)
-    profile = client.get('/api/v1/me').json()
+    client = TestClient(app, base_url='https://ppt.test', client=('127.0.0.1', 12345))
+    profile = client.get('/api/v1/me', headers=auth).json()
     assert profile['usage']['scope'] == 'account' and profile['usage']['input_tokens'] == 7
     assert profile['quota']['generation_count'] == 3 and profile['quota']['generation_remaining'] == 5
     assert profile['quota']['revision_count'] == 2 and profile['quota']['revision_remaining'] == 3
-    assert client.get('/api/v1/jobs/' + accounting.job_id).json()['usage']['scope'] == 'task'
-    who[0] = Identity(who[0].issuer, 'other')
-    assert client.get('/api/v1/jobs/' + accounting.job_id).status_code == 404
-    assert client.get('/api/v1/me').json()['usage']['input_tokens'] is None
+    assert client.get('/api/v1/jobs/' + accounting.job_id, headers=auth).json()['usage']['scope'] == 'task'
+    other = {'X-Forwarded-User': 'other'}
+    assert client.get('/api/v1/jobs/' + accounting.job_id, headers=other).status_code == 404
+    assert client.get('/api/v1/me', headers=other).json()['usage']['input_tokens'] is None
 
 
 def test_disabled_or_incomplete_quota_never_guesses_remaining():

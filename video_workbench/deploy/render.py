@@ -18,6 +18,9 @@ from typing import Mapping, Sequence
 NAME = 'video-workbench'
 PORT = 8089
 TOKEN_PATH = '/run/secrets/video-agent/token'
+AUTH_DIRECTORY = '/etc/service-auth'
+AUTH_FILENAME = 'credentials.json'
+AUTH_SECRET = 'service-auth-credentials'
 SELECTOR = {'app.kubernetes.io/name': NAME}
 DEFAULT_AGENT_LABELS = {
     'app.kubernetes.io/name': 'agent-execution-service', 'component': 'api',
@@ -236,6 +239,8 @@ def render(settings: Settings) -> dict:
                 'env': [
                     {'name': 'VIDEO_WORKBENCH_DB', 'value': '/data/workbench.db'},
                     {'name': 'VIDEO_WORKBENCH_HOSTS', 'value': ','.join(hosts)},
+                    {'name': 'SERVICE_AUTH_ISSUER', 'value': 'https://auth.panghuer.top'},
+                    {'name': 'SERVICE_AUTH_TOKENS_FILE', 'value': f'{AUTH_DIRECTORY}/{AUTH_FILENAME}'},
                     {'name': 'VIDEO_AGENT_URL', 'value': f'http://{agent_service}.{agent_namespace}.svc.cluster.local:{settings.agent_port}'},
                     {'name': 'VIDEO_AGENT_TOKEN_FILE', 'value': TOKEN_PATH},
                     {'name': 'VIDEO_AGENT_PROFILE_REVISION', 'value': settings.profile_revision},
@@ -248,13 +253,16 @@ def render(settings: Settings) -> dict:
                 'livenessProbe': probe('/healthz'), 'readinessProbe': probe('/readyz'),
                 'volumeMounts': [{'name': 'data', 'mountPath': '/data'},
                                  {'name': 'temporary', 'mountPath': '/tmp'},
-                                 {'name': 'agent-token', 'mountPath': '/run/secrets/video-agent', 'readOnly': True}],
+                                 {'name': 'agent-token', 'mountPath': '/run/secrets/video-agent', 'readOnly': True},
+                                 {'name': 'service-auth', 'mountPath': AUTH_DIRECTORY, 'readOnly': True}],
             }],
             'volumes': [
                 {'name': 'data', 'persistentVolumeClaim': {'claimName': NAME}},
                 {'name': 'temporary', 'emptyDir': {'sizeLimit': '32Mi'}},
                 {'name': 'agent-token', 'secret': {'secretName': secret, 'defaultMode': 0o440,
                                                   'items': [{'key': settings.token_secret_key, 'path': 'token'}]}},
+                {'name': 'service-auth', 'secret': {'secretName': AUTH_SECRET, 'defaultMode': 0o440,
+                                                   'items': [{'key': AUTH_FILENAME, 'path': AUTH_FILENAME}]}},
             ],
         }},
     })
@@ -270,7 +278,8 @@ def render(settings: Settings) -> dict:
     })
     policy = obj('networking.k8s.io/v1', 'NetworkPolicy', NAME, {
         'podSelector': {'matchLabels': dict(SELECTOR)}, 'policyTypes': ['Ingress', 'Egress'],
-        'ingress': [{'from': [peer(proxy_namespace, proxy_labels)],
+        'ingress': [{'from': [peer(proxy_namespace, proxy_labels),
+                              peer('oauth', {'app': 'service-auth-ingress'})],
                      'ports': [{'protocol': 'TCP', 'port': PORT}]}],
         'egress': [
             {'to': [peer('kube-system', {'k8s-app': 'kube-dns'})],

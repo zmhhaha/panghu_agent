@@ -10,6 +10,9 @@ spec:
     - name: oauth
       port: 4180
       targetPort: oauth
+    - name: api
+      port: 8000
+      targetPort: api
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -50,7 +53,7 @@ spec:
             - ppt_service.server.site:create_site
             - --factory
             - --host
-            - 127.0.0.1
+            - 0.0.0.0
             - --port
             - "8000"
             - --no-proxy-headers
@@ -59,6 +62,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          ports:
+            - name: api
+              containerPort: 8000
           envFrom:
             - configMapRef:
                 name: ppt-site
@@ -113,6 +119,9 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 5
           volumeMounts:
+            - name: service-auth-credentials
+              mountPath: /etc/service-auth
+              readOnly: true
             - name: data
               mountPath: /var/lib/ppt-service
             - name: tmp
@@ -170,6 +179,9 @@ spec:
             - name: proxy-tmp
               mountPath: /tmp
       volumes:
+        - name: service-auth-credentials
+          secret:
+            secretName: service-auth-credentials
         - name: data
           persistentVolumeClaim:
             claimName: ppt-data

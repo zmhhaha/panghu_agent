@@ -36,6 +36,10 @@ python -m video_workbench.deploy.render \
 
 ## 凭据和网络
 
+浏览器继续经 OAuth2 Proxy 登录。工作台以稳定 subject 查找原有项目，浏览器写操作要求 HTTPS 同源 Origin、会话接口返回的 CSRF 令牌以及配套的安全 Cookie。机器调用向公网工作台的 `/api/` 接口发送 `Authorization: Bearer <token>`。工作台按凭据对应的 `service:<name>` 身份读写该机器账号拥有的项目。
+
+`service-auth-credentials` Secret 的 `credentials.json` 以只读目录挂载到 `/etc/service-auth`。它保存机器凭据的校验哈希、稳定身份、允许访问的服务和有效期。统一公网入口在 `oauth` 命名空间使用 `app=service-auth-ingress`，并由 NetworkPolicy 放行到工作台的 8089 端口。
+
 默认引用已存在的业务 Secret，不输出其内容。凭据以只读目录挂载到 `/run/secrets/video-agent/token`，通过 `VIDEO_AGENT_TOKEN_FILE` 读取。Secret 文件只允许工作台 UID/GID `10001` 读取。不要把模型凭据或科研业务的 caller token 复制给工作台。
 
 如果凭据已经写入 Vault，并且集群已经安装 External Secrets，可以在原命令追加以下参数，生成该业务侧的 `ExternalSecret` 投影：

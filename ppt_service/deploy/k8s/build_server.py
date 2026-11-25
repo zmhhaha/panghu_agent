@@ -33,7 +33,7 @@ WEB_FILES = (
 )
 ENTRYPOINT = [
     '/usr/local/bin/python', '-m', 'uvicorn', 'ppt_service.server.site:create_site',
-    '--factory', '--host', '127.0.0.1', '--port', '8000', '--no-proxy-headers',
+    '--factory', '--host', '0.0.0.0', '--port', '8000', '--no-proxy-headers',
 ]
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 
@@ -54,7 +54,10 @@ def read_regular(path: Path, limit: int = 16 * 1024**2) -> bytes:
 
 
 def context_inputs(service: Path) -> dict[str, bytes]:
-    inputs = {'code/ppt_service/__init__.py': read_regular(service / '__init__.py')}
+    inputs = {
+        'code/ppt_service/__init__.py': read_regular(service / '__init__.py'),
+        'code/service_auth/__init__.py': read_regular(service.parent / 'service_auth/__init__.py'),
+    }
     for name in SERVER_FILES:
         inputs['code/ppt_service/server/' + name] = read_regular(service / 'server' / name)
     for name in WEB_FILES:

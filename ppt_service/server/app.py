@@ -1,12 +1,12 @@
 from __future__ import annotations
-import asyncio,hashlib,json,re,secrets
+import asyncio,hashlib,json
 from typing import Literal
 from fastapi import FastAPI,Depends,Request,Response,UploadFile,File,Header,HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel,Field,ConfigDict,StrictInt
 from sqlalchemy import create_engine,select,func
 from sqlalchemy.orm import sessionmaker
-import jwt
+from service_auth import issue_csrf
 from .auth import Settings,Identity,authenticate
 from .models import *
 from .repository import Repository,fail,job_dto,TERMINAL
@@ -15,7 +15,6 @@ from .middleware import BodyLimitMiddleware
 from .acceptance.contracts import SourceBinding
 from .acceptance.domain import AcceptanceError
 from .usage import quota_summary, usage_summary
-CSRF_TOKEN_RE=re.compile(r'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\Z')
 class Strict(BaseModel):model_config=ConfigDict(extra='forbid')
 class ProjectCreate(Strict):
     title:str=Field(min_length=1,max_length=200)
@@ -79,7 +78,6 @@ def create_app(settings:Settings|None=None,engine=None):
     app.state.settings=settings;app.state.engine=engine
     app.state.sessions=sessionmaker(engine,expire_on_commit=False)
     app.state.storage=Storage(settings.data_root,min_free_bytes=settings.upload_min_free_bytes)
-    app.state.jwks=jwt.PyJWKClient(settings.jwks_url,cache_keys=True,lifespan=300) if settings.jwks_url.startswith('https://') else None
     def session():
         with app.state.sessions() as s:
             with s.begin():yield s
@@ -95,9 +93,7 @@ def create_app(settings:Settings|None=None,engine=None):
     def me(request:Request,response:Response,owner=Depends(authenticate),s=Depends(session)):
         # Other tabs share this cookie but retain their own in-memory header.
         # Reading a profile must not invalidate those authenticated documents.
-        token=request.cookies.get('ppt_csrf','')
-        if not CSRF_TOKEN_RE.fullmatch(token):token=secrets.token_urlsafe(32)
-        response.set_cookie('ppt_csrf',token,secure=True,httponly=False,samesite='strict',path='/')
+        token=issue_csrf(request,response)
         q=s.get(UserQuota,(owner.issuer,owner.sub))
         return {'issuer':owner.issuer,'sub':owner.sub,'csrf_token':token,
                 'quota':quota_summary(q),'usage':usage_summary(s,owner=owner)}

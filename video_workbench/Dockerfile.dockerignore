@@ -1,6 +1,8 @@
 **
 !agent_service/
 !agent_service/**
+!service_auth/
+!service_auth/**
 !video_workbench/
 !video_workbench/**
 **/__pycache__/

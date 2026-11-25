@@ -56,6 +56,29 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: service-auth-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ppt-site
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: oauth
+          podSelector:
+            matchLabels:
+              app: service-auth-ingress
+      ports:
+        - protocol: TCP
+          port: 4180
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: site-postgres-egress
 spec:
   podSelector:

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import secrets
 import sqlite3
 import threading
 import time
@@ -40,12 +39,9 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                     idem TEXT NOT NULL, request_hash TEXT NOT NULL, document TEXT NOT NULL,
                     UNIQUE(owner, idem));
-                CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             ''')
             self._init_audio_schema(db)
             self._init_project_lifecycle_schema(db)
-            db.execute('INSERT OR IGNORE INTO metadata VALUES (?, ?)', ('csrf_secret', secrets.token_hex(32)))
-            self.csrf_secret = db.execute('SELECT value FROM metadata WHERE key=?', ('csrf_secret',)).fetchone()[0]
 
     @contextmanager
     def transaction(self):
