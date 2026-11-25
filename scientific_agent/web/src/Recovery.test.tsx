@@ -19,7 +19,7 @@ describe('research failure and manual recovery',()=>{
     expect(screen.getByText('workflow_evidence_source_mismatch')).toBeInTheDocument();
     expect(screen.getByText('business-one')).toBeInTheDocument();expect(screen.getByText('agent-one')).toBeInTheDocument();
     expect(screen.getByText('请先处理原因')).toBeInTheDocument();
-    expect(screen.getByRole('link',{name:'下载脱敏诊断'})).toHaveAttribute('href','/api/v1/research/projects/project-one/jobs/business-one/diagnostic');
+    expect(screen.getByRole('link',{name:'下载脱敏诊断'})).toHaveAttribute('href','/api/v1/projects/project-one/jobs/business-one/diagnostic');
     expect(screen.getByText(/最近进展/)).not.toHaveTextContent('尚未记录');
   });
   it('distinguishes queue time from an unstarted execution and does not echo arbitrary raw errors',()=>{
@@ -33,7 +33,7 @@ describe('research failure and manual recovery',()=>{
     p.evidence_history=[saved];p.jobs=[{id:'failed-outline',status:'failed',stage:'outline'}];vi.spyOn(api,'evidence').mockResolvedValue(saved);
     render(<EvidenceHistory project={p}/>);await userEvent.click(screen.getByRole('button',{name:/证据版本 1/}));
     await screen.findByText(/上一版的真实证据/);expect(screen.getByText(/不会直接作为新范围/)).toBeInTheDocument();
-    expect(screen.getByRole('link',{name:'下载此版 Markdown'})).toHaveAttribute('href','/api/v1/research/projects/project-one/evidence/saved-evidence/download?format=markdown');
+    expect(screen.getByRole('link',{name:'下载此版 Markdown'})).toHaveAttribute('href','/api/v1/projects/project-one/evidence/saved-evidence/download?format=markdown');
     expect(screen.queryByRole('button',{name:/采用|确认/})).not.toBeInTheDocument();
   });
   it('requires two explicit acknowledgements before importing a report, preserving provenance',async()=>{

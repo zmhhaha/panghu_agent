@@ -1,5 +1,5 @@
 import type { Project, ProjectSummary, Version } from './domain';
-const ROOT='/api/v1/research';
+const ROOT='/api/v1';
 let csrfToken:string|null=null;
 let identityRead:Promise<{user_id:string;csrf_token:string}>|null=null;
 const messages:Record<string,string>={

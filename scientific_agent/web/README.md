@@ -9,10 +9,10 @@ npm test
 ```
 
 `dist/` 由 `scientific_agent.workbench_server` 提供；生产容器构建时安装依赖并生成静态文件。
-开发时 `npm run dev`，Vite 仅将 `/api` 转发到本机 `8000` 端口。身份应通过现有 SSO/BFF 注入，
-不可把服务凭据或模型 Key 写入前端环境变量。
+开发时运行 `npm run dev`。Vite 将 `/api/v1/` 请求转发到本机 `7860` 端口的科研网关，
+由现有 SSO 提供用户身份。服务凭据和模型 Key 由服务端管理。
 
-启动读取 `/api/v1/research/me`，仅在内存保存返回的 CSRF token。写入同时发送同源凭证、
+启动读取 `/api/v1/me`，仅在内存保存返回的 CSRF token。写入同时发送同源凭证、
 `X-CSRF-Token`、`Idempotency-Key` 与已读取的项目修订。任务状态从持久项目恢复；请求超时
 不会自动重发任务 POST。
 

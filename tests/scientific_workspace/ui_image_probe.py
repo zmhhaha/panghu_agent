@@ -43,13 +43,17 @@ def main():
         scripts = re.findall(rb'src="(/assets/[^\"]+\.js)"', raw)
         assert scripts
         assets = {}
+        public_api_referenced = False
         for path in scripts:
             status, _, content = request(path.decode('ascii'))
             assert status == 200 and len(content) > 1000
+            assert b'/api/v1/research' not in content
+            assert b'/scientific-reports' not in content
+            public_api_referenced |= b'/api/v1' in content
             assets[path.decode('ascii')] = hashlib.sha256(content).hexdigest()
+        assert public_api_referenced
         assert request('/api/v1/research/projects')[0] == 401
         assert request('/scientific-reports', headers={'X-Forwarded-User': 'isolated-image-probe'})[0] == 404
-        assert all(b'/scientific-reports' not in request(path.decode('ascii'))[2] for path in scripts)
         status, headers, raw = request('/api/v1/research/me', headers={'X-Forwarded-User': 'isolated-image-probe'})
         assert status == 200 and json.loads(raw)['user_id'] == 'isolated-image-probe'
         cookie = headers['set-cookie']

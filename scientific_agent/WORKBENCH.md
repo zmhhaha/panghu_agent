@@ -31,12 +31,12 @@
 
 公开域名为 `https://scientific-agent.panghuer.top`。浏览器经 Cloudflare 和现有 OAuth2
 代理登录 Casdoor。DSH、Hermes 等调用方可用独立的 Bearer Token 访问同域
-`/api/v1/research`。科研 API 调用执行服务时使用 Vault 和 ESO 投影的独立令牌，
+`/api/v1`。科研 API 调用执行服务时使用 Vault 和 ESO 投影的独立令牌，
 模型由 Agent 服务和 llm-service 管理。
 
 工作台从项目读取证据、报告版本和导出。旧的一轮式任务及报告接口已退役，
 相关地址返回 HTTP 404。报告下载使用
-`/api/v1/research/projects/{project_id}/versions/{version_id}/download`。
+`/api/v1/projects/{project_id}/versions/{version_id}/download`。
 
 `ui:7860` 提供 React 静态页面和同源 Python 网关。浏览器会话从 OAuth2 代理取得身份，
 写请求校验精确 Origin 与 CSRF token。机器请求经 `oauth/service-auth-ingress` 进入网关，

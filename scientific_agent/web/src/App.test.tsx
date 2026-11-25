@@ -13,7 +13,7 @@ function server(initial:Project|null,handler?:(call:Call)=>Response|Promise<Resp
   let current=initial;const calls:Call[]=[];
   if(initial)localStorage.setItem('scientific-project',initial.id);
   const fetchMock=vi.fn(async(input:RequestInfo|URL,init:RequestInit={})=>{
-    const path=String(input).replace('/api/v1/research','');const body=typeof init.body==='string'?JSON.parse(init.body):{};const call={path,init,body};calls.push(call);
+    const path=String(input).replace('/api/v1','');const body=typeof init.body==='string'?JSON.parse(init.body):{};const call={path,init,body};calls.push(call);
     const custom=handler?.(call);if(custom!==undefined)return custom;
     if(path==='/me')return response({user_id:'researcher',csrf_token:'test-csrf'});
     if(path==='/projects'&&(init.method??'GET')==='GET')return response({projects:current?[current]:[]});
