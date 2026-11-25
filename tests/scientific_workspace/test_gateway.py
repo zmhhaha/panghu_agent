@@ -118,9 +118,14 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(response.json()['detail']['code'], 'service_auth_principal_disabled')
         self.assertEqual(len(self.calls), 1)
 
-    def test_legacy_is_readonly_and_unknown_apis_do_not_become_html(self):
-        self.assertEqual(self.client.get('/scientific-reports', headers=self.identity).status_code, 200)
-        self.assertEqual(self.client.post('/scientific-reports', headers=self.identity).status_code, 405)
+    def test_retired_routes_and_unknown_apis_do_not_become_html(self):
+        for path in ('/scientific-reports', '/scientific-download/task',
+                     '/scientific-report-versions/version/download',
+                     '/scientific-research/00000000-0000-4000-8000-000000000001/citations'):
+            for method in ('GET', 'HEAD', 'POST'):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.client.request(method, path, headers=self.identity).status_code, 404)
+        self.assertEqual(self.calls, [])
         self.assertEqual(self.client.get('/api/not-real', headers=self.identity).status_code, 404)
         self.assertEqual(self.client.get('/assets/missing.js').status_code, 404)
         self.assertEqual(self.client.get('/').status_code, 200)

@@ -22,7 +22,7 @@ export class ApiError extends Error {
 const keys=new Map<string,string>();
 function normalizeJob(job:Record<string,unknown>){const state=String(job.status??job.state??'');const status=job.cancel_requested&&!['completed','succeeded','failed','timed_out','invalid_result','cancelled','canceled'].includes(state)?'cancel_requested':state;return {...job,status,error:job.error??job.error_code};}
 function intentKey(route:string,payload:unknown){const signature=JSON.stringify([route,payload]);let key=keys.get(signature);if(!key){key=crypto.randomUUID();keys.set(signature,key);}return {key,signature};}
-export async function request<T>(path:string,init:RequestInit={},prefix=ROOT):Promise<T>{
+export async function request<T>(path:string,init:RequestInit={}):Promise<T>{
   const controller=new AbortController();const abort=()=>controller.abort();init.signal?.addEventListener('abort',abort,{once:true});
   if(init.signal?.aborted)controller.abort();
   const timeout=init.body instanceof FormData?120_000:init.method==='POST'&&/^\/projects\/[^/]+\/materials\/url$/.test(path)?60_000:30_000;
@@ -31,7 +31,7 @@ export async function request<T>(path:string,init:RequestInit={},prefix=ROOT):Pr
     const headers=new Headers(init.headers);
     if(init.body&&!(init.body instanceof FormData))headers.set('Content-Type','application/json');
     if(!['GET','HEAD','OPTIONS'].includes(init.method??'GET')){if(!csrfToken)await readIdentity();headers.set('X-CSRF-Token',csrfToken!);}
-    const response=await fetch(`${prefix}${path}`,{...init,credentials:'same-origin',signal:controller.signal,headers});
+    const response=await fetch(`${ROOT}${path}`,{...init,credentials:'same-origin',signal:controller.signal,headers});
     if(response.status===401){csrfToken=null;identityRead=null;}
     if(response.redirected||response.headers.get('content-type')?.includes('text/html'))throw new ApiError('authentication_required',401);
     if(!response.ok){let code=response.status===401?'authentication_required':response.status===403?'forbidden':response.status===404?'not_found':'service_error';try{const body=await response.json();code=body.detail?.code??body.error?.code??body.code??code;}catch{}throw new ApiError(code,response.status);}
@@ -51,7 +51,6 @@ async function mutation<T>(path:string,payload:unknown,method='POST'):Promise<T>
   keys.delete(intent.signature);return result;
 }
 const id=encodeURIComponent;
-export interface LegacyReport{id:string;topic:string;summary?:string;created_at?:string;content?:string;}
 export const api={
   me:readIdentity,
   list:()=>request<{projects:ProjectSummary[]}>('/projects'),
@@ -70,7 +69,4 @@ export const api={
   ,diagnostic:(projectId:string,jobId:string)=>`${ROOT}/projects/${id(projectId)}/jobs/${id(jobId)}/diagnostic`,
   evidence:(projectId:string,evidenceId:string)=>request<import('./domain').EvidenceSnapshot>(`/projects/${id(projectId)}/evidence/${id(evidenceId)}`),
   evidenceDownload:(projectId:string,evidenceId:string,format:'json'|'markdown')=>`${ROOT}/projects/${id(projectId)}/evidence/${id(evidenceId)}/download?format=${format}`
-  ,legacyList:(query:string,offset:number,signal?:AbortSignal)=>request<LegacyReport[]>(`/scientific-reports?q=${id(query)}&offset=${offset}&limit=20`,{signal},''),
-  legacyReport:(reportId:string,signal?:AbortSignal)=>request<LegacyReport>(`/scientific-reports/${id(reportId)}`,{signal},''),
-  legacyCitations:(reportId:string,signal?:AbortSignal)=>request<{status?:string;availability?:string;citations?:Record<string,unknown>[];warnings?:unknown[]}>(`/scientific-research/${id(reportId)}/citations`,{signal},'')
 };

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request as UpstreamRequest, build_opener, ProxyHandler, HTTPRedirectHandler
@@ -16,7 +15,6 @@ from service_auth import authenticate, issue_csrf, require_write
 
 MAX_BODY = 12 * 1024 * 1024
 MAX_RESPONSE = 24 * 1024 * 1024
-READ_ROUTES = ('/scientific-reports', '/scientific-report-versions', '/scientific-download')
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -88,12 +86,8 @@ def create_app(*, api_base=None, public_origin=None, static_root=None, transport
     async def route(path: str, request: Request):
         full_path = '/' + path
         workspace = full_path == '/api/v1/research' or full_path.startswith('/api/v1/research/')
-        legacy = any(full_path == prefix or full_path.startswith(prefix + '/') for prefix in READ_ROUTES)
-        legacy = legacy or bool(re.fullmatch(r'/scientific-research/[0-9a-f-]{36}/citations', full_path))
-        if workspace or legacy:
+        if workspace:
             principal = principal_for(request)
-            if legacy and request.method not in {'GET', 'HEAD'}:
-                raise HTTPException(405)
             require_write(request, principal, allowed_origins=(public_origin,))
             try:
                 length = int(request.headers.get('content-length', '0'))
