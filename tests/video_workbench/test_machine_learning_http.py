@@ -61,14 +61,21 @@ def test_callers_share_the_configured_learning_owner(learning, caller):
     }
     lab.video_get.return_value = {
         'id': 'video-project',
-        'experiments': [{'media_url': '/api/video-lab/projects/video-project/artifacts/video'}],
+        'references': [{'source_url': 'https://example.test/reference.mp4'}],
+        'candidates': [{
+            'media_url': '/api/video-lab/projects/video-project/artifacts/video',
+            'poster_url': '/api/video-lab/projects/video-project/artifacts/poster',
+        }],
     }
     headers = bearer(caller) | {'X-Forwarded-User': 'different-owner'}
     picture = client.get(PICTURES + '/projects/picture-project', headers=headers)
     video = client.get(VIDEOS + '/projects/video-project', headers=headers)
     assert picture.status_code == video.status_code == 200
     assert picture.json()['references'][0]['url'] == PUBLIC + '/pictures/references/screenshot/media'
-    assert video.json()['experiments'][0]['media_url'] == PUBLIC + '/videos/projects/video-project/artifacts/video'
+    candidate = video.json()['candidates'][0]
+    assert candidate['media_url'] == PUBLIC + '/videos/projects/video-project/artifacts/video'
+    assert candidate['poster_url'] == PUBLIC + '/videos/projects/video-project/artifacts/poster'
+    assert video.json()['references'][0]['source_url'] == 'https://example.test/reference.mp4'
     lab.picture_get.assert_called_once_with(SHARED_OWNER, 'picture-project')
     lab.video_get.assert_called_once_with(SHARED_OWNER, 'video-project')
 
