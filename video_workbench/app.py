@@ -875,6 +875,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             raise ServiceError('idempotency_key_required', 422)
         return value
 
+    learning_owner = os.environ.get('VIDEO_LEARNING_OWNER')
+    if learning_owner:
+        from .animation_method_http import MethodLabClient
+        from .machine_learning_http import register_machine_learning_routes
+        learning_settings = ProductionMethodSettings.from_env()
+        learning_client = (MethodLabClient(learning_settings.base_url, learning_settings.token, timeout=150)
+                           if learning_settings else None)
+        register_machine_learning_routes(app, principal=principal, client=learning_client, owner=learning_owner)
+
     from .production_refinement_http import register_refinement_routes
     register_refinement_routes(app, store=store, sequences=production_sequence_store,
         runs=production_run_store, service=refinement_service, workflow=refinement_workflow,

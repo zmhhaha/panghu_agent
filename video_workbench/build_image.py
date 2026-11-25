@@ -37,6 +37,7 @@ SOURCE_FILES = frozenset({
     'service_auth/__init__.py',
     'video_workbench/__init__.py', 'video_workbench/__main__.py',
     'video_workbench/agent.py', 'video_workbench/app.py', 'video_workbench/config.py',
+    'video_workbench/machine_learning_http.py',
     'video_workbench/service.py', 'video_workbench/store.py',
     'video_workbench/storage_maintenance.py',
     'video_workbench/speech.py', 'video_workbench/audio_store.py',
