@@ -97,6 +97,39 @@ def reseal(reference):
     reference['sha256'] = digest({key: value for key, value in reference.items() if key != 'sha256'})
 
 
+def test_worker_accepts_typed_predecessor_with_original_recording_clock(tmp_path):
+    previous = stage_task(tmp_path / 'first', core())
+    result = raw_result(previous[1])
+    module = result['module']
+    module['files'][module['entry']] = synthetic_source(16800)
+    _, _, package = collected(previous, result)
+
+    task = core(1, predecessor_from_package(package), instruction='Keep the original sound and timing.')
+    original_context, original_scene = deepcopy(task['film_context']), deepcopy(task['scene'])
+    reference = appearance.predecessor_appearance_reference(task, package)
+    assert len(canonical_bytes(reference).decode()) > appearance.MAX_INSTRUCTION_CHARACTERS
+    task['film_context'].update(schema=contract.STRUCTURED_CONTEXT_SCHEMA, predecessor_appearance=reference)
+    staged = stage_task(tmp_path / 'second', task)
+    handler = profile.VideoAnimationFilmModuleProfile()
+    handler.validate_inputs(staged[0], staged[3].task)
+    assert not contract.is_silent_task(staged[1])
+    assert staged[1]['film_context']['film'] == original_context['film']
+    assert staged[1]['film_context']['film_sha256'] == original_context['film_sha256']
+    assert staged[1]['scene'] == original_scene
+    assert staged[1]['film_context']['predecessor_appearance']['files'] == package['result']['module']['files']
+    assert staged[1]['film_context']['predecessor_appearance']['exit_states'] == package['result']['module']['states']['exit']
+
+    tampered = deepcopy(task)
+    tampered['film_context']['film']['scenes'][1]['audio_sha256'] = '0' * 64
+    with pytest.raises(ServiceError, match='film_integrity'):
+        contract.validate_core_task(tampered)
+    tampered = deepcopy(task)
+    tampered['film_context']['film']['scenes'][1]['clock_source'] = 'silent'
+    tampered['film_context']['film_sha256'] = digest(tampered['film_context']['film'])
+    with pytest.raises(ServiceError):
+        contract.validate_core_task(tampered)
+
+
 def test_full_reference_above_instruction_limit_moves_without_source_or_state_changes(tmp_path):
     previous = first_package(tmp_path / 'first', rich_states=True)
     task = next_task(previous)
@@ -168,8 +201,10 @@ def test_reference_null_and_old_context_fields_and_instruction_limits_remain_str
         legacy['film_context']['predecessor_appearance'] = None
         with pytest.raises(ServiceError):
             contract.validate_core_task(legacy)
-    with pytest.raises(ServiceError):
-        appearance.attach_structured_predecessor_appearance(core())
+    recorded = appearance.attach_structured_predecessor_appearance(core())
+    assert recorded['film_context']['predecessor_appearance'] is None
+    assert not contract.is_silent_task(recorded)
+    assert contract.validate_core_task(recorded) == recorded
     typed = appearance.attach_structured_predecessor_appearance(explicit_core())
     typed['scene']['instruction'] = 'I' * 16001
     with pytest.raises(ServiceError):

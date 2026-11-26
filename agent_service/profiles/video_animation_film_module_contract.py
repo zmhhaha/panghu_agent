@@ -247,6 +247,7 @@ def is_silent_task(document):
     """Use only after core validation; absence of a recording is never a flag."""
     context = document['film_context']
     return (context['schema'] in {EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA}
+        and context['film'].get('schema') == FILM_CLOCK_SCHEMA
         and context['film']['scenes'][context['current_scene_index']]['clock_source'] == 'silent')
 
 
@@ -292,8 +293,10 @@ def validate_core_task(document):
     require(type(context) is dict and set(context) == context_fields
         and context['schema'] in {CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA},
         'film_module_context_invalid')
-    film = validate_author_film(context['film'], context['film_sha256'],
-        explicit=context['schema'] in {EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA})
+    film_document = context['film']
+    explicit = (context['schema'] == EXPLICIT_CONTEXT_SCHEMA
+        or structured and type(film_document) is dict and film_document.get('schema') == FILM_CLOCK_SCHEMA)
+    film = validate_author_film(film_document, context['film_sha256'], explicit=explicit)
     index = context['current_scene_index']
     require(film['total_seconds'] <= 600 and type(index) is int and 0 <= index < len(film['scenes']),
         'film_module_context_invalid')
