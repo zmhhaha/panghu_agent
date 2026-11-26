@@ -132,6 +132,7 @@ MESSAGES = {
     'explanation_head_conflict': '已采用的讲解方案发生变化，请重新读取后核对。',
     'explanation_storage_limit': '讲解方案记录已达到当前存储限制。',
     'motion_disabled': '动态图解尚未启用，仍可查看历史和取消在途任务。',
+    'production_run_module_pre_admission_unverified': '无法确认该镜头的原任务从未提交，请核对制作记录。',
     'creative_disabled': '创意动画尚未启用，原动画和录音仍可查看。',
     'creative_profile_unavailable': '创意动画的通用 Agent 服务尚未就绪，请稍后重试。',
     'creative_methods_unavailable': '正式动画的方法服务尚未配置，请联系维护者完成接入。',

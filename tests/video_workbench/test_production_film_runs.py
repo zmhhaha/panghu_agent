@@ -326,6 +326,75 @@ def test_retry_module_rejects_explicit_child_cancel(env):
     assert len(children(env, 'film_module_operations')) == 1
 
 
+def fail_predecessor_admission(env, monkeypatch, *, admit_child=False):
+    run = begin(env)
+    audio_phase(env)
+    first = children(env, 'film_module_operations')[0]
+    finish_module(env, first['id'])
+    original_start = env.facade.start_module
+
+    def overflow(*args, **kwargs):
+        if admit_child:
+            child = original_start(*args, **kwargs)
+            env.creation.update_operation('module', child['id'], status='failed',
+                error='fixture_terminal_failure', stop_proven=True)
+        raise ServiceError('film_appearance_reference_instruction_too_large', 413)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.facade, 'start_module', overflow)
+        env.runs.tick()
+    env.runs.tick()
+    return env.runs.get(OWNER, run['id'])
+
+
+def test_recover_appearance_failure_after_new_revision_keeps_recordings_and_completed_prefix(env, monkeypatch):
+    failed = fail_predecessor_admission(env, monkeypatch)
+    assert failed['status'] == 'failed' and failed['phase'] == 'module'
+    assert failed['error'] == 'film_appearance_reference_instruction_too_large'
+    assert len(children(env, 'film_module_operations')) == 1
+    ledger = env.runs.resource_stage.ledger.get(OWNER, failed['id'])
+    assert ledger['status'] == 'completed'
+    with env.store.transaction() as db:
+        stored = env.runs._read(db, failed['id'], OWNER)
+        reservation = deepcopy(stored['intents']['module:1'])
+        project = env.store._project(db, OWNER, env.project['id'])
+        env.store._save(db, project)
+    revision = env.store.project(OWNER, env.project['id'])['revision']
+    assert revision > reservation['request']['expected_revision']
+
+    queued = env.runs.retry_module(OWNER, failed['id'], revision, 'appearance-pre-admission-retry')
+    assert queued['status'] == 'queued'
+    assert queued['items'][0] == failed['items'][0]
+    assert [item['audio_version_id'] for item in queued['items']] == [
+        item['audio_version_id'] for item in failed['items']]
+    receipt = queued['module_retries'][0]
+    assert receipt['reason'] == 'appearance_pre_admission'
+    assert receipt['previous_request_sha256'] == reservation['request_sha256']
+    assert receipt['previous_operation_id'] is None and receipt['previous_job_id'] is None
+    assert receipt['replacement_intent_key'] != reservation['key']
+    assert env.runs.retry_module(OWNER, failed['id'], revision, 'appearance-pre-admission-retry') == queued
+    assert env.runs.resource_stage.ledger.get(OWNER, failed['id']) == ledger
+
+    env.runs.tick()
+    first, replacement = children(env, 'film_module_operations')
+    assert first['id'] == failed['items'][0]['module_operation_id']
+    assert replacement['request_key'] == receipt['replacement_intent_key']
+    assert replacement['request']['expected_revision'] == revision
+    assert replacement['request']['predecessor_version_id'] == failed['items'][0]['module_version_id']
+    assert len(children(env, 'audio_operations')) == 2
+    assert env.runs.resource_stage.ledger.get(OWNER, failed['id']) == ledger
+
+
+def test_recover_appearance_failure_rejects_existing_child_for_reserved_key(env, monkeypatch):
+    failed = fail_predecessor_admission(env, monkeypatch, admit_child=True)
+    assert failed['error'] == 'film_appearance_reference_instruction_too_large'
+    revision = env.store.project(OWNER, env.project['id'])['revision']
+    with pytest.raises(ServiceError, match='production_run_module_pre_admission_unverified'):
+        env.runs.retry_module(OWNER, failed['id'], revision, 'appearance-pre-admission-retry')
+    assert env.runs.get(OWNER, failed['id']) == failed
+    assert len(children(env, 'film_module_operations')) == 2
+
+
 @pytest.mark.parametrize('phase', ['module', 'render'])
 def test_lost_local_child_response_restart_finds_same_frozen_intent_without_reissue(env, monkeypatch, phase):
     run = begin(env)

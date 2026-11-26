@@ -1044,8 +1044,40 @@ class ProductionRunStore:
                     and inspect_wav(data).duration_seconds == metadata['duration_seconds'] == item['audio_seconds'],
                     'production_run_audio_binding_mismatch', 409)
 
+    def _require_completed_recording_resources(self, run):
+        plan, registration = run.get('resource_plan'), run.get('resource_plan_registration')
+        require(self.resource_stage is not None and type(plan) is dict and type(registration) is dict
+                and registration.get('status') == 'registered'
+                and registration.get('operation_id') == run['id']
+                and registration.get('request_sha256') == digest(plan),
+                'production_run_module_recovery_resources_unverified', 409)
+        view = self.resource_stage.ledger.get(run['owner'], run['id'])
+        recordings = {item['scene_id']: item for item in run['items']}
+        definitions = {node['id']: node for node in plan['nodes']}
+        require(view['project_id'] == run['project_id']
+                and view['request_sha256'] == registration['request_sha256']
+                and view['status'] == 'completed' and view['stop_proven'] is True
+                and view['usage']['attempts'] == 0
+                and set(view['nodes']) == set(definitions)
+                and {node['inputs'].get('scene_id') for node in definitions.values()} == set(recordings)
+                and len(definitions) == len(recordings)
+                and not any(run.get('prepared_resource_references', {}).values()),
+                'production_run_module_recovery_resources_unverified', 409)
+        for node_id, definition in definitions.items():
+            node = view['nodes'][node_id]
+            item = recordings[definition['inputs']['scene_id']]
+            output = (node.get('output') or {}).get('content', {})
+            require(definition['kind'] == 'narration' and definition['producer'] == 'verified-recording'
+                    and node['definition'] == definition and node['status'] == 'completed'
+                    and node['stop_proven'] is True and not node['attempts'] and node['task'] is None
+                    and output.get('scene_id') == item['scene_id']
+                    and output.get('audio_version_id') == item['audio_version_id']
+                    and output.get('audio_sha256') == item['audio_sha256']
+                    and output.get('input_sha256') == definition['inputs']['input_sha256'],
+                    'production_run_module_recovery_resources_unverified', 409)
+
     def retry_module(self, owner, run_id, expected_revision, idem):
-        """Retry one deadline-cancelled module after its producer stopped."""
+        """Retry one stopped module or recover one failed local admission."""
         from .production_module_reuse import _child
 
         require(type(expected_revision) is int and expected_revision >= 1)
@@ -1061,8 +1093,9 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            appearance_overflow = run['error'] == 'film_appearance_reference_instruction_too_large'
             require(run['status'] == 'failed' and run['phase'] == 'module'
-                    and run['error'] == 'production_run_child_cancelled'
+                    and (appearance_overflow or run['error'] == 'production_run_child_cancelled')
                     and self._uses_film(run) and run.get('audio_mode', 'narration') == 'narration'
                     and not (run.get('cancel_requested') or run.get('draining')
                              or run.get('blocked_reason') or run.get('draft_render_id'))
@@ -1087,15 +1120,39 @@ class ProductionRunStore:
                     'production_run_module_retry_unavailable', 409)
             require(not any(receipt['scene_id'] == item['scene_id'] for receipt in retries),
                     'production_run_module_retry_exhausted', 409)
-            child = _child(db, run, intent)
-            require(child['id'] == item.get('module_operation_id')
-                    and child['kind'] == 'module' and child['status'] == 'cancelled'
-                    and child.get('submit_attempted') is True and child.get('job_id')
-                    and child.get('cancel_requested') is False and not child.get('version_id')
-                    and child.get('cancel_attempts', 0) > 0
-                    and child['created_at'] < child['deadline_at'] <= child['finished_at']
-                    and child['next_cancel_at'] > child['deadline_at'],
-                    'production_run_module_deadline_stop_unverified', 409)
+            if appearance_overflow:
+                original_revision = (intent.get('request') or {}).get('expected_revision')
+                require(index > 0 and intent['phase'] == 'module' and intent.get('active') is False
+                        and intent['key'] == 'production-run:' + run_id + ':' + name
+                        and type(original_revision) is int and 1 <= original_revision <= expected_revision
+                        and intent['request'] == {'expected_revision': original_revision}
+                        and item.get('module_status') == 'queued' and item.get('module_operation_id') is None
+                        and db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',
+                            (owner, intent['key'])).fetchone() is None
+                        and not any(other['phase'] == 'module' and other['index'] > index
+                                    for other in run['intents'].values()),
+                        'production_run_module_pre_admission_unverified', 409)
+                previous_request = self._module_request(run, index, original_revision)
+                require(intent['request_sha256'] == digest(previous_request),
+                        'production_run_module_retry_inputs_changed', 409)
+                self._require_completed_recording_resources(run)
+                previous_receipt = dict(reason='appearance_pre_admission', previous_project_revision=original_revision,
+                    previous_finished_at=run['finished_at'], previous_operation_id=None, previous_job_id=None)
+            else:
+                child = _child(db, run, intent)
+                require(child['id'] == item.get('module_operation_id')
+                        and child['kind'] == 'module' and child['status'] == 'cancelled'
+                        and child.get('submit_attempted') is True and child.get('job_id')
+                        and child.get('cancel_requested') is False and not child.get('version_id')
+                        and child.get('cancel_attempts', 0) > 0
+                        and child['created_at'] < child['deadline_at'] <= child['finished_at']
+                        and child['next_cancel_at'] > child['deadline_at'],
+                        'production_run_module_deadline_stop_unverified', 409)
+                previous_request = child['request']
+                previous_receipt = dict(previous_operation_id=child['id'], previous_job_id=child['job_id'],
+                    previous_input_sha256=child['input_sha256'], previous_deadline_at=child['deadline_at'],
+                    previous_finished_at=child['finished_at'], previous_cancel_attempts=child['cancel_attempts'],
+                    stop_proven=True)
             for previous in range(index):
                 prior_item = run['items'][previous]
                 prior_child = _child(db, run, run['intents'].get('module:' + str(previous)))
@@ -1104,14 +1161,12 @@ class ProductionRunStore:
                         and prior_child['input_sha256'] == prior_item['module_input_sha256'],
                         'production_run_module_binding_mismatch', 409)
 
-            immutable_request = {key: value for key, value in child['request'].items() if key != 'expected_revision'}
+            immutable_request = {key: value for key, value in previous_request.items() if key != 'expected_revision'}
             key = 'production-run:' + run_id + ':' + name + ':retry:' + uuid4().hex
             run.setdefault('module_retries', []).append(dict(request_id=idem, expected_revision=expected_revision,
-                scene_id=item['scene_id'], previous_operation_id=child['id'], previous_job_id=child['job_id'],
-                previous_intent_key=intent['key'], previous_request_sha256=child['request_sha256'],
-                previous_input_sha256=child['input_sha256'], previous_deadline_at=child['deadline_at'],
-                previous_finished_at=child['finished_at'], previous_cancel_attempts=child['cancel_attempts'],
-                stop_proven=True, replacement_intent_key=key, created_at=time.time()))
+                scene_id=item['scene_id'], previous_intent_key=intent['key'],
+                previous_request_sha256=intent['request_sha256'], replacement_intent_key=key,
+                created_at=time.time(), **previous_receipt))
             run['intents'][name] = dict(phase='module', index=index, key=key, request=None, active=False,
                 previous_content_sha256=digest(immutable_request))
             item.update(status='queued', module_status='queued', module_operation_id=None, error=None)
@@ -1439,6 +1494,20 @@ class ProductionRunStore:
         with self.store.transaction() as db:
             verify(self, db, run)
 
+    @staticmethod
+    def _module_request(run, index, revision):
+        result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
+            current_scene_index=index,
+            predecessor_version_id=None if index == 0 else run['items'][index - 1]['module_version_id'],
+            target=deepcopy(run['module_targets'][index]), instruction='',
+            configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if 'library_binding' in run:
+            result['library_binding'] = deepcopy(run['library_binding'])
+        references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
+        if references:
+            result['resource_references'] = deepcopy(references)
+        return result
+
     def _film_child_request(self, run, phase, index, revision):
         self._require_module_reuse(run)
         configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
@@ -1447,17 +1516,7 @@ class ProductionRunStore:
         if phase == 'module':
             if index:
                 self._frozen_module_package(run, index - 1)
-            result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
-                current_scene_index=index,
-                predecessor_version_id=None if index == 0 else run['items'][index - 1]['module_version_id'],
-                target=deepcopy(run['module_targets'][index]), instruction='',
-                configuration_sha256=configuration_sha256)
-            if 'library_binding' in run:
-                result['library_binding'] = deepcopy(run['library_binding'])
-            references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
-            if references:
-                result['resource_references'] = deepcopy(references)
-            return result
+            return self._module_request(run, index, revision)
         for module_index in range(len(run['items'])):
             self._frozen_module_package(run, module_index)
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
