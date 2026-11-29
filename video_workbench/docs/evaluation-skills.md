@@ -1,6 +1,6 @@
 # 原评价内容分组与抽离基线
 
-2026-11-29 开始执行 OpenSpec `improve-video-review-evidence-reliability` 的 P2。P1 共用采样已经验收；本次先清点原内容、保存原件与摘要，并形成第一批可维护的评价 Skill 内容。生产加载、发布和任务冻结接线仍须单独完成验证。
+OpenSpec `improve-video-review-evidence-reliability` 的 P1 共用采样与 P2 原评价 Skill 冻结、加载、准入和正式切换已经完成。以下先保留初次内容提取的基线，随后记录 2026-11-29 实际上线的运行接线与验证。
 
 ## 业务与用途
 
@@ -22,7 +22,7 @@
 
 原完整混合流程、合同、Python 文案和必要许可保留在 `baselines/` 供追溯。它们不会作为一整份新评价标准加载。工具权限、原输入输出合同、采样、任务、预算、用量、引用校验和业务门禁仍由应用框架控制。效果源代码、PNG/MP4、参考素材和运行历史仍留在效果/证据库，没有移到评价正文中。
 
-内容源基线为应用提交 `84c2f00018b0fea00fba42cc627efee20f082208`。实际服务运行代码仍为已验收的 `528bfd4da2fa791e4ca86588b2117ff6454e2899`；本轮尚未部署新运行代码，也没有替换服务内 WikiSkill 发布版本。
+内容源基线为应用提交 `84c2f00018b0fea00fba42cc627efee20f082208`。初次提取时运行代码为 `528bfd4da2fa791e4ca86588b2117ff6454e2899`；该提取阶段没有部署新运行代码或替换服务内制作 WikiSkill 发布版本。首次正式加载的运行身份见后文。
 
 内容仓初始提交 `e07aae4` 已推送，包含五组入口、35 个逐字原文片段及 32 份审计基线。格式、原文/AST 字符串选择、来源 Git 字节与摘要校验通过；独立副本篡改被拒，重新从 Git 检出后再次校验通过。该结果只证明内容可追溯，不证明新内容已被运行任务读取。
 
@@ -34,21 +34,25 @@
 
 目前没有可原样抽离的自动听感、发音或自然度评价入口，也不能由编码成功推导出完整声画语义匹配。第一批没有创建一个虚构的“音频听感评价 Skill”，不把技术代码检查改成模型意见。
 
-## 后续接线边界
+## 提取时确定的接线边界
 
-图片/视频学习虽有 `skill_search/skill_read`，目前读取的是制作知识的冻结目录，不代表已经接入独立评价 Skill。效果评价和正式样帧评价只有 `read_inputs/write`；能力 A/B 走直接模型消息。后续需要在各原入口冻结并交付确切评价内容，不能假定它们已经共用同一种读取工具。
+图片/视频学习原有 `skill_search/skill_read` 读取制作知识的冻结目录。独立评价 Skill 通过原任务旁路绑定和受信提示槽交付；效果评价和正式样帧评价继续只有 `read_inputs/write`，能力 A/B 继续走直接模型消息。各入口使用自己的原评价标准与工具边界。
 
 任务必须固定实际评价内容、版本/摘要、原 profile、任务目标和可选领域知识；重启按原件恢复。制作 WikiSkill 关闭不能关闭核心评价，任务明确要求也不能被领域经验覆盖。首次加载改造需要按实际执行组合校验和准入；本地文件或 Git 提交不代表生产已经加载、模型已经读取或评价质量已经改进。
 
-本次没有模型请求、历史付费复评、作品生成、准入任务或生产操作。原评分/比较、问题、停止和门禁含义未改。源文件清单及只读核对材料位于 `D:/codex-work/operations/video-review-skill-extraction-20261129/`。
+初次内容提取没有模型请求、历史付费复评、作品生成、准入任务或生产操作。原评分/比较、问题、停止和门禁含义未改。该阶段源文件清单及只读核对材料位于 `D:/codex-work/operations/video-review-skill-extraction-20261129/`。
 
-## P2 运行接线状态（2026-11-29，待准入部署）
+## P2 运行接线状态（2026-11-29，已上线验收）
 
-以下为本轮源码实现和离线验证结果，不代表已滚动到生产，不代表新方法优于原方法。前述已部署运行提交和 WikiSkill 状态不因本地实现而改变。
+运行代码 `f3eee0aca386cf5460ce372dda185088c024cac6` 已完成四个实际独立准入，并滚动到 Workbench、private executor 及 Agent 的 API、dispatcher、model proxy。五个服务就绪，两个运行消费者实际读取五组 Skill，四个评价服务入口返回 ready。内容固定为 `panghu_skills@e07aae489a406c26dd8d6d84ba8253e59f22bfc8`，采用原有评价方法。
 
 框架的 `agent_service.evaluation_skills` 负责可信内容目录、文件摘要、固定正文插槽及不可变任务快照；`video_workbench.evaluation_skill_delivery` 只处理业务侧冻结/提交绑定。图片/视频学习、效果库、能力 A/B、正式样帧评审、创建/润色和 SceneSpace 静态预览使用各自原评价入口。作者、协作、修画和制作 WikiSkill 不获得评价正文。工具、输入输出合同、证据、预算、用量和业务门禁仍在框架中。
 
 Task 的新增字段统一为 `evaluation_skill_binding`，由已认证宿主选定，不能由模型输出选择路径或仓库。绑定包含 `skill_id`、`content_version`、来源仓库和精确 Git 提交、catalog/package/provenance/framework-recipe 摘要、文件清单、`SKILL.md` 与 `references/guidance.md` 原文以及绑定摘要；总大小最多 24 KiB。初始内容只替换原方法插槽，默认完整 prompt 字节保持一致。`SKILL.md` 作为入口与追溯文件归档，当前实际注入提示词的正文是 `references/guidance.md`，不能把归档文件数当成模型阅读证据。
+
+首次技术准入每入口 1 个任务、4 次请求，合计 16 次，实际输入 225271 token、输出 6610 token，用量完整。原图片任务采集脚本的返回解析错误在同一任务上恢复，原结果与错误日志均保留，没有重复模型任务。60 个既有数据库的原行和 schema、115565 个既有外置文件完整校验一致。P2.2–P2.5 已回写 OpenSpec 并通过验证；P3 内容改进继续单独管理。
+
+部署与消费证据位于 `D:/codex-work/operations/video-evaluation-skill-runtime-20261129/` 和服务器 `/root/video-releases/video-evaluation-skills-20261129-r3/`，包含四份原独立准入、`runtime-doctor-completed.json`、`release-final-receipt.json` 与 CAS journal。技术准入证明加载和原协议执行，评价质量改进仍需有来源的预期样例验证。
 
 ### 运行配置
 
