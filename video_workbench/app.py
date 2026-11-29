@@ -103,6 +103,7 @@ MESSAGES = {
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
     'joint_plan_stale': '文稿、镜头或配音设置已变化，请基于当前项目重新生成方案。',
     'joint_plan_head_conflict': '已采用方案发生变化，请重新读取后核对。',
+    'joint_plan_shot_objective_invalid': '请检查逐镜表达目标，旁白摘录须逐字来自本镜旁白。',
     'joint_plan_visual_requires_split': '规划的画面说明过长，请缩短说明或拆分为更短的片段。',
     'joint_plan_storage_limit': '本项目的规划记录已达到当前存储限制。',
     'joint_plan_candidate_limit': '本项目的规划候选数量已达到限制。',
@@ -308,6 +309,10 @@ class ExplanationRequest(Revision):
 class ExplanationAdoption(Revision):
     version_id: str = Field(min_length=1, max_length=100)
     expected_head_version_id: str | None = Field(max_length=100)
+
+
+class JointPlanAdoption(ExplanationAdoption):
+    communication_objectives: dict[str, dict[str, str]] = Field(default_factory=dict, max_length=24)
 
 
 class JointPlanRequest(ExplanationRequest):
@@ -1225,10 +1230,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production.start_motion_render(owner, project_id, body.model_dump(), idempotency(idempotency_key))
 
     @app.get('/api/projects/{project_id}/joint-plan')
+    @app.get('/api/v1/projects/{project_id}/joint-plan')
     def joint_plan(project_id: str, owner=Depends(identity)):
         return joint_plan_store.project(owner, project_id)
 
     @app.get('/api/wikiskill/releases')
+    @app.get('/api/v1/wikiskill/releases')
     def wikiskill_releases(owner=Depends(identity)):
         if not callable(getattr(skill_adapter, 'list_releases', None)):
             return dict(active_release_id=None, releases=[])
@@ -1340,16 +1347,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_run_store.cancel(owner, run_id)
 
     @app.post('/api/projects/{project_id}/joint-plan', status_code=202)
+    @app.post('/api/v1/projects/{project_id}/joint-plan', status_code=202)
     def generate_joint_plan(project_id: str, body: JointPlanRequest, owner=Depends(mutation),
                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         joint_plan_workflow.require_gateway()
         return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key))
 
     @app.post('/api/projects/{project_id}/joint-plan/adopt')
-    def adopt_joint_plan(project_id: str, body: ExplanationAdoption, owner=Depends(mutation)):
+    @app.post('/api/v1/projects/{project_id}/joint-plan/adopt')
+    def adopt_joint_plan(project_id: str, body: JointPlanAdoption, owner=Depends(mutation)):
         return joint_plan_store.adopt(owner, project_id, body.model_dump())
 
     @app.post('/api/projects/{project_id}/joint-plan-operations/{operation_id}/resource-recovery', status_code=202)
+    @app.post('/api/v1/projects/{project_id}/joint-plan-operations/{operation_id}/resource-recovery', status_code=202)
     def recover_joint_plan_resources(project_id: str, operation_id: str, body: JointPlanResourceRecovery,
                                      owner=Depends(mutation),
                                      idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
@@ -1359,6 +1369,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return resource_planner.recover(owner, project_id, operation_id, body.model_dump(), idempotency(idempotency_key))
 
     @app.post('/api/joint-plan-operations/{operation_id}/cancel')
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/cancel')
     def cancel_joint_plan(operation_id: str, owner=Depends(mutation)):
         return joint_plan_store.cancel(owner, operation_id)
 

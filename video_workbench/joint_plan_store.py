@@ -17,6 +17,7 @@ from agent_service.profiles.video_joint_plan import (
 from agent_service.profiles.video_joint_plan_contract import planning_method_task
 from .audio_store import speech_options
 from .explanation_store import scene_visual_binding, visual_generation_description
+from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 
@@ -232,7 +233,7 @@ class JointPlanStore:
             document = dict(schema_version='video-joint-plan-input.v1', **self._content(project),
                             brief=request['brief'], instruction=request.get('instruction', ''),
                             preserve_script=request.get('preserve_script', False), method_delivery=None,
-                            allowed_engines=list(self.allowed_engines))
+                            allowed_engines=list(self.allowed_engines), require_communication_objectives=True)
             if self.rendering_foundation:
                 from agent_service.spatial_rendering_contract import foundation_guidance
                 document['rendering_foundation'] = foundation_guidance()
@@ -559,9 +560,31 @@ class JointPlanStore:
                 for row in db.execute('SELECT document FROM ' + table + ' WHERE project_id=?', (project_id,)):
                     _require(json.loads(row[0])['status'] not in ACTIVE, code, 409)
 
+    def _with_edited_objectives(self, db, owner, project_id, version, edits):
+        edited = deepcopy(version)
+        scenes = {scene['segment_id']: scene for scene in edited['result']['scenes']}
+        _require(set(edits) <= scenes.keys(), 'joint_plan_shot_objective_invalid')
+        for segment_id, objective in edits.items():
+            scene = scenes[segment_id]
+            validate_communication_objective(objective, scene['narration'])
+            scene['communication_objective'] = deepcopy(objective)
+        if edited['result'] == version['result']:
+            return version
+        _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
+                 .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
+        version_id = str(uuid4())
+        edited.update(id=version_id, created_at=time.time(), source_version_id=version['id'],
+                      source_operation_id=version.get('source_operation_id', version['operation_id']),
+                      operation_id='objective-edit:' + version_id)
+        encoded = _json(edited)
+        self._capacity(db, project_id, extra_bytes=len(encoded.encode('utf-8')))
+        db.execute('INSERT INTO joint_plan_versions VALUES (?, ?, ?, ?, ?)',
+                   (edited['id'], owner, project_id, edited['operation_id'], encoded))
+        return edited
+
     def adopt(self, owner, project_id, request):
-        _require(type(request) is dict and set(request) ==
-                 {'expected_revision', 'version_id', 'expected_head_version_id'}
+        fields = {'expected_revision', 'version_id', 'expected_head_version_id'}
+        _require(type(request) is dict and fields <= set(request) <= fields | {'communication_objectives'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1
                  and (request['expected_head_version_id'] is None or
                       type(request['expected_head_version_id']) is str))
@@ -585,6 +608,11 @@ class JointPlanStore:
                 for row in db.execute('SELECT document FROM video_batches WHERE project_id=?', (project_id,)):
                     _require(json.loads(row[0])['status'] in {'completed', 'partial_failed', 'cancelled'},
                              'batch_project_busy', 409)
+            edits = request.get('communication_objectives', {})
+            _require(type(edits) is dict, 'joint_plan_shot_objective_invalid')
+            editing_adopted = version['id'] == head['version_id']
+            if edits:
+                version = self._with_edited_objectives(db, owner, project_id, version, edits)
             if version['id'] != head['version_id']:
                 result = version['result']
                 prior = dict(scenes=project['scenes'], joint_plan=project.get('joint_plan'),
@@ -593,17 +621,25 @@ class JointPlanStore:
                 db.execute('INSERT INTO joint_plan_adoptions VALUES (?, ?, ?, ?, ?)',
                            (str(uuid4()), owner, project_id, version['id'], _json(prior)))
                 scenes = []
+                existing = {(scene.get('joint_plan') or {}).get('segment_id'): scene
+                            for scene in project['scenes']} if editing_adopted else {}
                 for proposed in result['scenes']:
-                    scene = dict(id=str(uuid4()), production_mode=project.get('production_mode', 'static'),
-                        format='html', head_version_id=None, versions=[], head_audio_version_id=None,
-                        **{key: proposed[key] for key in
-                           ('title', 'narration', 'visual_description', 'duration_seconds')},
-                        speech_settings=speech_options(1.0, proposed['pronunciation']))
+                    if editing_adopted:
+                        _require(proposed['segment_id'] in existing, 'joint_plan_stale', 409)
+                        scene = deepcopy(existing[proposed['segment_id']])
+                    else:
+                        scene = dict(id=str(uuid4()), production_mode=project.get('production_mode', 'static'),
+                            format='html', head_version_id=None, versions=[], head_audio_version_id=None,
+                            **{key: proposed[key] for key in
+                               ('title', 'narration', 'visual_description', 'duration_seconds')},
+                            speech_settings=speech_options(1.0, proposed['pronunciation']))
                     scene['joint_plan'] = dict(version_id=version['id'],
                         **{key: proposed[key] for key in ('segment_id', 'source_scene_ids', 'key_points',
                             'expression', 'visual_steps', 'delivery_note', 'source_quotes')},
                         visual_style=result['visual_style'], continuity=result['continuity'],
                         visual_binding_sha256=scene_visual_binding(scene))
+                    if 'communication_objective' in proposed:
+                        scene['joint_plan']['communication_objective'] = deepcopy(proposed['communication_objective'])
                     visual_generation_description(scene, enforce_limit=True)
                     scenes.append(scene)
                 project['scenes'] = scenes
@@ -611,12 +647,10 @@ class JointPlanStore:
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
                 if 'rendering_intent' in result:
-                    from copy import deepcopy
                     project['joint_plan']['rendering_intent'] = deepcopy(result['rendering_intent'])
                 if 'library_binding' in version:
                     project['joint_plan']['library_binding'] = version['library_binding']
                 if 'resource_plan' in version:
-                    from copy import deepcopy
                     mapped = deepcopy(version['resource_plan'])
                     segments = {scene['joint_plan']['segment_id']: scene['id'] for scene in scenes}
                     for node in mapped['nodes']:

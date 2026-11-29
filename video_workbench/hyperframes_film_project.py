@@ -7,6 +7,7 @@ declared states look continuous, or that a real HyperFrames film was rendered.
 from __future__ import annotations
 
 from copy import deepcopy
+from agent_service.video_shot_objective import validate_communication_objective
 from fractions import Fraction
 import hashlib
 import math
@@ -106,10 +107,14 @@ def _film(value, checksum):
             'hyperframes_film_clock_invalid')
         previous, seen = 0, set()
         for row in value['scenes']:
-            _require(type(row) is dict and set(row) == {'scene_id', 'title', 'narration', 'visual_intent',
+            fields = {'scene_id', 'title', 'narration', 'visual_intent',
                 'audio_version_id', 'audio_sha256', 'audio_seconds', 'start_seconds', 'end_seconds',
-                'leading_silence_seconds', 'trailing_silence_seconds', 'clock_source'},
+                'leading_silence_seconds', 'trailing_silence_seconds', 'clock_source'}
+            _require(type(row) is dict and fields <= set(row) <= fields | {'communication_objective'},
                 'hyperframes_film_clock_invalid')
+            if 'communication_objective' in row:
+                validate_communication_objective(row['communication_objective'],
+                    None if row['clock_source'] == 'silent' else row['narration'])
             for key, maximum in [('scene_id', 100), ('title', 300), ('visual_intent', 16000)]:
                 _text(row[key], maximum)
             _require(row['scene_id'] not in seen, 'hyperframes_film_clock_invalid')

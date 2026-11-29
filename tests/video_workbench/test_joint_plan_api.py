@@ -36,7 +36,7 @@ def test_dedicated_joint_client_is_separate_and_closes_without_exposing_credenti
 def proposal(document, checksum):
     script = document['project']['script']
     halves = [part + '。' for part in script.split('。') if part]
-    return dict(schema_version='video-joint-plan-result.v1', input_sha256=checksum,
+    result = dict(schema_version='video-joint-plan-result.v1', input_sha256=checksum,
         summary='用请求的旅程说明排队和执行。', understanding_goal='理解任务如何得到处理。',
         visual_style='统一的蓝色任务卡片和清晰的空间关系。',
         continuity='同一张任务卡片从入口经过队列，再抵达执行器。',
@@ -48,6 +48,11 @@ def proposal(document, checksum):
             source_quotes=[text]) for i, text in enumerate(halves)],
         method_decision=(dict(delivery_sha256=document['method_delivery']['sha256'], decisions=[])
                          if document['method_delivery'] is not None else None), warnings=[])
+    if document.get('require_communication_objectives'):
+        for i, scene in enumerate(result['scenes']):
+            scene['communication_objective'] = dict(understanding=f'理解步骤 {i + 1}',
+                narration_excerpt=scene['narration'], visual_relation=f'明确显示关系 {i + 1}')
+    return result
 
 
 class Gateway:
@@ -90,6 +95,7 @@ def env(tmp_path):
     app = create_app(db_path=tmp_path / 'db', local_mode=True, background=False,
                      joint_plan_gateway=gateway, joint_plan_enabled=True, trusted_hosts={'testserver'})
     with TestClient(app) as client:
+        client.headers['Origin'] = 'http://testserver'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='任务旅程',
             script='任务先进入队列。执行器再处理任务。', style='清晰图解')).json()
@@ -131,6 +137,62 @@ def test_empty_project_can_plan_before_any_storyboard_then_explicitly_adopt(env)
     assert gateway.submits == 1
     assert app.state.store.active_operations() == []
     assert app.state.store.active_audio_operations() == []
+
+
+def test_adoption_freezes_edited_objective_as_new_version_without_mixing_adjacent_shots(env):
+    client, app, gateway, project = env
+    path = f'/api/v1/projects/{project["id"]}/joint-plan'
+    assert start(client, project, preserve_script=True).status_code == 202
+    app.state.joint_plan_workflow.tick()
+    original = client.get(path).json()['versions'][0]
+    first, second = original['result']['scenes']
+    edited = dict(first['communication_objective'], understanding='理解任务为何进入队列')
+    current = app.state.store.project('local-developer', project['id'])
+    body = dict(expected_revision=current['revision'], version_id=original['id'], expected_head_version_id=None)
+    incompatible = dict(edited, narration_excerpt=second['narration'])
+    rejected = client.post(path + '/adopt', json=dict(body,
+        communication_objectives={first['segment_id']: incompatible}))
+    assert rejected.status_code == 422, rejected.json()
+    assert len(client.get(path).json()['versions']) == 1
+
+    response = client.post(path + '/adopt', json=dict(body,
+        communication_objectives={first['segment_id']: edited}))
+    assert response.status_code == 200, response.json()
+    adopted = response.json()
+    state = client.get(path).json()
+    versions = {row['id']: row for row in state['versions']}
+    active = versions[state['head_version_id']]
+    assert active['id'] == adopted['joint_plan']['version_id'] != original['id']
+    assert active['source_version_id'] == original['id']
+    assert versions[original['id']]['result']['scenes'] == [first, second]
+    objectives = [edited, second['communication_objective']]
+    assert [scene['joint_plan']['communication_objective'] for scene in adopted['scenes']] == objectives
+    from video_workbench.production_film_context import freeze_production_inputs
+    from video_workbench.production_run_store import ProductionRunStore
+    frozen = freeze_production_inputs(app.state.store, adopted, film_aware=True)
+    run = dict(project_id=project['id'], joint_plan_version_id=active['id'], binding_sha256=digest(frozen),
+        continuity_schema='video.film-context.v1', frozen=frozen,
+        items=[dict(scene_id=scene['id'], audio_seconds=2,
+                    audio_version_id=f'audio-{i}', audio_sha256='0' * 64)
+               for i, scene in enumerate(adopted['scenes'])])
+    ProductionRunStore._freeze_film(run)
+    assert [shot['communication_objective'] for shot in run['film']['scenes']] == objectives
+    assert [shot['narration'] for shot in run['film']['scenes']] == [first['narration'], second['narration']]
+    assert gateway.submits == 1
+
+
+def test_old_planner_result_without_objectives_can_still_validate():
+    from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result
+    doc = dict(schema_version='video-joint-plan-input.v1',
+        project=dict(title='队列', script='先进入队列。', style='', voice='voice'),
+        scenes=[], brief=dict(audience='', goal='', tone='precise'), instruction='', preserve_script=True,
+        method_delivery=None, allowed_engines=['html-svg'])
+    result = proposal(doc, digest(doc))
+    assert 'communication_objective' not in validate_joint_plan_result(result, digest(doc), doc)['scenes'][0]
+    current = dict(doc, require_communication_objectives=True)
+    result['input_sha256'] = digest(current)
+    with pytest.raises(ServiceError, match='joint_plan_shot_objective_invalid'):
+        validate_joint_plan_result(result, digest(current), current)
 
 
 def test_restructure_keeps_historical_media_and_archives_original_scenes(env):
@@ -237,11 +299,13 @@ def test_published_method_delivery_is_durable_and_bound_before_agent_upload(env,
     assert catalogs == ['local-developer'] and gateway.submits == 1
 
 
-def test_csrf_owner_and_disabled_admission_do_not_create_hidden_work(tmp_path):
+def test_csrf_owner_and_disabled_admission_do_not_create_hidden_work(tmp_path, monkeypatch):
+    monkeypatch.setenv('SERVICE_AUTH_ISSUER', 'https://id.example.invalid')
     gateway = Gateway()
     app = create_app(db_path=tmp_path / 'db', background=False, joint_plan_gateway=gateway,
                      joint_plan_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver') as client:
+        client.headers['Origin'] = 'https://testserver'
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='队列', script='任务先排队。')).json()

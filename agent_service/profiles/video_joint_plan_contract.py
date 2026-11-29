@@ -6,6 +6,7 @@ import hashlib
 import re
 
 from ..contracts import canonical_bytes
+from ..video_shot_objective import validate_communication_objective
 from ..animation_skills_contract import validate_skill_catalog
 from .video_explanation_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, FACT_REVIEW_WARNING,
@@ -13,6 +14,15 @@ from .video_explanation_contract import (
 )
 from .video_animation_production_contract import validate_delivery
 from .video_references import reference_urls, preserve_project_references
+
+
+OBJECTIVE_PROMPT = (
+    "If the input has require_communication_objectives=true, include communication_objective "
+    "on every scene. Provide understanding (up to 500 characters) as one concrete thing the "
+    "viewer should understand, narration_excerpt (up to 1000 characters) copied verbatim from "
+    "that scene's own narration, and visual_relation (up to 800 characters) describing the "
+    "observable on-screen relationship that conveys it. Keep adjacent scene goals distinct."
+)
 
 
 def planning_method_task(document):
@@ -24,7 +34,10 @@ def planning_method_task(document):
 def validate_joint_plan_input(document):
     fields = {'schema_version', 'project', 'scenes', 'brief', 'instruction',
               'preserve_script', 'method_delivery', 'allowed_engines'}
-    _require(type(document) is dict and fields <= set(document) <= fields | {'skill_catalog', 'rendering_foundation'})
+    optional = {'skill_catalog', 'rendering_foundation', 'require_communication_objectives'}
+    _require(type(document) is dict and fields <= set(document) <= fields | optional)
+    _require('require_communication_objectives' not in document
+             or document['require_communication_objectives'] is True)
     _require(document['schema_version'] == 'video-joint-plan-input.v1')
     if 'rendering_foundation' in document:
         from ..spatial_rendering_contract import foundation_guidance
@@ -137,9 +150,13 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
     original_ids = {row['scene_id'] for row in context['scenes']}
     source_texts = [context['project']['script'], *(row['narration'] for row in context['scenes'])]
     for scene in scenes:
-        _fields(scene, {'segment_id', 'source_scene_ids', 'title', 'narration', 'visual_description',
+        scene_fields = {'segment_id', 'source_scene_ids', 'title', 'narration', 'visual_description',
                         'duration_seconds', 'pronunciation', 'key_points', 'expression',
-                        'visual_steps', 'delivery_note', 'source_quotes'})
+                        'visual_steps', 'delivery_note', 'source_quotes'}
+        _require(type(scene) is dict
+                 and scene_fields <= set(scene) <= scene_fields | {'communication_objective'})
+        if context.get('require_communication_objectives') or 'communication_objective' in scene:
+            validate_communication_objective(scene.get('communication_objective'), scene['narration'])
         identity = scene['segment_id']
         _require(type(identity) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', identity)
                  and identity not in seen)
@@ -180,6 +197,8 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
         outputs.extend(row['visual_steps'] + row['key_points'] + row['source_quotes'])
         outputs.extend(row['pronunciation'].keys())
         outputs.extend(row['pronunciation'].values())
+        if 'communication_objective' in row:
+            outputs.extend(row['communication_objective'].values())
     if result['method_decision'] is not None:
         outputs.extend(row['reason'] for row in result['method_decision']['decisions'])
     outputs.extend(result['warnings'])

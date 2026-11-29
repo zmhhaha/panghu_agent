@@ -7,6 +7,7 @@ they never prove that a target is visible or that a method improved a video.
 from __future__ import annotations
 
 from copy import deepcopy
+from ..video_shot_objective import validate_communication_objective
 from datetime import datetime
 import hashlib
 import math
@@ -190,9 +191,13 @@ def validate_film_context(document, scene=None, constraints=None):
     require(type(rows) is list and 1 <= len(rows) <= 24)
     previous, seen = 0, set()
     for row in rows:
-        require(type(row) is dict and set(row) == {'scene_id', 'title', 'narration', 'visual_intent',
+        fields = {'scene_id', 'title', 'narration', 'visual_intent',
             'audio_version_id', 'audio_sha256', 'audio_seconds', 'start_seconds', 'end_seconds',
-            'leading_silence_seconds', 'trailing_silence_seconds'})
+            'leading_silence_seconds', 'trailing_silence_seconds'}
+        require(type(row) is dict and fields <= set(row) <= fields | {'communication_objective'})
+        if 'communication_objective' in row:
+            validate_communication_objective(row['communication_objective'],
+                row['narration'])
         for key, maximum in (('scene_id', 100), ('title', 300), ('narration', 10000),
                              ('visual_intent', 16000), ('audio_version_id', 100)):
             text(row[key], maximum)

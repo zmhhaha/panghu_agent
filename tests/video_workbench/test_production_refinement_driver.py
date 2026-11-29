@@ -74,6 +74,34 @@ def test_revision_submits_original_exact_module_with_same_target_audio_and_prede
     assert env.creation.operation('module', second['id'])['request']['predecessor_version_id'] == current['module_version_ids'][0]
 
 
+def with_communication_objectives(env):
+    from video_workbench.production_film_context import freeze_production_inputs
+    for i, (scene, row) in enumerate(zip(env.project['scenes'], env.film['scenes'])):
+        objective = dict(understanding=f'理解第 {i + 1} 镜目标', narration_excerpt=scene['narration'],
+                         visual_relation=f'画面显示第 {i + 1} 镜的关系')
+        scene['joint_plan'] = dict(communication_objective=deepcopy(objective))
+        row['communication_objective'] = objective
+    with env.store.transaction() as db:
+        env.store._save(db, env.project)
+    env.film['content_binding_sha256'] = digest(freeze_production_inputs(env.store, env.project, film_aware=True))
+    return [row['communication_objective'] for row in env.film['scenes']]
+
+
+def test_local_refinement_carries_exact_objective_for_second_shot(env, tmp_path):
+    objectives = with_communication_objectives(env)
+    real = driver(env, tmp_path)
+    context = real.freeze(OWNER, env.project['id'], baseline(env))
+    current = state(context, index=1)
+    _, submit = real.prepare('module', 'targeted-shot-objective', context, current)
+    operation = env.creation.operation('module', submit()['id'])
+    author = operation['document']['core_task']['film_context']
+    assert author['current_scene_index'] == 1
+    assert author['film']['joint_plan_version_id'] == env.film['joint_plan_version_id']
+    assert [r['communication_objective'] for r in author['film']['scenes']] == objectives
+    assert author['film_sha256'] == context['film_sha256']
+    assert '冻结表达目标' in operation['request']['instruction']
+
+
 def test_final_render_uses_original_run_lineage_and_checked_real_bytes(env, tmp_path):
     source = baseline(env)
     real = driver(env, tmp_path)

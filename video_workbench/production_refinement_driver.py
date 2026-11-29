@@ -202,7 +202,36 @@ class ProductionRefinementDriver:
             and document['media']['sha256'] == context['source']['sha256']
             and document['source_sha256'] == context['film_sha256'],
             'production_refinement_review_input_changed', 409)
+        goals = [{key: deepcopy(scene[key]) for key in
+            ('scene_id', 'start_seconds', 'end_seconds', 'communication_objective')}
+            for scene in context['film']['scenes'] if 'communication_objective' in scene]
+        if goals:
+            document = visual.validate_review_input(dict(document, shot_objectives=dict(
+                joint_plan_version_id=context['film']['joint_plan_version_id'], shots=goals)))
+            files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
         return document, files
+
+    @staticmethod
+    def _associate_findings(issues, document):
+        goals = document.get('shot_objectives')
+        if not goals:
+            return issues
+        frames = {row['frame_id']: row['time_seconds'] for row in document['observation']['frames']}
+        final_shot_end = goals['shots'][-1]['end_seconds']
+        ends_with_objective = final_shot_end >= document['media']['duration_seconds'] - 1 / 48
+        for issue in issues:
+            evidence = []
+            for shot in goals['shots']:
+                shot_frames = [frame_id for frame_id in issue['frame_ids']
+                    if time_range_intersects(frames[frame_id], frames[frame_id],
+                        shot['start_seconds'], shot['end_seconds'],
+                        include_end=(ends_with_objective and shot['end_seconds'] == final_shot_end))]
+                if shot_frames:
+                    evidence.append(dict(scene_id=shot['scene_id'], frame_ids=shot_frames))
+            if evidence:
+                issue['shot_evidence'] = dict(joint_plan_version_id=goals['joint_plan_version_id'],
+                                              shots=evidence)
+        return issues
 
     @staticmethod
     def _sampling_id(key, context, state):
@@ -247,7 +276,10 @@ class ProductionRefinementDriver:
                 or time_range_intersects(issue['start_seconds'], issue['end_seconds'],
                     item['scope']['start_seconds'], item['scope']['end_seconds'],
                     include_end=item['scope']['end_seconds'] == film_end) for item in items)]
-        instruction = json.dumps(dict(task='本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。',
+        task = '本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。'
+        if 'communication_objective' in scene:
+            task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
+        instruction = json.dumps(dict(task=task,
             user_instruction=request.get('instruction'), requirements=items, observed_issues=issues,
             observation_limitations=state['review']['limitations']), ensure_ascii=False, separators=(',', ':'))
         require(len(instruction) <= 16000, 'production_refinement_instruction_too_large', 413)
@@ -314,7 +346,8 @@ class ProductionRefinementDriver:
                 result = reviewer.collect(job['job_id'], digest(document), document)
                 control = reviewer.model_frame_receipt(job['job_id'])
                 observed = validate_model_frame_receipt(document, control, files=files)
-                receipt['output'] = dict(issues=deepcopy(result['issues']), summary=result['summary'],
+                issues = self._associate_findings(deepcopy(result['issues']), document)
+                receipt['output'] = dict(issues=issues, summary=result['summary'],
                     evidence_scope=result['evidence_scope'], limitations=deepcopy(result['limitations']),
                     observation=observed, model_frame_receipt_sha256=digest(control),
                     audio_reviewed=False, continuous_playback_reviewed=False)

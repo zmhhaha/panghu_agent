@@ -397,6 +397,7 @@ class FilmCreationStore:
             duration = (math.ceil(scene['duration_seconds'] * 24) / 24 if silent else
                 math.ceil((row['audio_seconds'] + scene['leading_seconds'] + scene['trailing_seconds']) * 24) / 24)
             require(row['title'] == scene['title'] and row['visual_intent'] == scene['visual_intent']
+                and row.get('communication_objective') == scene.get('communication_objective')
                 and row['leading_silence_seconds'] == (0 if silent else scene['leading_seconds'])
                 and abs(row['end_seconds'] - row['start_seconds'] - duration) < 1e-8,
                 'film_creation_project_binding_mismatch', 409)

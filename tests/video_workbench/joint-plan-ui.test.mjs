@@ -214,6 +214,65 @@ test('whole-plan adoption requires explicit confirmation and exact revision/head
   assert.throws(() => createJointPlanAdoption(p, { ...data, head_version_id: 'v1' }, version()));
 });
 
+test('per-shot edits adopt exact excerpts and the frozen version opens read-only', async () => {
+  const h = harness(), candidate = version(), another = version('v2', 2);
+  const original = { understanding: '说明为什么任务会等在队尾', narration_excerpt: '不要执行',
+    visual_relation: '同一任务移动到队尾' };
+  candidate.result.scenes[0].communication_objective = original;
+  h.state.data = response([candidate, another]); await h.load();
+  h.$('joint-plan-version').value = 'v1'; await h.$('joint-plan-version').emit('change');
+
+  const findTextareas = node => node.tagName === 'textarea' ? [node] : node.children.flatMap(findTextareas);
+  const editors = () => findTextareas(h.$('joint-plan-review'));
+  const edit = async (index, value) => {
+    const field = editors()[index]; field.value = value; await field.emit('input');
+  };
+  const confirm = async () => {
+    h.$('confirm-joint-plan-adoption').checked = true; await h.$('confirm-joint-plan-adoption').emit('change');
+  };
+  assert.deepEqual(editors().map(field => field.value), [...Object.values(original), '', '', '']);
+  await confirm();
+  await edit(0, '说明任务等待而未被丢弃');
+  assert.equal(h.$('confirm-joint-plan-adoption').checked, false);
+  await edit(3, '说明谁取走任务');
+  await edit(4, '不要执行');
+  await edit(5, '执行器从队头接走任务');
+  await confirm(); await h.panel.adopt();
+  assert.equal(posts(h).length, 0);
+  assert.match(h.$('joint-plan-read-error').textContent, /从「执行器接走」的旁白中逐字摘录/);
+  await edit(4, '空闲执行器取走任务');
+  h.$('joint-plan-version').value = 'v2'; await h.$('joint-plan-version').emit('change');
+  assert.deepEqual(editors().map(field => field.value), ['', '', '', '', '', '']);
+  h.$('joint-plan-version').value = 'v1'; await h.$('joint-plan-version').emit('change');
+  await h.load();
+  assert.equal(editors()[0].value, '说明任务等待而未被丢弃');
+  assert.equal(h.panel.hasProjectDrafts('p1'), true);
+
+  const frozen = structuredClone(candidate);
+  frozen.id = 'adopted-v1'; frozen.created_at = 3;
+  frozen.result.scenes[0].communication_objective.understanding = '说明任务等待而未被丢弃';
+  frozen.result.scenes[1].communication_objective = { understanding: '说明谁取走任务',
+    narration_excerpt: '空闲执行器取走任务', visual_relation: '执行器从队头接走任务' };
+  h.state.transport = (path, options) => options.method === 'POST'
+    ? { ...project('p1', 2), joint_plan: { version_id: frozen.id } } : structuredClone(h.state.data);
+  h.state.refreshAction = async () => {
+    h.state.context.project = project('p1', 2);
+    h.panel.render();
+    h.state.data = response([{ ...candidate, stale: true }, another, frozen], null, frozen.id);
+    await h.load();
+  };
+  await confirm(); await h.panel.adopt();
+  assert.deepEqual(posts(h)[0].options.body.communication_objectives, Object.fromEntries(
+    frozen.result.scenes.map(scene => [scene.segment_id, scene.communication_objective])));
+  assert.equal(h.$('joint-plan-version').value, frozen.id);
+  assert.equal(editors().length, 0);
+  assert.match(h.$('joint-plan-review').textContent, /说明任务等待而未被丢弃[\s\S]*空闲执行器取走任务/);
+  assert.equal(h.panel.hasProjectDrafts('p1'), false);
+  h.$('joint-plan-version').value = 'v1'; await h.$('joint-plan-version').emit('change');
+  assert.equal(editors().length, 0);
+  assert.match(h.$('joint-plan-review').textContent, /说明为什么任务会等在队尾/);
+});
+
 test('project changes and changed adoption head invalidate confirmation while local drafts remain', async () => {
   const h = harness(); h.state.context.project.scenes = [{ id: 'old-scene', title: '旧镜头' }]; await h.load(); await fill(h);
   assert.match(h.$('joint-plan-adoption-note').textContent, /替换现有镜头结构/);

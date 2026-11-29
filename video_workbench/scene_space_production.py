@@ -145,6 +145,8 @@ def author_document(run, *, constraints, budget, knowledge_binding=None, knowled
     goal=(film['title']+'\nCreate the complete film described by '
         'constraints.scene_space_production.film_context. Preserve its full understanding_goal, '
         'style, script and every storyboard visual_intent; these fields are supplied without truncation.')
+    if any('communication_objective' in scene for scene in film['scenes']):
+        goal += ' Use each scene’s communication_objective to make its intended relationship observable.'
     document=dict(schema=picture.INPUT_SCHEMA,mode='create',project_id=run['project_id'],
         experiment_id=run['id'],work_kind='transfer',goal=goal,
         criteria=['Preserve the complete film intent and its style.',
@@ -1292,6 +1294,11 @@ class SceneSpaceProductionAdapter:
                 'Judge these actual rendered samples against the full goal, style, object scale, composition, depth and occlusion.',
                 'Report defects and uncertainty. Do not claim continuous playback, motion, sound or whole-video observation.',
                 'This is independent static quality advice; neither a score nor transport receipt is user artistic acceptance.'])
+        film = document['constraints'].get('scene_space_production', {}).get('film_context', {})
+        if any('communication_objective' in scene for scene in film.get('scenes', ())):
+            document['constraints']['scene_space_static_review']['instructions'].append(
+                'Use each film scene’s communication_objective only for samples from its own time range. '
+                'Use its narration excerpt as context and cite the supplied frame IDs.')
         if classified:
             document['constraints']['review_policy']=deepcopy(row['configuration']['review_policy'])
             document['constraints']['review_evidence']=dict(schema=EVIDENCE_SCHEMA,

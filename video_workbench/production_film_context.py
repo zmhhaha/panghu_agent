@@ -23,4 +23,7 @@ def freeze_production_inputs(store, project, *, film_aware=False):
     if film_aware:
         for item, scene in zip(frozen['scenes'], project['scenes']):
             item['visual_intent'] = visual_generation_description(scene, enforce_limit=True)
+            objective = (item['joint_plan'] or {}).get('communication_objective')
+            if objective is not None:
+                item['communication_objective'] = deepcopy(objective)
     return frozen
