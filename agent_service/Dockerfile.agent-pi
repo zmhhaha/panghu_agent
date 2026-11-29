@@ -34,6 +34,7 @@ COPY scientific_agent/ /opt/agent-service/scientific_agent/
 COPY pi_worker/ /opt/agent-service/pi_worker/
 COPY tools/ /opt/agent-service/tools/
 COPY scientific_skills/ /opt/agent-service/scientific_skills/
+RUN /opt/agent-service/.venv/bin/python -c "from agent_service.evaluation_skills import configured_repository,SURFACES; r=configured_repository(); [r.freeze(s) for s in SURFACES]"
 RUN mkdir -p /run/agent-control /run/agent-secrets /work \
     && chmod 0700 /run/agent-control /run/agent-secrets \
     && chmod 0711 /work \

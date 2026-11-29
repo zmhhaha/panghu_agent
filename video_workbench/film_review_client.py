@@ -77,7 +77,7 @@ class _BoundFilmReviewGateway:
         require(type(files) is dict and files == expected, 'film_review_files_changed', 409)
         return deepcopy(expected)
 
-    def prepare_submission(self, operation_id, document, deadline_at, input_refs):
+    def prepare_submission(self, operation_id, document, deadline_at, input_refs, *, evaluation_skill_binding=None):
         self._operation(operation_id)
         files = self.upload(document, input_refs)
         require(document['source_sha256'] == self.binding['source_sha256']
@@ -86,6 +86,10 @@ class _BoundFilmReviewGateway:
         body = dict(schema='video.film-review-request.v1', operation_id=operation_id, **deepcopy(self.binding),
             deadline_at=deadline_at, document=deepcopy(document),
             files={name: base64.b64encode(raw).decode('ascii') for name, raw in files.items()})
+        if evaluation_skill_binding is not None:
+            from agent_service.evaluation_skills import validate_binding
+            body['evaluation_skill_binding'] = validate_binding(evaluation_skill_binding,
+                expected_skill_id='production-review')
         def submit():
             result = self._request('POST', '/operations', body)
             require(type(result) is dict and result.get('job_id') == operation_id,

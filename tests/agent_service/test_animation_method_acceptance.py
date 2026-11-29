@@ -81,7 +81,7 @@ def output(document):
         source=None if review else SOURCE,sound_events=[],review=opinion)
 
 
-def capture(tmp_path,review=True):
+def capture(tmp_path,review=True,*,evaluation_skill_binding=None):
     profile=method.REVIEW_PROFILE if review else method.AUTHOR_PROFILE
     _,hosts,_=prepare()
     host,policy,binding=candidate_config(hosts[profile])
@@ -89,12 +89,14 @@ def capture(tmp_path,review=True):
     files={method.INPUT_NAME:canonical_bytes(value)}
     if review:
         files['frame-one.png']=PNG
-    scenario_path,sources,scenario=write_scenario(tmp_path/'projected',profile,
-        dict(input_sha256=digest(value)),files)
+    task=dict(input_sha256=digest(value))
+    if evaluation_skill_binding is not None:
+        task['evaluation_skill_binding']=evaluation_skill_binding
+    scenario_path,sources,scenario=write_scenario(tmp_path/'projected',profile,task,files)
     pins={key:item for key,item in policy.pins().items() if key in ExecutionEnvelope.model_fields}
     envelope=ExecutionEnvelope(**pins,job_id=str(uuid4()),attempt_id=str(uuid4()),fence=1,
         deadline_at=time.time()+600,lease_expires_at=time.time()+300,
-        task=dict(input_sha256=digest(value)),inputs=[InlineFile.from_bytes(name,raw) for name,raw in files.items()])
+        task=task,inputs=[InlineFile.from_bytes(name,raw) for name,raw in files.items()])
     directory=tmp_path/'method-candidate'
     root=directory/'candidate-output'
     root.mkdir(parents=True)

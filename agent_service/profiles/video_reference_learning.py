@@ -324,8 +324,10 @@ class VideoReferenceLearningProfile:
         self.output_schema = self.task_schema.replace('.v1', '-output.v1')
 
     def validate_task(self, task):
-        require(type(task) is dict and {'input_sha256'} <= set(task) <= {'input_sha256', 'source_handoff'}
+        require(type(task) is dict and {'input_sha256'} <= set(task) <= {'input_sha256', 'source_handoff','evaluation_skill_binding'}
             and type(task['input_sha256']) is str and _SHA.fullmatch(task['input_sha256']))
+        from .evaluation_skill_task import validate_task_binding
+        validate_task_binding(task,'video-learning-review',enabled=self.review)
         source_handoff.validate_marker(task, author=not self.review, require=require)
 
     def _input(self, workspace, task, input_root=None):
@@ -371,7 +373,7 @@ class VideoReferenceLearningProfile:
         if 'source_handoff' in task:
             contract = source_handoff.author_contract(contract)
             serialization = source_handoff.AUTHOR_PROMPT
-        return (bundle['learning-procedure/SKILL.md'] + '\n' + contract
+        prompt = (bundle['learning-procedure/SKILL.md'] + '\n' + contract
             + '\nRole: ' + ('independent sampled-frame reviewer' if self.review else 'reference video effect creator')
             + '. Call read_inputs once for the frozen task and every supplied ORIGINAL image. '
             'Expected manifest SHA-256: ' + task['input_sha256'] + '. '
@@ -383,6 +385,8 @@ class VideoReferenceLearningProfile:
             + 'Only sampled pixels are evidence; continuous motion, audio, transfer and user approval stay unverified '
             'unless explicitly supported by the separate actual experiment records.'
             + remote_observation.PROMPT)
+        from .evaluation_skill_task import apply_profile_prompt
+        return apply_profile_prompt(prompt,task,'video-learning-review','video-profile-prompt')
 
     def collect_output(self, workspace, envelope, proof):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id

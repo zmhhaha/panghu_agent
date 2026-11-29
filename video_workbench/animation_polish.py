@@ -19,6 +19,7 @@ from .animation_observation import load_bundle, validate_model_frame_receipt
 
 REMOTE_ACTIVE = frozenset({'queued', 'starting', 'running', 'cancelling'})
 LEDGER_ACTIVE = frozenset({'reserved', 'submitting', 'submission_unknown', 'submitted', 'running'})
+_UNSET_EVALUATION_SKILL = object()
 
 
 def _require(condition, code='animation_polish_input_invalid', status=422):
@@ -42,11 +43,35 @@ class AnimationPolishCoordinator:
     The final state creates a candidate, never user acceptance or adoption.
     """
 
-    def __init__(self, store, review_gateway, creation_gateway, renderer):
+    def __init__(self, store, review_gateway, creation_gateway, renderer, *, evaluation_skills=None):
         self.store = store
         self.review_gateway = review_gateway
         self.creation_gateway = creation_gateway
         self.renderer = renderer
+        self.evaluation_skills = evaluation_skills
+
+    def _review_skill(self, operation_id, selected, profile):
+        """A reserved review never resolves today's content again."""
+        try:
+            prior = self.store.operation(operation_id)
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+            prior = None
+        from agent_service.evaluation_skills import configured_repository, validate_binding
+        if prior is not None:
+            binding = prior['media_versions'][0].get('evaluation_skill_binding')
+            if selected is not _UNSET_EVALUATION_SKILL:
+                _require(selected == binding, 'animation_revision_idempotency_conflict', 409)
+        elif selected is _UNSET_EVALUATION_SKILL:
+            _require(profile == visual.REVIEW_PACKED_PROFILE,
+                'animation_polish_skill_review_profile_required', 503)
+            binding = (self.evaluation_skills or configured_repository()).freeze('production-review')
+        else:
+            # Explicit None is an already frozen historical creation run.
+            binding = selected
+        return (validate_binding(binding, expected_skill_id='production-review')
+            if binding is not None else None)
 
     def _remote_step(self, operation, gateway, document, files, deadline_at, *, review=False):
         lineage_id, operation_id = operation['lineage_id'], operation['id']
@@ -57,8 +82,15 @@ class AnimationPolishCoordinator:
             gateway.preflight(deadline_at)
             refs = gateway.upload(document, files)
             prepare = getattr(gateway, 'prepare_submission', None)
-            admit = (prepare(operation_id, document, deadline_at, refs) if callable(prepare)
-                     else lambda: gateway.submit(operation_id, document, deadline_at, refs))
+            options = {}
+            if review:
+                binding = operation['media_versions'][0].get('evaluation_skill_binding')
+                if binding is not None:
+                    from agent_service.evaluation_skills import validate_binding
+                    options['evaluation_skill_binding'] = validate_binding(binding,
+                        expected_skill_id='production-review')
+            admit = (prepare(operation_id, document, deadline_at, refs, **options) if callable(prepare)
+                     else lambda: gateway.submit(operation_id, document, deadline_at, refs, **options))
             claimed = self.store.mark_submitting(operation_id)
             if not claimed['submission_claimed']:
                 return _result(lineage_id, self.store.operation(operation_id), 'reconcile_required')
@@ -178,7 +210,8 @@ class AnimationPolishCoordinator:
             'completed' if value['technical_passed'] else 'failed',
             media_versions=value['media_versions'], second_agent_review_performed=False)
 
-    def step(self, lineage_id, *, review_directory, creation_input, base_source, deadline_at):
+    def step(self, lineage_id, *, review_directory, creation_input, base_source, deadline_at,
+             evaluation_skill_binding=_UNSET_EVALUATION_SKILL):
         """Advance one stage; call again explicitly to poll/reconcile/continue."""
         lineage = self.store.lineage(lineage_id)
         profile, review_document, files = load_bundle(review_directory)
@@ -202,6 +235,9 @@ class AnimationPolishCoordinator:
             sha256=review_document['media']['sha256'], source_sha256=base_source['source_sha256'],
             creation_input_sha256=digest(creation_input))]
         review_id = lineage_id + ':review'
+        binding = self._review_skill(review_id, evaluation_skill_binding, profile)
+        if binding is not None:
+            media_versions[0]['evaluation_skill_binding'] = binding
         review_revision = getattr(self.review_gateway, 'profile_revision', '1')
         versions = self.store.review_media_versions(review_id, media_versions, profile, review_revision)
         review = self.store.reserve(lineage_id, 'review', review_id, review_id,

@@ -41,3 +41,59 @@
 任务必须固定实际评价内容、版本/摘要、原 profile、任务目标和可选领域知识；重启按原件恢复。制作 WikiSkill 关闭不能关闭核心评价，任务明确要求也不能被领域经验覆盖。首次加载改造需要按实际执行组合校验和准入；本地文件或 Git 提交不代表生产已经加载、模型已经读取或评价质量已经改进。
 
 本次没有模型请求、历史付费复评、作品生成、准入任务或生产操作。原评分/比较、问题、停止和门禁含义未改。源文件清单及只读核对材料位于 `D:/codex-work/operations/video-review-skill-extraction-20261129/`。
+
+## P2 运行接线状态（2026-11-29，待准入部署）
+
+以下为本轮源码实现和离线验证结果，不代表已滚动到生产，不代表新方法优于原方法。前述已部署运行提交和 WikiSkill 状态不因本地实现而改变。
+
+框架的 `agent_service.evaluation_skills` 负责可信内容目录、文件摘要、固定正文插槽及不可变任务快照；`video_workbench.evaluation_skill_delivery` 只处理业务侧冻结/提交绑定。图片/视频学习、效果库、能力 A/B、正式样帧评审、创建/润色和 SceneSpace 静态预览使用各自原评价入口。作者、协作、修画和制作 WikiSkill 不获得评价正文。工具、输入输出合同、证据、预算、用量和业务门禁仍在框架中。
+
+Task 的新增字段统一为 `evaluation_skill_binding`，由已认证宿主选定，不能由模型输出选择路径或仓库。绑定包含 `skill_id`、`content_version`、来源仓库和精确 Git 提交、catalog/package/provenance/framework-recipe 摘要、文件清单、`SKILL.md` 与 `references/guidance.md` 原文以及绑定摘要；总大小最多 24 KiB。初始内容只替换原方法插槽，默认完整 prompt 字节保持一致。`SKILL.md` 作为入口与追溯文件归档，当前实际注入提示词的正文是 `references/guidance.md`，不能把归档文件数当成模型阅读证据。
+
+### 运行配置
+
+不设置环境变量时，配置指向镜像内固定的初始 release `agent_service/resources/evaluation-skills-v1/`，catalog 摘要由源码固定；它不是每次请求拉取 Git 的 latest。切换到独立内容 release 必须同时配置：
+
+```text
+EVALUATION_SKILLS_ROOT=/etc/evaluation-skills/<release-id>
+EVALUATION_SKILLS_CATALOG_SHA256=<catalog.json 的精确 SHA-256>
+```
+
+这两个变量配置在冻结新任务的宿主进程，例如 workbench 的正式 refinement 入口、animation-creation-executor 内的图片/视频/效果/创建/SceneSpace 服务，以及执行 A/B prepare 的进程。所有实例应使用同一批准的发布配置。Worker 消费 task 中的完整绑定，不在执行时查询当前 release，不需要为每个任务读取 Git；Worker 镜像必须包含匹配的框架 recipe 和 profile 实现。
+
+显式配置缺少一项、目录不可读或 catalog/文件摘要不符时，新任务明确失败，不能退回镜像默认正文或嵌入的旧方法。宿主发布不可用属于 503；已保存 binding 被改写属于 409，超出大小上限属于 413。生产加载还需验证宿主和 Worker 的实际镜像、工具环境、profile revision 与路由准入一致。
+
+### 每个任务固定内容与恢复
+
+新评价在 durable reservation 或其冻结配置中保存确切 binding 后才提交任务。同一 owner/operation、同一幂等请求、服务重启和未知提交恢复均沿用原内容，不重新选择当前 release。图片/视频技术重试、效果 retry commission、SceneSpace source recovery 或 review continuation 若复用原作品/证据，也继承原 binding；原记录没有 binding 时继续保留没有 binding 的原请求。历史恢复是读取旧记录，不是另设一个可选评价模式。
+
+完整的新创作或用户明确新发起的学习可固定当时批准的内容；发布切换只影响此后第一次冻结的任务。发布失败不能通过换 operation ID 或新 run 悄悄换正文重试。正式 v1/v2/v3 已保存任务按原协议恢复；本轮新 production-review 绑定只用于原有 v4。原 classified picture-v2 专用恢复合同不被改派为图片 v1 Skill。
+
+### 普通评价内容发布
+
+普通方法文案在 `panghu_skills/skills/evaluation/<skill-id>/references/guidance.md` 中维护，并更新入口及来源说明。内容变化应提交到 Git，再编译精确的 40 位提交；不从未提交工作区、可移动分支名或运行时网络地址加载。以下命令在应用仓根目录执行，仅创建本地 release，不构建镜像、不写集群、不切换路由，也不调用模型：
+
+```powershell
+$evaluationCommit = git -C D:/github/panghu_skills rev-parse 'HEAD^{commit}'
+python -m agent_service.deploy.evaluation_skill_release `
+  --source-repo D:/github/panghu_skills `
+  --commit $evaluationCommit `
+  --content-version review-content-20261129-r1 `
+  --output D:/codex-work/evaluation-releases/review-content-20261129-r1
+```
+
+`--output` 必须尚不存在。编译器用 `git show <commit>:<path>` 读取五组内容，校验 origin 为 `zmhhaha/panghu_skills`，输出每组的三个文件和 `catalog.json`，再用运行加载器逐组校验并返回 `catalog_sha256`。`content_version` 是便于维护的名称；可信发布身份仍以 Git 提交和各层摘要为准。不能靠手改 catalog 摘要绕过不合格正文。
+
+随后为这份 release 创建新的 **immutable ConfigMap**：`immutable: true`，每个实际文件存成一个合法 data key，用 volume 的 `items[].path` 恢复 `catalog.json` 与 `<skill-id>/SKILL.md`、`<skill-id>/references/guidance.md`、`<skill-id>/provenance.json` 原目录结构。`kubectl create configmap --from-file=<目录>` 不递归子目录，不能直接拿它替代完整的映射。ConfigMap 以 `readOnly: true` 挂载，宿主的 root 与 catalog SHA 同时指向该 release。五组编译结果应作为一个发布单位，不能只挂载单个 Skill 却继续声称完整 catalog 有效。
+
+不可在原 ConfigMap 上原地热改内容。先保留旧发布，再准备新名字的 ConfigMap、更新宿主 Deployment 的挂载和上述两个环境变量，并滚动宿主。切换期间旧任务仍按保存的 binding 恢复；回滚只改变后续新任务的选择，不重写已有绑定。发布记录保存来源 Git 提交、content version、catalog 摘要、ConfigMap 身份，以及实际应用镜像 digest/部署注解。若本次同时更改应用代码，镜像继续按仓库约定使用 `latest`，发布身份记录在 label、annotation 和 digest 中，不自动另建版本 image tag。
+
+首次运行框架加载改造仍要完成实际执行组合准入；不能复用旧任务的准入结论。普通正文迭代在合同、工具、框架 recipe 和评分/门禁接口不变时，沿用同一 profile 名和 revision，以新的内容版本/摘要记录变化，不为每次调文案再建一版评价 profile。新增输入输出字段、工具权限、采样或门禁才属于框架变更，需要相应规格、测试与执行准入。
+
+### 提示词和模型请求证据
+
+`receipt(binding)` 只证明冻结身份，明确返回 `prompt_delivery_verified: false`。`render_text` 的收据记录被替换的原插槽、正文消费字节数、前后文本 SHA 和对应 surface；其中 `prompt_delivery_verified: true` 的范围仅是 **本地正文组成**，不是网络交付或模型理解。
+
+原 Pi 路径由 profile 使用冻结 binding 组成文本，运行时将实际执行 prompt 写到隔离 workspace 的 `task.md`。常规业务结果暂不自动导出该宿主文件或 `render_text` 收据；只保存 binding 或用同一镜像重建 prompt，不能声称已取得实际模型请求的正文交付证明。准入采证应核对实际执行 prompt、冻结 task、宿主/Worker 身份和已完成模型请求的图像证据；缺失时按缺失报告，不能用内容仓提交代替。
+
+能力 A/B 的直接模型路径另外保存 `model-attempt.json`、`model-receipt.json`、`evaluation-skill-delivery.json`，校验实际传输 system prompt SHA 与请求 SHA，且图像交付收据必须绑定同一个请求。它仍明确 `model_understanding_verified: false`，不能推导审美质量已经提升。上述实现验证没有产生新的付费复评，也没有证明音频听感能力。

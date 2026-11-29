@@ -61,16 +61,20 @@ def artifact(role, document):
         **judgment, **({'source_sha256':document['source_sha256']} if review else {}))
 
 
-def candidate(root, role, document, files, host_value, *, failed=False, directory_name=None):
+def candidate(root, role, document, files, host_value, *, failed=False, directory_name=None,
+        evaluation_skill_binding=None):
     directory = root / (directory_name or ('candidate-animation-' + role + '-p1'))
     output = directory / 'candidate-output'
     output.mkdir(parents=True)
     host, policy, _ = candidate_config(host_value)
     number = {'observe':120,'review':130,'create':140}[role]
     pins = {k:v for k,v in policy.pins().items() if k in ExecutionEnvelope.model_fields}
+    task = {'input_sha256': digest(document)}
+    if evaluation_skill_binding is not None:
+        task['evaluation_skill_binding'] = evaluation_skill_binding
     envelope = ExecutionEnvelope(**pins, job_id=str(UUID(int=number)), attempt_id=str(UUID(int=number+1)),
         fence=1, deadline_at=time.time()+600, lease_expires_at=time.time()+300,
-        task={'input_sha256':digest(document)}, inputs=[InlineFile.from_bytes(n,v) for n,v in files.items()])
+        task=task, inputs=[InlineFile.from_bytes(n,v) for n,v in files.items()])
     input_name = creation.INPUT_NAME if role == 'create' else visual.REVIEW_INPUT_NAME if role == 'review' else visual.OBSERVE_INPUT_NAME
     result_name = input_name.replace('-input.json', '-result.json')
     value = artifact(role, document)
@@ -95,9 +99,10 @@ def candidate(root, role, document, files, host_value, *, failed=False, director
     if role != 'create':
         record['model_image_evidence'] = dict(schema='agent-model-image-evidence.v1',
             job_id=envelope.job_id, attempt_id=envelope.attempt_id, request_sha256=envelope.request_sha256,
-            evidence_scope='completed_upstream_transport', images=[dict(sha256=hashlib.sha256(PNG).hexdigest(),
+            evidence_scope='completed_upstream_transport', images=[dict(sha256=frame['sha256'],
                 model_request_completed=True, model_request_sha256='f'*64, media_type='image/png',
-                byte_length=len(PNG), input_item_index=1, part_index=0)])
+                byte_length=len(PNG), input_item_index=index+1, part_index=0)
+                for index,frame in enumerate(document['observation']['frames'])])
     pods = []
     for namespace,suffix,name in [('agent-workers','-worker','worker'),('agent-service','-proxy','proxy')]:
         spec = dict(securityContext={'seccompProfile':{'type':'RuntimeDefault'}},
@@ -134,7 +139,8 @@ def candidate(root, role, document, files, host_value, *, failed=False, director
     return directory, value
 
 
-def make_pilot(tmp_path, *, review_profile=visual.REVIEW_PROFILE, with_observer=True, candidate_names=None):
+def make_pilot(tmp_path, *, review_profile=visual.REVIEW_PROFILE, with_observer=True, candidate_names=None,
+        evaluation_skill_binding=None):
     candidate_names = {} if candidate_names is None else candidate_names
     _, hosts, _ = prepare(include_sequence_review=review_profile == visual.REVIEW_SEQUENCE_PROFILE,
                           include_batched_review=review_profile == visual.REVIEW_BATCH_PROFILE,
@@ -154,7 +160,8 @@ def make_pilot(tmp_path, *, review_profile=visual.REVIEW_PROFILE, with_observer=
         candidate(tmp_path,'observe',observation,observe_files,hosts[visual.OBSERVE_PROFILE],
                   directory_name=candidate_names.get('observe'))
     _, review = candidate(tmp_path,'review',review_doc,review_files,hosts[review_profile],
-                          directory_name=candidate_names.get('review'))
+                          directory_name=candidate_names.get('review'),
+                          evaluation_skill_binding=evaluation_skill_binding)
     revised = dict(context,base_source=base,review=review)
     candidate(tmp_path,'create',revised,{creation.INPUT_NAME:canonical_bytes(revised)},hosts[creation.PROFILE],
               directory_name=candidate_names.get('create'))

@@ -100,11 +100,13 @@ class _CancellationGateway:
     def __getattr__(self, name):
         return getattr(self.gateway, name)
 
-    def prepare_submission(self, operation_id, document, deadline_at, refs):
+    def prepare_submission(self, operation_id, document, deadline_at, refs, *, evaluation_skill_binding=None):
         _require(not self.cancelled(), 'animation_creation_cancel_requested', 409)
         prepare = getattr(self.gateway, 'prepare_submission', None)
-        admit = (prepare(operation_id, document, deadline_at, refs) if callable(prepare)
-                 else lambda: self.gateway.submit(operation_id, document, deadline_at, refs))
+        options = ({'evaluation_skill_binding': evaluation_skill_binding}
+            if evaluation_skill_binding is not None else {})
+        admit = (prepare(operation_id, document, deadline_at, refs, **options) if callable(prepare)
+                 else lambda: self.gateway.submit(operation_id, document, deadline_at, refs, **options))
 
         def checked_admit():
             _require(not self.cancelled(), 'animation_creation_cancel_requested', 409)
@@ -125,7 +127,8 @@ class _CancellationRenderer:
 
 
 class AnimationCreationService:
-    def __init__(self, root, *, creation_gateway, review_gateway, renderer, historical_review_gateways=None):
+    def __init__(self, root, *, creation_gateway, review_gateway, renderer, historical_review_gateways=None,
+                 evaluation_skills=None):
         self.root = Path(root).absolute()
         _require(not any(p.is_symlink() for p in (self.root, *self.root.parents)),
                  'animation_creation_root_invalid')
@@ -136,6 +139,7 @@ class AnimationCreationService:
         _require(not self.path.is_symlink() and not self.runs_root.is_symlink(),
                  'animation_creation_root_invalid')
         self.creation_gateway, self.review_gateway, self.renderer = creation_gateway, review_gateway, renderer
+        self.evaluation_skills = evaluation_skills
         _require(getattr(creation_gateway, 'profile', None) == creation.PROFILE
                  and getattr(review_gateway, 'profile', None) in {visual.REVIEW_BATCH_PROFILE, visual.REVIEW_PACKED_PROFILE},
                  'animation_creation_profile_mismatch', 409)
@@ -243,6 +247,12 @@ class AnimationCreationService:
             base_source=None, review=None))
         frozen = dict(definition=target, creation_input=document, input_role=body['input_role'],
                       review_profile=self.review_gateway.profile)
+        from agent_service.evaluation_skills import configured_repository, validate_binding
+        _require(self.review_gateway.profile == visual.REVIEW_PACKED_PROFILE,
+            'animation_creation_skill_review_profile_required', 503)
+        frozen['evaluation_skill_binding'] = validate_binding(
+            (self.evaluation_skills or configured_repository()).freeze('production-review'),
+            expected_skill_id='production-review')
         now = time.time()
         run = dict(schema=SCHEMA, id=run_id, owner=owner, request_id=body['request_id'],
             input_role=body['input_role'], experiment=dict(id=target['id'], identity=target['identity'],
@@ -511,7 +521,8 @@ class AnimationCreationService:
         outcome = coordinator.step(run['lineage_id'], review_directory=directory,
             creation_input=run['frozen']['creation_input'], base_source=dict(source_revision='original',
                 **{key: source[key] for key in ('source_sha256', 'engine', 'files')}),
-            deadline_at=run['deadline_at'])
+            deadline_at=run['deadline_at'],
+            evaluation_skill_binding=run['frozen'].get('evaluation_skill_binding'))
         run['stage'] = outcome['stage']
         if outcome.get('last_error') == 'animation_creation_cancel_requested':
             # The wrapper proves this particular render call stopped before

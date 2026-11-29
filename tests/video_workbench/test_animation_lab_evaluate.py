@@ -106,6 +106,8 @@ class Model:
                     sha256=hashlib.sha256(image).hexdigest(), media_type=header[5:].split(';')[0],
                     byte_length=len(image)))
         return raw, dict(post_attempts=1, automatic_retries=0,
+            system_prompt_sha256=hashlib.sha256(messages[0]['content'].encode('utf-8')).hexdigest(),
+            request_sha256='f'*64,
             model_image_evidence=dict(evidence_scope='completed_upstream_transport', images=images))
 
 

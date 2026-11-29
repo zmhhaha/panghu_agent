@@ -30,6 +30,10 @@ class VideoLearningAnalysis:
         require(type(seconds) is int and 60 <= seconds <= 3600,
                 'video_learning_analysis_budget_invalid')
         now, identity = self.clock(), 'analysis-' + new_id()
+        intent=self.store.preparation(owner,kind,body['request_id'],dict(body=body,reference=reference),
+            now=now,deadline_at=now+seconds,identities=dict(analysis_id=identity))
+        now=intent['created_at'];identity=intent['identities']['analysis_id']
+        require(self.clock()<intent['deadline_at'],'video_learning_analysis_preparation_expired',409)
         frozen = dict(reference=deepcopy(reference), goal=goal, max_seconds=seconds,
             # Remote decoders share a bounded network budget across samples.
             # Begin with an overview; a stopped role can request specific detail.
@@ -42,6 +46,8 @@ class VideoLearningAnalysis:
             input=None, input_sha256=None, input_refs=None, observation=None, job_id=None,
             result=None, observation_receipt=None, stop_requested=False, stop_proven=False,
             stop_reason=None, error=None, created_at=now, updated_at=now, deadline_at=now + seconds)
+        from .evaluation_skill_delivery import freeze_for_operation
+        value['evaluation_skill_binding']=freeze_for_operation(self,owner,identity,self.evaluation_skill_id)
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = self.store.request(owner, kind, body['request_id'], body, db=db)
@@ -171,6 +177,8 @@ class VideoLearningAnalysis:
             result=deepcopy(result), observation_receipt=deepcopy(receipt),
             sampling_ref=deepcopy(value.get('sampling_ref')),sampling_delivery=deepcopy(value.get('sampling_delivery')),
             status='completed', stop_proven=True))
+        if 'evaluation_skill_binding' in value:
+            value['role_operations'][-1]['evaluation_skill_binding']=deepcopy(value['evaluation_skill_binding'])
         value.update(remote_observation_pending=deepcopy(request), state='observing_reference',
             observation_receipt=deepcopy(receipt), operation_status='observing')
         self._save_analysis(value)
@@ -262,8 +270,10 @@ class VideoLearningAnalysis:
                                 expected_operation_id=value.get('active_operation_id',value['id']))
                         value['input_refs'] = self.reviewer.upload(value['input'], files)
                         self._save_analysis(value)
+                    from .evaluation_skill_delivery import submission_options
                     submit = self.reviewer.prepare_submission(value.get('active_operation_id', value['id']), value['input'],
-                        value['deadline_at'], value['input_refs'])
+                        value['deadline_at'], value['input_refs'],
+                        **submission_options(value,skill_id=self.evaluation_skill_id))
                     if not self.store.claim_analysis(owner, identity, self.clock()):
                         return self._analysis_public(self.store.analysis(owner, identity))
                     value['operation_status'] = 'claimed'

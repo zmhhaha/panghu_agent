@@ -180,7 +180,8 @@ class SceneSpaceProductionAdapter:
     Its start/get/lookup/cancel calls never borrow the historical film host.
     """
     def __init__(self,root,*,space_store,author,renderer,reviewer=None,structured_reviewer=None,library_adapter=None,
-                 enabled=False,budget=None,clock=time.time,material_noise_limit=64*1024*1024):
+                 enabled=False,budget=None,clock=time.time,material_noise_limit=64*1024*1024,
+                 evaluation_skills=None):
         _require(type(enabled) is bool)
         _require(type(material_noise_limit) is int and 1<=material_noise_limit<=64*1024*1024,
             'scene_appearance_policy_invalid')
@@ -191,6 +192,7 @@ class SceneSpaceProductionAdapter:
         self.reviewer=reviewer
         self.structured_reviewer=structured_reviewer
         self.library_adapter,self.enabled,self.clock=library_adapter,enabled,clock
+        self.evaluation_skills=evaluation_skills
         self.budget=deepcopy(budget) if budget is not None else default_budget()
         with closing(self._connect()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS scene_space_productions ('
@@ -231,7 +233,7 @@ class SceneSpaceProductionAdapter:
             db.commit()
         return value
 
-    def freeze_configuration(self,owner,project_id):
+    def freeze_configuration(self,owner,project_id,*,freeze_evaluation=True):
         _require(self.enabled and self.author is not None and self.reviewer is not None and self.renderer is not None,
             'scene_space_production_unavailable',503)
         _require(self.budget['model']['limit_calls']>0 and self.budget['model']['limit_tokens']>0
@@ -263,12 +265,19 @@ class SceneSpaceProductionAdapter:
             value.update(sample_capture=deepcopy(lossless), sampling_evidence_revision=1)
         if caps.get('appearance',{}).get('quality_policy_schema')=='video.scene-appearance-policy.v1':
             value['material_noise_limit']=self.material_noise_limit
+        if freeze_evaluation:
+            from agent_service.evaluation_skills import configured_repository,validate_binding
+            value['evaluation_skill_binding']=validate_binding(
+                (self.evaluation_skills or configured_repository()).freeze('picture-learning-review'),
+                expected_skill_id='picture-learning-review')
         value['configuration_sha256']=digest(value)
         return value
 
     def _classified_configuration(self, value):
         """Existing explicitly requested source-import recovery contract only."""
         value = deepcopy(value)
+        # Existing classified recovery keeps its own original frozen contract.
+        value.pop('evaluation_skill_binding', None)
         _require(self.structured_reviewer is not None and value.get('sample_capture') is not None,
                  'scene_space_classified_review_unavailable', 503)
         selected = self.structured_reviewer
@@ -470,7 +479,7 @@ class SceneSpaceProductionAdapter:
 
     def source_import_configuration(self,owner,project_id):
         from .scene_source_import import LIMITS
-        configuration=self._classified_configuration(self.freeze_configuration(owner,project_id))
+        configuration=self._classified_configuration(self.freeze_configuration(owner,project_id,freeze_evaluation=False))
         _require(self._classified({'configuration':configuration}),
             'scene_source_import_classified_review_required',503)
         configuration.update(max_pre_export_repairs=0,source_import_limits=deepcopy(LIMITS),
@@ -921,7 +930,7 @@ class SceneSpaceProductionAdapter:
         operation=row['author_operation_id'];document=row['author_document']
         if not row['author_submit_attempted']:
             if not admit:return row
-            current=self.freeze_configuration(row['owner'],row['project_id'])
+            current=self.freeze_configuration(row['owner'],row['project_id'],freeze_evaluation=False)
             _require(all(current[key]==row['configuration'][key] for key in (
                 'author_profile','author_revision','render_capability')),
                 'scene_space_production_configuration_changed',409)
@@ -1312,8 +1321,14 @@ class SceneSpaceProductionAdapter:
             row['review']=dict(id='scene-review-'+row['run_id']
                 +('-r'+str(row['attempt']) if row.get('attempt') else ''),document=document,input_sha256=digest(document),
                 input_refs=None,attempted=False,job_id=None,result=None,usage=None)
+            if 'evaluation_skill_binding' in row['configuration']:
+                from agent_service.evaluation_skills import validate_binding
+                row['review']['evaluation_skill_binding']=validate_binding(
+                    row['configuration']['evaluation_skill_binding'],expected_skill_id='picture-learning-review')
             self._write(row)
         review=row['review'];document=review['document']
+        _require(review.get('evaluation_skill_binding')==row['configuration'].get('evaluation_skill_binding'),
+            'scene_space_review_skill_changed',409)
         if not review['attempted']:
             if not admit:return row
             if grant:
@@ -1341,6 +1356,10 @@ class SceneSpaceProductionAdapter:
                         expected_operation_id=review['id'])
                 review['input_refs']=gateway.upload(document,files);self._write(row)
             limits=({'model_limits':grant['model_limits']} if grant else {})
+            if 'evaluation_skill_binding' in review:
+                from agent_service.evaluation_skills import validate_binding
+                limits['evaluation_skill_binding']=validate_binding(review['evaluation_skill_binding'],
+                    expected_skill_id='picture-learning-review')
             call=gateway.prepare_submission(review['id'],document,row['deadline_at'],review['input_refs'],**limits)
             self._reserve_model(row,review['id'],phase='review')
             review['attempted']=True;self._write(row)

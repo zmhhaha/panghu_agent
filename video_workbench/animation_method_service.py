@@ -500,7 +500,8 @@ def _effect_views(runs, demonstrations, memberships=(), deletions=(), separation
 class AnimationMethodService(EffectClassifiedReviewMixin):
     def __init__(self, root, *, author_gateway, review_gateway, renderer, clock=time.time,
                  runtime_capabilities=None, knowledge_store=None, manim_coordinator=None,
-                 collaboration_gateway=None, library_adapter=None, classified_review_gateway=None):
+                 collaboration_gateway=None, library_adapter=None, classified_review_gateway=None,
+                 evaluation_skills=None,evaluation_skill_snapshots=None):
         self.root = Path(root).absolute()
         _require(not any(path.is_symlink() for path in (self.root, *self.root.parents)))
         self.root.mkdir(parents=True, exist_ok=True)
@@ -509,6 +510,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         self.commissions = AnimationMethodCommissionStore(self.root / 'commissions.sqlite3', clock=clock)
         self.author, self.reviewer, self.renderer = author_gateway, review_gateway, renderer
         self.classified_reviewer = classified_review_gateway
+        from .evaluation_skill_delivery import configured_repository
+        self.evaluation_skills=configured_repository(evaluation_skills)
+        self.evaluation_skill_snapshots=evaluation_skill_snapshots
         self.collaboration_author = collaboration_gateway
         self.manim = manim_coordinator
         from .lab_resource_stage import LabResourceStage
@@ -2129,6 +2133,38 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         active_protocol.validate_input(document)
         return document
 
+    def _reserve_effect_review(self,owner,run,document,key):
+        existing=next((operation for operation in self.commissions.operations(owner,run['id'])
+            if operation['stage']=='review' and operation['idempotency_key']==key),None)
+        selected=existing
+        if selected is None and run['frozen'].get('retry_of_commission_id'):
+            previous=self.commissions.get(owner,run['frozen']['retry_of_commission_id'])
+            candidate=next((row for row in run['candidates']
+                if row['id']==document.get('comparison',{}).get('candidate_id')),None)
+            if candidate is not None:
+                rendered=self._artifact_operation_id(owner,candidate['operation_id'])
+                original=next((row for row in previous['candidates']
+                    if self._artifact_operation_id(owner,row['operation_id'])==rendered),None)
+                if original is not None:
+                    selected=next((operation for operation in reversed(previous['operations'])
+                        if operation['stage']=='review' and operation['status']!='completed'
+                        and operation['input'].get('comparison',{}).get('candidate_id')==original['id']),None)
+        if self._effect_review_binding(run) is not None or selected is not None \
+                and 'evaluation_skill_binding' not in selected:
+            return self.commissions.reserve(owner,run['id'],'review',document,key)
+        from .evaluation_skill_delivery import freeze_for_operation,submission_options
+        binding=(submission_options(selected,skill_id='effect-review')['evaluation_skill_binding']
+            if selected is not None else freeze_for_operation(self,owner,
+                'effect-review-'+digest(dict(commission_id=run['id'],key=key)),'effect-review'))
+        from agent_service.evaluation_skills import render_text,EFFECT_INPUT_POLICY_SURFACE
+        document=deepcopy(document)
+        policy=document.get('constraints',{}).get('quality_review_policy')
+        _require(type(policy) is dict and type(policy.get('instruction')) is str,
+            'evaluation_skill_effect_policy_missing',409)
+        policy['instruction'],receipt=render_text(policy['instruction'],binding,surface=EFFECT_INPUT_POLICY_SURFACE)
+        return self.commissions.reserve(owner,run['id'],'review',document,key,
+            evaluation_skill_binding=binding,evaluation_skill_policy_receipt=receipt)
+
     def _advance_agent(self, owner, run, operation):
         collaborative = operation['input'].get('schema') == 'video.animation-collaboration-input.v1'
         if collaborative:
@@ -2176,8 +2212,10 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                                                   for row in refs), 'animation_method_input_manifest_invalid')
                 self.commissions.record_input_manifest(owner, operation['id'], sorted([
                     dict(path=row['path'], sha256=row['sha256']) for row in refs], key=lambda row: row['path']))
+            from .evaluation_skill_delivery import submission_options
             admit = gateway.prepare_submission(operation['id'], operation['input'], run['deadline_at'], refs,
-                **self._effect_classified_submission_options(run, operation))
+                **self._effect_classified_submission_options(run, operation),
+                **submission_options(operation,skill_id='effect-review'))
             claim = self.commissions.claim(owner, operation['id'])
             if claim['submission_claimed']:
                 try:
@@ -2678,8 +2716,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         self.commissions.stop(owner, commission_id, 'failed', dict(
                             message='当前无损画面证据不满足所选评审协议；保留原渲染，不提交评审任务', code=error.code))
                         return
-                    self.commissions.reserve(owner, commission_id, 'review', document,
-                        'review-' + candidate['id'])
+                    self._reserve_effect_review(owner,run,document,'review-'+candidate['id'])
                     return
                 best = next((row for row in _candidates(run) if row['id'] == run['best_candidate_id']
                              and row['id'] != candidate['id']), None)
@@ -2708,8 +2745,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         _require(path.read_bytes() == raw, 'animation_method_frame_changed', 409)
                     else:
                         path.write_bytes(raw)
-                self.commissions.reserve(owner, commission_id, 'review', document,
-                                         'review-' + candidate['id'])
+                self._reserve_effect_review(owner,run,document,'review-'+candidate['id'])
                 return
             if len(run['reviews']) >= 2 and all(row['outcome'] in {'equal', 'regressed', 'inconclusive'}
                     for row in run['reviews'][-2:]) and len({digest(row['strategy']) for row in run['candidates'][-2:]}) >= 2:

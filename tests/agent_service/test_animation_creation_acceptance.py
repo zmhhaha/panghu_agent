@@ -36,14 +36,29 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def test_original_packed_review_accepts_frozen_skill_and_keeps_image_transport_checks(tmp_path):
+    from agent_service.evaluation_skills import freeze
+    binding = freeze('production-review')
+    directory,root = capture(tmp_path,review_profile=visual.REVIEW_PACKED_PROFILE,
+        evaluation_skill_binding=binding)
+    _,report = admission.assess_candidate(directory)
+    assert report['profile'] == visual.REVIEW_PACKED_PROFILE
+    assert read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
+    with pytest.raises(ServiceError,match='image_evidence_mismatch'):
+        admission.assess_candidate(directory)
+
+
 def edit(root, name, change):
     value = read(root / name)
     change(value)
     save(root / name, value)
 
 
-def capture(tmp_path, role='review', *, review_profile=visual.REVIEW_SEQUENCE_PROFILE):
-    pilot = make_pilot(tmp_path, review_profile=review_profile, with_observer=False)
+def capture(tmp_path, role='review', *, review_profile=visual.REVIEW_SEQUENCE_PROFILE,
+        evaluation_skill_binding=None):
+    pilot = make_pilot(tmp_path, review_profile=review_profile, with_observer=False,
+        evaluation_skill_binding=evaluation_skill_binding)
     directory = tmp_path / ('candidate-animation-' + role + '-p1')
     root = directory / 'candidate-output'
     request, captured, record = (read(root / name) for name in

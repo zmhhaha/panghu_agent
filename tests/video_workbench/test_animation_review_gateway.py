@@ -15,7 +15,7 @@ from agent_service.profiles import video_animation_create as creation
 from agent_service.profiles import video_animation_review as visual
 from video_workbench.animation_review_gateway import (
     AnimationObserveGateway, AnimationReviewGateway, AnimationCreateGateway,
-    AnimationSequenceReviewGateway, AnimationBatchReviewGateway)
+    AnimationSequenceReviewGateway, AnimationBatchReviewGateway, AnimationInputReviewGateway)
 
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1sAAAAASUVORK5CYII=')
@@ -108,14 +108,16 @@ class Peer:
             receipt = dict(schema='agent-model-image-evidence.v1', job_id=JOB,
                 attempt_id=ATTEMPT, request_sha256='c' * 64,
                 evidence_scope='completed_upstream_transport',
-                images=[dict(sha256=hashlib.sha256(PNG).hexdigest(), model_request_completed=True,
+                images=[dict(sha256=frame['sha256'], model_request_completed=True,
                     model_request_sha256='d' * 64, media_type='image/png', byte_length=len(PNG),
-                    input_item_index=1, part_index=0)])
+                    input_item_index=1, part_index=index)
+                    for index,frame in enumerate(self.document['observation']['frames'])])
             receipt.update(self.receipt_change)
             return httpx.Response(200, json=receipt)
         raise AssertionError((method, path))
 
     def complete(self, operation_id, document):
+        self.document = deepcopy(document)
         result = result_document(self.gateway_class.profile, document)
         self.content = canonical_bytes(result)
         self.manifest = frozen_manifest(JOB, ATTEMPT, [dict(artifact_id=ARTIFACT,
@@ -287,3 +289,45 @@ def test_image_receipt_cannot_bypass_the_completed_attempt_proof(wire, change):
     with pytest.raises(ServiceError, match='animation_frame_receipt_attempt_unproven'):
         gateway.model_frame_receipt(JOB)
     assert peer.count('GET', '/v1/jobs/' + JOB + '/model-image-evidence') == 0
+
+
+def test_evaluation_binding_is_task_metadata_and_keeps_original_uploaded_visual_document(monkeypatch):
+    from agent_service.evaluation_skills import freeze
+    monkeypatch.setattr('video_workbench.animation_review_gateway.time.time', lambda: 1000.0)
+    peer = Peer(AnimationInputReviewGateway)
+    with AgentClient('http://agent.invalid', 'offline-animation-token-' + 'a' * 32,
+                     transport=httpx.MockTransport(peer)) as client:
+        gateway = AnimationInputReviewGateway(client)
+        document = visual_document()
+        original = deepcopy(document)
+        files = {gateway.input_name:canonical_bytes(document), **{
+            frame['file_name']:PNG for frame in document['observation']['frames']}}
+        refs = gateway.upload(document, files)
+        binding = freeze('production-review')
+        gateway.submit('frozen-evaluation', document, 1200, refs, evaluation_skill_binding=binding)
+        assert peer.request['task'] == dict(input_sha256=digest(original), evaluation_skill_binding=binding)
+        assert document == original and peer.uploads == files and peer.request['inputs'] == refs
+        assert peer.count('POST', '/v1/jobs') == 1
+
+
+@pytest.mark.parametrize('gateway_class,skill_id', [
+    (AnimationInputReviewGateway, 'picture-learning-review'),
+    (AnimationCreateGateway, 'production-review'),
+    (AnimationReviewGateway, 'production-review'),
+])
+def test_cross_family_author_and_historical_profiles_cannot_receive_evaluation_binding(
+        monkeypatch, gateway_class, skill_id):
+    from agent_service.evaluation_skills import freeze
+    monkeypatch.setattr('video_workbench.animation_review_gateway.time.time', lambda: 1000.0)
+    peer = Peer(gateway_class)
+    with AgentClient('http://agent.invalid', 'offline-animation-token-' + 'a' * 32,
+                     transport=httpx.MockTransport(peer)) as client:
+        gateway = gateway_class(client)
+        document = visual_document() if gateway.visual_input else creation_document()
+        files = {gateway.input_name:canonical_bytes(document), **({
+            frame['file_name']:PNG for frame in document['observation']['frames']} if gateway.visual_input else {})}
+        refs = gateway.upload(document, files)
+        with pytest.raises(ServiceError, match='evaluation_skill'):
+            gateway.submit('wrong-evaluation', document, 1200, refs,
+                evaluation_skill_binding=freeze(skill_id))
+        assert peer.count('POST', '/v1/jobs') == 0

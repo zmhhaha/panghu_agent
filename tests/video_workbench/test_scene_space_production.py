@@ -145,8 +145,8 @@ def scene_env(legacy_env,tmp_path):
     env.adapter=SceneSpaceProductionAdapter(tmp_path/'scene-production',space_store=env.spaces,
         author=env.author,reviewer=env.reviewer,renderer=env.renderer,enabled=True)
     env.current_scene_configuration=env.adapter.freeze_configuration
-    def legacy_configuration(owner,project_id):
-        value=env.current_scene_configuration(owner,project_id)
+    def legacy_configuration(owner,project_id,**options):
+        value=env.current_scene_configuration(owner,project_id,**options)
         for key in ('pre_export_gate_revision','max_preview_clip_frames','model_job_reserve_calls','model_job_reserve_tokens'):
             value.pop(key,None)
         value.update(max_pre_export_repairs=0,

@@ -32,6 +32,7 @@ RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" -r /app/requireme
 # All application modules and their image-owned resource bundles come from Git.
 COPY agent_service/ /app/agent_service/
 COPY video_workbench/ /app/video_workbench/
+RUN python -c "from agent_service.evaluation_skills import configured_repository,SURFACES; r=configured_repository(); [r.freeze(s) for s in SURFACES]"
 ARG SOURCE_REVISION
 RUN python -c "import os,re; assert re.fullmatch(r'[0-9a-f]{40}',os.environ['SOURCE_REVISION'])" \
     && python -c "from agent_service.profiles.video_animation_method import verified_bundle; from video_workbench.animation_method_renderer import MethodAnimationRenderer; verified_bundle()" \

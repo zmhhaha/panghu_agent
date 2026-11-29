@@ -19,7 +19,7 @@ from test_picture_learning_profile import document, result, PNG
 import test_animation_method_acceptance as fixtures
 
 
-def capture(tmp_path, monkeypatch, review=True):
+def capture(tmp_path, monkeypatch, review=True, *, evaluation_skill_binding=None):
     """Reuse the established signed candidate envelope/pod fixture, with new inputs."""
     old_write = fixtures.write_scenario
 
@@ -42,7 +42,8 @@ def capture(tmp_path, monkeypatch, review=True):
     monkeypatch.setattr(fixtures, 'document', value)
     monkeypatch.setattr(fixtures, 'output', result)
     monkeypatch.setattr(fixtures, 'write_scenario', projected)
-    directory,root,context,artifact = fixtures.capture(tmp_path,review=review)
+    directory,root,context,artifact = fixtures.capture(tmp_path,review=review,
+        evaluation_skill_binding=evaluation_skill_binding)
     request = fixtures.read(root/'candidate-request.json')['envelope']
     change = dict(allowed_tools=['read_inputs','skill_search','skill_read','write'])
     fixtures.edit(root,'candidate-result.json',lambda value:value['observations']['capability'].update(change))
@@ -70,6 +71,18 @@ def test_real_custody_verifier_accepts_new_review_protocol_without_artistic_appr
     assert summary['accepted_host'] is True and summary['enabled'] is False
     assert summary['deployment_performed'] is False and summary['model_requests'] == 0
     assert {path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in root.iterdir()} == before
+
+
+def test_original_review_accepts_frozen_skill_without_bypassing_image_transport(tmp_path,monkeypatch):
+    from agent_service.evaluation_skills import freeze
+    binding = freeze('picture-learning-review')
+    directory,root,_,_ = capture(tmp_path,monkeypatch,evaluation_skill_binding=binding)
+    _,report = admission.assess_candidate(directory)
+    assert report['profile'] == protocol.REVIEW_PROFILE
+    assert fixtures.read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    fixtures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
+    with pytest.raises(ServiceError,match='image_evidence_missing'):
+        admission.assess_candidate(directory)
 
 
 @pytest.mark.parametrize('review',[False,True])

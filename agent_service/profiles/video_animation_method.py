@@ -281,8 +281,10 @@ class VideoAnimationMethodProfile:
         self.required_model_capabilities = ('text', 'tool_calls', 'vision') if review else ('text', 'tool_calls')
 
     def validate_task(self, task):
-        _require(type(task) is dict and set(task) == {'input_sha256'})
+        _require(type(task) is dict and {'input_sha256'} <= set(task) <= {'input_sha256','evaluation_skill_binding'})
         _digest(task['input_sha256'])
+        from .evaluation_skill_task import validate_task_binding
+        validate_task_binding(task,'effect-review',enabled=self.review)
 
     def _input(self, workspace, task, input_root=None):
         self.validate_task(task)
@@ -308,7 +310,7 @@ class VideoAnimationMethodProfile:
     def build_prompt(self, task):
         self.validate_task(task)
         bundle = verified_bundle()
-        return (bundle['method-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
+        prompt = (bundle['method-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
                 + '\nRole: ' + ('independent reviewer' if self.review else 'method planner and creator')
                 + '\nCall read_inputs once to obtain all immutable inputs. Input SHA-256: '
                 + task['input_sha256'] + '. Write the single result to output.json. '
@@ -316,6 +318,8 @@ class VideoAnimationMethodProfile:
                 'Never execute scene code, open a browser, fetch references, render, call a model, or publish. '
                 'In review mode use only actually supplied media, preserve observation limitations and '
                 'return insufficient_evidence for unsupported movement or audio judgements.')
+        from .evaluation_skill_task import apply_profile_prompt
+        return apply_profile_prompt(prompt,task,'effect-review','effect-profile-prompt')
 
     def collect_output(self, workspace, envelope, proof):
         _require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id

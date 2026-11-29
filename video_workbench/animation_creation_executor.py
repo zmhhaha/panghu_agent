@@ -46,7 +46,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                   remote_reference_cookie_file=None, remote_reference_dns='system',
                   enable_scene_space_rendering=False,
                   wikiskill_recovery_manifest_file=None, wikiskill_recovery_manifest_sha256=None,
-                  wikiskill_recovery_owner=None):
+                  wikiskill_recovery_owner=None, evaluation_skills=None):
     if enable_isolated_rendering is not True:
         raise ValueError('animation_creation_isolated_rendering_opt_in_required')
     if method_protocol not in {'skills', 'legacy'}:
@@ -80,6 +80,8 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
         assets_dir=assets_dir, enabled=True)
     from .visual_sampling import VisualSamplingService
     from .visual_sampling_http import FormalSamplingTransport
+    from .evaluation_skill_delivery import configured_repository
+    evaluation_skills = configured_repository(evaluation_skills)
     sampling = VisualSamplingService(Path(root) / 'visual-sampling')
     sampling_transport = FormalSamplingTransport(Path(root) / 'sampling-transfers', sampling)
     client = AgentClient(agent_url, agent_token, timeout=30)
@@ -110,6 +112,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
             classified_gateway.task_timeout_seconds = 3600
         service = AnimationCreationService(root, creation_gateway=AnimationCreateGateway(client),
             review_gateway=AnimationInputReviewGateway(client), renderer=renderer,
+            evaluation_skills=evaluation_skills,
             historical_review_gateways={'video.animation-review.v3': AnimationBatchReviewGateway(client)})
         service.sampling_service = sampling
         methods = film_resources = None
@@ -121,6 +124,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
             author = AnimationSkillMethodAuthorGateway if method_protocol == 'skills' else AnimationMethodAuthorGateway
             reviewer = AnimationSkillMethodReviewGateway if method_protocol == 'skills' else AnimationMethodReviewGateway
             methods = AnimationMethodService(Path(root) / 'method-lab',
+                evaluation_skills=evaluation_skills,
                 author_gateway=author(method_client),
                 review_gateway=reviewer(method_client),
                 classified_review_gateway=classified_gateway,
@@ -213,6 +217,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                 raise ValueError('picture_learning_distinct_credentials_required')
             picture_client = AgentClient(agent_url, picture_token, timeout=30)
             pictures = PictureLearningService(Path(root) / 'picture-lab',
+                evaluation_skills=evaluation_skills,
                 remote_media_adapter=remote_references,
                 classified_review_gateway=classified_gateway,
                 author_gateway=PictureAuthorGateway(picture_client),
@@ -257,6 +262,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                 raise ValueError('video_learning_distinct_credentials_required')
             video_learning_client = AgentClient(agent_url, video_token, timeout=30)
             videos = VideoLearningService(Path(root) / 'video-lab',
+                evaluation_skills=evaluation_skills,
                 remote_media_adapter=remote_references,
                 classified_review_gateway=classified_gateway,
                 author_gateway=VideoLearningAuthorGateway(video_learning_client),

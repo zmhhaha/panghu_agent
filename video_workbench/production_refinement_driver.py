@@ -35,7 +35,7 @@ class ProductionRefinementDriver:
     """
 
     def __init__(self, store, film_creation, review_gateway, root, *, review_timeout_seconds=600,
-                 sampling_client=None):
+                 sampling_client=None, evaluation_skills=None):
         self.store, self.film, self.reviewer = store, film_creation, review_gateway
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -45,6 +45,7 @@ class ProductionRefinementDriver:
         require(type(review_timeout_seconds) is int and 30 <= review_timeout_seconds <= 600)
         self.review_timeout = review_timeout_seconds
         self.sampling_client = sampling_client
+        self.evaluation_skills = evaluation_skills
 
     def authorize(self, owner, project_id):
         with self.store.transaction() as db:
@@ -107,6 +108,12 @@ class ProductionRefinementDriver:
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
             review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout)
+        from agent_service.evaluation_skills import configured_repository, validate_binding
+        require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
+            'production_refinement_skill_review_profile_required', 503)
+        repository = self.evaluation_skills or configured_repository()
+        result['evaluation_skill_binding'] = validate_binding(repository.freeze('production-review'),
+            expected_skill_id='production-review')
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         self._reviewer(result).preflight(result['review_deadline_at'])
         return result
@@ -276,7 +283,12 @@ class ProductionRefinementDriver:
             deadline = context['review_deadline_at']
             reviewer.preflight(deadline)
             refs = reviewer.upload(document, files)
-            return digest(document), reviewer.prepare_submission(key, document, deadline, refs)
+            options = {}
+            if 'evaluation_skill_binding' in context:
+                from agent_service.evaluation_skills import validate_binding
+                options['evaluation_skill_binding'] = validate_binding(context['evaluation_skill_binding'],
+                    expected_skill_id='production-review')
+            return digest(document), reviewer.prepare_submission(key, document, deadline, refs, **options)
         request = self._request(stage, context, state)
         if stage == 'module':
             index = request['current_scene_index']

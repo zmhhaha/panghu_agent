@@ -281,7 +281,7 @@ Return only one JSON object conforming exactly to the supplied output contract.
 '''
 
 
-def build_review_messages(request, images):
+def build_review_messages(request, images, *, evaluation_skill_binding=None):
     """Construct transport-neutral multimodal messages, checking every real image."""
     _request_integrity(request)
     _require(type(images) is dict, 'visual_review_images')
@@ -306,7 +306,12 @@ def build_review_messages(request, images):
         content.append(dict(type='text', text=f"Image {frame['id']} ({frame['variant']}, {frame['time_seconds']}s)"))
         content.append(dict(type='image_url', image_url=dict(
             url=f"data:{frame['mime_type']};base64," + base64.b64encode(raw).decode('ascii'))))
-    return [dict(role='system', content=SYSTEM_PROMPT), dict(role='user', content=content)]
+    system = SYSTEM_PROMPT
+    if evaluation_skill_binding is not None:
+        from agent_service.evaluation_skills import apply_text,validate_binding
+        binding = validate_binding(evaluation_skill_binding, expected_skill_id='capability-review')
+        system = apply_text(system, binding, surface='capability-system-prompt')
+    return [dict(role='system', content=system), dict(role='user', content=content)]
 
 
 def _image_dimensions(raw, mime):

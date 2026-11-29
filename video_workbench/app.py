@@ -633,7 +633,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                skill_gateway=None, skill_adapter=None, skill_production=True, film_creation=None,
                resource_planning_gateway=None, resource_producer_catalog=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
-               rendering_foundation_enabled=None):
+               rendering_foundation_enabled=None, evaluation_skills=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -881,10 +881,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             from .visual_sampling_http import VisualSamplingClient
             from .production_refinement_driver import ProductionRefinementDriver
             from .production_refinement_service import ProductionRefinementService
+            from .evaluation_skill_delivery import configured_repository
             refinement_root = Path(store.path).with_name('formal-refinement')
             refinement_service = ProductionRefinementService(
                 Path(store.path).with_name('production-refinements.sqlite3'), production_sequence_store,
                 ProductionRefinementDriver(store, film_creation, FilmReviewGateway(method_client), refinement_root,
+                    evaluation_skills=configured_repository(evaluation_skills),
                     sampling_client=VisualSamplingClient(method_client)))
     refinement_workflow = ProductionRefinementWorkflow(store, production_sequence_store, refinement_service,
         enabled=bool(refinement_enabled and refinement_service is not None),

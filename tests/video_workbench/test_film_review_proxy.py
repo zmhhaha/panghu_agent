@@ -304,23 +304,33 @@ def test_private_body_limit_is_applied_before_reading_the_claimed_input(work):
         assert peer.calls == []
 
 
-def test_workbench_bound_client_crosses_private_http_and_returns_real_review_evidence(work):
+@pytest.mark.parametrize('bind_skill', [False, True])
+def test_workbench_bound_client_crosses_private_http_and_returns_real_review_evidence(work, bind_skill):
     from video_workbench.animation_creation_http import CreationAPIClient
     from video_workbench.film_review_client import FilmReviewGateway
     from agent_service.contracts import digest
 
     service, _, peer, request = work
     request['operation_id'] = 'formal:review-1'
+    options = {}
+    if bind_skill:
+        from agent_service.evaluation_skills import configured_repository
+        options['evaluation_skill_binding'] = configured_repository().freeze('production-review')
+    original_document = deepcopy(request['document'])
     with serving(CreationHTTPServer(object(), TOKEN, pump=False, film_review_service=service)) as server:
         transport = CreationAPIClient('http://127.0.0.1:' + str(server.server_port), TOKEN)
         bound = FilmReviewGateway(transport).for_context(OWNER, request['project_id'], request['source'],
             source_sha256=request['source_sha256'])
         _, files = validate_request(request)
         refs = bound.upload(request['document'], files)
-        admit = bound.prepare_submission(request['operation_id'], request['document'], request['deadline_at'], refs)
+        admit = bound.prepare_submission(request['operation_id'], request['document'], request['deadline_at'], refs,
+            **options)
         assert peer.count('POST', '/v1/jobs') == 0
         assert admit()['job_id'] == request['operation_id']
         assert bound.lookup(request['operation_id'])['state'] == 'queued'
+        assert peer.request['task'].get('evaluation_skill_binding') == options.get('evaluation_skill_binding')
+        assert peer.request['task']['input_sha256'] == digest(original_document)
+        assert request['document'] == original_document
         remote = peer.request['business_ref'][len(AnimationInputReviewGateway.business_prefix):]
         expected = peer.complete(remote, request['document'])
         assert bound.poll(request['operation_id'])['state'] == 'completed'

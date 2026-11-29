@@ -1,0 +1,304 @@
+{
+  "schema": "panghu.evaluation-skill-provenance.v1",
+  "skill_name": "capability-review",
+  "source_repository": "https://github.com/zmhhaha/panghu_agent",
+  "source_commit": "84c2f00018b0fea00fba42cc627efee20f082208",
+  "runtime_connected": false,
+  "status": "p2.1-original-review-content-export-only",
+  "original_profiles": [],
+  "original_bundle_revision": null,
+  "original_consumer": "animation_lab_evaluate.model_review -> animation_lab_review.build_review_messages -> VisualModel.review (direct llm-service request)",
+  "content_scope": "Selected original review guidance. Complete original mixed procedures, contracts and Python prompt/decision sources are audit baselines, not replacement specifications.",
+  "excluded_from_guidance": [
+    "tool permissions and execution authority",
+    "capture/decoder/selection plans and sampling budgets",
+    "timeouts and task lifecycle",
+    "input/output schemas and validation rules",
+    "executable score/selection/stop/adoption gates",
+    "authoring/source generation and changed-content transfer planning",
+    "new classified review standards"
+  ],
+  "evidence_limits": "Evidence-insufficiency prose describes what can be concluded from supplied images; it does not define or modify sampling.",
+  "historical_note": "The paused video.picture-learning-review.v2 classified standard is not enabled or selected by these exports. Original method-review.v2 has a different identity.",
+  "sources": [
+    {
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "source_bytes": 26287,
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "snapshot_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3"
+    },
+    {
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "source_bytes": 9012,
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "snapshot_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611"
+    },
+    {
+      "source_path": "video_workbench/animation_lab_evaluate.py",
+      "source_sha256": "7675c581cbb11cc523da72580f0d2acbb2bb70231cfb80191d55574d97878433",
+      "source_bytes": 22061,
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_evaluate.py",
+      "snapshot_sha256": "7675c581cbb11cc523da72580f0d2acbb2bb70231cfb80191d55574d97878433"
+    },
+    {
+      "source_path": "video_workbench/animation_lab_model.py",
+      "source_sha256": "b0ac2eda37e349d4eb53b93272319a0ebe73db96e839252500a5254bfb82dbcf",
+      "source_bytes": 8002,
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_model.py",
+      "snapshot_sha256": "b0ac2eda37e349d4eb53b93272319a0ebe73db96e839252500a5254bfb82dbcf"
+    }
+  ],
+  "selections": [
+    {
+      "id": "original-review-1",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 58,
+        "end_byte": 178
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 0,
+      "exported_end_byte": 120,
+      "exported_sha256": "2ffb73263a5fed179bef820dfa321233010ed9773069e36a91cd82c3b3c4807b",
+      "exported_bytes": 120,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-2",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 437,
+        "end_byte": 530
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 122,
+      "exported_end_byte": 215,
+      "exported_sha256": "c43877d473c99949b78d2527201b1ef0a2f390876f7c8b625ea28c54a497794e",
+      "exported_bytes": 93,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-3",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 531,
+        "end_byte": 648
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 217,
+      "exported_end_byte": 334,
+      "exported_sha256": "61f21ad52a4d0cc5e9dd2cf70378d68ff14a2915a892931d8a3cb63203366e33",
+      "exported_bytes": 117,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-4",
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 22,
+        "end_lineno": 22,
+        "literal_value_sha256": "9abd51f6c5726486dc840f64b90c7e375db0e53d4e3aad4eece76a92e55b0873",
+        "literal_value_bytes": 93,
+        "start_byte": 0,
+        "end_byte": 93
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 336,
+      "exported_end_byte": 429,
+      "exported_sha256": "9abd51f6c5726486dc840f64b90c7e375db0e53d4e3aad4eece76a92e55b0873",
+      "exported_bytes": 93,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-5",
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 23,
+        "end_lineno": 23,
+        "literal_value_sha256": "c5c65881ef00fc47f3811533f51aa4af4fdba33857ef8650fe2d31e3495b88eb",
+        "literal_value_bytes": 93,
+        "start_byte": 0,
+        "end_byte": 93
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 431,
+      "exported_end_byte": 524,
+      "exported_sha256": "c5c65881ef00fc47f3811533f51aa4af4fdba33857ef8650fe2d31e3495b88eb",
+      "exported_bytes": 93,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-6",
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 24,
+        "end_lineno": 24,
+        "literal_value_sha256": "0d3d0bf5dd3d7de5ab521752fafa1d82ce74d6bb9e552d20844b9dcd3b346e37",
+        "literal_value_bytes": 70,
+        "start_byte": 0,
+        "end_byte": 70
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 526,
+      "exported_end_byte": 596,
+      "exported_sha256": "0d3d0bf5dd3d7de5ab521752fafa1d82ce74d6bb9e552d20844b9dcd3b346e37",
+      "exported_bytes": 70,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-7",
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 25,
+        "end_lineno": 25,
+        "literal_value_sha256": "95dcd663a9a615ed449ec61009e1087672d48b82a45583f899c6717ed0c5dcad",
+        "literal_value_bytes": 96,
+        "start_byte": 0,
+        "end_byte": 96
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 598,
+      "exported_end_byte": 694,
+      "exported_sha256": "95dcd663a9a615ed449ec61009e1087672d48b82a45583f899c6717ed0c5dcad",
+      "exported_bytes": 96,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-8",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 179,
+        "end_byte": 229
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 696,
+      "exported_end_byte": 746,
+      "exported_sha256": "880d894865d82d1cf9c904436447b0f0abd91d5765fcd8112c6e9c1faa0cce9d",
+      "exported_bytes": 50,
+      "selection_scope": "Verbatim original review method or conclusion-scope prose; no new evaluation standard or executable gate."
+    },
+    {
+      "id": "original-review-9",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 754,
+        "end_byte": 801
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 748,
+      "exported_end_byte": 795,
+      "exported_sha256": "72f13e5f6101977d7ced4315b8c7d664db339b9498a7786125c04dc684dc6435",
+      "exported_bytes": 47,
+      "selection_scope": "Verbatim original review method or conclusion-scope prose; no new evaluation standard or executable gate."
+    },
+    {
+      "id": "original-review-10",
+      "source_path": "video_workbench/animation_lab_review.py",
+      "source_sha256": "db6001149d31b8c2a6de24dd4f4f50917c20e3f9235eb3f3349cf876103400e3",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_review.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 264,
+        "end_lineno": 281,
+        "literal_value_sha256": "b83b7a153049b4086f848136051d157699a78d7552743ac94a210a61ee46fb10",
+        "literal_value_bytes": 1293,
+        "start_byte": 802,
+        "end_byte": 863
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 797,
+      "exported_end_byte": 858,
+      "exported_sha256": "99f419c5009cce54fcf7ad3e19760250fc2ceab6ebc4f4866736b3ac1959d141",
+      "exported_bytes": 61,
+      "selection_scope": "Verbatim original review method or conclusion-scope prose; no new evaluation standard or executable gate."
+    },
+    {
+      "id": "original-review-11",
+      "source_path": "video_workbench/animation_lab_candidates.py",
+      "source_sha256": "33fd4bbbc5c4320614b86a0d9ecfe4301a636aa3c6b6e3cb32ece7173ec0d611",
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/animation_lab_candidates.py",
+      "selector": {
+        "kind": "ast-constant",
+        "lineno": 21,
+        "end_lineno": 21,
+        "literal_value_sha256": "97dcded8d94c8e0232d08ba8bdcebacb5d5559ea72addc5a3ae66ed9301271fc",
+        "literal_value_bytes": 83,
+        "start_byte": 0,
+        "end_byte": 83
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 860,
+      "exported_end_byte": 943,
+      "exported_sha256": "97dcded8d94c8e0232d08ba8bdcebacb5d5559ea72addc5a3ae66ed9301271fc",
+      "exported_bytes": 83,
+      "selection_scope": "Verbatim original review method or conclusion-scope prose; no new evaluation standard or executable gate."
+    }
+  ],
+  "guidance": {
+    "path": "references/guidance.md",
+    "sha256": "bb18b24fd6b1be7b29bfe374465549a3e6dea132dcc75d4854ac9629f08a8d19",
+    "bytes": 944,
+    "separator_utf8": "\n\n",
+    "trailing_utf8": "\n"
+  },
+  "entrypoint": {
+    "path": "SKILL.md",
+    "sha256": "00d24e6ce593f4ef5f28c40f42974fac3ed24f89f28a303b0bfc3df83602fc30"
+  },
+  "baseline_use": "Read-only provenance and baseline comparison. Do not load mixed authoring contracts as new evaluator guidance.",
+  "verification": {
+    "original_commit_bytes": true,
+    "excerpts_exact": true,
+    "model_calls": 0,
+    "production_actions": 0
+  }
+}

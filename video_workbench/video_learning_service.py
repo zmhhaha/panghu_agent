@@ -93,16 +93,18 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
     protocol = protocol
     prefix = PREFIX
     store_type = VideoLearningStore
+    evaluation_skill_id = 'video-learning-review'
     start_fields = PictureLearningService.start_fields | {
         'start_seconds', 'end_seconds', 'learn_audio', 'analysis_id', 'segment_index'}
 
     def __init__(self, root, *, author_gateway, review_gateway, renderer,
                  library_adapter=None, media_adapter=None, remote_media_adapter=None, clock=time.time,
-                 classified_review_gateway=None):
+                 classified_review_gateway=None,evaluation_skills=None,evaluation_skill_snapshots=None):
         super().__init__(root, author_gateway=author_gateway, review_gateway=review_gateway,
             renderer=renderer, library_adapter=library_adapter,
             remote_media_adapter=remote_media_adapter, clock=clock,
-            classified_review_gateway=classified_review_gateway)
+            classified_review_gateway=classified_review_gateway,evaluation_skills=evaluation_skills,
+            evaluation_skill_snapshots=evaluation_skill_snapshots)
         self.media = media_adapter or VideoLearningMedia(self.root / 'media-preparation')
 
     def _sample_media(self, owner, operation_id, *args, **kwargs):

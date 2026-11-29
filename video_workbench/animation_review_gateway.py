@@ -105,7 +105,8 @@ class _AnimationGateway(MotionAgentGateway):
             'animation_model_request_limits_unavailable', 503)
         return route
 
-    def prepare_submission(self, operation_id, document, deadline_at, input_refs=None, *, model_limits=None):
+    def prepare_submission(self, operation_id, document, deadline_at, input_refs=None, *, model_limits=None,
+                           evaluation_skill_binding=None):
         """Validate and read readiness before the durable admission claim.
 
         The returned callable performs one job POST. A preparation outage has
@@ -138,6 +139,18 @@ class _AnimationGateway(MotionAgentGateway):
             task=task_for_input(document, expected[self.input_name]), inputs=[dict(ref) for ref in input_refs],
             execution_deadline_at=deadline_at,
             timeout_seconds=min(self.task_timeout_seconds, route['max_timeout_seconds'], math.ceil(remaining)))
+        if evaluation_skill_binding is not None:
+            from agent_service.evaluation_skills import validate_binding
+            skill_id={
+                'video.picture-learning-review.v1':'picture-learning-review',
+                'video.reference-learning-review.v1':'video-learning-review',
+                'video.animation-method-review.v1':'effect-review',
+                'video.animation-method-review.v2':'effect-review',
+                'video.animation-review.v4':'production-review',
+            }.get(self.profile)
+            _require(skill_id is not None,'evaluation_skill_profile_mismatch',409)
+            request['task']['evaluation_skill_binding']=validate_binding(evaluation_skill_binding,
+                expected_skill_id=skill_id)
         if model_limits is not None:
             request['model_limits'] = dict(model_limits)
         def admit():
@@ -152,8 +165,9 @@ class _AnimationGateway(MotionAgentGateway):
                 raise ServiceError('service_protocol_invalid', 502) from None
         return admit
 
-    def submit(self, operation_id, document, deadline_at, input_refs=None):
-        return self.prepare_submission(operation_id, document, deadline_at, input_refs)()
+    def submit(self, operation_id, document, deadline_at, input_refs=None, *, evaluation_skill_binding=None):
+        options={} if evaluation_skill_binding is None else dict(evaluation_skill_binding=evaluation_skill_binding)
+        return self.prepare_submission(operation_id, document, deadline_at, input_refs,**options)()
 
     def model_frame_receipt(self, job_id):
         """Read control-plane evidence, bound to the completed stopped attempt.

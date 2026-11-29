@@ -23,7 +23,7 @@ def write_review_bundle(directory, document):
     for frame in document['observation']['frames']:
         (inputs / frame['file_name']).write_bytes(PNG)
     receipt = dict(schema='video.animation-observation-preparation.v1',
-        profile=visual.REVIEW_PROFILE, input_name=visual.REVIEW_INPUT_NAME,
+        profile=visual.REVIEW_PACKED_PROFILE, input_name=visual.REVIEW_INPUT_NAME,
         input_sha256=hashlib.sha256(raw).hexdigest(), media_sha256=document['media']['sha256'],
         frames=2, total_image_bytes=2 * len(PNG), model_calls=0,
         observation_status='prepared_not_observed', input_directory='inputs')
@@ -47,10 +47,11 @@ class FakeGateway:
         self.files = deepcopy(files)
         return [dict(input_id=str(UUID(int=77)), sha256=digest(document), path='test.json', role='test')]
 
-    def submit(self, operation_id, document, deadline, refs):
+    def submit(self, operation_id, document, deadline, refs, *, evaluation_skill_binding=None):
         self.calls.append(('submit', operation_id))
         self.document = deepcopy(document)
-        self.job = dict(job_id=str(UUID(int=700 if self.profile == visual.REVIEW_PROFILE else 701)),
+        self.evaluation_skill_binding = deepcopy(evaluation_skill_binding)
+        self.job = dict(job_id=str(UUID(int=701 if self.profile == creation.PROFILE else 700)),
                         state='queued', publication_authorized=False)
         if self.lose_response:
             raise ServiceError('service_unavailable', 503)
@@ -69,7 +70,7 @@ class FakeGateway:
 
     def complete(self):
         self.result = result_document(self.profile, self.document)
-        if self.profile == visual.REVIEW_PROFILE and self.issues:
+        if self.profile != creation.PROFILE and self.issues:
             self.result['issues'] = [dict(issue_id='visual-overlap', severity='major', kind='motion',
                 start_seconds=1, end_seconds=2, frame_ids=['frame-1', 'frame-2'],
                 problem='The two visible objects overlap.', change_target='Separate their trajectories.')]
@@ -81,7 +82,7 @@ class FakeGateway:
     def collect(self, job_id, input_sha256, document):
         self.calls.append(('collect', job_id))
         assert job_id == self.job['job_id'] and input_sha256 == digest(self.document) == digest(document)
-        validator = visual.validate_review_result if self.profile == visual.REVIEW_PROFILE else creation.validate_creation_result
+        validator = creation.validate_creation_result if self.profile == creation.PROFILE else visual.validate_review_result
         return validator(self.result, input_sha256, document)
 
     def model_frame_receipt(self, job_id):
@@ -144,7 +145,7 @@ def work(tmp_path):
     bundle = tmp_path / 'review-evidence'
     write_review_bundle(bundle, review_document)
     lineage = store.create_lineage('alice', 'project-1', base['source_revision'], base['source_sha256'], 'draft-1')
-    reviewer, creator = FakeGateway(visual.REVIEW_PROFILE, issues=True), FakeGateway(creation.PROFILE)
+    reviewer, creator = FakeGateway(visual.REVIEW_PACKED_PROFILE, issues=True), FakeGateway(creation.PROFILE)
     renderer = FakeIsolatedRenderer()
     return dict(store=store, lineage=lineage, reviewer=reviewer, creator=creator, renderer=renderer,
         kwargs=dict(review_directory=bundle, creation_input=document, base_source=base, deadline_at=2000000000))
@@ -172,7 +173,7 @@ def finish_revision(work):
 
 
 def test_submission_preparation_failure_does_not_consume_admission_claim(work):
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise ServiceError('animation_preflight_unavailable', 503)
     work['reviewer'].prepare_submission = unavailable
     with pytest.raises(ServiceError, match='animation_preflight_unavailable'):
@@ -183,12 +184,12 @@ def test_submission_preparation_failure_does_not_consume_admission_claim(work):
 
 
 def test_prepared_admission_runs_only_after_the_persisted_claim(work):
-    def prepare(*args):
+    def prepare(*args, **kwargs):
         def admit():
             reopened = AnimationRevisionStore(work['store'].path)
             operation = reopened.operation(work['lineage']['id'] + ':review')
             assert operation['status'] == 'submitting'
-            return work['reviewer'].submit(*args)
+            return work['reviewer'].submit(*args, **kwargs)
         return admit
     work['reviewer'].prepare_submission = prepare
     assert step(work)['state'] == 'submitted'
@@ -326,6 +327,11 @@ def test_same_review_document_cannot_switch_execution_role_before_any_io(work, p
 
 
 def test_legacy_unlabelled_reservation_remains_v1_and_can_continue_without_migration(work):
+    receipt_path = work['kwargs']['review_directory'] / 'evidence.json'
+    receipt = json.loads(receipt_path.read_bytes())
+    receipt['profile'] = visual.REVIEW_PROFILE
+    receipt_path.write_bytes(canonical_bytes(receipt))
+    work['reviewer'].profile = visual.REVIEW_PROFILE
     _, document, _ = load_bundle(work['kwargs']['review_directory'])
     base, context = work['kwargs']['base_source'], work['kwargs']['creation_input']
     versions = [dict(version_id=base['source_revision'], sha256=document['media']['sha256'],

@@ -57,9 +57,13 @@ def validate_binding(value):
 
 
 def validate_request(value):
-    require(type(value) is dict and set(value) == {'schema', 'operation_id', 'project_id', 'source',
-        'source_sha256', 'deadline_at', 'document', 'files'})
+    fields = {'schema', 'operation_id', 'project_id', 'source',
+        'source_sha256', 'deadline_at', 'document', 'files'}
+    require(type(value) is dict and fields <= set(value) <= fields | {'evaluation_skill_binding'})
     require(value['schema'] == SCHEMA)
+    if 'evaluation_skill_binding' in value:
+        from agent_service.evaluation_skills import validate_binding as validate_evaluation_skill
+        validate_evaluation_skill(value['evaluation_skill_binding'], expected_skill_id='production-review')
     identity(value['operation_id'])
     validate_binding({key: value[key] for key in ('project_id', 'source', 'source_sha256')})
     deadline = value['deadline_at']
@@ -213,8 +217,10 @@ class FilmReviewProxy:
                     _, files = validate_request(request)
                     self.gateway.preflight(request['deadline_at'])
                     refs = self.gateway.upload(request['document'], files)
+                    options = ({'evaluation_skill_binding': request['evaluation_skill_binding']}
+                        if 'evaluation_skill_binding' in request else {})
                     admit = self.gateway.prepare_submission(row['remote_operation'], request['document'],
-                        request['deadline_at'], refs)
+                        request['deadline_at'], refs, **options)
                 except Exception:
                     # No paid admission has been attempted. Bounded preparation
                     # can recover on a later tick until the frozen deadline.

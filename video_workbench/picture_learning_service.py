@@ -82,13 +82,14 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
     protocol = protocol
     prefix = PREFIX
     store_type = PictureLearningStore
+    evaluation_skill_id = 'picture-learning-review'
     start_fields = frozenset({'request_id', 'title', 'goal', 'reference_ids', 'criteria',
         'width', 'height', 'use_wikiskill', 'max_rounds', 'max_seconds', 'allow_collaboration',
         'allow_probes', 'capability_selection', 'review_contract'})
 
     def __init__(self, root, *, author_gateway, review_gateway, renderer,
                  library_adapter=None, resource_stage=None, remote_media_adapter=None, clock=time.time,
-                 classified_review_gateway=None):
+                 classified_review_gateway=None,evaluation_skills=None,evaluation_skill_snapshots=None):
         self.store = self.store_type(root)
         self.root = self.store.root
         self.author, self.reviewer = author_gateway, review_gateway
@@ -96,6 +97,9 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         self.renderer, self.library_adapter, self.clock = renderer, library_adapter, clock
         self._scene_usage_store = None
         self.resource_stage = resource_stage
+        from .evaluation_skill_delivery import configured_repository
+        self.evaluation_skills=configured_repository(evaluation_skills)
+        self.evaluation_skill_snapshots=evaluation_skill_snapshots
         if remote_media_adapter is None:
             from .remote_reference_media import RemoteReferenceMedia
             remote_media_adapter = RemoteReferenceMedia(self.root / 'remote-preparation')
@@ -508,6 +512,9 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
                     source_operation_id=original_operation['id'], stage=prior['stage'],
                     input=deepcopy(original_operation['input']),
                     input_sha256=original_operation['input_sha256'], consumed=False)
+                if 'evaluation_skill_binding' in original_operation:
+                    run['technical_retry_context']['evaluation_skill_binding']=deepcopy(
+                        original_operation['evaluation_skill_binding'])
             # Restart the failed technical stage with its effective source and
             # frozen evidence. This is not a new artistic direction or a fresh
             # creator call when rendering/reviewing had already been reached.
@@ -700,6 +707,13 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         operation = dict(id=identity, owner=run['owner'], experiment_id=run['id'], stage=run['stage'],
             status='reserved', input=document, input_sha256=digest(document), job_id=None,
             result=None, observation_receipt=None, created_at=self.clock())
+        if run['stage'] in {'review','transfer_plan'} and self._classified_binding(run) is None:
+            from .evaluation_skill_delivery import freeze_for_operation,submission_options
+            if retry_context and not retry_context['consumed'] and retry_context['stage']==run['stage']:
+                operation.update(submission_options(retry_context,skill_id=self.evaluation_skill_id))
+            else:
+                operation['evaluation_skill_binding']=freeze_for_operation(self,run['owner'],identity,
+                    self.evaluation_skill_id)
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             self.store.put('operations', operation, db=db, insert=True)
@@ -769,8 +783,10 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
                 refs = gateway.upload(document, files)
                 operation['input_refs'] = deepcopy(refs)
                 self.store.put('operations', operation)
+            from .evaluation_skill_delivery import submission_options
             admit = gateway.prepare_submission(operation['id'], document, run['deadline_at'], refs,
-                **self._classified_submission_options(run, operation))
+                **self._classified_submission_options(run, operation),
+                **submission_options(operation,skill_id=self.evaluation_skill_id))
             if not self.store.claim(run['owner'], operation['id'], now=self.clock()):
                 return
             operation['status'] = 'claimed'

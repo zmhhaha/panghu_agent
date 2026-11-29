@@ -1,0 +1,198 @@
+{
+  "schema": "panghu.evaluation-skill-provenance.v1",
+  "skill_name": "picture-learning-review",
+  "source_repository": "https://github.com/zmhhaha/panghu_agent",
+  "source_commit": "84c2f00018b0fea00fba42cc627efee20f082208",
+  "runtime_connected": false,
+  "status": "p2.1-original-review-content-export-only",
+  "original_profiles": [
+    "video.picture-learning-review.v1"
+  ],
+  "original_bundle_revision": "picture-learning-v1",
+  "original_consumer": "PictureLearningService._agent -> PictureReviewGateway -> VideoPictureLearningProfile(review=True).build_prompt",
+  "content_scope": "Selected original review guidance. Complete original mixed procedures, contracts and Python prompt/decision sources are audit baselines, not replacement specifications.",
+  "excluded_from_guidance": [
+    "tool permissions and execution authority",
+    "capture/decoder/selection plans and sampling budgets",
+    "timeouts and task lifecycle",
+    "input/output schemas and validation rules",
+    "executable score/selection/stop/adoption gates",
+    "authoring/source generation and changed-content transfer planning",
+    "new classified review standards"
+  ],
+  "evidence_limits": "Evidence-insufficiency prose describes what can be concluded from supplied images; it does not define or modify sampling.",
+  "historical_note": "The paused video.picture-learning-review.v2 classified standard is not enabled or selected by these exports. Original method-review.v2 has a different identity.",
+  "sources": [
+    {
+      "source_path": "agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "source_sha256": "1a975692633ad38ce3229183318306f2875e96f5ded377f7088c903d05063eb3",
+      "source_bytes": 2969,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "snapshot_sha256": "1a975692633ad38ce3229183318306f2875e96f5ded377f7088c903d05063eb3"
+    },
+    {
+      "source_path": "agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "source_sha256": "0d5c72ee11d50500e2aa673916164a74f285a0311375e0c239a3abdf329ab770",
+      "source_bytes": 3883,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "snapshot_sha256": "0d5c72ee11d50500e2aa673916164a74f285a0311375e0c239a3abdf329ab770"
+    },
+    {
+      "source_path": "agent_service/resources/picture-learning-v1/LICENSE",
+      "source_sha256": "1042dbed98ec6e1309c661e005e92ecdb110dcb0f361c075948f5d5b55a62525",
+      "source_bytes": 1084,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/LICENSE",
+      "snapshot_sha256": "1042dbed98ec6e1309c661e005e92ecdb110dcb0f361c075948f5d5b55a62525"
+    },
+    {
+      "source_path": "agent_service/resources/picture-learning-v1/manifest.json",
+      "source_sha256": "f99ab90f2863220a59a6d760bb5a422717830d46774d76df45ef2ccd1a8ecde6",
+      "source_bytes": 443,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/manifest.json",
+      "snapshot_sha256": "f99ab90f2863220a59a6d760bb5a422717830d46774d76df45ef2ccd1a8ecde6"
+    },
+    {
+      "source_path": "agent_service/profiles/video_picture_learning.py",
+      "source_sha256": "0709fbad0c745865ea82c844b264f1c94e8ba93b49bdbaf928c406b076424e38",
+      "source_bytes": 16739,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/profiles/video_picture_learning.py",
+      "snapshot_sha256": "0709fbad0c745865ea82c844b264f1c94e8ba93b49bdbaf928c406b076424e38"
+    },
+    {
+      "source_path": "video_workbench/picture_learning_service.py",
+      "source_sha256": "26e1f86ceb50ac8947c5dd876cc95ec422dcfb4af31e43b1b231d5bfdcaf42ea",
+      "source_bytes": 83915,
+      "snapshot_path": "baselines/lab/source-84c2f000/video_workbench/picture_learning_service.py",
+      "snapshot_sha256": "26e1f86ceb50ac8947c5dd876cc95ec422dcfb4af31e43b1b231d5bfdcaf42ea"
+    },
+    {
+      "source_path": "agent_service/reference_observation_contract.py",
+      "source_sha256": "f9f9213be0959181c5fd4c3cb02648d3bee45f8568a374759b4000e7e599454b",
+      "source_bytes": 8813,
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/reference_observation_contract.py",
+      "snapshot_sha256": "f9f9213be0959181c5fd4c3cb02648d3bee45f8568a374759b4000e7e599454b"
+    }
+  ],
+  "selections": [
+    {
+      "id": "original-review-1",
+      "source_path": "agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "source_sha256": "1a975692633ad38ce3229183318306f2875e96f5ded377f7088c903d05063eb3",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 1519,
+        "end_byte": 1717
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 0,
+      "exported_end_byte": 198,
+      "exported_sha256": "6d4cb05856500f31cb3eb8d8e678aa295347472b42c52cc2c4d0c3ef2ba00462",
+      "exported_bytes": 198,
+      "selection_scope": "Verbatim review observation/comparison/evidence-insufficiency/advice only; no tool authority, sampling plan, deadline, result schema or executable gate."
+    },
+    {
+      "id": "original-review-2",
+      "source_path": "agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "source_sha256": "1a975692633ad38ce3229183318306f2875e96f5ded377f7088c903d05063eb3",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 1718,
+        "end_byte": 1804
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 200,
+      "exported_end_byte": 286,
+      "exported_sha256": "1672bbbf9eeb076f53d33779a5018fc28b2e64bd2533c87f2dddc18b5f2d5c8e",
+      "exported_bytes": 86,
+      "selection_scope": "Verbatim original review interpretation, comparison, stopping advice or evidence-insufficiency method. Executable contracts, gates and coordinator authority remain in framework baselines."
+    },
+    {
+      "id": "original-review-3",
+      "source_path": "agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "source_sha256": "1a975692633ad38ce3229183318306f2875e96f5ded377f7088c903d05063eb3",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/learning-procedure/SKILL.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 1805,
+        "end_byte": 1872
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 288,
+      "exported_end_byte": 355,
+      "exported_sha256": "ff77f1da7a19f1ba0709b45bbab6a0952c81407c3ef1ae556d597ad04da6d452",
+      "exported_bytes": 67,
+      "selection_scope": "Verbatim original review interpretation, comparison, stopping advice or evidence-insufficiency method. Executable contracts, gates and coordinator authority remain in framework baselines."
+    },
+    {
+      "id": "original-review-4",
+      "source_path": "agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "source_sha256": "0d5c72ee11d50500e2aa673916164a74f285a0311375e0c239a3abdf329ab770",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 2663,
+        "end_byte": 2768
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 357,
+      "exported_end_byte": 462,
+      "exported_sha256": "5a69bf06820ec38fa38ea6d3473cbdad35e6a81d982da4a122531d383d84df02",
+      "exported_bytes": 105,
+      "selection_scope": "Verbatim original review interpretation, comparison, stopping advice or evidence-insufficiency method. Executable contracts, gates and coordinator authority remain in framework baselines."
+    },
+    {
+      "id": "original-review-5",
+      "source_path": "agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "source_sha256": "0d5c72ee11d50500e2aa673916164a74f285a0311375e0c239a3abdf329ab770",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 2872,
+        "end_byte": 2915
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 464,
+      "exported_end_byte": 507,
+      "exported_sha256": "db88756c026cbb2fb1eaffee0ef4d9b3a773a7e6ae64f4d95b62c8b4687b0f5b",
+      "exported_bytes": 43,
+      "selection_scope": "Verbatim original review interpretation, comparison, stopping advice or evidence-insufficiency method. Executable contracts, gates and coordinator authority remain in framework baselines."
+    },
+    {
+      "id": "original-review-6",
+      "source_path": "agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "source_sha256": "0d5c72ee11d50500e2aa673916164a74f285a0311375e0c239a3abdf329ab770",
+      "snapshot_path": "baselines/lab/source-84c2f000/agent_service/resources/picture-learning-v1/CONTRACT.md",
+      "selector": {
+        "kind": "utf8-substring",
+        "start_byte": 2916,
+        "end_byte": 2962
+      },
+      "exported_path": "references/guidance.md",
+      "exported_start_byte": 509,
+      "exported_end_byte": 555,
+      "exported_sha256": "36a9fe491edc77603ea57c836ce7c1332aa8b5ec0a660c00213818dbb97ec363",
+      "exported_bytes": 46,
+      "selection_scope": "Verbatim original review interpretation, comparison, stopping advice or evidence-insufficiency method. Executable contracts, gates and coordinator authority remain in framework baselines."
+    }
+  ],
+  "guidance": {
+    "path": "references/guidance.md",
+    "sha256": "78d9bc3d765e11dbad3288bf87191cfb29c7bd3ab9392064c1c4277cbb6be4b7",
+    "bytes": 556,
+    "separator_utf8": "\n\n",
+    "trailing_utf8": "\n"
+  },
+  "entrypoint": {
+    "path": "SKILL.md",
+    "sha256": "647a33da6850030411fbd7a12f9bc3237d4be62fed5cbe20c68c6d3e75252a4a"
+  },
+  "baseline_use": "Read-only provenance and baseline comparison. Do not load mixed authoring contracts as new evaluator guidance.",
+  "verification": {
+    "original_commit_bytes": true,
+    "excerpts_exact": true,
+    "model_calls": 0,
+    "production_actions": 0
+  }
+}

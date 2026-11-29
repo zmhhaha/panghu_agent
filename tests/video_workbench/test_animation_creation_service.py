@@ -35,14 +35,16 @@ class Gateway:
 
     def upload(self, document, files):
         self.calls.append(('upload', digest(document)))
-        if self.profile == visual.REVIEW_BATCH_PROFILE:
+        if self.profile in {visual.REVIEW_BATCH_PROFILE, visual.REVIEW_PACKED_PROFILE}:
             assert all(files[frame['file_name']] == PNG for frame in document['observation']['frames'])
         return []
 
-    def submit(self, operation_id, document, deadline, refs):
+    def submit(self, operation_id, document, deadline, refs, *, evaluation_skill_binding=None):
         self.calls.append(('submit', operation_id))
         self.jobs[operation_id] = dict(job_id=str(uuid4()), state='queued' if self.active else 'completed',
                                        document=deepcopy(document))
+        if evaluation_skill_binding is not None:
+            self.jobs[operation_id]['evaluation_skill_binding'] = deepcopy(evaluation_skill_binding)
         if self.lose_submit and operation_id.endswith(self.lose_submit):
             raise ServiceError('service_unavailable', 503)
         return deepcopy(self.jobs[operation_id])
@@ -164,7 +166,7 @@ def fake_prepare(media, directory, *, clip_id, goal, source_sha256, sampling_lay
 def work(tmp_path, monkeypatch):
     monkeypatch.setattr(service_module, 'prepare_temporal_media', fake_prepare)
     creator = Gateway(creation.PROFILE)
-    reviewer = Gateway(visual.REVIEW_BATCH_PROFILE)
+    reviewer = Gateway(visual.REVIEW_PACKED_PROFILE)
     renderer = Renderer(tmp_path / 'renderer')
     root = tmp_path / 'new-service'
     svc = AnimationCreationService(root, creation_gateway=creator, review_gateway=reviewer, renderer=renderer)
@@ -227,6 +229,13 @@ def test_full_chain_is_one_initial_one_review_one_revision_and_two_renders(work)
 def test_new_v4_runs_and_existing_v3_runs_keep_their_frozen_reviewers(work):
     # Existing test fixture represents an already queued v3 run.
     original = work['svc']._read('alice', work['run']['id'])
+    original['frozen'].pop('evaluation_skill_binding')
+    original['frozen']['review_profile'] = visual.REVIEW_BATCH_PROFILE
+    original['frozen_sha256'] = digest(original['frozen'])
+    with work['svc']._db() as db:
+        db.execute('UPDATE creation_runs SET document=? WHERE id=?',
+            (canonical_bytes(original).decode('utf-8'), original['id']))
+    work['reviewer'].profile = visual.REVIEW_BATCH_PROFILE
     newer = Gateway(visual.REVIEW_PACKED_PROFILE)
     work['svc'] = AnimationCreationService(work['root'], creation_gateway=work['creator'],
         review_gateway=newer, renderer=work['renderer'],
@@ -415,7 +424,7 @@ def test_crash_after_claim_before_post_never_retries_admission(work, polish):
         advance(work, 3)
     gateway = work['reviewer'] if polish else work['creator']
 
-    def prepare(operation_id, *_args):
+    def prepare(operation_id, *_args, **_kwargs):
         def interrupted():
             if polish:
                 assert work['svc'].revisions.operation(operation_id)['status'] == 'submitting'

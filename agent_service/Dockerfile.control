@@ -13,6 +13,7 @@ COPY scientific_agent/ /opt/agent-service/scientific_agent/
 COPY pi_worker/ /opt/agent-service/pi_worker/
 COPY tools/ /opt/agent-service/tools/
 COPY scientific_skills/ /opt/agent-service/scientific_skills/
+RUN python -c "from agent_service.evaluation_skills import configured_repository,SURFACES; r=configured_repository(); [r.freeze(s) for s in SURFACES]"
 RUN mkdir -p /run/agent-control \
     && chown 10000:10000 /run/agent-control \
     && chmod 0700 /run/agent-control

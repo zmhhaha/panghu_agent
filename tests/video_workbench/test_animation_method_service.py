@@ -37,11 +37,13 @@ class Gateway:
                        for row in document['observation']['frames'])
         return []
 
-    def prepare_submission(self, operation_id, document, deadline, refs):
+    def prepare_submission(self, operation_id, document, deadline, refs, *, evaluation_skill_binding=None):
         def submit():
             self.submissions.append(operation_id)
             self.jobs[operation_id] = dict(job_id=str(uuid4()), state='running' if self.active else 'completed',
                                            stop_proven=not self.active, document=deepcopy(document))
+            if evaluation_skill_binding is not None:
+                self.jobs[operation_id]['evaluation_skill_binding']=deepcopy(evaluation_skill_binding)
             if self.lose_response:
                 raise OSError('ack lost')
             return deepcopy(self.jobs[operation_id])

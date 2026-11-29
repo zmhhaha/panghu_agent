@@ -21,6 +21,7 @@ from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_creation_acceptance import (
     CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
+from agent_service.deploy.evaluation_review_task import review_task_matches
 from agent_service.input_tools import (READ_INPUTS_ENVIRONMENT_NAME,
     READ_INPUTS_EXTENSION_SHA256, read_inputs_environment_revision)
 from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSION
@@ -240,7 +241,7 @@ def assess_candidate(candidate_dir, *, source_root=None, renderer_dir=None, rend
             'animation_method_admission_input_mismatch')
     document = method.validate_input(decode_video_json(inputs[method.INPUT_NAME]))
     require(inputs[method.INPUT_NAME] == canonical_bytes(document)
-        and envelope.task == {'input_sha256':digest(document)}
+        and review_task_matches(profile, envelope.task, {'input_sha256':digest(document)})
         and (document['mode'] == 'review') == (profile == method.REVIEW_PROFILE),
         'animation_method_admission_input_mismatch')
     require(set(inputs) == {method.INPUT_NAME, *[f['file_name'] for f in document['observation']['frames']]},

@@ -358,8 +358,11 @@ class _VisualProfile:
         max_artifact_files=1)
 
     def validate_task(self, task):
-        _fields(task, {'input_sha256'})
+        _require(type(task) is dict and {'input_sha256'} <= set(task)
+            <= {'input_sha256','evaluation_skill_binding'})
         _digest(task['input_sha256'])
+        from .evaluation_skill_task import validate_task_binding
+        validate_task_binding(task,'production-review',enabled=self.name==REVIEW_PACKED_PROFILE)
 
     def _input(self, workspace, task, *, input_root=None):
         self.validate_task(task)
@@ -493,7 +496,7 @@ class VideoAnimationReviewInputProfile(VideoAnimationReviewSequenceProfile):
     def build_prompt(self, task):
         self.validate_task(task)
         bundle = self._bundle()
-        return (bundle['review-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
+        prompt = (bundle['review-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
             + f'\nExpected manifest SHA-256 {task["input_sha256"]}. '
             'Call read_inputs once with no arguments to receive the manifest and every original image. '
             'Compare the complete supplied sampled sequence, then use write to create output.json. '
@@ -503,3 +506,5 @@ class VideoAnimationReviewInputProfile(VideoAnimationReviewSequenceProfile):
             'Cite actual frame IDs and times. Do not claim whole-video playback, audio observation, '
             'technical passing, complete frame understanding or user approval. '
             'Return one consolidated opinion; an empty issues list is valid when evidence is insufficient.')
+        from .evaluation_skill_task import apply_profile_prompt
+        return apply_profile_prompt(prompt,task,'production-review','production-profile-prompt')

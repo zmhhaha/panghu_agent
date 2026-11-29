@@ -25,6 +25,7 @@ RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" -r /app/requireme
 COPY agent_service /app/agent_service
 COPY video_workbench /app/video_workbench
 COPY service_auth /app/service_auth
+RUN python -c "from agent_service.evaluation_skills import configured_repository,SURFACES; r=configured_repository(); [r.freeze(s) for s in SURFACES]"
 ARG SOURCE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/zmhhaha/panghu_agent" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"

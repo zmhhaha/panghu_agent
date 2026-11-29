@@ -83,6 +83,9 @@ class VisualModel:
                     raise ModelError('visual_model_content_invalid')
             inputs.append(dict(role=row['role'], content=converted))
         payload = dict(model=self.model, input=inputs, store=False, max_output_tokens=6000)
+        systems = [row['content'] for row in messages if row['role'] == 'system']
+        system_sha256 = (hashlib.sha256(systems[0].encode('utf-8')).hexdigest()
+            if len(systems) == 1 and type(systems[0]) is str else None)
         _require(len(json.dumps(payload).encode('utf-8')) <= 16 * 1024 * 1024,
                  'visual_model_request_too_large')
         # Identity of the exact composed parts passed to this transport. This
@@ -135,6 +138,7 @@ class VisualModel:
                     usage=usage, usage_scope='provider_reported_not_billing_evidence',
                     post_attempts=1, automatic_retries=0, image_input_count=sum(
                         part['type'] == 'input_image' for row in inputs for part in row['content']),
+                    system_prompt_sha256=system_sha256, request_sha256=request_sha256,
                     model_image_evidence=dict(evidence_scope='completed_upstream_transport',
                         images=image_evidence, origin='direct_visual_model_transport',
                         model_understanding_verified=False))

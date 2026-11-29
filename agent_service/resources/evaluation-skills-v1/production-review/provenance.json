@@ -1,0 +1,173 @@
+{
+  "admitted": false,
+  "application_files_modified": false,
+  "audio_scope": "existing framework technical checks only; no audio-perception reviewer invented",
+  "audit_baselines": [
+    {
+      "baseline_path": "baselines/production/animation-review-v4/CONTRACT.md",
+      "bytes": 2684,
+      "sha256": "c741a367f9014bd9eb2397f6ed0e9cdeea72c448429a0edbaec6e700e85c337f",
+      "source_path": "agent_service/resources/animation-review-v4/CONTRACT.md"
+    },
+    {
+      "baseline_path": "baselines/production/animation-review-v4/LICENSE",
+      "bytes": 1076,
+      "sha256": "8f3c860eea351cc5880823c9a4ec8248228998fe4ced31480cfa4697b0888c34",
+      "source_path": "agent_service/resources/animation-review-v4/LICENSE"
+    },
+    {
+      "baseline_path": "baselines/production/animation-review-v4/manifest.json",
+      "bytes": 440,
+      "sha256": "bcef4965e4b8a564ee6905ad598d71fd4510abbf25cdca06d63c6544476db8f8",
+      "source_path": "agent_service/resources/animation-review-v4/manifest.json"
+    },
+    {
+      "baseline_path": "baselines/production/animation-review-v4/review-procedure/SKILL.md",
+      "bytes": 3272,
+      "sha256": "11c0406cf14eb7ee443d87d0f0e16ef5abd1232f89afee042e81b62e843dd274",
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "baseline_path": "baselines/production/build-prompt-reference.txt",
+      "bytes": 6742,
+      "sha256": "b132173af7f131b0069f99c28c5b6d63cc15e23404d630e487ff2960dcd1fa15",
+      "task_hash_is_placeholder": true
+    }
+  ],
+  "evaluation_standard_changed": false,
+  "extracted_scope": "existing visual observation, comparison, uncertainty and corrective suggestions",
+  "framework_content_not_extracted": [
+    "tool permissions",
+    "read_inputs/write protocol",
+    "input/output contract",
+    "minimum evidence validators",
+    "sampling",
+    "task management",
+    "cancellation",
+    "budgets",
+    "quality gates",
+    "acceptance"
+  ],
+  "model_requests": 0,
+  "outputs": [
+    {
+      "bytes": 324,
+      "path": "SKILL.md",
+      "sha256": "12403bd5563a62141754b052a18422b87e929e8a9655f415cd3e2826ad82d062"
+    },
+    {
+      "bytes": 1995,
+      "path": "references/guidance.md",
+      "sha256": "6da49dc59bc4072e1c53d9a0a751fe6bfd9beae3aa42973d0563199779774877"
+    }
+  ],
+  "published": false,
+  "runtime_connected": false,
+  "schema": "panghu.skills.extraction-provenance.v1",
+  "selected_segments": [
+    {
+      "bytes": 66,
+      "id": "selection-1",
+      "sha256": "ca7d0d99213f6dd0348f25a9e2a3a4383460ad8d2a84a824a01ec70a72515c6a",
+      "source_byte_end_exclusive": 727,
+      "source_byte_start": 661,
+      "source_line_end": 12,
+      "source_line_start": 12,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 93,
+      "id": "selection-2",
+      "sha256": "f997b76cb71be177d06180d5686505bc5f203e068ecebc5fc38dc1dfcde42790",
+      "source_byte_end_exclusive": 908,
+      "source_byte_start": 815,
+      "source_line_end": 15,
+      "source_line_start": 14,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 469,
+      "id": "selection-3",
+      "sha256": "f522035cdff8e53e3809ee1779846d0681bf98f997cbb7f1905b67447f68b005",
+      "source_byte_end_exclusive": 1439,
+      "source_byte_start": 970,
+      "source_line_end": 21,
+      "source_line_start": 16,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 563,
+      "id": "selection-4",
+      "sha256": "62bca056abd1eb638857ab36d282ceaaccf43f4216c9e85f515ac103e269eb20",
+      "source_byte_end_exclusive": 2006,
+      "source_byte_start": 1443,
+      "source_line_end": 29,
+      "source_line_start": 22,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 374,
+      "id": "selection-5",
+      "sha256": "441cfae4c937fd9b410742102bac04c7b10f38cc924a7e2b0425e45f00630bad",
+      "source_byte_end_exclusive": 2384,
+      "source_byte_start": 2010,
+      "source_line_end": 34,
+      "source_line_start": 30,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 88,
+      "id": "selection-6",
+      "sha256": "233ffa466e4ffc0b7c3babddf217fbe21001ed0b9500d90272770d56b88527a5",
+      "source_byte_end_exclusive": 2476,
+      "source_byte_start": 2388,
+      "source_line_end": 36,
+      "source_line_start": 35,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 130,
+      "id": "selection-7",
+      "sha256": "f91e49668ba35ef0776a4165d8ba6adbc7b9088c10a8fd264362dfddb06f42d0",
+      "source_byte_end_exclusive": 2607,
+      "source_byte_start": 2477,
+      "source_line_end": 37,
+      "source_line_start": 36,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 154,
+      "id": "selection-8",
+      "sha256": "8a1ae68327c0bbcc7c557b294ddda7e943defdcac86171e8335e53b3ed792c29",
+      "source_byte_end_exclusive": 2762,
+      "source_byte_start": 2608,
+      "source_line_end": 39,
+      "source_line_start": 37,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    },
+    {
+      "bytes": 41,
+      "id": "selection-9",
+      "sha256": "33e4f6bea65d82d7d3294f093508694bd14ecf7224f76d6932a927cc46e8734f",
+      "source_byte_end_exclusive": 3020,
+      "source_byte_start": 2979,
+      "source_line_end": 43,
+      "source_line_start": 42,
+      "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md"
+    }
+  ],
+  "selection_method": "verbatim UTF-8 byte slices joined only with blank lines; source wrapping preserved",
+  "skill_id": "production-review",
+  "source_bundle_manifest_sha256": "bcef4965e4b8a564ee6905ad598d71fd4510abbf25cdca06d63c6544476db8f8",
+  "source_bundle_revision": "animation-review-v4",
+  "source_commit": "84c2f00018b0fea00fba42cc627efee20f082208",
+  "source_path": "agent_service/resources/animation-review-v4/review-procedure/SKILL.md",
+  "source_profile": "video.animation-review.v4",
+  "source_profile_git_sha256": "4037068820586e2419b65c50e173f33fcd23044d028bad3f225800a5d04ac61f",
+  "source_profile_path": "agent_service/profiles/video_animation_review.py",
+  "source_profile_revision": "1",
+  "source_profile_sha256": "0fe99e5153cafb3c64ebd7e906e19cac36eafa1ba138dc52bc648dd452ee7d86",
+  "source_profile_sha256_scope": "original_export_checkout_bytes; Git storage identity is source_profile_git_sha256",
+  "source_repository": "https://github.com/zmhhaha/panghu_agent",
+  "source_sha256": "11c0406cf14eb7ee443d87d0f0e16ef5abd1232f89afee042e81b62e843dd274"
+}

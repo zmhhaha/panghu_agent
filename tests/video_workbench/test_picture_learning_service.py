@@ -49,7 +49,7 @@ class Gateway:
         self.uploads.append((deepcopy(document), deepcopy(files)))
         return []
 
-    def prepare_submission(self, operation_id, document, deadline_at, refs):
+    def prepare_submission(self, operation_id, document, deadline_at, refs, *, evaluation_skill_binding=None):
         if self.before_admit:
             self.before_admit(document)
 
@@ -58,6 +58,8 @@ class Gateway:
             self.submissions.append(operation_id)
             job = dict(job_id=uuid4().hex, state='running' if self.active else 'completed',
                        stop_proven=not self.active, document=deepcopy(document))
+            if evaluation_skill_binding is not None:
+                job['evaluation_skill_binding']=deepcopy(evaluation_skill_binding)
             self.jobs[operation_id] = job
             if self.lose_submit:
                 raise ServiceError('service_response_lost', 503)

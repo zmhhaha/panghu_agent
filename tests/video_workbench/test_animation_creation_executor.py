@@ -96,6 +96,9 @@ def test_real_executor_wires_separate_credentials_storage_profiles_and_default_p
         assert server.service.renderer.root == config['root'] / 'renders'
         assert server.pump is not None and server.pump.thread.is_alive()
         assert isinstance(server.method_service, AnimationMethodService)
+        assert server.method_service.evaluation_skills is server.service.evaluation_skills
+        assert server.service.evaluation_skills.freeze('production-review')['skill_id'] == 'production-review'
+        assert server.method_service.evaluation_skills.freeze('effect-review')['skill_id'] == 'effect-review'
         assert isinstance(server.method_service.renderer, MethodAnimationRenderer)
         method_client = server.method_service.author.client
         assert method_client is not client and method_client.token == METHOD_TOKEN

@@ -231,6 +231,34 @@ def reset_receipt(service, target):
     return receipt
 
 
+def evaluation_runtime_resources(service):
+    """Include the reviewed initial content through the existing resource allowlist."""
+    prefix = 'resources/evaluation-skills-v1/'
+    recipe = 'resources/evaluation-skill-recipes-v1.json'
+    recipe_raw = read_regular(service / recipe, 128 * 1024)
+    catalog_raw = read_regular(service / (prefix + 'catalog.json'), 128 * 1024)
+    if (hashlib.sha256(recipe_raw).hexdigest() != 'fa76c92c52d84db409413facb45058418147bf8f7a1c865436ddaf8a6edad3ab'
+            or hashlib.sha256(catalog_raw).hexdigest() != '2a0ce8a6959dd1ce8d96e3956c29e351e875f4a1bc57a0751ec58132d2be4b85'):
+        raise BuildError('invalid_evaluation_resource_manifest')
+    catalog = json.loads(catalog_raw)
+    files = {'agent_service/' + recipe: recipe_raw,
+             'agent_service/' + prefix + 'catalog.json': catalog_raw}
+    names = {'picture-learning-review', 'video-learning-review', 'effect-review',
+             'capability-review', 'production-review'}
+    if {row['id'] for row in catalog['skills']} != names or len(catalog['skills']) != 5:
+        raise BuildError('invalid_evaluation_resource_manifest')
+    for row in catalog['skills']:
+        for name in ('SKILL.md', 'references/guidance.md', 'provenance.json'):
+            relative = prefix + row['id'] + '/' + name
+            raw = read_regular(service / relative, 128 * 1024)
+            expected = (row['provenance_sha256'] if name == 'provenance.json' else
+                        next(item['sha256'] for item in row['files'] if item['path'] == name))
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise BuildError('invalid_evaluation_resource_content')
+            files['agent_service/' + relative] = raw
+    return files
+
+
 def context_archive(service, target, destination):
     service = checked_directory(service)
     files = {}
@@ -380,6 +408,7 @@ def context_archive(service, target, destination):
             raise BuildError('invalid_animation_resource_manifest') from None
         files['agent_service/' + ANIMATION_RESOURCE + 'manifest.json'] = manifest
         files.update(animation_runtime_resources(service))
+        files.update(evaluation_runtime_resources(service))
     root = service.parent
     # Explicit framework-neutral dependencies of the reviewed collectors. No
     # business API/database/publisher, sessions or private Agent HOME is copied.

@@ -19,6 +19,7 @@ import re
 import time
 
 from agent_service.contracts import ExecutionEnvelope, ServiceError, WorkerResult, canonical_bytes, digest
+from agent_service.deploy.evaluation_review_task import review_task_matches
 from agent_service.profiles import video_animation_create as creation
 from agent_service.profiles import video_animation_review as visual
 from agent_service.profiles.video import _read, decode_video_json
@@ -219,7 +220,7 @@ def validate_candidate(directory, *, role, document, files, expected_image_diges
     require(type(files) is dict and files.get(input_name) == canonical_bytes(document)
             and envelope.profile == profile and envelope.profile_revision == '1'
             and envelope.engine == 'pi' and envelope.image_digest == expected_image_digest
-            and envelope.task == {'input_sha256': digest(document)}
+            and review_task_matches(profile, envelope.task, {'input_sha256': digest(document)})
             and len(envelope.inputs) == len(files)
             and {item.name: item.content() for item in envelope.inputs} == files
             and not envelope.checkpoint_inputs and envelope.checkpoint_ref is None,

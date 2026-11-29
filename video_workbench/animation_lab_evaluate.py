@@ -10,6 +10,7 @@ import argparse
 import base64
 from copy import deepcopy
 import html
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import re
 from .animation_lab_candidates import DESIGN_RULES, effective_feedback, effective_triage_feedback, layout_candidate, semantic_identity
 from .animation_lab_evidence import review_capture, write_capture_inputs
 from .animation_lab_model import ModelError, VisualModel
-from .animation_lab_review import build_review_messages, build_review_request, validate_review_output
+from .animation_lab_review import build_review_messages, build_review_request, validate_review_output, SYSTEM_PROMPT
 from .animation_lab_samples import catalog, compile_sample
 from .animation_lab_store import AnnotationStore
 from .motion import canonical, sha256
@@ -64,9 +65,14 @@ def _thaw(value):
     return value
 
 
-def prepare(destination, runtime, *, case_id='domain-diagram-water', template=None, feedback_store=None, engine_assets_dir=None):
+def prepare(destination, runtime, *, case_id='domain-diagram-water', template=None, feedback_store=None,
+            engine_assets_dir=None, evaluation_skills=None):
     root = Path(destination).absolute()
     _require(not root.exists() and not root.is_symlink(), 'animation_evaluation_run_exists')
+    from agent_service.evaluation_skills import configured_repository,validate_binding
+    evaluation_binding = validate_binding(
+        (evaluation_skills or configured_repository()).freeze('capability-review'),
+        expected_skill_id='capability-review')
     reference = compile_sample(case_id, 'candidate')
     case = next(row for row in catalog() if row['id'] == case_id)
     current_plan=reference['inputs']['inputs'].get('plan', {})
@@ -122,6 +128,7 @@ def prepare(destination, runtime, *, case_id='domain-diagram-water', template=No
         scope='developer_fixed_sample', audio_kind='synthetic_silence_not_narration',
         agent_calls=0, tts_calls=0, production_writes=0, production_adopted=False)
     value['sampling_required'] = True
+    value['evaluation_skill_binding'] = evaluation_binding
     value['identity'] = sha256(value)
     _save(root / 'run.json', value)
     _save(root / 'runtime.json', runtime)
@@ -200,7 +207,7 @@ def collect(root, *, sampling_client=None, sampling_owner=None):
         checks=[dict(variant_id=row['variant_id'], code='native_observation', status=row['technical_status']) for row in reports],
         artifact_feedback=run['artifact_feedback'], sequence_groups=sequences)
     # Also validate all real image bytes before persisting any review request.
-    build_review_messages(request, images)
+    build_review_messages(request, images, evaluation_skill_binding=run.get('evaluation_skill_binding'))
     for path, value in [('technical.json', technical), ('review-request.json', request)]:
         _save(root / path, value)
     write_report(root, run, technical, request)
@@ -241,7 +248,17 @@ def model_review(root, *, model=None, sampling_client=None, sampling_owner=None)
              and technical['run_identity'] == run['identity'], 'animation_evaluation_review_mismatch')
     images = _review_images(root, run, technical, sampling_client=sampling_client,
                             sampling_owner=sampling_owner)
-    messages = build_review_messages(request, images)
+    binding = run.get('evaluation_skill_binding')
+    messages = build_review_messages(request, images, evaluation_skill_binding=binding)
+    skill_metadata = {}
+    if binding is not None:
+        from agent_service.evaluation_skills import validate_binding,render_text
+        binding = validate_binding(binding, expected_skill_id='capability-review')
+        rendered, composition = render_text(SYSTEM_PROMPT,binding,surface='capability-system-prompt')
+        _require(rendered==messages[0]['content'],'animation_evaluation_skill_prompt_changed')
+        skill_metadata = dict(evaluation_skill_binding_sha256=sha256(binding),
+            evaluation_skill=composition,
+            system_prompt_sha256=hashlib.sha256(messages[0]['content'].encode('utf-8')).hexdigest())
     owned = model is None
     if model is None:
         try:
@@ -256,9 +273,19 @@ def model_review(root, *, model=None, sampling_client=None, sampling_owner=None)
     try:
         _save(root / 'model-attempt.json', dict(schema='video.animation-lab-model-attempt.v1',
             run_identity=run['identity'], request_identity=request['identity'],
-            maximum_posts=1, automatic_retries=0, state='reserved_before_post'))
+            maximum_posts=1, automatic_retries=0, state='reserved_before_post', **skill_metadata))
         try:
             raw, receipt = model.review(messages)
+            if binding is not None:
+                _require(receipt.get('system_prompt_sha256') == skill_metadata['system_prompt_sha256']
+                    and type(receipt.get('request_sha256')) is str
+                    and re.fullmatch('[0-9a-f]{64}',receipt['request_sha256']) is not None,
+                    'animation_evaluation_skill_delivery_unproven')
+                _save(root / 'evaluation-skill-delivery.json', dict(
+                    schema='video.evaluation-skill-model-delivery.v1', **skill_metadata,
+                    request_sha256=receipt['request_sha256'],
+                    evidence_scope='completed_direct_model_transport_prompt_bytes',
+                    model_understanding_verified=False))
             _text(root / 'model-output.txt', raw)
             _save(root / 'model-receipt.json', receipt)
             from .ability_sampling import REFERENCE_NAME
@@ -268,6 +295,9 @@ def model_review(root, *, model=None, sampling_client=None, sampling_owner=None)
                 delivery_frames = [dict(frame_id=key, file_name=key, sha256=sha256(value))
                                    for key, value in images.items()]
                 evidence = verify_delivery(delivery_frames, images, receipt.get('model_image_evidence'))
+                if binding is not None:
+                    _require(evidence['model_request_sha256']==receipt['request_sha256'],
+                        'animation_evaluation_skill_delivery_request_changed')
                 _save(root / 'sampling-delivery.json', evidence)
             review = validate_review_output(raw, request)
             selection = review['selected_variant_id']

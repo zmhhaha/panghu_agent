@@ -90,6 +90,18 @@ def test_skill_author_cannot_be_admitted_from_generated_source_without_stopped_r
     assert not (tmp_path / 'rejected').exists()
 
 
+def test_original_effect_review_accepts_frozen_skill_and_keeps_transport_checks(tmp_path,skill_capture):
+    from agent_service.evaluation_skills import freeze
+    binding = freeze('effect-review')
+    directory,root,_,_ = skill_capture(tmp_path,evaluation_skill_binding=binding)
+    _,report = admission.assess_candidate(directory)
+    assert report['profile'] == skill.REVIEW_PROFILE
+    assert captures.read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    captures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
+    with pytest.raises(ServiceError,match='image_evidence_missing'):
+        admission.assess_candidate(directory)
+
+
 def test_skill_review_requires_exact_completed_image_transport(tmp_path, skill_capture):
     directory, root, _, _ = skill_capture(tmp_path)
     captures.edit(root, 'candidate-evidence.json',

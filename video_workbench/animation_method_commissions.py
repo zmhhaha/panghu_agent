@@ -8,6 +8,7 @@ Results are trusted adapter inputs, not browser-supplied observation evidence.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -601,11 +602,25 @@ class AnimationMethodCommissionStore:
         with self._transaction() as db:
             return self._operation(db, owner, operation_id)
 
-    def reserve(self, owner, commission_id, stage, input_document, idempotency_key):
+    def reserve(self, owner, commission_id, stage, input_document, idempotency_key, *,
+                evaluation_skill_binding=None,evaluation_skill_policy_receipt=None):
         _require(type(stage) is str and stage in STAGES,
                  "animation_method_commission_stage_invalid")
         _identifier(idempotency_key)
         _require(type(input_document) is dict)
+        if evaluation_skill_binding is not None:
+            from agent_service.evaluation_skills import validate_binding
+            _require(stage=='review','evaluation_skill_stage_mismatch',409)
+            evaluation_skill_binding=validate_binding(evaluation_skill_binding,expected_skill_id='effect-review')
+        if evaluation_skill_policy_receipt is not None:
+            receipt=evaluation_skill_policy_receipt
+            instruction=input_document.get('constraints',{}).get('quality_review_policy',{}).get('instruction')
+            _require(evaluation_skill_binding is not None and type(receipt) is dict
+                and receipt.get('sha256')==evaluation_skill_binding['sha256']
+                and receipt.get('surface')=='effect-input-quality-policy'
+                and receipt.get('prompt_delivery_verified') is True and type(instruction) is str
+                and receipt.get('rendered_text_sha256')==hashlib.sha256(instruction.encode('utf-8')).hexdigest(),
+                'evaluation_skill_policy_receipt_changed',409)
         if input_document.get('schema') == 'video.animation-method-input.v2':
             from agent_service.profiles.video_animation_skill_method import OUTPUT_MAX_BYTES
             _require(len(_json(input_document).encode('utf-8')) + OUTPUT_MAX_BYTES + 65536 <= MAX_RECORD_BYTES,
@@ -619,7 +634,13 @@ class AnimationMethodCommissionStore:
             if row is not None:
                 _require(row["request_sha256"] == request_sha256,
                          "animation_method_commission_idempotency_conflict", 409)
-                return json.loads(row["document"])
+                saved=json.loads(row["document"])
+                _require(evaluation_skill_binding is None or saved.get('evaluation_skill_binding')==evaluation_skill_binding,
+                    'evaluation_skill_operation_binding_changed',409)
+                _require(evaluation_skill_policy_receipt is None or
+                    saved.get('evaluation_skill_policy_receipt')==evaluation_skill_policy_receipt,
+                    'evaluation_skill_policy_receipt_changed',409)
+                return saved
             _require(commission["state"] not in TERMINAL and not commission["cancel_requested"],
                      "animation_method_commission_stopped", 409)
             _require(self.clock() < commission["deadline_at"],
@@ -652,6 +673,10 @@ class AnimationMethodCommissionStore:
                 input_sha256=digest(request["input"]), input=request["input"],
                 status="reserved", job_id=None, result=None, error=None,
                 created_at=now, updated_at=now)
+            if evaluation_skill_binding is not None:
+                operation['evaluation_skill_binding']=_copy(evaluation_skill_binding)
+            if evaluation_skill_policy_receipt is not None:
+                operation['evaluation_skill_policy_receipt']=_copy(evaluation_skill_policy_receipt)
             db.execute("INSERT INTO animation_method_commission_operations VALUES(?,?,?,?,?,?,?,?)",
                        (operation["id"], commission_id, owner, stage, idempotency_key,
                         request_sha256, operation["status"], _json(operation)))

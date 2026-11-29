@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_service.build_image import BuildError, PYTHON_BASE, build, immutable_image
+from agent_service.build_image import BuildError, PYTHON_BASE, build, immutable_image, evaluation_runtime_resources
 
 
 def dockerfile_text(name):
@@ -169,6 +169,10 @@ def service(tmp_path):
             target = root / 'resources' / source.name / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((source / name).read_bytes())
+    for name, raw in evaluation_runtime_resources(Path(__file__).parents[2] / 'agent_service').items():
+        target = root / name.removeprefix('agent_service/')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
     # Only reviewed framework-neutral helpers may cross the package allowlist;
     # business API/database/runtime files must still remain outside it.
     names = ['pi_worker/__init__.py', 'pi_worker/research_tools/__init__.py',
@@ -471,7 +475,7 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
     assert "agent_service/Dockerfile.agent-pi" in runner.names
     assert "agent_service/Dockerfile.control" not in runner.names
     from agent_service.profiles.video_motion import BUNDLE_REVISION as MOTION_REVISION
-    assert set(name for name in runner.names if "/resources/" in name) == {
+    assert set(name for name in runner.names if "/resources/" in name) == set(evaluation_runtime_resources(service)) | {
         "agent_service/resources/workspace-text-v1/CONTRACT.md",
         "agent_service/resources/workspace-text-v1/manifest.json",
         "agent_service/resources/video-workbench-v1/manifest.json",
@@ -650,6 +654,8 @@ def test_clean_source_context_carries_all_real_profile_resource_bytes(tmp_path, 
     expected = {'resources/workspace-text-v1/' + name:
                 (service / 'resources/workspace-text-v1' / name).read_bytes()
                 for name in ('manifest.json', 'CONTRACT.md')}
+    expected.update({name.removeprefix('agent_service/'): raw
+                     for name, raw in evaluation_runtime_resources(service).items()})
     for root, files in bundles:
         expected.update({'resources/' + root.name + '/' + name: (root / name).read_bytes()
                          for name in ('manifest.json', *files)})
