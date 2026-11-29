@@ -303,7 +303,12 @@ def validate_core_task(document):
     require(film['total_seconds'] <= 600 and type(index) is int and 0 <= index < len(film['scenes']),
         'film_module_context_invalid')
     row, silent = film['scenes'][index], is_silent_task(document)
-    require(type(scene) is dict and set(scene) == _SCENE_FIELDS, 'film_module_scene_invalid')
+    require(type(scene) is dict and _SCENE_FIELDS <= set(scene) <= _SCENE_FIELDS | {'communication_objective'},
+        'film_module_scene_invalid')
+    if 'communication_objective' in scene:
+        validate_communication_objective(scene['communication_objective'], None if silent else row['narration'])
+        require('communication_objective' not in row or scene['communication_objective'] == row['communication_objective'],
+            'film_module_film_scene_mismatch', 409)
     for key, maximum in [('scene_id', 100), ('title', 300), ('visual_description', 16000),
         ('narration', 10000), ('style', 10000), ('instruction', 16000)]:
         text(scene[key], maximum, empty=key in {'style', 'instruction'} or silent and key == 'narration')

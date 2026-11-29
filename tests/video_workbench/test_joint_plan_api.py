@@ -176,7 +176,9 @@ def test_adoption_freezes_edited_objective_as_new_version_without_mixing_adjacen
                     audio_version_id=f'audio-{i}', audio_sha256='0' * 64)
                for i, scene in enumerate(adopted['scenes'])])
     ProductionRunStore._freeze_film(run)
-    assert [shot['communication_objective'] for shot in run['film']['scenes']] == objectives
+    assert [shot['joint_plan']['communication_objective'] for shot in run['frozen']['scenes']] == objectives
+    assert all('communication_objective' not in shot for shot in run['film']['scenes'])
+    assert run['film_sha256'] == digest(run['film'])
     assert [shot['narration'] for shot in run['film']['scenes']] == [first['narration'], second['narration']]
     assert gateway.submits == 1
 

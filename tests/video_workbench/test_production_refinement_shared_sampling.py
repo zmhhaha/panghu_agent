@@ -58,6 +58,8 @@ def test_review_manifest_and_findings_keep_objectives_on_their_shot(env, samplin
     sampling_env.service.advance(OWNER, sampling_id)
     document, files = real._bundle('review-objectives', context, current)
     goals = document['shot_objectives']
+    assert all('communication_objective' not in row for row in context['film']['scenes'])
+    assert context['film_sha256'] == digest(context['film']) == document['source_sha256']
     assert goals['joint_plan_version_id'] == env.film['joint_plan_version_id']
     assert [shot['communication_objective'] for shot in goals['shots']] == objectives
     assert digest(document) == hashlib.sha256(files[visual.REVIEW_INPUT_NAME]).hexdigest()

@@ -18,6 +18,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from .animation_observation import load_bundle, validate_model_frame_receipt
 from .film_render_adapter import validate_film_render_result
+from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
 from .production_refinement_service import time_range_intersects
 
@@ -80,6 +81,7 @@ class ProductionRefinementDriver:
             creation = self.film.creation if hasattr(self.film, 'creation') else self.film
             creation._film(db, owner, project_id, current)
             revision = project['revision']
+            goals = frozen_shot_objectives(request['film'], project)
         modules = []
         binding = None
         for version_id in request['module_version_ids']:
@@ -108,6 +110,8 @@ class ProductionRefinementDriver:
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
             review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout)
+        if goals:
+            result['shot_objectives'] = goals
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
             'production_refinement_skill_review_profile_required', 503)
@@ -202,9 +206,7 @@ class ProductionRefinementDriver:
             and document['media']['sha256'] == context['source']['sha256']
             and document['source_sha256'] == context['film_sha256'],
             'production_refinement_review_input_changed', 409)
-        goals = [{key: deepcopy(scene[key]) for key in
-            ('scene_id', 'start_seconds', 'end_seconds', 'communication_objective')}
-            for scene in context['film']['scenes'] if 'communication_objective' in scene]
+        goals = context.get('shot_objectives') or frozen_shot_objectives(context['film'])
         if goals:
             document = visual.validate_review_input(dict(document, shot_objectives=dict(
                 joint_plan_version_id=context['film']['joint_plan_version_id'], shots=goals)))
@@ -279,6 +281,8 @@ class ProductionRefinementDriver:
         task = '本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。'
         if 'communication_objective' in scene:
             task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
+        elif any(row['scene_id'] == scene['scene_id'] for row in context.get('shot_objectives', ())):
+            task += '按 scene.communication_objective 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
         instruction = json.dumps(dict(task=task,
             user_instruction=request.get('instruction'), requirements=items, observed_issues=issues,
             observation_limitations=state['review']['limitations']), ensure_ascii=False, separators=(',', ':'))

@@ -76,15 +76,16 @@ def test_revision_submits_original_exact_module_with_same_target_audio_and_prede
 
 def with_communication_objectives(env):
     from video_workbench.production_film_context import freeze_production_inputs
-    for i, (scene, row) in enumerate(zip(env.project['scenes'], env.film['scenes'])):
+    objectives = []
+    for i, scene in enumerate(env.project['scenes']):
         objective = dict(understanding=f'理解第 {i + 1} 镜目标', narration_excerpt=scene['narration'],
                          visual_relation=f'画面显示第 {i + 1} 镜的关系')
         scene['joint_plan'] = dict(communication_objective=deepcopy(objective))
-        row['communication_objective'] = objective
+        objectives.append(objective)
     with env.store.transaction() as db:
         env.store._save(db, env.project)
     env.film['content_binding_sha256'] = digest(freeze_production_inputs(env.store, env.project, film_aware=True))
-    return [row['communication_objective'] for row in env.film['scenes']]
+    return objectives
 
 
 def test_local_refinement_carries_exact_objective_for_second_shot(env, tmp_path):
@@ -94,11 +95,14 @@ def test_local_refinement_carries_exact_objective_for_second_shot(env, tmp_path)
     current = state(context, index=1)
     _, submit = real.prepare('module', 'targeted-shot-objective', context, current)
     operation = env.creation.operation('module', submit()['id'])
-    author = operation['document']['core_task']['film_context']
-    assert author['current_scene_index'] == 1
-    assert author['film']['joint_plan_version_id'] == env.film['joint_plan_version_id']
-    assert [r['communication_objective'] for r in author['film']['scenes']] == objectives
-    assert author['film_sha256'] == context['film_sha256']
+    author = operation['document']['core_task']
+    author_context = author['film_context']
+    assert author_context['current_scene_index'] == 1
+    assert author_context['film']['joint_plan_version_id'] == env.film['joint_plan_version_id']
+    assert author['scene']['communication_objective'] == objectives[1]
+    assert author['scene']['narration'] == env.project['scenes'][1]['narration']
+    assert author_context['film'] == env.film and author_context['film_sha256'] == context['film_sha256']
+    assert all('communication_objective' not in row for row in author_context['film']['scenes'])
     assert '冻结表达目标' in operation['request']['instruction']
 
 

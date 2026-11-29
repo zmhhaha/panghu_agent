@@ -363,7 +363,7 @@ class MotionStore:
             scene = self.store._scene(project, scene_id)
             if _film_context is not None:
                 film, index = _film_context['film'], _film_context['current_scene_index']
-                from .production_film_context import freeze_production_inputs
+                from .production_film_context import freeze_production_inputs, shot_objective
                 _require(film['project_id'] == project_id
                     and film['content_binding_sha256'] == digest(freeze_production_inputs(
                         self.store, project, film_aware=True))
@@ -425,15 +425,22 @@ class MotionStore:
                     version_id=_draft_audio_version_id)
                 beats = make_beats(scene['narration'], checked['spoken_text'])
                 alignment = estimated_alignment(beats, checked['sha256'], checked['duration_seconds'])
+                objective = (shot_objective(scene)
+                    if _film_context is not None and 'communication_objective' not in film['scenes'][index]
+                    else None)
+                instruction = request.get('instruction', '')
+                if objective is not None:
+                    instruction = '\n\n'.join(filter(None, (instruction,
+                        'Use the frozen scene.communication_objective to make the intended relationship visible.')))
                 core = prepare_core_task(scene_id=scene_id, title=scene['title'],
                     visual_description=visual_generation_description(scene, enforce_limit=True),
                     narration=scene['narration'], beats=beats, alignment=alignment,
                     audio_sha256=checked['sha256'], duration_seconds=checked['duration_seconds'],
                     style=project.get('style', ''),
-                    instruction=request.get('instruction', ''),
+                    instruction=instruction,
                     base_source=scene_source(base['plan']) if base else None,
                     engine_aware=self.runtime_capabilities is not None or _film_context is not None,
-                    film_context=_film_context,
+                    film_context=_film_context, communication_objective=objective,
                     **(dict(allowed_engines=self.runtime_capabilities['allowed_engines'],
                             runtime_identity=self.runtime_capabilities['runtime_identity'],
                             assets=self.runtime_capabilities['assets'])

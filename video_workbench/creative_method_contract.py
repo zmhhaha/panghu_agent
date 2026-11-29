@@ -38,7 +38,8 @@ PACKAGE_FIELDS = frozenset({'schema', 'adapter_revision', 'input_document', 'inp
 def prepare_core_task(*, scene_id, title, visual_description, narration, beats, alignment,
                       audio_sha256, duration_seconds, width=1280, height=720, fps=24,
                       assets=None, instruction='', base_source=None, style='',
-                      allowed_engines=None, runtime_identity=None, engine_aware=False, film_context=None):
+                      allowed_engines=None, runtime_identity=None, engine_aware=False, film_context=None,
+                      communication_objective=None):
     """The exact dictionary passed to MethodProductionAdapter.freeze as task."""
     instruction = with_drawing_context_guidance(instruction, allowed_engines or ['html-svg'])
     base = deepcopy(base_source)
@@ -56,6 +57,8 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
         value['constraints']['runtime_identity'] = deepcopy(runtime_identity)
     if film_context is not None:
         value['film_context'] = deepcopy(film_context)
+    if communication_objective is not None:
+        value['scene']['communication_objective'] = deepcopy(communication_objective)
     value = validate_core_task(value, engine_aware=engine_aware or film_context is not None,
                                film_aware=film_context is not None)
     validate_alignment(value['scene']['alignment'], value['scene']['beats'])

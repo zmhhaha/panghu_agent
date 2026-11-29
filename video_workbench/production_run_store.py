@@ -489,7 +489,6 @@ class ProductionRunStore:
         frozen, rows, cursor = run['frozen'], [], 0
         silent, cursor_frames = run.get('audio_mode') == 'silent', 0
         for item, scene in zip(run['items'], frozen['scenes']):
-            objective = {key: deepcopy(scene[key]) for key in ('communication_objective',) if key in scene}
             if silent:
                 ProductionRunStore._require_silent_item(item)
                 seconds = scene['duration_seconds']
@@ -500,7 +499,7 @@ class ProductionRunStore:
                     visual_intent=scene['visual_intent'], clock_source='silent',
                     audio_version_id=None, audio_sha256=None, audio_seconds=0,
                     start_seconds=cursor_frames / 24, end_seconds=(cursor_frames + frames) / 24,
-                    leading_silence_seconds=0, trailing_silence_seconds=frames / 24, **objective))
+                    leading_silence_seconds=0, trailing_silence_seconds=frames / 24))
                 cursor_frames += frames
                 cursor = cursor_frames / 24
                 continue
@@ -514,7 +513,7 @@ class ProductionRunStore:
                 audio_version_id=item['audio_version_id'], audio_sha256=item['audio_sha256'],
                 audio_seconds=seconds, start_seconds=cursor, end_seconds=end,
                 leading_silence_seconds=scene['leading_seconds'],
-                trailing_silence_seconds=frames / 24 - seconds - scene['leading_seconds'], **objective))
+                trailing_silence_seconds=frames / 24 - seconds - scene['leading_seconds']))
             cursor = end
         joint = frozen.get('joint_plan') or {}
         run['film'] = dict(project_id=run['project_id'], joint_plan_version_id=run['joint_plan_version_id'],

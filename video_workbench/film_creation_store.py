@@ -27,7 +27,7 @@ from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
 from .motion import make_beats, estimated_alignment
 from .motion_snapshot import _audio
-from .production_film_context import freeze_production_inputs
+from .production_film_context import freeze_production_inputs, shot_objective
 from .hyperframes_film_limits import MAX_SECONDS
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -397,7 +397,8 @@ class FilmCreationStore:
             duration = (math.ceil(scene['duration_seconds'] * 24) / 24 if silent else
                 math.ceil((row['audio_seconds'] + scene['leading_seconds'] + scene['trailing_seconds']) * 24) / 24)
             require(row['title'] == scene['title'] and row['visual_intent'] == scene['visual_intent']
-                and row.get('communication_objective') == scene.get('communication_objective')
+                and ('communication_objective' not in row
+                    or row['communication_objective'] == scene.get('communication_objective'))
                 and row['leading_silence_seconds'] == (0 if silent else scene['leading_seconds'])
                 and abs(row['end_seconds'] - row['start_seconds'] - duration) < 1e-8,
                 'film_creation_project_binding_mismatch', 409)
@@ -698,6 +699,15 @@ class FilmCreationStore:
                     'film_resource_clock_outside_scene', 409)
             silent = row.get('clock_source') == 'silent'
             beats = None if silent else make_beats(row['narration'], recording['spoken_text'])
+            scene = self.store._scene(project, scene_id)
+            objective = shot_objective(scene) if 'communication_objective' not in row else None
+            instruction = request['instruction']
+            if objective is not None:
+                path = f"modules/{target['namespace']}/scene.mjs"
+                guidance = ('Use the frozen scene.communication_objective to shape what the viewer should '
+                    'understand and what the frame must show. Return the full module path in both module.entry '
+                    f'and the corresponding module.files key, for example {path}.')
+                instruction = '\n\n'.join(filter(None, (instruction, guidance)))
             core = prepare_core_task(scene_id=scene_id, title=row['title'], visual_description=row['visual_intent'],
                 narration=row['narration'], beats=beats,
                 alignment=None if silent else estimated_alignment(beats, row['audio_sha256'], row['audio_seconds']),
@@ -705,13 +715,13 @@ class FilmCreationStore:
                     if silent else row['audio_seconds'],
                 film_context=dict(schema=EXPLICIT_CONTEXT_SCHEMA if film.get('schema') == FILM_CLOCK_SCHEMA
                     else CONTEXT_SCHEMA, film=film, film_sha256=request['film_sha256'],
-                    current_scene_index=index, predecessor=predecessor), instruction=request['instruction'],
+                    current_scene_index=index, predecessor=predecessor), instruction=instruction,
                 module_id=target['module_id'], namespace=target['namespace'], transition_target=target['transition_target'],
                 runtime_identity=caps['runtime_identity'],
                 allowed_engines=[spatial_offer['intent']['engine']] if spatial_offer else caps['allowed_engines'],
                 assets={name: hashlib.sha256(raw).hexdigest() for name, raw in
                     self._assets_for_operations(db, owner, resource_dependencies).items()}, style=film['style'],
-                base_module=base_module, spatial_rendering=spatial_offer)
+                base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective)
             from .film_authoring_resources import attach_authoring_libraries
             core = attach_authoring_libraries(core, caps)
             from .spatial_three_library import attach_spatial_libraries
@@ -732,7 +742,7 @@ class FilmCreationStore:
                 from .film_appearance_context import attach_predecessor_appearance
                 from .formal_drawing_libraries import compact_module_runtime_guidance
                 core = attach_predecessor_appearance(core, predecessor_package,
-                    user_instruction=request['instruction'],
+                    user_instruction=instruction,
                     compact_generated_guidance=compact_module_runtime_guidance(caps)
                         if not prepared and base_reference is None else None)
             if base_reference is not None:

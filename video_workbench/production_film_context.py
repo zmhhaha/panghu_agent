@@ -9,6 +9,24 @@ from .audio_store import narration_document
 from .explanation_store import visual_generation_description
 
 
+def shot_objective(scene):
+    return (scene.get('joint_plan') or {}).get('communication_objective')
+
+
+def frozen_shot_objectives(film, project=None):
+    """Pair approved objectives with the corresponding frozen film intervals."""
+    by_id = {scene['id']: scene for scene in project['scenes']} if project is not None else {}
+    result = []
+    for row in film['scenes']:
+        objective = shot_objective(by_id.get(row['scene_id'], {}))
+        if objective is None:
+            objective = row.get('communication_objective')
+        if objective is not None:
+            result.append(dict(scene_id=row['scene_id'], start_seconds=row['start_seconds'],
+                end_seconds=row['end_seconds'], communication_objective=deepcopy(objective)))
+    return result
+
+
 def freeze_production_inputs(store, project, *, film_aware=False):
     from .motion_store import semantic_binding
     provider = store._project_speech_provider(project)
@@ -23,7 +41,7 @@ def freeze_production_inputs(store, project, *, film_aware=False):
     if film_aware:
         for item, scene in zip(frozen['scenes'], project['scenes']):
             item['visual_intent'] = visual_generation_description(scene, enforce_limit=True)
-            objective = (item['joint_plan'] or {}).get('communication_objective')
+            objective = shot_objective(item)
             if objective is not None:
                 item['communication_objective'] = deepcopy(objective)
     return frozen
