@@ -1,5 +1,6 @@
 """Synthetic new-protocol captures test admission logic, never live readiness."""
 from copy import deepcopy
+import base64
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,7 +12,7 @@ import pytest
 
 from agent_service import worker_entry
 from agent_service.contracts import (ExecutionEnvelope, InlineFile, ServiceError, WorkerResult,
-    canonical_bytes, digest, sign_receipt)
+    JobRequest, canonical_bytes, digest, sign_receipt)
 from agent_service.deploy import animation_method_acceptance as admission
 from agent_service.deploy.acceptance_probe import candidate_config, harness_sha256, render_probe
 from agent_service.deploy.candidate_scenario import module_sha256
@@ -49,6 +50,42 @@ def edit(root,name,change):
     value=read(root/name)
     change(value)
     save(root/name,value)
+
+
+def add_frozen_review_budget(root):
+    """Synthetic provider bytes for the independently bounded review fixture."""
+    envelope=ExecutionEnvelope.model_validate(read(root/'candidate-request.json')['envelope'])
+    record=read(root/'candidate-evidence.json')
+    rows=[]
+    for index,body in enumerate(('e'*64,'f'*64)):
+        raw=canonical_bytes(dict(object='response',id='synthetic-bounded-'+str(index),status='completed',
+            model='synthetic-model',usage=dict(input_tokens=10,output_tokens=2,total_tokens=12)))
+        rows.append(dict(attempt_id=envelope.attempt_id,fence=envelope.fence,
+            execution_request_sha256=envelope.request_sha256,body_sha256=body,state='complete',status=200,
+            response_sha256=hashlib.sha256(raw).hexdigest(),response_media_type='application/json',
+            response_bytes=len(raw),response_base64=base64.b64encode(raw).decode(),
+            enforced_model_limits=dict(max_requests=8,max_output_tokens=2048 if index==0 else 8192),
+            usage=dict(input_tokens=10,output_tokens=2,total_tokens=12,
+                cache_read_tokens=None,cache_write_tokens=None,model='synthetic-model')))
+    request=JobRequest(profile=envelope.profile,profile_revision=envelope.profile_revision,
+        business_ref='candidate-only:synthetic-frozen-review',task=envelope.task,timeout_seconds=600,
+        inputs=[dict(input_id=str(uuid4()),sha256=item.sha256) for item in envelope.inputs],
+        model_limits=dict(max_requests=8,max_output_tokens=8192)).model_dump(mode='json')
+    budget=dict(schema='agent-candidate-model-budget.v1',job_id=envelope.job_id,attempt_id=envelope.attempt_id,
+        fence=envelope.fence,execution_request_sha256=envelope.request_sha256,
+        execution_binding_sha256=envelope.execution_binding.sha256,grant_sha256='9'*64,
+        job_request=request,job_request_sha256=digest(request),
+        model_limits=dict(max_requests=8,max_output_tokens=8192),
+        proxy_limits=dict(max_calls_per_attempt=8,max_output_tokens=8192),request_count=2,requests=rows,
+        usage_completeness='complete',totals=dict(input_tokens=20,output_tokens=4,total_tokens=24,
+            cache_read_tokens=None,cache_write_tokens=None),
+        physical_stop_scope='external_operator_required',cost_status='unknown')
+    record['model_budget_evidence']=dict(budget,sha256=digest(budget))
+    record['model_calls']=[{key:row[key] for key in ('body_sha256','response_sha256','state','status')} for row in rows]
+    record['observations']['model_round_trip']['response_sha256']=rows[0]['response_sha256']
+    save(root/'candidate-evidence.json',record)
+    edit(root,'candidate-result.json',lambda value:value.update(observations=record['observations']))
+    edit(root,'operator-summary.json',lambda value:value.update(model_calls=2))
 
 
 def document(review=True):
@@ -160,6 +197,8 @@ def capture(tmp_path,review=True,*,evaluation_skill_binding=None):
     save(root/method.RESULT_NAME,artifact)
     save(root/'worker.log',canonical_bytes(dict(status='candidate_probe_finished',engine='pi',profile=profile,
         result_state='completed',lease_expired_http_status=401,production_acceptance_created=False,pod_uid=worker_uid))+b'\n')
+    if evaluation_skill_binding is not None:
+        add_frozen_review_budget(root)
     return directory,root,value,artifact
 
 

@@ -43,7 +43,13 @@ def test_original_packed_review_accepts_frozen_skill_and_keeps_image_transport_c
         evaluation_skill_binding=binding)
     _,report = admission.assess_candidate(directory)
     assert report['profile'] == visual.REVIEW_PACKED_PROFILE
+    assert report['model_budget']['provider_usage_complete'] is True
     assert read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    record=read(root/'candidate-evidence.json')
+    edit(root,'candidate-evidence.json',lambda value:value.pop('model_budget_evidence'))
+    with pytest.raises(ServiceError,match='model_budget_missing'):
+        admission.assess_candidate(directory)
+    save(root/'candidate-evidence.json',record)
     edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
     with pytest.raises(ServiceError,match='image_evidence_mismatch'):
         admission.assess_candidate(directory)
@@ -123,6 +129,9 @@ def capture(tmp_path, role='review', *, review_profile=visual.REVIEW_SEQUENCE_PR
         status='candidate_probe_finished', engine='pi', profile=envelope.profile,
         result_state='completed', lease_expired_http_status=401,
         production_acceptance_created=False, pod_uid=worker_uid)).encode() + b'\n')
+    if evaluation_skill_binding is not None:
+        from test_animation_method_acceptance import add_frozen_review_budget
+        add_frozen_review_budget(root)
     return directory, root
 
 

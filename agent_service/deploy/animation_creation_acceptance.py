@@ -20,6 +20,7 @@ import re
 from agent_service.contracts import ServiceError, canonical_bytes
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
+from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
 from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSION
 from agent_service.profiles import implementation, video_animation_create as creation
 from agent_service.profiles import video_animation_review as visual
@@ -318,6 +319,9 @@ def assess_candidate(candidate_dir, *, source_root=None):
         original_candidate_flags_preserved=True, technical_host_admission_only=True,
         production_routes_enabled=False, deployment_performed=False, model_requests=0,
         uid_allocations=0, live_http_verified=False, not_claimed=NOT_CLAIMED)
+    budget = verify_evaluation_review_budget(record,envelope,calls,observation)
+    if budget is not None:
+        report['model_budget'] = budget
     return host.model_dump(mode='json'), report
 
 

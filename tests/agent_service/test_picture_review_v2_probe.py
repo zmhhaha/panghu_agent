@@ -13,6 +13,8 @@ from sqlalchemy import delete, func, select
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.deploy import acceptance_probe as probe, candidate_scenario
+from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
+from agent_service.evaluation_skills import freeze
 from agent_service.model_proxy import ModelProxy, requests, request_limits, profile_model_call_limit
 from agent_service.profiles import video_picture_learning as old
 from agent_service.profiles import video_picture_review_v2 as new
@@ -27,15 +29,60 @@ from test_picture_review_v2_profile import document, PNG
 CONNECTIVITY = 'Return the exact text CANDIDATE_MODEL_OK as plain text. This is a connectivity probe.'
 
 
+def review_inputs(profile, directory):
+    """Original review documents/hosts; only their task gets frozen content."""
+    if profile == new.PROFILE:
+        _, hosts, _ = prepare()
+        return hosts[profile], document(), new.INPUT_NAME
+    if profile == old.REVIEW_PROFILE:
+        from test_picture_learning_profile import document as picture_document
+        _, hosts, _ = prepare_old()
+        return hosts[profile], picture_document('review'), old.INPUT_NAME
+    if profile == 'video.reference-learning-review.v1':
+        from agent_service.profiles import video_reference_learning as protocol
+        from test_reference_learning_catalog import prepare as prepare_video
+        from test_reference_learning_profile import document as video_document
+        _, hosts, _ = prepare_video()
+        return hosts[profile], video_document('review'), protocol.INPUT_NAME
+    if profile == 'video.animation-review.v4':
+        from agent_service.profiles import video_animation_review as protocol
+        from test_animation_review_catalog import prepare as prepare_formal
+        from test_video_animation_review_profile import input_document
+        _, hosts, _ = prepare_formal(include_input_review=True)
+        value = input_document()
+        for frame in value['observation']['frames']:
+            frame['sha256'] = hashlib.sha256(PNG).hexdigest()
+        return hosts[profile], value, protocol.REVIEW_INPUT_NAME
+    assert profile == 'video.animation-method-review.v2'
+    from agent_service.profiles import video_animation_skill_method as protocol
+    from video_workbench.animation_knowledge import AnimationKnowledgeStore
+    from test_animation_skill_method_catalog import prepare as prepare_effect
+    from test_animation_method_profile import review_context
+    _, hosts, _ = prepare_effect()
+    directory.mkdir()
+    wiki = AnimationKnowledgeStore(directory/'knowledge.sqlite3')
+    experience = wiki.record_experience('synthetic-budget-owner', 'brief', 'synthetic-budget-request',
+        {'goal': 'Synthetic original effect review budget fixture.'})
+    value, _ = review_context()
+    value.update(schema=protocol.INPUT_SCHEMA, research_records=[],
+        knowledge_snapshot=wiki.snapshot('synthetic-budget-owner', experience_ids=[experience['id']]))
+    for frame in value['observation']['frames']:
+        frame['sha256'] = hashlib.sha256(PNG).hexdigest()
+    return hosts[profile], value, protocol.INPUT_NAME
+
+
 @pytest.fixture
 def candidate(tmp_path):
     values=[]
-    def make(*, legacy=False, usage=True, fail_transport=False, reported_output=1):
-        _,hosts,_=(prepare_old() if legacy else prepare())
-        name=old.REVIEW_PROFILE if legacy else new.PROFILE
-        config=HostConfig.model_validate(hosts[name]);value=document()
+    def make(*, legacy=False, profile=None, binding=True, usage=True, fail_transport=False, reported_output=1):
+        name=old.REVIEW_PROFILE if legacy else profile or new.PROFILE
+        host,value,input_name=review_inputs(name,tmp_path/('knowledge-'+str(len(values))))
+        config=HostConfig.model_validate(host)
+        task=dict(input_sha256=digest(value))
+        if name in REVIEW_SKILLS and binding and not legacy:
+            task['evaluation_skill_binding']=freeze(REVIEW_SKILLS[name])
         path,source,_=write_scenario(tmp_path/('scenario-'+str(len(values))),name,
-            dict(input_sha256=digest(value)),{new.INPUT_NAME:canonical_bytes(value),
+            task,{input_name:canonical_bytes(value),
                 **{f['file_name']:PNG for f in value['observation']['frames']}})
         scenario=candidate_scenario.load_scenario(path,source,None,host_policy(config))
         authority=probe.ProbeAuthority(config,tmp_path/('probe-'+str(len(values))),
@@ -61,8 +108,13 @@ def candidate(tmp_path):
         value.authority.proxy.client.close();value.authority.store.close()
 
 
-def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_the_same_eight_slots(candidate):
-    run=candidate();authority=run.authority
+@pytest.fixture(params=(new.PROFILE, *REVIEW_SKILLS))
+def bounded_candidate(candidate, request):
+    return lambda **changes: candidate(profile=request.param, **changes)
+
+
+def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_the_same_eight_slots(bounded_candidate):
+    run=bounded_candidate();authority=run.authority
     assert authority.proxy.settings.max_calls_per_attempt==8 and authority.proxy.settings.max_output_tokens==8192
     with authority.store.engine.connect() as db:
         stored=db.execute(select(jobs.c.request)).scalar_one()
@@ -86,8 +138,8 @@ def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_the_same_
     assert sorted(row['max_output_tokens'] for row in limits)==[2048]+[8192]*7
 
 
-def test_eighth_request_and_grant_limits_survive_new_store_and_proxy_instances(candidate):
-    run=candidate();authority=run.authority
+def test_eighth_request_and_grant_limits_survive_new_store_and_proxy_instances(bounded_candidate):
+    run=bounded_candidate();authority=run.authority
     for i in range(8):authority.proxy.respond(authority.grant,dict(run.body,input='turn '+str(i)))
     # Reopen the actual private on-disk SQLite ledger, with the same signed grant.
     restarted_store=Store(str(authority.store.engine.url),allow_sqlite=True)
@@ -101,8 +153,8 @@ def test_eighth_request_and_grant_limits_survive_new_store_and_proxy_instances(c
     assert len(run.calls)==8
 
 
-def test_candidate_proxy_rejects_overlarge_requested_output_before_spending(candidate):
-    run=candidate();authority=run.authority
+def test_candidate_proxy_rejects_overlarge_requested_output_before_spending(bounded_candidate):
+    run=bounded_candidate();authority=run.authority
     with pytest.raises(ServiceError,match='model_output_bound_invalid'):
         authority.proxy.respond(authority.grant,dict(run.body,max_output_tokens=32768))
     assert run.calls==[]
@@ -113,8 +165,8 @@ def test_candidate_proxy_rejects_overlarge_requested_output_before_spending(cand
 
 
 @pytest.mark.parametrize('failure',['missing_usage','uncertain_transport','supplier_overrun'])
-def test_connectivity_unknown_or_supplier_violation_stops_every_following_body(candidate,failure):
-    run=candidate(usage=failure!='missing_usage',fail_transport=failure=='uncertain_transport',
+def test_connectivity_unknown_or_supplier_violation_stops_every_following_body(bounded_candidate,failure):
+    run=bounded_candidate(usage=failure!='missing_usage',fail_transport=failure=='uncertain_transport',
         reported_output=3000 if failure=='supplier_overrun' else 1)
     authority=run.authority
     if failure=='uncertain_transport':
@@ -140,8 +192,33 @@ def test_v1_candidate_retains_old_proxy_and_unmarked_wire_defaults(candidate):
     assert profile_model_call_limit('workspace-task.v1',40)==40
 
 
-def test_budget_receipt_exports_exact_supplier_bytes_and_persisted_admission_bounds(candidate):
-    run=candidate();authority=run.authority
+@pytest.mark.parametrize('profile', REVIEW_SKILLS)
+def test_all_original_unbound_reviews_retain_original_unmarked_limits(candidate,profile):
+    run=candidate(profile=profile,binding=False);authority=run.authority
+    assert authority.proxy.settings.max_calls_per_attempt==40
+    assert authority.proxy.settings.max_output_tokens==32768
+    with authority.store.engine.connect() as db:
+        request=db.execute(select(jobs.c.request)).scalar_one()
+    assert 'model_limits' not in request
+    assert 'evaluation_skill_binding' not in request['task']
+
+
+@pytest.mark.parametrize('profile,skill_id', REVIEW_SKILLS.items())
+def test_candidate_bound_scope_requires_valid_matching_skill(profile,skill_id):
+    task=dict(input_sha256='a'*64,evaluation_skill_binding=freeze(skill_id))
+    assert probe._bounded_review_candidate(profile,task) is True
+    assert probe._bounded_review_candidate(profile,dict(input_sha256='a'*64)) is False
+    invalid=deepcopy(task)
+    invalid['evaluation_skill_binding']['files']['references/guidance.md']+='\nCorrupted frozen content'
+    with pytest.raises(ServiceError):
+        probe._bounded_review_candidate(profile,invalid)
+    wrong=freeze('effect-review' if skill_id!='effect-review' else 'production-review')
+    with pytest.raises(ServiceError):
+        probe._bounded_review_candidate(profile,dict(task,evaluation_skill_binding=wrong))
+
+
+def test_budget_receipt_exports_exact_supplier_bytes_and_persisted_admission_bounds(bounded_candidate):
+    run=bounded_candidate();authority=run.authority
     authority.proxy.respond(authority.grant,run.body)
     authority.proxy.respond(authority.grant,dict(run.body,input='Actual Agent turn',max_output_tokens=8192))
     evidence=authority.model_budget_evidence()
@@ -166,8 +243,8 @@ def test_budget_receipt_exports_exact_supplier_bytes_and_persisted_admission_bou
 
 
 @pytest.mark.parametrize('failure',['missing_usage','missing_limit_row','uncertain_transport'])
-def test_incomplete_real_ledger_remains_partial_and_stops_following_requests(candidate,failure):
-    run=candidate(usage=failure!='missing_usage',fail_transport=failure=='uncertain_transport')
+def test_incomplete_real_ledger_remains_partial_and_stops_following_requests(bounded_candidate,failure):
+    run=bounded_candidate(usage=failure!='missing_usage',fail_transport=failure=='uncertain_transport')
     authority=run.authority
     if failure=='uncertain_transport':
         with pytest.raises(ServiceError):authority.proxy.respond(authority.grant,run.body)

@@ -68,6 +68,25 @@ def require(value, code='candidate_probe_invalid'):
         raise ServiceError(code, 422)
 
 
+def _bounded_review_candidate(profile, task):
+    """Keep historical probes exact; bound only these frozen review candidates.
+
+    This selection is candidate-only. A malformed or wrong-role binding fails
+    before the isolated candidate ledger or any model grant is created.
+    """
+    if profile == 'video.picture-learning-review.v2':
+        return True
+    from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
+    from agent_service.profiles.evaluation_skill_task import FIELD
+    if profile not in REVIEW_SKILLS or type(task) is not dict or FIELD not in task:
+        return False
+    from agent_service.evaluation_skills import validate_binding
+    from agent_service.profiles import implementation
+    validate_binding(task[FIELD], expected_skill_id=REVIEW_SKILLS[profile])
+    implementation(profile).validate_task(task)
+    return True
+
+
 def candidate_config(value):
     config = HostConfig.model_validate(value)
     require(config.profile.name in PROFILES and not config.profile.enabled
@@ -164,6 +183,8 @@ class ProbeAuthority:
         if scenario is not None:
             require(scenario.document['profile'] == self.policy.name)
             scenario.reserve_uid(uid)
+        self.bounded_review_candidate = _bounded_review_candidate(self.policy.name,
+            None if scenario is None else scenario.document['task'])
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.directory.chmod(0o700)
@@ -178,11 +199,10 @@ class ProbeAuthority:
             self.store = CandidateScenarioStore('sqlite:///' + str(self.directory / 'candidate.sqlite3'),
                 allow_sqlite=True, scenario=scenario)
         self.store.initialize()
-        classified_review = self.policy.name == 'video.picture-learning-review.v2'
         self.proxy = ModelProxy(self.store, ModelProxySettings(secrets.token_bytes(48),
             'http://llm-service.llm.svc.cluster.local/v1', upstream_token,
-            max_calls_per_attempt=8 if classified_review else 40,
-            max_output_tokens=8192 if classified_review else 32768))
+            max_calls_per_attempt=8 if self.bounded_review_candidate else 40,
+            max_output_tokens=8192 if self.bounded_review_candidate else 32768))
         self.request_table, self.receipt_key = requests, secrets.token_bytes(32)
         task, files = (fixture(config.profile.name) if scenario is None else
                        (scenario.document['task'], scenario.files))
@@ -200,7 +220,8 @@ class ProbeAuthority:
         request = JobRequest(profile=self.policy.name, profile_revision=self.policy.revision,
             business_ref='candidate-only:' + str(uuid4()), task=task, inputs=refs,
             timeout_seconds=timeout, execution_deadline_at=absolute,
-            **({'model_limits': dict(max_requests=8, max_output_tokens=8192)} if classified_review else {}))
+            **({'model_limits': dict(max_requests=8, max_output_tokens=8192)}
+                if self.bounded_review_candidate else {}))
         self.store.submit('candidate-probe', 'administrator', 'single-candidate-probe',
             request.model_dump(mode='json'), self.policy.pins())
         claimed = self.store.claim(lease_seconds=300, provisioning={self.policy.engine: 'kubernetes_per_attempt'})
@@ -264,7 +285,8 @@ class ProbeAuthority:
         from sqlalchemy import func, select
         from agent_service.model_proxy import requests, request_limits, _response_usage
         from agent_service.store import jobs, attempts, worker_allocations
-        require(self.policy.name == 'video.picture-learning-review.v2', 'candidate_model_budget_profile_invalid')
+        require(_bounded_review_candidate(self.policy.name, self.envelope.task),
+            'candidate_model_budget_profile_invalid')
         expected = dict(max_requests=8, max_output_tokens=8192)
         records, raw_total = [], 0
         complete = (self.proxy.settings.max_calls_per_attempt == 8 and self.proxy.settings.max_output_tokens == 8192)
@@ -373,11 +395,11 @@ class ProbeAuthority:
                 pod_termination='external_operator_observation_required',
                 unverified=['external_actual_pod_image_and_security_context', 'external_pod_termination',
                     'other_profiles_and_engines', 'full_production_acceptance_suite'])
-            if self.policy.name == 'video.picture-learning-review.v2':
+            if self.bounded_review_candidate:
                 self.recorded['model_budget_evidence'] = self.model_budget_evidence()
             if self.model_route_preflight is not None:
                 self.recorded['model_route_preflight'] = self.model_route_preflight
-            if self.policy.name == 'video.picture-learning-review.v2' or self.model_route_preflight is not None:
+            if self.bounded_review_candidate or self.model_route_preflight is not None:
                 require(len(canonical_bytes(self.recorded)) <= MAX_WIRE, 'candidate_probe_scale_exceeded')
             atomic(self.directory / 'candidate-evidence.json', self.recorded)
             print(json.dumps(self.recorded, sort_keys=True), flush=True)

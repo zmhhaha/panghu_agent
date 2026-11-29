@@ -32,6 +32,7 @@ from agent_service.profiles.video_animation_create import source_sha256
 from agent_service.profiles.video_animation_review import _image_header
 from agent_service.profiles.video_learning_source_handoff import task_for_input
 from agent_service.deploy.evaluation_review_task import review_task_matches
+from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
 from agent_service.registry import binding_fingerprint, required_model_capabilities
 from agent_service.worker_entry import HostConfig, _host_registry, accepted_host, host_policy
 from video_workbench.animation_candidate_import import EXPORT_NAMES, _pod
@@ -438,6 +439,9 @@ def assess_candidate(candidate_dir, *, source_root=None, renderer_dir=None, rend
         original_candidate_flags_preserved=True,technical_host_admission_only=True,
         production_routes_enabled=False,deployment_performed=False,model_requests=0,uid_allocations=0,
         live_http_verified=False,not_claimed=NOT_CLAIMED)
+    budget = verify_evaluation_review_budget(record,envelope,calls,observation)
+    if budget is not None:
+        report['model_budget'] = budget
     return host.model_dump(mode='json'), report
 
 

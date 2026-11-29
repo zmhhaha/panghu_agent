@@ -79,7 +79,13 @@ def test_original_review_accepts_frozen_skill_without_bypassing_image_transport(
     directory,root,_,_ = capture(tmp_path,monkeypatch,evaluation_skill_binding=binding)
     _,report = admission.assess_candidate(directory)
     assert report['profile'] == protocol.REVIEW_PROFILE
+    assert report['model_budget']['provider_usage_complete'] is True
     assert fixtures.read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    record=fixtures.read(root/'candidate-evidence.json')
+    fixtures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_budget_evidence'))
+    with pytest.raises(ServiceError,match='model_budget_missing'):
+        admission.assess_candidate(directory)
+    fixtures.save(root/'candidate-evidence.json',record)
     fixtures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
     with pytest.raises(ServiceError,match='image_evidence_missing'):
         admission.assess_candidate(directory)

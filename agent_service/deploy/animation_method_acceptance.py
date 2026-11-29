@@ -22,6 +22,7 @@ from agent_service.deploy.animation_creation_acceptance import (
     CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
 from agent_service.deploy.evaluation_review_task import review_task_matches
+from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
 from agent_service.input_tools import (READ_INPUTS_ENVIRONMENT_NAME,
     READ_INPUTS_EXTENSION_SHA256, read_inputs_environment_revision)
 from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSION
@@ -402,6 +403,9 @@ def assess_candidate(candidate_dir, *, source_root=None, renderer_dir=None, rend
         original_candidate_flags_preserved=True,technical_host_admission_only=True,
         production_routes_enabled=False,deployment_performed=False,model_requests=0,uid_allocations=0,
         live_http_verified=False,not_claimed=NOT_CLAIMED)
+    budget = verify_evaluation_review_budget(record,envelope,calls,observation)
+    if budget is not None:
+        report['model_budget'] = budget
     return host.model_dump(mode='json'), report
 
 

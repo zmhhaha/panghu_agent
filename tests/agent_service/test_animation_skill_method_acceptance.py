@@ -96,7 +96,13 @@ def test_original_effect_review_accepts_frozen_skill_and_keeps_transport_checks(
     directory,root,_,_ = skill_capture(tmp_path,evaluation_skill_binding=binding)
     _,report = admission.assess_candidate(directory)
     assert report['profile'] == skill.REVIEW_PROFILE
+    assert report['model_budget']['provider_usage_complete'] is True
     assert captures.read(root/'candidate-request.json')['envelope']['task']['evaluation_skill_binding'] == binding
+    record=captures.read(root/'candidate-evidence.json')
+    captures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_budget_evidence'))
+    with pytest.raises(ServiceError,match='model_budget_missing'):
+        admission.assess_candidate(directory)
+    captures.save(root/'candidate-evidence.json',record)
     captures.edit(root,'candidate-evidence.json',lambda value:value.pop('model_image_evidence'))
     with pytest.raises(ServiceError,match='image_evidence_missing'):
         admission.assess_candidate(directory)

@@ -125,108 +125,12 @@ def _frames(document,inputs,record,envelope,calls,connectivity_body):
 
 
 def verify_model_budget(record,envelope,calls,observation):
-    """Recompute exported provider usage; claim no invented control closure."""
-    from agent_service.model_proxy import _response_usage
-    require(type(calls) is list and 2<=len(calls)<=8
-        and all(type(row) is dict and set(row)=={'body_sha256','response_sha256','state','status'}
-            and type(row['body_sha256']) is str and SHA.fullmatch(row['body_sha256'])
-            and type(row['response_sha256']) is str and SHA.fullmatch(row['response_sha256'])
-            and row['state']=='complete' and type(row['status']) is int and row['status']==200 for row in calls)
-        and len({row['body_sha256'] for row in calls})==len(calls),
-        'picture_review_v2_admission_model_requests_incomplete')
-    evidence=record.get('model_budget_evidence');code='picture_review_v2_admission_model_budget_missing'
-    require(type(evidence) is dict and set(evidence)=={'schema','job_id','attempt_id','fence',
-        'execution_request_sha256','execution_binding_sha256','grant_sha256','job_request','job_request_sha256','model_limits','proxy_limits',
-        'request_count','requests','usage_completeness','totals','physical_stop_scope','cost_status','sha256'},code)
-    require(evidence['schema']=='agent-candidate-model-budget.v1'
-        and evidence['sha256']==digest({k:v for k,v in evidence.items() if k!='sha256'})
-        and evidence['job_id']==envelope.job_id and evidence['attempt_id']==envelope.attempt_id
-        and type(evidence['fence']) is int and evidence['fence']==envelope.fence
-        and evidence['execution_request_sha256']==envelope.request_sha256
-        and evidence['execution_binding_sha256']==envelope.execution_binding.sha256
-        and type(evidence['grant_sha256']) is str and SHA.fullmatch(evidence['grant_sha256'])
-        and evidence['grant_sha256']!='0'*64
-        and evidence['model_limits']==MODEL_LIMITS
-        and evidence['proxy_limits']==dict(max_calls_per_attempt=8,max_output_tokens=8192)
-        and evidence['physical_stop_scope']=='external_operator_required' and evidence['cost_status']=='unknown'
-        and evidence['usage_completeness']=='complete','picture_review_v2_admission_model_budget_binding_mismatch')
-    for limits in (evidence['model_limits'],evidence['proxy_limits']):
-        require(type(limits) is dict and all(type(value) is int for value in limits.values()),
-            'picture_review_v2_admission_model_limits_unproven')
-    require(type(evidence['job_request']) is dict and evidence['job_request_sha256']==digest(evidence['job_request']),
-        'picture_review_v2_admission_job_request_unbound')
-    try:job_request=JobRequest.model_validate(evidence['job_request'])
-    except ValueError:raise ServiceError('picture_review_v2_admission_job_request_unbound',422) from None
-    require(job_request.model_dump(mode='json')==evidence['job_request']
-        and job_request.profile==envelope.profile==method.PROFILE
-        and job_request.profile_revision==envelope.profile_revision==method.PROFILE_REVISION
-        and job_request.task==envelope.task and job_request.checkpoint_ref is None
-        and job_request.model_limits is not None and job_request.model_limits.model_dump(mode='json')==MODEL_LIMITS
-        and Counter(item.sha256 for item in job_request.inputs)==Counter(item.sha256 for item in envelope.inputs),
-        'picture_review_v2_admission_job_request_unbound')
-    rows=evidence['requests']
-    require(type(rows) is list and type(evidence['request_count']) is int
-        and 2<=len(rows)==evidence['request_count']==len(calls)<=8,
-        'picture_review_v2_admission_model_requests_incomplete')
-    fields={'attempt_id','fence','execution_request_sha256','body_sha256','state','status','response_sha256',
-        'response_media_type','response_bytes','response_base64','enforced_model_limits','usage'}
-    require(all(type(row) is dict and set(row)==fields and type(row['body_sha256']) is str
-        and SHA.fullmatch(row['body_sha256']) for row in rows)
-        and len({row['body_sha256'] for row in rows})==len(rows),
-        'picture_review_v2_admission_model_requests_incomplete')
-    calls_by_body={row['body_sha256']:row for row in calls}
-    require(set(calls_by_body)=={row['body_sha256'] for row in rows},
-        'picture_review_v2_admission_model_requests_incomplete')
-    actual_usage=[];response_bytes=0
-    for row in rows:
-        require(row['attempt_id']==envelope.attempt_id and type(row['fence']) is int and row['fence']==envelope.fence
-            and row['execution_request_sha256']==envelope.request_sha256
-            and row['state']=='complete' and type(row['status']) is int and row['status']==200
-            and type(row['response_sha256']) is str and SHA.fullmatch(row['response_sha256'])
-            and type(row['response_bytes']) is int and 0<row['response_bytes']<=MAX_RAW_RESPONSES
-            and type(row['response_media_type']) is str
-            and row['response_media_type'].split(';',1)[0].strip() in {'application/json','text/event-stream'}
-            and type(row['response_base64']) is str
-            and len(row['response_base64'])==4*((row['response_bytes']+2)//3),
-            'picture_review_v2_admission_model_response_unbound')
-        measured=row['enforced_model_limits']
-        require(type(measured) is dict and set(measured)==set(MODEL_LIMITS)
-            and all(type(value) is int for value in measured.values())
-            and measured['max_requests']==8 and 1<=measured['max_output_tokens']<=8192,
-            'picture_review_v2_admission_model_limits_unproven')
-        try:raw=base64.b64decode(row['response_base64'],validate=True)
-        except (ValueError,binascii.Error):raise ServiceError('picture_review_v2_admission_model_response_unbound',422) from None
-        response_bytes+=len(raw)
-        require(len(raw)==row['response_bytes'] and sha(raw)==row['response_sha256']
-            and response_bytes<=MAX_RAW_RESPONSES,'picture_review_v2_admission_model_response_unbound')
-        require(all(calls_by_body[row['body_sha256']].get(key)==row[key]
-            for key in ('state','status','response_sha256')),
-            'picture_review_v2_admission_model_response_unbound')
-        usage=_response_usage(raw,row['response_media_type'])
-        require(type(usage) is dict and type(row['usage']) is dict and set(row['usage'])==set(usage)
-            and all(type(row['usage'][key]) is type(value) and row['usage'][key]==value for key,value in usage.items())
-            and usage['output_tokens']<=measured['max_output_tokens'],
-            'picture_review_v2_admission_provider_usage_incomplete')
-        actual_usage.append(usage)
-    totals={key:sum(row[key] for row in actual_usage) for key in ('input_tokens','output_tokens','total_tokens')}
-    for key in ('cache_read_tokens','cache_write_tokens'):
-        totals[key]=sum(row[key] for row in actual_usage) if all(row.get(key) is not None for row in actual_usage) else None
-    require(all(value is None or type(value) is int and 0<=value<=2**63-1 for value in totals.values()),
-        'picture_review_v2_admission_provider_totals_mismatch')
-    require(type(evidence['totals']) is dict and set(evidence['totals'])==set(totals)
-        and all(type(evidence['totals'][key]) is type(value) and evidence['totals'][key]==value for key,value in totals.items()),
-        'picture_review_v2_admission_provider_totals_mismatch')
-    trip=observation.get('model_round_trip',{})
-    connectivity=[row for row in rows if row['response_sha256']==trip.get('response_sha256')]
-    require(len(connectivity)==1,'picture_review_v2_admission_connectivity_unbound')
-    return dict(schema='video.picture-review-v2-model-budget-proof.v1',
-        evidence_sha256=digest(evidence),job_request_sha256=evidence['job_request_sha256'],
-        model_limits=deepcopy(MODEL_LIMITS),request_count=len(rows),
-        provider_usage_complete=True,totals=totals,response_bytes_verified=response_bytes,
-        connectivity_body_sha256=connectivity[0]['body_sha256'],cost_status='unknown',
-        request_usage_scope='all_candidate_requests_including_connectivity',
-        stop_scope='external_operator_required',
-        production_control_stop_verified=False)
+    """Keep the original classified-review proof and errors on the shared verifier."""
+    from agent_service.deploy.candidate_model_budget import verify_model_budget as verify
+    return verify(record,envelope,calls,observation,profile=method.PROFILE,
+        profile_revision=method.PROFILE_REVISION,error_prefix='picture_review_v2_admission',
+        proof_schema='video.picture-review-v2-model-budget-proof.v1')
+
 
 def assess_candidate(candidate_dir, *, source_root=None):
     """Read one exact new-role capture; write nothing and invoke no processes."""
