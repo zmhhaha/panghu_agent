@@ -14,10 +14,11 @@ import hashlib
 import hmac
 import ipaddress
 import re
+import threading
 import time
 from uuid import UUID
 
-from .contracts import (ExecutionControl, ProfilePolicy, ServiceError, WorkerResult,
+from .contracts import (ExecutionControl, StagedInputFile, ProfilePolicy, ServiceError, WorkerResult,
                         canonical_bytes, digest, sign_receipt, verify_receipt)
 from .transport import RemoteWorkerAdapter, WorkerEndpoint
 
@@ -86,6 +87,16 @@ class KubernetesPool:
                 raise ValueError('A private cluster Pod network is required')
 
 
+@dataclass(frozen=True)
+class _StagingTransfer:
+    """Only an in-flight transport handle, never native execution authority."""
+    job_id: str
+    attempt_id: str
+    fence: int
+    request_sha256: str
+    endpoint: WorkerEndpoint
+
+
 class KubernetesWorkerAdapter:
     provisioning = 'kubernetes_per_attempt'
 
@@ -99,6 +110,7 @@ class KubernetesWorkerAdapter:
         self._token_key, self._receipt_key = master_token.encode(), master_receipt_key
         self._factory, self.clock = client_factory or RemoteWorkerAdapter, clock
         self.model_grant_issuer, self.model_policy = model_grant_issuer, model_policy
+        self._staging_guard, self._staging_transfers = threading.Lock(), {}
 
     def close(self):
         self.kube.close()
@@ -410,6 +422,11 @@ class KubernetesWorkerAdapter:
                     raise ServiceError('worker_admission_identity_required', 409)
                 if not remote.ready(self.pool.policy):
                     return self._status(envelope, 'preparing')
+                if envelope.inputs and isinstance(envelope.inputs[0], StagedInputFile):
+                    current = self.store.get_job(None, None, envelope.job_id)
+                    envelope = envelope.model_copy(update={'lease_expires_at': float(current['lease_expires_at'])})
+                    if not self._stage_input_batch(remote, envelope):
+                        return self._status(envelope, 'preparing')
                 if self.store.claim_worker_start(envelope.attempt_id, envelope.request_sha256):
                     # Cold preparation may span several leases. Start exactly
                     # once with the fresh lease committed by the native claim;
@@ -423,6 +440,90 @@ class KubernetesWorkerAdapter:
             return remote.inspect(envelope)
         finally:
             remote.close()
+
+    def _stage_input_batch(self, remote, envelope):
+        """Bound each controller turn and reauthorize every individual file.
+
+        Staging grants neither native admission nor zero-cost/stop evidence.
+        A retry continues this exact capsule; the start CAS remains unclaimed.
+        """
+        transfer = _StagingTransfer(envelope.job_id, envelope.attempt_id, envelope.fence,
+                                    envelope.request_sha256, remote.endpoint)
+        key = (transfer.job_id, transfer.attempt_id, transfer.fence)
+        with self._staging_guard:
+            self._staging_transfers[key] = transfer
+        try:
+            return self._transfer_input_batch(remote, envelope)
+        finally:
+            with self._staging_guard:
+                if self._staging_transfers.get(key) is transfer:
+                    self._staging_transfers.pop(key)
+
+    def renew_preparing_transport(self, job):
+        """Propagate an already committed preparation lease during a slow PUT.
+
+        No manifest is reread or cached; no inspect/start or model admission is
+        possible through this handle. Once the start CAS wins, Store refuses it.
+        """
+        key = (job['job_id'], job['attempt_id'], job['fence'])
+        with self._staging_guard:
+            transfer = self._staging_transfers.get(key)
+        if transfer is None:
+            return
+        expires_at = self.store.worker_staging_lease(transfer.job_id, transfer.attempt_id,
+                                                    transfer.fence, transfer.request_sha256)
+        if expires_at is None:
+            return
+        remote = self._factory(transfer.endpoint)
+        try:
+            try:
+                response = remote.renew_staging(transfer, expires_at)
+            except ServiceError as exc:
+                if exc.status == 404:
+                    return  # Capsule is live but its manifest is not bound yet.
+                raise
+            if response.get('request_sha256') != transfer.request_sha256:
+                raise ServiceError('worker_protocol_invalid', 503)
+        finally:
+            remote.close()
+
+    def _transfer_input_batch(self, remote, envelope):
+        try:
+            status = remote.staging_status(envelope)
+        except ServiceError as exc:
+            if exc.status != 404:
+                raise
+            status = remote.begin_staging(envelope)
+        request_sha256 = envelope.request_sha256
+        received = status.get('received')
+        if (status.get('attempt_id') != envelope.attempt_id or status.get('request_sha256') != request_sha256
+                or type(received) is not list or len(received) > len(envelope.inputs)
+                or any(type(index) is not int or not 0 <= index < len(envelope.inputs) for index in received)
+                or len(set(received)) != len(received)
+                or type(status.get('complete')) is not bool
+                or status['complete'] != (len(received) == len(envelope.inputs))):
+            raise ServiceError('worker_protocol_invalid', 503)
+        remote.renew_staging(envelope, envelope.lease_expires_at)
+        done = set(received)
+        started, sent_bytes, sent_files = time.monotonic(), 0, 0
+        for index, expected in enumerate(envelope.inputs):
+            if index in done:
+                continue
+            if sent_files and (sent_files >= 64 or sent_bytes >= 32 * 1024 * 1024
+                               or time.monotonic() - started >= 10):
+                return False
+            item = self.store.worker_staging_input(envelope.job_id, envelope.attempt_id,
+                envelope.fence, request_sha256, index)
+            if any(item[key] != getattr(expected, key) for key in ('name', 'sha256', 'size')):
+                raise ServiceError('input_integrity_invalid', 503)
+            ack = remote.upload_staged_input(envelope, index, item['content'])
+            if any(ack.get(key) != value for key, value in
+                   dict(index=index, sha256=expected.sha256, size=expected.size).items()):
+                raise ServiceError('worker_protocol_invalid', 503)
+            sent_bytes += item['size']
+            sent_files += 1
+            del item
+        return True
 
     def start(self, envelope):
         if isinstance(envelope, ExecutionControl):
@@ -464,7 +565,16 @@ class KubernetesWorkerAdapter:
     def renew(self, envelope, lease_expires_at):
         allocation, expected, _ = self._allocation(envelope)
         pod = self._pod(allocation, expected)
-        if allocation['candidate_result'] is not None or not allocation['worker_start_claimed']:
+        if allocation['candidate_result'] is not None:
+            return self._status(envelope, 'preparing')
+        if not allocation['worker_start_claimed']:
+            if (not isinstance(envelope, ExecutionControl) and envelope.inputs
+                    and isinstance(envelope.inputs[0], StagedInputFile) and pod.get('status', {}).get('podIP')):
+                remote = self._remote(envelope, pod)
+                try:
+                    remote.renew_staging(envelope, lease_expires_at)
+                finally:
+                    remote.close()
             return self._status(envelope, 'preparing')
         remote = self._remote(envelope, pod)
         try:

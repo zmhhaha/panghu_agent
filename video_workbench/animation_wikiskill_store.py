@@ -47,9 +47,9 @@ def collection_reserve_seconds(operation):
     """New jobs reserve collection time; historical jobs keep their exact clocks."""
     revision = stored_compiler_revision(operation)
     if 'publication_timing' not in operation:
-        require(revision != '3', 'animation_wikiskill_publication_timing_invalid', 409)
+        require(revision not in {'3', '4'}, 'animation_wikiskill_publication_timing_invalid', 409)
         return None
-    expected = EXTENDED_PUBLICATION_TIMING if revision == '3' else PUBLICATION_TIMING
+    expected = EXTENDED_PUBLICATION_TIMING if revision in {'3', '4'} else PUBLICATION_TIMING
     require(operation['publication_timing'] == expected
         and operation['deadline_at'] == operation['created_at'] + expected['publication_seconds'],
         'animation_wikiskill_publication_timing_invalid', 409)
@@ -59,7 +59,7 @@ def collection_reserve_seconds(operation):
 def stored_compiler_revision(operation):
     """Missing markers belong to the unchanged historical compiler contract."""
     revision = operation.get('compiler_revision', '1')
-    require(type(revision) is str and revision in {'1', '2', '3'},
+    require(type(revision) is str and revision in {'1', '2', '3', '4'},
             'animation_wikiskill_compiler_revision_invalid', 409)
     return revision
 
@@ -79,6 +79,8 @@ class AnimationWikiSkillStore:
             for p in (target, *target.parents)), 'animation_wikiskill_path_invalid', 409)
         target.parent.mkdir(parents=True, exist_ok=True)
         self.path, self.clock = str(target), clock
+        from .wikiskill_archive import WikiSkillArchive
+        self.archive = WikiSkillArchive(target.parent / 'wikiskill-record-archive')
         with self._transaction() as db:
             existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             require(existing <= _TABLES, 'animation_wikiskill_database_not_isolated', 409)
@@ -134,7 +136,79 @@ class AnimationWikiSkillStore:
     @staticmethod
     def _present(value):
         return {key: deepcopy(item) for key, item in value.items()
-            if key not in {'input_document', 'input_refs'}}
+            if key not in {'input_document', 'input_refs', 'base_release', 'incremental_plan',
+                           'source_input_document'}}
+
+    def create_current(self, owner, body, source, compilation, document, *, base=None, plan=None):
+        """Commit already frozen on-disk sources and exact incremental inputs."""
+        from .wikiskill_archive import ARCHIVE_SCHEMA
+        identity(owner)
+        request = validate_start(body)
+        document = validate_input(document, compilation_revision='4')
+        for item in (source, compilation):
+            require(item['schema'] == ARCHIVE_SCHEMA and item['snapshot']['owner'] == owner,
+                    'animation_wikiskill_input_binding_mismatch', 409)
+            with self.archive.open(owner, item['snapshot']['id'],
+                    expected_sha256=item['snapshot']['sha256'], expected_archive_sha256=item['sha256']):
+                pass
+        require(document['snapshot'] == compilation['snapshot'] and document['note'] == request['note'],
+                'animation_wikiskill_input_binding_mismatch', 409)
+        if base is not None:
+            validate_release(base)
+            require(base['owner'] == owner and type(plan) is dict
+                and plan['base_release_sha256'] == base['sha256']
+                and plan['current_snapshot'] == source['snapshot'],
+                'animation_wikiskill_input_binding_mismatch', 409)
+        else:
+            require(plan is None and source == compilation,
+                    'animation_wikiskill_input_binding_mismatch', 409)
+        fingerprint = digest(request)
+        with self._transaction() as db:
+            prior = db.execute('SELECT request_sha256,document FROM wikiskill_jobs WHERE owner=? AND request_id=?',
+                (owner, request['request_id'])).fetchone()
+            if prior:
+                require(prior['request_sha256'] == fingerprint, 'animation_wikiskill_request_conflict', 409)
+                return self._present(json.loads(prior['document']))
+            require(db.execute("SELECT id FROM wikiskill_jobs WHERE owner=? AND state NOT IN ('published','failed')",
+                (owner,)).fetchone() is None, 'animation_wikiskill_publication_in_progress', 409)
+            pointer = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
+            require((pointer[0] if pointer else None) == (base['id'] if base else None),
+                    'animation_wikiskill_base_changed', 409)
+            now, job_id = self.clock(), str(uuid4())
+            unchanged = plan is not None and plan['requires_compilation'] is False and not request['note']
+            value = dict(schema=JOB_SCHEMA, id=job_id, owner=owner, request_id=request['request_id'],
+                request_sha256=fingerprint, state='published' if unchanged else 'queued',
+                snapshot_id=source['snapshot']['id'], snapshot_sha256=source['snapshot']['sha256'],
+                compilation_snapshot_id=compilation['snapshot']['id'],
+                compilation_snapshot_sha256=compilation['snapshot']['sha256'],
+                input_sha256=digest(document), input_document=document, input_refs=None,
+                operation_id=job_id, job_id=None, release_id=base['id'] if unchanged else None, error=None,
+                created_at=now, updated_at=now, remote_state=None, remote_stop_proven=False,
+                remote_receipt=None, submission_attempted=False,
+                deadline_at=now + EXTENDED_PUBLICATION_SECONDS,
+                publication_timing=deepcopy(EXTENDED_PUBLICATION_TIMING), compiler_revision='4',
+                base_release=deepcopy(base), incremental_plan=deepcopy(plan),
+                compilation_mode='unchanged' if unchanged else 'incremental' if base else 'full',
+                no_model_request=unchanged,
+                compilation_summary=dict(source_records=source['record_count'],
+                    supplied_records=0 if unchanged else compilation['record_count'],
+                    added=len(plan['added']) if plan else source['record_count'],
+                    changed=len(plan['changed']) if plan else 0,
+                    removed=len(plan['removed']) if plan else 0,
+                    base_release_id=base['id'] if base else None))
+            for item in (source, compilation):
+                head = item['snapshot']
+                prior_snapshot = db.execute('SELECT sha256,document FROM wikiskill_snapshots WHERE id=?',
+                    (head['id'],)).fetchone()
+                if prior_snapshot is not None:
+                    require(prior_snapshot[0] == head['sha256'] and json.loads(prior_snapshot[1]) == item,
+                            'animation_wikiskill_snapshot_changed', 409)
+                else:
+                    db.execute('INSERT INTO wikiskill_snapshots VALUES (?,?,?,?)',
+                        (head['id'], owner, head['sha256'], _json(item)))
+            db.execute('INSERT INTO wikiskill_jobs VALUES (?,?,?,?,?,?,?,?)',
+                (job_id, owner, request['request_id'], fingerprint, value['state'], None, 0, _json(value)))
+            return self._present(value)
 
     def create(self, owner, body, snapshot, document, *, compilation_revision='1'):
         identity(owner)
@@ -197,7 +271,12 @@ class AnimationWikiSkillStore:
             row = db.execute('SELECT document,sha256 FROM wikiskill_snapshots WHERE owner=? AND id=?',
                 (owner, snapshot_id)).fetchone()
             require(row is not None, 'animation_wikiskill_snapshot_not_found', 404)
-            value = validate_snapshot(json.loads(row['document']), compilation_revision=compilation_revision)
+            value = json.loads(row['document'])
+            from .wikiskill_archive import ARCHIVE_SCHEMA
+            if value.get('schema') == ARCHIVE_SCHEMA:
+                return self.archive.open(owner, snapshot_id, expected_sha256=row['sha256'],
+                    expected_archive_sha256=value['sha256'])
+            value = validate_snapshot(value, compilation_revision=compilation_revision)
             require(value['sha256'] == row['sha256'], 'animation_wikiskill_snapshot_changed', 409)
             return value
 
@@ -245,8 +324,29 @@ class AnimationWikiSkillStore:
     def publish(self, owner, job_id, token, result):
         operation = self.operation(owner, job_id, token)
         revision = stored_compiler_revision(operation)
-        result = validate_result(result, operation['input_sha256'], operation['input_document'],
-                                 compilation_revision=revision)
+        merge_receipt = None
+        if revision == '4' and operation.get('incremental_plan') is not None:
+            from contextlib import ExitStack
+            from .wikiskill_publication import snapshot_input
+            from agent_service.animation_wikiskill_incremental import merge_incremental_patch
+            patch_hash = digest(result)
+            with ExitStack() as stack:
+                source = stack.enter_context(self.snapshot(owner, operation['snapshot_id'], compilation_revision='4'))
+                base = operation['base_release']
+                old = self.snapshot(owner, base['snapshot_id'], compilation_revision='4')
+                if hasattr(old, '__enter__'):
+                    old = stack.enter_context(old)
+                full_input = snapshot_input(source, note=operation['input_document']['note'])
+                result = merge_incremental_patch(result, operation['incremental_plan'], base, old, source,
+                    input_document=full_input, compilation_revision='4')
+                merge_receipt = dict(schema='video.animation-wikiskill-merge-receipt.v1',
+                    patch_sha256=patch_hash, base_release_sha256=base['sha256'],
+                    source_snapshot_sha256=source.header['sha256'],
+                    source_input_sha256=digest(full_input), merged_result_sha256=digest(result),
+                    scope='host_validated_authored_patch_merge_no_new_media_validation')
+        else:
+            result = validate_result(result, operation['input_sha256'], operation['input_document'],
+                                     compilation_revision=revision)
         with self._transaction() as db:
             row, value = self._job(db, owner, job_id)
             require(row['lease_token'] == token and value['state'] == 'running'
@@ -255,6 +355,11 @@ class AnimationWikiSkillStore:
             if collection_reserve_seconds(value) is not None:
                 require(self.clock() < value['deadline_at'],
                     'animation_wikiskill_publication_deadline_expired', 409)
+            if revision == '4':
+                pointer = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
+                base = value.get('base_release')
+                require((pointer[0] if pointer else None) == (base['id'] if base else None),
+                        'animation_wikiskill_base_changed', 409)
             sequence = db.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM wikiskill_releases WHERE owner=?',
                 (owner,)).fetchone()[0]
             release = dict(schema=RELEASE_SCHEMA, id=str(uuid4()), owner=owner, sequence=sequence,
@@ -269,6 +374,8 @@ class AnimationWikiSkillStore:
             db.execute('INSERT INTO wikiskill_active VALUES (?,?,?) ON CONFLICT(owner) DO UPDATE SET release_id=excluded.release_id,activated_at=excluded.activated_at',
                 (owner, release['id'], self.clock()))
             value.update(state='published', release_id=release['id'], error=None, updated_at=self.clock())
+            if merge_receipt is not None:
+                value['compilation_merge'] = merge_receipt
             self._save(db, value)
             return deepcopy(release)
 

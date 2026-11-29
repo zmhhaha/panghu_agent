@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+from copy import deepcopy
 
 from agent_service.animation_wikiskill_contract import (
     INPUT_NAME, RESULT_NAME, INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     validate_input, validate_input_files, validate_result, require, compilation_native_max_seconds,
+    compilation_manifest_limit,
 )
 from .agent import _uuid, _sha, _finite_number
 from .animation_review_gateway import _AnimationGateway
@@ -38,9 +40,10 @@ class AnimationWikiSkillGateway(_AnimationGateway):
     input_limit, output_limit = INPUT_MAX_BYTES, OUTPUT_MAX_BYTES
 
     def __init__(self, client, profile_revision='1'):
-        require(type(profile_revision) is str and profile_revision in {'1', '2', '3'},
+        require(type(profile_revision) is str and profile_revision in {'1', '2', '3', '4'},
                 'animation_wikiskill_compiler_revision_invalid')
         super().__init__(client, profile_revision=profile_revision)
+        self.input_limit = compilation_manifest_limit(profile_revision)
 
     def for_revision(self, revision):
         """Each durable operation retains its own admitted compiler contract."""
@@ -50,6 +53,21 @@ class AnimationWikiSkillGateway(_AnimationGateway):
         return validate_input(document, compilation_revision=self.profile_revision)
 
     def validate_result(self, result, input_sha256, document):
+        if self.profile_revision == '4':
+            from agent_service.animation_wikiskill_incremental import PATCH_SCHEMA
+            from agent_service.contracts import canonical_bytes, digest
+            require(digest(self.validate_input(document)) == input_sha256,
+                    'animation_wikiskill_result_binding_mismatch')
+            if type(result) is dict and result.get('schema') == PATCH_SCHEMA:
+                # The worker has checked this patch against its frozen base
+                # context. The publisher additionally merges against the real
+                # archived originals before any active pointer can change.
+                require(_sha(result.get('plan_sha256')) and _sha(result.get('base_release_sha256'))
+                    and _sha(result.get('current_snapshot_sha256'))
+                    and any(row['record_id'].startswith('wikiskill-incremental:' + result['plan_sha256'] + ':')
+                        for row in document['records']) and len(canonical_bytes(result)) <= self.output_limit,
+                    'animation_wikiskill_result_binding_mismatch')
+                return deepcopy(result)
         return validate_result(result, input_sha256, document,
                                compilation_revision=self.profile_revision)
 
@@ -91,7 +109,7 @@ class AnimationWikiSkillGateway(_AnimationGateway):
                 'animation_wikiskill_input_refs_invalid')
             names.add(ref['path'])
             ids.add(ref['input_id'])
-        allowed_reserves = {450} if self.profile_revision == '3' else {0, 250}
+        allowed_reserves = {450} if self.profile_revision in {'3', '4'} else {0, 250}
         require(type(collection_reserve_seconds) is int and collection_reserve_seconds in allowed_reserves,
             'animation_wikiskill_publication_timing_invalid', 409)
         # Only the publisher's new timing marker supplies this reserve. The

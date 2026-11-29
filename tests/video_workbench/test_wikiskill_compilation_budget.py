@@ -79,7 +79,7 @@ def test_explicit_creation_freezes_each_revision_budget(tmp_path, revision, oute
     assert restarted.store.operation('publisher', job['id']) == original
 
 
-def test_new_manual_publication_uses_revision_three_without_changing_original_file_bytes(tmp_path):
+def test_new_manual_publication_uses_revision_four_without_changing_historical_file_bytes(tmp_path):
     source = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision='2')
     newer = C.make_snapshot('publisher', records(), captured_at=1000., snapshot_id=source['id'], compilation_revision='3')
     assert newer == source
@@ -96,10 +96,10 @@ def test_new_manual_publication_uses_revision_three_without_changing_original_fi
     gateway = RoutedGateway()
     coordinator = WikiSkillCoordinator(store, gateway, lambda _: records(), clock=lambda: 1000.)
     job = coordinator.start('publisher', dict(request_id=str(uuid4())))
-    assert job['compiler_revision'] == '3' and job['deadline_at'] == 5200.
+    assert job['compiler_revision'] == '4' and job['deadline_at'] == 5200.
     assert coordinator.advance('publisher', job['id'])['state'] == 'prepared'
     assert coordinator.advance('publisher', job['id'])['state'] == 'running'
-    assert gateway.revisions == ['3', '3']
+    assert gateway.revisions == ['4', '4']
     assert gateway.submission_timing == [dict(deadline_at=5200., collection_reserve_seconds=450)]
 
 
@@ -256,7 +256,9 @@ def test_extended_outer_collection_window_is_finite_and_keeps_old_release_on_fai
     prior = create(store,'2')
     assert finish(coordinator,gateway,prior)['state'] == 'published'
     previous_release = store.active('publisher')
-    current = coordinator.start('publisher',dict(request_id=str(uuid4())))
+    # The old extended-clock proof remains attached to an explicit revision3
+    # compilation. A new unchanged source would correctly skip the model.
+    current = create(store, '3')
     coordinator.advance('publisher',current['id'])
     coordinator.advance('publisher',current['id'])
     gateway.jobs[current['id']].update(state='completed',stop_proven=True)

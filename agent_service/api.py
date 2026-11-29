@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
-from .contracts import (MAX_INPUT_BYTES, ExecutionBindingPins, JobRequest, Principal, ProfileRegistry,
+from .contracts import (MAX_INPUT_BYTES, MAX_INPUT_METADATA_BYTES, ExecutionBindingPins, JobRequest, Principal, ProfileRegistry,
                         ServiceError)
 from .artifacts import relative_path
 from .storage import execution_fields
@@ -49,7 +49,7 @@ class ApiSettings:
                     or len(principal.tenant) > 128 or len(principal.caller) > 128
                     or not isinstance(principal.profiles, frozenset)):
                 raise ValueError('Invalid configured service identity')
-        if (type(self.max_request_bytes) is not int or not 1024 <= self.max_request_bytes <= 4 * 1024 * 1024
+        if (type(self.max_request_bytes) is not int or not 1024 <= self.max_request_bytes <= MAX_INPUT_METADATA_BYTES
                 or type(self.max_input_bytes) is not int or not 1 <= self.max_input_bytes <= MAX_INPUT_BYTES):
             raise ValueError('Invalid API request bounds')
         object.__setattr__(self, 'principals', MappingProxyType(copied))

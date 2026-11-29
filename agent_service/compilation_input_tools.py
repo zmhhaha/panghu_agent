@@ -23,10 +23,15 @@ COMPILATION_CAPACITY_FILES = {
     'read_compilation_capacity_extension.mjs': 'c6b3cdd48c8fecf69ff306da4e77e3cdfc80a1c5d8de8e6260161e9d66595694',
 }
 COMPILATION_CAPACITY_TOOLS_SHA256 = '6e700fec05776687a51ab9c2f995b9d70e1a7d6272d75ac3ce937a4a38b71679'
+COMPILATION_LARGE_ENVIRONMENT_NAME = 'tools-pi-compilation-checked-large'
+COMPILATION_LARGE_EXTENSION = Path(__file__).with_name('checked_compilation_large_extension.mjs')
+COMPILATION_LARGE_FILES = {'checked_compilation_large_extension.mjs': 'dccf66b70c88eeafafdb68643d98251e35bcc601351d49c67d6cb9bd254cc4d3', 'read_compilation_large_extension.mjs': 'bdee54de8c59e56f7d40f4d9209ee7310056ae6f994d527a4f687f4033459fac', 'compilation_large_preflight.py': 'e51a9abbeda42ecb923de2885000d998c8dfe9c93b04037c779d9db5fff61f77', 'animation_wikiskill_incremental.py': '33fe6dcc2249ea03678a2d39ffa38458403e80b80768cb6d35d82770d74e4450', 'animation_wikiskill_contract.py': '29f99646eff20955d4382a0af7597dba5b0253c17e25c0bd84960e0c7f802f12', 'animation_wikiskill_compact.py': 'fe667429d0364222a32f305f8f1283b6f379d3e0dba60d49797a64cd577b096c'}
+COMPILATION_LARGE_TOOLS_SHA256 = '5e7dbb2c9235cf260256f67e46943c7880950368fd744d6b1066eb98ad51f0a6'
 
 
 def compilation_tools(environment_name):
-    if environment_name in {COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CAPACITY_ENVIRONMENT_NAME}:
+    if environment_name in {COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CAPACITY_ENVIRONMENT_NAME,
+                            COMPILATION_LARGE_ENVIRONMENT_NAME}:
         return frozenset({'read_compilation_input', 'write', 'check_compilation_output'})
     if environment_name in {COMPILATION_INPUT_ENVIRONMENT_NAME, COMPILATION_EVIDENCE_ENVIRONMENT_NAME}:
         return frozenset({'read_compilation_input', 'write'})
@@ -41,7 +46,7 @@ def compilation_input_environment_revision(environment):
         raise ValueError('compilation_input_environment_identity')
     data['tools'] = sorted(data['tools'])
     data['capabilities'] = sorted(data['capabilities'])
-    extension_sha256 = (COMPILATION_CAPACITY_TOOLS_SHA256
+    extension_sha256 = (COMPILATION_LARGE_TOOLS_SHA256 if data['name'] == COMPILATION_LARGE_ENVIRONMENT_NAME else COMPILATION_CAPACITY_TOOLS_SHA256
         if data['name'] == COMPILATION_CAPACITY_ENVIRONMENT_NAME else COMPILATION_CHECKED_TOOLS_SHA256
         if data['name'] == COMPILATION_CHECKED_ENVIRONMENT_NAME else COMPILATION_EVIDENCE_EXTENSION_SHA256
         if data['name'] == COMPILATION_EVIDENCE_ENVIRONMENT_NAME else COMPILATION_INPUT_EXTENSION_SHA256)
@@ -49,6 +54,13 @@ def compilation_input_environment_revision(environment):
 
 
 def verified_compilation_input_extension(environment_name=COMPILATION_INPUT_ENVIRONMENT_NAME):
+    if environment_name == COMPILATION_LARGE_ENVIRONMENT_NAME:
+        if not COMPILATION_LARGE_FILES or digest(COMPILATION_LARGE_FILES) != COMPILATION_LARGE_TOOLS_SHA256:
+            raise ValueError('compilation_input_extension_integrity')
+        for name, checksum in COMPILATION_LARGE_FILES.items():
+            if hashlib.sha256(_read(Path(__file__).with_name(name), 128 * 1024)).hexdigest() != checksum:
+                raise ValueError('compilation_input_extension_integrity')
+        return COMPILATION_LARGE_EXTENSION
     if environment_name in {COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CAPACITY_ENVIRONMENT_NAME}:
         capacity = environment_name == COMPILATION_CAPACITY_ENVIRONMENT_NAME
         files = COMPILATION_CAPACITY_FILES if capacity else COMPILATION_CHECKED_FILES

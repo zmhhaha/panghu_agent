@@ -14,6 +14,7 @@ import hmac
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import stat
@@ -24,12 +25,15 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
+from starlette.requests import ClientDisconnect
 
-from .contracts import (MAX_ARTIFACT_BYTES, ExecutionEnvelope, InlineFile, ProfilePolicy, ServiceError, TERMINAL_STATES,
-                        WireModel, WorkerResult, canonical_bytes, sign_receipt)
+from .contracts import (MAX_ARTIFACT_BYTES, MAX_INPUT_METADATA_BYTES, ExecutionEnvelope, InlineFile,
+                        StagedInputFile, ProfilePolicy, ServiceError, TERMINAL_STATES,
+                        WireModel, WorkerResult, canonical_bytes, sign_receipt, uses_staged_inputs)
 from .engines import EngineRequest, NativeOutcome, StopEvidence
 from .artifacts import freeze_files, frozen_manifest, unique_paths
 from .staging import ExecutionContext, stage_inputs
+from .input_inbox import InputInbox
 from .transport import MAX_WORKER_WIRE_BYTES
 from .diagnostics import log_execution_failure
 from .worker_events import OUTPUT_FAILURE_STAGES, JSON_FAILURE_REASONS, JAVASCRIPT_OUTPUT_FILE_CODES
@@ -139,6 +143,8 @@ class WorkerHost:
         self._state = None
         self._storage_failed = False
         self._cancel_cause = None
+        self._inbox = InputInbox(self.control_dir)
+        self._staging_blocked = False
 
     @staticmethod
     def _checked_directory(path):
@@ -163,7 +169,8 @@ class WorkerHost:
         info = self.control_dir.stat()
         if os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             raise RuntimeError('Worker control directory must be private and host-owned')
-        for name in ('capsule.lock', 'execution.sqlite', 'execution.sqlite-journal', 'execution.sqlite-wal', 'execution.sqlite-shm'):
+        for name in ('capsule.lock', 'execution.sqlite', 'execution.sqlite-journal', 'execution.sqlite-wal', 'execution.sqlite-shm',
+                     'input-inbox.sqlite', 'input-inbox.sqlite-journal', 'input-inbox.sqlite-wal', 'input-inbox.sqlite-shm'):
             self._check_control_file(self.control_dir / name)
         self._lock = CapsuleLock(self.control_dir / 'capsule.lock')
         self._lock.acquire()
@@ -171,15 +178,23 @@ class WorkerHost:
             with closing(sqlite3.connect(self.control_dir / 'execution.sqlite')) as con:
                 with con:
                     con.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)')
+                    con.execute('CREATE TABLE IF NOT EXISTS immutable_envelope (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)')
                     row = con.execute('SELECT data FROM state WHERE id=1').fetchone()
             (self.control_dir / 'execution.sqlite').chmod(0o600)
             if row is not None:
                 self._state = json.loads(row[0])
+                if self._state.get('staged_envelope') is True:
+                    with closing(sqlite3.connect(self.control_dir / 'execution.sqlite')) as con:
+                        self._state['envelope'] = json.loads(con.execute(
+                            'SELECT data FROM immutable_envelope WHERE id=1').fetchone()[0])
                 if self._state['state'] not in TERMINAL_STATES:
-                    changed = deepcopy(self._state)
+                    changed = self._copy_state()
                     changed['state'] = 'quarantined'
                     changed['result'] = WorkerResult(state='quarantined', error_code='worker_restart_unresolved').model_dump()
                     self._commit(changed)
+            # A process restart cannot infer that an interrupted upload or
+            # admission is reusable. The same physical capsule stays consumed.
+            self._staging_blocked = self._inbox.initialize()
         except BaseException:
             self._lock.close()
             raise
@@ -188,6 +203,15 @@ class WorkerHost:
         # This DB is host-owned, never mounted into the untrusted Agent runtime.
         with closing(sqlite3.connect(self.control_dir / 'execution.sqlite')) as con:
             with con:
+                if uses_staged_inputs(self.policy) and 'envelope' in state:
+                    saved = con.execute('SELECT 1 FROM immutable_envelope WHERE id=1').fetchone()
+                    if saved is None:
+                        con.execute('INSERT INTO immutable_envelope VALUES(1,?)',
+                                    (canonical_bytes(state['envelope']).decode('utf-8'),))
+                    # Progress/lease events never rewrite a large immutable
+                    # descriptor manifest into the journal on every event.
+                    state = {key: value for key, value in state.items() if key != 'envelope'}
+                    state['staged_envelope'] = True
                 con.execute('INSERT INTO state(id,data) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
                             (canonical_bytes(state).decode('utf-8'),))
 
@@ -205,6 +229,12 @@ class WorkerHost:
         # Test/diagnostic seeding only; live mutations use commit-before-expose.
         self._commit(deepcopy(self._state))
 
+    def _copy_state(self):
+        if uses_staged_inputs(self.policy):
+            return dict(deepcopy({key: value for key, value in self._state.items() if key != 'envelope'}),
+                        envelope=self._state['envelope'])
+        return deepcopy(self._state)
+
     def capabilities(self):
         with self._guard:
             try:
@@ -216,7 +246,7 @@ class WorkerHost:
                           and callable(getattr(self.driver, 'release_context', None)))
             if self.policy.output_schema != 'text-output.v1' and not contextual:
                 native_ready = False
-            return dict(api_version='1', **self.policy.pins(), ready=self.policy.enabled and native_ready and self._state is None and not self._storage_failed,
+            return dict(api_version='1', **self.policy.pins(), ready=self.policy.enabled and native_ready and self._state is None and not self._storage_failed and not self._staging_blocked and not self._cancel.is_set(),
                         supports_inputs=self.policy.supports_inputs and contextual,
                         native_resume=False, checkpoint_formats=['workspace-tree.v1'] if self.policy.supports_inputs else [],
                         publication_authorized=False)
@@ -237,39 +267,12 @@ class WorkerHost:
                 if self._state['request_sha256'] != envelope.request_sha256:
                     raise ServiceError('execution_conflict', 409)
                 return self.status(envelope.attempt_id)
-            if not self.capabilities()['ready']:
-                raise ServiceError('worker_not_ready', 503)
-            if (not self.policy.matches(envelope)
-                    or self.driver.engine != envelope.engine
-                    or envelope.task_schema != self.policy.task_schema
-                    or envelope.output_schema != self.policy.output_schema
-                    or any(getattr(envelope, key) != value
-                           for key, value in self.policy.execution_limits().items())):
-                raise ServiceError('execution_pins_mismatch', 422)
-            if envelope.deadline_at <= self.clock() or envelope.lease_expires_at <= self.clock():
-                raise ServiceError('execution_expired', 409)
-            if envelope.lease_expires_at > envelope.deadline_at + 45 or envelope.lease_expires_at > self.clock() + 300:
-                raise ServiceError('invalid_lease', 422)
-            self.policy.task_validator(envelope.task)
-            from .profiles import implementation
-            profile = implementation(envelope.profile, envelope.profile_revision)
-            if (profile.task_schema != envelope.task_schema or profile.output_schema != envelope.output_schema):
-                raise ServiceError('execution_schema_mismatch', 422)
-            profile.validate_task(envelope.task)
-            if (envelope.inputs or envelope.checkpoint_inputs) and not self.capabilities()['supports_inputs']:
-                raise ServiceError('input_staging_not_ready', 422)
-            if bool(envelope.checkpoint_inputs) and envelope.checkpoint_ref is None:
-                raise ServiceError('invalid_checkpoint_reference', 422)
-            files = [*envelope.inputs, *envelope.checkpoint_inputs]
-            if len(files) > envelope.max_input_files:
-                raise ServiceError('input_size_limit', 413)
-            unique_paths(item.name for item in envelope.inputs)
-            unique_paths(item.name for item in envelope.checkpoint_inputs)
-            size = sum(len(item.content(limit=envelope.max_input_bytes)) for item in envelope.inputs)
-            size += sum(len(item.content(limit=envelope.max_artifact_file_bytes))
-                        for item in envelope.checkpoint_inputs)
-            if size > envelope.max_input_total_bytes:
-                raise ServiceError('input_size_limit', 413)
+            self._validate_envelope(envelope)
+            if any(isinstance(item, StagedInputFile) for item in envelope.inputs):
+                self._live_staging(envelope.attempt_id)
+                self._inbox.require_complete(envelope)
+            elif self._inbox.envelope is not None:
+                raise ServiceError('execution_conflict', 409)
             changed = dict(envelope=envelope.model_dump(), request_sha256=envelope.request_sha256,
                                state='running', result=None, events=[], lease_expires_at=envelope.lease_expires_at)
             self._commit(changed)  # Durable identity exists before any native API.
@@ -277,6 +280,101 @@ class WorkerHost:
                                             name='agent-capsule-' + envelope.attempt_id)
             self._thread.start()
             return self.status(envelope.attempt_id)
+
+    def _validate_envelope(self, envelope):
+        if not self.capabilities()['ready']:
+            raise ServiceError('worker_not_ready', 503)
+        if (not self.policy.matches(envelope)
+                or self.driver.engine != envelope.engine
+                or envelope.task_schema != self.policy.task_schema
+                or envelope.output_schema != self.policy.output_schema
+                or any(getattr(envelope, key) != value
+                       for key, value in self.policy.execution_limits().items())):
+            raise ServiceError('execution_pins_mismatch', 422)
+        if envelope.deadline_at <= self.clock() or envelope.lease_expires_at <= self.clock():
+            raise ServiceError('execution_expired', 409)
+        if envelope.lease_expires_at > envelope.deadline_at + 45 or envelope.lease_expires_at > self.clock() + 300:
+            raise ServiceError('invalid_lease', 422)
+        self.policy.task_validator(envelope.task)
+        from .profiles import implementation
+        profile = implementation(envelope.profile, envelope.profile_revision)
+        if (profile.task_schema != envelope.task_schema or profile.output_schema != envelope.output_schema):
+            raise ServiceError('execution_schema_mismatch', 422)
+        profile.validate_task(envelope.task)
+        if (envelope.inputs or envelope.checkpoint_inputs) and not self.capabilities()['supports_inputs']:
+            raise ServiceError('input_staging_not_ready', 422)
+        if bool(envelope.checkpoint_inputs) and envelope.checkpoint_ref is None:
+            raise ServiceError('invalid_checkpoint_reference', 422)
+        files = [*envelope.inputs, *envelope.checkpoint_inputs]
+        if len(files) > envelope.max_input_files:
+            raise ServiceError('input_size_limit', 413)
+        unique_paths(item.name for item in envelope.inputs)
+        unique_paths(item.name for item in envelope.checkpoint_inputs)
+        staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
+        if uses_staged_inputs(self.policy) and envelope.inputs and not staged:
+            raise ServiceError('staged_input_required', 422)
+        if staged and len({item.input_id for item in envelope.inputs}) != len(envelope.inputs):
+            raise ServiceError('invalid_inputs', 422)
+        if staged and any(item.size > envelope.max_input_bytes for item in envelope.inputs):
+            raise ServiceError('input_size_limit', 413)
+        size = (sum(item.size for item in envelope.inputs) if staged else
+                sum(len(item.content(limit=envelope.max_input_bytes)) for item in envelope.inputs))
+        size += sum(len(item.content(limit=envelope.max_artifact_file_bytes))
+                    for item in envelope.checkpoint_inputs)
+        if size > envelope.max_input_total_bytes:
+            raise ServiceError('input_size_limit', 413)
+
+    def begin_staging(self, envelope):
+        with self._guard:
+            if self._state is not None:
+                raise ServiceError('execution_conflict', 409)
+            self._validate_envelope(envelope)
+            if self._inbox.envelope is not None:
+                self._live_staging(self._inbox.envelope.attempt_id)
+            if not envelope.inputs or not all(isinstance(item, StagedInputFile) for item in envelope.inputs):
+                raise ServiceError('staged_input_required', 422)
+            if len(canonical_bytes(envelope.model_dump())) > MAX_INPUT_METADATA_BYTES:
+                raise ServiceError('request_too_large', 413)
+            return self._inbox.bind(envelope)
+
+    def _live_staging(self, attempt_id):
+        self._inbox.matching(attempt_id)
+        if (self._state is not None or self._staging_blocked or self._storage_failed or self._cancel.is_set()
+                or self.clock() >= min(self._inbox.envelope.deadline_at, self._inbox.lease_expires_at)):
+            raise ServiceError('staged_input_expired', 409)
+
+    def staging_status(self, attempt_id):
+        with self._guard:
+            self._live_staging(attempt_id)
+            return self._inbox.status(attempt_id)
+
+    def renew_staging(self, attempt_id, lease):
+        with self._guard:
+            self._live_staging(attempt_id)
+            if (not math.isfinite(lease.lease_expires_at) or lease.lease_expires_at <= 0
+                    or lease.lease_expires_at > min(self._inbox.envelope.deadline_at + 45, self.clock() + 300)):
+                raise ServiceError('invalid_lease', 422)
+            self._inbox.renew(attempt_id, lease.fence, lease.lease_expires_at)
+            return dict(request_sha256=self._inbox.request_sha256)
+
+    def open_staged_upload(self, attempt_id, index):
+        with self._guard:
+            self._live_staging(attempt_id)
+            return self._inbox.open(attempt_id, index)
+
+    def write_staged_upload(self, upload, chunk):
+        with self._guard:
+            self._live_staging(self._inbox.envelope.attempt_id)
+            self._inbox.write(upload, chunk)
+
+    def finish_staged_upload(self, upload):
+        with self._guard:
+            self._live_staging(self._inbox.envelope.attempt_id)
+            return self._inbox.finish(upload)
+
+    def abort_staged_upload(self, upload):
+        with self._guard:
+            self._inbox.abort(upload)
 
     def renew(self, attempt_id, lease):
         with self._guard:
@@ -287,18 +385,25 @@ class WorkerHost:
                     or not math.isfinite(lease.lease_expires_at)
                     or not self._state['lease_expires_at'] <= lease.lease_expires_at <= min(e['deadline_at'] + 45, self.clock() + 300)):
                 raise ServiceError('worker_lease_rejected', 409)
-            changed = deepcopy(self._state)
+            changed = self._copy_state()
             changed['lease_expires_at'] = lease.lease_expires_at
             self._commit(changed)
             return self.status(attempt_id)
 
     def cancel(self, attempt_id):
         with self._guard:
+            if self._state is None and self._inbox.envelope is not None:
+                self._inbox.matching(attempt_id)
+                self._cancel_cause = self._cancel_cause or 'user_cancel'
+                self._cancel.set()
+                self._inbox.cleanup()
+                return dict(attempt_id=attempt_id, state='cancelling',
+                            request_sha256=self._inbox.request_sha256)
             self._matching(attempt_id)
             if self._state['state'] not in TERMINAL_STATES:
                 self._cancel_cause = self._cancel_cause or 'user_cancel'
                 self._cancel.set()
-                changed = deepcopy(self._state)
+                changed = self._copy_state()
                 changed['state'] = 'cancelling'
                 self._commit(changed)
             return self.status(attempt_id)
@@ -332,7 +437,7 @@ class WorkerHost:
         if kind not in {'pi_event', 'runtime_finished', 'engine_started', 'engine_progress'}:
             return
         with self._guard:
-            changed = deepcopy(self._state)
+            changed = self._copy_state()
             events = changed['events']
             if len(events) < 495:  # Reserve five fixed diagnostic events for a failed handoff.
                 events.append({'seq': len(events) + 1, 'type': 'engine.progress', 'payload': {'event': kind}})
@@ -341,7 +446,7 @@ class WorkerHost:
     def _record_output_failure(self, stage, error):
         diagnostic = _output_failure_diagnostic(stage, error)
         with self._guard:
-            changed = deepcopy(self._state)
+            changed = self._copy_state()
             changed['output_failure'] = diagnostic
             events = changed['events']
             # These use the existing public event/phase/code/count vocabulary.
@@ -391,7 +496,7 @@ class WorkerHost:
                 staged_input = stage_inputs(self.control_dir / 'input-sources',
                     envelope.attempt_id, envelope.inputs, max_bytes=envelope.max_input_total_bytes,
                     max_file_bytes=envelope.max_input_bytes, max_files=envelope.max_input_files,
-                    subtree='inputs')
+                    subtree='inputs', source_root=self._inbox.root)
                 context = ExecutionContext(inputs=staged_input)
             if envelope.checkpoint_inputs:
                 staged_checkpoint = stage_inputs(self.control_dir / 'checkpoint-sources',
@@ -500,7 +605,7 @@ class WorkerHost:
                 result = WorkerResult(state=state, error_code=self._cancel_cause, usage=result.usage)
                 result = result.model_copy(update={'stop_receipt': sign_receipt(envelope, result,
                     self.receipt_key, native.resource_ids, self.clock())})
-            changed = deepcopy(self._state)
+            changed = self._copy_state()
             changed['state'], changed['result'] = result.state, result.model_dump()
             try:
                 self._commit(changed)
@@ -543,6 +648,10 @@ class WorkerHost:
             self._thread.join(timeout=5)
         # Keep ownership for this process if native execution cannot be stopped.
         if self._lock and (self._thread is None or not self._thread.is_alive()):
+            try:
+                self._inbox.cleanup()
+            except Exception:
+                pass  # Retain unsafe sources for the outer exact-resource cleanup.
             self._lock.close()
 
 
@@ -564,12 +673,19 @@ def create_worker_app(host: WorkerHost, token: str):
     async def auth(request, call_next):
         if not hmac.compare_digest(request.headers.get('authorization', '').encode(), ('Bearer ' + token).encode()):
             return JSONResponse({'detail': {'code': 'authentication_required'}}, status_code=401)
+        # The binary inbox route consumes and bounds each chunk directly on
+        # disk. Never prebuffer that body, let alone an entire input library.
+        binary = request.method == 'PUT' and re.fullmatch(
+            r'/v1/staged-inputs/[0-9a-f-]{36}/[0-9]{1,5}', request.url.path)
+        if binary:
+            return await call_next(request)
         # Bound allocation even for a malicious authenticated control client.
         size = 0
         chunks = []
         async for chunk in request.stream():
             size += len(chunk)
-            if size > MAX_WORKER_WIRE_BYTES:
+            bound = MAX_INPUT_METADATA_BYTES if request.url.path.startswith('/v1/staged-inputs/') else MAX_WORKER_WIRE_BYTES
+            if size > bound:
                 return JSONResponse({'detail': {'code': 'request_too_large'}}, status_code=413)
             chunks.append(chunk)
         request._body = b''.join(chunks)
@@ -586,6 +702,32 @@ def create_worker_app(host: WorkerHost, token: str):
     @app.get('/v1/capabilities')
     def caps():
         return host.capabilities()
+
+    @app.put('/v1/staged-inputs/{attempt_id}', status_code=202)
+    def begin_staging(attempt_id: str, envelope: ExecutionEnvelope):
+        if attempt_id != envelope.attempt_id:
+            raise ServiceError('execution_identity_mismatch', 422)
+        return host.begin_staging(envelope)
+
+    @app.get('/v1/staged-inputs/{attempt_id}')
+    def staging_status(attempt_id: str):
+        return host.staging_status(attempt_id)
+
+    @app.post('/v1/staged-inputs/{attempt_id}/lease')
+    def staging_lease(attempt_id: str, body: LeaseRequest):
+        return host.renew_staging(attempt_id, body)
+
+    @app.put('/v1/staged-inputs/{attempt_id}/{index}', status_code=201)
+    async def upload_staged_input(attempt_id: str, index: int, request: Request):
+        upload = host.open_staged_upload(attempt_id, index)
+        try:
+            async for chunk in request.stream():
+                host.write_staged_upload(upload, chunk)
+            return host.finish_staged_upload(upload)
+        except ClientDisconnect:
+            raise ServiceError('staged_upload_interrupted', 422) from None
+        finally:
+            host.abort_staged_upload(upload)
 
     @app.put('/v1/executions/{attempt_id}', status_code=202)
     def start(attempt_id: str, envelope: ExecutionEnvelope):

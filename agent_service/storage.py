@@ -85,8 +85,22 @@ class FileStoreMixin:
                                              owner_kind=owner_kind, owner_id=owner_id))
 
     def _retain_submission(self, conn, row):
-        for ref in row['request'].get('inputs', []):
-            self._retain(conn, 'input', ref['input_id'], 'job_input', row['id'])
+        inputs = row['request'].get('inputs', [])
+        if len(inputs) > 2048:
+            # Preserve retention semantics without two SQL round trips for
+            # every record in a large immutable compilation snapshot.
+            refs = self.file_tables['references']
+            existing = set(conn.execute(select(refs.c.resource_id).where(
+                refs.c.resource_kind == 'input', refs.c.owner_kind == 'job_input',
+                refs.c.owner_id == row['id'])).scalars())
+            pending = [dict(resource_kind='input', resource_id=ref['input_id'],
+                            owner_kind='job_input', owner_id=row['id'])
+                       for ref in inputs if ref['input_id'] not in existing]
+            for offset in range(0, len(pending), 500):
+                conn.execute(insert(refs), pending[offset:offset + 500])
+        else:
+            for ref in inputs:
+                self._retain(conn, 'input', ref['input_id'], 'job_input', row['id'])
         checkpoint = row['request'].get('checkpoint_ref')
         if checkpoint:
             self._retain(conn, 'checkpoint', checkpoint['checkpoint_id'], 'job_checkpoint', row['id'])

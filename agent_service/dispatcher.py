@@ -42,7 +42,11 @@ class Dispatcher:
             yield job
             return
         def pulse():
-            return self.store.renew_preparing(job['job_id'], job['attempt_id'], job['fence'], self.lease_seconds)
+            current = self.store.renew_preparing(job['job_id'], job['attempt_id'], job['fence'], self.lease_seconds)
+            propagate = getattr(adapter, 'renew_preparing_transport', None)
+            if current is not None and callable(propagate):
+                propagate(current)
+            return current
         try:
             current = pulse()
         except Exception:

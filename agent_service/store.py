@@ -20,8 +20,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.pool import StaticPool
 from pydantic import ValidationError
 
-from .contracts import (ExecutionBindingPins, ExecutionControl, ExecutionEnvelope, InlineFile, ServiceError,
-                        WorkerResult, MAX_INPUT_BYTES, MAX_ARTIFACT_BYTES, canonical_bytes, digest)
+from .contracts import (ExecutionBindingPins, ExecutionControl, ExecutionEnvelope, InlineFile, StagedInputFile, ServiceError,
+                        WorkerResult, MAX_INPUT_BYTES, MAX_ARTIFACT_BYTES, MAX_FILES,
+                        MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, MAX_INPUT_METADATA_BYTES,
+                        canonical_bytes, digest, uses_staged_inputs)
 from .artifacts import relative_path, unique_paths
 from .storage import FileStoreMixin, define_tables, execution_fields
 from .worker_events import valid_worker_payload
@@ -394,12 +396,39 @@ class Store(FileStoreMixin):
         unique_paths(file.name for file in files)
         return files
 
+    def _input_descriptors(self, conn, tenant, caller, references):
+        """Read bounded metadata batches, never retaining the total input bytes."""
+        identifiers = [ref['input_id'] for ref in references]
+        if len(set(identifiers)) != len(identifiers):
+            raise ServiceError('invalid_inputs', 422)
+        found, removed = {}, set()
+        tombstones = self.file_tables['tombstones']
+        for offset in range(0, len(identifiers), 500):
+            batch = identifiers[offset:offset + 500]
+            found.update({row['id']: row for row in conn.execute(select(
+                inputs.c.id, inputs.c.sha256, inputs.c.name, inputs.c.size).where(
+                inputs.c.id.in_(batch), inputs.c.tenant == tenant,
+                inputs.c.caller == caller)).mappings()})
+            removed.update(conn.execute(select(tombstones.c.id).where(
+                tombstones.c.kind == 'input', tombstones.c.id.in_(batch))).scalars())
+        files = []
+        for reference in references:
+            item = found.get(reference['input_id'])
+            if item is None or reference['input_id'] in removed:
+                raise ServiceError('not_found', 404)
+            if item['sha256'] != reference['sha256']:
+                raise ServiceError('input_hash_mismatch', 409)
+            files.append(StagedInputFile(input_id=item['id'], name=reference.get('path') or item['name'],
+                                         sha256=item['sha256'], size=item['size']))
+        unique_paths(file.name for file in files)
+        return files
+
     def _check_inputs(self, conn, tenant, caller, request, pins=None):
         refs = request.get("inputs", [])
         pins = pins or {}
-        if not isinstance(refs, list) or len(refs) > pins.get('max_input_files', 2048):
+        if not isinstance(refs, list) or len(refs) > pins.get('max_input_files', MAX_FILES):
             raise ServiceError("invalid_inputs", 422)
-        seen, paths, total = set(), [], 0
+        seen = set()
         for ref in refs:
             if not isinstance(ref, dict) or not {"input_id", "sha256"} <= set(ref):
                 raise ServiceError("invalid_inputs", 422)
@@ -407,19 +436,11 @@ class Store(FileStoreMixin):
             if not isinstance(identifier, str) or identifier in seen:
                 raise ServiceError("invalid_inputs", 422)
             seen.add(identifier)
-            self._require_blob(conn, 'input', identifier)
-            source = conn.execute(select(inputs.c.sha256, inputs.c.name, inputs.c.size).where(inputs.c.id == identifier,
-                                  inputs.c.tenant == tenant, inputs.c.caller == caller)).first()
-            if source is None:
-                raise ServiceError("not_found", 404)
-            if source.sha256 != ref["sha256"]:
-                raise ServiceError("input_hash_mismatch", 409)
-            paths.append(_name(ref.get('path') or source.name))
-            total += source.size
-            if (source.size > pins.get('max_input_bytes', self.max_blob_bytes)
-                    or total > pins.get('max_input_total_bytes', MAX_INPUT_BYTES)):
-                raise ServiceError('input_size_limit', 413)
-        unique_paths(paths)
+        descriptors = self._input_descriptors(conn, tenant, caller, refs)
+        total = sum(file.size for file in descriptors)
+        if (any(file.size > pins.get('max_input_bytes', self.max_blob_bytes) for file in descriptors)
+                or total > pins.get('max_input_total_bytes', MAX_INPUT_BYTES)):
+            raise ServiceError('input_size_limit', 413)
         checkpoint = self._check_checkpoint(conn, tenant, caller, request, pins or None)
         if checkpoint is not None and pins:
             checkpoint_files = checkpoint['manifest']['files']
@@ -434,12 +455,13 @@ class Store(FileStoreMixin):
         if (not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128
                 or any(not 33 <= ord(c) <= 126 for c in idempotency_key)):
             raise ServiceError("idempotency_key_required", 400)
-        if not isinstance(request, dict) or len(canonical_bytes(request)) > 4 * 1024 * 1024:
+        if not isinstance(request, dict) or len(canonical_bytes(request)) > MAX_INPUT_METADATA_BYTES:
             raise ServiceError("invalid_request", 422)
         with self._tx() as conn:
-            self._check_inputs(conn, tenant, caller, request)
             old = conn.execute(select(jobs).where(jobs.c.tenant == tenant,
                                jobs.c.caller == caller, jobs.c.idempotency_key == idempotency_key)).mappings().first()
+            self._check_inputs(conn, tenant, caller, request, old['pins'] if old is not None else dict(
+                max_input_files=MAX_INPUT_FILES, max_input_total_bytes=MAX_INPUT_TOTAL_BYTES))
             if old is None:
                 return None
             if old["request_hash"] != digest(request):
@@ -453,7 +475,7 @@ class Store(FileStoreMixin):
         if (not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128
                 or any(not 33 <= ord(c) <= 126 for c in idempotency_key)):
             raise ServiceError("idempotency_key_required", 400)
-        if not isinstance(request, dict) or len(canonical_bytes(request)) > 4 * 1024 * 1024:
+        if not isinstance(request, dict) or len(canonical_bytes(request)) > MAX_INPUT_METADATA_BYTES:
             raise ServiceError("invalid_request", 422)
         if (not isinstance(pins, dict) or pins.get("engine") not in {"pi", "hermes"}
                 or not all(isinstance(pins.get(k), str) and pins[k] for k in ("runtime_revision", "image_digest"))
@@ -471,12 +493,11 @@ class Store(FileStoreMixin):
             # Persist the validated, explicit wire representation. Registry
             # changes cannot alter this already accepted execution contract.
             pins = {**pins, "execution_binding": binding.model_dump(mode="json")}
-        for key in ('max_input_bytes', 'max_input_total_bytes', 'max_artifact_bytes',
-                    'max_artifact_file_bytes'):
-            if key in pins and (type(pins[key]) is not int or not 1 <= pins[key] <= 256 * 1024 * 1024):
-                raise ServiceError('invalid_execution_pins', 503)
-        for key in ('max_input_files', 'max_artifact_files'):
-            if key in pins and (type(pins[key]) is not int or not 1 <= pins[key] <= 2048):
+        bounds = dict(max_input_bytes=MAX_INPUT_BYTES, max_input_total_bytes=MAX_INPUT_TOTAL_BYTES,
+            max_input_files=MAX_INPUT_FILES, max_artifact_bytes=MAX_ARTIFACT_BYTES,
+            max_artifact_file_bytes=MAX_INPUT_BYTES, max_artifact_files=MAX_FILES)
+        for key, maximum in bounds.items():
+            if key in pins and (type(pins[key]) is not int or not 1 <= pins[key] <= maximum):
                 raise ServiceError('invalid_execution_pins', 503)
         seconds = request.get("timeout_seconds")
         if type(seconds) is not int or not 1 <= seconds <= 3600:
@@ -681,7 +702,11 @@ class Store(FileStoreMixin):
 
     def _worker_envelope(self, conn, row):
         """Measure immutable identity from authority, not a caller-supplied hash."""
-        files = self._input_files(conn, row['tenant'], row['caller'], row['request'].get('inputs', []))
+        policy_fields = execution_fields(row['pins'])
+        large = (policy_fields.get('max_input_total_bytes', 0) > MAX_ARTIFACT_BYTES
+                 or policy_fields.get('max_input_files', 0) > MAX_FILES)
+        read_files = self._input_descriptors if large else self._input_files
+        files = read_files(conn, row['tenant'], row['caller'], row['request'].get('inputs', []))
         checkpoint = self._check_checkpoint(conn, row['tenant'], row['caller'], row['request'], row['pins'])
         checkpoint_files = ([] if checkpoint is None else self._checkpoint_files(
             conn, row['tenant'], row['caller'], checkpoint, row['pins']))
@@ -693,6 +718,57 @@ class Store(FileStoreMixin):
             checkpoint_ref=row['request'].get('checkpoint_ref'), checkpoint_inputs=checkpoint_files,
             deadline_at=float(row["deadline_at"]), lease_expires_at=float(row["lease_expires_at"]),
             task=row["request"]["task"], inputs=files, **execution_fields(row['pins']))
+
+    def worker_staging_input(self, job_id, attempt_id, fence, request_sha256, index):
+        """Authorize and load exactly one retained file for an exact live capsule.
+
+        The JSON subscript retrieves just this reference, avoiding rereading a
+        many-thousand-entry submission once per transferred file.
+        """
+        if type(index) is not int or not 0 <= index < MAX_INPUT_FILES:
+            raise ServiceError('invalid_inputs', 422)
+        with self._tx() as conn:
+            allocation = self._allocation(conn, attempt_id, request_sha256)
+            row = conn.execute(select(jobs.c.tenant, jobs.c.caller, jobs.c.state,
+                jobs.c.cancel_requested, jobs.c.deadline_at, jobs.c.lease_expires_at,
+                jobs.c.pins, jobs.c.request['inputs'][index].label('reference')).where(
+                jobs.c.id == job_id, jobs.c.attempt_id == attempt_id,
+                jobs.c.fence == fence)).mappings().first()
+            if (row is None or row['state'] not in ACTIVE or row['cancel_requested']
+                    or min(row['deadline_at'], row['lease_expires_at']) <= self.clock()
+                    or allocation['job_id'] != job_id or allocation['fence'] != fence
+                    or allocation['retired'] or allocation['worker_start_claimed']
+                    or not allocation['create_claimed'] or not allocation['pod_uid']):
+                raise ServiceError('stale_attempt', 409)
+            reference = row['reference']
+            if type(reference) is not dict:
+                raise ServiceError('invalid_inputs', 422)
+            self._require_blob(conn, 'input', reference['input_id'])
+            item = conn.execute(select(inputs).where(inputs.c.id == reference['input_id'],
+                inputs.c.tenant == row['tenant'], inputs.c.caller == row['caller'])).mappings().first()
+            if (item is None or item['sha256'] != reference['sha256']
+                    or item['size'] != len(item['content'])
+                    or item['size'] > row['pins']['max_input_bytes']
+                    or hashlib.sha256(item['content']).hexdigest() != reference['sha256']):
+                raise ServiceError('input_integrity_invalid', 503)
+            return dict(name=reference.get('path') or item['name'], sha256=item['sha256'],
+                        size=item['size'], content=item['content'])
+
+    def worker_staging_lease(self, job_id, attempt_id, fence, request_sha256):
+        """Read committed preparation authority without reading input metadata."""
+        with self._tx() as conn:
+            allocation = self._allocation(conn, attempt_id, request_sha256)
+            row = conn.execute(select(jobs.c.state, jobs.c.lease_expires_at, jobs.c.deadline_at,
+                jobs.c.cancel_requested).where(jobs.c.id == job_id, jobs.c.attempt_id == attempt_id,
+                                              jobs.c.fence == fence)).mappings().first()
+            if (row is None or row['state'] != 'starting' or row['cancel_requested']
+                    or min(row['lease_expires_at'], row['deadline_at']) <= self.clock()
+                    or allocation['job_id'] != job_id or allocation['fence'] != fence
+                    or allocation['retired'] or allocation['worker_start_claimed']
+                    or not allocation['create_claimed'] or not allocation['pod_uid']
+                    or allocation['candidate_result'] is not None):
+                return None
+            return float(row['lease_expires_at'])
 
     def execution_envelope(self, job_id, attempt_id, fence):
         """Load the exact attempt once; this grants no launch or renewal right."""

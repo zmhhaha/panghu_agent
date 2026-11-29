@@ -233,14 +233,17 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                 bindings_path=pictures.store.path, coordinator=lambda: methods.manim, output_kind='picture')
             capture_animation = methods.capture_wikiskill_records
             def capture_library(owner):
+                from .wikiskill_capture import iter_learning_records
                 from agent_service.contracts import ServiceError
-                records = pictures.capture_wikiskill_records(owner)
+                supplied = False
+                for record in iter_learning_records(pictures.store, owner, 'picture'):
+                    supplied = True
+                    yield record
                 try:
-                    records += capture_animation(owner)
+                    yield from capture_animation(owner)
                 except ServiceError as error:
-                    if error.code != 'animation_wikiskill_library_empty' or not records:
+                    if error.code != 'animation_wikiskill_library_empty' or not supplied:
                         raise
-                return sorted(records, key=lambda row: row['record_id'])
             # Only an explicit existing WikiSkill publish request invokes this
             # read-only capture. Picture completion never publishes a release.
             methods.wikiskill.capture = capture_library
@@ -276,22 +279,34 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                 bindings_path=videos.store.path, coordinator=lambda: methods.manim, output_kind='video')
             capture_previous = methods.wikiskill.capture
             def capture_video_library(owner):
+                from .wikiskill_capture import iter_learning_records
                 from agent_service.contracts import ServiceError
-                records = videos.capture_wikiskill_records(owner)
+                supplied = False
+                for record in iter_learning_records(videos.store, owner, 'video'):
+                    supplied = True
+                    yield record
                 try:
-                    records += capture_previous(owner)
+                    yield from capture_previous(owner)
                 except ServiceError as error:
-                    if error.code != 'animation_wikiskill_library_empty' or not records:
+                    if error.code != 'animation_wikiskill_library_empty' or not supplied:
                         raise
-                return sorted(records, key=lambda row: row['record_id'])
             methods.wikiskill.capture = capture_video_library
         if methods is not None:
-            from .ink_landscape_knowledge import with_ink_landscape_records, with_free_composition_records
+            from .ink_landscape_knowledge import capture_ink_landscape_records, capture_free_composition_records
             # Read the image-owned API guides only when a developer requests a
             # new whole-library publication. Startup, GET and learning results
             # never inject or replace an existing published release.
-            methods.wikiskill.capture = with_free_composition_records(
-                with_ink_landscape_records(methods.wikiskill.capture))
+            capture_sources = methods.wikiskill.capture
+            def capture_complete_library(owner):
+                from agent_service.contracts import ServiceError
+                try:
+                    yield from capture_sources(owner)
+                except ServiceError as error:
+                    if error.code != 'animation_wikiskill_library_empty':
+                        raise
+                yield from capture_ink_landscape_records()
+                yield from capture_free_composition_records()
+            methods.wikiskill.capture = capture_complete_library
             if wikiskill_recovery_manifest_file is not None:
                 from .failed_compilation_draft_source import with_failed_compilation_draft
                 methods.wikiskill.capture = with_failed_compilation_draft(methods.wikiskill.capture,
