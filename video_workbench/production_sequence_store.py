@@ -341,6 +341,17 @@ class ProductionSequenceStore:
         finally:
             db.close()
 
+    def workspace_source_position(self):
+        with self._transaction() as db:
+            return db.execute('SELECT COALESCE(MAX(rowid), 0) FROM production_sequence_sources').fetchone()[0]
+
+    def workspace_sources_after(self, position):
+        with self._transaction() as db:
+            rows = db.execute('''SELECT rowid AS position, owner, project_id, sequence_id, document
+                FROM production_sequence_sources WHERE rowid>? ORDER BY rowid LIMIT 32''', (position,)).fetchall()
+        return [dict(position=row['position'], owner=row['owner'], project_id=row['project_id'],
+                     sequence_id=row['sequence_id'], source=json.loads(row['document'])) for row in rows]
+
     def bind_source(self, owner, project_id, sequence_id, source, idem, *, expected_revision):
         """Explicitly carry the same sequence into a new run/version."""
         source = source_ref(source)

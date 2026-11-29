@@ -845,8 +845,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             library_adapter=skill_adapter,fallback_agent_client=owned_production_client or (
                 gateway.client if isinstance(gateway,VideoAgentGateway) else None))
     production_sequence_store = _production_sequence_ledger(store)
+    from .production_workspace import ProductionWorkspace
+    production_workspace = ProductionWorkspace.configured(store, production_sequence_store,
+                                                          film_creation, scene_space_adapter)
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
-        film_creation=film_creation, sequence_store=production_sequence_store,scene_space_adapter=scene_space_adapter)
+        film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
+        workspace=production_workspace)
     author_configured = ((skill_gateway is not None and skill_adapter is not None) if skill_production
                          else (creative_gateway is not None and method_adapter is not None))
     run_dependencies = (joint_gate and motion_gate and speech_client is not None and creative_gate
@@ -905,9 +909,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if film_creation is not None:
                 film_creation.start()
             production_run_workflow.start()
+            if production_workspace is not None:
+                production_workspace.start()
             refinement_workflow.start()
         yield
         refinement_workflow.stop()
+        if production_workspace is not None:
+            production_workspace.stop()
         production_run_workflow.stop()
         if film_creation is not None:
             film_creation.stop()
@@ -1236,6 +1244,20 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.get('/api/projects/{project_id}/production-runs')
     def project_production_runs(project_id: str, owner=Depends(identity)):
         return dict(runs=production_run_store.list(owner, project_id))
+
+    @app.get('/api/projects/{project_id}/production-workspace')
+    def project_production_workspace(project_id: str, owner=Depends(identity)):
+        if production_workspace is None:
+            raise ServiceError('production_workspace_unavailable', 503)
+        return production_workspace.status(owner, project_id)
+
+    @app.get('/api/projects/{project_id}/production-workspace/versions/{version_id}/bundle')
+    def restore_production_workspace(project_id: str, version_id: str, owner=Depends(identity)):
+        if production_workspace is None:
+            raise ServiceError('production_workspace_unavailable', 503)
+        return Response(production_workspace.restore(owner, project_id, version_id), media_type='application/zip',
+                        headers={'Content-Disposition': 'attachment; filename="video-production-workspace.zip"',
+                                 'Cache-Control': 'private, no-store'})
 
     @app.get('/api/production-runs/{run_id}')
     def read_production_run(run_id: str, owner=Depends(identity)):

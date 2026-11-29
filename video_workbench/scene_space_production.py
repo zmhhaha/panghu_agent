@@ -1835,6 +1835,23 @@ class SceneSpaceProductionAdapter:
             request_sha256=digest(row['render_request']),
             configuration_sha256=row['configuration']['configuration_sha256'])
 
+    def workspace_files(self, run, source, *, full=False):
+        from .production_workspace import ProductionWorkspace
+        binding = self.verified_source(run)
+        _require(binding['source'] == source, 'production_workspace_source_changed', 409)
+        row = self._read(run['owner'], run['id'])
+        saved = self.space_store.get(run['owner'], run['id'])['frozen']
+        _require(saved['plan_sha256'] == row['plan_sha256'], 'production_workspace_source_changed', 409)
+        files = {
+            'project/manifest.json': canonical_bytes(dict(film=run['film'], film_sha256=row['film_sha256'],
+                                                         scene_plan=saved['plan'], binding=binding)),
+            'project/modules/source.json': canonical_bytes(row['source']),
+        }
+        inputs = dict(snapshot_sha256=binding['snapshot_sha256'], configuration_sha256=binding['configuration_sha256'],
+                      source_sha256=row['source_sha256'], plan_sha256=row['plan_sha256'],
+                      rendering=row['configuration']['render_capability'], render_id=row['render_id'])
+        return ProductionWorkspace._project_files(files, inputs, full=full)
+
     def video(self,owner,render_id):
         self._render_owner(owner,render_id)
         return self.renderer.video(owner,render_id)
