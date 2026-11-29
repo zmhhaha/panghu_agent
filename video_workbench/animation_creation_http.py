@@ -137,8 +137,10 @@ class CreationAPIClient:
 
 class CreationPump:
     """One finite advance per active run per tick, with durable startup recovery."""
-    def __init__(self, service, *, interval=1):
-        self.service, self.interval = service, interval
+    def __init__(self, service, *, interval=1, pending=None, advance=None):
+        self.interval = interval
+        self.pending = pending or service.pending
+        self.advance = advance or service.advance
         self.stopping, self.wake = threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name='animation-creation')
 
@@ -151,14 +153,14 @@ class CreationPump:
     def _run(self):
         while not self.stopping.is_set():
             try:
-                pending = self.service.pending(limit=100)
+                pending = self.pending(limit=100)
             except Exception:
                 pending = []
             for row in pending:
                 if self.stopping.is_set():
                     break
                 try:
-                    self.service.advance(row['owner'], row['id'])
+                    self.advance(row['owner'], row['id'])
                 except Exception:
                     # A transport exception never authorizes another key or
                     # render. The durable service reconciles the same claim.
@@ -189,6 +191,11 @@ class CreationHTTPServer(ThreadingHTTPServer):
         self.sampling_pump=CreationPump(sampling_transport) if pump and sampling_transport is not None else None
         self.video_learning_service = video_learning_service
         self.video_learning_pump = CreationPump(video_learning_service) if pump and video_learning_service is not None else None
+        self.video_render_pump = None
+        if self.video_learning_pump is not None:
+            video_learning_service.background_render = True
+            self.video_render_pump = CreationPump(video_learning_service, pending=video_learning_service.pending_renders,
+                advance=video_learning_service.execute_queued_render)
         self.picture_service = picture_service
         self.picture_pump = CreationPump(picture_service) if pump and picture_service is not None else None
         wiki = getattr(method_service, 'wikiskill', None)
@@ -209,6 +216,7 @@ class CreationHTTPServer(ThreadingHTTPServer):
             self.sampling_pump.start()
         if self.video_learning_pump:
             self.video_learning_pump.start()
+            self.video_render_pump.start()
         if self.picture_pump:
             self.picture_pump.start()
         if self.wikiskill_pump:
@@ -229,6 +237,7 @@ class CreationHTTPServer(ThreadingHTTPServer):
             self.sampling_pump.close()
         if self.video_learning_pump:
             self.video_learning_pump.close()
+            self.video_render_pump.close()
         if self.picture_pump:
             self.picture_pump.close()
         if self.wikiskill_pump:

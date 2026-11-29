@@ -770,8 +770,8 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
     def _prepare_author_operation_input(self, document):
         document['source_handoff'] = SOURCE_HANDOFF
 
-    def _finish_operation(self, run, operation):
-        self.store.put('operations', operation)
+    def _finish_operation(self, run, operation, *, db=None):
+        self.store.put('operations', operation, db=db)
         run['active_operation_id'] = None
         retry_context = run.get('technical_retry_context')
         if retry_context and retry_context['stage'] == operation['stage']:
@@ -1111,6 +1111,10 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             return
         run['stage'] = 'review'
 
+    def _recover_render(self, operation):
+        recover = getattr(self.renderer, 'recover', None) or self.renderer.lookup
+        return recover(operation['id'])
+
     def _stop_or_expire(self, run):
         self._cancel_remote_observation(run)
         if run['stage'] == 'learning_resources':
@@ -1127,8 +1131,7 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             self._finish_operation(run, operation)
         if operation and operation['status'] not in {'reserved', 'completed', 'failed', 'cancelled'}:
             if operation['stage'] == 'render':
-                recover = getattr(self.renderer, 'recover', None) or self.renderer.lookup
-                result = recover(operation['id'])
+                result = self._recover_render(operation)
                 if not result or result.get('stop_proven') is not True:
                     run['state'] = 'stopping' if run['stop_requested'] else 'submission_unknown'
                     return self._save(run)
