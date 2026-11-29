@@ -29,6 +29,7 @@
 | --- | --- | --- |
 | 了解整体服务 | [当前架构与实施边界](current-architecture.md) | 效果库、知识库、正式制作、渲染与公共服务关系；已实现和未完成的区别 |
 | 了解目标设计 | [Agent 效果库、视频工作台与 HyperFrames 统一设计](agent-creation-effect-library-plan.md) | 当前设计及历次检查点；不能将设计图中的全部节点当成已验收能力 |
+| 正式制作优化 | [raea 制作设计与 video-service 正式视频生产优化](raea-video-production-design-comparison.md) | 制作工作区、现有能力对照、首批三项和后续优化顺序 |
 | 对象空间、分层、网格与镜头公共核心 | [阶段 1 框架与可运行示例](scene-space-framework.md) | 版本化世界、绝对帧、计划修订、独立消费账本及几何预演；运行接入与像素验收另见阶段 2 |
 | 空间框架接入制作、学习与效果库 | [阶段 2 接入与配置](scene-space-integration.md)、[宿主与原生像素验收](scene-space-renderer.md) | 无旁白整片共用世界、实际预演门控、学习证据、效果留存与预算；执行准入和未覆盖范围分别说明 |
 | 三库与图片／视频参考学习 | [参考学习设计与实施拆分](reference-learning-libraries-design.md) | 完整目标与分阶段差距；图片已上线，视频有内部 6 秒参考产品证据，长片及内部小样、自适应多人学习待补齐 |
