@@ -32,7 +32,7 @@
 
 ## 评价方法如何改进
 
-统一内容仓库已由用户创建并于 2026-11-28 指定为 `https://github.com/zmhhaha/panghu_skills.git`，用于评价 Skill、视频制作 WikiSkill 知识源及后续科研/PPT等跨项目 Skill。本次只登记地址，尚未迁移或推送内容；具体目录与发布接线后续确定。
+统一内容仓库已由用户创建并于 2026-11-28 指定为 `https://github.com/zmhhaha/panghu_skills.git`，用于评价 Skill、视频制作 WikiSkill 知识源及后续科研/PPT等跨项目 Skill。2026-11-29 已开始原样整理五个评价场景的内容和出处，见[原评价内容分组与抽离基线](evaluation-skills.md)；制作内容未迁移，运行加载与服务内发布接线尚未完成。
 
 现有评价已经包含 bundled `SKILL.md`。下一步复用已有 Skill/WikiSkill 发布与快照机制，将评价内容修订与执行 profile、结果合同和业务门禁分开，不另建平行知识库或每次新增评价协议。框架负责采样、实际供图、任务执行、预算、状态、格式与引用校验；Skill 负责原有比较、评分解释、证据不足说明和建议；任务继续提供 goal 与明确要求，领域经验不能覆盖这些要求。
 
