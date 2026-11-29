@@ -137,6 +137,10 @@ def author_document(run, *, constraints, budget, knowledge_binding=None, knowled
     # Preserve the full unabridged film separately instead of truncating a long
     # storyboard to fit the historical still profile's 8k goal field.
     bounds['scene_space_production'].update(film_context=deepcopy(film),film_sha256=run['film_sha256'])
+    from .production_film_context import frozen_shot_objectives
+    goals = frozen_shot_objectives(film, run.get('frozen'))
+    if goals and not any('communication_objective' in scene for scene in film['scenes']):
+        bounds['scene_space_production']['shot_objectives'] = goals
     bounds['scene_space_capability']={key:deepcopy(value)
         for key,value in run['scene_space_configuration']['render_capability'].items()
         if key!='authoring_constraints'}
@@ -145,6 +149,10 @@ def author_document(run, *, constraints, budget, knowledge_binding=None, knowled
     goal=(film['title']+'\nCreate the complete film described by '
         'constraints.scene_space_production.film_context. Preserve its full understanding_goal, '
         'style, script and every storyboard visual_intent; these fields are supplied without truncation.')
+    if goals:
+        goal += (' Use the frozen shot objectives to make each shot’s intended relationship observable.'
+                 if 'shot_objectives' in bounds['scene_space_production']
+                 else ' Use each scene’s communication_objective to make its intended relationship observable.')
     document=dict(schema=picture.INPUT_SCHEMA,mode='create',project_id=run['project_id'],
         experiment_id=run['id'],work_kind='transfer',goal=goal,
         criteria=['Preserve the complete film intent and its style.',
@@ -1292,6 +1300,14 @@ class SceneSpaceProductionAdapter:
                 'Judge these actual rendered samples against the full goal, style, object scale, composition, depth and occlusion.',
                 'Report defects and uncertainty. Do not claim continuous playback, motion, sound or whole-video observation.',
                 'This is independent static quality advice; neither a score nor transport receipt is user artistic acceptance.'])
+        production = document['constraints'].get('scene_space_production', {})
+        film = production.get('film_context', {})
+        if production.get('shot_objectives') or any('communication_objective' in scene for scene in film.get('scenes', ())):
+            reference = ('frozen shot objective' if production.get('shot_objectives')
+                         else 'film scene’s communication_objective')
+            document['constraints']['scene_space_static_review']['instructions'].append(
+                f'Use each {reference} only for samples from its own time range. '
+                'Use its narration excerpt as context and cite the supplied frame IDs.')
         if classified:
             document['constraints']['review_policy']=deepcopy(row['configuration']['review_policy'])
             document['constraints']['review_evidence']=dict(schema=EVIDENCE_SCHEMA,
@@ -1834,6 +1850,23 @@ class SceneSpaceProductionAdapter:
             snapshot_sha256=row['render_result']['snapshot_sha256'],film_sha256=row['film_sha256'],
             request_sha256=digest(row['render_request']),
             configuration_sha256=row['configuration']['configuration_sha256'])
+
+    def workspace_files(self, run, source, *, full=False):
+        from .production_workspace import ProductionWorkspace
+        binding = self.verified_source(run)
+        _require(binding['source'] == source, 'production_workspace_source_changed', 409)
+        row = self._read(run['owner'], run['id'])
+        saved = self.space_store.get(run['owner'], run['id'])['frozen']
+        _require(saved['plan_sha256'] == row['plan_sha256'], 'production_workspace_source_changed', 409)
+        files = {
+            'project/manifest.json': canonical_bytes(dict(film=run['film'], film_sha256=row['film_sha256'],
+                                                         scene_plan=saved['plan'], binding=binding)),
+            'project/modules/source.json': canonical_bytes(row['source']),
+        }
+        inputs = dict(snapshot_sha256=binding['snapshot_sha256'], configuration_sha256=binding['configuration_sha256'],
+                      source_sha256=row['source_sha256'], plan_sha256=row['plan_sha256'],
+                      rendering=row['configuration']['render_capability'], render_id=row['render_id'])
+        return ProductionWorkspace._project_files(files, inputs, full=full)
 
     def video(self,owner,render_id):
         self._render_owner(owner,render_id)

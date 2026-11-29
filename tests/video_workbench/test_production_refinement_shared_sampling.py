@@ -1,4 +1,5 @@
 """Existing formal evaluation consumes shared sampling without changing method."""
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ from agent_service.contracts import ServiceError, digest
 from agent_service.profiles import video_animation_review as visual
 from video_workbench.production_refinement_driver import ProductionRefinementDriver
 from test_film_creation_workflow import OWNER,env
-from test_production_refinement_driver import baseline,state
+from test_production_refinement_driver import baseline, state, with_communication_objectives
 from test_visual_sampling_http import env as sampling_env, fake_decoder
 from test_animation_observation import transport_receipt
 
@@ -19,18 +20,29 @@ def driver(env,sampling_env,tmp_path):
         sampling_client=sampling_env.client)
 
 
-def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(env,sampling_env,tmp_path,monkeypatch):
+@pytest.mark.parametrize('task_id,clip_id', [
+    ('80000000-0000-4000-8000-000000000000', 'formal-80000000-0000-4000-8000-000000000000'),
+    ('a0000000-0000-4000-8000-000000000000', 'a0000000-0000-4000-8000-000000000000'),
+])
+def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(
+        env, sampling_env, tmp_path, monkeypatch, task_id, clip_id):
     real=driver(env,sampling_env,tmp_path)
     context=real.freeze(OWNER,env.project['id'],baseline(env));current=state(context)
+    current['id'] = task_id
     calls=fake_decoder(monkeypatch,duration=context['film']['total_seconds'])
     with pytest.raises(ServiceError,match='production_refinement_sampling_pending'):
         real._bundle('review-key',context,current)
     assert calls==[]
     sampling_id=real._sampling_id('review-key',context,current)
-    assert sampling_env.client.get(OWNER,sampling_id)['state']=='queued'
+    queued = sampling_env.client.get(OWNER,sampling_id)
+    assert queued['state'] == 'queued'
+    with pytest.raises(ServiceError, match='production_refinement_sampling_pending'):
+        real._bundle('review-key', context, current)
+    assert sampling_env.client.get(OWNER, sampling_id)['request_sha256'] == queued['request_sha256']
     sampling_env.service.advance(OWNER,sampling_id)
     document,files=real._bundle('review-key',context,current)
     assert document['schema']==visual.REVIEW_INPUT_SCHEMA
+    assert document['clip_id'] == clip_id
     assert document['source_sha256']==context['film_sha256']
     assert document['media']['sha256']==context['source']['sha256']
     assert document['goal'].endswith(context['film']['understanding_goal'])
@@ -43,6 +55,32 @@ def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(e
     monkeypatch.setattr(real.film,'video',lambda *a:pytest.fail('completed evidence fetched original media again'))
     assert real._bundle('review-key',context,current)==(document,files)
     assert len(calls)==before
+
+
+def test_review_manifest_and_findings_keep_objectives_on_their_shot(env, sampling_env, tmp_path, monkeypatch):
+    objectives = with_communication_objectives(env)
+    real = driver(env, sampling_env, tmp_path)
+    context = real.freeze(OWNER, env.project['id'], baseline(env))
+    current = state(context)
+    fake_decoder(monkeypatch, duration=context['film']['total_seconds'])
+    with pytest.raises(ServiceError, match='production_refinement_sampling_pending'):
+        real._bundle('review-objectives', context, current)
+    sampling_id = real._sampling_id('review-objectives', context, current)
+    sampling_env.service.advance(OWNER, sampling_id)
+    document, files = real._bundle('review-objectives', context, current)
+    goals = document['shot_objectives']
+    assert all('communication_objective' not in row for row in context['film']['scenes'])
+    assert context['film_sha256'] == digest(context['film']) == document['source_sha256']
+    assert goals['joint_plan_version_id'] == env.film['joint_plan_version_id']
+    assert [shot['communication_objective'] for shot in goals['shots']] == objectives
+    assert digest(document) == hashlib.sha256(files[visual.REVIEW_INPUT_NAME]).hexdigest()
+    first, second = goals['shots']
+    first_frame = next(frame for frame in document['observation']['frames'] if frame['time_seconds'] < first['end_seconds'])
+    second_frame = next(frame for frame in document['observation']['frames'] if frame['time_seconds'] >= second['start_seconds'])
+    findings = real._associate_findings([dict(frame_ids=[first_frame['frame_id'], second_frame['frame_id']])], document)
+    assert findings[0]['shot_evidence'] == dict(joint_plan_version_id=goals['joint_plan_version_id'],
+        shots=[dict(scene_id=first['scene_id'], frame_ids=[first_frame['frame_id']]),
+               dict(scene_id=second['scene_id'], frame_ids=[second_frame['frame_id']])])
 
 
 def test_missing_sampler_cannot_fallback_to_local_decoder(env,tmp_path,monkeypatch):

@@ -3,6 +3,13 @@ import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefre
   operationElapsedLabel, mutationErrorLabel, operationServiceErrorLabel, statusLabel } from './model.mjs';
 
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
+const OBJECTIVE_FIELDS = [
+  ['understanding', '观众看完应理解什么', 500],
+  ['narration_excerpt', '对应旁白摘录', 1000],
+  ['visual_relation', '画面应呈现什么关系或变化', 800],
+];
+const objectiveValues = objective => Object.fromEntries(
+  OBJECTIVE_FIELDS.map(([field]) => [field, objective?.[field] ?? '']));
 const ERRORS = {
   submission_uncertain: '提交结果尚未确认，正在查询原任务，不会自动重复生成。',
   submission_unconfirmed: '本次提交未能确认，请重新读取状态后再决定是否生成。',
@@ -23,6 +30,7 @@ const ERRORS = {
   joint_plan_candidate_limit: '此项目的候选方案已达到保存上限。',
   joint_plan_storage_limit: '方案存储空间已达到上限，暂时无法新增候选。',
   joint_plan_candidate_too_large: '返回的方案内容过大，本次没有保存候选。',
+  joint_plan_shot_objective_invalid: '请检查镜头表达目标及对应旁白摘录。',
   joint_plan_input_too_large: '文稿或项目内容过长，请精简后再规划。',
   joint_plan_narration_requires_split: '方案中的个别段落过长，请补充拆分要求后重新规划。',
   joint_plan_visual_requires_split: '方案中的个别画面过于复杂，请补充拆分或简化要求后重新规划。',
@@ -59,16 +67,31 @@ export function createJointPlanRequest(project, draft) {
       ...(draft.library_release_id ? { library_release_id: draft.library_release_id } : {}) }) });
 }
 
-export function createJointPlanAdoption(project, data, version, { unsaved = false } = {}) {
+export function createJointPlanAdoption(project, data, version, { unsaved = false, communicationObjectives } = {}) {
   if (unsaved) throw new Error('请先保存或重新载入未保存的项目修改，再采用整份方案。你的草稿会保留。');
   if (!project?.id || !Number.isInteger(project.revision) || !version?.id
       || !data?.versions?.some(row => row.id === version.id) || version.stale
       || version.adoptable !== true || version.id === data.head_version_id) {
     throw new Error('这份方案当前不能采用，请重新读取或生成匹配当前文稿的方案。');
   }
+  const updates = Object.entries(communicationObjectives ?? {}).map(([segmentId, draft]) => {
+    const scene = version.result?.scenes?.find(row => row.segment_id === segmentId);
+    const objective = Object.fromEntries(OBJECTIVE_FIELDS.map(([field, , maximum]) => {
+      const value = typeof draft?.[field] === 'string' ? draft[field].trim() : '';
+      if (!value || [...value].length > maximum) {
+        throw new Error(`请完整填写「${scene?.title ?? segmentId}」的表达目标、旁白摘录和画面关系。`);
+      }
+      return [field, value];
+    }));
+    if (!scene?.narration?.includes(objective.narration_excerpt)) {
+      throw new Error(`请从「${scene?.title ?? segmentId}」的旁白中逐字摘录对应片段。`);
+    }
+    return [segmentId, Object.freeze(objective)];
+  });
   return Object.freeze({ path: `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan/adopt`,
     body: Object.freeze({ expected_revision: project.revision, version_id: version.id,
-      expected_head_version_id: data.head_version_id ?? null }) });
+      expected_head_version_id: data.head_version_id ?? null,
+      ...(updates.length ? { communication_objectives: Object.freeze(Object.fromEntries(updates)) } : {}) }) });
 }
 
 const timestamp = value => typeof value === 'number' ? value * 1000 : Date.parse(value) || 0;
@@ -88,13 +111,15 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const $ = id => document.getElementById(id);
   const cache = new Map(), drafts = new Map(), selections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
-  const restored = new Set();
+  const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
   let library = null, libraryUnavailable = false;
   let sequence = 0, reviewKey = null, confirmationKey = null;
+  let objectiveEditors = [];
   const current = () => getContext();
   const same = context => current().project?.id === context.project?.id && current().epoch === context.epoch;
   const dataFor = id => cache.get(id);
   const draftFor = id => { if (!drafts.has(id)) drafts.set(id, jointPlanDraft()); return drafts.get(id); };
+  const objectiveKey = (project, version) => JSON.stringify([project.id, version.id]);
   const text = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -112,9 +137,44 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     parent.append(list);
   };
 
-  function review(project, version, key) {
+  function reviewObjective(parent, project, version, scene, editable) {
+    const original = objectiveValues(scene.communication_objective);
+    if (!editable) {
+      if (scene.communication_objective) {
+        for (const [field, label] of OBJECTIVE_FIELDS) addText(parent, label, original[field]);
+      }
+      return;
+    }
+    const key = objectiveKey(project, version);
+    const group = text('section');
+    group.append(text('h5', '镜头表达目标'));
+    group.append(text('p', '旁白摘录须逐字对应本镜头的旁白。', 'field-note'));
+    for (const [field, caption] of OBJECTIVE_FIELDS) {
+      const label = text('label', caption), input = text('textarea');
+      input.rows = 2;
+      input.value = objectiveDrafts.get(key)?.updates.get(scene.segment_id)?.[field] ?? original[field];
+      input.addEventListener('input', () => {
+        const updates = objectiveDrafts.get(key)?.updates ?? new Map();
+        const changed = { ...(updates.get(scene.segment_id) ?? original), [field]: input.value };
+        if (OBJECTIVE_FIELDS.some(([name]) => changed[name] !== original[name])) updates.set(scene.segment_id, changed);
+        else updates.delete(scene.segment_id);
+        if (updates.size) objectiveDrafts.set(key, { projectId: project.id, updates });
+        else objectiveDrafts.delete(key);
+        $('confirm-joint-plan-adoption').checked = false;
+        writeErrors.delete(project.id);
+        render();
+      });
+      label.append(input);
+      group.append(label);
+      objectiveEditors.push(input);
+    }
+    parent.append(group);
+  }
+
+  function review(project, version, key, editable) {
     if (reviewKey === key) return;
     reviewKey = key;
+    objectiveEditors = [];
     const target = $('joint-plan-review'); target.replaceChildren();
     if (!version) return;
     const result = version.result ?? {}, estimate = jointPlanEstimate(version);
@@ -191,6 +251,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       details.append(text('summary', `段落 ${index + 1} · ${scene.title ?? ''}${validEstimate(scene.duration_seconds) ? ` · 预计 ${scene.duration_seconds} 秒` : ''}`));
       const content = text('div', undefined, 'joint-plan-segment');
       addText(content, '旁白', scene.narration);
+      reviewObjective(content, project, version, scene, editable);
       addText(content, '用什么画面讲清楚', scene.visual_description);
       addText(content, '表达方式', scene.expression);
       addList(content, '关键点', scene.key_points);
@@ -270,10 +331,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('joint-plan-empty').hidden = Boolean(selected);
     const binding = JSON.stringify([project.id, project.revision, selected?.id, data?.head_version_id, selected?.stale, selected?.adoptable]);
     if (confirmationKey !== binding) { confirmationKey = binding; $('confirm-joint-plan-adoption').checked = false; }
-    review(project, selected, JSON.stringify([project.id, project.revision, selected?.id,
-      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256]));
     const adopted = selected?.id === data?.head_version_id;
     const eligible = context.configured && fresh && selected?.adoptable === true && !selected.stale && !adopted;
+    review(project, selected, JSON.stringify([project.id, project.revision, selected?.id,
+      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
+    for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
     $('joint-plan-adoption-note').textContent = !context.configured ? '当前仅能查看已有方案。'
       : context.unsaved ? '先处理未保存的项目修改，再采用方案。你的输入不会被覆盖。'
@@ -295,6 +357,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const result = await request(`/api/v1/projects/${encodeURIComponent(projectId)}/joint-plan`);
       if (!same(context) || readSequences.get(projectId) !== read) return;
       cache.set(projectId, result); revisions.set(projectId, context.project.revision); readErrors.delete(projectId);
+      const saved = savedSelections.get(projectId);
+      if (saved && saved === result.head_version_id) {
+        selections.set(projectId, saved);
+        savedSelections.delete(projectId);
+      }
       if (!restored.has(projectId)) {
         const draft = draftFor(projectId);
         if (!draft.dirty) {
@@ -363,10 +430,23 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const context = current(), project = context.project, data = dataFor(project?.id);
     if (!project || !context.configured || context.projectBusy || busy.has(project.id) || revisions.get(project.id) !== project.revision
         || isUnresolvedProductionOperation(data?.operation) || !$('confirm-joint-plan-adoption').checked) return;
+    const version = jointPlanSelection(data, selections.get(project.id));
+    const key = version && objectiveKey(project, version);
+    const changes = objectiveDrafts.get(key)?.updates;
     let intent;
-    try { intent = createJointPlanAdoption(project, data, jointPlanSelection(data, selections.get(project.id)), context); }
-    catch (error) { onError(error); render(); return; }
-    await mutate(context, () => request(intent.path, { method: 'POST', body: intent.body }), () => {
+    try {
+      intent = createJointPlanAdoption(project, data, version, {
+        ...context, communicationObjectives: changes && Object.fromEntries(changes),
+      });
+    } catch (error) {
+      writeErrors.set(project.id, error.message);
+      render();
+      return;
+    }
+    await mutate(context, () => request(intent.path, { method: 'POST', body: intent.body }), result => {
+      objectiveDrafts.delete(key);
+      const saved = result?.joint_plan?.version_id;
+      if (saved && saved !== version.id) savedSelections.set(project.id, saved);
       $('confirm-joint-plan-adoption').checked = false;
       onSuccess('整份方案已采用，全部表达段落已保存。接下来可制作画面与配音。');
     });
@@ -425,8 +505,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   });
   $('reload-joint-plan').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   return { render, load, generate, adopt, cancel, refreshElapsed: render,
-    hasDrafts: () => [...drafts.values()].some(draft => draft.dirty),
-    hasProjectDrafts: id => Boolean(drafts.get(id)?.dirty),
+    hasDrafts: () => objectiveDrafts.size > 0 || [...drafts.values()].some(draft => draft.dirty),
+    hasProjectDrafts: id => Boolean(drafts.get(id)?.dirty) || [...objectiveDrafts.values()].some(draft => draft.projectId === id),
     hasActiveOperation: (id = current().project?.id) => isActiveOperation(dataFor(id)?.operation),
     hasRefreshableOperation: (id = current().project?.id) => operationNeedsRefresh(dataFor(id)?.operation),
     hasUnresolvedOperation: (id = current().project?.id) => isUnresolvedProductionOperation(dataFor(id)?.operation),

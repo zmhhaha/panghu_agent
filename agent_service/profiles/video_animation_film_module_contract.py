@@ -6,6 +6,7 @@ cross-checks modules against the independently frozen full-film compiler.
 from __future__ import annotations
 
 from copy import deepcopy
+from ..video_shot_objective import validate_communication_objective
 import hashlib
 import math
 import re
@@ -216,10 +217,14 @@ def validate_author_film(film, film_sha256, *, explicit=False):
         'film_module_explicit_clock_invalid')
     previous, seen = 0, set()
     for row in film['scenes']:
-        require(type(row) is dict and set(row) == {'scene_id', 'title', 'narration', 'visual_intent',
+        fields = {'scene_id', 'title', 'narration', 'visual_intent',
             'audio_version_id', 'audio_sha256', 'audio_seconds', 'start_seconds', 'end_seconds',
-            'leading_silence_seconds', 'trailing_silence_seconds', 'clock_source'},
+            'leading_silence_seconds', 'trailing_silence_seconds', 'clock_source'}
+        require(type(row) is dict and fields <= set(row) <= fields | {'communication_objective'},
             'film_module_explicit_clock_invalid')
+        if 'communication_objective' in row:
+            validate_communication_objective(row['communication_objective'],
+                None if row['clock_source'] == 'silent' else row['narration'])
         for key, maximum in [('scene_id', 100), ('title', 300), ('visual_intent', 16000)]:
             text(row[key], maximum)
         require(row['scene_id'] not in seen, 'film_module_explicit_clock_invalid'); seen.add(row['scene_id'])
@@ -298,7 +303,12 @@ def validate_core_task(document):
     require(film['total_seconds'] <= 600 and type(index) is int and 0 <= index < len(film['scenes']),
         'film_module_context_invalid')
     row, silent = film['scenes'][index], is_silent_task(document)
-    require(type(scene) is dict and set(scene) == _SCENE_FIELDS, 'film_module_scene_invalid')
+    require(type(scene) is dict and _SCENE_FIELDS <= set(scene) <= _SCENE_FIELDS | {'communication_objective'},
+        'film_module_scene_invalid')
+    if 'communication_objective' in scene:
+        validate_communication_objective(scene['communication_objective'], None if silent else row['narration'])
+        require('communication_objective' not in row or scene['communication_objective'] == row['communication_objective'],
+            'film_module_film_scene_mismatch', 409)
     for key, maximum in [('scene_id', 100), ('title', 300), ('visual_description', 16000),
         ('narration', 10000), ('style', 10000), ('instruction', 16000)]:
         text(scene[key], maximum, empty=key in {'style', 'instruction'} or silent and key == 'narration')

@@ -1,5 +1,6 @@
 """Explicit visual clocks skip speech without weakening recorded film runs."""
 from copy import deepcopy
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,7 +29,19 @@ def forbid_speech(env, monkeypatch):
     return calls
 
 
-def test_explicit_silent_run_freezes_visual_clock_and_authors_real_modules_without_audio(env, monkeypatch):
+@pytest.mark.parametrize('with_objectives', [False, True], ids=['legacy-plan', 'plan-with-objectives'])
+def test_explicit_silent_run_freezes_visual_clock_and_authors_real_modules_without_audio(
+        env, monkeypatch, with_objectives):
+    objectives = [None, None]
+    if with_objectives:
+        with env.store.transaction() as db:
+            project = env.store._project(db, OWNER, env.project['id'])
+            for index, scene in enumerate(project['scenes']):
+                objective = dict(understanding=f'Explain the relationship in shot {index + 1}',
+                    narration_excerpt=scene['narration'], visual_relation=f'Show the change in shot {index + 1}')
+                scene['joint_plan'] = dict(scene.get('joint_plan') or {}, communication_objective=objective)
+                objectives[index] = objective
+            env.store._save(db, project)
     before = deepcopy(env.store.project(OWNER, env.project['id']))
     calls = forbid_speech(env, monkeypatch)
     run = start_silent(env)
@@ -47,6 +60,7 @@ def test_explicit_silent_run_freezes_visual_clock_and_authors_real_modules_witho
     assert film['total_seconds'] == 16 and journal['film_sha256'] == digest(film)
     for index, row in enumerate(film['scenes']):
         assert row['clock_source'] == 'silent' and row['narration'] == ''
+        assert 'communication_objective' not in row
         assert row['audio_version_id'] is row['audio_sha256'] is None and row['audio_seconds'] == 0
         assert row['leading_silence_seconds'] == 0 and row['trailing_silence_seconds'] == 8
         assert (row['start_seconds'], row['end_seconds']) == (8 * index, 8 * (index + 1))
@@ -57,7 +71,15 @@ def test_explicit_silent_run_freezes_visual_clock_and_authors_real_modules_witho
         assert task['film_context']['schema'] == 'video.hyperframes-film-author-context.v3'
         assert (task['film_context']['predecessor_appearance'] is None) == (index == 0)
         assert task['film_context']['film'] == film
+        assert task['film_context']['film_sha256'] == journal['film_sha256']
         assert task['scene']['narration'] == ''
+        assert task['scene'].get('communication_objective') == objectives[index]
+        assert ('communication_objective' in task['scene']) == with_objectives
+        if with_objectives:
+            instruction = task['scene']['instruction']
+            expected_path = f"modules/{task['target']['namespace']}/scene.mjs"
+            assert 'scene.communication_objective' in instruction
+            assert expected_path in instruction
         assert task['scene']['beats'] is task['scene']['alignment'] is task['scene']['audio_sha256'] is None
         assert task['constraints']['duration_seconds'] == 8
         assert operation['request']['current_scene_index'] == index
@@ -70,6 +92,9 @@ def test_explicit_silent_run_freezes_visual_clock_and_authors_real_modules_witho
     files = decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'],
         runtime_fingerprint=RUNTIME, trusted_host_sha256=env.creation.hosts, image=env.creation.image)
     assert not any(name.endswith('.wav') for name in files)
+    manifest = json.loads(files['project/manifest.json'])
+    assert manifest['film'] == film
+    assert snapshot['film_sha256'] == manifest['film_sha256'] == digest(film)
     assert not children(env, 'audio_operations') and calls == []
     with env.store.transaction() as db:
         assert db.execute('SELECT count(*) FROM audio_versions').fetchone()[0] == 0

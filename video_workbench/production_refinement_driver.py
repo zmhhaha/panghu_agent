@@ -18,6 +18,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from .animation_observation import load_bundle, validate_model_frame_receipt
 from .film_render_adapter import validate_film_render_result
+from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
 from .production_refinement_service import time_range_intersects
 
@@ -80,6 +81,7 @@ class ProductionRefinementDriver:
             creation = self.film.creation if hasattr(self.film, 'creation') else self.film
             creation._film(db, owner, project_id, current)
             revision = project['revision']
+            goals = frozen_shot_objectives(request['film'], project)
         modules = []
         binding = None
         for version_id in request['module_version_ids']:
@@ -108,6 +110,8 @@ class ProductionRefinementDriver:
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
             review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout)
+        if goals:
+            result['shot_objectives'] = goals
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
             'production_refinement_skill_review_profile_required', 503)
@@ -141,7 +145,11 @@ class ProductionRefinementDriver:
                 render_id=context['source']['version_id'], production_run_id=context['source']['run_id'],
                 media_sha256=context['source']['sha256'], film_sha256=context['film_sha256'],
                 snapshot_sha256=context['snapshot_sha256'])
-            policy = dict(strategy='formal_legacy', clip_id=state['id'], goal=goal,
+            clip_id = state['id']
+            # Keep valid UUID clip IDs stable for saved sampling intents.
+            if '0' <= clip_id[0] <= '9':
+                clip_id = 'formal-' + clip_id
+            policy = dict(strategy='formal_legacy', clip_id=clip_id, goal=goal,
                 source_sha256=context['film_sha256'], sample_fps=fps, frame_limit=24,
                 review_profile=context['review_profile'])
             intent = dict(operation_id=sampling_id, source=source, policy=policy,
@@ -202,7 +210,34 @@ class ProductionRefinementDriver:
             and document['media']['sha256'] == context['source']['sha256']
             and document['source_sha256'] == context['film_sha256'],
             'production_refinement_review_input_changed', 409)
+        goals = context.get('shot_objectives') or frozen_shot_objectives(context['film'])
+        if goals:
+            document = visual.validate_review_input(dict(document, shot_objectives=dict(
+                joint_plan_version_id=context['film']['joint_plan_version_id'], shots=goals)))
+            files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
         return document, files
+
+    @staticmethod
+    def _associate_findings(issues, document):
+        goals = document.get('shot_objectives')
+        if not goals:
+            return issues
+        frames = {row['frame_id']: row['time_seconds'] for row in document['observation']['frames']}
+        final_shot_end = goals['shots'][-1]['end_seconds']
+        ends_with_objective = final_shot_end >= document['media']['duration_seconds'] - 1 / 48
+        for issue in issues:
+            evidence = []
+            for shot in goals['shots']:
+                shot_frames = [frame_id for frame_id in issue['frame_ids']
+                    if time_range_intersects(frames[frame_id], frames[frame_id],
+                        shot['start_seconds'], shot['end_seconds'],
+                        include_end=(ends_with_objective and shot['end_seconds'] == final_shot_end))]
+                if shot_frames:
+                    evidence.append(dict(scene_id=shot['scene_id'], frame_ids=shot_frames))
+            if evidence:
+                issue['shot_evidence'] = dict(joint_plan_version_id=goals['joint_plan_version_id'],
+                                              shots=evidence)
+        return issues
 
     @staticmethod
     def _sampling_id(key, context, state):
@@ -247,7 +282,12 @@ class ProductionRefinementDriver:
                 or time_range_intersects(issue['start_seconds'], issue['end_seconds'],
                     item['scope']['start_seconds'], item['scope']['end_seconds'],
                     include_end=item['scope']['end_seconds'] == film_end) for item in items)]
-        instruction = json.dumps(dict(task='本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。',
+        task = '本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。'
+        if 'communication_objective' in scene:
+            task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
+        elif any(row['scene_id'] == scene['scene_id'] for row in context.get('shot_objectives', ())):
+            task += '按 scene.communication_objective 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
+        instruction = json.dumps(dict(task=task,
             user_instruction=request.get('instruction'), requirements=items, observed_issues=issues,
             observation_limitations=state['review']['limitations']), ensure_ascii=False, separators=(',', ':'))
         require(len(instruction) <= 16000, 'production_refinement_instruction_too_large', 413)
@@ -314,7 +354,8 @@ class ProductionRefinementDriver:
                 result = reviewer.collect(job['job_id'], digest(document), document)
                 control = reviewer.model_frame_receipt(job['job_id'])
                 observed = validate_model_frame_receipt(document, control, files=files)
-                receipt['output'] = dict(issues=deepcopy(result['issues']), summary=result['summary'],
+                issues = self._associate_findings(deepcopy(result['issues']), document)
+                receipt['output'] = dict(issues=issues, summary=result['summary'],
                     evidence_scope=result['evidence_scope'], limitations=deepcopy(result['limitations']),
                     observation=observed, model_frame_receipt_sha256=digest(control),
                     audio_reviewed=False, continuous_playback_reviewed=False)

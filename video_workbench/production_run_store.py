@@ -45,11 +45,12 @@ def packed(value):
 
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
-            resource_stage=None, scene_space_adapter=None):
+            resource_stage=None, scene_space_adapter=None, workspace=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
         self.scene_space_adapter = scene_space_adapter
+        self.workspace = workspace
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
             resource_stage = ProductionResourceStage(store, film_creation)
@@ -983,6 +984,8 @@ class ProductionRunStore:
             require(len(packed(probe).encode()) <= 448 * 1024, 'production_run_storage_limit', 413)
             db.execute('INSERT INTO production_runs VALUES (?, ?, ?, ?, ?, ?)',
                 (run['id'], owner, project_id, idem, fingerprint, raw))
+            if self.workspace is not None:
+                self.workspace.admit(db, run)
             return self.public(run, current=True)
 
     @staticmethod
@@ -2014,7 +2017,10 @@ class ProductionRunStore:
             result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
                 current_scene_index=index,
                 predecessor_version_id=None if index == 0 else run['items'][index - 1]['module_version_id'],
-                target=deepcopy(run['module_targets'][index]), instruction='',
+                target=deepcopy(run['module_targets'][index]),
+                instruction=('Use the current scene’s communication_objective in film_context to '
+                    'shape what the viewer should understand and what the frame must show.'
+                    if 'communication_objective' in run['film']['scenes'][index] else ''),
                 configuration_sha256=configuration_sha256)
             if 'rendering_route' in run:
                 result['rendering_intent']=deepcopy(run['rendering_route']['intent'])

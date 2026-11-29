@@ -15,8 +15,9 @@ import time
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_reference_learning as protocol
 from agent_service.profiles.video_learning_source_handoff import AUTHOR_PROMPT
+from .animation_creation_service import _run_lock
 from .picture_learning_service import PictureLearningService, _text
-from .picture_learning_store import identifier, new_id, owner_id, require
+from .picture_learning_store import TERMINAL, identifier, new_id, owner_id, require
 from .video_learning_store import VideoLearningStore
 from .video_learning_media import VideoLearningMedia, MAX_UPLOAD, MAX_DURATION, LIMITATIONS
 from .video_learning_analysis import VideoLearningAnalysis
@@ -106,6 +107,7 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             classified_review_gateway=classified_review_gateway,evaluation_skills=evaluation_skills,
             evaluation_skill_snapshots=evaluation_skill_snapshots)
         self.media = media_adapter or VideoLearningMedia(self.root / 'media-preparation')
+        self.background_render = False
 
     def _sample_media(self, owner, operation_id, *args, **kwargs):
         if isinstance(self.media, VideoLearningMedia):
@@ -297,47 +299,133 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
                 'video_learning_repair_nested_plan_forbidden', 409)
         return super()._adopt_resource_proposal(run, operation, result)
 
+    def pending_renders(self, limit=100):
+        return self.store.pending_renders(limit)
+
+    def _render_binding(self, run, operation, candidate):
+        require(digest(operation['input']) == operation['input_sha256'],
+                'video_learning_render_input_changed', 409)
+        return dict(experiment_id=run['id'], operation_id=operation['id'], candidate_id=candidate['id'],
+            source_sha256=digest(candidate['source']), input_sha256=operation['input_sha256'],
+            deadline_at=run['deadline_at'])
+
+    def execute_queued_render(self, owner, operation_id):
+        # A single slot covers all video-learning renders sharing this store,
+        # including during an overlapping executor restart.
+        locks = self.root / 'locks'
+        with _run_lock(locks / 'video-render-worker.lock') as capacity:
+            if not capacity:
+                return
+            operation = self.store.read('operations', owner, operation_id)
+            with _run_lock(locks / (operation['experiment_id'] + '.lock')) as acquired:
+                if acquired:
+                    self._execute_queued_render(owner, operation_id)
+
+    def _execute_queued_render(self, owner, operation_id):
+        operation = self.store.read('operations', owner, operation_id)
+        run = self.store.read('experiments', owner, operation['experiment_id'])
+        dispatch = operation.get('render_dispatch')
+        if (not dispatch or operation['stage'] != 'render' or operation['status'] != 'reserved'
+                or run['active_operation_id'] != operation_id or run['stage'] != 'render'
+                or run['state'] in TERMINAL or run['stop_requested'] or self.clock() >= run['deadline_at']):
+            return
+        candidate = self._candidate(run)
+        worker_started = time.monotonic()
+        try:
+            require(dispatch['binding'] == self._render_binding(run, operation, candidate),
+                    'video_learning_render_dispatch_changed', 409)
+            dispatch['started_at'] = self.clock()
+            dispatch['wait_seconds'] = max(0, dispatch['started_at'] - dispatch['queued_at'])
+            self.store.put('operations', operation)
+            completed = self._dispatch_render(run, operation, candidate)
+        except ServiceError as error:
+            # A rejected preflight can terminate only before the original claim.
+            if operation['status'] == 'reserved' and error.status < 500:
+                self._scene_reject_preflight(run, operation, candidate, error,
+                    elapsed=max(0, time.monotonic() - worker_started))
+            return
+        if completed is None:
+            return
+        result, elapsed = completed
+        if result and result.get('stop_proven') is True:
+            dispatch.update(finished_at=self.clock(), execution_seconds=elapsed,
+                            receipt=result, receipt_sha256=digest(result))
+            self.store.put('operations', operation)
+
+    def _dispatch_render(self, run, operation, candidate):
+        started = time.monotonic()
+        previous_prepare = operation.get('scene_space_preflight', {}).get('measured_prepare_seconds', 0)
+        options = self._scene_render_options(run, operation, candidate)
+        render_deadline = self._scene_admit_render(run, operation, candidate, options)
+        try:
+            options, render_deadline = self._scene_prepare_render(run, operation, candidate,
+                options, render_deadline, started=started)
+        except Exception as error:
+            failure = error if isinstance(error, ServiceError) else ServiceError('scene_space_learning_prepare_failed', 503)
+            self._scene_reject_preflight(run, operation, candidate, failure,
+                elapsed=max(0, time.monotonic() - started) + previous_prepare)
+            return None
+        claimed_at = self.clock()
+        if not self.store.claim(run['owner'], operation['id'], now=claimed_at):
+            return None
+        operation.update(status='claimed', claimed_at=claimed_at)
+        try:
+            result = self.renderer.render(operation['id'], candidate['source'], operation['input'],
+                                          deadline_at=render_deadline, **options)
+        except ServiceError as error:
+            if options and getattr(error, 'not_dispatched', False) is True and getattr(error, 'stop_proven', False) is True:
+                self._scene_reject_preflight(run, operation, candidate, error,
+                    elapsed=max(0, time.monotonic() - started) + previous_prepare)
+                return None
+            raise
+        return result, max(0, time.monotonic() - started) + previous_prepare
+
+    def _recover_render(self, operation):
+        dispatch = operation.get('render_dispatch') or {}
+        receipt = dispatch.get('receipt')
+        if receipt is None:
+            return super()._recover_render(operation)
+        require(digest(receipt) == dispatch['receipt_sha256'],
+                'video_learning_render_dispatch_receipt_changed', 409)
+        return receipt
+
     def _render(self, run, operation):
         candidate = self._candidate(run)
+        dispatch = operation.get('render_dispatch')
+        if dispatch is not None:
+            require(dispatch['binding'] == self._render_binding(run, operation, candidate),
+                    'video_learning_render_dispatch_changed', 409)
         elapsed = None
         if operation['status'] == 'reserved':
-            started = time.monotonic()
-            previous_prepare = operation.get('scene_space_preflight', {}).get('measured_prepare_seconds', 0)
-            options = self._scene_render_options(run, operation, candidate)
-            render_deadline = self._scene_admit_render(run, operation, candidate, options)
-            try:
-                options, render_deadline = self._scene_prepare_render(run, operation, candidate,
-                    options, render_deadline, started=started)
-            except Exception as error:
-                failure = error if isinstance(error, ServiceError) else ServiceError('scene_space_learning_prepare_failed', 503)
-                return self._scene_reject_preflight(run, operation, candidate, failure,
-                    elapsed=max(0, time.monotonic() - started) + previous_prepare)
-            if not self.store.claim(run['owner'], operation['id'], now=self.clock()):
+            if self.background_render or dispatch is not None:
+                if dispatch is None:
+                    operation['render_dispatch'] = dict(queued_at=self.clock(),
+                        binding=self._render_binding(run, operation, candidate))
+                    self.store.put('operations', operation)
                 return
-            operation['status'] = 'claimed'
-            try:
-                result = self.renderer.render(operation['id'], candidate['source'], operation['input'],
-                                              deadline_at=render_deadline, **options)
-            except ServiceError as error:
-                if options and getattr(error, 'not_dispatched', False) is True and getattr(error, 'stop_proven', False) is True:
-                    return self._scene_reject_preflight(run, operation, candidate, error,
-                        elapsed=max(0, time.monotonic() - started) + previous_prepare)
-                raise
-            elapsed = max(0, time.monotonic() - started) + previous_prepare
+            completed = self._dispatch_render(run, operation, candidate)
+            if completed is None:
+                return
+            result, elapsed = completed
         else:
-            recover = getattr(self.renderer, 'recover', None) or self.renderer.lookup
-            result = recover(operation['id'])
+            result = self._recover_render(operation)
+            elapsed = (dispatch or {}).get('execution_seconds')
+        if result and dispatch and result.get('stop_proven') is True:
+            require(result.get('operation_id') == operation['id']
+                and result.get('input_sha256') == operation['input_sha256'],
+                'video_learning_render_dispatch_receipt_changed', 409)
         self._scene_finish_render(run, operation, candidate, result, elapsed=elapsed)
         if not result or result.get('status') == 'unknown' or result.get('stop_proven') is not True:
             run['state'] = 'submission_unknown'
             return
         if result.get('status') != 'rendered' or result.get('technical_passed') is not True:
             operation.update(status='failed', result=result)
-            self._finish_operation(run, operation)
-            if self._schedule_render_repair(run, operation, result):
-                return
-            run['error'] = dict(code='video_learning_render_failed')
-            self._finish(run, 'render_failed', 'failed')
+            if not self._schedule_render_repair(run, operation, result):
+                run.update(state='failed', stop_reason='render_failed', stop_proven=True,
+                           error=dict(code='video_learning_render_failed'))
+                if run['transfer_status'] == 'pending':
+                    run['transfer_status'] = 'not_verified'
+            self._commit_render(run, operation)
             return
         path = Path(result.get('media_path') or result['artifact_path'])
         raw = path.read_bytes()
@@ -374,8 +462,18 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             continuous_motion_verified=False, audio_verified=False)
         operation.update(status='completed', result={key: value for key, value in result.items()
                                                      if not key.endswith('_path')})
-        self._finish_operation(run, operation)
         run['stage'] = 'review'
+        self._commit_render(run, operation)
+
+    def _commit_render(self, run, operation):
+        dispatch = operation.get('render_dispatch')
+        if dispatch is not None:
+            dispatch.pop('receipt', None)
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._finish_operation(run, operation, db=db)
+            run['updated_at'] = self.clock()
+            self.store.put('experiments', run, db=db)
 
     def get(self, owner, project_id):
         result = super().get(owner, project_id)
@@ -422,6 +520,10 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
     def inspect(self, owner, project_id, experiment_id):
         result = super().inspect(owner, project_id, experiment_id)
         result['schema'] = 'video.reference-learning-input-inspection.v1'
+        for operation in result['operations']:
+            dispatch = operation.get('render_dispatch')
+            if dispatch is not None:
+                dispatch.pop('receipt', None)
         return result
 
     def capture_wikiskill_records(self, owner):
@@ -446,6 +548,9 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             for row in db.execute('SELECT document FROM video_operations WHERE owner=? ORDER BY id', (owner,)):
                 op = json.loads(row['document'])
                 identity = 'video-operation:' + op['id']
+                dispatch = op.get('render_dispatch')
+                if dispatch is not None:
+                    dispatch.pop('receipt', None)
                 add(identity, 'video_learning_operation', {key: value for key, value in op.items()
                     if key not in {'input', 'result'}})
                 add(identity + ':input', 'video_learning_operation_input', op['input'])

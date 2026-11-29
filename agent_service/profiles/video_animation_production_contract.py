@@ -7,6 +7,7 @@ they never prove that a target is visible or that a method improved a video.
 from __future__ import annotations
 
 from copy import deepcopy
+from ..video_shot_objective import validate_communication_objective
 from datetime import datetime
 import hashlib
 import math
@@ -190,9 +191,13 @@ def validate_film_context(document, scene=None, constraints=None):
     require(type(rows) is list and 1 <= len(rows) <= 24)
     previous, seen = 0, set()
     for row in rows:
-        require(type(row) is dict and set(row) == {'scene_id', 'title', 'narration', 'visual_intent',
+        fields = {'scene_id', 'title', 'narration', 'visual_intent',
             'audio_version_id', 'audio_sha256', 'audio_seconds', 'start_seconds', 'end_seconds',
-            'leading_silence_seconds', 'trailing_silence_seconds'})
+            'leading_silence_seconds', 'trailing_silence_seconds'}
+        require(type(row) is dict and fields <= set(row) <= fields | {'communication_objective'})
+        if 'communication_objective' in row:
+            validate_communication_objective(row['communication_objective'],
+                row['narration'])
         for key, maximum in (('scene_id', 100), ('title', 300), ('narration', 10000),
                              ('visual_intent', 16000), ('audio_version_id', 100)):
             text(row[key], maximum)
@@ -258,7 +263,8 @@ def validate_core_task(document, *, engine_aware=False, film_aware=False):
     require(type(film_aware) is bool and (not film_aware or engine_aware))
     require(type(document) is dict and set(document) == (fields | {'film_context'} if film_aware else fields))
     scene, bounds = document['scene'], document['constraints']
-    require(type(scene) is dict and set(scene) == _SCENE)
+    require(type(scene) is dict and _SCENE <= set(scene)
+        <= (_SCENE | {'communication_objective'} if film_aware else _SCENE))
     for key, maximum in (('scene_id', 100), ('title', 300), ('visual_description', 16000),
                          ('narration', 10000), ('style', 10000), ('instruction', 16000)):
         text(scene[key], maximum, empty=key in {'style', 'instruction'})
@@ -298,6 +304,12 @@ def validate_core_task(document, *, engine_aware=False, film_aware=False):
         validate_source(document['base_source'], document)
     if film_aware:
         validate_film_context(document['film_context'], scene, bounds)
+        if 'communication_objective' in scene:
+            context = document['film_context']
+            row = context['film']['scenes'][context['current_scene_index']]
+            validate_communication_objective(scene['communication_objective'], row['narration'])
+            require('communication_objective' not in row or scene['communication_objective'] == row['communication_objective'],
+                'animation_production_film_scene_mismatch', 409)
     require(len(canonical_bytes(document)) <= INPUT_MAX_BYTES, 'animation_production_task_too_large', 413)
     return deepcopy(document)
 

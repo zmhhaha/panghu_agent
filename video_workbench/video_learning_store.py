@@ -18,6 +18,19 @@ class VideoLearningStore(PictureLearningStore):
                 'owner TEXT NOT NULL,id TEXT NOT NULL,reference_id TEXT NOT NULL,document TEXT NOT NULL,'
                 'PRIMARY KEY(owner,id))')
 
+    def pending_renders(self, limit):
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT op.owner, op.id FROM video_operations op JOIN video_experiments run "
+                "ON run.owner=op.owner AND run.id=op.experiment_id "
+                "WHERE json_extract(op.document,'$.stage')='render' "
+                "AND json_extract(op.document,'$.status')='reserved' "
+                "AND json_type(op.document,'$.render_dispatch')='object' "
+                "AND op.id=json_extract(run.document,'$.active_operation_id') "
+                "ORDER BY json_extract(op.document,'$.render_dispatch.queued_at'), op.rowid LIMIT ?",
+                (limit,))
+            return [dict(owner=row['owner'], id=row['id']) for row in rows]
+
     def analysis(self, owner, identity, *, db=None):
         owner_id(owner)
         identifier(identity)
