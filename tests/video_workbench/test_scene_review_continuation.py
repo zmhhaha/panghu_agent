@@ -35,9 +35,12 @@ class BoundedReview(WorldReview):
         assert deadline>time.time() and limits==MODEL_LIMITS
         return dict(ready=True,model_request_limits=deepcopy(MODEL_LIMIT_CAPABILITY))
 
-    def prepare_submission(self,operation_id,document,deadline_at,refs,*,model_limits=None):
+    def prepare_submission(self,operation_id,document,deadline_at,refs,*,model_limits=None,
+                           evaluation_skill_binding=None):
         assert model_limits==MODEL_LIMITS
-        submit=super().prepare_submission(operation_id,document,deadline_at,refs)
+        options=({} if evaluation_skill_binding is None else
+            dict(evaluation_skill_binding=evaluation_skill_binding))
+        submit=super().prepare_submission(operation_id,document,deadline_at,refs,**options)
         def call():
             try:submit()
             finally:
