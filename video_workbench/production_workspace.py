@@ -4,11 +4,9 @@ import json
 import io
 import logging
 import os
-import re
 import threading
 import time
 import zipfile
-from base64 import b64encode
 from hashlib import sha256
 from pathlib import Path
 
@@ -22,17 +20,14 @@ LOG = logging.getLogger(__name__)
 
 
 def _production_git():
-    token_file = os.environ.get('VIDEO_PRODUCTION_WORKSPACE_GITHUB_TOKEN_FILE')
-    if not token_file:
+    ssh_key = os.environ.get('VIDEO_PRODUCTION_WORKSPACE_SSH_KEY_FILE')
+    known_hosts = os.environ.get('VIDEO_PRODUCTION_WORKSPACE_KNOWN_HOSTS_FILE')
+    if not ssh_key and not known_hosts:
         return None
-    token = Path(token_file).read_text(encoding='utf-8').strip()
-    if re.fullmatch(r'[A-Za-z0-9_]{20,512}', token) is None:
-        raise ValueError('Invalid formal video GitHub token')
-    transport = WorkspaceGit(REPOSITORY + '.git')
-    basic = b64encode(('x-access-token:' + token).encode('ascii')).decode('ascii')
-    transport.environment.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
-                                 GIT_CONFIG_VALUE_0='Authorization: Basic ' + basic)
-    return transport
+    if not ssh_key or not known_hosts or not Path(ssh_key).is_file() or not Path(known_hosts).is_file():
+        raise ValueError('Configure the formal video Git SSH key and host key together')
+    return WorkspaceGit('git@github.com:zmhhaha/video-production-workspace.git',
+                        ssh_key=ssh_key, known_hosts=known_hosts)
 
 
 def _archive_files(snapshot):
