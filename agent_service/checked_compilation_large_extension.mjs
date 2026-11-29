@@ -7,7 +7,7 @@ import registerReader from './read_compilation_large_extension.mjs';
 
 const run = promisify(execFile);
 const trustedRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const python = process.platform === 'win32' ? 'python' : '/usr/local/bin/python';
+const python = process.platform === 'win32' ? 'python' : '/opt/agent-service/.venv/bin/python';
 
 export async function checkCompilationOutput(params, signal) {
   if (!params || Object.keys(params).length !== 1 || typeof params.input_sha256 !== 'string'

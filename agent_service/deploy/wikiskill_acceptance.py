@@ -336,6 +336,12 @@ def assess_candidate(candidate_dir, *, source_root=None):
         and len({row['body_sha256'] for row in calls}) == len(calls),
         'wikiskill_admission_model_calls_missing')
     trip = observation.get('model_round_trip',{})
+    model_budget_proof = None
+    if profile == PROFILES[4] and envelope.profile_revision == '4':
+        from agent_service.deploy.candidate_model_budget import verify_model_budget
+        model_budget_proof = verify_model_budget(record, envelope, calls, observation,
+            profile=profile, profile_revision='4', error_prefix='wikiskill_admission',
+            proof_schema='video.wikiskill-incremental-model-budget-proof.v1')
     require(trip.get('api_mode') == 'responses' and type(trip.get('status')) is int and trip['status'] == 200
         and trip.get('response_sha256') in {row['response_sha256'] for row in calls},
         'wikiskill_admission_round_trip_missing')
@@ -383,6 +389,8 @@ def assess_candidate(candidate_dir, *, source_root=None):
         original_candidate_flags_preserved=True,technical_host_admission_only=True,
         production_routes_enabled=False,deployment_performed=False,model_requests=0,uid_allocations=0,
         live_http_verified=False,acceptance_created=False,not_claimed=NOT_CLAIMED)
+    if model_budget_proof is not None:
+        report['checks']['model_budget'] = model_budget_proof
     return host.model_dump(mode='json'), report
 
 

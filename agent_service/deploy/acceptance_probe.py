@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Request
 
-from agent_service.contracts import (ExecutionEnvelope, InlineFile, JobRequest, ServiceError,
+from agent_service.contracts import (ExecutionEnvelope, InlineFile, StagedInputFile, JobRequest, ServiceError,
     TERMINAL_STATES, WorkerResult, canonical_bytes, digest, verify_receipt)
 from agent_service.confinement import ensure_controller_confinement
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
@@ -68,13 +68,17 @@ def require(value, code='candidate_probe_invalid'):
         raise ServiceError(code, 422)
 
 
-def _bounded_review_candidate(profile, task):
+def _bounded_review_candidate(profile, task, *, profile_revision=None):
     """Keep historical probes exact; bound only these frozen review candidates.
 
     This selection is candidate-only. A malformed or wrong-role binding fails
     before the isolated candidate ledger or any model grant is created.
     """
     if profile == 'video.picture-learning-review.v2':
+        return True
+    if profile == 'video.animation-wikiskill-compile.v4' and profile_revision == '4':
+        from agent_service.profiles import implementation
+        implementation(profile, profile_revision).validate_task(task)
         return True
     from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
     from agent_service.profiles.evaluation_skill_task import FIELD
@@ -172,6 +176,8 @@ class ProbeAuthority:
         from agent_service.model_proxy import ModelProxy, ModelProxySettings, requests
         from agent_service.store import Store
         self.config, self.policy, self.binding = candidate_config(config.model_dump(mode='json'))
+        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision == '4':
+            _require_new_model_route_contract(self.config, model_route_contract, model_route_revision)
         self.model_route_preflight = None
         if model_route_contract is not None or model_route_revision is not None:
             from agent_service.model_route_readiness import candidate_model_route
@@ -184,7 +190,7 @@ class ProbeAuthority:
             require(scenario.document['profile'] == self.policy.name)
             scenario.reserve_uid(uid)
         self.bounded_review_candidate = _bounded_review_candidate(self.policy.name,
-            None if scenario is None else scenario.document['task'])
+            None if scenario is None else scenario.document['task'], profile_revision=self.policy.revision)
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.directory.chmod(0o700)
@@ -199,7 +205,16 @@ class ProbeAuthority:
             self.store = CandidateScenarioStore('sqlite:///' + str(self.directory / 'candidate.sqlite3'),
                 allow_sqlite=True, scenario=scenario)
         self.store.initialize()
-        self.proxy = ModelProxy(self.store, ModelProxySettings(secrets.token_bytes(48),
+        proxy_type = ModelProxy
+        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision == '4':
+            authority = self
+            class StagedCandidateProxy(ModelProxy):
+                def authorize(proxy, token):
+                    grant = super().authorize(token)
+                    authority.require_staged_model_admission()
+                    return grant
+            proxy_type = StagedCandidateProxy
+        self.proxy = proxy_type(self.store, ModelProxySettings(secrets.token_bytes(48),
             'http://llm-service.llm.svc.cluster.local/v1', upstream_token,
             max_calls_per_attempt=8 if self.bounded_review_candidate else 40,
             max_output_tokens=8192 if self.bounded_review_candidate else 32768))
@@ -238,6 +253,7 @@ class ProbeAuthority:
         require(self.store.claim_worker_create(self.envelope.attempt_id, self.envelope.request_sha256))
         self.grant = self.proxy.issuer.issue(self.envelope, self.binding.model_policy)
         self.registered = self.recorded = None
+        self.staged_input_indices = set()
         self.worker_token = secrets.token_hex(24)
         self.lock = threading.RLock()
 
@@ -251,8 +267,9 @@ class ProbeAuthority:
                 require(self.registered == pod_uid, 'candidate_pod_conflict')
             else:
                 self.store.bind_worker(self.envelope.attempt_id, self.envelope.request_sha256, pod_uid)
-                require(self.store.claim_worker_start(self.envelope.attempt_id, self.envelope.request_sha256))
-                require(self.store.mark_running(self.envelope.job_id, self.envelope.attempt_id, self.envelope.fence))
+                if not self._staged_inputs():
+                    require(self.store.claim_worker_start(self.envelope.attempt_id, self.envelope.request_sha256))
+                    require(self.store.mark_running(self.envelope.job_id, self.envelope.attempt_id, self.envelope.fence))
                 self.registered = pod_uid
             return dict(harness_sha256=harness_sha256(),
                 scenario=None if self.scenario is None else self.scenario.metadata,
@@ -266,9 +283,63 @@ class ProbeAuthority:
                     model_proxy_request_sha256=self.envelope.request_sha256,
                     model_proxy_expires_at=self.envelope.deadline_at))
 
+    def _staged_inputs(self):
+        return bool(self.envelope.inputs and isinstance(self.envelope.inputs[0], StagedInputFile))
+
+    def require_staged_model_admission(self):
+        """Candidate-only spend gate, enforced at every model authorization.
+
+        A valid signed grant is insufficient while inputs are still arriving.
+        The original candidate profiles retain their connectivity semantics.
+        """
+        allocation = self.store.get_worker_allocation(self.envelope.attempt_id)
+        job = self.store.get_job('candidate-probe', 'administrator', self.envelope.job_id)
+        require(self._staged_inputs() and self.registered is not None
+            and allocation['job_id'] == self.envelope.job_id
+            and allocation['fence'] == self.envelope.fence
+            and allocation['request_sha256'] == self.envelope.request_sha256
+            and allocation['pod_uid'] == self.registered
+            and allocation['worker_start_claimed'] and not allocation['retired']
+            and allocation['candidate_result'] is None
+            and job['attempt_id'] == self.envelope.attempt_id and job['fence'] == self.envelope.fence
+            and job['state'] == 'running' and not job['cancel_requested']
+            and min(job['deadline_at'], job['lease_expires_at']) > time.time(),
+            'candidate_staged_model_not_admitted')
+
+    def staged_input(self, index):
+        with self.lock:
+            require(self._staged_inputs() and self.registered is not None,
+                    'candidate_staged_input_required')
+            item = self.store.worker_staging_input(self.envelope.job_id, self.envelope.attempt_id,
+                self.envelope.fence, self.envelope.request_sha256, index)
+            expected = self.envelope.inputs[index]
+            require(all(item[key] == getattr(expected, key) for key in ('name','sha256','size')),
+                    'candidate_staged_input_mismatch')
+            self.staged_input_indices.add(index)
+            return item
+
+    def admit_staged(self, pod_uid, request_sha256):
+        with self.lock:
+            require(self._staged_inputs() and self.registered == pod_uid
+                and request_sha256 == self.envelope.request_sha256
+                and self.staged_input_indices == set(range(len(self.envelope.inputs))),
+                'candidate_staged_inputs_incomplete')
+            allocation = self.store.get_worker_allocation(self.envelope.attempt_id)
+            if not allocation['worker_start_claimed']:
+                require(self.store.claim_worker_start(self.envelope.attempt_id, request_sha256))
+                require(self.store.mark_running(self.envelope.job_id, self.envelope.attempt_id, self.envelope.fence))
+            current = self.store.get_job('candidate-probe', 'administrator', self.envelope.job_id)
+            require(current['state'] == 'running' and not current['cancel_requested']
+                and current['deadline_at'] > time.time(), 'candidate_probe_finished')
+            return dict(lease_expires_at=current['lease_expires_at'], request_sha256=request_sha256)
+
     def lease(self):
         require(self.recorded is None, 'candidate_probe_finished')
-        require(self.store.renew(self.envelope.job_id, self.envelope.attempt_id, self.envelope.fence, lease_seconds=300))
+        if self._staged_inputs() and not self.store.get_worker_allocation(self.envelope.attempt_id)['worker_start_claimed']:
+            require(self.store.renew_preparing(self.envelope.job_id, self.envelope.attempt_id,
+                self.envelope.fence, lease_seconds=300) is not None)
+        else:
+            require(self.store.renew(self.envelope.job_id, self.envelope.attempt_id, self.envelope.fence, lease_seconds=300))
         value = self.store.get_job('candidate-probe', 'administrator', self.envelope.job_id)
         return {'lease_expires_at': value['lease_expires_at']}
 
@@ -285,7 +356,7 @@ class ProbeAuthority:
         from sqlalchemy import func, select
         from agent_service.model_proxy import requests, request_limits, _response_usage
         from agent_service.store import jobs, attempts, worker_allocations
-        require(_bounded_review_candidate(self.policy.name, self.envelope.task),
+        require(_bounded_review_candidate(self.policy.name, self.envelope.task, profile_revision=self.policy.revision),
             'candidate_model_budget_profile_invalid')
         expected = dict(max_requests=8, max_output_tokens=8192)
         records, raw_total = [], 0
@@ -453,6 +524,18 @@ def proxy_app(authority):
     async def lease(request: Request):
         require(await bounded(request) == {})
         return authority.lease()
+    @app.get('/probe/inputs/{index}')
+    def staged_input(index: int, request: Request):
+        from fastapi.responses import Response
+        authorize(request)
+        item = authority.staged_input(index)
+        return Response(item['content'], media_type='application/octet-stream',
+                        headers={'X-Agent-Input-SHA256': item['sha256']})
+    @app.post('/probe/admit')
+    async def admit(request: Request):
+        value = await bounded(request)
+        require(set(value) == {'pod_uid','request_sha256'} and all(type(item) is str for item in value.values()))
+        return authority.admit_staged(value['pod_uid'], value['request_sha256'])
     @app.post('/probe/result')
     async def result(request: Request):
         value = await bounded(request)
@@ -582,7 +665,11 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     from agent_service.domain_runtime import DomainExecutionProfile
     from agent_service.resources import measured_package
     config, policy, binding = candidate_config(config.model_dump(mode='json'))
-    require(not policy.enabled and observations['model_round_trip']['status'] == 200
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
+    # The new input channel must complete before claiming this execution.
+    # Constructing the measured native SDK performs no model request. The
+    # worker still requires a successful round trip before host.start below.
+    require(not policy.enabled and (large_staging or observations['model_round_trip']['status'] == 200)
         and observations['isolation']['detached_writers_stopped'] is True
         and observations['isolation']['read_only_mount_measured'] is True)
     root, manifest, checksum, skills, hashes = measured_package(config, policy, CONTROL)
@@ -710,6 +797,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
                  model_route_contract=None, model_route_revision=None, model_route_reader=None):
     """Public one-shot manifests only; never reads or emits any Secret value."""
     config, policy, _ = candidate_config(config.model_dump(mode='json'))
+    if policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4':
+        _require_new_model_route_contract(config, model_route_contract, model_route_revision)
     route_preflight = None
     if model_route_contract is not None or model_route_revision is not None:
         from agent_service.model_route_readiness import candidate_model_route
@@ -831,8 +920,9 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
             scenario_volumes.append(dict(name='scenario-parent', hostPath=dict(path=str(prepared.parent_dir), type='Directory')))
     # Use the exact fixed Worker image for both Pods, so the proxy also has the
     # same neutral profile validators; no native Agent runs in the proxy.
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
     items.append(obj('Pod', 'agent-service', name + '-proxy', spec={**base_spec,
-        'activeDeadlineSeconds': 1200,
+        'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if large_staging else 1200,
         'containers': [dict(name='proxy', image=worker_image, imagePullPolicy='IfNotPresent',
             command=command, args=['proxy', '--config', '/probe/config.json', '--worker-name', worker_name,
                 '--uid-start', str(uid_start), *scenario_args, *route_args], env=base_env, securityContext=security,
@@ -849,7 +939,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
         add=['CHOWN', 'DAC_OVERRIDE', 'KILL', 'SETUID', 'SETGID', 'SYS_ADMIN']),
         'appArmorProfile': dict(type='Localhost', localhostProfile='agent-capsule-inputs')}
     items.append(obj('Pod', 'agent-workers', worker_name, spec={**base_spec,
-        'activeDeadlineSeconds': 900, 'nodeSelector': {'kubernetes.io/hostname': node},
+        'activeDeadlineSeconds': policy.max_timeout_seconds + 90 if large_staging else 900,
+        'nodeSelector': {'kubernetes.io/hostname': node},
         'containers': [dict(name='worker', image=worker_image, imagePullPolicy='IfNotPresent',
             command=command, args=['worker', '--proxy-origin', origin],
             env=base_env + [{'name': 'AGENT_POD_UID', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}},
@@ -884,6 +975,57 @@ def _await_candidate_result(host, envelope, renew_lease):
             renewed = time.monotonic()
         time.sleep(.1)
     return host.result(attempt_id)
+
+
+def _stage_candidate_inputs(host, envelope, client, origin, headers, pod_uid, observations):
+    """Use the production host inbox with per-file candidate-only byte reads.
+
+    This administrative harness remains bounded by the existing 8 MiB source
+    scenario. It does not inline the library, change envelope identity, or
+    claim native admission until every inbox file has been verified.
+    """
+    from agent_service.worker_api import LeaseRequest
+    require(envelope.inputs and all(isinstance(item, StagedInputFile) for item in envelope.inputs),
+            'candidate_staged_input_required')
+    def lease():
+        response = client.post(origin + '/probe/lease', headers=headers, json={})
+        response.raise_for_status()
+        return response.json()['lease_expires_at']
+    envelope = envelope.model_copy(update={'lease_expires_at': lease()})
+    host.begin_staging(envelope)
+    renewed = time.monotonic()
+    def pulse():
+        nonlocal renewed
+        if time.monotonic() - renewed >= 5:
+            host.renew_staging(envelope.attempt_id, LeaseRequest(fence=envelope.fence, lease_expires_at=lease()))
+            renewed = time.monotonic()
+    for index, expected in enumerate(envelope.inputs):
+        pulse()
+        upload = host.open_staged_upload(envelope.attempt_id, index)
+        try:
+            with client.stream('GET', origin + '/probe/inputs/' + str(index), headers=headers, timeout=60) as response:
+                response.raise_for_status()
+                require(response.headers.get('content-encoding','identity').lower() == 'identity'
+                    and response.headers.get('x-agent-input-sha256') == expected.sha256,
+                    'candidate_staged_input_mismatch')
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    pulse()
+                    host.write_staged_upload(upload, chunk)
+            host.finish_staged_upload(upload)
+        finally:
+            host.abort_staged_upload(upload)
+    status = host.staging_status(envelope.attempt_id)
+    require(status['complete'] and len(status['received']) == len(envelope.inputs),
+            'candidate_staged_inputs_incomplete')
+    response = client.post(origin + '/probe/admit', headers=headers,
+        json=dict(pod_uid=pod_uid, request_sha256=envelope.request_sha256))
+    response.raise_for_status()
+    admitted = response.json()
+    require(admitted.get('request_sha256') == envelope.request_sha256, 'candidate_staged_input_mismatch')
+    observations['staged_inputs'] = dict(kind='staged-input.v1', complete=True,
+        files=len(envelope.inputs), bytes=sum(item.size for item in envelope.inputs),
+        request_sha256=envelope.request_sha256, admission_claimed_after_complete=True)
+    return envelope.model_copy(update={'lease_expires_at': admitted['lease_expires_at']})
 
 
 def run_worker(origin):
@@ -926,10 +1068,14 @@ def run_worker(origin):
     model_body = dict(model=config.model.model, store=False, max_output_tokens=2048,
         input='Return the exact text CANDIDATE_MODEL_OK as plain text. This is a connectivity probe.')
     model_headers = {'Authorization': 'Bearer ' + credentials.model_proxy_token.get_secret_value()}
-    response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
-    require(response_completed(response), 'candidate_model_round_trip_failed')
-    observations['model_round_trip'] = dict(status=response.status_code,
-        response_sha256=hashlib.sha256(response.content).hexdigest(), api_mode='responses')
+    def round_trip():
+        response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
+        require(response_completed(response), 'candidate_model_round_trip_failed')
+        observations['model_round_trip'] = dict(status=response.status_code,
+            response_sha256=hashlib.sha256(response.content).hexdigest(), api_mode='responses')
+    staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
+    if not staged:
+        round_trip()
     stopper = StopGroup(*[LinuxUidStopController(CONTROL / name, scope.attempt_id, scope.pod_uid,
         scope.request_sha256, agent_uid=uid) for name, uid in
         (('engine-scope', scope.agent_uid), ('preview-scope', scope.preview_uid))])
@@ -939,6 +1085,9 @@ def run_worker(origin):
                       bytes.fromhex(credentials.receipt_key_hex.get_secret_value()))
     host.initialize()
     try:
+        if staged:
+            envelope = _stage_candidate_inputs(host, envelope, client, origin, headers, pod_uid, observations)
+            round_trip()
         # This local WorkerHost admission is confined to the administrative
         # process. The operator registry and all production routes stay disabled.
         host.start(envelope)
@@ -967,9 +1116,10 @@ def run_worker(origin):
 
 
 def _require_new_model_route_contract(config, contract, revision):
-    from agent_service.model_route_readiness import CONTRACT, PROFILE, picture_review_expectation
-    if config.profile.name == PROFILE:
-        require(contract == CONTRACT and config.model is not None and config.model.model == 'llm-trusted',
+    from agent_service.model_route_readiness import (PROFILE, WIKISKILL_PROFILE,
+        candidate_route_contract, picture_review_expectation)
+    if config.profile.name == PROFILE or config.profile.name == WIKISKILL_PROFILE and config.profile.revision == '4':
+        require(contract == candidate_route_contract(config) and config.model is not None and config.model.model == 'llm-trusted',
             'candidate_model_route_contract_required')
         picture_review_expectation(revision)
     else:

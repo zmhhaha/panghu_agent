@@ -200,6 +200,26 @@ def test_legacy_inline_envelope_and_submission_keep_original_wire_hashes():
     assert digest(request.model_dump()) == '2f1d51fd74e20f1cc941f2b03844ed782eced24d19eae3aa4ede05503b601489'
 
 
+def test_routed_preparation_heartbeat_reaches_only_its_frozen_pool():
+    from agent_service.routing import RoutedWorkerAdapter
+    calls = []
+    class Pool:
+        provisioning = 'kubernetes_per_attempt'
+        def __init__(self, name):
+            self.name = name
+        def renew_preparing_transport(self, job):
+            calls.append((self.name,job['attempt_id']))
+    original = policy()
+    newer = replace(original, revision='newer')
+    routed = RoutedWorkerAdapter([(replace(original,enabled=False),Pool('original')),(newer,Pool('newer'))])
+    job = dict(pins=original.pins(), attempt_id=str(uuid4()))
+    routed.renew_preparing_transport(job)
+    assert calls == [('original',job['attempt_id'])]
+    with pytest.raises(ServiceError, match='original_worker_binding_unavailable'):
+        routed.renew_preparing_transport(dict(job,pins={**job['pins'],'profile_revision':'foreign'}))
+    assert len(calls) == 1
+
+
 def test_materialized_input_manifest_exceeds_old_output_file_count(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()

@@ -112,6 +112,30 @@ def test_large_manifest_is_paged_without_relaxing_frozen_old_readers(tmp_path):
     assert old['error'] == 'compilation_input_invalid'
 
 
+def test_linux_checker_pins_the_packaged_venv_and_cannot_select_an_interpreter(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node unavailable')
+    script = '''
+import child from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';import {promisify} from 'node:util';
+Object.defineProperty(process,'platform',{value:'linux'});let observed;
+const fake=()=>{};fake[promisify.custom]=async(command,args,options)=>{observed={command,args,options:{shell:options.shell,pythonPath:options.env.PYTHONPATH}};
+return {stdout:JSON.stringify({valid:true,errors:[],read_only:true,input_sha256:'a'.repeat(64)}),stderr:''};};child.execFile=fake;
+syncBuiltinESMExports();const m=await import(process.argv[1]);
+await m.checkCompilationOutput({input_sha256:'a'.repeat(64)},new AbortController().signal);
+let rejected=false;try{await m.checkCompilationOutput({input_sha256:'a'.repeat(64),python:'./evil'},new AbortController().signal);}catch{rejected=true;}
+process.stdout.write(JSON.stringify({observed,rejected}));
+'''
+    run = subprocess.run([node, '--input-type=module', '-e', script, tools.COMPILATION_LARGE_EXTENSION.resolve().as_uri()],
+        cwd=tmp_path, capture_output=True, encoding='utf-8', timeout=20)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert result['rejected'] is True
+    assert result['observed']['command'] == '/opt/agent-service/.venv/bin/python'
+    assert result['observed']['args'] == ['-B', '-P', '-m', 'agent_service.compilation_large_preflight', 'a' * 64]
+    assert result['observed']['options']['shell'] is False
+
+
 def test_revision4_pins_new_bundle_tools_and_disabled_catalog():
     from agent_service.deploy.wikiskill_catalog import prepare_wikiskill_catalog, measure_wikiskill_bundle
     from test_animation_review_catalog import IMAGE, public_config

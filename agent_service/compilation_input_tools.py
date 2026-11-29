@@ -25,8 +25,8 @@ COMPILATION_CAPACITY_FILES = {
 COMPILATION_CAPACITY_TOOLS_SHA256 = '6e700fec05776687a51ab9c2f995b9d70e1a7d6272d75ac3ce937a4a38b71679'
 COMPILATION_LARGE_ENVIRONMENT_NAME = 'tools-pi-compilation-checked-large'
 COMPILATION_LARGE_EXTENSION = Path(__file__).with_name('checked_compilation_large_extension.mjs')
-COMPILATION_LARGE_FILES = {'checked_compilation_large_extension.mjs': 'dccf66b70c88eeafafdb68643d98251e35bcc601351d49c67d6cb9bd254cc4d3', 'read_compilation_large_extension.mjs': 'bdee54de8c59e56f7d40f4d9209ee7310056ae6f994d527a4f687f4033459fac', 'compilation_large_preflight.py': 'e51a9abbeda42ecb923de2885000d998c8dfe9c93b04037c779d9db5fff61f77', 'animation_wikiskill_incremental.py': '33fe6dcc2249ea03678a2d39ffa38458403e80b80768cb6d35d82770d74e4450', 'animation_wikiskill_contract.py': '29f99646eff20955d4382a0af7597dba5b0253c17e25c0bd84960e0c7f802f12', 'animation_wikiskill_compact.py': 'fe667429d0364222a32f305f8f1283b6f379d3e0dba60d49797a64cd577b096c'}
-COMPILATION_LARGE_TOOLS_SHA256 = '5e7dbb2c9235cf260256f67e46943c7880950368fd744d6b1066eb98ad51f0a6'
+COMPILATION_LARGE_FILES = {'checked_compilation_large_extension.mjs': 'e9c43d554a0aed404192cff72fbbf1be0da21ba7255e061a3534d1ccd1e30ee0', 'read_compilation_large_extension.mjs': 'bdee54de8c59e56f7d40f4d9209ee7310056ae6f994d527a4f687f4033459fac', 'compilation_large_preflight.py': 'e51a9abbeda42ecb923de2885000d998c8dfe9c93b04037c779d9db5fff61f77', 'animation_wikiskill_incremental.py': '33fe6dcc2249ea03678a2d39ffa38458403e80b80768cb6d35d82770d74e4450', 'animation_wikiskill_contract.py': '29f99646eff20955d4382a0af7597dba5b0253c17e25c0bd84960e0c7f802f12', 'animation_wikiskill_compact.py': 'fe667429d0364222a32f305f8f1283b6f379d3e0dba60d49797a64cd577b096c'}
+COMPILATION_LARGE_TOOLS_SHA256 = '36cd8f7f427d1e679a605d1851091e4e3476c705af3fbe4225330c087ce8b16e'
 
 
 def compilation_tools(environment_name):

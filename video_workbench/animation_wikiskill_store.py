@@ -139,7 +139,8 @@ class AnimationWikiSkillStore:
             if key not in {'input_document', 'input_refs', 'base_release', 'incremental_plan',
                            'source_input_document'}}
 
-    def create_current(self, owner, body, source, compilation, document, *, base=None, plan=None):
+    def create_current(self, owner, body, source, compilation, document, *, base=None, plan=None,
+                       compilation_mode, compilation_fallback=None):
         """Commit already frozen on-disk sources and exact incremental inputs."""
         from .wikiskill_archive import ARCHIVE_SCHEMA
         identity(owner)
@@ -162,6 +163,19 @@ class AnimationWikiSkillStore:
         else:
             require(plan is None and source == compilation,
                     'animation_wikiskill_input_binding_mismatch', 409)
+        unchanged = plan is not None and plan['requires_compilation'] is False and not request['note']
+        require(compilation_mode in {'full', 'incremental', 'unchanged'}
+            and (compilation_mode == 'unchanged') == unchanged
+            and (compilation_mode != 'incremental' or base is not None and compilation != source)
+            and (compilation_mode != 'full' or source == compilation),
+            'animation_wikiskill_input_binding_mismatch', 409)
+        from .wikiskill_publication import _INCREMENTAL_CAPACITY_ERRORS
+        require((compilation_fallback is None and (base is None or compilation_mode != 'full'))
+            or (compilation_mode == 'full' and base is not None and type(compilation_fallback) is dict
+                and set(compilation_fallback) == {'reason', 'code'}
+                and compilation_fallback['reason'] == 'incremental_input_exceeds_capacity'
+                and compilation_fallback['code'] in _INCREMENTAL_CAPACITY_ERRORS),
+            'animation_wikiskill_input_binding_mismatch', 409)
         fingerprint = digest(request)
         with self._transaction() as db:
             prior = db.execute('SELECT request_sha256,document FROM wikiskill_jobs WHERE owner=? AND request_id=?',
@@ -175,7 +189,6 @@ class AnimationWikiSkillStore:
             require((pointer[0] if pointer else None) == (base['id'] if base else None),
                     'animation_wikiskill_base_changed', 409)
             now, job_id = self.clock(), str(uuid4())
-            unchanged = plan is not None and plan['requires_compilation'] is False and not request['note']
             value = dict(schema=JOB_SCHEMA, id=job_id, owner=owner, request_id=request['request_id'],
                 request_sha256=fingerprint, state='published' if unchanged else 'queued',
                 snapshot_id=source['snapshot']['id'], snapshot_sha256=source['snapshot']['sha256'],
@@ -188,7 +201,7 @@ class AnimationWikiSkillStore:
                 deadline_at=now + EXTENDED_PUBLICATION_SECONDS,
                 publication_timing=deepcopy(EXTENDED_PUBLICATION_TIMING), compiler_revision='4',
                 base_release=deepcopy(base), incremental_plan=deepcopy(plan),
-                compilation_mode='unchanged' if unchanged else 'incremental' if base else 'full',
+                compilation_mode=compilation_mode, compilation_fallback=deepcopy(compilation_fallback),
                 no_model_request=unchanged,
                 compilation_summary=dict(source_records=source['record_count'],
                     supplied_records=0 if unchanged else compilation['record_count'],
@@ -325,7 +338,7 @@ class AnimationWikiSkillStore:
         operation = self.operation(owner, job_id, token)
         revision = stored_compiler_revision(operation)
         merge_receipt = None
-        if revision == '4' and operation.get('incremental_plan') is not None:
+        if revision == '4' and operation.get('compilation_mode') == 'incremental':
             from contextlib import ExitStack
             from .wikiskill_publication import snapshot_input
             from agent_service.animation_wikiskill_incremental import merge_incremental_patch

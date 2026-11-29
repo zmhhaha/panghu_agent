@@ -129,6 +129,60 @@ def test_concurrent_activation_prevents_stale_incremental_publication(tmp_path):
     assert work[0].get_release('publisher', second['id']) == second
 
 
+@pytest.mark.parametrize('boundary,code', [
+    ('bytes', 'animation_wikiskill_snapshot_too_large'),
+    ('records', 'animation_wikiskill_snapshot_record_limit'),
+])
+def test_context_capacity_falls_back_to_exact_frozen_source_without_recapture(tmp_path, boundary, code):
+    from dataclasses import replace
+    work, source = setup(tmp_path)
+    assert finish(work, start(work))['state'] == 'published'
+    old = work[0].active('publisher')
+    source[0]['content']['goal'] = 'Corrected goal.'
+    archive = work[0].archive
+    archive.limits = replace(archive.limits, **({'snapshot_bytes': 4096} if boundary == 'bytes' else {'records': 2}))
+    captured = len(work[3])
+    pending = start(work)
+    assert len(work[3]) == captured + 1
+    assert pending['compilation_mode'] == 'full'
+    assert pending['compilation_fallback'] == dict(reason='incremental_input_exceeds_capacity', code=code)
+    assert pending['snapshot_id'] == pending['compilation_snapshot_id']
+    assert pending['compilation_summary']['base_release_id'] == old['id']
+    current = finish(work, pending)
+    assert current['state'] == 'published' and 'compilation_merge' not in current
+    assert len(work[3]) == captured + 1
+    new = work[0].active('publisher')
+    assert new['sequence'] == old['sequence'] + 1
+    assert work[0].get_release('publisher', old['id']) == old
+    with work[0].snapshot('publisher', new['snapshot_id'], compilation_revision='4') as frozen:
+        assert [r['content'] for r in frozen.iter_records()] == [r['content'] for r in source]
+
+
+def test_full_fallback_still_requires_frozen_active_base_and_rejects_oversized_source(tmp_path):
+    from dataclasses import replace
+    from agent_service.contracts import ServiceError
+    work, source = setup(tmp_path)
+    assert finish(work, start(work))['state'] == 'published'
+    first = work[0].active('publisher')
+    source.append(dict(record_id='negative', kind='review', content=dict(state='failed')))
+    assert finish(work, start(work))['state'] == 'published'
+    second = work[0].active('publisher')
+    source[0]['content']['goal'] = 'Corrected goal.'
+    work[0].archive.limits = replace(work[0].archive.limits, snapshot_bytes=4096)
+    pending = start(work)
+    assert pending['compilation_mode'] == 'full'
+    work[0].activate('publisher', dict(request_id=str(uuid4()), release_id=first['id']))
+    current = finish(work, pending)
+    assert current['state'] == 'failed' and current['error']['code'] == 'animation_wikiskill_base_changed'
+    assert work[0].active('publisher') == first
+    before = work[0].catalogue('publisher')['jobs']
+    source.append(dict(record_id='too-large', kind='review', content=dict(text='x' * 4096)))
+    with pytest.raises(ServiceError, match='animation_wikiskill_snapshot_too_large'):
+        start(work)
+    assert work[0].catalogue('publisher')['jobs'] == before
+    assert work[0].get_release('publisher', second['id']) == second
+
+
 def test_more_than_2047_sources_prepare_as_archive_not_sqlite_content(tmp_path):
     values = [dict(record_id=f'fact-{i:05d}', kind='review', content=dict(number=i)) for i in range(2050)]
     work, _ = setup(tmp_path, values)
