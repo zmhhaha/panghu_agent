@@ -2,7 +2,9 @@
 
 import os
 import re
+import shlex
 import subprocess
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_service.contracts import ServiceError
@@ -21,18 +23,33 @@ def worktree_path(path):
 
 
 class WorkspaceGit:
-    def __init__(self, remote, *, ssh_command=None):
+    def __init__(self, remote, *, ssh_key=None, known_hosts=None):
         self.remote = str(remote)
+        self.ssh_key = ssh_key
+        self.known_hosts = known_hosts
         self.environment = dict(os.environ, GIT_TERMINAL_PROMPT='0',
                                 GIT_AUTHOR_NAME='Video Service', GIT_AUTHOR_EMAIL='video-service@users.noreply.github.com',
                                 GIT_COMMITTER_NAME='Video Service', GIT_COMMITTER_EMAIL='video-service@users.noreply.github.com')
-        if ssh_command:
-            self.environment['GIT_SSH_COMMAND'] = ssh_command
+        for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'):
+            self.environment.pop(name, None)
+
+    def _initialize(self, root):
+        if self.ssh_key is not None:
+            path = Path(root) / 'workspace-ssh-key'
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as output:
+                output.write(Path(self.ssh_key).read_bytes())
+        self._git(root, 'init', '--bare')
 
     def _git(self, cwd, *args, data=None, allowed=(0,)):
+        environment = self.environment
+        if self.ssh_key is not None:
+            command = shlex.join(['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes',
+                '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'UserKnownHostsFile=' + self.known_hosts, '-i', str(Path(cwd) / 'workspace-ssh-key')])
+            environment = dict(environment, GIT_SSH_COMMAND=command)
         try:
             result = subprocess.run(['git', '-c', 'core.hooksPath=.git-disabled-hooks', *args],
-                cwd=cwd, env=self.environment, input=data, capture_output=True, timeout=60, check=False)
+                cwd=cwd, env=environment, input=data, capture_output=True, timeout=60, check=False)
         except (OSError, subprocess.TimeoutExpired):
             raise ServiceError('production_workspace_git_unavailable', 503) from None
         if result.returncode not in allowed:
@@ -64,7 +81,7 @@ class WorkspaceGit:
         if not prefix.startswith('projects/') or 'workspace.json' not in files:
             raise ServiceError('production_workspace_path_invalid', 422)
         with TemporaryDirectory(prefix='video-workspace-') as root:
-            self._git(root, 'init', '--bare')
+            self._initialize(root)
             entries = {
                 prefix + '/' + worktree_path(name):
                     self._git(root, 'hash-object', '-w', '--stdin', data=data).stdout.strip()
@@ -105,7 +122,7 @@ class WorkspaceGit:
             raise ServiceError('production_workspace_commit_invalid', 422)
         prefix = worktree_path(path)
         with TemporaryDirectory(prefix='video-workspace-') as root:
-            self._git(root, 'init', '--bare')
+            self._initialize(root)
             head = self._head(root)
             if head is None or self._git(root, 'merge-base', '--is-ancestor', commit, head, allowed=(0, 1, 128)).returncode:
                 raise ServiceError('production_workspace_commit_missing', 404)
