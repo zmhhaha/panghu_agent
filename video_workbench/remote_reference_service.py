@@ -39,6 +39,31 @@ def normalized_crop(value):
     return deepcopy(value)
 
 
+def scoped_remote_times(reference, times, start, end):
+    """Inset terminal decode requests without changing measured timestamps.
+
+    The decoder selects the first PTS at or after a requested time. A rounded
+    request such as 112.9667 on a 30 fps source can therefore select 113.0,
+    outside a clip ending at 113. Keep the original request as provenance and
+    use one nominal frame of inset for terminal requests. Nominal FPS is only
+    a selection hint; callers must still validate the actual half-open scope.
+    """
+    require(finite(start) and finite(end) and 0 <= start < end <= reference['duration_seconds']
+        and type(times) is list and bool(times)
+        and all(finite(value) and start <= value < end for value in times),
+        'remote_reference_observation_outside_scope')
+    fps = reference.get('source', {}).get('quality', {}).get('selected', {}).get('fps')
+    if not finite(fps) or not 0 < fps <= 240:
+        return deepcopy(times), None
+    last_request = max(start, math.nextafter(end - 1 / fps, -math.inf))
+    selected = [min(value, last_request) for value in times]
+    if selected == times:
+        return selected, None
+    return selected, dict(strategy='nominal_last_frame_inset', nominal_fps=fps,
+        start_seconds=start, end_seconds=end, requested_times=deepcopy(times),
+        effective_requested_times=deepcopy(selected), measured_pts_unchanged=True)
+
+
 class RemoteReferenceServiceMixin:
     def _remote_reference_public(self, row):
         source = row['source']
@@ -118,12 +143,20 @@ class RemoteReferenceServiceMixin:
             'continuous_motion_verified': False, 'audio_verified': False})
 
     def _observe_remote(self, reference, *, times, crop=None, quality='overview', start_seconds=0,
-                        deadline_at=None,observation_scope=None):
+                        deadline_at=None,observation_scope=None,end_seconds=None):
         from .native_sampling import sampling_service,image_mime
         sampler=sampling_service(self)
+        decode_times,selection=(scoped_remote_times(reference,times,start_seconds,end_seconds)
+            if end_seconds is not None else (times,None))
         def observe():
-            observed=self.remote_media.observe(reference['source'],times=times,crop=crop,
+            observed=self.remote_media.observe(reference['source'],times=decode_times,crop=crop,
                 quality=quality,deadline_at=deadline_at)
+            if end_seconds is not None:
+                require(all(start_seconds <= frame['actual_pts'] < end_seconds for frame in observed['frames']),
+                    'remote_reference_frame_outside_scope',409)
+            if selection is not None:
+                observed=deepcopy(observed)
+                observed['coverage']['time_selection']=deepcopy(selection)
             return self._store_remote_observation(observed,reference,start_seconds=start_seconds)
         if sampler is None:return observe()
         owner=reference['owner']
@@ -133,6 +166,10 @@ class RemoteReferenceServiceMixin:
         policy=dict(strategy='provided',max_frames=len(times),requested_times=deepcopy(times),
             crop=deepcopy(crop),quality=quality,start_seconds=start_seconds,
             alias_policy='existing_provider_measured_pts')
+        if end_seconds is not None:
+            policy.update(end_seconds=end_seconds,effective_requested_times=deepcopy(decode_times))
+        if selection is not None:
+            policy['time_selection']=deepcopy(selection)
         require(type(observation_scope) is str and bool(observation_scope),
             'remote_reference_sampling_identity_required',409)
         sampling_id='remote-'+digest(dict(owner=owner,source=source,policy=policy))
@@ -146,6 +183,8 @@ class RemoteReferenceServiceMixin:
                     clock_basis='provider_measured_pts',evidence_kind='remote_decoded_observation'))
             return dict(source=dict(source,observation=observed),frames=frames)
         saved=sampler.prepare(owner,sampling_id,source,policy,provider=provider,deadline_at=deadline_at)
+        require(saved.get('error')!='remote_reference_frame_outside_scope',
+            'remote_reference_frame_outside_scope',409)
         require(saved.get('status')=='completed','remote_reference_sampling_unavailable',409)
         observed=deepcopy(saved['source']['observation'])
         rows=sampler.read_frames(owner,sampling_id)
@@ -178,7 +217,7 @@ class RemoteReferenceServiceMixin:
     def _remote_sample_reference(self, reference, start, end, *, count=8, deadline_at=None,observation_scope=None):
         times = [round(start + (end - start) * index / count, 9) for index in range(count)]
         observed = self._observe_remote(reference, times=times, quality='overview', start_seconds=start,
-            deadline_at=deadline_at,observation_scope=observation_scope)
+            deadline_at=deadline_at,observation_scope=observation_scope,end_seconds=end)
         require(all(start <= frame['actual_pts'] < end for frame in observed['frames']),
             'remote_reference_frame_outside_scope', 409)
         return observed
@@ -319,7 +358,8 @@ class RemoteReferenceServiceMixin:
             try:
                 observed = self._observe_remote(ref, times=times, crop=normalized_crop(request.get('crop')),
                     quality=request['quality'], start_seconds=source['start_seconds'],
-                    deadline_at=run['deadline_at'],observation_scope=observation_op['id'])
+                    deadline_at=run['deadline_at'],observation_scope=observation_op['id'],
+                    end_seconds=source['end_seconds'])
                 require(all(source['start_seconds'] <= frame['actual_pts'] < source['end_seconds']
                     for frame in observed['frames']), 'remote_reference_frame_outside_scope', 409)
             except BaseException as error:

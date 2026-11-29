@@ -23,6 +23,8 @@ from .learning_strategy_service import LearningStrategyMixin
 from .learning_execution_guidance import learning_execution_guidance
 from .scene_space_learning_service import SceneSpaceLearningMixin
 from .learning_review_service import LearningClassifiedReviewMixin
+from .learning_recheck import LearningRecheckMixin
+from .picture_learning_recovery import PictureSourceRecoveryMixin
 from .remote_reference_service import RemoteReferenceServiceMixin, remote_reference, MAX_SOURCE_SECONDS
 from .picture_learning_store import (
     PictureLearningStore, TERMINAL, identifier, new_id, owner_id, require,
@@ -78,7 +80,7 @@ def _image(raw, mime):
     return width, height
 
 
-class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMixin, RemoteReferenceServiceMixin, LearningCapabilitiesMixin, LearningStrategyMixin):
+class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, LearningClassifiedReviewMixin, SceneSpaceLearningMixin, RemoteReferenceServiceMixin, LearningCapabilitiesMixin, LearningStrategyMixin):
     protocol = protocol
     prefix = PREFIX
     store_type = PictureLearningStore
@@ -172,10 +174,13 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         return self.store.blob_path(row['sha256']), row['mime_type']
 
     def _vision_copy(self, raw, mime):
-        if len(raw) <= MAX_VISION:
-            return self.store.blob(raw), mime
         from PIL import Image
         with Image.open(io.BytesIO(raw)) as original:
+            # Byte size alone does not bound the pixels handed to the model.
+            # Large, compressible PNGs otherwise trigger an unrecorded resize
+            # inside the worker and cannot match their input SHA in receipts.
+            if len(raw) <= MAX_VISION and original.width <= 1920 and original.height <= 1080:
+                return self.store.blob(raw), mime
             image = original.convert('RGB')
             image.thumbnail((1920, 1080))
             for quality in (95, 90, 82, 72):
@@ -221,6 +226,32 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         observed=rows[1]
         return self.store.blob(observed['raw']),observed['mime'],dict(operation_id=sampling_id,
             manifest_sha256=saved['manifest_sha256'])
+
+    def _refresh_still_frozen(self, frozen, eid, owner, deadline_at):
+        """Derive current model copies for a new experiment, never old inputs."""
+        references = deepcopy(frozen.get('references', []))
+        derivations = []
+        for reference in references:
+            if remote_reference(reference) or reference.get('mime_type') not in {'image/png', 'image/jpeg'}:
+                continue
+            original_sha = reference['sha256']
+            raw = self.store.read_blob(original_sha)
+            observed_sha, observed_mime, sampling_ref = self._sample_still(owner,
+                'experiment-' + eid + '-reference-' + reference['id'], raw, reference['mime_type'],
+                source=dict(origin='retained_reference_rederived', reference_id=reference['id'],
+                    reference_sha256=original_sha, experiment_id=eid), deadline_at=deadline_at)
+            reference.update(observed_sha256=observed_sha, observed_mime_type=observed_mime)
+            if sampling_ref is not None:
+                reference['sampling_ref'] = sampling_ref
+            else:
+                reference.pop('sampling_ref', None)
+            derivations.append(dict(reference_id=reference['id'], original_sha256=original_sha,
+                observed_sha256=observed_sha, original_mime=reference['mime_type'],
+                observed_mime=observed_mime,
+                transformation='unchanged' if observed_sha == original_sha else 'bounded_vision_copy',
+                sampling_ref=deepcopy(sampling_ref)))
+        frozen['references'] = references
+        return derivations
 
     @staticmethod
     def _budget(body, default=None):
@@ -284,6 +315,8 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         self._freeze_learning_options(body, frozen)
         frozen.update(self._extra_frozen(owner, body, references,
             deadline_at=now + budget['max_seconds']))
+        if self.protocol is protocol:
+            self._refresh_still_frozen(frozen, eid, owner, now+budget['max_seconds'])
         run = self._new_experiment(owner, pid, eid, body['request_id'], 'initial', frozen,
                                    budget, now)
         with self.store.db() as db:
@@ -421,7 +454,7 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
                     'base_candidate_id', 'allow_collaboration', 'allow_probes', 'capability_selection',
                     'approve_candidate', 'review_contract'})
         identifier(body['request_id'])
-        require(type(body['mode']) is str and body['mode'] in {'continue', 'fresh', 'retry', 'transfer'})
+        require(type(body['mode']) is str and body['mode'] in {'continue', 'fresh', 'retry', 'transfer', 'recheck'})
         require(body['mode'] == 'transfer' or 'approve_candidate' not in body)
         kind = 'experiment:' + identifier(project_id)
         existing = self.store.request(owner, kind, body['request_id'], body)
@@ -432,6 +465,8 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         project = self.store.read('projects', owner, project_id)
         prior = self.store.read('experiments', owner, project['latest_experiment_id'])
         require(prior['state'] in TERMINAL, 'picture_learning_experiment_active', 409)
+        if body['mode'] == 'recheck':
+            return self._recheck_experiment(owner, project, prior, body, kind)
         mode, now, eid = body['mode'], self.clock(), new_id()
         proposed_budget=(deepcopy(prior['budget']) if mode=='retry' else
             self._budget(body,dict(max_rounds=1,max_seconds=3600) if mode=='transfer' else prior['budget']))
@@ -477,12 +512,19 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
             budget = self._budget(body, prior['budget'])
             self._refresh_remote_frozen(frozen, deadline_at=now + budget['max_seconds'],
                 observation_scope='experiment-'+eid)
+            if self.protocol is protocol:
+                self._refresh_still_frozen(frozen, eid, owner, now+budget['max_seconds'])
         run = (self._new_manual_transfer(owner, project_id, eid, body, now) if mode == 'transfer'
             else self._new_experiment(owner, project_id, eid, body['request_id'], mode, frozen, budget, now))
         if mode == 'continue' and candidate.get('resource_descriptor'):
             run['resource_baseline_descriptor'] = deepcopy(candidate['resource_descriptor'])
             run['resource_prior_review'] = deepcopy(candidate.get('review'))
         if retry:
+            if prior.get('evaluation_recheck') is not None:
+                run['evaluation_recheck'] = deepcopy(prior['evaluation_recheck'])
+            if prior.get('source_recovery_evaluation_skill_binding') is not None:
+                run['source_recovery_evaluation_skill_binding'] = deepcopy(prior['source_recovery_evaluation_skill_binding'])
+                run['source_recovery'] = deepcopy(prior['source_recovery'])
             if prior.get('scene_space_render_budget') is not None:
                 run['scene_space_render_budget'] = deepcopy(prior['scene_space_render_budget'])
                 run['scene_space_model_receipts'] = deepcopy(prior.get('scene_space_model_receipts', []))
@@ -711,6 +753,9 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
             from .evaluation_skill_delivery import freeze_for_operation,submission_options
             if retry_context and not retry_context['consumed'] and retry_context['stage']==run['stage']:
                 operation.update(submission_options(retry_context,skill_id=self.evaluation_skill_id))
+            elif run.get('source_recovery_evaluation_skill_binding') is not None:
+                operation.update(submission_options(dict(evaluation_skill_binding=
+                    run['source_recovery_evaluation_skill_binding']),skill_id=self.evaluation_skill_id))
             else:
                 operation['evaluation_skill_binding']=freeze_for_operation(self,run['owner'],identity,
                     self.evaluation_skill_id)
@@ -834,6 +879,9 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
         try:
             result = gateway.collect(job['job_id'], operation['input_sha256'], document)
             active_protocol.validate_result(result, operation['input_sha256'], document)
+            if run.get('evaluation_recheck') is not None:
+                require(result.get('observation_request') is None,
+                    'learning_recheck_new_observation_forbidden', 409)
             if operation['stage'] == 'author':
                 self._validate_scene_author(run, document, result)
             receipt = gateway.model_frame_receipt(job['job_id'])
@@ -858,6 +906,8 @@ class PictureLearningService(LearningClassifiedReviewMixin, SceneSpaceLearningMi
             return
         operation.update(status='completed', result=result, observation_receipt=receipt)
         self._finish_operation(run, operation)
+        if self._complete_recheck(run, operation, result):
+            return
         if self._queue_remote_observation(run, operation, result):
             return
         resource_proposed = (self._adopt_resource_proposal(run, operation, result)

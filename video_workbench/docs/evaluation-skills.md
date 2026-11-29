@@ -101,3 +101,29 @@ python -m agent_service.deploy.evaluation_skill_release `
 原 Pi 路径由 profile 使用冻结 binding 组成文本，运行时将实际执行 prompt 写到隔离 workspace 的 `task.md`。常规业务结果暂不自动导出该宿主文件或 `render_text` 收据；只保存 binding 或用同一镜像重建 prompt，不能声称已取得实际模型请求的正文交付证明。准入采证应核对实际执行 prompt、冻结 task、宿主/Worker 身份和已完成模型请求的图像证据；缺失时按缺失报告，不能用内容仓提交代替。
 
 能力 A/B 的直接模型路径另外保存 `model-attempt.json`、`model-receipt.json`、`evaluation-skill-delivery.json`，校验实际传输 system prompt SHA 与请求 SHA，且图像交付收据必须绑定同一个请求。它仍明确 `model_understanding_verified: false`，不能推导审美质量已经提升。上述实现验证没有产生新的付费复评，也没有证明音频听感能力。
+
+## Same-content failure recovery
+
+Stopped failed reviews can explicitly request `mode: "recheck"` through the
+existing picture/video project experiment endpoint. This creates one separately
+budgeted review (one round, 3600 seconds) using the current frozen evaluation
+Skill and the original review input and image bytes. It does not run an author,
+render, supplemental observation, or transfer. Provenance records the original
+operation, input digest and binding, and the selected current binding. Ordinary
+technical retries retain their original frozen content, including historical
+unbound requests; retrying a recheck retains its selected binding.
+
+Picture projects also expose `recover-source` for explicitly attributed
+technical repairs or reuse of a completed author result. The original reference,
+goal, criteria, creation knowledge and failed records are retained. The new
+attempt renders the supplied source and reviews it with a frozen current Skill.
+Model copies are bounded by both byte size and 1920 by 1080 pixels, with the
+original and derived bytes recorded by unified sampling. Previously oversized
+reference copies are rederived only in the new attempt and recorded in its
+provenance. Repairs are attributed to the operator, never relabelled as a model
+output. This changes recovery mechanics, not the existing grading standards.
+
+Picture Agent tasks now follow the attempt's remaining time and admitted route
+limit, up to 3600 seconds, instead of an extra 600-second caller cap. Remote clip
+sampling retains original and effective requests and measured timestamps;
+terminal frame selection never widens the original half-open clip window.

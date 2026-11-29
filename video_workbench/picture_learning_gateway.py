@@ -4,6 +4,9 @@ from .animation_review_gateway import _AnimationGateway
 
 
 class PictureAuthorGateway(_AnimationGateway):
+    # Match the learning attempt's hour budget; route and remaining deadline
+    # still provide independent upper bounds for every individual Agent job.
+    task_timeout_seconds = 3600
     protocol = picture
     profile = picture.AUTHOR_PROFILE
     visual_input = True
