@@ -20,18 +20,29 @@ def driver(env,sampling_env,tmp_path):
         sampling_client=sampling_env.client)
 
 
-def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(env,sampling_env,tmp_path,monkeypatch):
+@pytest.mark.parametrize('task_id,clip_id', [
+    ('80000000-0000-4000-8000-000000000000', 'formal-80000000-0000-4000-8000-000000000000'),
+    ('a0000000-0000-4000-8000-000000000000', 'a0000000-0000-4000-8000-000000000000'),
+])
+def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(
+        env, sampling_env, tmp_path, monkeypatch, task_id, clip_id):
     real=driver(env,sampling_env,tmp_path)
     context=real.freeze(OWNER,env.project['id'],baseline(env));current=state(context)
+    current['id'] = task_id
     calls=fake_decoder(monkeypatch,duration=context['film']['total_seconds'])
     with pytest.raises(ServiceError,match='production_refinement_sampling_pending'):
         real._bundle('review-key',context,current)
     assert calls==[]
     sampling_id=real._sampling_id('review-key',context,current)
-    assert sampling_env.client.get(OWNER,sampling_id)['state']=='queued'
+    queued = sampling_env.client.get(OWNER,sampling_id)
+    assert queued['state'] == 'queued'
+    with pytest.raises(ServiceError, match='production_refinement_sampling_pending'):
+        real._bundle('review-key', context, current)
+    assert sampling_env.client.get(OWNER, sampling_id)['request_sha256'] == queued['request_sha256']
     sampling_env.service.advance(OWNER,sampling_id)
     document,files=real._bundle('review-key',context,current)
     assert document['schema']==visual.REVIEW_INPUT_SCHEMA
+    assert document['clip_id'] == clip_id
     assert document['source_sha256']==context['film_sha256']
     assert document['media']['sha256']==context['source']['sha256']
     assert document['goal'].endswith(context['film']['understanding_goal'])

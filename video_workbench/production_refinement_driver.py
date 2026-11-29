@@ -145,7 +145,11 @@ class ProductionRefinementDriver:
                 render_id=context['source']['version_id'], production_run_id=context['source']['run_id'],
                 media_sha256=context['source']['sha256'], film_sha256=context['film_sha256'],
                 snapshot_sha256=context['snapshot_sha256'])
-            policy = dict(strategy='formal_legacy', clip_id=state['id'], goal=goal,
+            clip_id = state['id']
+            # Keep valid UUID clip IDs stable for saved sampling intents.
+            if '0' <= clip_id[0] <= '9':
+                clip_id = 'formal-' + clip_id
+            policy = dict(strategy='formal_legacy', clip_id=clip_id, goal=goal,
                 source_sha256=context['film_sha256'], sample_fps=fps, frame_limit=24,
                 review_profile=context['review_profile'])
             intent = dict(operation_id=sampling_id, source=source, policy=policy,
