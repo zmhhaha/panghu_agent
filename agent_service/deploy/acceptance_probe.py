@@ -743,7 +743,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     profile.agent_uid, profile.preview_uid, profile.control_root = scope.agent_uid, scope.preview_uid, CONTROL
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,), provider=config.model.provider,
         model=config.model.model, model_base_url=config.model.proxy_base_url, model_api=config.model.api,
-        model_max_tokens=32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
+        model_max_tokens=8192 if large_staging else 32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
             'video.picture-learning-author.v1', 'video.reference-learning-author.v1'} else 8192,
         model_input=('text', 'image') if 'vision' in binding.model_policy.capabilities else ('text',),
         model_env={'AGENT_MODEL_API_KEY': credentials.model_proxy_token.get_secret_value()},
@@ -762,7 +762,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     # These prerequisite booleans are derived from this actual probe, not from a
     # manufactured production approval or a user-supplied all-true record.
     runtime = PiRuntime(replace(settings, capability_verified=bool(pi_version and node_version),
-        model_verified=observations['model_round_trip']['status'] == 200,
+        model_verified=observations.get('model_round_trip', {}).get('status') == 200,
         isolation_verified=all(observations['isolation'].get(key) is True for key in
             ('control_unreadable', 'input_write_denied', 'caps_empty', 'no_new_privileges',
              'read_only_mount_measured', 'arbitrary_mount_denied', 'detached_writers_stopped', 'private_kernel_scope'))), profile=profile)
@@ -1028,11 +1028,33 @@ def _stage_candidate_inputs(host, envelope, client, origin, headers, pod_uid, ob
     return envelope.model_copy(update={'lease_expires_at': admitted['lease_expires_at']})
 
 
+def _candidate_worker_host(policy, driver, receipt_key):
+    from agent_service.worker_api import WorkerHost
+    class StagedCandidateHost(WorkerHost):
+        def _validate_staging_envelope(self, envelope):
+            # Only this administrative compiler probe stages before its model
+            # round trip. All pins, input bounds and capsule state remain
+            # enforced; start still requires the actual SDK to be ready.
+            self._validate_envelope(envelope, require_ready=False)
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
+    host_class = StagedCandidateHost if large_staging else WorkerHost
+    return host_class(replace(policy, enabled=True), driver, CONTROL, WORK, receipt_key)
+
+
+def _record_candidate_round_trip(driver, observations, response):
+    require(response_completed(response), 'candidate_model_round_trip_failed')
+    observations['model_round_trip'] = dict(status=response.status_code,
+        response_sha256=hashlib.sha256(response.content).hexdigest(), api_mode='responses')
+    if driver is not None:
+        # No fabricated readiness: only a completed connectivity response can
+        # upgrade the real preconstructed SDK after staged input admission.
+        driver.runtime.settings = replace(driver.runtime.settings, model_verified=True)
+
+
 def run_worker(origin):
     import httpx
     from agent_service.linux_stop import LinuxUidStopController
     from agent_service.stop_group import StopGroup
-    from agent_service.worker_api import WorkerHost
     from urllib.parse import urlsplit
     parsed = urlsplit(origin)
     require(parsed.scheme == 'http' and (parsed.hostname or '').endswith('.agent-service.svc.cluster.local')
@@ -1068,11 +1090,9 @@ def run_worker(origin):
     model_body = dict(model=config.model.model, store=False, max_output_tokens=2048,
         input='Return the exact text CANDIDATE_MODEL_OK as plain text. This is a connectivity probe.')
     model_headers = {'Authorization': 'Bearer ' + credentials.model_proxy_token.get_secret_value()}
-    def round_trip():
+    def round_trip(driver=None):
         response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
-        require(response_completed(response), 'candidate_model_round_trip_failed')
-        observations['model_round_trip'] = dict(status=response.status_code,
-            response_sha256=hashlib.sha256(response.content).hexdigest(), api_mode='responses')
+        _record_candidate_round_trip(driver, observations, response)
     staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
     if not staged:
         round_trip()
@@ -1081,13 +1101,12 @@ def run_worker(origin):
         (('engine-scope', scope.agent_uid), ('preview-scope', scope.preview_uid))])
     stopper.initialize()
     driver = build_candidate_driver(config, credentials, scope, stopper, observations)
-    host = WorkerHost(replace(policy, enabled=True), driver, CONTROL, WORK,
-                      bytes.fromhex(credentials.receipt_key_hex.get_secret_value()))
+    host = _candidate_worker_host(policy, driver, bytes.fromhex(credentials.receipt_key_hex.get_secret_value()))
     host.initialize()
     try:
         if staged:
             envelope = _stage_candidate_inputs(host, envelope, client, origin, headers, pod_uid, observations)
-            round_trip()
+            round_trip(driver)
         # This local WorkerHost admission is confined to the administrative
         # process. The operator registry and all production routes stay disabled.
         host.start(envelope)

@@ -281,8 +281,15 @@ class WorkerHost:
             self._thread.start()
             return self.status(envelope.attempt_id)
 
-    def _validate_envelope(self, envelope):
-        if not self.capabilities()['ready']:
+    def _validate_envelope(self, envelope, *, require_ready=True):
+        capabilities = self.capabilities()
+        available = (capabilities['ready'] if require_ready else
+            self.policy.enabled and self._state is None and not self._storage_failed
+            and not self._staging_blocked and not self._cancel.is_set()
+            and (self.policy.output_schema == 'text-output.v1'
+                 or callable(getattr(self.driver, 'execute_with_context', None))
+                 and callable(getattr(self.driver, 'release_context', None))))
+        if not available:
             raise ServiceError('worker_not_ready', 503)
         if (not self.policy.matches(envelope)
                 or self.driver.engine != envelope.engine
@@ -301,7 +308,7 @@ class WorkerHost:
         if (profile.task_schema != envelope.task_schema or profile.output_schema != envelope.output_schema):
             raise ServiceError('execution_schema_mismatch', 422)
         profile.validate_task(envelope.task)
-        if (envelope.inputs or envelope.checkpoint_inputs) and not self.capabilities()['supports_inputs']:
+        if (envelope.inputs or envelope.checkpoint_inputs) and not capabilities['supports_inputs']:
             raise ServiceError('input_staging_not_ready', 422)
         if bool(envelope.checkpoint_inputs) and envelope.checkpoint_ref is None:
             raise ServiceError('invalid_checkpoint_reference', 422)
@@ -324,11 +331,14 @@ class WorkerHost:
         if size > envelope.max_input_total_bytes:
             raise ServiceError('input_size_limit', 413)
 
+    def _validate_staging_envelope(self, envelope):
+        self._validate_envelope(envelope)
+
     def begin_staging(self, envelope):
         with self._guard:
             if self._state is not None:
                 raise ServiceError('execution_conflict', 409)
-            self._validate_envelope(envelope)
+            self._validate_staging_envelope(envelope)
             if self._inbox.envelope is not None:
                 self._live_staging(self._inbox.envelope.attempt_id)
             if not envelope.inputs or not all(isinstance(item, StagedInputFile) for item in envelope.inputs):
