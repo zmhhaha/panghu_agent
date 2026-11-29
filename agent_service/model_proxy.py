@@ -28,6 +28,12 @@ from .model_timeouts import MODEL_PROXY_IO_TIMEOUT_SECONDS
 from .store import metadata, jobs, attempts, worker_allocations
 
 
+# The fixed upstream can buffer SSE metadata until its first semantic content.
+# This controller-only read limit must accommodate a long model turn without
+# changing the shared Pi idle policy or extending a signed attempt's deadline.
+MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS = 3600.0
+
+
 requests = Table('agent_model_requests', metadata,
     Column('attempt_id', String(36), ForeignKey('agent_attempts.id'), primary_key=True),
     Column('body_sha256', String(64), primary_key=True),
@@ -766,13 +772,18 @@ class ModelProxy:
         upstream_status = upstream_media = None
         try:
             self.authorize(token)
-            remaining = max(.1, min(MODEL_PROXY_IO_TIMEOUT_SECONDS, grant['exp'] - time.time()))
+            grant_remaining = grant['exp'] - time.time()
+            if grant_remaining <= 0:
+                raise ServiceError('model_grant_revoked', 401)
+            remaining = min(MODEL_PROXY_IO_TIMEOUT_SECONDS, grant_remaining)
+            read_timeout = min(MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS, grant_remaining)
             # No retry, no redirect, no client/discovery URL, no environment proxy.
             diagnostic_stage = 'open_upstream'
             with self.client.stream('POST', self.settings.upstream_base_url.rstrip('/') + '/responses',
                     headers={'Authorization': 'Bearer ' + self.settings.upstream_token,
                              'Content-Type': 'application/json', 'Accept-Encoding': 'identity'},
-                    content=canonical_bytes(body), timeout=httpx.Timeout(remaining, connect=min(10., remaining))) as response:
+                    content=canonical_bytes(body), timeout=httpx.Timeout(remaining,
+                        connect=min(10., remaining), read=read_timeout)) as response:
                 diagnostic_stage = 'validate_upstream'
                 upstream_status = response.status_code
                 upstream_media = response.headers.get('content-type', '').split(';')[0]
