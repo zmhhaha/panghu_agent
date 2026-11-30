@@ -10,7 +10,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from agent_service.contracts import ServiceError, digest
-from agent_service.model_route_readiness import CONTRACT, candidate_model_route
+from agent_service.model_route_readiness import CONTRACT, candidate_model_route, candidate_route_contract
 
 
 def prepare_checked_candidate(config, *, route_revision, reserve_uid, name, worker_image,
@@ -18,7 +18,8 @@ def prepare_checked_candidate(config, *, route_revision, reserve_uid, name, work
         upstream_key='token'):
     from agent_service.deploy.acceptance_probe import candidate_config, render_probe
     config, _, _ = candidate_config(config.model_dump(mode='json'))
-    preflight = candidate_model_route(config, CONTRACT, route_revision, reader=reader)
+    contract = candidate_route_contract(config)
+    preflight = candidate_model_route(config, contract, route_revision, reader=reader)
     preflight['phase'] = 'before_uid_reservation'
     # This is the only call to the existing trusted UID authority. Failed
     # readiness/alias/model/revision checks never reach it.
@@ -31,7 +32,7 @@ def prepare_checked_candidate(config, *, route_revision, reserve_uid, name, work
     manifest = render_probe(config, name=name, worker_image=worker_image, node=node,
         uid_start=reservation['uid_start'], bootstrap_secret=bootstrap_secret,
         upstream_secret=upstream_secret, upstream_key=upstream_key, scenario=scenario,
-        source_dir=source_dir, model_route_contract=CONTRACT,
+        source_dir=source_dir, model_route_contract=contract,
         model_route_revision=route_revision, model_route_reader=reader)
     return dict(manifest=manifest, uid_reservation=deepcopy(reservation),
         before_uid_preflight=preflight, model_requests=0, job_created=False, pods_created=False)
@@ -41,7 +42,8 @@ def create_checked_candidate(config, manifest, *, route_revision, create_once, r
     """Fresh check immediately before the existing once-only Pod create call."""
     from agent_service.deploy.acceptance_probe import candidate_config
     config, _, _ = candidate_config(config.model_dump(mode='json'))
-    expected_args = ['--model-route-contract', CONTRACT, '--model-route-revision', route_revision]
+    contract = candidate_route_contract(config)
+    expected_args = ['--model-route-contract', contract, '--model-route-revision', route_revision]
     pods = [row for row in manifest.get('items', []) if row.get('kind') == 'Pod']
     proxy = [row for row in pods if row.get('metadata', {}).get('namespace') == 'agent-service']
     if len(pods) != 2 or len(proxy) != 1:
@@ -51,7 +53,7 @@ def create_checked_candidate(config, manifest, *, route_revision, create_once, r
             or containers[0]['args'].count('--model-route-contract') != 1
             or containers[0]['args'].count('--model-route-revision') != 1
             or any(row.get('metadata', {}).get('annotations', {}).get(
-                'agent-service.panghuer.top/model-route-contract') != CONTRACT for row in pods)):
+                'agent-service.panghuer.top/model-route-contract') != contract for row in pods)):
         raise ServiceError('candidate_model_route_manifest_invalid', 422)
     annotations = proxy[0]['metadata']['annotations']
     for key, value in (('public-alias', 'llm-trusted'), ('configured-model', 'gpt-6.2-sol'),
@@ -64,7 +66,7 @@ def create_checked_candidate(config, manifest, *, route_revision, create_once, r
         proof = decode_video_json(marks.get('agent-service.panghuer.top/model-route-preflight', ''))
         if (type(proof) is not dict or digest(proof) != marks.get(
                 'agent-service.panghuer.top/model-route-preflight-sha256')
-                or proof.get('phase') != 'before_manifest' or proof.get('contract') != CONTRACT
+                or proof.get('phase') != 'before_manifest' or proof.get('contract') != contract
                 or proof.get('host_config_sha256') != digest(config.model_dump(mode='json'))
                 or proof.get('public_alias') != 'llm-trusted'
                 or proof.get('configured_model') != 'gpt-6.2-sol'
@@ -78,7 +80,7 @@ def create_checked_candidate(config, manifest, *, route_revision, create_once, r
     projected_data['model']['proxy_base_url'] = config.model.proxy_base_url
     if projected_data != config.model_dump(mode='json'):
         raise ServiceError('candidate_model_route_manifest_invalid', 422)
-    preflight = candidate_model_route(config, CONTRACT, route_revision, reader=reader)
+    preflight = candidate_model_route(config, contract, route_revision, reader=reader)
     preflight['phase'] = 'before_pod_create'
     # The caller's sealed manifest and permanent one-shot intent remain its
     # responsibility. No callback, task, grant or network POST occurs earlier.

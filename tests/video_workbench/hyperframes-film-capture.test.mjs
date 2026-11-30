@@ -12,7 +12,7 @@ import {captureFilmFrames} from '../../video_workbench/motion_renderer/hyperfram
 import {HYPERFRAMES_CORE_SHA256} from '../../video_workbench/motion_renderer/hyperframes_project.mjs';
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
-function fixture(frameCount=24){
+function fixture(frameCount=24,rootOptions={}){
  const root=mkdtempSync(join(process.env.PANGHU_TEST_TEMP||tmpdir(),'hffilm-capture-'));
  const bundleRoot=join(root,'bundle'),framesRoot=join(root,'frames');mkdirSync(bundleRoot);
  const project=Buffer.from(JSON.stringify({schema:'video.hyperframes-film-project.v1',film_sha256:'a'.repeat(64),
@@ -20,7 +20,7 @@ function fixture(frameCount=24){
  const adapter=readFileSync(new URL('../../video_workbench/motion_renderer/hyperframes_film_browser.mjs',import.meta.url));
  const config={schema:'video.hyperframes-film-root-config.v1',project_manifest_sha256:sha(project),film_sha256:'a'.repeat(64),
   width:640,height:360,root_entry:'host/index.html',realm_protocol:'opaque-sandbox-message-channel-1',
-  hyperframes_core_sha256:HYPERFRAMES_CORE_SHA256,host_files_sha256:{'hyperframes_film_browser.mjs':sha(adapter)}};
+  hyperframes_core_sha256:HYPERFRAMES_CORE_SHA256,host_files_sha256:{'hyperframes_film_browser.mjs':sha(adapter)},...rootOptions};
  const resources={'host/index.html':Buffer.from('<main/>'),'host/config.json':Buffer.from(JSON.stringify(config)),
   'host/hyperframes_film_browser.mjs':adapter,'project/manifest.json':project};
  const manifest=Buffer.from(JSON.stringify({schema:'video.hyperframes-film-browser-bundle.v1',execution_status:'not_executed',
@@ -39,6 +39,19 @@ function fixture(frameCount=24){
 for(const count of [0,-1,1.5,1441,99999,'24',null,true])test(`invalid frame budget ${String(count)} fails before output or browser`,async()=>{
  const f=fixture(count);try{
   await assert.rejects(captureFilmFrames(f.options),/film_capture_duration_budget/);
+  assert.equal(existsSync(f.framesRoot),false);assert.equal(f.launches(),0);
+ }finally{f.dispose();}
+});
+
+for(const [name,root,encoder,code] of [
+ ['new short streaming mode needs its encoder',{capture_mode:'streaming-png-v2',capture_lifecycle:'persistent-active-modules-v1'},undefined,'film_capture_mode_mismatch'],
+ ['a legacy short bundle cannot acquire an encoder',{}, {},'film_capture_mode_mismatch'],
+ ['unknown frozen mode is not an encoder switch',{capture_mode:'other',capture_lifecycle:'persistent-active-modules-v1'}, {},'film_capture_frozen_mode_invalid'],
+ ['new streaming mode requires persistent lifecycle',{capture_mode:'streaming-png-v2'}, {},'film_capture_frozen_mode_invalid'],
+ ['short persistent lifecycle needs explicit frozen mode',{capture_lifecycle:'persistent-active-modules-v1'}, {},'film_capture_frozen_mode_invalid'],
+])test(name,async()=>{
+ const f=fixture(840,root);try{
+  await assert.rejects(captureFilmFrames({...f.options,...(encoder===undefined?{}:{streamEncoding:encoder})}),new RegExp(code));
   assert.equal(existsSync(f.framesRoot),false);assert.equal(f.launches(),0);
  }finally{f.dispose();}
 });

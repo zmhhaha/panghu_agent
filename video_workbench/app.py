@@ -261,6 +261,11 @@ class Revision(Fields):
     expected_revision: int = Field(ge=1, strict=True)
 
 
+class ProductionExportRetry(Revision):
+    timeout_seconds: int = Field(ge=1, le=3600, strict=True)
+    execution_mode: Literal['streaming-png-v2']
+
+
 class ProjectProductionMode(Revision):
     mode: Literal['motion']
 
@@ -674,6 +679,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     owned_resource_planning_client = None
     owned_film_client = None
     owned_film_renderer = None
+    owned_recorded_export_renderer = None
     owned_speech_client = None
     owned_scene_space_client = None
     if gateway is None:
@@ -811,9 +817,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             from .film_creation_workflow import FilmCreationWorkflow
             from .film_module_gateway import FilmModuleAgentGateway
             from .film_render_adapter import RemoteFilmRenderer
+            from .film_source_runtime_admission_export_settings import FilmRecordedExportSettings
             from .motion_render_adapter import read_secret
             module_settings = FilmModuleAgentSettings.from_env()
             manim_settings = FilmManimSettings.from_env(film_settings)
+            recorded_export_settings = FilmRecordedExportSettings.from_env()
+            if recorded_export_settings is not None:
+                owned_recorded_export_renderer = recorded_export_settings.renderer()
             resource_client = None
             if manim_settings is not None:
                 from .manim_film_resource_http import ManimFilmResourceClient
@@ -839,11 +849,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     resource_authoring=manim_settings.context if manim_settings is not None else None,
                     source_runtime_admission=getattr(film_settings, 'source_runtime_admission', None),
                     source_runtime_admission_file=getattr(film_settings, 'source_runtime_admission_file', None),
-                    execution_admission_sha256=getattr(film_settings, 'admission', {}).get('sha256'))
+                    execution_admission_sha256=getattr(film_settings, 'admission', {}).get('sha256'),
+                    recorded_export=recorded_export_settings)
             film_creation = FilmCreationWorkflow(creation_store, module_gateway, skill_adapter,
                 owned_film_renderer, enabled=film_settings.enabled if film_settings is not None else False,
                 render_readiness=lambda: execution_readiness(owned_film_renderer, film_settings)
-                    if film_settings is not None else {'available': False}, resource_client=resource_client)
+                    if film_settings is not None else {'available': False}, resource_client=resource_client,
+                recorded_export_renderer=owned_recorded_export_renderer,
+                recorded_export_readiness=lambda: recorded_export_settings.readiness(owned_recorded_export_renderer)
+                    if recorded_export_settings is not None else {'available': False})
     if scene_space_adapter is None:
         from .scene_space_production import configured_scene_space_production
         scene_space_adapter,owned_scene_space_client=configured_scene_space_production(store,
@@ -947,6 +961,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             owned_film_client.close()
         if owned_film_renderer is not None:
             owned_film_renderer.close()
+        if owned_recorded_export_renderer is not None:
+            owned_recorded_export_renderer.close()
         if owned_speech_client:
             owned_speech_client.close()
         if owned_scene_space_client:
@@ -998,6 +1014,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     register_refinement_routes(app, store=store, sequences=production_sequence_store,
         runs=production_run_store, service=refinement_service, workflow=refinement_workflow,
         identity=identity, mutation=mutation)
+
+    from .production_recovery_http import register_production_recovery_routes
+    register_production_recovery_routes(app, identity=identity, film_creation=film_creation)
 
     @app.middleware('http')
     async def headers(request, call_next):
@@ -1336,11 +1355,29 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         production_run_workflow.require_enabled()
         return production_run_store.resume_resources(owner, run_id, body.expected_revision, idempotency(idempotency_key))
 
+    @app.get('/api/production-runs/{run_id}/retry-module')
+    @app.get('/api/v1/production-runs/{run_id}/retry-module')
+    def production_module_retry_preflight(run_id: str, owner=Depends(identity)):
+        return production_run_store.module_retry_preflight(owner, run_id)
+
     @app.post('/api/production-runs/{run_id}/retry-module', status_code=202)
+    @app.post('/api/v1/production-runs/{run_id}/retry-module', status_code=202)
     def retry_production_module(run_id: str, body: Revision, owner=Depends(mutation),
                                 idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         production_run_workflow.require_enabled()
         return production_run_store.retry_module(owner, run_id, body.expected_revision, idempotency(idempotency_key))
+
+    @app.get('/api/production-runs/{run_id}/retry-export')
+    @app.get('/api/v1/production-runs/{run_id}/retry-export')
+    def production_export_retry_preflight(run_id: str, owner=Depends(identity)):
+        return production_run_store.export_retry_preflight(owner, run_id)
+
+    @app.post('/api/production-runs/{run_id}/retry-export', status_code=202)
+    @app.post('/api/v1/production-runs/{run_id}/retry-export', status_code=202)
+    def retry_production_export(run_id: str, body: ProductionExportRetry, owner=Depends(mutation),
+                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        production_run_workflow.require_enabled()
+        return production_run_store.retry_export(owner, run_id, body.model_dump(), idempotency(idempotency_key))
 
     @app.post('/api/production-runs/{run_id}/cancel')
     def cancel_production_run(run_id: str, owner=Depends(mutation)):

@@ -133,10 +133,12 @@ def measured_package(config, policy, control_root):
         mandatory = {'manifest.json', *BUNDLE_FILES}
         verified_bundle()
     elif policy.name == 'video.animation-wikiskill-compile.v4':
-        from .profiles.video_animation_wikiskill_v4 import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
-        root = BUNDLE_ROOT
-        mandatory = {'manifest.json', *BUNDLE_FILES}
-        verified_bundle()
+        from .profiles import video_animation_wikiskill_v4 as module
+        if policy.revision == '4':
+            module = module.large_bundle()
+        root = module.BUNDLE_ROOT
+        mandatory = {'manifest.json', *module.BUNDLE_FILES}
+        module.verified_bundle()
     elif policy.name == 'video.animation-wikiskill-compile.v3':
         from .profiles.video_animation_wikiskill_v3 import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
         root = BUNDLE_ROOT

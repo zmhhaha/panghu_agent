@@ -17,6 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_FILES = 2048
+# Input capacity is independent of the unchanged artifact/checkpoint ceilings.
+MAX_INPUT_TOTAL_BYTES = (600 + 64) * 1024 * 1024
+MAX_INPUT_FILES = 65536
+MAX_INPUT_METADATA_BYTES = 64 * 1024 * 1024
 TERMINAL_STATES = frozenset({'completed', 'needs_input', 'failed', 'cancelled', 'timed_out', 'quarantined'})
 _PPT_TASK_PROFILES = frozenset({
     'ppt.plan_initial.v1', 'ppt.plan_options.v1', 'ppt.prepare.v1',
@@ -176,7 +180,7 @@ class JobRequest(WireModel):
     profile_revision: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,100}$')
     business_ref: str = Field(min_length=1, max_length=200)
     task: dict[str, Any]
-    inputs: list[InputRef] = Field(default_factory=list, max_length=MAX_FILES)
+    inputs: list[InputRef] = Field(default_factory=list, max_length=MAX_INPUT_FILES)
     checkpoint_ref: CheckpointRef | None = None
     timeout_seconds: int = Field(default=600, ge=1, le=3600)
     execution_deadline_at: float | None = Field(default=None, gt=0)
@@ -242,6 +246,37 @@ class InlineFile(WireModel):
                    content_base64=base64.b64encode(content).decode('ascii'))
 
 
+class StagedInputFile(WireModel):
+    """Immutable reference for the capsule's authenticated per-file inbox.
+
+    This is not a URL or caller-selected host path. Only the control-plane
+    Store can resolve input_id, and only the assigned capsule can materialize it.
+    """
+    kind: Literal['staged-input.v1'] = 'staged-input.v1'
+    input_id: str
+    name: str
+    sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    size: int = Field(ge=0, le=MAX_INPUT_BYTES)
+
+    @field_validator('name')
+    @classmethod
+    def relative_name(cls, value):
+        return safe_relative_path(value)
+
+    @field_validator('input_id')
+    @classmethod
+    def uuid_id(cls, value):
+        if str(UUID(value)) != value:
+            raise ValueError('Canonical UUID required')
+        return value
+
+
+def uses_staged_inputs(policy) -> bool:
+    """A large reviewed policy opts in without changing existing wire pins."""
+    return (policy.max_input_total_bytes > MAX_ARTIFACT_BYTES
+            or policy.max_input_files > MAX_FILES)
+
+
 class ExecutionEnvelope(WireModel):
     api_version: Literal['1'] = '1'
     job_id: str
@@ -255,15 +290,15 @@ class ExecutionEnvelope(WireModel):
     deadline_at: float
     lease_expires_at: float
     task: dict[str, Any]
-    inputs: list[InlineFile] = Field(default_factory=list, max_length=MAX_FILES)
+    inputs: list[InlineFile | StagedInputFile] = Field(default_factory=list, max_length=MAX_INPUT_FILES)
     checkpoint_ref: CheckpointRef | None = None
     checkpoint_inputs: list[InlineFile] = Field(default_factory=list, max_length=MAX_FILES)
     execution_binding: ExecutionBindingPins | None = None
     task_schema: str = 'workspace-text.v1'
     output_schema: str = 'text-output.v1'
     max_input_bytes: int = Field(default=1024 * 1024, ge=1, le=MAX_INPUT_BYTES)
-    max_input_total_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=MAX_ARTIFACT_BYTES)
-    max_input_files: int = Field(default=10, ge=0, le=MAX_FILES)
+    max_input_total_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=MAX_INPUT_TOTAL_BYTES)
+    max_input_files: int = Field(default=10, ge=0, le=MAX_INPUT_FILES)
     max_artifact_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=MAX_ARTIFACT_BYTES)
     max_artifact_file_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=MAX_INPUT_BYTES)
     max_artifact_files: int = Field(default=32, ge=1, le=MAX_FILES)
@@ -291,6 +326,9 @@ class ExecutionEnvelope(WireModel):
             raise ValueError('Task exceeds its bound')
         if self.execution_binding is not None and not self.execution_binding.matches_base(self.model_dump()):
             raise ValueError('Execution binding does not match its envelope')
+        staged = [isinstance(file, StagedInputFile) for file in self.inputs]
+        if any(staged) and (not all(staged) or not uses_staged_inputs(self)):
+            raise ValueError('Staged inputs require a large reviewed policy and a complete descriptor set')
         return self
 
     @property
@@ -321,8 +359,8 @@ class ExecutionControl(WireModel):
     task_schema: str = 'workspace-text.v1'
     output_schema: str = 'text-output.v1'
     max_input_bytes: int = Field(default=1024 * 1024, ge=1, le=MAX_INPUT_BYTES)
-    max_input_total_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=MAX_ARTIFACT_BYTES)
-    max_input_files: int = Field(default=10, ge=0, le=MAX_FILES)
+    max_input_total_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=MAX_INPUT_TOTAL_BYTES)
+    max_input_files: int = Field(default=10, ge=0, le=MAX_INPUT_FILES)
     max_artifact_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=MAX_ARTIFACT_BYTES)
     max_artifact_file_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=MAX_INPUT_BYTES)
     max_artifact_files: int = Field(default=32, ge=1, le=MAX_FILES)
@@ -423,8 +461,8 @@ class ProfilePolicy:
             if (not isinstance(self.execution_binding, ExecutionBindingPins)
                     or not self.execution_binding.matches_base(self.pins())):
                 raise ValueError('Execution binding does not match its profile')
-        bounds = {'max_input_bytes': MAX_INPUT_BYTES, 'max_input_total_bytes': MAX_ARTIFACT_BYTES,
-                  'max_input_files': MAX_FILES, 'max_artifact_bytes': MAX_ARTIFACT_BYTES,
+        bounds = {'max_input_bytes': MAX_INPUT_BYTES, 'max_input_total_bytes': MAX_INPUT_TOTAL_BYTES,
+                  'max_input_files': MAX_INPUT_FILES, 'max_artifact_bytes': MAX_ARTIFACT_BYTES,
                   'max_artifact_file_bytes': MAX_INPUT_BYTES, 'max_artifact_files': MAX_FILES}
         if any(type(getattr(self, k)) is not int or not 1 <= getattr(self, k) <= v
                for k, v in bounds.items()):

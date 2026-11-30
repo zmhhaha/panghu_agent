@@ -42,6 +42,14 @@ class RoutedWorkerAdapter:
     def renew(self, envelope, expires_at):
         return self._adapter(envelope).renew(envelope, expires_at)
 
+    def renew_preparing_transport(self, job):
+        # Preparation carries only the Store's frozen pins. Forward the
+        # heartbeat to that original pool, without rebuilding an input envelope
+        # or selecting whichever route is currently enabled.
+        method = getattr(self._adapter(job['pins']), 'renew_preparing_transport', None)
+        if callable(method):
+            return method(job)
+
     def cancel(self, envelope):
         return self._adapter(envelope).cancel(envelope)
 

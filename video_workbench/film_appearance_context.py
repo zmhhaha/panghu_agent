@@ -2,7 +2,7 @@
 
 State labels and matching JSON hashes do not establish rendered appearance.
 This application helper supplies the original source and exit states through
-typed v3 field for explicit clocks or the legacy instruction field. It neither
+typed fields for explicit and recording clocks or the legacy instruction field. It neither
 edits Agent source nor grants an additional tool. The legacy path may compact
 its own generated guidance, preserving explicit user instructions. Oversized
 originals stop before paid admission; no source or state is truncated.
@@ -11,7 +11,8 @@ from copy import deepcopy
 
 from agent_service.contracts import canonical_bytes, digest
 from agent_service.profiles.video_animation_film_module_contract import (
-    INPUT_MAX_BYTES, EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA,
+    INPUT_MAX_BYTES, CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA,
+    STRUCTURED_RECORDING_CONTEXT_SCHEMA,
     module_metadata, require, validate_core_task,
 )
 
@@ -85,17 +86,35 @@ def attach_structured_predecessor_appearance(core_task, package=None):
 
     The reference is built from a real validated original package before the
     context changes. No source/state is encoded into or trimmed for instruction.
-    Legacy recording clocks retain the original v1/v2 paths and film bytes.
+    Legacy recording clocks use their separately tagged v4 path, without
+    converting their film bytes into an explicit visual clock.
     """
     core = validate_core_task(core_task)
     require(core['film_context']['schema'] == EXPLICIT_CONTEXT_SCHEMA,
         'film_appearance_structured_explicit_clock_required', 409)
+    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_CONTEXT_SCHEMA)
+
+
+def attach_structured_recording_predecessor_appearance(core_task, package=None):
+    """Move complete source into typed v4 while retaining the original film.
+
+    The recording-backed v1 film, audio versions, measured durations, beats,
+    alignment and film SHA are not converted or regenerated. Existing frozen
+    module packages therefore keep their exact original clock and identity.
+    """
+    core = validate_core_task(core_task)
+    require(core['film_context']['schema'] == CONTEXT_SCHEMA,
+        'film_appearance_structured_recording_clock_required', 409)
+    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_RECORDING_CONTEXT_SCHEMA)
+
+
+def _attach_structured_predecessor_appearance(core, package, schema):
     if core['film_context']['current_scene_index'] == 0:
         require(package is None, 'film_appearance_reference_predecessor_mismatch', 409)
         reference = None
     else:
         reference = predecessor_appearance_reference(core, package)
-    core['film_context'].update(schema=STRUCTURED_CONTEXT_SCHEMA, predecessor_appearance=reference)
+    core['film_context'].update(schema=schema, predecessor_appearance=reference)
     if reference is not None:
         original = core['scene']['instruction']
         core['scene']['instruction'] = original + ('\n\n' if original else '') + STRUCTURED_GUIDANCE

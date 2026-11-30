@@ -1,0 +1,24 @@
+{
+  "bundle_revision": "animation-film-module-v4",
+  "automatic_updates": false,
+  "upstream_content_vendored": false,
+  "license": "MIT",
+  "local_files": [
+    {
+      "path": "CONTRACT.md",
+      "sha256": "8fc559fae28e2523d3f72d3172e8237b2502dd98c6477d8620bf72ac32f36084"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "3c008d7b96c96dffe712c6c06b5fa410c6e34a705400078730007ceafdab10a5"
+    },
+    {
+      "path": "author-procedure/SKILL.md",
+      "sha256": "7c633e6108346c170bd466405342c19172d2ad678b0d6a4d7cb8baeb4d44aa13"
+    },
+    {
+      "path": "foundation/SKILL.md",
+      "sha256": "fc5645e0a04da07bd8eb9dac84ed67cf7f39dad20a45d3bb3fef5b35f15592fb"
+    }
+  ]
+}

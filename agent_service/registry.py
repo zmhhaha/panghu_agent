@@ -13,7 +13,7 @@ from typing import Literal, Mapping
 
 from pydantic import Field, field_validator, model_validator
 
-from .contracts import (ExecutionBindingPins, ProfilePolicy, ProfileRegistry,
+from .contracts import (MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, ExecutionBindingPins, ProfilePolicy, ProfileRegistry,
                         WireModel, digest, safe_relative_path)
 from .profiles import implementation
 from .learning_source_tools import SOURCE_ENVIRONMENTS, checked_environment_revision
@@ -92,8 +92,8 @@ class TaskContract(_Record):
     required_model_capabilities: tuple[Literal['text', 'tool_calls', 'vision'], ...] = Field(min_length=2, max_length=3)
     max_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     max_input_bytes: int | None = Field(default=None, ge=1, le=64 * 1024 * 1024)
-    max_input_total_bytes: int | None = Field(default=None, ge=1, le=256 * 1024 * 1024)
-    max_input_files: int | None = Field(default=None, ge=1, le=2048)
+    max_input_total_bytes: int | None = Field(default=None, ge=1, le=MAX_INPUT_TOTAL_BYTES)
+    max_input_files: int | None = Field(default=None, ge=1, le=MAX_INPUT_FILES)
     max_artifact_bytes: int | None = Field(default=None, ge=1, le=256 * 1024 * 1024)
     max_artifact_file_bytes: int | None = Field(default=None, ge=1, le=64 * 1024 * 1024)
     max_artifact_files: int | None = Field(default=None, ge=1, le=2048)
@@ -211,10 +211,11 @@ class ToolEnvironment(_Record):
         elif 'read_compilation_input' in self.tools:
             from .compilation_input_tools import (COMPILATION_INPUT_ENVIRONMENT_NAME,
                 COMPILATION_EVIDENCE_ENVIRONMENT_NAME, COMPILATION_CHECKED_ENVIRONMENT_NAME,
-                COMPILATION_CAPACITY_ENVIRONMENT_NAME,
+                COMPILATION_CAPACITY_ENVIRONMENT_NAME, COMPILATION_LARGE_ENVIRONMENT_NAME,
                 compilation_input_environment_revision, compilation_tools)
             if (self.name not in {COMPILATION_INPUT_ENVIRONMENT_NAME, COMPILATION_EVIDENCE_ENVIRONMENT_NAME,
-                                 COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CAPACITY_ENVIRONMENT_NAME}
+                                 COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CAPACITY_ENVIRONMENT_NAME,
+                                 COMPILATION_LARGE_ENVIRONMENT_NAME}
                     or set(self.tools) != compilation_tools(self.name)
                     or self.revision != compilation_input_environment_revision(self.model_dump(mode='json'))):
                 raise ValueError('Compilation reader requires its fixed extension identity and tool scope')

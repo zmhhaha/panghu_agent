@@ -10,7 +10,13 @@
 
 Worker 的执行上下文包含受保护 `inputs/` 与 `base/` 子树。输入若已经以 `inputs/` 开头只保留一层；检查点原始文件名始终保留在 `base/<原artifact path>`。规范化后出现同名、大小写别名或文件/目录碰撞会拒绝，不覆盖文件。
 
-全局硬上限为单文件 64 MiB、总成果 256 MiB、文件数 2048；具体合同可以进一步收紧 `max_input_bytes`、`max_input_total_bytes`、`max_input_files`、`max_artifact_bytes`、`max_artifact_file_bytes`、`max_artifact_files`。输入和检查点共享输入总量/数量额度，检查点单文件按成果文件额度重放。额度、task/output schema 与完整 binding 一起钉入 Job，不随路由切换改变。
+输入全局硬上限为单文件 64 MiB、总量 664 MiB、65,536 个文件；其中 WikiSkill 大库合同允许 600 MiB 快照，额外预留最多 64 MiB 给 manifest。成果和 checkpoint 仍为总量 256 MiB、2,048 个文件，单文件 64 MiB。具体合同继续收紧 `max_input_bytes`、`max_input_total_bytes`、`max_input_files`、`max_artifact_bytes`、`max_artifact_file_bytes`、`max_artifact_files`，其他既有合同的实际额度不变。输入和检查点共享输入总量/数量额度，检查点单文件按成果文件额度重放。额度、task/output schema 与完整 binding 一起钉入 Job，不随路由切换改变。Job 引用元数据 JSON 可配置至 64 MiB，原有 API 默认值和已部署的显式小额度不自动放大。
+
+大输入合同使用同一已认证 Worker capsule 的逐文件 inbox，不把整个库转成 base64 或拼成一个 HTTP 请求。Store 只为 envelope 装载 `staged-input.v1` 描述符（input ID、name、sha256、size），并在每次传输单个文件前重查原 owner、attempt/fence、取消状态和租约。小输入合同保留原 inline wire、pins 和 request hash。
+
+可信 provider 先以 `PUT /v1/staged-inputs/{attempt_id}` 提交不可变描述符 manifest，再以 `PUT /v1/staged-inputs/{attempt_id}/{index}` 发送有界二进制文件；两者沿用 capsule 专用 Bearer token。宿主流式写入控制目录、校验实际长度和 SHA，精确重复幂等，冲突和不完整输入拒绝启动。每批有数量、字节和执行时间边界，轮询继续同一个 inbox。全部收齐后才能取得原有唯一 native-start claim；宿主再次逐文件校验并把文件直接移动至只读输入源，避免全库解码列表和第二份完整磁盘副本。大 manifest 只持久化一次，进度事件不重复写入全量元数据。
+
+Inbox 的上传完成不是执行成功或停止证明。部分上传、取消、租约到期、磁盘校验失败和宿主重启均不产生完成成果或零费用结论；已创建 capsule 仍走精确 Pod UID 的停止观察与清理流程。只有 native writer 已停止、只读源已卸载且成果已冻结后，才沿用原 stop/result receipt。
 
 文件只能是安全相对路径下的普通文件。禁止链接、硬链接、设备、FIFO、路径穿越、Windows 特殊名、大小写别名以及文件/目录冲突。真实只读 bind 挂载由可信宿主验证，chmod 不代替隔离。
 

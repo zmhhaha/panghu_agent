@@ -67,12 +67,14 @@ class _RenderCancellation:
 
 class FilmCreationWorkflow:
     def __init__(self, creation_store, gateway, skill_adapter, renderer, *, enabled=False, render_readiness=None,
-            resource_client=None):
+            resource_client=None, recorded_export_renderer=None, recorded_export_readiness=None):
         if type(enabled) is not bool:
             raise ValueError('An explicit film creation gate is required')
         self.creation, self.gateway, self.skill_adapter, self.renderer = creation_store, gateway, skill_adapter, renderer
         self.enabled, self.render_readiness = enabled, render_readiness
         self.resource_client = resource_client
+        self.recorded_export_renderer = recorded_export_renderer
+        self.recorded_export_readiness = recorded_export_readiness
         self.lock, self.render_lock, self.stopping = threading.Lock(), threading.Lock(), threading.Event()
         self.thread, self.render_thread = None, None
 
@@ -98,6 +100,18 @@ class FilmCreationWorkflow:
     def freeze_configuration(self, owner, project_id):
         self.creation.store.project(owner, project_id)
         return self.readiness()
+
+    def export_readiness(self):
+        """Independent execution gate; this continuation never probes an author."""
+        settings = self.creation.recorded_export
+        if (not self.enabled or settings is None or settings.enabled is not True
+                or self.recorded_export_renderer is None or not callable(self.recorded_export_readiness)):
+            raise ServiceError('film_recorded_export_not_configured', 503)
+        settings.validate_author_configuration(self.creation.configuration)
+        ready = self.recorded_export_readiness()
+        if not (type(ready) is dict and ready.get('available') is True):
+            raise ServiceError('film_recorded_export_not_admitted', 503)
+        return dict(available=True, configuration_sha256=settings.configuration['sha256'])
 
     def module_reuse_material(self, db, owner, version_id):
         """Forward read-only prefix custody using the caller's transaction."""
@@ -137,7 +151,10 @@ class FilmCreationWorkflow:
         except ServiceError as exc:
             if exc.status != 404:
                 raise
-            self.readiness()
+            if 'execution_mode' in request:
+                self.export_readiness()
+            else:
+                self.readiness()
         return self.creation.start_render(owner, project_id, request, idem)
 
     def start(self):
@@ -196,6 +213,17 @@ class FilmCreationWorkflow:
             self.creation.update_operation(op['kind'], op['id'], error='film_creation_reconciliation_failed')
 
     def _new_admission(self, op):
+        if 'execution_mode' in op.get('request', {}):
+            from .production_export_retry import validate_child_request
+            if op['kind'] != 'render':
+                raise ServiceError('film_recorded_export_authoring_forbidden', 409)
+            with self.creation.store.transaction() as db:
+                settings = validate_child_request(self.creation, db, op['owner'], op['project_id'],
+                    op['request'], op['request_key'])
+            if op['configuration'] != settings.configuration or op['configuration_sha256'] != settings.configuration['sha256']:
+                raise ServiceError('film_recorded_export_configuration_changed', 409)
+            self.export_readiness()
+            return
         if op['configuration_sha256'] != self.creation.configuration_sha256:
             raise ServiceError('film_creation_configuration_changed', 409)
         receipt = op.get('request', {}).get('source_runtime_admission_receipt')
@@ -380,14 +408,15 @@ class FilmCreationWorkflow:
             op = self.creation.claim_submission('render', op['id'])
             if op is None:
                 return
-        if self.renderer is None:
+        renderer = self.recorded_export_renderer if 'execution_mode' in op.get('request', {}) else self.renderer
+        if renderer is None:
             raise ServiceError('film_renderer_unavailable', 503)
         snapshot = self.creation.render_snapshot(op['id'])
         configuration = op['configuration']
         cancel = _RenderCancellation(self.creation, op['id'], self.stopping)
         with tempfile.TemporaryDirectory(prefix='film-render-', dir=Path(self.creation.store.path).parent) as directory:
             try:
-                result = self.renderer.render(snapshot, directory,
+                result = renderer.render(snapshot, directory,
                     expected_snapshot_sha256=op['snapshot_sha256'], runtime_fingerprint=configuration['runtime_fingerprint'],
                     trusted_host_sha256=configuration['trusted_host_sha256'], image=configuration['image'],
                     operation_id=op['id'], owner=op['owner'], cancel_event=cancel)

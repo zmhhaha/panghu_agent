@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping
 from uuid import UUID, uuid4
 
 from .animation_skills_contract import (
@@ -34,6 +35,10 @@ CAPACITY_SNAPSHOT_MAX_BYTES = 63 * 1024 * 1024
 CAPACITY_INPUT_TOTAL_MAX_BYTES = 64 * 1024 * 1024
 OUTPUT_MAX_BYTES = 16 * 1024 * 1024
 MAX_RECORDS = 2047
+LARGE_SNAPSHOT_MAX_BYTES = 600 * 1024 * 1024
+LARGE_INPUT_MAX_BYTES = 64 * 1024 * 1024
+LARGE_INPUT_TOTAL_MAX_BYTES = LARGE_SNAPSHOT_MAX_BYTES + LARGE_INPUT_MAX_BYTES
+LARGE_MAX_RECORDS = 65535
 EVIDENCE_SCOPE = 'frozen_records_only_no_new_media_validation'
 COMPILATION_LIMITATION = 'No new video, motion or audio validation was performed by this compilation.'
 _SHA = re.compile(r'^[0-9a-f]{64}$')
@@ -45,8 +50,10 @@ def require(condition, code='animation_wikiskill_invalid', status=422):
 
 
 def compilation_limits(compilation_revision='1'):
-    require(type(compilation_revision) is str and compilation_revision in {'1', '2', '3'},
+    require(type(compilation_revision) is str and compilation_revision in {'1', '2', '3', '4'},
         'animation_wikiskill_compilation_revision_invalid')
+    if compilation_revision == '4':
+        return LARGE_SNAPSHOT_MAX_BYTES, LARGE_INPUT_TOTAL_MAX_BYTES
     return (SNAPSHOT_MAX_BYTES, INPUT_TOTAL_MAX_BYTES) if compilation_revision == '1' else (
         CAPACITY_SNAPSHOT_MAX_BYTES, CAPACITY_INPUT_TOTAL_MAX_BYTES)
 
@@ -54,7 +61,49 @@ def compilation_limits(compilation_revision='1'):
 def compilation_native_max_seconds(compilation_revision='1'):
     """Only the explicit third compiler contract receives the hour budget."""
     compilation_limits(compilation_revision)
-    return 3600 if compilation_revision == '3' else 900
+    return 3600 if compilation_revision in {'3', '4'} else 900
+
+
+def compilation_record_limit(compilation_revision='1'):
+    compilation_limits(compilation_revision)
+    return LARGE_MAX_RECORDS if compilation_revision == '4' else MAX_RECORDS
+
+
+def compilation_manifest_limit(compilation_revision='1'):
+    compilation_limits(compilation_revision)
+    return LARGE_INPUT_MAX_BYTES if compilation_revision == '4' else INPUT_MAX_BYTES
+
+
+def stream_snapshot_digest(header, records):
+    """Hash canonical snapshot bytes with at most one record in memory.
+
+    ``records`` yields already canonical record bytes, in record_id order.
+    Return both hash and complete canonical snapshot byte count, excluding sha.
+    """
+    fields = {key: header[key] for key in ('schema', 'id', 'owner', 'captured_at')}
+    fields['records'] = None
+    measured = 0
+    hasher = hashlib.sha256()
+    def update(raw):
+        nonlocal measured
+        measured += len(raw)
+        hasher.update(raw)
+    update(b'{')
+    for index, key in enumerate(sorted(fields)):
+        if index:
+            update(b',')
+        update(_bytes(key) + b':')
+        if key != 'records':
+            update(_bytes(fields[key]))
+            continue
+        update(b'[')
+        for position, raw in enumerate(records):
+            if position:
+                update(b',')
+            update(raw)
+        update(b']')
+    update(b'}')
+    return hasher.hexdigest(), measured
 
 
 def text(value, maximum=400, *, empty=False):
@@ -113,7 +162,7 @@ def make_snapshot(owner, records, *, captured_at=None, snapshot_id=None, compila
     """
     snapshot_limit, _ = compilation_limits(compilation_revision)
     identity(owner)
-    require(type(records) is list and 1 <= len(records) <= MAX_RECORDS,
+    require(type(records) is list and 1 <= len(records) <= compilation_record_limit(compilation_revision),
             'animation_wikiskill_snapshot_record_limit', 413 if records else 422)
     frozen = []
     for source in records:
@@ -170,7 +219,7 @@ def validate_input(value, *, compilation_revision='1'):
     checksum(head['sha256'])
     text(value['note'], 4000, empty=True)
     rows = value['records']
-    require(type(rows) is list and 1 <= len(rows) <= MAX_RECORDS)
+    require(type(rows) is list and 1 <= len(rows) <= compilation_record_limit(compilation_revision))
     for index, row in enumerate(rows):
         require(type(row) is dict and set(row) ==
             {'record_id', 'kind', 'sha256', 'file_name', 'file_sha256', 'bytes'})
@@ -183,7 +232,7 @@ def validate_input(value, *, compilation_revision='1'):
     require(len({row['record_id'] for row in rows}) == len(rows)
         and rows == sorted(rows, key=lambda row: row['record_id']))
     raw = _bytes(value)
-    require(len(raw) <= INPUT_MAX_BYTES, 'animation_wikiskill_manifest_too_large', 413)
+    require(len(raw) <= compilation_manifest_limit(compilation_revision), 'animation_wikiskill_manifest_too_large', 413)
     require(len(raw) + sum(row['bytes'] for row in rows) <= input_total_limit,
             'animation_wikiskill_inputs_too_large', 413)
     return deepcopy(value)
@@ -203,9 +252,33 @@ def input_files(snapshot, document=None, *, compilation_revision='1'):
 
 def validate_input_files(document, files, *, compilation_revision='1'):
     document = validate_input(document, compilation_revision=compilation_revision)
-    require(type(files) is dict and set(files) == {INPUT_NAME} | {row['file_name'] for row in document['records']},
+    require(isinstance(files, Mapping) and set(files) == {INPUT_NAME} | {row['file_name'] for row in document['records']},
             'animation_wikiskill_unexpected_input')
     require(files[INPUT_NAME] == _bytes(document), 'animation_wikiskill_input_binding_mismatch', 409)
+    if compilation_revision == '4':
+        def verified_records():
+            for entry in document['records']:
+                raw = files[entry['file_name']]
+                require(type(raw) is bytes and len(raw) == entry['bytes']
+                    and hashlib.sha256(raw).hexdigest() == entry['file_sha256'],
+                    'animation_wikiskill_input_binding_mismatch', 409)
+                try:
+                    record = json.loads(raw)
+                except (ValueError, TypeError, UnicodeError, RecursionError):
+                    raise ServiceError('animation_wikiskill_json_invalid', 422) from None
+                record = _record(record)
+                require(raw == _bytes(record) and all(record[key] == entry[key]
+                    for key in ('record_id', 'kind', 'sha256')),
+                    'animation_wikiskill_input_binding_mismatch', 409)
+                yield raw
+        checksum_value, counted = stream_snapshot_digest(document['snapshot'], verified_records())
+        require(checksum_value == document['snapshot']['sha256'],
+                'animation_wikiskill_snapshot_changed', 409)
+        counted += len(_bytes({'sha256': checksum_value})) - 1
+        require(counted <= LARGE_SNAPSHOT_MAX_BYTES,
+                'animation_wikiskill_snapshot_too_large', 413)
+        return dict(snapshot=deepcopy(document['snapshot']), verified_records=len(document['records']),
+                    canonical_bytes=counted, scope='streamed_input_integrity')
     records = []
     for entry in document['records']:
         raw = files[entry['file_name']]
@@ -350,7 +423,7 @@ def validate_release(value):
             require(key not in seen, 'animation_wikiskill_hierarchy_cycle')
             seen.add(key)
             key = parents[key]
-    require(type(value['exclusions']) is list and len(value['exclusions']) <= MAX_RECORDS)
+    require(type(value['exclusions']) is list and len(value['exclusions']) <= LARGE_MAX_RECORDS)
     excluded = set()
     for row in value['exclusions']:
         require(type(row) is dict and set(row) == {'record_id', 'reason'})

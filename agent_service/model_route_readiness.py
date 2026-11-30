@@ -12,6 +12,17 @@ READINESS_URL = 'http://llm-service.llm.svc.cluster.local/health/ready'
 MAX_READINESS_BYTES = 1024 * 1024
 CONTRACT = 'video.picture-review-v2-model-route.v1'
 PROFILE = 'video.picture-learning-review.v2'
+WIKISKILL_CONTRACT = 'video.animation-wikiskill-incremental-model-route.v1'
+WIKISKILL_PROFILE = 'video.animation-wikiskill-compile.v4'
+
+
+def candidate_route_contract(config):
+    """Only these explicitly versioned administrative candidates use this gate."""
+    if config.profile.name == PROFILE:
+        return CONTRACT
+    if config.profile.name == WIKISKILL_PROFILE and config.profile.revision == '4':
+        return WIKISKILL_CONTRACT
+    raise ServiceError('candidate_model_route_contract_mismatch', 422)
 
 
 def picture_review_expectation(revision):
@@ -69,9 +80,9 @@ def check_fresh_model_route(expectation, *, reader=None, clock=time.time):
 
 def candidate_model_route(config, contract, revision, *, reader=None):
     """Validate this explicit new contract before UID/job/grant side effects."""
-    if contract != CONTRACT or config.profile.name != PROFILE or config.model.model != 'llm-trusted':
+    if contract != candidate_route_contract(config) or config.model.model != 'llm-trusted':
         raise ServiceError('candidate_model_route_contract_mismatch', 422)
     expectation = picture_review_expectation(revision)
     evidence = check_fresh_model_route(expectation, reader=reader)
-    return dict(evidence, contract=CONTRACT,
+    return dict(evidence, contract=contract,
         host_config_sha256=digest(config.model_dump(mode='json')))

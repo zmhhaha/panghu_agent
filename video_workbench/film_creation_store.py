@@ -49,14 +49,14 @@ class FilmCreationStore:
     def __init__(self, store, *, runtime_capabilities=None, runtime_fingerprint=None, host_files=None,
             trusted_host_sha256=None, image=None, assets=None, enabled=False, resource_authoring=None,
             source_runtime_admission=None, source_runtime_admission_file=None,
-            execution_admission_sha256=None, _mode='configured'):
+            execution_admission_sha256=None, recorded_export=None, _mode='configured'):
         require(type(enabled) is bool)
-        self.store, self.enabled = store, enabled
+        self.store, self.enabled, self.recorded_export = store, enabled, recorded_export
         require(_mode in {'configured', 'recovery'}, 'film_creation_configuration_invalid')
         if _mode == 'recovery':
             require(not enabled and all(value is None for value in (runtime_capabilities,
                 runtime_fingerprint, host_files, trusted_host_sha256, image, assets,
-                source_runtime_admission, source_runtime_admission_file, execution_admission_sha256)),
+                source_runtime_admission, source_runtime_admission_file, execution_admission_sha256, recorded_export)),
                 'film_creation_configuration_invalid')
             self.runtime_capabilities = self.runtime = self.hosts = self.image = None
             self.host_files = self.assets = self.configuration = None
@@ -91,10 +91,18 @@ class FilmCreationStore:
             self.configuration['source_runtime_admission'] = validate_policy(source_runtime_admission)
         self.configuration['sha256'] = digest(self.configuration)
         if source_runtime_admission is not None:
-            from .film_source_runtime_admission import validate_target_configuration
-            validate_target_configuration(source_runtime_admission, self.configuration,
+            from .film_source_runtime_admission import exact, load_policy_file, validate_loaded_authority
+            self.source_runtime_authority = validate_loaded_authority(source_runtime_admission, self.configuration,
                 execution_admission_sha256=execution_admission_sha256)
-            self.source_runtime_policy()
+            if source_runtime_admission_file is not None:
+                require(exact(load_policy_file(source_runtime_admission_file), source_runtime_admission),
+                    'film_source_runtime_policy_changed', 409)
+            # A historical mount is retained and verified at its frozen target;
+            # source_runtime_policy() still rejects reuse under the new target.
+            if self.source_runtime_authority['current_target_authorized']:
+                self.source_runtime_policy()
+        if recorded_export is not None:
+            recorded_export.validate_author_configuration(self.configuration)
         self._init_schema()
 
     @classmethod
@@ -738,13 +746,9 @@ class FilmCreationStore:
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package)
-            elif predecessor_package is not None:
-                from .film_appearance_context import attach_predecessor_appearance
-                from .formal_drawing_libraries import compact_module_runtime_guidance
-                core = attach_predecessor_appearance(core, predecessor_package,
-                    user_instruction=instruction,
-                    compact_generated_guidance=compact_module_runtime_guidance(caps)
-                        if not prepared and base_reference is None else None)
+            else:
+                from .film_appearance_context import attach_structured_recording_predecessor_appearance
+                core = attach_structured_recording_predecessor_appearance(core, predecessor_package)
             if base_reference is not None:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
@@ -807,12 +811,17 @@ class FilmCreationStore:
     def start_render(self, owner, project_id, request, idem):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
             'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'},
-            optional={'source_runtime_admission_receipt'})
+            optional={'source_runtime_admission_receipt', 'execution_mode'})
         fingerprint = digest(dict(project_id=project_id, request=request))
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'render', fingerprint):
                 return replay
-            self._configured(request)
+            recorded = None
+            if 'execution_mode' in request:
+                from .production_export_retry import validate_child_request
+                recorded = validate_child_request(self, db, owner, project_id, request, idem)
+            else:
+                self._configured(request)
             project, film = self._film(db, owner, project_id, request)
             ids = request['module_version_ids']
             require(type(ids) is list and len(ids) == len(film['scenes'])
@@ -826,8 +835,9 @@ class FilmCreationStore:
                 packages.append(package)
                 source_operations.append(version['operation_id'])
             source_receipt = request.get('source_runtime_admission_receipt')
-            source_policy = self.source_runtime_policy() if source_receipt is not None else None
-            if source_receipt is not None:
+            source_policy = (recorded.policy if recorded is not None else
+                self.source_runtime_policy() if source_receipt is not None else None)
+            if source_receipt is not None and recorded is None:
                 from .film_source_runtime_admission import exact, validate_receipt
                 require(source_policy is not None, 'film_source_runtime_admission_required', 409)
                 validate_receipt(source_policy, source_receipt, target_run_id=request['production_run_id'],
@@ -838,14 +848,21 @@ class FilmCreationStore:
                     self.authorize_source_runtime_reuse(db, owner, json.loads(source[0]), request['production_run_id'],
                         require_target_run=True)),
                     'film_source_runtime_receipt_mismatch', 409)
+            configuration = self.configuration if recorded is None else recorded.configuration
+            runtime = self.runtime if recorded is None else recorded.runtime_fingerprint
+            caps = self.runtime_capabilities if recorded is None else recorded.runtime_capabilities
+            hosts = self.hosts if recorded is None else recorded.trusted_host_sha256
+            host_files = self.host_files if recorded is None else recorded.host_files
+            image = self.image if recorded is None else recorded.image
             assembled = assemble_film_production(packages=packages, film=film, film_sha256=request['film_sha256'],
-                recordings=self._recordings(db, project, film), assets=self._assets_for_operations(db, owner, source_operations), runtime_fingerprint=self.runtime,
-                runtime_identity=self.runtime_capabilities['runtime_identity'], module_targets=request['module_targets'],
-                host_files=self.host_files, trusted_host_sha256=self.hosts, image=self.image,
+                recordings=self._recordings(db, project, film), assets=self._assets_for_operations(db, owner, source_operations), runtime_fingerprint=runtime,
+                runtime_identity=caps['runtime_identity'], module_targets=request['module_targets'],
+                host_files=host_files, trusted_host_sha256=hosts, image=image,
                 project_revision=request['expected_revision'], production_run_id=request['production_run_id'],
                 timeout_seconds=request['timeout_seconds'], source_runtime_admission=source_policy,
                 source_runtime_admission_receipt=source_receipt,
-                target_configuration_sha256=self.configuration_sha256 if source_receipt is not None else None)
+                target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
+                execution_mode=request.get('execution_mode'))
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()
@@ -855,7 +872,7 @@ class FilmCreationStore:
                 created_at=now, finished_at=None, deadline_at=now + request['timeout_seconds'],
                 duration_seconds=film['total_seconds'], film_sha256=request['film_sha256'],
                 snapshot_sha256=snapshot['sha256'], assembly_manifest=assembled['manifest'],
-                configuration_sha256=self.configuration_sha256, configuration=deepcopy(self.configuration),
+                configuration_sha256=configuration['sha256'], configuration=deepcopy(configuration),
                 submit_attempted=False, cancel_requested=False, stop_proven=False, result=None)
             db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?,?,?,?,NULL)',
                 (op['id'], owner, project_id, idem, fingerprint, packed(op), packed(snapshot)))

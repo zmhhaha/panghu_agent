@@ -531,12 +531,19 @@ class ScopedWorkerHost(WorkerHost):
         return value
 
     def start(self, envelope):
+        self._check_staging_scope(envelope)
+        return super().start(envelope)
+
+    def _check_staging_scope(self, envelope):
         if (envelope.attempt_id != self.scope.attempt_id
                 or envelope.request_sha256 != self.scope.request_sha256):
             raise ServiceError('execution_scope_mismatch', 409)
         if self._state is None and (self.proxy_expires_at is None or envelope.deadline_at > self.proxy_expires_at):
             raise ServiceError('model_proxy_grant_invalid', 503)
-        return super().start(envelope)
+
+    def begin_staging(self, envelope):
+        self._check_staging_scope(envelope)
+        return super().begin_staging(envelope)
 
     def close(self):
         try:

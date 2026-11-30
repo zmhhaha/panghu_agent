@@ -31,7 +31,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         runtime_fingerprint, runtime_identity, module_targets, host_files,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
-        target_configuration_sha256=None):
+        target_configuration_sha256=None, execution_mode=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -56,8 +56,13 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
                 for name, raw in host_files.items()), 'film_production_host_binding_mismatch', 409)
     author_identity = identity
     bridge = source_runtime_admission_receipt is not None or source_runtime_admission is not None
+    recorded_bridge = execution_mode is not None
+    _require(not recorded_bridge or bridge, 'film_recorded_export_admission_required', 409)
     if bridge:
-        from .film_source_runtime_admission import exact, validate_policy, validate_receipt
+        if recorded_bridge:
+            from .film_source_runtime_admission_recorded import exact, validate_policy, validate_receipt
+        else:
+            from .film_source_runtime_admission import exact, validate_policy, validate_receipt
         policy = validate_policy(source_runtime_admission)
         validate_receipt(policy, source_runtime_admission_receipt,
             target_run_id=production_run_id, target_configuration_sha256=target_configuration_sha256,
@@ -65,8 +70,14 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         _require(exact(policy['target']['runtime_identity'], identity)
             and exact(policy['target']['runtime_fingerprint'], runtime)
             and exact(policy['target']['trusted_host_sha256'], trusted_host_sha256)
-            and policy['target']['image'] == image and recordings == [],
+            and policy['target']['image'] == image and (recorded_bridge or recordings == []),
             'film_production_runtime_binding_mismatch', 409)
+        if recorded_bridge:
+            from .film_source_runtime_admission_recorded import validate_recordings
+            _require(execution_mode == policy['capture_mode']
+                and type(timeout_seconds) is int and 1 <= timeout_seconds <= policy['budget']['max_timeout_seconds'],
+                'film_recorded_export_budget_invalid', 409)
+            validate_recordings(policy, recordings)
         author_identity = policy['source']['runtime_identity']
     _require(type(assets) is dict and len(assets) <= 128
         and all(type(name) is str and re.fullmatch(r'assets/[A-Za-z0-9_./-]+', name)
@@ -110,7 +121,10 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
             skill_tool_evidence_sha256=package['skill_tool_evidence_sha256']))
         frozen.append(package)
     if bridge:
-        from .film_source_runtime_admission import validate_packages
+        if recorded_bridge:
+            from .film_source_runtime_admission_recorded import validate_packages
+        else:
+            from .film_source_runtime_admission import validate_packages
         validate_packages(policy, source_runtime_admission_receipt, frozen, film=film,
             module_targets=module_targets, target_run_id=production_run_id,
             target_configuration_sha256=target_configuration_sha256)
@@ -120,8 +134,9 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         recordings=recordings, boundaries=boundaries,
         assets={name: assets[name] for name in used}, runtime_fingerprint=runtime)
     project_sha = _sha(project['manifest.json'])
+    capture = {} if execution_mode is None else dict(capture_mode=execution_mode)
     bundle = compile_film_browser_bundle(project, expected_project_manifest_sha256=project_sha,
-        width=dimensions[0], height=dimensions[1], host_files=host_files)
+        width=dimensions[0], height=dimensions[1], host_files=host_files, **capture)
     snapshot = freeze_film_execution_snapshot(bundle,
         expected_bundle_sha256=_sha(bundle['browser-manifest.json']), runtime_fingerprint=runtime,
         trusted_host_sha256=trusted_host_sha256, image=image, project_revision=project_revision,

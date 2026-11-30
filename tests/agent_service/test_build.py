@@ -57,11 +57,14 @@ def animation_profile_bundles():
         (wikiskill_v2.BUNDLE_ROOT, wikiskill_v2.BUNDLE_FILES, wikiskill_v2.verified_bundle),
         (wikiskill_v3.BUNDLE_ROOT, wikiskill_v3.BUNDLE_FILES, wikiskill_v3.verified_bundle),
         (wikiskill_v4.BUNDLE_ROOT, wikiskill_v4.BUNDLE_FILES, wikiskill_v4.verified_bundle),
+        (wikiskill_v4.large_bundle().BUNDLE_ROOT, wikiskill_v4.BUNDLE_FILES, wikiskill_v4.verified_large_bundle),
         (film_module.BUNDLE_ROOT, film_module.BUNDLE_FILES, film_module.verified_bundle),
         (film_module.BUNDLE_ROOT.parent / 'animation-film-module-v1', film_module.BUNDLE_FILES,
          lambda: film_module.verified_bundle('animation-film-module-v1')),
         (film_module.BUNDLE_ROOT.parent / 'animation-film-module-v2', film_module.BUNDLE_FILES,
          lambda: film_module.verified_bundle('animation-film-module-v2')),
+        (film_module.BUNDLE_ROOT.parent / 'animation-film-module-v3', film_module.BUNDLE_FILES,
+         lambda: film_module.verified_bundle('animation-film-module-v3')),
         (manim_recipe.BUNDLE_ROOT, manim_recipe.BUNDLE_FILES, manim_recipe.verified_bundle),
         (joint.BUNDLE_ROOT, joint.BUNDLE_FILES, joint.verified_bundle),
         (resource_plan.BUNDLE_ROOT, resource_plan.BUNDLE_FILES, resource_plan.verified_bundle),
@@ -534,7 +537,7 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
             'agent_service/resources/' + revision + '/' + name
             for revision in ('animation-film-module-v1', 'animation-film-module-v2',
-                             'animation-film-module-v3', 'animation-manim-recipe-v1')
+                             'animation-film-module-v3', 'animation-film-module-v4', 'animation-manim-recipe-v1')
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md',
                          'foundation/SKILL.md')} | {
             'agent_service/resources/animation-wikiskill-v1/' + name
@@ -542,7 +545,7 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             'agent_service/resources/animation-wikiskill-v2/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md')} | {
             'agent_service/resources/' + revision + '/' + name
-            for revision in ('animation-wikiskill-v3', 'animation-wikiskill-v4','animation-wikiskill-v4')
+                for revision in ('animation-wikiskill-v3', 'animation-wikiskill-v4','animation-wikiskill-incremental')
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md')} | {
             'agent_service/resources/animation-collaboration-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'collaboration-procedure/SKILL.md')} | {

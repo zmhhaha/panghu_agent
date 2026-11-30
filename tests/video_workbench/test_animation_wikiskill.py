@@ -314,12 +314,14 @@ def test_collection_has_separate_outer_window_and_cannot_publish_after_it(work, 
 def test_complete_release_switches_atomically_and_preserves_exact_source_snapshot(work):
     store, gateway, coordinator, _ = work
     job = start(work)
-    source = store.snapshot('publisher', job['snapshot_id'])
+    with store.snapshot('publisher', job['snapshot_id'], compilation_revision='4') as archived:
+        source = dict(archived.header, records=list(archived.iter_records()))
     done = finish(work, job)
     release = store.active('publisher')
     assert done['state'] == 'published' and len(gateway.submissions) == 1
     assert release['id'] == done['release_id'] and release['snapshot_sha256'] == source['sha256']
-    assert store.snapshot('publisher', job['snapshot_id']) == source
+    with store.snapshot('publisher', job['snapshot_id'], compilation_revision='4') as archived:
+        assert dict(archived.header, records=list(archived.iter_records())) == source
     assert release['evidence_scope'] == C.EVIDENCE_SCOPE
     assert store.active('another-publisher') is None
     for action in (lambda: store.get('another-publisher', job['id']),
@@ -334,7 +336,9 @@ def test_failed_compilation_keeps_previous_active_and_snapshot(work):
     finish(work, start(work))
     previous = store.active('publisher')
     gateway.invalid_result = True
-    job = start(work)
+    # Deliberately exercise a distinct historical full compilation; an
+    # identical new incremental request correctly has no model work to fail.
+    job = historical_start(work, '3')
     assert finish(work, job)['state'] == 'failed'
     assert store.active('publisher') == previous
     assert store.snapshot('publisher', job['snapshot_id'])['sha256'] == job['snapshot_sha256']
@@ -422,7 +426,9 @@ def test_recent_five_history_rollback_and_archived_frozen_artifacts(work):
     store, gateway, coordinator, _ = work
     releases = []
     for _ in range(6):
-        done = finish(work, start(work))
+        # History semantics include six real full compilations. New identical
+        # requests now reuse the existing release without creating a version.
+        done = finish(work, historical_start(work, '3'))
         releases.append(store.get_release('publisher', done['release_id']))
     assert [row['id'] for row in store.list_recent('publisher')] == [row['id'] for row in reversed(releases[1:])]
     with pytest.raises(ServiceError, match='not_found'):

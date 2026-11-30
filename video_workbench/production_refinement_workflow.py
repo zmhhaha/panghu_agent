@@ -47,6 +47,18 @@ class ProductionRefinementWorkflow:
                     or run.get('created_at', 0) < cutoff or registration.get('status') != 'registered'
                     or not registration.get('source')):
                 continue
+            # This separately authorized continuation permits missing modules
+            # and one export only. A completed recovery is not authorization
+            # for an automatic rewrite or another render of the valid prefix.
+            from .production_recording_reuse import recovery_receipt
+            from .production_export_retry import receipt as export_receipt
+            try:
+                if recovery_receipt(run) is not None or export_receipt(run) is not None:
+                    continue
+            except (ServiceError, KeyError, TypeError, ValueError):
+                # Invalid custody cannot silently become permission for new
+                # paid work. Other completed films keep their ordinary path.
+                continue
             owner, project_id, sequence_id = run['owner'], run['project_id'], registration['sequence_id']
             work = self.sequences.operations(owner, project_id, sequence_id)
             if any(row.get('kind') == 'automatic' or row['status'] not in TERMINAL for row in work):

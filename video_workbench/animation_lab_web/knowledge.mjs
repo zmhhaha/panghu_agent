@@ -413,11 +413,14 @@ export function mountKnowledgePage(document, controller) {
     const jobPanel = get('knowledge-job'); jobPanel.replaceChildren(); jobPanel.hidden = !state.job;
     if (state.job) {
       const job = state.job, heading = el('div', undefined, 'job-heading');
+      const unchanged = job.compilation_mode === 'unchanged' && job.no_model_request === true;
       const title = el('h2', '知识库发布任务'); title.id = 'knowledge-job-title';
-      heading.append(title, el('span', STATE_LABELS[job.state], 'job-state ' + job.state)); jobPanel.append(heading);
+      heading.append(title, el('span', unchanged ? '无需更新' : STATE_LABELS[job.state], 'job-state ' + job.state)); jobPanel.append(heading);
       jobPanel.append(el('p', job.state === 'failed' ? '当前线上版本继续可用。效果库与已发布知识不会因本次失败而清除。'
+        : unchanged ? '学习记录没有变化，继续使用当前线上版本；本次未调用模型。'
         : job.state === 'published' ? '整库产物已发布；正式制作可按当前线上版本查阅。'
-        : '正在从已冻结的效果库提炼 WikiSkill。浏览与刷新只读取进度，不会重跑样片或另建任务。', 'muted'));
+        : job.compilation_mode === 'incremental' ? '正在整理新增和变化的学习经验，完成后发布完整新版本。'
+        : '正在从已冻结的学习经验提炼 WikiSkill。浏览与刷新只读取进度，不会重跑样片或另建任务。', 'muted'));
       if (job.error) jobPanel.append(el('p', '任务记录：' + job.error.code, 'muted small'));
       jobPanel.append(el('p', '更新于 ' + timeLabel(job.updated_at), 'job-time'));
       if (!TERMINAL.has(job.state)) {

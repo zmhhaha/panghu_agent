@@ -25,6 +25,8 @@ RESULT_SCHEMA = 'video.animation-film-module-result.v1'
 CONTEXT_SCHEMA = 'video.hyperframes-film-author-context.v1'
 EXPLICIT_CONTEXT_SCHEMA = 'video.hyperframes-film-author-context.v2'
 STRUCTURED_CONTEXT_SCHEMA = 'video.hyperframes-film-author-context.v3'
+STRUCTURED_RECORDING_CONTEXT_SCHEMA = 'video.hyperframes-film-author-context.v4'
+STRUCTURED_CONTEXT_SCHEMAS = frozenset({STRUCTURED_CONTEXT_SCHEMA, STRUCTURED_RECORDING_CONTEXT_SCHEMA})
 APPEARANCE_REFERENCE_SCHEMA = 'video.film-predecessor-appearance-reference.v1'
 FILM_CLOCK_SCHEMA = 'video.hyperframes-film-clock.v1'
 MODULE_SCHEMA = 'video.hyperframes-composable-module.v1'
@@ -291,11 +293,11 @@ def validate_core_task(document):
     require(type(document) is dict and set(document) == CORE_FIELDS, 'film_module_core_invalid')
     scene, bounds, context = document['scene'], document['constraints'], document['film_context']
     context_fields = {'schema', 'film', 'film_sha256', 'current_scene_index', 'predecessor'}
-    structured = type(context) is dict and context.get('schema') == STRUCTURED_CONTEXT_SCHEMA
+    structured = type(context) is dict and context.get('schema') in STRUCTURED_CONTEXT_SCHEMAS
     if structured:
         context_fields.add('predecessor_appearance')
     require(type(context) is dict and set(context) == context_fields
-        and context['schema'] in {CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA},
+        and context['schema'] in {CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, *STRUCTURED_CONTEXT_SCHEMAS},
         'film_module_context_invalid')
     film = validate_author_film(context['film'], context['film_sha256'],
         explicit=context['schema'] in {EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA})
@@ -396,7 +398,7 @@ def validate_input(document):
         and catalog['allowed_engines'] == core['constraints']['allowed_engines'],
         'film_module_catalog_binding_mismatch', 409)
     _bounded_json(document, STRUCTURED_INPUT_MAX_BYTES
-        if core['film_context']['schema'] == STRUCTURED_CONTEXT_SCHEMA else INPUT_MAX_BYTES,
+        if core['film_context']['schema'] in STRUCTURED_CONTEXT_SCHEMAS else INPUT_MAX_BYTES,
         'film_module_input_too_large')
     return deepcopy(document)
 

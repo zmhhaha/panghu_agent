@@ -28,6 +28,7 @@
 | 目的 | 文档 | 阅读范围 |
 | --- | --- | --- |
 | 了解整体服务 | [当前架构与实施边界](current-architecture.md) | 效果库、知识库、正式制作、渲染与公共服务关系；已实现和未完成的区别 |
+| 继续失败的有声影片 | [有声制作恢复与原产物下载](narrated-production-recovery.md) | 同一 run 的严格预检和幂等续做；完整前镜结构化交接，保留配音、前缀镜头和旧 WikiSkill 绑定 |
 | 了解目标设计 | [Agent 效果库、视频工作台与 HyperFrames 统一设计](agent-creation-effect-library-plan.md) | 当前设计及历次检查点；不能将设计图中的全部节点当成已验收能力 |
 | 正式制作优化 | [raea 制作设计与 video-service 正式视频生产优化](raea-video-production-design-comparison.md) | 制作工作区、现有能力对照、首批三项和后续优化顺序 |
 | 对象空间、分层、网格与镜头公共核心 | [阶段 1 框架与可运行示例](scene-space-framework.md) | 版本化世界、绝对帧、计划修订、独立消费账本及几何预演；运行接入与像素验收另见阶段 2 |
@@ -43,6 +44,7 @@
 | 同一效果从零重做、知识加载与技术重试 | [设计与实施拆分](fresh-rebuild-and-skill-loading-design.md)、[实现验证](fresh-rebuild-validation-20261117.md) | 效果归属与创作继承分开；知识开关、冻结恢复及候选人工采用 |
 | 外部 Agent 使用效果库 | [结构化 JSON API](animation-lab-agent-api.md) | 请求、凭据边界、幂等、轮询、反馈及下载；无需模拟填写网页 |
 | 理解知识库 | [整库 WikiSkill 发布](animation-knowledge-workbench.md) | 手动快照、自动编译、同产物浏览、最近五版与正式批次冻结 |
+| 扩容与增量编译 | [600 MiB 与增量发布](wikiskill-incremental-capacity.md) | 磁盘归档、有效差异、未改原文复用、基线 CAS 与真实验证边界 |
 | 理解协作创作 | [通用协作与创作指导](general-creative-collaboration.md)、[视频职责协作](collaborative-effect-authoring.md) | 与绘制技术无关的调度核心，以及视频适配、预算、质量证据 |
 | 理解正式修订 | [制作序列与额度账本](production-sequence-ledger.md)、[明确问题输入](film-module-revision-input.md) | 自动一轮、用户最多追加两轮及后续有界需求；不限制开发者持续实验 |
 | 维护整片生产 | [HyperFrames 正式集成](hyperframes-film-production-integration.md)、[编排](hyperframes-production-run-orchestration.md) | 方案、资源、原生模块、全片工程和音频排程 |

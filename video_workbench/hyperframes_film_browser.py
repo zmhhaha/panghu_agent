@@ -6,6 +6,8 @@ import json
 
 from agent_service.contracts import ServiceError, canonical_bytes, safe_relative_path
 from .hyperframes_film_project import verify_film_project
+from .hyperframes_film_limits import (FRAME_FILES_MODE, LEGACY_MAX_FRAMES, PERSISTENT_LIFECYCLE,
+    STREAM_MODE, frozen_capture_mode)
 
 SCHEMA = 'video.hyperframes-film-browser-bundle.v1'
 HOST_NAMES = frozenset({'hyperframes_film.mjs', 'hyperframes_film_root.mjs',
@@ -23,7 +25,7 @@ def _sha(raw): return hashlib.sha256(raw).hexdigest()
 
 
 def compile_film_browser_bundle(project_files, *, expected_project_manifest_sha256,
-                                width, height, host_files):
+                                width, height, host_files, capture_mode=None):
     """Caller freezes the returned bundle SHA in its trusted execution input.
 
     Host bytes must come from the selected image-owned release, not Agent output.
@@ -47,8 +49,16 @@ def compile_film_browser_bundle(project_files, *, expected_project_manifest_sha2
         hyperframes_core_sha256=manifest['runtime_fingerprint']['hyperframes_core_sha256'],
         host_files_sha256={name: _sha(raw) for name, raw in sorted(host_files.items())},
         evidence_scope='verified_bundle_inputs_not_runtime_admission_or_render')
-    if manifest['clock']['frame_count'] > 1440:
-        root['capture_lifecycle'] = 'persistent-active-modules-v1'
+    # None reconstructs historical bytes. Only a trusted caller selecting an
+    # admitted new execution target may opt a short film into streaming.
+    if capture_mode is not None:
+        _require(type(capture_mode) is str and capture_mode in {FRAME_FILES_MODE, STREAM_MODE},
+            'hyperframes_film_browser_capture_mode_invalid')
+        root['capture_mode'] = capture_mode
+    if capture_mode == STREAM_MODE or capture_mode is None and manifest['clock']['frame_count'] > LEGACY_MAX_FRAMES:
+        root['capture_lifecycle'] = PERSISTENT_LIFECYCLE
+    _require(frozen_capture_mode(root, manifest['clock']['frame_count']) is not None,
+        'hyperframes_film_browser_capture_mode_invalid')
     resources['host/config.json'] = canonical_bytes(root)
     html = ('<!doctype html><html><head><meta charset="utf-8"><title>Film root</title></head>'
         '<body><main id="film-root"></main><script type="module" src="/host/hyperframes_film_root.mjs"></script></body></html>')
@@ -98,7 +108,8 @@ def verify_film_browser_bundle(files, *, expected_bundle_sha256):
         expected = compile_film_browser_bundle(
             {path[len('project/'):]: value for path, value in files.items() if path.startswith('project/')},
             expected_project_manifest_sha256=bundle['project_manifest_sha256'],width=root['width'],height=root['height'],
-            host_files={name: files['host/' + name] for name in HOST_NAMES})
+            host_files={name: files['host/' + name] for name in HOST_NAMES},
+            capture_mode=root.get('capture_mode'))
         _require(files == expected, 'hyperframes_film_browser_not_compiler_output')
         return json.loads(raw)
     except (KeyError, ValueError, TypeError, UnicodeError, RecursionError):

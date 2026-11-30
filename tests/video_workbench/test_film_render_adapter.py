@@ -7,7 +7,7 @@ import threading
 import httpx
 import pytest
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 from video_workbench.film_render_adapter import RemoteFilmRenderer
 from test_hyperframes_film_snapshot import snapshot_fixture
 
@@ -193,3 +193,39 @@ def test_cancel_does_not_finish_until_the_existing_remote_operation_is_terminal(
     with pytest.raises(ServiceError, match='media_render_cancelled'):
         render(renderer, snapshot, release, tmp_path, cancel_event=event)
     assert [request.method for request in peer.calls] == ['GET', 'POST', 'GET']
+
+
+def test_verified_explicit_short_stream_deadline_gets_matching_automatic_wait():
+    from test_hyperframes_film_capture_modes import short_bundle
+    from video_workbench.hyperframes_film_snapshot import freeze_film_execution_snapshot
+    from video_workbench.hyperframes_film_limits import STREAM_MODE
+    files, checksum, release = short_bundle(STREAM_MODE)
+    snapshot = freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
+        project_revision=1, production_run_id='short-stream-wait', timeout_seconds=3600, **release)
+    renderer = RemoteFilmRenderer('http://executor.invalid', TOKEN)
+    try:
+        assert renderer._wait_budget(snapshot) == 3750
+    finally:
+        renderer.client.close()
+
+
+def test_historical_short_automatic_wait_and_explicit_caller_wait_stay_unchanged():
+    snapshot, _, _ = snapshot_fixture()
+    automatic = RemoteFilmRenderer('http://executor.invalid', TOKEN)
+    bounded = RemoteFilmRenderer('http://executor.invalid', TOKEN, wait_seconds=30)
+    try:
+        assert automatic._wait_budget(snapshot) == 1800
+        snapshot['timeout_seconds'] = 3600
+        assert bounded._wait_budget(snapshot) == 30
+    finally:
+        automatic.client.close()
+        bounded.client.close()
+
+
+def test_a_rehashed_legacy_hour_budget_stops_before_any_execution_http_request(tmp_path):
+    renderer, peer, snapshot, release = client_fixture()
+    snapshot['timeout_seconds'] = 3600
+    snapshot['sha256'] = digest({key: value for key, value in snapshot.items() if key != 'sha256'})
+    with pytest.raises(ServiceError):
+        render(renderer, snapshot, release, tmp_path)
+    assert peer.calls == []

@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy.engine import make_url
 
 from .api import ApiSettings
-from .contracts import Principal, ProfileRegistry, ServiceError
+from .contracts import MAX_INPUT_METADATA_BYTES, Principal, ProfileRegistry, ServiceError
 from .transport import WorkerEndpoint
 from .catalog_limits import HISTORY_RECORD_LIMIT
 
@@ -196,7 +196,7 @@ class _KubernetesWorker(_Model):
 class _Api(_Model):
     host: str = Field(default='127.0.0.1', pattern=r'^[A-Za-z0-9_.:-]{1,253}$')
     port: int = Field(default=8080, ge=1, le=65535)
-    max_request_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, le=4 * 1024 * 1024)
+    max_request_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, le=MAX_INPUT_METADATA_BYTES)
     max_input_bytes: int = Field(default=64 * 1024 * 1024, ge=1, le=64 * 1024 * 1024)
 
 

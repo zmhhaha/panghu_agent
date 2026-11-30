@@ -156,6 +156,35 @@ def validate_target_configuration(policy, configuration, *, execution_admission_
     return policy
 
 
+def validate_loaded_authority(policy, configuration, *, execution_admission_sha256):
+    """Load a frozen execution authority without granting a new author target.
+
+    A mounted policy is still exact authority for its original configuration.
+    Updating the author bundle need not make unrelated creation fail at boot,
+    but it must not turn that old execution-only permission into a new one.
+    Actual source reuse continues to call validate_target_configuration.
+    """
+    from agent_service.profiles.video_animation_film_module import (
+        BUNDLE_MANIFEST_SHA256, BUNDLE_REVISION, HISTORICAL_BUNDLES,
+    )
+    policy=validate_policy(policy)
+    require(type(configuration) is dict and configuration.get('sha256')
+        ==digest({k:v for k,v in configuration.items() if k!='sha256'}))
+    original_bundle=policy['source']['configuration']['bundle_manifest_sha256']
+    historical={value[1] for key,value in HISTORICAL_BUNDLES.items() if key!=BUNDLE_REVISION}
+    frozen=deepcopy(configuration)
+    changed=frozen['bundle_manifest_sha256']!=original_bundle
+    if changed:
+        require(original_bundle in historical and frozen['bundle_manifest_sha256']==BUNDLE_MANIFEST_SHA256,
+                'film_source_runtime_target_configuration_mismatch')
+        frozen['bundle_manifest_sha256']=original_bundle
+        frozen['sha256']=digest({k:v for k,v in frozen.items() if k!='sha256'})
+    validate_target_configuration(policy,frozen,execution_admission_sha256=execution_admission_sha256)
+    return dict(schema='video.film-loaded-source-authority.v1',policy_sha256=policy['sha256'],
+        current_target_authorized=not changed,current_configuration_sha256=configuration['sha256'],
+        frozen_target_configuration_sha256=frozen['sha256'])
+
+
 def load_policy_file(path):
     target = Path(path)
     require(target.is_absolute() and target.is_file() and not target.is_symlink()

@@ -1,10 +1,12 @@
 """Real >60s single encoding, synthetic frame/probe transport (no browser proof)."""
 from copy import deepcopy
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import wave
 
 import pytest
 
@@ -19,21 +21,32 @@ from test_hyperframes_film_export import png
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def long_bundle(durations=(30, 31), *, visual=False):
+def long_bundle(durations=(30, 31), *, visual=False, capture_mode=None, narrated=False):
     value = inputs()
     template = value['film']['scenes'][0]
-    rows, cursor = [], 0
+    rows, recordings, cursor = [], [], 0
     for index, duration in enumerate(durations):
         row = deepcopy(template)
         row.update(scene_id='long-scene-' + str(index), title='Long scene ' + str(index),
             narration='', audio_version_id=None, audio_sha256=None, audio_seconds=0,
             clock_source='silent', start_seconds=cursor, end_seconds=cursor + duration,
             leading_silence_seconds=0, trailing_silence_seconds=duration)
+        if narrated:
+            stream = io.BytesIO()
+            with wave.open(stream, 'wb') as audio:
+                audio.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+                audio.writeframes(bytes([index, 0]) * (duration * 24000))
+            raw = stream.getvalue()
+            row.update(narration='Original test voice ' + str(index), audio_version_id='test-voice-' + str(index),
+                audio_sha256=hashlib.sha256(raw).hexdigest(), audio_seconds=duration,
+                clock_source='recording', trailing_silence_seconds=0)
+            recordings.append(dict(scene_id=row['scene_id'], audio_version_id=row['audio_version_id'],
+                sha256=row['audio_sha256'], spoken_text=row['narration'], data=raw))
         cursor += duration
         rows.append(row)
     value['film'].update(schema=H.FILM_CLOCK_SCHEMA, scenes=rows, total_seconds=cursor)
     value['film_sha256'] = digest(value['film'])
-    value['recordings'] = []
+    value['recordings'] = recordings
     value['modules'] = [module('long_' + str(i), row['scene_id'], value['film_sha256'],
         engine='canvas', entry_state={'x': i}, exit_state={'x': i + 1}) for i, row in enumerate(rows)]
     if visual:
@@ -63,7 +76,7 @@ export async function dispose(){canvas?.remove();canvas=ctx=cache=null;}
     hosts={name:(ROOT/'video_workbench/motion_renderer'/name).read_bytes() for name in HOST_NAMES}
     files=compile_film_browser_bundle(project,
         expected_project_manifest_sha256=hashlib.sha256(project['manifest.json']).hexdigest(),
-        width=640,height=360,host_files=hosts)
+        width=640,height=360,host_files=hosts,capture_mode=capture_mode)
     release=dict(runtime_fingerprint=value['runtime_fingerprint'],trusted_host_sha256={name:S.sha(raw) for name,raw in hosts.items()},
         image='registry.internal/video-motion-renderer:latest@'+value['runtime_fingerprint']['image_digest'])
     return files,S.sha(files['browser-manifest.json']),release
@@ -120,6 +133,8 @@ def synthetic_stream_capture(monkeypatch, *, mutate=None):
                 core_sha256=bundle['root_config']['hyperframes_core_sha256'],observations=observations,
                 lifecycle_mode='persistent-active-modules-v1',errors=[],blocked=[],service_worker_accessor_disabled=True,
                 cleanup=dict(remaining_iframes=0,pending_cleanup_modules=0)))
+        if 'capture_mode' in bundle['root_config']:
+            result['capture_mode'] = bundle['root_config']['capture_mode']
         if mutate:mutate(result)
         return canonical_bytes(result)
     monkeypatch.setattr(E,'_run',run)

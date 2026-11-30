@@ -31,11 +31,8 @@ class WikiSkillCoordinator:
             if prior['request_sha256'] != digest(request):
                 raise ServiceError('animation_wikiskill_request_conflict', 409)
             return prior
-        revision = '3'
-        snapshot = make_snapshot(owner, self.capture(owner), captured_at=self.clock(),
-                                 compilation_revision=revision)
-        document = build_input(snapshot, note=request['note'], compilation_revision=revision)
-        return self.store.create(owner, request, snapshot, document, compilation_revision=revision)
+        from .wikiskill_publication import prepare_publication
+        return prepare_publication(self.store, self.capture, owner, request, self.clock)
 
     def _gateway_for_revision(self, revision):
         factory = getattr(self.gateway, 'for_revision', None)
@@ -103,8 +100,13 @@ class WikiSkillCoordinator:
                     return self.store.get(owner, job_id)
                 gateway.preflight(submission_deadline)
                 self.store.change(owner, job_id, token, state='uploading', error=None)
-                snapshot = self.store.snapshot(owner, operation['snapshot_id'], compilation_revision=revision)
-                refs = gateway.upload(document, input_files(snapshot, document, compilation_revision=revision))
+                snapshot = self.store.snapshot(owner,
+                    operation.get('compilation_snapshot_id', operation['snapshot_id']), compilation_revision=revision)
+                if revision == '4':
+                    with snapshot:
+                        refs = gateway.upload(document, snapshot.input_files(document))
+                else:
+                    refs = gateway.upload(document, input_files(snapshot, document, compilation_revision=revision))
                 self.store.change(owner, job_id, token, state='prepared', input_refs=refs, error=None)
                 return self.store.get(owner, job_id)
             if state == 'prepared':

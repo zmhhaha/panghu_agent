@@ -48,7 +48,8 @@ def _child(db, run, intent, *, policy=None):
     _require(row is not None, 'production_run_module_reuse_child_missing')
     child = json.loads(row[0])
     configuration = child.get('configuration')
-    configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
+    from .production_recording_reuse import child_configuration
+    configuration_sha256 = child_configuration(run, 'module', intent['index'])
     if 'source_runtime_admission_receipt' in run:
         from .film_source_runtime_admission import expected_child_configuration
         configuration_sha256 = expected_child_configuration(run, 'module', intent['index'], policy=policy)

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import stat
 
 from .artifacts import relative_path, unique_paths
-from .contracts import InlineFile, ServiceError, digest
+from .contracts import InlineFile, StagedInputFile, ServiceError, digest
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ class ExecutionContext:
 
 
 def stage_inputs(parent, attempt_id, files, *, max_bytes, max_files,
-                 max_file_bytes=None, require_root=True, subtree=None):
+                 max_file_bytes=None, require_root=True, subtree=None, source_root=None):
     """Create fresh protected sources; chmod is not a read-only mount claim."""
     import uuid
     if str(uuid.UUID(attempt_id)) != attempt_id:
@@ -73,17 +74,13 @@ def stage_inputs(parent, attempt_id, files, *, max_bytes, max_files,
     if type(files) not in (tuple, list) or len(files) > max_files:
         raise ServiceError('input_size_limit', 413)
     max_file_bytes = max_bytes if max_file_bytes is None else max_file_bytes
-    unique_paths(file.name for file in files if isinstance(file, InlineFile))
+    unique_paths(file.name for file in files if isinstance(file, (InlineFile, StagedInputFile)))
     if subtree not in (None, 'inputs', 'base'):
         raise ServiceError('invalid_input_staging', 422)
-    decoded, total = [], 0
+    names = []
     for file in files:
-        if not isinstance(file, InlineFile):
+        if not isinstance(file, (InlineFile, StagedInputFile)):
             raise ServiceError('invalid_inputs', 422)
-        content = file.content(limit=max_file_bytes)
-        total += len(content)
-        if total > max_bytes:
-            raise ServiceError('input_size_limit', 413)
         name = file.name
         # The protected root exposes exactly one reviewed mount subtree. Input
         # references may already carry the business-facing inputs/ prefix;
@@ -92,8 +89,8 @@ def stage_inputs(parent, attempt_id, files, *, max_bytes, max_files,
             name = name[len('inputs/'):]
         if subtree:
             name = subtree + '/' + name
-        decoded.append((name, file.sha256, content))
-    unique_paths(name for name, _, _ in decoded)
+        names.append(name)
+    unique_paths(names)
     parent = Path(parent).absolute()
     for part in (*reversed(parent.parents), parent):
         if part.exists():
@@ -107,21 +104,58 @@ def stage_inputs(parent, attempt_id, files, *, max_bytes, max_files,
         raise ServiceError('unsafe_input_staging', 503)
     root = parent / attempt_id
     root.mkdir(mode=0o700)
-    staged = StagedInputs(root, tuple((name, checksum, len(data)) for name, checksum, data in decoded), owner)
+    staged = StagedInputs(root, (), owner)
+    total, manifest = 0, []
     try:
-        for name, checksum, data in decoded:
+        for name, file in zip(names, files):
             relative_path(name)
             target = root.joinpath(*name.split('/'))
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o400)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
+            if isinstance(file, StagedInputFile):
+                # Inbox paths are host-derived UUIDs, never caller host paths.
+                if source_root is None:
+                    raise ServiceError('staged_input_missing', 409)
+                source = Path(source_root) / file.input_id
+                for part in (Path(source_root), source):
+                    info = part.lstat()
+                    if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
+                            or os.name == 'posix' and info.st_uid != owner):
+                        raise ServiceError('unsafe_input_staging', 503)
+                source_fd = os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                checksum, size = hashlib.sha256(), 0
+                with os.fdopen(source_fd, 'rb') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ServiceError('unsafe_input_staging', 503)
+                    while chunk := stream.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > max_file_bytes or total + size > max_bytes:
+                            raise ServiceError('input_size_limit', 413)
+                        checksum.update(chunk)
+                if size != file.size or checksum.hexdigest() != file.sha256:
+                    raise ServiceError('file_integrity_invalid', 422)
+                # Both inbox and protected native sources live in control_dir.
+                # Move validated files rather than retaining a second full copy.
+                os.replace(source, target)
+            else:
+                # Decode, validate and write one bounded file at a time. Never
+                # accumulate all decoded input bytes in a temporary list.
+                data = file.content(limit=max_file_bytes)
+                size = len(data)
+                if total + size > max_bytes:
+                    raise ServiceError('input_size_limit', 413)
+                descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o400)
+                with os.fdopen(descriptor, 'wb') as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                del data
+            total += size
+            manifest.append((name, file.sha256, size))
             target.chmod(0o444)
         for directory, dirs, _ in os.walk(root, topdown=False):
             Path(directory).chmod(0o555)
-        return staged
+        return StagedInputs(root, tuple(manifest), owner)
     except BaseException:
         staged.cleanup()
         raise

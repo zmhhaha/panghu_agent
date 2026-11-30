@@ -18,6 +18,7 @@ from agent_service.compilation_input_tools import (COMPILATION_INPUT_ENVIRONMENT
     COMPILATION_EVIDENCE_ENVIRONMENT_NAME, COMPILATION_EVIDENCE_EXTENSION_SHA256,
     COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CHECKED_FILES,
     COMPILATION_CAPACITY_ENVIRONMENT_NAME, COMPILATION_CAPACITY_FILES, COMPILATION_CAPACITY_TOOLS_SHA256,
+    COMPILATION_LARGE_ENVIRONMENT_NAME, COMPILATION_LARGE_FILES, COMPILATION_LARGE_TOOLS_SHA256,
     COMPILATION_INPUT_EXTENSION_SHA256, compilation_input_environment_revision)
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_creation_acceptance import (
@@ -63,16 +64,18 @@ def sha(raw):
 
 def _bundle(package, registry, binding, policy):
     require(binding.profile in PROFILES and (binding.profile_revision == '1'
-        or binding.profile == PROFILES[4] and binding.profile_revision in {'2', '3'})
+        or binding.profile == PROFILES[4] and binding.profile_revision in {'2', '3', '4'})
         and policy.revision == binding.profile_revision, 'wikiskill_admission_profile_not_allowed')
     module, handler = profile_module(binding.profile), implementation(binding.profile, binding.profile_revision)
+    if binding.profile == PROFILES[4] and binding.profile_revision == '4':
+        module = module.large_bundle()
     contract = registry.contract(binding.profile, binding.profile_revision)
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     tools = set(handler.required_tools)
     require(contract.task_schema == handler.task_schema and contract.output_schema == handler.output_schema
         and all(getattr(contract, key) == value for key, value in handler.limits.as_dict().items())
-        and (binding.profile != PROFILES[4] or binding.profile_revision != '3'
+        and (binding.profile != PROFILES[4] or binding.profile_revision not in {'3', '4'}
             or contract.max_timeout_seconds == handler.max_timeout_seconds == 3600)
         and set(environment.capabilities) == {handler.output_schema},
         'wikiskill_admission_contract_mismatch')
@@ -87,13 +90,16 @@ def _bundle(package, registry, binding, policy):
             'wikiskill_admission_tools_mismatch')
     elif binding.profile == PROFILES[4]:
         capacity = binding.profile_revision in {'2', '3'}
-        require(environment.name == (COMPILATION_CAPACITY_ENVIRONMENT_NAME if capacity else COMPILATION_CHECKED_ENVIRONMENT_NAME)
+        large = binding.profile_revision == '4'
+        files = COMPILATION_LARGE_FILES if large else COMPILATION_CAPACITY_FILES if capacity else COMPILATION_CHECKED_FILES
+        require(environment.name == (COMPILATION_LARGE_ENVIRONMENT_NAME if large else COMPILATION_CAPACITY_ENVIRONMENT_NAME if capacity else COMPILATION_CHECKED_ENVIRONMENT_NAME)
             and tools == {'read_compilation_input', 'write', 'check_compilation_output'}
             and (not capacity or bool(COMPILATION_CAPACITY_FILES)
                 and digest(COMPILATION_CAPACITY_FILES) == COMPILATION_CAPACITY_TOOLS_SHA256)
+            and (not large or bool(COMPILATION_LARGE_FILES) and digest(COMPILATION_LARGE_FILES) == COMPILATION_LARGE_TOOLS_SHA256)
             and environment.revision == compilation_input_environment_revision(environment.model_dump(mode='json'))
             and all(sha(_capture(package, name, 128 * 1024)) == checksum
-                    for name, checksum in (COMPILATION_CAPACITY_FILES if capacity else COMPILATION_CHECKED_FILES).items()),
+                    for name, checksum in files.items()),
             'wikiskill_admission_tools_mismatch')
     elif binding.profile in {PROFILES[2], PROFILES[3]}:
         survey = binding.profile == PROFILES[3]
@@ -137,17 +143,27 @@ def _bundle(package, registry, binding, policy):
 def _role_capture(root, envelope, result, raw):
     """Bind exact new-role inputs, stopped artifacts and host-owned tool evidence."""
     require(envelope.profile in PROFILES and (envelope.profile_revision == '1'
-        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3'}),
+        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4'}),
         'wikiskill_admission_profile_not_allowed')
     module, handler = profile_module(envelope.profile), implementation(envelope.profile, envelope.profile_revision)
-    inputs = {item.name: item.content() for item in envelope.inputs}
-    require(len(inputs) == len(envelope.inputs) and module.INPUT_NAME in inputs
-        and len(inputs) <= handler.limits.max_input_files
-        and sum(map(len, inputs.values())) <= handler.limits.max_input_total_bytes,
-        'wikiskill_admission_input_mismatch')
-    for name, value in inputs.items():
-        raw[name] = _capture(root, name, handler.limits.max_input_bytes)
-        require(raw[name] == value, 'wikiskill_admission_input_mismatch')
+    large = envelope.profile == PROFILES[4] and envelope.profile_revision == '4'
+    if large:
+        from agent_service.compilation_large_preflight import CompilationInputFiles
+        raw[module.INPUT_NAME] = _capture(root, module.INPUT_NAME, handler.limits.max_input_bytes)
+        document = module.validate_input(decode_video_json(raw[module.INPUT_NAME]), compilation_revision='4')
+        inputs = CompilationInputFiles(root, document, raw[module.INPUT_NAME])
+        require(len(envelope.inputs) == len(inputs) and {item.name: item.sha256 for item in envelope.inputs}
+            == {module.INPUT_NAME: sha(raw[module.INPUT_NAME])} | {row['file_name']: row['file_sha256'] for row in document['records']},
+            'wikiskill_admission_input_mismatch')
+    else:
+        inputs = {item.name: item.content() for item in envelope.inputs}
+        require(len(inputs) == len(envelope.inputs) and module.INPUT_NAME in inputs
+            and len(inputs) <= handler.limits.max_input_files
+            and sum(map(len, inputs.values())) <= handler.limits.max_input_total_bytes,
+            'wikiskill_admission_input_mismatch')
+        for name, value in inputs.items():
+            raw[name] = _capture(root, name, handler.limits.max_input_bytes)
+            require(raw[name] == value, 'wikiskill_admission_input_mismatch')
     if envelope.profile in COMPILER_PROFILES:
         document = module.validate_input(decode_video_json(raw[module.INPUT_NAME]),
             compilation_revision=envelope.profile_revision)
@@ -176,10 +192,14 @@ def _role_capture(root, envelope, result, raw):
         require(item.content() == raw[item.name], 'wikiskill_admission_artifact_mismatch')
     value = decode_video_json(raw[module.RESULT_NAME])
     if envelope.profile in COMPILER_PROFILES:
-        artifact = module.validate_result(value, digest(document), document,
-            compilation_revision=envelope.profile_revision)
-        facts = dict(compiled_package_count=len(artifact['packages']),
-            frozen_record_count=len(document['records']), evidence_scope=artifact['evidence_scope'],
+        if large:
+            from agent_service.compilation_large_preflight import validate_compilation_output
+            artifact = validate_compilation_output(value, document, inputs)
+        else:
+            artifact = module.validate_result(value, digest(document), document,
+                compilation_revision=envelope.profile_revision)
+        facts = dict(compiled_package_count=len(artifact['packages']) + len(artifact.get('retained_package_ids', [])),
+            frozen_record_count=len(document['records']), evidence_scope=artifact.get('evidence_scope', module.validate_input(document, compilation_revision=envelope.profile_revision)['evidence_scope']),
             new_media_validation_performed=False)
     else:
         evidence = validate_tool_evidence(decode_video_json(raw[EVIDENCE_NAME]), snapshot, packages,
@@ -211,7 +231,7 @@ def assess_candidate(candidate_dir, *, source_root=None):
     require(all(type(value) is dict for value in docs.values()))
     envelope, result = verify_parent({name:docs[name] for name in PARENT_FILES.values()})
     require(envelope.profile in PROFILES and (envelope.profile_revision == '1'
-        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3'}) and envelope.engine == 'pi'
+        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4'}) and envelope.engine == 'pi'
         and not envelope.checkpoint_inputs and envelope.checkpoint_ref is None,
         'wikiskill_admission_profile_not_allowed')
     profile, proof = envelope.profile, result.stop_receipt
@@ -316,6 +336,12 @@ def assess_candidate(candidate_dir, *, source_root=None):
         and len({row['body_sha256'] for row in calls}) == len(calls),
         'wikiskill_admission_model_calls_missing')
     trip = observation.get('model_round_trip',{})
+    model_budget_proof = None
+    if profile == PROFILES[4] and envelope.profile_revision == '4':
+        from agent_service.deploy.candidate_model_budget import verify_model_budget
+        model_budget_proof = verify_model_budget(record, envelope, calls, observation,
+            profile=profile, profile_revision='4', error_prefix='wikiskill_admission',
+            proof_schema='video.wikiskill-incremental-model-budget-proof.v1')
     require(trip.get('api_mode') == 'responses' and type(trip.get('status')) is int and trip['status'] == 200
         and trip.get('response_sha256') in {row['response_sha256'] for row in calls},
         'wikiskill_admission_round_trip_missing')
@@ -343,12 +369,15 @@ def assess_candidate(candidate_dir, *, source_root=None):
         and summary.get('lease_expiry_rejected') is True,'wikiskill_admission_operator_mismatch')
     require(all(_capture(root,name) == value for name,value in raw.items()),
             'wikiskill_admission_capture_changed')
+    input_hashes = {name: sha(value) for name, value in inputs.items()}
+    if envelope.profile == PROFILES[4] and envelope.profile_revision == '4':
+        require(input_hashes == {item.name: item.sha256 for item in envelope.inputs}, 'wikiskill_admission_capture_changed')
     report = dict(schema='video-wikiskill-independent-review.v1', suite=SUITES[profile],
         evidence_origin='captured_real_candidate',profile=profile,profile_revision=envelope.profile_revision,engine='pi',
         candidate_name=directory.name,image_digest=envelope.image_digest,runtime_revision=envelope.runtime_revision,
         candidate_job_id=envelope.job_id,candidate_attempt_id=envelope.attempt_id,
         binding_id=binding.id,binding_revision=binding.revision,combination_sha256=combination,
-        source_files_sha256={name:sha(value) for name,value in raw.items()},
+        source_files_sha256={**{name:sha(value) for name,value in raw.items()}, **input_hashes},
         measured_bundle_files_sha256=measured_bundle,measured_harness_sha256=harness,
         measured_scenario_harness_sha256=scenario_harness,
         checks=dict(capability=capability,isolation=isolation,model_round_trip=trip,
@@ -360,6 +389,8 @@ def assess_candidate(candidate_dir, *, source_root=None):
         original_candidate_flags_preserved=True,technical_host_admission_only=True,
         production_routes_enabled=False,deployment_performed=False,model_requests=0,uid_allocations=0,
         live_http_verified=False,acceptance_created=False,not_claimed=NOT_CLAIMED)
+    if model_budget_proof is not None:
+        report['checks']['model_budget'] = model_budget_proof
     return host.model_dump(mode='json'), report
 
 
