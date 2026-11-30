@@ -124,6 +124,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const gitPreviews = createGitPreviewsPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeGitRequestKey,
     selectPlayer: id => productionSelection.clearPlayer(id),
+    reloadFormalVersions: (id, epoch) => productionSelection.load(id, epoch),
   });
   const productionSelection = createProductionSelectionPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeSelectionRequestKey,
@@ -363,7 +364,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       return;
     }
     if (preview?.url) {
-      showMedia(JSON.stringify([id, 'git', preview.id]), preview.url, preview.label, preview.note, null, preview.range);
+      showMedia(JSON.stringify([id, 'git', preview.id, preview.url]), preview.url, preview.label, preview.note, null, preview.range);
       return;
     }
     if (preview || run?.status !== 'completed' || typeof run.draft_render_id !== 'string' || !run.draft_render_id) {

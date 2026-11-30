@@ -20,10 +20,10 @@ import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .hyperframes_film_browser import HOST_NAMES
-from .hyperframes_film_audio import _schedule, _filters
+from .hyperframes_film_audio import _schedule, _filters, audio_window_has_narration
 from .hyperframes_film_export import export_film_browser_bundle, MAX_MEDIA_BYTES, _run
 from .hyperframes_film_limits import (LEGACY_MAX_FRAMES, MAX_STREAM_FRAME_BYTES, STREAM_MODE,
-    frozen_capture_mode)
+    frozen_capture_mode, film_frame_range, film_capture_order)
 from .hyperframes_film_snapshot import (
     MAX_ARCHIVE_BYTES, MAX_METADATA_BYTES, decode_film_execution_snapshot, require, sha,
 )
@@ -201,11 +201,16 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
 
 def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio, *, capture_config):
     """Bind every chain to authenticated inputs, not just to its own hashes."""
-    count = snapshot['clock']['frame_count']
+    source_count = snapshot['clock']['frame_count']
+    frame_window = snapshot.get('frame_window')
+    frames = film_frame_range(source_count, frame_window)
+    count = len(frames)
     clock = dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000)
     for document in (result, receipt, capture, audio):
         require(document['film_sha256'] == snapshot['film_sha256'],
                 'hyperframes_film_result_film_mismatch', 409)
+        require(document.get('frame_window') == frame_window if frame_window is not None
+                else 'frame_window' not in document, 'hyperframes_film_result_frame_window_mismatch', 409)
     require(result['bundle_sha256'] == receipt['bundle_sha256'] == capture['bundle_sha256']
         == snapshot['bundle_sha256']
         and receipt['project_manifest_sha256'] == capture['project_manifest_sha256']
@@ -216,11 +221,13 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
         and receipt['media']['format'] == 'mp4' and receipt['media']['video'] == 'h264'
         and receipt['media']['audio'] == 'aac' and receipt['media']['starts_at_zero'] is True,
         'hyperframes_film_result_clock_mismatch', 409)
-    samples, tracks = _schedule(project)
-    graph = _filters(tracks, samples)
+    source_samples, tracks = _schedule(project)
+    samples = count * 2000
+    graph = _filters(tracks, source_samples, frames if frame_window is not None else None)
     require(audio['schema'] == 'video.hyperframes-film-audio-mix.v1' and audio['status'] == 'mixed'
         and audio['clock'] == {**clock, 'sample_boundary_policy': 'floor_each_absolute_rational_boundary'}
-        and audio['narration_tracks'] == tracks and audio['contains_narration'] == bool(tracks)
+        and audio['narration_tracks'] == tracks
+        and audio['contains_narration'] == audio_window_has_narration(frames, tracks)
         and {row['path']: row['sha256'] for row in tracks} == snapshot['recording_sha256']
         and audio['sound_effects_mixed'] is receipt['sound_effects_mixed'] is False
         and audio['conversion_policy'] == 'delivery_only_48000_pcm_original_wav_bytes_unchanged_no_speed_change'
@@ -232,7 +239,7 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
         and receipt['delivery_wav_sha256'] == audio['output']['sha256']
         and _SHA.fullmatch(audio['output']['sha256']),
         'hyperframes_film_result_original_audio_mismatch', 409)
-    mode = frozen_capture_mode(capture_config, count)
+    mode = frozen_capture_mode(capture_config, source_count)
     require(mode is not None, 'hyperframes_film_result_capture_mode_invalid', 409)
     for document in (receipt, capture):
         require((document.get('capture_mode') == mode if 'capture_mode' in capture_config else 'capture_mode' not in document),
@@ -271,7 +278,7 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
         and type(probe['observations']) is list and len(probe['observations']) == count + 3,
         'hyperframes_film_result_capture_mismatch', 409)
     dispatches = 0
-    for ordinal, frame in enumerate([*range(count), count - 1, 0, count // 2]):
+    for ordinal, frame in enumerate(film_capture_order(frames)):
         row = probe['observations'][ordinal]
         if streaming:
             require(probe.get('lifecycle_mode') == 'persistent-active-modules-v1'
@@ -283,7 +290,7 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
             and row['film_sha256'] == snapshot['film_sha256']
             and row['core_seek_count'] == ordinal + 1
             and type(row['dispatch_count']) is int and row['dispatch_count'] > dispatches
-            and row['frame_sha256'] == capture['frames'][frame]['sha256'],
+            and row['frame_sha256'] == capture['frames'][frame - frames.start]['sha256'],
             'hyperframes_film_result_capture_mismatch', 409)
         dispatches = row['dispatch_count']
 
@@ -343,6 +350,9 @@ def run_staged_film(input_directory, output_directory, scratch_directory, *,
         return verify_completed_film_output(output, snapshot=snapshot,
             expected_snapshot_sha256=expected_snapshot_sha256,
             runtime_fingerprint=runtime_fingerprint, trusted_host_sha256=trusted_host_sha256, image=image)
+    require('frame_window' not in export_options, 'hyperframes_film_result_frame_window_mismatch', 409)
+    if 'frame_window' in snapshot:
+        export_options['frame_window'] = snapshot['frame_window']
     exported = exporter(files, expected_bundle_sha256=snapshot['bundle_sha256'],
         scratch_dir=scratch, timeout_seconds=snapshot['timeout_seconds'], **export_options)
     # The Job has a read-only mount; recheck custody anyway before publishing
@@ -361,6 +371,8 @@ def run_staged_film(input_directory, output_directory, scratch_directory, *,
         bundle_sha256=snapshot['bundle_sha256'], film_sha256=snapshot['film_sha256'],
         artifacts={name: dict(bytes=len(raw), sha256=sha(raw)) for name, raw in entries.items()},
         evidence_scope='whole_project_export_not_adoption_or_human_approval')
+    if 'frame_window' in snapshot:
+        result.update(frame_window=snapshot['frame_window'], evidence_scope='frame_window_export')
     result['sha256'] = digest(result)
     try:
         _verify_receipt_bindings(snapshot, json.loads(files['project/manifest.json']), result,

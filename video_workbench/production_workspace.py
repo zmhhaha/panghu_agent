@@ -206,6 +206,7 @@ class ProductionWorkspace:
         if self.thread is None:
             self.thread = threading.Thread(target=self._run, daemon=True, name='video-production-workspace')
             self.thread.start()
+        self.git_previews.start_worker()
 
     def _run(self):
         while not self.stopping.is_set():
@@ -219,3 +220,4 @@ class ProductionWorkspace:
         self.stopping.set()
         if self.thread is not None:
             self.thread.join(timeout=5)
+        self.git_previews.join_worker()

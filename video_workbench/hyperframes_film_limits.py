@@ -1,5 +1,8 @@
 """Trusted whole-film limits; per-scene clocks remain independently bounded."""
 
+from agent_service.contracts import ServiceError
+
+
 FPS = 24
 LEGACY_MAX_FRAMES = 60 * FPS
 MAX_SECONDS = 300
@@ -11,6 +14,22 @@ STREAM_MODE = 'streaming-png-v2'
 FRAME_FILES_MODE = 'frame-files-png-v1'
 PERSISTENT_LIFECYCLE = 'persistent-active-modules-v1'
 EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS = 3600
+
+
+def film_frame_range(frame_count, frame_window=None):
+    if type(frame_count) is not int or not 0 < frame_count <= MAX_FRAMES:
+        raise ServiceError('hyperframes_film_frame_window_invalid', 422)
+    if frame_window is None:
+        return range(frame_count)
+    if type(frame_window) is dict and set(frame_window) == {'start_frame', 'end_frame'}:
+        start, end = frame_window['start_frame'], frame_window['end_frame']
+        if type(start) is int and type(end) is int and 0 <= start < end <= frame_count:
+            return range(start, end)
+    raise ServiceError('hyperframes_film_frame_window_invalid', 422)
+
+
+def film_capture_order(frames):
+    return [*frames, frames[-1], frames[0], frames[len(frames) // 2]]
 
 
 def frozen_capture_mode(config, frame_count):

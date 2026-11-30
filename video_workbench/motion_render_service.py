@@ -200,13 +200,14 @@ class JournalCancellation:
 class MotionExecutionService:
     def __init__(self, journal, renderer, *, root, token, runtime, image, release_id,
                  max_request_bytes=MAX_REQUEST_BYTES, max_storage_bytes=MAX_STORAGE_BYTES,
-                 film_renderer=None):
+                 film_renderer=None, preview_renderer=None):
         self.journal, self.renderer, self.root = journal, renderer, Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.token, self.runtime, self.image, self.release_id = token, _runtime(runtime), image, release_id
         require(image.endswith(':latest@' + self.runtime['image_digest']), 'motion_runtime_image_conflict', 422)
         self.max_request_bytes, self.max_storage_bytes = max_request_bytes, max_storage_bytes
         self.film_renderer = film_renderer
+        self.preview_renderer = preview_renderer
         self.intake_lock = threading.Lock()
         self.stopping, self.worker_lock = threading.Event(), threading.Lock()
         self.last_error = None
@@ -222,6 +223,9 @@ class MotionExecutionService:
 
     def _renderer_for(self, snapshot):
         if snapshot.get('schema') == FILM_SCHEMA:
+            if 'frame_window' in snapshot:
+                require(self.preview_renderer is not None, 'hyperframes_film_preview_not_admitted', 503)
+                return self.preview_renderer
             require(self.film_renderer is not None, 'hyperframes_film_execution_disabled', 503)
             return self.film_renderer
         return self.renderer
@@ -375,6 +379,9 @@ class MotionExecutionService:
                 max_seconds=MAX_FILM_SECONDS, fps=24, audio_sample_rate=48000, audio_channels=2,
                 capture_modes=['frame-inventory-v1', STREAM_MODE],
                 uncertain_submission='same_name_query_only_cleanup_pending_until_resolved')
+            if self.preview_renderer is not None:
+                result['hyperframes_film']['local_preview'] = dict(**self.preview_renderer.release,
+                    admission_sha256=self.preview_renderer.admission['sha256'])
         return result
 
 
@@ -537,7 +544,7 @@ def from_environment(environ=None):
         env.get('VIDEO_MOTION_NAMESPACE', 'video-motion-render'))
     renderer = KubeSceneRenderer(journal, kube, image=needed('VIDEO_MOTION_RENDER_IMAGE'),
         release_id=needed('VIDEO_MOTION_RENDER_RELEASE'), runtime=runtime, root=root)
-    film_renderer = None
+    film_renderer = preview_renderer = None
     if env.get('VIDEO_HYPERFRAMES_FILM_ENABLED') == '1':
         from .hyperframes_film_execution import _ordinary
         from .hyperframes_film_k8s import KubeFilmRenderer
@@ -561,9 +568,18 @@ def from_environment(environ=None):
             pvc_root=Path(needed('VIDEO_HYPERFRAMES_FILM_PVC_ROOT')),
             pvc_name=needed('VIDEO_HYPERFRAMES_FILM_PVC_NAME'), root=root,
             pvc_workload_selector=film_pvc_selector)
+    from .film_preview_config import FilmPreviewRelease
+    preview = FilmPreviewRelease.from_env(film_renderer.release if film_renderer is not None else None, env)
+    if preview is not None:
+        preview_renderer = KubeFilmRenderer(journal, film_kube, **dict(
+            image=preview.image, runtime=preview.runtime_fingerprint, trusted_host_sha256=preview.trusted_host_sha256),
+            admission=preview.admission, release_id=film_renderer.release_id,
+            pvc_root=film_renderer.pvc_root, pvc_name=film_renderer.pvc_name, root=root,
+            pvc_workload_selector=film_pvc_selector)
     return MotionExecutionService(journal, MixedMotionRenderer(renderer), root=root,
         token=read_secret(needed('VIDEO_MOTION_SERVICE_TOKEN_FILE')), runtime=runtime,
-        image=renderer.image, release_id=renderer.release_id, film_renderer=film_renderer)
+        image=renderer.image, release_id=renderer.release_id, film_renderer=film_renderer,
+        preview_renderer=preview_renderer)
 
 
 def app_factory():

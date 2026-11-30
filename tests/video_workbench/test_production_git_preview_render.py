@@ -5,7 +5,7 @@ import pytest
 
 from agent_service.contracts import ServiceError
 from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
-from video_workbench.production_git_preview_render import overlay_git_source
+from video_workbench.production_git_preview_render import build_git_preview_snapshot, overlay_git_source
 from test_hyperframes_film_snapshot import snapshot_fixture
 
 
@@ -46,3 +46,19 @@ def test_git_edit_refuses_another_shot_entry_and_non_utf8_source():
         overlay_git_source(base, files, 1, path, b'export const edit = true', 5)
     with pytest.raises(ServiceError, match='production_git_preview_source_invalid'):
         overlay_git_source(base, files, 0, path, b'\xff', 5)
+
+
+def test_local_git_snapshot_keeps_source_assets_and_global_clock_on_admitted_preview_image():
+    base, files, release = snapshot_fixture()
+    variant = dict(release, image='renderer-preview:latest@sha256:' + 'a' * 64,
+                   runtime_fingerprint=dict(release['runtime_fingerprint'], image_digest='sha256:' + 'a' * 64))
+    frame_window = dict(start_frame=5, end_frame=18)
+    scoped = build_git_preview_snapshot(base, frame_window=frame_window, preview_release=variant)
+    decoded = decode_film_execution_snapshot(scoped, expected_snapshot_sha256=scoped['sha256'], **variant)
+    assert scoped['frame_window'] == frame_window and scoped['clock'] == base['clock']
+    assert scoped['module_sha256'] == base['module_sha256']
+    assert all(decoded[key] == value for key, value in files.items() if key.startswith(
+        ('project/modules/', 'project/recordings/', 'project/assets/', 'host/hyperframes_')))
+    with pytest.raises(ServiceError, match='production_git_preview_release_unavailable'):
+        build_git_preview_snapshot(base, frame_window=frame_window, preview_release=dict(variant,
+            trusted_host_sha256=dict.fromkeys(release['trusted_host_sha256'], 'f' * 64)))

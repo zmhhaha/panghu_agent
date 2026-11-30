@@ -12,7 +12,7 @@ import pytest
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from video_workbench import hyperframes_film_execution as E
 from video_workbench.hyperframes_film_export import FilmExport
-from video_workbench.hyperframes_film_snapshot import unpack_film_archive
+from video_workbench.hyperframes_film_snapshot import freeze_film_execution_snapshot, unpack_film_archive
 from test_hyperframes_film_snapshot import snapshot_fixture
 
 
@@ -26,26 +26,33 @@ def fixture_export(snapshot):
     data = b'fixture-not-media'
     files = unpack_film_archive(base64.b64decode(snapshot['archive_base64']))
     project = json.loads(files['project/manifest.json'])
-    count = snapshot['clock']['frame_count']
+    source_count = snapshot['clock']['frame_count']
+    window = snapshot.get('frame_window')
+    source_frames = E.film_frame_range(source_count, window)
+    count = len(source_frames)
     clock = dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000)
     samples, tracks = E._schedule(project)
-    graph = E._filters(tracks, samples)
+    graph = E._filters(tracks, samples, source_frames if window is not None else None)
     audio = dict(schema='video.hyperframes-film-audio-mix.v1', status='mixed',
         film_manifest_sha256=snapshot['project_manifest_sha256'], film_sha256=snapshot['film_sha256'],
         clock={**clock, 'sample_boundary_policy': 'floor_each_absolute_rational_boundary'},
-        narration_tracks=tracks, contains_narration=bool(tracks), sound_effects_mixed=False,
+        narration_tracks=tracks, contains_narration=E.audio_window_has_narration(source_frames, tracks),
+        sound_effects_mixed=False,
         conversion_policy='delivery_only_48000_pcm_original_wav_bytes_unchanged_no_speed_change',
         gain_policy='unity_without_normalization_mono_duplicated_stereo_preserved',
         filter_graph=graph, filter_graph_sha256=E.sha(graph.encode()),
         output=dict(format='wav-pcm_s16le', sample_rate=48000, channels=2,
-            sample_width=2, sample_count=samples, bytes=samples * 4 + 44, sha256='a' * 64))
+            sample_width=2, sample_count=count * 2000, bytes=count * 8000 + 44, sha256='a' * 64))
+    if window is not None:
+        audio['frame_window'] = window
     audio['sha256'] = digest(audio)
     frames = [dict(frame=i, path=f'frame-{i:06d}.png', bytes=100, sha256=E.sha(str(i).encode()))
               for i in range(count)]
     observations = [dict(requested_frame=frame, completed_frame=frame, actual_seconds=frame / 24,
         manifest_sha256=snapshot['project_manifest_sha256'], film_sha256=snapshot['film_sha256'],
-        core_seek_count=ordinal + 1, dispatch_count=ordinal + 1, frame_sha256=frames[frame]['sha256'])
-        for ordinal, frame in enumerate([*range(count), count - 1, 0, count // 2])]
+        core_seek_count=ordinal + 1, dispatch_count=ordinal + 1,
+        frame_sha256=frames[frame - source_frames.start]['sha256'])
+        for ordinal, frame in enumerate(E.film_capture_order(source_frames))]
     capture = dict(schema='video.hyperframes-film-frame-capture.v1',
         bundle_sha256=snapshot['bundle_sha256'], project_manifest_sha256=snapshot['project_manifest_sha256'],
         film_sha256=snapshot['film_sha256'], fps=24, frame_count=count,
@@ -55,6 +62,8 @@ def fixture_export(snapshot):
             core_sha256=snapshot['runtime_fingerprint']['hyperframes_core_sha256'],
             errors=[], blocked=[], service_worker_accessor_disabled=True,
             cleanup=dict(remaining_iframes=0, pending_cleanup_modules=0), observations=observations))
+    if window is not None:
+        capture['frame_window'] = window
     receipt = dict(schema='video.hyperframes-film-offline-export.v1', status='exported',
         bundle_sha256=snapshot['bundle_sha256'], film_sha256=snapshot['film_sha256'],
         project_manifest_sha256=snapshot['project_manifest_sha256'], clock=clock,
@@ -63,6 +72,8 @@ def fixture_export(snapshot):
             format='mp4', video='h264', audio='aac', width=snapshot['width'],
             height=snapshot['height'], starts_at_zero=True),
         capture_sha256=digest(capture), audio_mix_sha256=audio['sha256'], concatenated_scene_videos=False)
+    if window is not None:
+        receipt['frame_window'] = window
     receipt['sha256'] = digest(receipt)
     return FilmExport(data=data, receipt=receipt, capture=capture, audio_mix=audio)
 
@@ -208,6 +219,33 @@ def test_complete_result_is_recovered_without_rerender_and_original_inputs_stay(
         exporter=lambda *args, **kwargs: pytest.fail('Completed exact output must not be rendered again'),
         **arguments(snapshot, release)) == result
     assert E.read_staged_film_snapshot(staged, **arguments(snapshot, release))[1] == bundle
+
+
+def test_staged_frame_window_preserves_source_clock_and_requires_global_receipt_identity(tmp_path):
+    base, bundle, release = snapshot_fixture()
+    window = dict(start_frame=13, end_frame=17)
+    snapshot = freeze_film_execution_snapshot(bundle, expected_bundle_sha256=base['bundle_sha256'],
+        project_revision=base['project_revision'], production_run_id=base['production_run_id'],
+        frame_window=window, **release)
+    assert snapshot['clock'] == base['clock']
+    assert snapshot['transport'] == base['transport'] and snapshot['sha256'] != base['sha256']
+    inputs, output, scratch = (tmp_path / name for name in ('inputs', 'output', 'scratch'))
+    for path in (inputs, output, scratch):
+        path.mkdir()
+    staged = E.stage_film_execution_snapshot(inputs, snapshot, **arguments(snapshot, release))
+    def exporter(files, **kwargs):
+        assert files == bundle and kwargs['frame_window'] == window
+        return fixture_export(snapshot)
+    result = E.run_staged_film(staged, output, scratch, exporter=exporter, **arguments(snapshot, release))
+    assert result['frame_window'] == window
+    assert E.verify_completed_film_output(output, snapshot=snapshot, **arguments(snapshot, release)) == result
+    altered = fixture_export(snapshot)
+    altered.capture['probe']['observations'][0]['completed_frame'] = 0
+    altered.receipt['capture_sha256'] = digest(altered.capture)
+    with pytest.raises(ServiceError, match='capture_mismatch'):
+        E._verify_receipt_bindings(snapshot, json.loads(bundle['project/manifest.json']), result,
+            altered.receipt, altered.capture, altered.audio_mix,
+            capture_config=json.loads(bundle['host/config.json']))
 
 
 def test_incomplete_or_changed_output_is_not_restarted_or_adopted(tmp_path):

@@ -44,16 +44,15 @@ def stopped_module_job(job):
 
 
 class _RenderCancellation:
-    def __init__(self, creation, operation_id, stopping):
-        self.creation, self.operation_id, self.stopping = creation, operation_id, stopping
+    def __init__(self, check, stopping):
+        self.check, self.stopping = check, stopping
 
     def is_set(self):
         if self.stopping.is_set():
             # Application shutdown is not user cancellation. Abort this local
             # wait while retaining the original remote operation for recovery.
             raise ServiceError('film_creation_restart_pending', 503)
-        op = self.creation.operation('render', self.operation_id)
-        return op['cancel_requested'] or time.time() >= op['deadline_at']
+        return self.check()
 
     def wait(self, timeout):
         deadline = time.monotonic() + timeout
@@ -67,7 +66,8 @@ class _RenderCancellation:
 
 class FilmCreationWorkflow:
     def __init__(self, creation_store, gateway, skill_adapter, renderer, *, enabled=False, render_readiness=None,
-            resource_client=None, recorded_export_renderer=None, recorded_export_readiness=None):
+            resource_client=None, recorded_export_renderer=None, recorded_export_readiness=None,
+            git_preview_release=None, git_preview_readiness=None):
         if type(enabled) is not bool:
             raise ValueError('An explicit film creation gate is required')
         self.creation, self.gateway, self.skill_adapter, self.renderer = creation_store, gateway, skill_adapter, renderer
@@ -75,6 +75,7 @@ class FilmCreationWorkflow:
         self.resource_client = resource_client
         self.recorded_export_renderer = recorded_export_renderer
         self.recorded_export_readiness = recorded_export_readiness
+        self.git_preview_release, self.git_preview_readiness = git_preview_release, git_preview_readiness
         self.lock, self.render_lock, self.stopping = threading.Lock(), threading.Lock(), threading.Event()
         self.thread, self.render_thread = None, None
 
@@ -108,6 +109,31 @@ class FilmCreationWorkflow:
         admitted = self.render_readiness()
         if admitted is not True and not (type(admitted) is dict and admitted.get('available') is True):
             raise ServiceError('hyperframes_film_not_admitted', 503)
+
+    @property
+    def git_preview_available(self):
+        return bool(self.enabled and self.creation.enabled and self.renderer is not None
+            and self.git_preview_release is not None and callable(self.git_preview_readiness))
+
+    def check_git_preview_readiness(self):
+        if not self.git_preview_available:
+            raise ServiceError('production_workspace_preview_unavailable', 503)
+        admitted = self.git_preview_readiness()
+        if admitted is not True and not (type(admitted) is dict and admitted.get('available') is True):
+            raise ServiceError('production_workspace_preview_not_admitted', 503)
+
+    def render_git_preview(self, snapshot, *, owner, operation_id, deadline_at, stopping):
+        cancel = _RenderCancellation(lambda: time.time() >= deadline_at, stopping)
+        with tempfile.TemporaryDirectory(prefix='git-preview-', dir=Path(self.creation.store.path).parent) as directory:
+            result = self.renderer.render(snapshot, directory, expected_snapshot_sha256=snapshot['sha256'],
+                runtime_fingerprint=snapshot['runtime_fingerprint'], trusted_host_sha256=snapshot['trusted_host_sha256'],
+                image=snapshot['image'], operation_id=operation_id, owner=owner, cancel_event=cancel)
+            path = Path(result['path'])
+            if path != Path(directory) / 'video.mp4' or path.is_symlink() or not path.is_file():
+                error = ServiceError('film_creation_video_path_invalid', 502)
+                error.stop_proven = True
+                raise error
+            return {key: value for key, value in result.items() if key != 'path'}, path.read_bytes()
 
     def export_readiness(self):
         """Independent execution gate; this continuation never probes an author."""
@@ -424,7 +450,11 @@ class FilmCreationWorkflow:
             raise ServiceError('film_renderer_unavailable', 503)
         snapshot = self.creation.render_snapshot(op['id'])
         configuration = op['configuration']
-        cancel = _RenderCancellation(self.creation, op['id'], self.stopping)
+        def cancelled():
+            current = self.creation.operation('render', op['id'])
+            return current['cancel_requested'] or time.time() >= current['deadline_at']
+
+        cancel = _RenderCancellation(cancelled, self.stopping)
         with tempfile.TemporaryDirectory(prefix='film-render-', dir=Path(self.creation.store.path).parent) as directory:
             try:
                 result = renderer.render(snapshot, directory,

@@ -19,6 +19,7 @@ import pytest
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from video_workbench import hyperframes_film_export as E
 from video_workbench.hyperframes_film_browser import HOST_NAMES, compile_film_browser_bundle
+from video_workbench.hyperframes_film_limits import film_capture_order, film_frame_range
 from video_workbench.hyperframes_film_project import compile_film_project, module_identity
 from test_hyperframes_film_project import inputs
 
@@ -71,7 +72,9 @@ def capture_double(monkeypatch, *, mutate=None):
         root, frames_root = Path(config['bundleRoot']), Path(config['framesRoot'])
         bundle = json.loads((root / 'browser-manifest.json').read_bytes())
         project = json.loads((root / 'project/manifest.json').read_bytes())
-        count = project['clock']['frame_count']
+        window = config.get('frameWindow')
+        source_frames = film_frame_range(project['clock']['frame_count'], window)
+        count = len(source_frames)
         frames_root.mkdir()
         raw, frames = png(), []
         checksum = hashlib.sha256(raw).hexdigest()
@@ -81,7 +84,7 @@ def capture_double(monkeypatch, *, mutate=None):
             frames.append(dict(frame=index, path=name, bytes=len(raw), sha256=checksum))
         modules = {row['module_id']: row for row in project['modules']}
         observations = []
-        for ordinal, frame in enumerate([*range(count), count - 1, 0, count // 2]):
+        for ordinal, frame in enumerate(film_capture_order(source_frames)):
             realms = []
             active = [(row['module_id'], row['start_frame'],
                 'entering' if frame < row['start_frame'] else 'exiting' if frame >= row['end_frame'] else 'active')
@@ -108,6 +111,8 @@ def capture_double(monkeypatch, *, mutate=None):
                 core_sha256=bundle['root_config']['hyperframes_core_sha256'], observations=observations,
                 errors=[], blocked=[], service_worker_accessor_disabled=True,
                 cleanup=dict(remaining_iframes=0, pending_cleanup_modules=0)))
+        if window is not None:
+            receipt['frame_window'] = window
         if mutate: mutate(receipt, cwd)
         return canonical_bytes(receipt)
 
@@ -141,6 +146,26 @@ def test_actual_single_mp4_and_mixed_rate_audio_have_exact_duration_and_cleanup(
         # The last 20ms of a voice that ends at the film boundary must survive AAC.
         tail = samples[47040:48000]
         assert len(samples) >= 48000 and math.sqrt(sum(x * x for x in tail) / len(tail)) > 3000
+
+
+def test_frame_window_validates_global_transition_and_outputs_zero_based_media(tmp_path, monkeypatch):
+    if not all(shutil.which(name) for name in ('node', 'ffmpeg', 'ffprobe')):
+        pytest.skip('Existing runtime tools required.')
+    files, checksum = fixture(56)
+    project = json.loads(files['project/manifest.json'])
+    boundary = next(row for row in project['boundaries'] if row['transition'])
+    start = boundary['at_frame']
+    window = dict(start_frame=start, end_frame=start + 3)
+    capture_double(monkeypatch)
+    exported = E.export_film_browser_bundle(files, expected_bundle_sha256=checksum, scratch_dir=tmp_path,
+        frame_window=window)
+    assert exported.receipt['frame_window'] == exported.audio_mix['frame_window'] == window
+    assert exported.receipt['clock']['frame_count'] == 3
+    assert exported.receipt['media']['starts_at_zero'] is True
+    evidence = exported.capture['probe']['observations']
+    assert [row['completed_frame'] for row in evidence[:3]] == [start, start + 1, start + 2]
+    assert {item['module_id'] for item in evidence[0]['realms']} >= {boundary['transition']['module_id']}
+    assert [item['frame'] for item in exported.capture['frames']] == [0, 1, 2]
 
 
 @pytest.mark.parametrize('change', ['time', 'frame', 'project', 'module', 'context', 'extra', 'missing', 'bytes', 'late_error'])

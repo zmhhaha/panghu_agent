@@ -1,4 +1,5 @@
 import io
+from hashlib import sha256
 import subprocess
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -100,9 +101,15 @@ def push_edit(git, local, base, files, branch):
     return commit
 
 
-def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(env, git, monkeypatch):
+@pytest.mark.parametrize(('legacy', 'failed_export'), [(False, False), (False, True), (True, False)])
+def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(env, git, monkeypatch, legacy,
+                                                                                 failed_export):
     env.facade.enabled = True
     env.facade.git_render_readiness = lambda: None
+    env.facade.git_preview_available = True
+    env.facade.check_git_preview_readiness = lambda: None
+    env.facade.git_preview_release = dict(image=env.creation.image, runtime_fingerprint=env.creation.runtime,
+        trusted_host_sha256=env.creation.hosts)
     workspace = ProductionWorkspace(env.store, env.sequences, env.facade, None, git)
     env.runs = ProductionRunStore(env.store, env.joint, env.motion, env.production,
         film_creation=env.facade, sequence_store=env.sequences, workspace=workspace)
@@ -141,17 +148,74 @@ def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(
     assert env.creation.renders(OWNER, project_id)[0]['id'] == source['version_id']
     with pytest.raises(ServiceError, match='production_workspace_preview_not_ready'):
         previews.register(OWNER, project_id, operation['id'], revision, 'register-first')
+    with pytest.raises(ServiceError, match='project_delete_busy'):
+        env.store.set_project_deleted(OWNER, project_id, revision, deleted=True)
+    raw_clip = b'fixture scoped video'
+    attempts = []
+
+    def render_clip(snapshot, *, owner, operation_id, **options):
+        assert owner == OWNER and operation_id == operation['id']
+        assert 'frame_window' in snapshot
+        attempts.append(snapshot['sha256'])
+        if len(attempts) == 1:
+            raise ServiceError('render_transport_unavailable', 503)
+        return dict(bytes=len(raw_clip), sha256=sha256(raw_clip).hexdigest()), raw_clip
+
+    env.facade.render_git_preview = render_clip
     with env.store.transaction() as db:
         row = previews._row(db, OWNER, project_id, operation['id'])
-        render = env.creation._read(db, 'render', row['render_id'], OWNER)
-        assert render['configuration_sha256'] == env.creation.configuration_sha256
-        assert render['git_edit']['base_configuration_sha256'] == original_configuration
-    finish_render(env, row['render_id'])
+        assert db.execute('SELECT count(*) FROM film_render_operations').fetchone()[0] == 1
+        assert row['git_edit']['base_configuration_sha256'] == original_configuration
+        if legacy:
+            original = env.creation._read(db, 'render', source['version_id'], OWNER)
+            env.creation.admit_git_render(db, original, previews._full_snapshot(db, row),
+                row['git_edit'], 'legacy-render', row['id'], revision)
+            row['render_id'] = 'legacy-render'
+            row.pop('clip')
+            previews._save(db, row)
+    if legacy:
+        finish_render(env, row['render_id'])
+        assert 'media_start_seconds' not in previews.catalogue(OWNER, project_id)['previews'][0]
+    else:
+        assert operation['media_start_seconds'] == 0 and operation['start_seconds'] > 0
+        previews.tick_clip()
+        assert previews.catalogue(OWNER, project_id)['previews'][0]['status'] == 'running'
+        workspace = ProductionWorkspace(env.store, env.sequences, env.facade, None, git)
+        previews = workspace.git_previews
+        previews.tick_clip()
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        assert previews.video(OWNER, project_id, operation['id']) == raw_clip
+        with env.store.transaction() as db:
+            assert db.execute('SELECT count(*) FROM film_render_operations').fetchone()[0] == 1
     assert previews.catalogue(OWNER, project_id)['previews'][0]['status'] == 'completed'
-    with pytest.raises(ServiceError, match='production_sequence_source_not_found'):
-        env.sequences.source_for_run(OWNER, project_id, run['id'], row['render_id'])
     with pytest.raises(ServiceError, match='revision_conflict'):
         previews.register(OWNER, project_id, operation['id'], revision + 1, 'stale-registration')
+    if not legacy:
+        if failed_export:
+            previews.register(OWNER, project_id, operation['id'], revision, 'failed-export')
+            with env.store.transaction() as db:
+                failed = previews._row(db, OWNER, project_id, operation['id'])['render_id']
+            env.creation.update_operation('render', failed, status='failed', error='fixture_full_export_failed')
+            previews.tick()
+            recovered = previews.catalogue(OWNER, project_id)['previews'][0]
+            assert recovered['status'] == 'completed' and recovered['registration_error'] == 'fixture_full_export_failed'
+            assert recovered['registration_error_request_key'] == 'failed-export'
+            assert previews.register(OWNER, project_id, operation['id'], revision, 'failed-export') == recovered
+            assert previews.video(OWNER, project_id, operation['id']) == raw_clip
+            assert len(env.creation.renders(OWNER, project_id)) == 1
+        accepted = previews.register(OWNER, project_id, operation['id'], revision, 'register-preview')
+        assert accepted['status'] == 'registering' and accepted['registration_request_key'] == 'register-preview'
+        assert previews.register(OWNER, project_id, operation['id'], revision, 'register-preview') == accepted
+        with pytest.raises(ServiceError, match='production_workspace_registration_in_progress'):
+            previews.register(OWNER, project_id, operation['id'], revision, 'duplicate-export')
+        with env.store.transaction() as db:
+            row = previews._row(db, OWNER, project_id, operation['id'])
+            assert db.execute('SELECT count(*) FROM film_render_operations').fetchone()[0] == (3 if failed_export else 2)
+        assert env.creation.render_snapshot(row['render_id'])['sha256'] == row['clip']['full_snapshot_sha256']
+        assert 'frame_window' not in env.creation.render_snapshot(row['render_id'])
+        finish_render(env, row['render_id'])
+    with pytest.raises(ServiceError, match='production_sequence_source_not_found'):
+        env.sequences.source_for_run(OWNER, project_id, run['id'], row['render_id'])
     bind = env.sequences.bind_next_workspace_source
     with monkeypatch.context() as patch:
         def lose_binding_response(*args, **kwargs):
@@ -170,7 +234,8 @@ def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(
     assert env.creation.renders(OWNER, project_id)[0]['id'] == row['render_id']
     assert env.creation.renders(OWNER, project_id)[0]['git_edit']['candidate_commit'] == request['commit_sha']
     assert env.sequences.operations(OWNER, project_id, run['sequence_id']) == []
-    assert previews.video(OWNER, project_id, operation['id']) == env.creation.video(OWNER, row['render_id'])
+    assert previews.video(OWNER, project_id, operation['id']) == (
+        env.creation.video(OWNER, row['render_id']) if legacy else raw_clip)
     workspace.tick()
     with zipfile.ZipFile(io.BytesIO(workspace.restore(OWNER, project_id, row['render_id']))) as restored:
         assert restored.read(entry) == changes[f'{archive}/{entry}']

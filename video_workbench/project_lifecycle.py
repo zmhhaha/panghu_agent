@@ -43,6 +43,12 @@ class ProjectLifecycleMixin:
         the tombstone and cannot start. Unknown upstream work remains visible.
         """
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'production_git_previews' in tables and db.execute("""SELECT 1 FROM production_git_previews
+                WHERE project_id=? AND (json_extract(document, '$.clip.status') IN ('queued', 'running')
+                    OR (json_extract(document, '$.registration_request_key') IS NOT NULL
+                        AND json_extract(document, '$.registered_version_id') IS NULL))
+                LIMIT 1""", (project_id,)).fetchone() is not None:
+            raise ServiceError('project_delete_busy', 409)
         for table in JOURNALS:
             if table not in tables:
                 continue

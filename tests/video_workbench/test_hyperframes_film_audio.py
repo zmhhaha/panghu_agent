@@ -38,11 +38,11 @@ def pcm(raw):
         return stream.readframes(stream.getnframes())
 
 
-def run(files, checksum, tmp_path):
+def run(files, checksum, tmp_path, **options):
     if not FFMPEG:
         pytest.skip('An existing local FFmpeg is required; dependencies are never downloaded.')
     return A.mix_film_audio(files, expected_manifest_sha256=checksum,
-        scratch_dir=tmp_path, ffmpeg=FFMPEG)
+        scratch_dir=tmp_path, ffmpeg=FFMPEG, **options)
 
 
 def test_real_mixed_rate_voice_schedule_preserves_every_input_and_exact_film_length(tmp_path):
@@ -97,6 +97,20 @@ def test_48k_unity_mapping_preserves_full_first_and_last_source_samples(tmp_path
                     if track['source_channels'] == 1 else original)
         assert signal[track['delivery_start_sample'] * 4:track['delivery_end_sample'] * 4] == expected
         assert expected[:4] != bytes(4) and expected[-4:] != bytes(4)
+
+
+@pytest.mark.parametrize('silent', [(), ('scene-1',)])
+def test_frame_window_audio_is_the_exact_source_mix_slice(tmp_path, silent):
+    files, checksum, manifest = package(silent=silent, fractional_onset=True)
+    original = run(files, checksum, tmp_path)
+    target = manifest['scenes'][1]
+    start, end = target['start_frame'], target['end_frame']
+    window = dict(start_frame=start, end_frame=end)
+    clipped = run(files, checksum, tmp_path, frame_window=window)
+    assert clipped.receipt['frame_window'] == window
+    assert clipped.receipt['clock']['frame_count'] == end - start
+    assert clipped.receipt['contains_narration'] is (not silent)
+    assert pcm(clipped.data) == pcm(original.data)[start * 8000:end * 8000]
 
 
 def test_real_mixed_pcm_widths_and_channels_are_delivery_conversion_only(tmp_path):

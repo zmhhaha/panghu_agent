@@ -125,8 +125,11 @@ Content-Type: application/json
 向同一路径 POST 当前项目的 `expected_revision` 和完整的 40 位小写
 `commit_sha`，并提供独立的 `Idempotency-Key`。
 
-用同一路径 GET 观察原预览的状态。完成后读取其 `start_seconds`、`end_seconds`
-和 `preview_url`，播放这个镜头对应的整片时钟区间。人工确认后，使用新幂等键向
+用同一路径 GET 观察原预览的状态。完成后读取 `preview_url`。新预览从
+`media_start_seconds=0` 播放；`start_seconds` 和 `end_seconds` 是对应的原片时钟，
+范围包括受影响的转场。历史预览省略 `media_start_seconds`，播放时使用原片时间。
+人工确认后，使用新幂等键向
 `POST /api/v1/projects/{project_id}/production-workspace/git-previews/{preview_id}/register`
-发送预览请求采用的原 `expected_revision`。登记返回的 `registered_version_id`
-是工作区候选版本。请求响应丢失时，用原幂等键及原请求恢复同一次提交。
+发送预览请求采用的原 `expected_revision`。新预览会进入 `registering`，从冻结的修改导出整片。
+继续轮询到 `registered` 后读取 `registered_version_id`。失败后保留预览，并通过
+`registration_error` 返回登记错误。请求响应丢失时，用原幂等键及原请求恢复同一次提交。

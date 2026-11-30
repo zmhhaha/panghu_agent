@@ -22,7 +22,15 @@ function previewMedia(projectId, preview) {
   if (preview.preview_url !== path || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
     return null;
   }
+  if (preview.media_start_seconds === 0) return { url: path };
+  if (Object.hasOwn(preview, 'media_start_seconds')) return null;
   return { url: path + '#t=' + start + ',' + end, range: { start, end } };
+}
+
+function previewStatus(preview) {
+  if (preview?.registration_error) return '整片导出或版本登记未完成';
+  if (preview?.status === 'registering' && preview.media_start_seconds === 0) return '正在导出整片并登记版本';
+  return STATUS[preview?.status] ?? '';
 }
 
 function previewError(code) {
@@ -44,7 +52,8 @@ function previewError(code) {
   }[code];
 }
 
-export function createGitPreviewsPanel({ document, getContext, request, refresh, notify, onError, onSuccess, selectPlayer,
+export function createGitPreviewsPanel({ document, getContext, request, refresh, notify, onError, onSuccess,
+  selectPlayer, reloadFormalVersions,
   makeRequestKey = () => 'git-preview:' + globalThis.crypto.randomUUID() }) {
   const $ = id => document.getElementById(id);
   const field = name => $('production-git-preview-' + name);
@@ -102,6 +111,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
     const fresh = entry.revision === project.revision && entry.epoch === epoch;
     const available = fresh && !entry.busy && !entry.intent;
     const media = previewMedia(project.id, preview);
+    const localClip = preview?.media_start_seconds === 0;
     const stale = preview?.status === 'completed' && preview.expected_revision !== project.revision;
     field('form').hidden = !entry.bases.length;
     field('note').textContent = !fresh ? '请重新读取制作状态。'
@@ -123,24 +133,27 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
     $('start-production-git-preview').disabled = !available || !scene || !validCommit(entry.commit.trim().toLowerCase());
     field('history').hidden = !entry.previews.length;
     setOptions(field('select'), [['', '返回整片预览'], ...entry.previews.map(row => [
-      row.id, (STATUS[row.status] ?? '读取状态') + ' · ' + shotTitle(entry, row) + ' · ' + row.commit_sha.slice(0, 12),
+      row.id, (previewStatus(row) || '读取状态') + ' · ' + shotTitle(entry, row) + ' · ' + row.commit_sha.slice(0, 12),
     ])], preview?.id ?? '');
     field('status').hidden = !preview && !entry.intent && !entry.busy;
     field('status').textContent = entry.busy ? '正在提交请求…'
       : entry.intent ? '提交结果待确认。工作台会继续查询原请求。'
-      : STATUS[preview?.status] ?? '';
+      : previewStatus(preview);
     field('detail').hidden = !preview;
     field('detail').textContent = preview ? [
       '镜头 ' + shotTitle(entry, preview),
       '基准 ' + preview.base_version_id, '提交 ' + preview.commit_sha,
       ...(preview.registered_version_id ? ['已登记版本 ' + preview.registered_version_id] : []),
     ].join(' · ') : '';
-    field('error').textContent = entry.readError || entry.error || (preview?.error
+    field('error').textContent = entry.readError || entry.error || (preview?.registration_error
+      ? previewError(preview.registration_error) ?? '整片导出或版本登记未完成，单镜头预览仍可播放。'
+      : preview?.error
       ? previewError(preview.error) ?? '请核对 Git 提交和镜头源码，再检查制作状态。'
       : stale ? '项目已更新，请重新提交单镜头预览后再登记。' : '');
     field('error').hidden = !field('error').textContent;
     register.hidden = !showPlayer || preview?.status !== 'completed' || !media;
     register.disabled = register.hidden || !available || stale;
+    register.textContent = localClip ? '导出整片并登记为新版本' : '登记为新制作版本';
     const retry = $('retry-production-git-request');
     retry.hidden = !entry.intent || entry.busy;
     retry.disabled = !fresh;
@@ -155,8 +168,12 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       && present(row.scene_id) && validCommit(row.commit_sha);
   }
   function confirms(intent, row) {
-    if (intent.previewId) return row.id === intent.previewId
-      && ['registering', 'registered'].includes(row.status);
+    if (intent.previewId) {
+      if (row.id !== intent.previewId) return false;
+      if (row.status === 'registered') return present(row.registered_version_id);
+      if (row.status === 'registering') return !row.registration_request_key || row.registration_request_key === intent.key;
+      return Boolean(row.registration_error && (row.registration_error_request_key ?? row.registration_request_key) === intent.key);
+    }
     return row.request_key === intent.key && row.base_version_id === intent.body.base_version_id
       && row.scene_id === intent.body.scene_id && row.commit_sha === intent.body.commit_sha
       && row.expected_revision === intent.body.expected_revision;
@@ -169,6 +186,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
     const ticket = ++entry.ticket;
     const current = () => same(id, epoch) && entry.ticket === ticket
       && getContext().project.revision === revision;
+    let newRegistration = false;
     try {
       const result = await request(pathFor(id));
       if (!current()) return;
@@ -178,12 +196,16 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       entry.readError = '';
       entry.bases = (result?.bases ?? []).filter(row => present(row?.version_id)
         && Array.isArray(row.scenes));
-      entry.previews = (result?.previews ?? []).filter(row => validRow(row, id));
+      const previews = (result?.previews ?? []).filter(row => validRow(row, id));
+      const pending = new Set(entry.previews.filter(row => row.status === 'completed' || row.status === 'registering')
+        .map(row => row.id));
+      newRegistration = previews.some(row => row.status === 'registered' && pending.has(row.id));
+      entry.previews = previews;
       const intent = entry.intent;
       const recovered = intent && entry.previews.find(row => confirms(intent, row));
       if (recovered) {
         entry.intent = null;
-        entry.previewId = recovered.id;
+        if (!intent.previewId) entry.previewId = recovered.id;
         entry.error = '';
       }
     } catch (error) {
@@ -193,6 +215,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       if (error?.status === 401) onError(error);
     }
     notify();
+    if (newRegistration) await reloadFormalVersions(id, epoch);
   }
 
   async function submit(action) {
@@ -209,7 +232,8 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       const { base, scene, preview } = selected(entry);
       let body, previewId;
       if (action === 'register') {
-        if (preview?.status !== 'completed' || preview.expected_revision !== revision || !previewMedia(id, preview)) return;
+        if ($('register-production-git-preview').hidden || preview?.status !== 'completed'
+            || preview.expected_revision !== revision || !previewMedia(id, preview)) return;
         previewId = preview.id;
         body = { expected_revision: revision };
       } else {
@@ -217,6 +241,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
         if (!scene || !validCommit(commit)) return;
         body = { base_version_id: base.version_id, scene_id: scene.scene_id,
           commit_sha: commit, expected_revision: revision };
+        selectPlayer(id);
       }
       intent = { key: makeRequestKey(), body, previewId };
       entry.intent = intent;
@@ -233,11 +258,14 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       if (!validRow(row, id) || !confirms(intent, row)) throw new Error('git_preview_response_unconfirmed');
       entry.ticket++;
       entry.previews = [row, ...entry.previews.filter(old => old.id !== row.id)];
-      if (same(id, epoch)) entry.previewId = row.id;
+      if (!intent.previewId && same(id, epoch)) entry.previewId = row.id;
       entry.intent = null;
-      if (same(id, epoch) && getContext().project.revision === revision) {
-        onSuccess(row.status === 'registered' ? '已登记为新制作版本。'
-          : intent.previewId ? '已提交版本登记。' : '已提交单镜头渲染。');
+      if (same(id, epoch) && getContext().project.revision === revision && !row.registration_error) {
+        let message = '已提交单镜头渲染。';
+        if (row.status === 'registered') message = '已登记为新制作版本。';
+        else if (intent.previewId) message = row.media_start_seconds === 0
+          ? '已提交整片导出和版本登记。' : '已提交版本登记。';
+        onSuccess(message);
       }
     } catch (error) {
       if (Number.isInteger(error?.status) && error.status < 500 && ![408, 429].includes(error.status)) {

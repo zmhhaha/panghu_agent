@@ -31,6 +31,44 @@ def supports_git_base(creation, operation):
             and configuration['trusted_host_sha256'] == creation.hosts)
 
 
+def _snapshot_release(snapshot):
+    return {key: snapshot[key] for key in ('image', 'runtime_fingerprint', 'trusted_host_sha256')}
+
+
+def _snapshot_inputs(snapshot):
+    return decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'],
+                                          **_snapshot_release(snapshot))
+
+
+def _modules(manifest, files):
+    for frozen in manifest['modules']:
+        module = {key: deepcopy(value) for key, value in frozen.items() if key != 'module_sha256'}
+        module['files'] = {name: files['project/' + name].decode('utf-8')
+                           for name in module['files_sha256']}
+        yield module
+
+
+def _compile(snapshot, files, manifest, modules, boundaries, revision, release, *, frame_window=None):
+    recordings = [dict(scene_id=track['scene_id'], audio_version_id=track['audio_version_id'],
+        sha256=track['sha256'], spoken_text=track['spoken_text'], data=files['project/' + track['path']])
+        for track in manifest['narration_tracks']]
+    project = compile_film_project(film=manifest['film'], film_sha256=manifest['film_sha256'],
+        modules=modules, recordings=recordings, boundaries=boundaries,
+        assets={name: files['project/' + name] for name in manifest['resources'] if name.startswith('assets/')},
+        runtime_fingerprint=release['runtime_fingerprint'])
+    browser = json.loads(files['browser-manifest.json'])
+    bundle = compile_film_browser_bundle(project,
+        expected_project_manifest_sha256=sha256(project['manifest.json']).hexdigest(),
+        width=snapshot['width'], height=snapshot['height'],
+        host_files={name: files['host/' + name] for name in HOST_NAMES},
+        capture_mode=browser['root_config'].get('capture_mode'))
+    return freeze_film_execution_snapshot(bundle,
+        expected_bundle_sha256=sha256(bundle['browser-manifest.json']).hexdigest(),
+        project_revision=revision, production_run_id=snapshot['production_run_id'],
+        timeout_seconds=snapshot['timeout_seconds'], **release,
+        **({'frame_window': frame_window} if frame_window is not None else {}))
+
+
 def overlay_git_source(snapshot, files, scene_index, source_path, candidate_bytes, project_revision):
     """Keep the film clock, media, declared states and trusted browser host."""
     manifest = json.loads(files['project/manifest.json'])
@@ -47,10 +85,7 @@ def overlay_git_source(snapshot, files, scene_index, source_path, candidate_byte
         raise ServiceError('production_git_preview_source_invalid', 422) from None
     modules = []
     changed = None
-    for frozen in manifest['modules']:
-        module = {key: deepcopy(value) for key, value in frozen.items() if key != 'module_sha256'}
-        module['files'] = {name: files['project/' + name].decode('utf-8')
-                           for name in module['files_sha256']}
+    for frozen, module in zip(manifest['modules'], _modules(manifest, files), strict=True):
         if frozen['module_id'] == scene['module_id']:
             _require(module['role'] == 'scene' and module['scene_id'] == scene['scene_id']
                      and path == module['entry'])
@@ -66,29 +101,26 @@ def overlay_git_source(snapshot, files, scene_index, source_path, candidate_byte
         for key in ('from_module_sha256', 'to_module_sha256'):
             if boundary[key] == previous:
                 boundary[key] = updated
-    recordings = [dict(scene_id=track['scene_id'], audio_version_id=track['audio_version_id'],
-        sha256=track['sha256'], spoken_text=track['spoken_text'], data=files['project/' + track['path']])
-        for track in manifest['narration_tracks']]
-    project = compile_film_project(film=manifest['film'], film_sha256=manifest['film_sha256'],
-        modules=modules, recordings=recordings, boundaries=boundaries,
-        assets={name: files['project/' + name] for name in manifest['resources'] if name.startswith('assets/')},
-        runtime_fingerprint=snapshot['runtime_fingerprint'])
-    browser = json.loads(files['browser-manifest.json'])
-    bundle = compile_film_browser_bundle(project,
-        expected_project_manifest_sha256=sha256(project['manifest.json']).hexdigest(),
-        width=snapshot['width'], height=snapshot['height'],
-        host_files={name: files['host/' + name] for name in HOST_NAMES},
-        capture_mode=browser['root_config'].get('capture_mode'))
-    return freeze_film_execution_snapshot(bundle,
-        expected_bundle_sha256=sha256(bundle['browser-manifest.json']).hexdigest(),
-        image=snapshot['image'], runtime_fingerprint=snapshot['runtime_fingerprint'],
-        trusted_host_sha256=snapshot['trusted_host_sha256'], project_revision=project_revision,
-        production_run_id=snapshot['production_run_id'], timeout_seconds=snapshot['timeout_seconds'])
+    return _compile(snapshot, files, manifest, modules, boundaries, project_revision, _snapshot_release(snapshot))
+
+
+def build_git_preview_snapshot(full_snapshot, *, frame_window, preview_release):
+    """Rebind an entire frozen edit to the independently admitted range renderer."""
+    preview_runtime = preview_release['runtime_fingerprint']
+    _require('frame_window' not in full_snapshot
+             and preview_runtime == dict(full_snapshot['runtime_fingerprint'],
+                                         image_digest=preview_runtime['image_digest'])
+             and preview_release['trusted_host_sha256'] == full_snapshot['trusted_host_sha256'],
+             'production_git_preview_release_unavailable', 409)
+    files = _snapshot_inputs(full_snapshot)
+    manifest = json.loads(files['project/manifest.json'])
+    return _compile(full_snapshot, files, manifest, list(_modules(manifest, files)), manifest['boundaries'],
+                    full_snapshot['project_revision'], preview_release, frame_window=frame_window)
 
 
 def build_git_snapshot(creation, db, owner, base_render, scene_index, source_path,
                        candidate_bytes, project_revision):
-    """Prepare the full-timeline render used for preview and later registration."""
+    """Freeze the edited full timeline for formal export after review."""
     sealed = creation._read(db, 'render', base_render['id'], owner)
     _require(supports_git_base(creation, sealed), 'production_git_preview_release_unavailable', 409)
     row = db.execute('SELECT snapshot FROM film_render_operations WHERE id=?', (sealed['id'],)).fetchone()

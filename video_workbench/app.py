@@ -817,6 +817,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             from .film_creation_store import FilmCreationStore
             from .film_creation_workflow import FilmCreationWorkflow
             from .film_module_gateway import FilmModuleAgentGateway
+            from .film_preview_config import FilmPreviewRelease
             from .film_render_adapter import RemoteFilmRenderer
             from .film_source_runtime_admission_export_settings import FilmRecordedExportSettings
             from .motion_render_adapter import read_secret
@@ -839,6 +840,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ValueError('Configure the dedicated whole-film renderer origin and credential together')
             if film_url:
                 owned_film_renderer = RemoteFilmRenderer(film_url, read_secret(film_token))
+            preview_settings = FilmPreviewRelease.from_env(None if film_settings is None else dict(
+                image=film_settings.image, runtime_fingerprint=film_settings.runtime_fingerprint,
+                trusted_host_sha256=film_settings.trusted_host_sha256))
             if film_settings is None:
                 creation_store = FilmCreationStore.for_recovery(store)
             else:
@@ -858,7 +862,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     if film_settings is not None else {'available': False}, resource_client=resource_client,
                 recorded_export_renderer=owned_recorded_export_renderer,
                 recorded_export_readiness=lambda: recorded_export_settings.readiness(owned_recorded_export_renderer)
-                    if recorded_export_settings is not None else {'available': False})
+                    if recorded_export_settings is not None else {'available': False},
+                git_preview_release=preview_settings.release if preview_settings is not None else None,
+                git_preview_readiness=lambda: preview_settings.readiness(owned_film_renderer)
+                    if preview_settings is not None else {'available': False})
     if scene_space_adapter is None:
         from .scene_space_production import configured_scene_space_production
         scene_space_adapter,owned_scene_space_client=configured_scene_space_production(store,

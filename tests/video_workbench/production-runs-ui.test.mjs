@@ -513,6 +513,82 @@ test('Git preview selection and whole-draft history share one player and reject 
   assert.equal(posts(h).length,0);
 });
 
+test('a local Git clip plays from zero and full export only starts after an explicit action', async () => {
+  const h = harness();
+  const pending = gitRow({status:'completed',preview_url:gitMedia,media_start_seconds:0});
+  h.state.gitData = {available:true,bases:[gitBase],previews:[pending]};
+  h.state.selectionData = {project_id:'p1',revision:0,adopted:null,versions:[],history:[]};
+  h.state.refreshAction = h.load;
+  h.state.gitTransport = (path, options) => {
+    if (options.method !== 'POST') return h.state.gitData;
+    const exporting = {...pending,status:'registering',registration_request_key:options.idempotencyKey};
+    h.state.gitData.previews = [exporting];
+    return exporting;
+  };
+  await h.load();
+  gitField(h,'select').value = pending.id;
+  await gitField(h,'select').emit('change');
+  const video = h.$('production-run-video');
+  assert.equal(video.src,gitMedia,'full film time does not become a media fragment on a local MP4');
+  video.currentTime = 0;
+  await video.emit('loadedmetadata');
+  await video.emit('play');
+  assert.equal(video.currentTime,0);
+  video.currentTime = 1.5;
+  await video.emit('seeking');
+  assert.equal(video.currentTime,1.5);
+  assert.equal(posts(h).length,0);
+  assert.match(gitRegister(h).textContent,/导出整片并登记/);
+  await gitRegister(h).emit('click');
+  assert.deepEqual(posts(h),[{path:gitPath + '/preview-1/register',options:{method:'POST',
+    body:{expected_revision:4},idempotencyKey:'git-preview:key-1'}}]);
+  assert.equal(h.panel.hasRefreshableOperation(),true);
+  assert.equal(gitRegister(h).hidden,true);
+  assert.equal(video.src,gitMedia);
+  assert.match(gitField(h,'status').textContent,/正在导出整片并登记/);
+  const formalVersion = {version_id:'production-v2',run_id:'run-1',sequence_id:'sequence-1',
+    sha256:'a'.repeat(64),video_url:'/api/v1/renders/production-v2/video'};
+  let formalReads = 0;
+  h.state.selectionTransport = () => {
+    formalReads++;
+    return {...h.state.selectionData,versions:formalReads === 1 ? [] : [formalVersion]};
+  };
+  h.state.gitData.previews = [{...h.state.gitData.previews[0],status:'registered',registered_version_id:'production-v2'}];
+  await h.load();
+  assert.equal(formalReads,2,'confirmed registration refreshes the formal catalogue even if its first read preceded completion');
+  assert.equal(h.panel.hasRefreshableOperation(),false);
+  assert.match(gitField(h,'detail').textContent,/已登记版本 production-v2/);
+  assert.match(h.$('production-selection-current').textContent,/尚未采用/);
+  assert.equal(h.$('production-selection-version').children.some(option => option.value === 'production-v2'),true);
+  assert.equal(video.src,gitMedia);
+  assert.equal(posts(h).length,1);
+});
+
+test('failure in full export preserves the local clip and reconciles a lost response by the registration key', async () => {
+  const h = harness();
+  const pending = gitRow({status:'completed',preview_url:gitMedia,media_start_seconds:0});
+  h.state.gitData = {available:true,bases:[gitBase],previews:[pending]};
+  h.state.refreshAction = h.load;
+  h.state.gitTransport = (path, options) => {
+    if (options.method !== 'POST') return h.state.gitData;
+    h.state.gitData.previews = [{...pending,registration_error_request_key:options.idempotencyKey,
+      registration_error:'full_export_failed'}];
+    throw new TypeError('lost response');
+  };
+  await h.load();
+  gitField(h,'select').value = pending.id;
+  await gitField(h,'select').emit('change');
+  await gitRegister(h).emit('click');
+
+  assert.equal(posts(h).length,1);
+  assert.equal(h.panel.hasRefreshableOperation(),false);
+  assert.equal(h.$('retry-production-git-request').hidden,true);
+  assert.match(gitField(h,'status').textContent,/整片导出或版本登记未完成/);
+  assert.match(gitField(h,'error').textContent,/单镜头预览仍可播放/);
+  assert.equal(h.$('production-run-video').src,gitMedia);
+  assert.equal(gitRegister(h).disabled,false);
+});
+
 test('Git preview requests recover by original key and catalogue reads do not leak into a switched project', async () => {
   const h = harness();
   h.state.gitData = {available:true,bases:[gitBase],previews:[]};

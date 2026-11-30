@@ -23,6 +23,7 @@ from .hyperframes_film_execution import (
     film_job_resources, stage_film_execution_snapshot, verify_completed_film_output,
 )
 from .hyperframes_film_export import MAX_MEDIA_BYTES
+from .hyperframes_film_limits import film_frame_range
 from .hyperframes_film_snapshot import decode_film_execution_snapshot, require
 from .motion_render_adapter import UNAVAILABLE
 from .motion_render_k8s import ANNOTATION, _subset
@@ -53,12 +54,13 @@ def verify_execution_admission(value, *, image, runtime_fingerprint, trusted_hos
 
 
 def verify_film_media(path, snapshot, *, cancel_event=None):
-    """Independently probe and fully decode the delivered whole-film media."""
+    """Independently probe and fully decode the delivered media."""
     require(path.is_file() and not path.is_symlink()
         and 0 < path.stat().st_size <= MAX_MEDIA_BYTES, 'hyperframes_film_media_invalid', 502)
     ffprobe = media._binary('ffprobe', os.environ.get('VIDEO_FFPROBE_BIN'))
     ffmpeg = media._binary('ffmpeg', os.environ.get('VIDEO_FFMPEG_BIN'))
-    count, seconds = snapshot['clock']['frame_count'], snapshot['clock']['frame_count'] / 24
+    count = len(film_frame_range(snapshot['clock']['frame_count'], snapshot.get('frame_window')))
+    seconds = count / 24
     try:
         probe = json.loads(media._run([ffprobe, '-v', 'error', '-show_streams', '-show_format',
             '-of', 'json', str(path)], cwd=path.parent, timeout=30, cancel_event=cancel_event))
@@ -248,12 +250,14 @@ class KubeFilmRenderer:
         require(metadata['sha256'] == job_result['artifacts']['video.mp4']['sha256'],
             'hyperframes_film_media_changed', 409)
         receipt = json.loads(_ordinary(directory / 'export-receipt.json', MAX_RESULT_JSON_BYTES))
-        count = snapshot['clock']['frame_count']
+        frame_window = snapshot.get('frame_window')
+        count = len(film_frame_range(snapshot['clock']['frame_count'], frame_window))
+        narration = (snapshot['window_contains_narration'] if frame_window is not None
+                     else snapshot['clock'].get('authority') != 'explicit_silent_intervals')
         return dict(**metadata, expected_duration_seconds=count / 24, width=snapshot['width'],
             height=snapshot['height'], fps=24, video_codec='h264', audio_codec='aac',
             audio_sample_rate=48000, audio_channels=2,
-            silent=snapshot['clock'].get('authority') == 'explicit_silent_intervals',
-            contains_narration=snapshot['clock'].get('authority') != 'explicit_silent_intervals', subtitles=False,
+            silent=not narration, contains_narration=narration, subtitles=False,
             visual_mode='hyperframes-film', snapshot_sha256=snapshot['sha256'],
             runtime_fingerprint=self.runtime, quality='draft', elapsed_seconds=0,
             film_export=dict(bundle_sha256=snapshot['bundle_sha256'], film_sha256=snapshot['film_sha256'],
@@ -261,7 +265,8 @@ class KubeFilmRenderer:
                 capture_sha256=receipt['capture_sha256'], audio_mix_sha256=receipt['audio_mix_sha256'],
                 job_result_sha256=job_result['sha256'], job_binding=resources['binding'],
                 admission_sha256=self.admission['sha256'], concatenated_scene_videos=False,
-                clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000)))
+                clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
+                **({'frame_window': frame_window} if frame_window is not None else {})))
 
     def _publish(self, source, output_dir, result):
         target = Path(output_dir)

@@ -25,6 +25,7 @@ from .hyperframes_film_browser import verify_film_browser_bundle
 from .hyperframes_film_limits import (
     MAX_FRAMES, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
     MAX_STREAM_FRAME_BYTES, STREAM_MODE, frozen_capture_mode, capture_timeout_cap,
+    film_frame_range, film_capture_order,
 )
 
 SCHEMA = 'video.hyperframes-film-offline-export.v1'
@@ -95,10 +96,12 @@ def _run(command, *, cwd, deadline):
     return stdout
 
 
-def _validate_frames(receipt, work, bundle, checksum, project):
-    count, config = project['clock']['frame_count'], bundle['root_config']
+def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None):
+    source_count, config = project['clock']['frame_count'], bundle['root_config']
+    source_frames = film_frame_range(source_count, frame_window)
+    count = len(source_frames)
     _require(type(receipt) is dict, 'hyperframes_film_export_capture_invalid', 502)
-    mode = frozen_capture_mode(config, count)
+    mode = frozen_capture_mode(config, source_count)
     _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
     streaming = mode == STREAM_MODE
     _require((receipt.get('capture_mode') == mode if 'capture_mode' in config else 'capture_mode' not in receipt),
@@ -108,6 +111,7 @@ def _validate_frames(receipt, work, bundle, checksum, project):
         and receipt.get('project_manifest_sha256') == bundle['project_manifest_sha256']
         and receipt.get('film_sha256') == project['film_sha256']
         and receipt.get('fps') == 24 and receipt.get('frame_count') == count
+        and (receipt.get('frame_window') == frame_window if frame_window is not None else 'frame_window' not in receipt)
         and receipt.get('width') == config['width'] and receipt.get('height') == config['height'],
         'hyperframes_film_export_capture_mismatch', 502)
     frames = receipt.get('frames')
@@ -145,7 +149,7 @@ def _validate_frames(receipt, work, bundle, checksum, project):
     probe = receipt.get('probe', {})
     _require(type(probe) is dict, 'hyperframes_film_export_probe_incomplete', 502)
     observations = probe.get('observations', [])
-    order = [*range(count), count - 1, 0, count // 2]
+    order = film_capture_order(source_frames)
     _require(probe.get('bundle_sha256') == checksum
         and probe.get('core_sha256') == config['hyperframes_core_sha256']
         and type(observations) is list and len(observations) == len(order)
@@ -159,7 +163,7 @@ def _validate_frames(receipt, work, bundle, checksum, project):
     prior_instances, observed_instances = {}, set()
     for index, frame in enumerate(order):
         row = observations[index]
-        _require(type(row) is dict and row.get('frame_sha256') == frames[frame]['sha256']
+        _require(type(row) is dict and row.get('frame_sha256') == frames[frame - source_frames.start]['sha256']
             and row.get('requested_frame') == frame and row.get('completed_frame') == frame
             and type(row.get('actual_seconds')) in (int, float)
             and abs(row['actual_seconds'] - frame / 24) <= 1e-7
@@ -234,7 +238,7 @@ class FilmExport:
 
 def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
         node='node', ffmpeg='ffmpeg', ffprobe='ffprobe', playwright_module=None,
-        chromium_path=None, hyperframes_dist=None, timeout_seconds=600):
+        chromium_path=None, hyperframes_dist=None, timeout_seconds=600, frame_window=None):
     """Render one frozen project, encode once, decode-check and return new bytes.
 
     The external bundle digest and release-owned hosts must be selected at the
@@ -247,13 +251,14 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
     bundle = verify_film_browser_bundle(frozen, expected_bundle_sha256=expected_bundle_sha256)
     project_files = {name[len('project/'):]: raw for name, raw in frozen.items() if name.startswith('project/')}
     project = json.loads(project_files['manifest.json'])
-    count, config = project['clock']['frame_count'], bundle['root_config']
-    mode = frozen_capture_mode(config, count)
+    source_count, config = project['clock']['frame_count'], bundle['root_config']
+    count = len(film_frame_range(source_count, frame_window))
+    mode = frozen_capture_mode(config, source_count)
     _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
     streaming = mode == STREAM_MODE
     # Only the explicit, verified short-stream contract admits an hour. A
     # historical short bundle never acquires that cap from its receipt alone.
-    cap = capture_timeout_cap(config, count)
+    cap = capture_timeout_cap(config, source_count)
     _require(cap is not None and timeout_seconds <= cap)
     _require(0 < count <= MAX_FRAMES, 'hyperframes_film_export_duration_budget')
     # yuv420p's even dimensions are a delivery requirement, not a silent crop.
@@ -279,10 +284,12 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
                 stream.write(raw)
         audio = mix_film_audio(project_files, expected_manifest_sha256=bundle['project_manifest_sha256'],
             scratch_dir=work, ffmpeg=str(binaries['ffmpeg']),
-            timeout_seconds=min(120, max(.001, deadline - time.monotonic())))
+            timeout_seconds=min(120, max(.001, deadline - time.monotonic())), frame_window=frame_window)
         (work / 'delivery.wav').write_bytes(audio.data)
         command_config = dict(bundleRoot=str(work / 'bundle'), expectedBundleSha256=expected_bundle_sha256,
             framesRoot=str(work / 'frames'))
+        if frame_window is not None:
+            command_config['frameWindow'] = frame_window
         if streaming:
             command_config['streamEncoding'] = dict(ffmpegPath=str(binaries['ffmpeg']),
                 audioInput=str(work / 'delivery.wav'), outputPath=str(work / 'film.mp4'), maxMediaBytes=MAX_MEDIA_BYTES)
@@ -297,7 +304,7 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
                 cwd=work, deadline=deadline))
         except (ValueError, UnicodeError):
             raise ServiceError('hyperframes_film_export_capture_invalid', 502) from None
-        _validate_frames(capture, work, bundle, expected_bundle_sha256, project)
+        _validate_frames(capture, work, bundle, expected_bundle_sha256, project, frame_window)
         if not streaming:
             _run([str(binaries['ffmpeg']), '-hide_banner', '-loglevel', 'error', '-nostdin', '-n',
             '-threads', '1', '-filter_threads', '1', '-framerate', '24', '-start_number', '0',
@@ -353,5 +360,7 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
         evidence_scope='actual_offline_whole_project_export_not_agent_quality_or_production_admission')
     if 'capture_mode' in config:
         receipt['capture_mode'] = mode
+    if frame_window is not None:
+        receipt.update(frame_window=frame_window, evidence_scope='actual_offline_frame_window_export')
     receipt['sha256'] = digest(receipt)
     return FilmExport(raw, receipt, capture, audio.receipt)
