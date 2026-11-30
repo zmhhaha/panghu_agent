@@ -14,6 +14,13 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
  const count=verified.project.clock?.frame_count;
  const streaming=streamEncoding!==undefined;
  check(Number.isInteger(count)&&count>0&&count<=(streaming?7200:1440),'film_capture_duration_budget');
+ const explicitMode=Object.hasOwn(verified.config,'capture_mode');
+ const mode=explicitMode?verified.config.capture_mode:(count>1440?'streaming-png-v2':'frame-files-png-v1');
+ check((mode==='streaming-png-v2'&&verified.config.capture_lifecycle==='persistent-active-modules-v1'
+    &&(explicitMode||count>1440))
+  ||(mode==='frame-files-png-v1'&&count<=1440&&!Object.hasOwn(verified.config,'capture_lifecycle')),
+  'film_capture_frozen_mode_invalid');
+ check(streaming===(mode==='streaming-png-v2'),'film_capture_mode_mismatch');
  if(streaming)check(verified.config.capture_lifecycle==='persistent-active-modules-v1','film_capture_stream_lifecycle_required');
  framesRoot=resolve(framesRoot);
  for(let ancestor=dirname(framesRoot);;ancestor=dirname(ancestor)){
@@ -44,6 +51,7 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
  }catch(error){await encoder?.abort();throw error;}
  check(ordinal===count+repeats.length&&samples.length===count,'film_capture_incomplete');
  return {schema:'video.hyperframes-film-frame-capture.'+(streaming?'v2':'v1'),bundle_sha256:expectedBundleSha256,
+  ...(explicitMode?{capture_mode:mode}:{}),
   project_manifest_sha256:verified.bundle.project_manifest_sha256,film_sha256:verified.project.film_sha256,
   fps:24,width:verified.config.width,height:verified.config.height,frame_count:count,
   frame_bytes:total,frames:samples,probe,...(streaming?{storage}:{}),

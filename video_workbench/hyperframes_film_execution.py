@@ -22,7 +22,8 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .hyperframes_film_browser import HOST_NAMES
 from .hyperframes_film_audio import _schedule, _filters
 from .hyperframes_film_export import export_film_browser_bundle, MAX_MEDIA_BYTES, _run
-from .hyperframes_film_limits import LEGACY_MAX_FRAMES, MAX_STREAM_FRAME_BYTES, STREAM_MODE
+from .hyperframes_film_limits import (LEGACY_MAX_FRAMES, MAX_STREAM_FRAME_BYTES, STREAM_MODE,
+    frozen_capture_mode)
 from .hyperframes_film_snapshot import (
     MAX_ARCHIVE_BYTES, MAX_METADATA_BYTES, decode_film_execution_snapshot, require, sha,
 )
@@ -198,7 +199,7 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
         evidence_scope='resources_not_submitted_or_cancelled')
 
 
-def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio):
+def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio, *, capture_config):
     """Bind every chain to authenticated inputs, not just to its own hashes."""
     count = snapshot['clock']['frame_count']
     clock = dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000)
@@ -231,7 +232,12 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio)
         and receipt['delivery_wav_sha256'] == audio['output']['sha256']
         and _SHA.fullmatch(audio['output']['sha256']),
         'hyperframes_film_result_original_audio_mismatch', 409)
-    streaming = count > LEGACY_MAX_FRAMES
+    mode = frozen_capture_mode(capture_config, count)
+    require(mode is not None, 'hyperframes_film_result_capture_mode_invalid', 409)
+    for document in (receipt, capture):
+        require((document.get('capture_mode') == mode if 'capture_mode' in capture_config else 'capture_mode' not in document),
+            'hyperframes_film_result_capture_mode_mismatch', 409)
+    streaming = mode == STREAM_MODE
     require(capture['schema'] == 'video.hyperframes-film-frame-capture.' + ('v2' if streaming else 'v1')
         and capture['frame_count'] == count and capture['fps'] == 24
         and capture['width'] == snapshot['width'] and capture['height'] == snapshot['height']
@@ -318,7 +324,8 @@ def verify_completed_film_output(directory, *, snapshot, expected_snapshot_sha25
             and receipt['concatenated_scene_videos'] is False
             and receipt['media']['full_decode_passed'] is True,
             'hyperframes_film_result_binding_mismatch', 409)
-        _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio)
+        _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
+            capture_config=json.loads(files['host/config.json']))
     except (KeyError, TypeError, ValueError, UnicodeError):
         raise ServiceError('hyperframes_film_result_invalid', 422) from None
     return result
@@ -357,7 +364,8 @@ def run_staged_film(input_directory, output_directory, scratch_directory, *,
     result['sha256'] = digest(result)
     try:
         _verify_receipt_bindings(snapshot, json.loads(files['project/manifest.json']), result,
-            exported.receipt, exported.capture, exported.audio_mix)
+            exported.receipt, exported.capture, exported.audio_mix,
+            capture_config=json.loads(files['host/config.json']))
     except (KeyError, TypeError, ValueError, UnicodeError):
         raise ServiceError('hyperframes_film_result_invalid', 422) from None
     for name, raw in {**entries, 'completed.json': canonical_bytes(result)}.items():

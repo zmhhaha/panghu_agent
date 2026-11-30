@@ -114,6 +114,8 @@ class ProductionRunStore:
                 audio_reuse_sha256=run['audio_reuse_sha256'], work_budget=deepcopy(run['work_budget']))
         if 'narration_resumes' in run:
             result['narration_resumes'] = deepcopy(run['narration_resumes'])
+        if 'export_retries' in run:
+            result['export_retries'] = deepcopy(run['export_retries'])
         if 'module_reuse' in run:
             result.update(module_reuse=deepcopy(run['module_reuse']),
                 module_reuse_sha256=run['module_reuse_sha256'],
@@ -390,6 +392,14 @@ class ProductionRunStore:
         return deepcopy(value)
 
     def _require_film_configuration(self, run):
+        from .production_export_retry import receipt as export_receipt
+        exported = export_receipt(run)
+        if exported is not None:
+            current = self._film_service().export_readiness()
+            require(current.get('available') is True
+                and current.get('configuration_sha256') == exported['target_configuration']['sha256'],
+                'production_run_export_configuration_changed', 409)
+            return
         current = self._check_film_configuration(self._film_service().readiness())
         require(current == run['film_creation_configuration'],
             'production_run_film_configuration_changed', 409)
@@ -1713,6 +1723,49 @@ class ProductionRunStore:
                 new_scene_modules=len(run['items'])-material['index'],whole_film_renders=1)
             return result
 
+    def retry_export(self, owner, run_id, request, idem):
+        from .production_export_retry import receipt, resume, validate_request
+        validate_request(request)
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
+        with self.store.lock, self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            previous = receipt(run)
+            if previous is not None and previous['request_id'] == idem:
+                require(previous['request'] == request, 'idempotency_conflict', 409)
+                return self.public(run, current=self._matches(run, project, db))
+            self.store._revision(project, request['expected_revision'])
+            return resume(self, db, run, project, request, idem)
+
+    def export_retry_preflight(self, owner, run_id):
+        """Read only original local custody; no readiness, client or work creation."""
+        from contextlib import closing
+        from pathlib import Path
+        from .production_export_retry import inspect
+        path = Path(self.store.path).resolve(strict=True)
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            result = dict(schema='video.production-export-retry-preflight.v1', run_id=run_id,
+                project_id=run['project_id'], expected_revision=project['revision'], run_sha256=digest(run),
+                admission_readiness_checked=False, submissions=0, new_recordings=0, new_scene_modules=0,
+                whole_film_renders=1, maximum_timeout_seconds=1200, eligible=False)
+            try:
+                material = inspect(self, db, run, project)
+            except ServiceError as error:
+                if error.status == 404:
+                    raise
+                result['reason'] = error.code
+                return result
+            result.update(eligible=True, reason=None, film_sha256=run['film_sha256'],
+                library_binding=deepcopy(run.get('library_binding')), recordings=material['recordings'],
+                modules=material['modules'], previous_render_id=material['previous_operation']['id'],
+                previous_snapshot_sha256=material['previous_snapshot']['sha256'])
+            return result
+
     def cancel(self, owner, run_id):
         with self.store.lock:
             with self.store.transaction() as db:
@@ -2048,6 +2101,10 @@ class ProductionRunStore:
         if recovery_receipt(run) is not None:
             with self.store.transaction() as db:
                 verify_before_admission(self, db, run)
+        from .production_export_retry import verify as verify_export
+        with self.store.transaction() as db:
+            exported = verify_export(self, db, run)
+        require(exported is None or phase == 'draft', 'production_run_export_retry_authoring_forbidden', 409)
         configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
         if phase == 'audio':
             return dict(expected_revision=revision)
@@ -2064,6 +2121,11 @@ class ProductionRunStore:
             configuration_sha256=configuration_sha256)
         if 'source_runtime_admission_receipt' in run:
             result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
+        if exported is not None:
+            result.update(timeout_seconds=exported['request']['timeout_seconds'],
+                execution_mode=exported['request']['execution_mode'],
+                configuration_sha256=exported['target_configuration']['sha256'],
+                source_runtime_admission_receipt=deepcopy(exported['runtime_admission_receipt']))
         return result
 
     @staticmethod

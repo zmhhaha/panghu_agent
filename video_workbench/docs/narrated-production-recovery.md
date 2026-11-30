@@ -54,3 +54,28 @@ GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创�
 恢复成功与视觉通过分开记录；未执行独立评价时必须记录为未评价。
 成片真正完成后，已有评审流程使用共用采样及原 `production-review` Skill；
 视觉模型看的是样帧，配音绑定、时钟和编码检查不等于自动发音或听感评价。
+
+## 所有镜头完成后的单次续导出
+
+若有声影片的全部模块、原录音均已完成，但整片导出失败，可先读取
+`GET /api/production-runs/{run_id}/retry-export`。预检只核对本地原件与真实
+停止记录，不提交任务、不查询作者或远端准入。实际重试接口为：
+
+```http
+POST /api/production-runs/{run_id}/retry-export
+Idempotency-Key: one-persistent-export-retry-key
+Content-Type: application/json
+
+{"expected_revision":26,"timeout_seconds":1200,"execution_mode":"streaming-png-v2"}
+```
+
+同样支持 `/api/v1/`。revision 与执行预算必须明确传入；短片不得超过 1200 秒。
+旧导出必须已处于失败终态且有停止证明，活动、未知、孤立或无停止证据的工作
+会阻止重试。项目内容、录音、全部模块包、资产、时钟、目标及 WikiSkill 绑定
+均重新校验。服务保留原失败操作、snapshot、期限和完整原 run，持久保存一次
+续导出 receipt，然后以新导出键继续同一个 run。响应丢失时复用原幂等键。
+
+该 receipt 只允许 **0 个作者任务、0 份新录音、1 次新整片导出**，不会换项目、
+换影片、补画或自动改片。作者配置与原包保持原身份；显式流式捕获走独立准入的
+导出配置、执行端与日志。服务未配置这一执行准入时会拒绝，不能将模式字段发给
+旧执行端。新导出成功后沿用现有序列登记及评审入口，仍不声称已完成视觉评价。

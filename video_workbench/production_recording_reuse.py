@@ -59,6 +59,11 @@ def recovery_receipt(run):
 
 
 def child_configuration(run,phase,index=None):
+    if phase == 'draft':
+        from .production_export_retry import receipt as export_receipt
+        exported = export_receipt(run)
+        if exported is not None:
+            return exported['target_configuration']['sha256']
     receipt=recovery_receipt(run)
     if receipt is not None and phase=='module' and type(index) is int and index<receipt['prefix_count']:
         return receipt['source_configuration']['sha256']
@@ -120,18 +125,21 @@ def _module_child(db,run,intent,configuration_sha256):
     return child
 
 
-def _prefix(runs,db,run,count,source_configuration):
+def _prefix(runs,db,run,count,source_configuration=None,*,creation=None):
     from .creative_film_module_contract import predecessor_from_package
     from .hyperframes_film_project import module_identity
     entries=[];previous=None
     for index in range(count):
         item=run['items'][index];intent=run['intents']['module:'+str(index)]
-        child=_module_child(db,run,intent,source_configuration['sha256'])
-        material=runs._film_service().module_reuse_material(db,run['owner'],item['module_version_id'])
+        expected = source_configuration['sha256'] if source_configuration is not None else child_configuration(run,'module',index)
+        child=_module_child(db,run,intent,expected)
+        configuration = source_configuration if source_configuration is not None else child['configuration']
+        service = creation if creation is not None else runs._film_service()
+        material=service.module_reuse_material(db,run['owner'],item['module_version_id'])
         version,package,assets=(material[k] for k in ('version','package','assets'))
         document,module=package['input_document'],package['result']['module'];context=document['film_context']
-        require(child['configuration']==source_configuration
-            and package['profile']['bundle_manifest_sha256']==source_configuration['bundle_manifest_sha256']
+        require(child['configuration']==configuration
+            and package['profile']['bundle_manifest_sha256']==configuration['bundle_manifest_sha256']
             and child.get('library_binding')==child['request'].get('library_binding')==run.get('library_binding')
             and version['owner']==run['owner'] and version['project_id']==run['project_id']
             and version['scene_id']==item['scene_id'] and version['operation_id']==child['id']==item['module_operation_id']
@@ -145,7 +153,7 @@ def _prefix(runs,db,run,count,source_configuration):
             and document['target']==run['module_targets'][index]
             and document['scene']['scene_id']==item['scene_id']
             and document['scene']['audio_sha256']==item['audio_sha256']
-            and document['constraints']['runtime_identity']==source_configuration['runtime_capabilities']['runtime_identity']
+            and document['constraints']['runtime_identity']==configuration['runtime_capabilities']['runtime_identity']
             and module_identity(module)==item['module_sha256'] and module['engine']==item['module_engine'])
         require(all(name in assets and hashlib.sha256(assets[name]).hexdigest()==checksum
             for name,checksum in document['assets'].items()))
@@ -163,6 +171,8 @@ def _prefix(runs,db,run,count,source_configuration):
 
 
 def _no_orphans(db,run):
+    from .production_export_retry import receipt as export_receipt, verify_previous_render
+    exported = export_receipt(run)
     known={intent['key']:None for intent in run['intents'].values() if intent['phase']=='module'}
     for retry in run.get('module_retries',[]):
         if retry.get('schema')==SCHEMA:
@@ -207,6 +217,9 @@ def _no_orphans(db,run):
             (run['project_id'],)):
         child=json.loads(row[5]);request=child.get('request',{})
         if request.get('production_run_id')!=run['id'] and not row[3].startswith(prefix):continue
+        if exported is not None and row[0] == exported['previous_operation_id']:
+            verify_previous_render(db,run,exported)
+            continue
         intent=run['intents'].get('draft');configuration=child.get('configuration')
         require(type(intent) is dict and intent.get('phase')=='draft' and intent.get('index') is None
             and child.get('kind')=='render'
@@ -220,7 +233,7 @@ def _no_orphans(db,run):
             and request.get('module_version_ids')==[i['module_version_id'] for i in run['items']]
             and request.get('module_targets')==run['module_targets']
             and type(configuration) is dict and configuration.get('sha256')==child.get('configuration_sha256')
-                ==request.get('configuration_sha256')==run['film_creation_configuration']['configuration_sha256']
+                ==request.get('configuration_sha256')==child_configuration(run,'draft')
             and digest({k:v for k,v in configuration.items() if k!='sha256'})==configuration['sha256']
             and child.get('status') in {'queued','submitting','running','cancelling','completed','failed','cancelled','timed_out','needs_input'}
             and (child['status'] in {'queued','submitting','running','cancelling'} or child.get('stop_proven') is True),
@@ -286,7 +299,10 @@ def inspect_preparation(runs,db,run,project):
 def verify_before_admission(runs,db,run):
     receipt=recovery_receipt(run)
     if receipt is None:return
-    require(runs._film_service().configuration==receipt['target_configuration'])
+    from .production_export_retry import receipt as export_receipt
+    exported = export_receipt(run)
+    actual = runs._film_service().configuration if exported is None else exported['source_configuration']
+    require(actual==receipt['target_configuration'])
     request=runs._film_module_request(run,receipt['prefix_count'],receipt['previous_intent']['request']['expected_revision'])
     request['configuration_sha256']=receipt['source_configuration']['sha256']
     require(digest(request)==receipt['previous_request_sha256'])

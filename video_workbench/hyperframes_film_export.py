@@ -1,8 +1,8 @@
 """Offline verified project -> full frames -> one MP4 with the original audio clock.
 
 No Agent, business adoption, Job submission or production admission runs here.
-Short frozen films retain their PNG inventory. Longer films use a bounded PNG
-pipe into one continuous encoder, under the same root-project frame clock.
+The trusted frozen capture mode selects frame files or a bounded PNG pipe
+into one continuous encoder, under the same root-project frame clock.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .hyperframes_film_audio import mix_film_audio
 from .hyperframes_film_browser import verify_film_browser_bundle
 from .hyperframes_film_limits import (
     MAX_FRAMES, LEGACY_MAX_FRAMES, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
-    MAX_STREAM_FRAME_BYTES, STREAM_MODE,
+    MAX_STREAM_FRAME_BYTES, STREAM_MODE, frozen_capture_mode,
 )
 
 SCHEMA = 'video.hyperframes-film-offline-export.v1'
@@ -97,7 +97,12 @@ def _run(command, *, cwd, deadline):
 
 def _validate_frames(receipt, work, bundle, checksum, project):
     count, config = project['clock']['frame_count'], bundle['root_config']
-    streaming = count > LEGACY_MAX_FRAMES
+    _require(type(receipt) is dict, 'hyperframes_film_export_capture_invalid', 502)
+    mode = frozen_capture_mode(config, count)
+    _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
+    streaming = mode == STREAM_MODE
+    _require((receipt.get('capture_mode') == mode if 'capture_mode' in config else 'capture_mode' not in receipt),
+        'hyperframes_film_export_capture_mode_mismatch', 502)
     _require(type(receipt) is dict and receipt.get('schema') == 'video.hyperframes-film-frame-capture.' + ('v2' if streaming else 'v1')
         and receipt.get('bundle_sha256') == checksum
         and receipt.get('project_manifest_sha256') == bundle['project_manifest_sha256']
@@ -243,8 +248,11 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
     project_files = {name[len('project/'):]: raw for name, raw in frozen.items() if name.startswith('project/')}
     project = json.loads(project_files['manifest.json'])
     count, config = project['clock']['frame_count'], bundle['root_config']
-    streaming = count > LEGACY_MAX_FRAMES
-    _require(timeout_seconds <= (MAX_TIMEOUT_SECONDS if streaming else 1200))
+    mode = frozen_capture_mode(config, count)
+    _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
+    streaming = mode == STREAM_MODE
+    # A faster capture mode does not enlarge a short film's time grant.
+    _require(timeout_seconds <= (MAX_TIMEOUT_SECONDS if count > LEGACY_MAX_FRAMES else 1200))
     _require(0 < count <= MAX_FRAMES, 'hyperframes_film_export_duration_budget')
     # yuv420p's even dimensions are a delivery requirement, not a silent crop.
     _require(config['width'] % 2 == 0 and config['height'] % 2 == 0,
@@ -341,5 +349,7 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
             bytes=len(raw), sha256=_sha(raw), full_decode_passed=True, starts_at_zero=True),
         sound_effects_mixed=False, concatenated_scene_videos=False,
         evidence_scope='actual_offline_whole_project_export_not_agent_quality_or_production_admission')
+    if 'capture_mode' in config:
+        receipt['capture_mode'] = mode
     receipt['sha256'] = digest(receipt)
     return FilmExport(raw, receipt, capture, audio.receipt)
