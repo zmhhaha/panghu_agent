@@ -149,7 +149,7 @@ test('a measured finding opens the exact frame, persists separately from manual 
   highlight.style={};
   Object.assign(player,{currentTime:0,duration:4,videoWidth:160,videoHeight:90,clientWidth:320,clientHeight:240});
   await h.load();
-  assert.match(history.textContent,/字幕裁切 · 无法检测/);
+  assert.match(history.textContent,/字幕裁切 · 抽帧证据不足/);
   const thumbnail=history.find(row=>row.className==='refinement-frame-button');
   assert.equal(thumbnail.children[0].src,'/api/v1/refinements/default/frames/frame-004');
   await thumbnail.emit('click');
