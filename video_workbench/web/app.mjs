@@ -18,12 +18,14 @@ import { createBatchPanel, batchErrorLabel } from './batch.mjs';
 import { createContinuityPanel, createContinuityDraftRequest, continuityErrorLabel } from './continuity.mjs';
 import { projectDurationSummary, durationSummaryLines, plannedSceneSeconds } from './duration.mjs';
 import { createProjectManagement } from './project-management.mjs';
+import { createWordAlignmentPanel } from './word-alignment.mjs';
 
 const $ = id => document.getElementById(id);
 const nativeMediaIds = ['audio-preview', 'motion-timing-audio', 'batch-audio-preview',
   'project-player-audio', 'motion-render-video', 'production-run-video', 'refinement-video'];
 const state = createWorkspaceState();
 const intentKeys = createIntentKeys();
+const wordAlignmentPanel = createWordAlignmentPanel({ document, request });
 const drafts = new Map();
 const feedbacks = new Map();
 const pending = new Set();
@@ -822,6 +824,7 @@ function renderAudio(scene, project) {
     $('audio-preview').load(); displayedAudioVersion = candidate?.id ?? null;
   }
   $('audio-preview').hidden = !candidate;
+  wordAlignmentPanel.select(project, scene, candidate);
   const adopted = candidate?.id === scene.head_audio_version_id;
   $('audio-version-badge').hidden = !candidate;
   $('audio-version-badge').textContent = candidate?.stale ? '需更新' : adopted ? '已采用配音' : '候选配音';
@@ -1004,7 +1007,7 @@ function render() {
   motionPanel.render();
   batchPanel.render();
   continuityPanel.render();
-  if (!project) return;
+  if (!project) { wordAlignmentPanel.select(null); return; }
   project.scenes ??= [];
   $('project-title').textContent = project.title;
   const duration = project.scenes.reduce((sum, scene) => sum + Number(scene.duration_seconds || 0), 0);
@@ -1042,7 +1045,11 @@ function render() {
     $('scene-title').textContent = scene?.title ?? '安排一个新镜头';
     renderEditor(scene, project);
   }
-  if (!scene || editor === 'new') { lockProductionControls(); return; }
+  if (!scene || editor === 'new') {
+    wordAlignmentPanel.select(null);
+    lockProductionControls();
+    return;
+  }
   const materialsKey = `${project.id}:${scene.id}`;
   if (staticMaterialsScene !== materialsKey) {
     staticMaterialsScene = materialsKey;

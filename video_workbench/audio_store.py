@@ -88,6 +88,10 @@ class AudioStoreMixin:
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                 scene_id TEXT NOT NULL, idem TEXT NOT NULL, request_hash TEXT NOT NULL,
                 document TEXT NOT NULL, UNIQUE(owner, idem));
+            CREATE TABLE IF NOT EXISTS audio_word_alignments (
+                audio_version_id TEXT PRIMARY KEY REFERENCES audio_versions(id),
+                project_id TEXT NOT NULL, scene_id TEXT NOT NULL,
+                document TEXT NOT NULL, document_sha256 TEXT NOT NULL);
         ''')
 
     def configure_speech_provider(self, model, voice, voices=None):
@@ -270,16 +274,116 @@ class AudioStoreMixin:
                 self._save(db, project)
         return self.project(owner, project_id)
 
+    def _owned_audio_version(self, db, owner, version_id):
+        row = db.execute('SELECT a.document,a.data,a.project_id,a.scene_id FROM audio_versions a '
+                         'JOIN projects p ON a.project_id=p.id WHERE a.id=? AND p.owner=?',
+                         (version_id, owner)).fetchone()
+        if row is None:
+            raise ServiceError('not_found', 404)
+        project = self._project(db, owner, row['project_id'])
+        metadata = json.loads(row['document'])
+        return project, dict(metadata, data=bytes(row['data']), project_id=row['project_id'], scene_id=row['scene_id'])
+
     def audio_version(self, owner, version_id):
         with self.transaction() as db:
-            row = db.execute('SELECT a.document,a.data,a.project_id,a.scene_id FROM audio_versions a '
-                             'JOIN projects p ON a.project_id=p.id WHERE a.id=? AND p.owner=?',
-                             (version_id, owner)).fetchone()
-            if row is None:
-                raise ServiceError('not_found', 404)
-            self._project(db, owner, row['project_id'])
-            metadata = json.loads(row['document'])
-            return dict(metadata, data=bytes(row['data']), project_id=row['project_id'], scene_id=row['scene_id'])
+            _, audio = self._owned_audio_version(db, owner, version_id)
+            return audio
+
+    def _alignment_beats(self, db, project, scene, audio, *, checked=None):
+        from .motion import make_beats
+        from .motion_snapshot import _audio
+
+        if scene is None:
+            raise ServiceError('word_alignment_stale', 409)
+        current = narration_document(scene, self._project_speech_provider(project))
+        if (audio['input_sha256'] != narration_binding(current)
+                or audio['narration'] != current['narration']):
+            raise ServiceError('word_alignment_stale', 409)
+        if audio.get('origin') == 'tts':
+            row = db.execute('SELECT document FROM audio_operations WHERE id=? AND project_id=? AND scene_id=?',
+                             (audio['operation_id'], project['id'], scene['id'])).fetchone()
+            operation = json.loads(row['document']) if row is not None else {}
+            if (operation.get('candidate_id') != audio['id'] or operation.get('status') != 'completed'
+                    or operation.get('input') != current):
+                raise ServiceError('word_alignment_stale', 409)
+        checked = _audio(audio, include_data=False) if checked is None else checked
+        if checked['spoken_text'] != current['spoken_text']:
+            raise ServiceError('word_alignment_stale', 409)
+        return make_beats(current['narration'], checked['spoken_text']), checked
+
+    @staticmethod
+    def _validated_alignment(document, beats, checked):
+        from .word_alignment import validate_word_alignment
+
+        validated = validate_word_alignment(document, beats)
+        if (validated['audio_sha256'] != checked['sha256']
+                or validated['audio_seconds'] != checked['duration_seconds']):
+            raise ServiceError('word_alignment_audio_mismatch', 409)
+        return validated
+
+    @staticmethod
+    def _alignment_record(db, project, scene_id, audio):
+        return db.execute('SELECT document,document_sha256 FROM audio_word_alignments '
+                          'WHERE audio_version_id=? AND project_id=? AND scene_id=?',
+                          (audio['id'], project['id'], scene_id)).fetchone()
+
+    def _stored_alignment(self, record, beats, checked):
+        try:
+            document = json.loads(record['document'])
+            if digest(document) == record['document_sha256']:
+                return self._validated_alignment(document, beats, checked)
+        except (ServiceError, ValueError, TypeError, KeyError, RecursionError):
+            return None
+
+    def _recording_word_alignment(self, db, project, scene, audio, *, checked=None):
+        record = self._alignment_record(db, project, scene['id'], audio)
+        if record is None:
+            return None
+        try:
+            beats, checked = self._alignment_beats(db, project, scene, audio, checked=checked)
+        except (ServiceError, ValueError, TypeError, KeyError, RecursionError):
+            return None
+        alignment = self._stored_alignment(record, beats, checked)
+        if alignment is not None:
+            return dict(beats=beats, alignment=alignment)
+
+    @staticmethod
+    def _alignment_view(audio, status, beats=None, alignment=None):
+        return dict(status=status, audio_version_id=audio['id'], audio_sha256=audio['sha256'],
+                    project_id=audio['project_id'], scene_id=audio['scene_id'], beats=beats, alignment=alignment)
+
+    def audio_word_alignment(self, owner, version_id):
+        with self.transaction() as db:
+            project, audio = self._owned_audio_version(db, owner, version_id)
+            scene_id = audio['scene_id']
+            scene = next((item for item in project['scenes'] if item['id'] == scene_id), None)
+            try:
+                beats, checked = self._alignment_beats(db, project, scene, audio)
+            except (ServiceError, ValueError, TypeError, KeyError, RecursionError):
+                return self._alignment_view(audio, 'stale')
+            record = self._alignment_record(db, project, scene_id, audio)
+            if record is None:
+                return self._alignment_view(audio, 'unavailable', beats=beats)
+            alignment = self._stored_alignment(record, beats, checked)
+            if alignment is None:
+                return self._alignment_view(audio, 'stale')
+            return self._alignment_view(audio, 'available', beats, alignment)
+
+    def import_audio_word_alignment(self, owner, version_id, document):
+        with self.transaction() as db:
+            project, audio = self._owned_audio_version(db, owner, version_id)
+            scene_id = audio['scene_id']
+            scene = next((item for item in project['scenes'] if item['id'] == scene_id), None)
+            beats, checked = self._alignment_beats(db, project, scene, audio)
+            alignment = self._validated_alignment(document, beats, checked)
+            checksum = digest(alignment)
+            existing = self._alignment_record(db, project, scene_id, audio)
+            if existing is None:
+                db.execute('INSERT INTO audio_word_alignments VALUES (?,?,?,?,?)',
+                           (version_id, project['id'], scene_id, json.dumps(alignment, ensure_ascii=False), checksum))
+            elif existing['document_sha256'] != checksum:
+                raise ServiceError('word_alignment_import_conflict', 409)
+            return self._alignment_view(audio, 'available', beats, alignment)
 
     def adopt_audio(self, owner, scene_id, version_id, expected_head):
         project_id = self.scene_project(owner, scene_id)

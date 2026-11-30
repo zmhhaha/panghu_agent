@@ -135,13 +135,16 @@ class ProductionGitPreviews:
     def _source_paths(db, operation):
         if 'git_edit' in operation:
             return operation['git_edit']['source_paths']
+        from .production_word_keywords import keyword_entry
+        keyword_scenes = {cue['scene_id'] for cue in operation['request'].get('word_keywords', ())}
         paths = []
         for version_id in operation['request']['module_version_ids']:
-            row = db.execute("""SELECT json_extract(package, '$.result.module.entry')
+            row = db.execute("""SELECT json_extract(package, '$.result.module.entry'), scene_id
                 FROM film_module_versions WHERE id=? AND owner=? AND project_id=?""",
                 (version_id, operation['owner'], operation['project_id'])).fetchone()
             require(row is not None and type(row[0]) is str, 'production_workspace_source_changed', 409)
-            paths.append('project/' + row[0])
+            entry = keyword_entry(row[0]) if row[1] in keyword_scenes else row[0]
+            paths.append('project/' + entry)
         return paths
 
     def start(self, owner, project_id, request, idem):

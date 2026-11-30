@@ -31,7 +31,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         runtime_fingerprint, runtime_identity, module_targets, host_files,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
-        target_configuration_sha256=None, execution_mode=None):
+        target_configuration_sha256=None, execution_mode=None, word_keywords=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -130,6 +130,9 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
             target_configuration_sha256=target_configuration_sha256)
     used = {name for module in modules for name in module['assets']}
     _require(used <= set(assets), 'film_production_asset_binding_mismatch', 409)
+    if word_keywords:
+        from .production_word_keywords import compile_keyword_modules
+        modules, boundaries = compile_keyword_modules(modules, boundaries, film, word_keywords)
     project = compile_film_project(film=film, film_sha256=film_sha256, modules=modules,
         recordings=recordings, boundaries=boundaries,
         assets={name: assets[name] for name in used}, runtime_fingerprint=runtime)
@@ -161,5 +164,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
             source_run_id=policy['source']['run_id'], source_run_sha256=policy['source']['run_sha256'],
             source_snapshot_sha256=policy['source']['snapshot_sha256'],
             module_package_sha256s=[digest(package) for package in frozen])
+    if word_keywords:
+        manifest['word_keywords'] = deepcopy(word_keywords)
     manifest['sha256'] = digest(manifest)
     return dict(snapshot=snapshot, manifest=manifest)

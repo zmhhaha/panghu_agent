@@ -815,7 +815,7 @@ class FilmCreationStore:
     def start_render(self, owner, project_id, request, idem):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
             'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'},
-            optional={'source_runtime_admission_receipt', 'execution_mode'})
+            optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords'})
         fingerprint = digest(dict(project_id=project_id, request=request))
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'render', fingerprint):
@@ -827,6 +827,13 @@ class FilmCreationStore:
             else:
                 self._configured(request)
             project, film = self._film(db, owner, project_id, request)
+            keywords = request.get('word_keywords')
+            if keywords is not None:
+                row = db.execute('SELECT document FROM production_runs WHERE id=? AND owner=? AND project_id=?',
+                                 (request['production_run_id'], owner, project_id)).fetchone()
+                run = json.loads(row[0]) if row is not None else {}
+                require(keywords == run.get('word_keywords') and request['film_sha256'] == run.get('film_sha256'),
+                        'production_word_keywords_changed', 409)
             ids = request['module_version_ids']
             require(type(ids) is list and len(ids) == len(film['scenes'])
                 and all(type(value) is str and 1 <= len(value) <= 100 for value in ids)
@@ -866,7 +873,7 @@ class FilmCreationStore:
                 timeout_seconds=request['timeout_seconds'], source_runtime_admission=source_policy,
                 source_runtime_admission_receipt=source_receipt,
                 target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
-                execution_mode=request.get('execution_mode'))
+                execution_mode=request.get('execution_mode'), word_keywords=keywords)
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()

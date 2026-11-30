@@ -265,6 +265,8 @@ def validate_child_request(creation, db, owner, project_id, request, idem):
         module_targets=run['module_targets'], production_run_id=run['id'],
         timeout_seconds=value['request']['timeout_seconds'], execution_mode=value['request']['execution_mode'],
         configuration_sha256=settings.configuration['sha256'], source_runtime_admission_receipt=runtime_receipt)
+    if 'word_keywords' in run:
+        expected['word_keywords'] = run['word_keywords']
     require(request == expected and value['runtime_admission_receipt'] == runtime_receipt
         and run['intents']['draft'].get('request_sha256') == digest(request)
         and run['intents']['draft'].get('request') == {'expected_revision': request['expected_revision']}

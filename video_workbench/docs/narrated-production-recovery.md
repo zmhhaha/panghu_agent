@@ -133,3 +133,18 @@ Content-Type: application/json
 发送预览请求采用的原 `expected_revision`。新预览会进入 `registering`，从冻结的修改导出整片。
 继续轮询到 `registered` 后读取 `registered_version_id`。失败后保留预览，并通过
 `registration_error` 返回登记错误。请求响应丢失时，用原幂等键及原请求恢复同一次提交。
+
+## 用实际旁白触发关键词动画
+
+从 `GET /api/v1/audio-versions/{version_id}/word-alignment` 读取录音的时间轴。
+使用现有写权限向同一路径 POST `video.word-alignment.v1` 产物。
+服务校验录音摘要、实际朗读文本和原文映射。模型时间保留待人工核对状态。
+工作台在试听这份录音时同步高亮，并可查看每个单元的字符范围。
+
+调用 `POST /api/v1/projects/{project_id}/production-runs` 时使用已完成的原制作
+`reuse_audio_from_run_id`、`audio_mode: "narration"`、当前方案及修订号。
+可明确提交 `word_keywords` 数组，每项包含 `scene_id`、`spoken_start`
+及右端不包含的 `spoken_end`，按实际朗读文本的 Unicode 字符位置计数。
+例如 `{"scene_id":"scene-id","spoken_start":3,"spoken_end":5}`。
+所选范围必须与实际时间单元边界一致。HyperFrames 将录音时间加上镜头前留白，
+并在该镜的实际帧上显示选定关键词。原任务的录音直接复用。

@@ -141,6 +141,8 @@ class ProductionRunStore:
             result['resource_deadline_resumes'] = deepcopy(run['resource_deadline_resumes'])
         if 'module_retries' in run:
             result['module_retries'] = deepcopy(run['module_retries'])
+        if 'word_keywords' in run:
+            result['word_keywords'] = deepcopy(run['word_keywords'])
         return result
 
     @staticmethod
@@ -708,7 +710,7 @@ class ProductionRunStore:
         required = {'expected_revision', 'joint_plan_version_id'}
         require(type(request) is dict and required <= set(request) <= required | {
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
-            'reuse_completed_prefix_from_run_id'}
+            'reuse_completed_prefix_from_run_id', 'word_keywords'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -722,6 +724,9 @@ class ProductionRunStore:
                 'production_run_module_reuse_unsupported')
         audio_mode = request.get('audio_mode', 'narration')
         require(type(audio_mode) is str and audio_mode in {'narration', 'silent'})
+        if 'word_keywords' in request:
+            require(audio_mode == 'narration' and 'reuse_audio_from_run_id' in request,
+                    'production_word_recording_reuse_required', 422)
         if audio_mode == 'silent':
             require('reuse_audio_from_run_id' not in request, 'production_run_silent_audio_reuse_conflict')
         resource_authoring = request.get('resource_authoring')
@@ -964,6 +969,10 @@ class ProductionRunStore:
                     require(self.sequence_store is not None and configuration is not None,
                         'production_run_sequence_unavailable', 503)
                 self._reuse_audio(db, run, request['reuse_audio_from_run_id'])
+            if 'word_keywords' in request:
+                require(self._uses_film(run), 'production_word_keywords_renderer_unsupported', 409)
+                from .production_word_keywords import freeze_keywords
+                run['word_keywords'] = freeze_keywords(self.store, db, project, run, request['word_keywords'])
             if 'reuse_completed_prefix_from_run_id' in request:
                 from .production_module_reuse import attach
                 attach(self, db, run, request['reuse_completed_prefix_from_run_id'])
@@ -2119,6 +2128,8 @@ class ProductionRunStore:
             module_targets=deepcopy(run['module_targets']), production_run_id=run['id'],
             timeout_seconds=render_timeout(round(run['film']['total_seconds'] * 24)),
             configuration_sha256=configuration_sha256)
+        if 'word_keywords' in run:
+            result['word_keywords'] = deepcopy(run['word_keywords'])
         if 'source_runtime_admission_receipt' in run:
             result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
         if exported is not None:

@@ -406,10 +406,18 @@ class SceneSourceImportResumeWindow(SceneSourceImportResume):
     ack_unused_allocation_only: bool = Field(strict=True)
 
 
+class ProductionWordKeyword(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    scene_id: str = Field(min_length=1, max_length=100)
+    spoken_start: int = Field(strict=True, ge=0, le=10000)
+    spoken_end: int = Field(strict=True, ge=1, le=10000)
+
+
 class ProductionRunRequest(Revision):
     joint_plan_version_id: str = Field(min_length=1, max_length=100)
     audio_mode: Literal['narration', 'silent'] | None = Field(default=None)
     reuse_audio_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
+    word_keywords: list[ProductionWordKeyword] | None = Field(default=None, min_length=1, max_length=12)
     reuse_completed_prefix_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     resource_authoring: dict[str, dict] | None = Field(default=None, min_length=1, max_length=8)
     resource_plan: dict | None = Field(default=None)
@@ -1037,6 +1045,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .production_selection_http import register_production_selection_routes
     register_production_selection_routes(app, store=store, sequences=production_sequence_store,
         identity=identity, mutation=mutation, idempotency=idempotency)
+
+    from .audio_word_alignment_http import register_word_alignment_routes
+    register_word_alignment_routes(app, store=store, identity=identity, mutation=mutation)
 
     from .production_status_http import register_production_status_routes
     register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,

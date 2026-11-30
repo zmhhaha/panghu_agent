@@ -1,5 +1,6 @@
 """Stopped handoff assembly fixtures, without browser or live Agent calls."""
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,32 @@ def test_structurally_valid_predecessor_must_be_the_actual_collected_previous_re
     value = assembly_input(tmp_path, wrong_predecessor=True)
     with pytest.raises(ServiceError, match='exact_predecessor_mismatch'):
         assemble_film_production(**value)
+
+
+def test_word_keyword_changes_only_selected_module_and_keeps_original_sound(tmp_path):
+    value = assembly_input(tmp_path, transform=True)
+    first, second = value['film']['scenes']
+    selected = dict(scene_id=second['scene_id'], audio_sha256=second['audio_sha256'],
+                    alignment_sha256='b' * 64, spoken_start=0, spoken_end=2,
+                    text='圆点', start=.125, end=.25)
+    before = assemble_film_production(**value)['snapshot']
+    result = assemble_film_production(**value, word_keywords=[selected])
+    after = result['snapshot']
+    assert after['clock'] == before['clock'] and after['recording_sha256'] == before['recording_sha256']
+    assert result['manifest']['word_keywords'] == [selected]
+    files = decode_film_execution_snapshot(after, expected_snapshot_sha256=after['sha256'],
+        **{key: value[key] for key in ('runtime_fingerprint', 'trusted_host_sha256', 'image')})
+    manifest = json.loads(files['project/manifest.json'])
+    modules = {module['scene_id']: module for module in manifest['modules'] if module['role'] == 'scene'}
+    assert modules[first['scene_id']]['module_sha256'] == before['module_sha256'][modules[first['scene_id']]['module_id']]
+    changed = modules[second['scene_id']]
+    assert changed['entry'].endswith('/word-keyword-cue.mjs')
+    assert manifest['boundaries'][0]['to_module_sha256'] == changed['module_sha256']
+    original = value['packages'][1]['result']['module']
+    assert files['project/' + original['entry']] == original['files'][original['entry']].encode()
+    assert b'await scene.renderAt(context)' in files['project/' + changed['entry']]
+    with pytest.raises(ServiceError, match='production_word_keywords_changed'):
+        assemble_film_production(**value, word_keywords=[dict(selected, audio_sha256='a' * 64)])
 
 
 @pytest.mark.parametrize('change', ['order', 'missing', 'extra', 'film', 'target', 'runtime', 'image', 'host', 'recording'])

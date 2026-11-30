@@ -14,7 +14,8 @@ class Element {
     this.value = ''; this.content = ''; this.hidden = false; this.disabled = false;
     this.checked = false; this.open = false; this.paused = true;
     const classes = new Set();
-    this.classList = { toggle(name, enabled) { enabled ? classes.add(name) : classes.delete(name); } };
+    this.classList = { contains: name => classes.has(name),
+      toggle(name, enabled) { enabled ? classes.add(name) : classes.delete(name); } };
   }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return [this.content, ...this.children.map(row => row.textContent)].join('\n'); }
@@ -68,6 +69,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     assert.ok(node, `Missing real application element ${id}`); return node;
   };
   const pageEvents = new Element(), windowEvents = new Element(), calls = [], timers = new Map(), frames = new Map();
+  $('audio-word-alignment').open = true;
   let timerSequence = 0, frameSequence = 0, releaseMotionRead, delayMotionRead = true;
   const idle = project('idle'), motionBusy = project('motion-busy'), explanationBusy = project('explanation-busy');
   const batchBusy = project('batch-busy'), jointBusy = project('joint-busy'), historical = project('historical', 'static');
@@ -110,6 +112,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   const storyboardWrites = [];
   const renderRows = new Map();
   const productionRunRows = new Map();
+  let delayWordRead = false, releaseWordRead;
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
   let allowProjectCreate = false;
   const fetchFixture = async (requestedPath, options) => {
@@ -183,6 +186,30 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     else if (path === '/api/projects?deleted=true') result = { projects: listedProjects.filter(p => deletedProjects.has(p.id))
       .map(p => ({ id: p.id, title: p.title, revision: p.revision, scene_count: p.scenes.length, deleted_at: 123 })) };
     else if (path === '/api/batches/batch-op') result = batch;
+    else if (/^\/api\/audio-versions\/[^/]+\/word-alignment$/.test(path)) {
+      const versionId = decodeURIComponent(path.split('/')[3]);
+      const sourceProject = all.find(item => item.scenes.some(scene => scene.audio_versions.some(audio => audio.id === versionId)));
+      const scene = sourceProject?.scenes.find(scene => scene.audio_versions.some(audio => audio.id === versionId));
+      const recording = scene?.audio_versions.find(audio => audio.id === versionId);
+      assert.ok(recording, 'Word timings read the selected recording');
+      result = {project_id:sourceProject.id,scene_id:scene.id,audio_version_id:recording.id,audio_sha256:recording.sha256,
+        status:recording.stale ? 'stale' : 'unavailable',alignment:null};
+      if (recording.id === auditionAudio.id && !recording.stale) {
+        result.status = 'available';
+        result.beats = {spoken_text:'先说明问题。'};
+        result.alignment = {audio_sha256:recording.sha256,audio_seconds:4,review_status:'pending',
+          source:{kind:'provider_native',provider:'test-provider',model:'speech-v1',version:'1'},
+          units:[
+            {spoken_start:0,spoken_end:1,text:'先',start:.25,end:.65},
+            {spoken_start:1,spoken_end:3,text:'说明',start:.85,end:1.55},
+            {spoken_start:3,spoken_end:5,text:'问题',start:1.55,end:2.25},
+          ]};
+      }
+      if (delayWordRead && recording.id === auditionAudio.id) {
+        delayWordRead = false;
+        await new Promise(resolve => { releaseWordRead = resolve; });
+      }
+    }
     else if (path === '/api/motion-versions/audition-motion') result = auditionVersion;
     else if (path === '/api/motion-versions/audition-motion/timing?audio_version_id=audition-audio') result = {
       scene_id: auditionScene.id, version_id: auditionVersion.id, audio_version_id: auditionAudio.id,
@@ -425,6 +452,48 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         'Rendering a draft must not mark its recording-bound timing as verified');
       assert.equal($('confirm-motion-timing').checked, false);
     });
+    await t.test('word timings match the auditioned recording and highlight exact playback ranges', async () => {
+      await clickProject(audition.id);
+      await nextTurn();
+      const audio = $('audio-preview'), transcript = $('audio-word-transcript'), seek = $('audio-word-seek');
+      const originalCaptionStatus = $('captions-status').textContent;
+      assert.equal(transcript.hidden,false);
+      assert.equal(transcript.children.map(row => row.textContent).join(''),'先说明问题。');
+      assert.match($('audio-word-source').textContent,/语音服务原生时间 · test-provider · speech-v1 · 1/);
+      assert.match($('audio-word-status').textContent,/待核对/);
+      const [first, second] = transcript.children;
+      audio.currentTime = .25;
+      await audio.emit('timeupdate');
+      assert.equal(first.classList.contains('audio-word-current'),true);
+      audio.currentTime = .65;
+      await audio.emit('timeupdate');
+      assert.equal(first.classList.contains('audio-word-current'),false);
+      assert.equal(second.classList.contains('audio-word-current'),false);
+      seek.value = '1';
+      await seek.emit('change');
+      assert.equal(audio.currentTime,.85);
+      assert.equal(second.classList.contains('audio-word-current'),true);
+      assert.match($('audio-word-inspected').textContent,/说明 · 0.85–1.55 秒 · 字符索引 \[1, 3\)/);
+      assert.equal($('captions-status').textContent,originalCaptionStatus);
+      assert.equal(auditionScene.head_audio_version_id,auditionAudio.id);
+      assert.equal(writes.length,1);
+    });
+    await t.test('a delayed timing response cannot expose the previous project recording', async () => {
+      await clickProject(idle.id);
+      delayWordRead = true;
+      await clickProject(audition.id);
+      await nextTurn();
+      assert.equal(typeof releaseWordRead,'function');
+      await clickProject(idle.id);
+      releaseWordRead();
+      await nextTurn();
+      assert.equal($('audio-word-alignment').hidden,true);
+      assert.equal($('audio-word-transcript').children.length,0);
+      assert.equal($('audio-word-inspected').hidden,true);
+      await clickProject(audition.id);
+      await nextTurn();
+      assert.equal($('audio-word-transcript').hidden,false);
+    });
     await t.test('completed narration has an explicit exact-result audition without adopting or replacing playback on refresh', async () => {
       await clickProject(audition.id);
       const audio = $('audio-preview'), button = $('audition-operation-audio');
@@ -457,6 +526,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.doesNotMatch(button.textContent, /最新|A3/);
       await $('motion-timing-audio').play();
       await button.emit('click');
+      await nextTurn();
       assert.equal($('audio-version-select').value, changed.id);
       assert.equal(audio.src, '/api/v1/audio-versions/changed-audio/audio');
       assert.equal(audio.paused, false); assert.equal(audio.currentTime, 0);
@@ -465,6 +535,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.match($('audio-version-summary').textContent, /^A2 · 另一音色/);
       assert.match($('audio-status-text').textContent, /已选为试听版本/);
       assert.equal(auditionScene.head_audio_version_id, auditionAudio.id, 'Audition is never adoption');
+      assert.equal($('audio-word-transcript').hidden,true);
+      assert.match($('audio-word-status').textContent,/此录音暂无逐词时间/);
       assert.deepEqual(auditionScene.motion, originalMotion, 'Existing diagram versions and adoption stay intact');
       assert.deepEqual(auditionAudio, { ...originalAudio, stale: true }, 'The original recording identity stays intact');
       assert.equal($('confirm-motion-timing').checked, false);

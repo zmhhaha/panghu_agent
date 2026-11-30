@@ -76,3 +76,8 @@
 #production-selection-current, #production-selection-history-items { overflow-wrap: anywhere; }
 #production-selection-history-items li { margin: 8px 0; }
 #production-selection-history-items .text-button { margin-inline-start: 8px; }
+.audio-word-alignment { margin: 12px 0; padding: 10px 0; border-block: 1px solid var(--line); }
+.audio-word-alignment summary { cursor: pointer; font-weight: 650; }
+.audio-word-alignment select { max-width: 100%; }
+.audio-word-transcript { padding: 10px 12px; background: #fff; border: 1px solid var(--line); border-radius: 8px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+.audio-word-current { background: #d8f0e2; color: #153e2c; border-radius: 3px; }

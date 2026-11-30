@@ -72,7 +72,7 @@ def _runtime(value):
     return json.loads(raw)
 
 
-def _audio(candidate):
+def _audio(candidate, *, include_data=True):
     _require(type(candidate) is dict and not candidate.get('stale'),
              'missing_or_stale_audio', 409)
     data = candidate.get('data')
@@ -97,9 +97,12 @@ def _audio(candidate):
                  'motion_audio_text_binding_mismatch', 409)
         spoken = document['spoken_text']
     media._text(spoken, 10000)
-    return dict(id=identity, sha256=checksum, duration_seconds=info.duration_seconds,
-                sample_rate=info.sample_rate, channels=info.channels, sample_width=info.sample_width,
-                spoken_text=spoken, data_base64=base64.b64encode(data).decode('ascii'))
+    checked = dict(id=identity, sha256=checksum, duration_seconds=info.duration_seconds,
+                   sample_rate=info.sample_rate, channels=info.channels, sample_width=info.sample_width,
+                   spoken_text=spoken)
+    if include_data:
+        checked['data_base64'] = base64.b64encode(data).decode('ascii')
+    return checked
 
 
 def freeze_snapshot_v2(project_id, revision, title, scenes, *, runtime_fingerprint,
