@@ -172,9 +172,9 @@ def _no_orphans(db,run):
         key=retry.get('previous_intent_key');require(type(key) is str)
         row=db.execute('SELECT id,owner,project_id,scene_id,idem,request_hash,document FROM film_module_operations WHERE owner=? AND idem=?',(run['owner'],key)).fetchone()
         require(row is not None);child=json.loads(row[6]);configuration=child.get('configuration')
-        source=recovery_receipt(run)
-        expected_configuration=(source['source_configuration']['sha256'] if source is not None
-            else run['film_creation_configuration']['configuration_sha256'])
+        index=next((i for i,item in enumerate(run['items']) if item['scene_id']==retry.get('scene_id')),None)
+        require(type(index) is int)
+        expected_configuration=child_configuration(run,'module',index)
         require(tuple(row[:5])==(child.get('id'),run['owner'],run['project_id'],retry.get('scene_id'),key)
             and child.get('owner')==run['owner'] and child.get('project_id')==run['project_id']
             and child.get('scene_id')==retry.get('scene_id') and child.get('request_key')==key

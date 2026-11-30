@@ -44,7 +44,7 @@ def setup(tmp_path):
                      refinement_service=service, refinement_enabled=True)
     with TestClient(app, base_url='http://127.0.0.1') as client:
         token = client.get('/api/session').json()['csrf_token']
-        headers = {'X-CSRF-Token': token}
+        headers = {'X-CSRF-Token': token, 'Origin': 'http://127.0.0.1'}
         project = client.post('/api/projects', json=dict(title='作品', script='原稿'), headers=headers).json()
         sequence = app.state.production_sequence_store.create(OWNER, project['id'], SOURCE, 'sequence')
         app.state.production_run_store.list = lambda owner, project_id: [dict(sequence_registration=dict(

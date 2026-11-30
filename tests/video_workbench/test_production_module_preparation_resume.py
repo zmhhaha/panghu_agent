@@ -170,3 +170,108 @@ def test_prior_stopped_deadline_child_is_preserved_and_cannot_hide_tampered_cust
         assert env.runs.module_retry_preflight(OWNER,source['id'])['eligible'] is False
         with pytest.raises(ServiceError):retry(env,source)
         assert snapshot(env)==before
+
+
+def historical_preparation(env,monkeypatch):
+    """Freeze validated v3 fixtures before enabling the v4 author configuration."""
+    from agent_service.profiles import video_animation_film_module as role
+    from video_workbench import film_appearance_context,film_creation_store
+    from video_workbench.creative_film_module_contract import validate_module_package
+    from test_film_author_context_v4_recording import historical_profile
+    target=deepcopy(env.creation.configuration)
+    historical=deepcopy(target)
+    historical['bundle_manifest_sha256']=role.HISTORICAL_BUNDLES['animation-film-module-v3'][1]
+    historical['sha256']=digest({k:v for k,v in historical.items() if k!='sha256'})
+    collect=film_creation_store.collect_module_result
+    def historical_result(*args,**kwargs):
+        package=collect(*args,**kwargs)
+        package['profile']=historical_profile(package,'animation-film-module-v3')
+        return validate_module_package(package)
+    with monkeypatch.context() as old:
+        old.setattr(env.creation,'configuration',historical)
+        old.setattr(env.facade,'identity',historical['sha256'])
+        old.setattr(film_appearance_context,'attach_structured_recording_predecessor_appearance',
+            lambda task,package=None: film_appearance_context.attach_predecessor_appearance(task,package)
+                if package is not None else task)
+        old.setattr(film_creation_store,'collect_module_result',historical_result)
+        source=failed_preparation(env,old)
+    assert env.creation.configuration==target
+    for item in source['items'][:2]:
+        package=env.creation.module_package(OWNER,item['module_version_id'])
+        assert package['profile']['bundle_revision']=='animation-film-module-v3'
+        assert package['input_document']['film_context']['schema']=='video.hyperframes-film-author-context.v1'
+    return source
+
+
+@pytest.mark.parametrize('failed_index',[2,3])
+def test_historical_preparation_then_deadline_retry_keeps_prefix_and_finishes_same_run(env,monkeypatch,failed_index):
+    source=historical_preparation(env,monkeypatch)
+    before=snapshot(env)
+    queued=retry(env,source)
+    preparation=queued['module_retries'][-1]
+    for index in range(2,failed_index+1):
+        env.runs.tick()
+        child=children(env,'film_module_operations')[-1]
+        assert child['request']['current_scene_index']==index
+        if index<failed_index:finish_module(env,child['id'])
+    deadline_cancel_module(env,child)
+    failed=journal(env,source['id'])
+    assert failed['error']=='production_run_child_cancelled'
+    revision=env.store.project(OWNER,source['project_id'])['revision']
+    queued=env.runs.retry_module(OWNER,source['id'],revision,'post-preparation-deadline-retry')
+    assert queued['id']==source['id'] and queued['status']=='queued'
+    assert queued['module_retries'][0]==preparation and len(queued['module_retries'])==2
+    assert env.runs.retry_module(OWNER,source['id'],revision,'post-preparation-deadline-retry')==queued
+    env.runs=ProductionRunStore(env.store,env.joint,env.motion,env.production,film_creation=env.facade)
+    for index in range(failed_index,5):
+        env.runs.tick()
+        operation=children(env,'film_module_operations')[-1]
+        assert operation['request']['current_scene_index']==index
+        finish_module(env,operation['id'])
+    env.runs.tick()
+    assert len(children(env,'film_render_operations'))==1
+    after=snapshot(env)
+    assert after['audio_operations']==before['audio_operations'] and after['audio_versions']==before['audio_versions']
+    assert after['film_module_operations'][:2]==before['film_module_operations']
+    assert after['film_module_versions'][:2]==before['film_module_versions']
+    assert journal(env,source['id'])['film']==source['film']
+
+
+@pytest.mark.parametrize('change',['checksum','source_configuration','prefix'])
+def test_preparation_receipt_tampering_blocks_later_deadline_retry_before_write(env,monkeypatch,change):
+    source=historical_preparation(env,monkeypatch)
+    retry(env,source)
+    env.runs.tick()
+    deadline_cancel_module(env,children(env,'film_module_operations')[-1])
+    with env.store.transaction() as db:
+        run=env.runs._read(db,source['id'],OWNER)
+        receipt=run['module_retries'][0]
+        if change=='checksum':receipt['sha256']='0'*64
+        elif change=='source_configuration':
+            receipt['source_configuration']['image']='registry.invalid/changed:latest@sha256:'+'a'*64
+            receipt['source_configuration']['sha256']=digest({k:v for k,v in receipt['source_configuration'].items() if k!='sha256'})
+            receipt['sha256']=digest({k:v for k,v in receipt.items() if k!='sha256'})
+        else:
+            receipt['prefix'][0]['package_sha256']='0'*64
+            receipt['sha256']=digest({k:v for k,v in receipt.items() if k!='sha256'})
+        env.runs._write(db,run)
+    before=snapshot(env)
+    revision=env.store.project(OWNER,source['project_id'])['revision']
+    with pytest.raises(ServiceError):
+        env.runs.retry_module(OWNER,source['id'],revision,'tampered-preparation-deadline-retry')
+    assert snapshot(env)==before
+
+
+def test_preparation_does_not_allow_two_real_deadline_retries_of_one_scene(env,monkeypatch):
+    source=historical_preparation(env,monkeypatch)
+    retry(env,source)
+    env.runs.tick()
+    deadline_cancel_module(env,children(env,'film_module_operations')[-1])
+    revision=env.store.project(OWNER,source['project_id'])['revision']
+    env.runs.retry_module(OWNER,source['id'],revision,'first-real-deadline-retry')
+    env.runs.tick()
+    deadline_cancel_module(env,children(env,'film_module_operations')[-1])
+    before=snapshot(env)
+    with pytest.raises(ServiceError,match='production_run_module_retry_exhausted'):
+        env.runs.retry_module(OWNER,source['id'],revision,'second-real-deadline-retry')
+    assert snapshot(env)==before

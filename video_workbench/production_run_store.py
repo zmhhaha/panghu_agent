@@ -1621,7 +1621,7 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
-            from .production_recording_reuse import PREPARATION_ERRORS, resume_preparation
+            from .production_recording_reuse import PREPARATION_ERRORS, SCHEMA, resume_preparation, verify_before_admission
             if run.get('error') in PREPARATION_ERRORS:
                 return resume_preparation(self, db, run, project, expected_revision, idem)
             require(run['status'] == 'failed' and run['phase'] == 'module'
@@ -1638,6 +1638,7 @@ class ProductionRunStore:
                 require(not self._unfinished(json.loads(row[0])), 'production_run_in_progress', 409)
             self._require_idle_project_children(db, run['project_id'])
             self._require_recovery_recordings(db, run)
+            verify_before_admission(self, db, run)
 
             index = next((i for i, item in enumerate(run['items']) if not item.get('module_version_id')), None)
             require(index is not None, 'production_run_module_retry_unavailable', 409)
@@ -1648,7 +1649,8 @@ class ProductionRunStore:
                     and all(not later.get('module_operation_id') and not later.get('module_version_id')
                             for later in run['items'][index + 1:]),
                     'production_run_module_retry_unavailable', 409)
-            require(not any(receipt['scene_id'] == item['scene_id'] for receipt in retries),
+            require(not any(receipt.get('schema') != SCHEMA and receipt['scene_id'] == item['scene_id']
+                            for receipt in retries),
                     'production_run_module_retry_exhausted', 409)
             child = _child(db, run, intent)
             require(child['id'] == item.get('module_operation_id')
