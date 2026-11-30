@@ -22,4 +22,8 @@
 
 普通策略通过受信配置选择模式。现有 `execution_mode` 请求字段仍专用于受精确来源政策约束的 recorded-export 恢复，不能借它绕过普通发布身份，也不能将某次旧运行的恢复授权用于新片。策略本身不授予镜像/runtime/host 技术准入；上线还需核验实际执行器及相应资源准入。
 
-当前说明记录代码与配置契约，不代表任何环境已经部署，也不代表视频艺术质量通过验收。
+部署这些受信 JSON 时，ConfigMap 应显式设置 `defaultMode: 420`（0644），并将每个文件通过单独的只读 `volumeMounts[].subPath` 挂载到配置路径。整目录 ConfigMap 投影中的文件是符号链接，会被现有 `_ordinary` 文件校验拒绝；不能为迁就挂载而放宽该校验。控制器对应 runtime、hosts、native admission、preview release 四个文件，Workbench 对应 production release、preview release、Manim admission 三个文件。
+
+2026-12-01 已按配置 `07e9a3c204b4e31c05b58a73d93883e288aeed5893175a8f1b125b3acc1e5ae5` 上线并完成实际技术验证：普通全片、局部预览和 Manim capability/readiness 均通过，短片 3600 秒与长片 10800 秒策略生效，业务数据库、历史记录、原 e07 评价与统一采样逻辑保留。当前普通流程停用旧 source/recorded authority selector，旧证据及挂载归档保留。镜像、技术准入、首次挂载失败与严格回退、逐文件挂载修复和实际校验摘要见[本次发布记录](ordinary-film-streaming-release-20261201.md)及其精简证据。
+
+发布时发现的换行差异单独留证：四个采样/评价模块的实际旧/新 raw SHA 与 LF canonical SHA 分开记录，仅允许逐字节 `CRLF` 转 `LF` 后完全相同，原 expected 保留。五个协议模块按本次已审新协议的固定 LF 常量核对，其 83d 实现修复单独保留。正式 DSH 重制影片及其完整音视频、原标准评价和用户艺术认可仍需独立交付验证；本次运行准入和基础设施上线不代替这些结果。

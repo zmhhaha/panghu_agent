@@ -1,6 +1,6 @@
 # 视频服务文档导航
 
-更新于 2026-11-25。先读[当前架构与实施边界](current-architecture.md)，再按目的查阅下表。本文是文档入口，不维护另一份任务计数或部署版本表。
+更新于 2026-12-01。先读[当前架构与实施边界](current-architecture.md)，再按目的查阅下表。本文是文档入口，不维护另一份任务计数或部署版本表。
 
 图片与视频学习默认只复现和优化；换内容验证必须由用户认可具体产物后显式发起，见[流程与API](user-approved-learning-transfer.md)。
 
@@ -48,6 +48,7 @@
 | 理解协作创作 | [通用协作与创作指导](general-creative-collaboration.md)、[视频职责协作](collaborative-effect-authoring.md) | 与绘制技术无关的调度核心，以及视频适配、预算、质量证据 |
 | 理解正式修订 | [制作序列与额度账本](production-sequence-ledger.md)、[明确问题输入](film-module-revision-input.md) | 自动一轮、用户最多追加两轮及后续有界需求；不限制开发者持续实验 |
 | 维护整片生产 | [HyperFrames 正式集成](hyperframes-film-production-integration.md)、[编排](hyperframes-production-run-orchestration.md) | 方案、资源、原生模块、全片工程和音频排程 |
+| 普通正式影片的流式导出 | [冻结策略与配置](ordinary-film-streaming.md)、[2026-12-01 上线证据](ordinary-film-streaming-release-20261201.md) | 短片持久流式捕获、3600/10800 秒预算、逐文件 ConfigMap 挂载、实际准入与保全；DSH 最终交付另行验收 |
 | 源码构建与发布 | [Git 源码构建](source-build-and-release.md)、[部署参考](../deploy/README.md) | 干净 Git、普通 Dockerfile、latest 标签和 digest；部署参考中的旧阶段说明按原日期阅读 |
 
 ## 能力与底座

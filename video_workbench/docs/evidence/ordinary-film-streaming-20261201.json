@@ -1,0 +1,365 @@
+{
+  "schema": "video.ordinary-film-streaming-release-evidence.v1",
+  "record_date": "2026-12-01",
+  "timezone": "Asia/Shanghai",
+  "status": "deployed_and_readonly_runtime_verified",
+  "scope": "technical_execution_admission_and_current_release_readiness_not_artistic_acceptance",
+  "final_runtime_verified": true,
+  "configuration_sha256": "07e9a3c204b4e31c05b58a73d93883e288aeed5893175a8f1b125b3acc1e5ae5",
+  "final_two_role_plan_sha256": "891f8dbef0a19f99ac3dd80bfa2abd62d2c76db2e9fad994d8e764249c37f4cf",
+  "images": {
+    "native": "arm-cluster-master:5000/video-motion-renderer:latest@sha256:d011818fb29d612d96ad0e665c0aaf28cdec6357410ba5f819a2eda43ccd0e5c",
+    "preview": "arm-cluster-master:5000/video-film-preview:latest@sha256:5f3ec37616c433450f526be01312f8836c9cf9e5bbcfb56fc958ca06b9057a51",
+    "workbench": "arm-cluster-master:5000/video-workbench:latest@sha256:d4ad0689885c27ce75d6b76ef7eba0ef00b42fea1c13056b2bd47abb1ce2898c",
+    "creator": "arm-cluster-master:5000/video-animation-creation:latest@sha256:b8bf85d464c1aa9caff618ca65f07b0097648c06873b19f304268cf7c5080333",
+    "control": "arm-cluster-master:5000/video-workbench:latest@sha256:04e7e1e5f9637e8034c97ed3fedffdffd8b05afd510209dcac604bb34a22a3e9"
+  },
+  "source_revisions": {
+    "native_preview_workbench": "fa3cfefff5ad3942f2445fd85cbab2cced9f4eb2",
+    "creator": "83d410c1f1b11523973e37ca9edb6c023569307d",
+    "control": "5f52a5884d165f0d9e12a49c0d29038a40d18fe1"
+  },
+  "ready_roles": {
+    "control": {
+      "pod_uid": "1063de1f-6d9f-4e5a-860d-b9802c49975d",
+      "image": "arm-cluster-master:5000/video-workbench:latest@sha256:04e7e1e5f9637e8034c97ed3fedffdffd8b05afd510209dcac604bb34a22a3e9"
+    },
+    "workbench": {
+      "pod_uid": "55946ca4-7f54-436b-93e4-abf2a5aefa14",
+      "image": "arm-cluster-master:5000/video-workbench:latest@sha256:d4ad0689885c27ce75d6b76ef7eba0ef00b42fea1c13056b2bd47abb1ce2898c"
+    },
+    "creator": {
+      "pod_uid": "5dee86cf-5bc7-4796-8a66-93bd265c70bb",
+      "image": "arm-cluster-master:5000/video-animation-creation:latest@sha256:b8bf85d464c1aa9caff618ca65f07b0097648c06873b19f304268cf7c5080333",
+      "loaded_manim_admission_sha256": "54feb58d28c85a5cdda6a8986e156efa827d3ae04f889830d87e08a2d645775d"
+    }
+  },
+  "execution_admissions": {
+    "native": {
+      "sha256": "6f7029d5c29f212669fee481000a26d9732c569ad32980126a33a95f884dc1ee",
+      "image": "arm-cluster-master:5000/video-motion-renderer:latest@sha256:d011818fb29d612d96ad0e665c0aaf28cdec6357410ba5f819a2eda43ccd0e5c"
+    },
+    "preview": {
+      "sha256": "e41d327f678d94e45a973ba87017510b4baa9d97e1357f9b22c15034d70ea712",
+      "image": "arm-cluster-master:5000/video-film-preview:latest@sha256:5f3ec37616c433450f526be01312f8836c9cf9e5bbcfb56fc958ca06b9057a51"
+    }
+  },
+  "technical_probe_plan_sha256": "c26be0e1e89eb803de9f5a179ddcadde7a58700fd11634e473a39fe63b31f609",
+  "replacement_cancel_plan_sha256": "74b42ad2ae7dfc6e2b8f8e802cbc28c1b3e553c1be8181c8d7bb4e198fe1119d",
+  "actual_cases": {
+    "native_complete": {
+      "case_id": "native-complete",
+      "snapshot_sha256": "8e97e4a20d0e4be571e3b7c65a32e9a0e4ff291eda78f17254f40374fde74b4d",
+      "job_uid": "bb7a1812-c5c4-4028-8735-84f3bc1d5dd1",
+      "pod_uid": "cbf3897f-743c-4bc9-94d0-6d4b3dd70336",
+      "media_sha256": "12afb17667c1b93dd885c15d733baacd24128b8b724f3f217afea1496f2c424a",
+      "media_bytes": 523504,
+      "frame_window": null,
+      "contains_narration_by_original_clock": true,
+      "fully_decoded_AV": true,
+      "frame_receipts_verified": true,
+      "verifier_stopped": true,
+      "verification_report_sha256": "ce0ed71ca96361c1cdb37dafda129424f96777212d8eb6c8954d066fffc625d8",
+      "verifier_stop_proof_sha256": "af04dd24d9cac6a6b7203f2b9dc167c0b8773ac20b334f893d0976d3ee860f39",
+      "output_frame_count": 384,
+      "output_seconds": 16
+    },
+    "preview_complete": {
+      "case_id": "preview-complete",
+      "snapshot_sha256": "32f7cddbe30a59ecf65c9290ef7e3310b82a1a5688f04bea42065d5dd059326a",
+      "job_uid": "3cb4031b-80a4-4db4-a493-e3dd781ce715",
+      "pod_uid": "20b672ac-eb86-4cb1-9b26-b44c291b2ca1",
+      "media_sha256": "fb5bc80e2b040a932b1df5b8e34383e0353967f2e9349454bfb7e04237eec721",
+      "media_bytes": 36440,
+      "frame_window": {
+        "end_frame": 216,
+        "start_frame": 204
+      },
+      "contains_narration_by_original_clock": true,
+      "fully_decoded_AV": true,
+      "frame_receipts_verified": true,
+      "verifier_stopped": true,
+      "verification_report_sha256": "f438ccf4febca5b381a888a543c63df5814fe451a54a8d3a165df5b38c2ea86a",
+      "verifier_stop_proof_sha256": "bc4ad0528579f58d87e828923766d6004bd7c2be13ae14bbc7f808ef4574d23b",
+      "output_frame_count": 12,
+      "output_seconds": 0.5
+    },
+    "native_cancel": {
+      "job_uid": "fe51436d-4014-438a-9992-e40ce222d077",
+      "actual_browser_and_encoder_observed": true,
+      "foreground": true,
+      "deletion_precondition_uid": "fe51436d-4014-438a-9992-e40ce222d077",
+      "job_absent": true,
+      "pods_absent": true
+    },
+    "preview_cancel_replacement": {
+      "case_id": "preview-cancel-replacement",
+      "status": "cancelled_and_absent",
+      "frame_window": {
+        "start_frame": 0,
+        "end_frame": 384
+      },
+      "cancelled": true,
+      "actual_browser_and_encoder_observed": true,
+      "render_timeout_seconds": 240,
+      "job_active_deadline_seconds": 300,
+      "maximum_job_creates": 1,
+      "job_uid": "481b70a0-7421-425c-bfba-6aaf1c2295ff",
+      "foreground": true,
+      "job_absent": true,
+      "pods_absent": true
+    },
+    "original_preview_48_frame_attempt": {
+      "outcome": "completed_not_cancelled",
+      "claimed_as_cancellation": false,
+      "frame_window": {
+        "start_frame": 204,
+        "end_frame": 252
+      },
+      "job_uid": "873ee0d4-79e9-45b7-937b-bb35a16600d9",
+      "pod_uid": "45be36ef-8964-4f28-bc78-b08a3e2e348d",
+      "delete_intent_exists": false,
+      "cancelled": false,
+      "observed_ready_before_late_completion": true
+    }
+  },
+  "manim_consumer": {
+    "new_admission_sha256": "54feb58d28c85a5cdda6a8986e156efa827d3ae04f889830d87e08a2d645775d",
+    "installed_validation_receipt_raw_sha256": "6571f323cd2a32b02ba359cfdd3f1e04d789640b771aebb0c3f97cef185dac59",
+    "source_native_snapshot_sha256": "8e97e4a20d0e4be571e3b7c65a32e9a0e4ff291eda78f17254f40374fde74b4d",
+    "source_native_media_sha256": "12afb17667c1b93dd885c15d733baacd24128b8b724f3f217afea1496f2c424a",
+    "same_completed_native_output_reused": true,
+    "additional_render_for_seal_or_install": false,
+    "actual_completed_stopped_producer_GET_revalidated": true,
+    "new_content_addressed_directory_mode": "0755",
+    "new_six_file_modes": "0444",
+    "existing_directory_overwritten": false,
+    "actual_installed_leaf_bound_readonly": true,
+    "validation_image": "arm-cluster-master:5000/video-animation-creation:latest@sha256:b8bf85d464c1aa9caff618ca65f07b0097648c06873b19f304268cf7c5080333",
+    "validation_uid": 10001,
+    "validation_gid": 10001,
+    "validation_success_and_physical_stop_proven": true,
+    "creator_startup_loaded_new_admission": true,
+    "original_producer_package_and_helpers_preserved": true
+  },
+  "current_runtime": {
+    "ordinary_available": true,
+    "preview_available": true,
+    "manim_available": true,
+    "capture_policy": {
+      "schema": "video.film-capture-policy.v1",
+      "capture_mode": "streaming-png-v2",
+      "capture_lifecycle": "persistent-active-modules-v1",
+      "short_timeout_seconds": 3600,
+      "long_timeout_seconds": 10800
+    },
+    "ordinary_timeout_by_frame_count": {
+      "720": 3600,
+      "1080": 3600,
+      "1440": 3600,
+      "1800": 10800,
+      "7200": 10800
+    },
+    "retired_authority_selectors_inactive": true
+  },
+  "capability_max_seconds": 300,
+  "long_film_generated_by_this_technical_validation": false,
+  "evaluation_and_sampling": {
+    "production_review_commit": "e07aae489a406c26dd8d6d84ba8253e59f22bfc8",
+    "original_evaluation_skill_logical_files_preserved": true,
+    "formal_audio_evaluation_scope_changed": false,
+    "sampling_raw_bytes_unchanged": false,
+    "sampling_preserved_allowing_only_exact_CRLF_to_LF": true,
+    "normalization": "bytes.replace(b'\\r\\n',b'\\n') only; no decoding, trimming or other substitution",
+    "original_expected_hashes_modified": false,
+    "four_protected_modules": {
+      "native_sampling.py": {
+        "old_raw_sha256": "4ae567c5af4026bb65b01f243ec215d288fe79bf05d12af8f59d650de42e9ac7",
+        "new_raw_sha256": "9d283bf5fc0b7124a2dfadd500dafe5dd34ebc47eecb467c4dade46389fd812c",
+        "lf_canonical_sha256": "4ae567c5af4026bb65b01f243ec215d288fe79bf05d12af8f59d650de42e9ac7",
+        "old_LF_count": 156,
+        "new_CRLF_count": 156,
+        "bare_CR_count_both": 0
+      },
+      "visual_sampling.py": {
+        "old_raw_sha256": "9fc1e35bdc96499c163c059ed8b286e6fa3b898e8f690c97b4d2e2d5cf7455f6",
+        "new_raw_sha256": "1f49a02acd20fc02d5c6d457451281239902a7fdc468b7cdd8156a871ff392df",
+        "lf_canonical_sha256": "9fc1e35bdc96499c163c059ed8b286e6fa3b898e8f690c97b4d2e2d5cf7455f6",
+        "old_LF_count": 619,
+        "new_CRLF_count": 619,
+        "bare_CR_count_both": 0
+      },
+      "evaluation_skill_delivery.py": {
+        "old_raw_sha256": "6ffc86cb81cf73dc9a5a1d3ef9c5219f8da7b73e30fc3fc27a42086e4708c4f8",
+        "new_raw_sha256": "c8d6ef187c7be21ecb40d9afa35d97d0bf47ac9d3f57ad236f27365b57b13652",
+        "lf_canonical_sha256": "6ffc86cb81cf73dc9a5a1d3ef9c5219f8da7b73e30fc3fc27a42086e4708c4f8",
+        "old_LF_count": 30,
+        "new_CRLF_count": 30,
+        "bare_CR_count_both": 0
+      },
+      "learning_review_reliability.py": {
+        "old_raw_sha256": "ea7089277a0adcec355f516e829667ef1fd44288edd1ba2ba6bf3c471fe7ce37",
+        "new_raw_sha256": "48fcb597a60d2470e65ba06c6927ca340b623c5db2d0f7357908236a1db4e5cb",
+        "lf_canonical_sha256": "ea7089277a0adcec355f516e829667ef1fd44288edd1ba2ba6bf3c471fe7ce37",
+        "old_LF_count": 244,
+        "new_CRLF_count": 244,
+        "bare_CR_count_both": 0
+      }
+    }
+  },
+  "shared_production_protocol_alignment": {
+    "comparison": "deployed raw bytes versus this release frozen intended LF source pins; not a claim of equality to previous creator source",
+    "raw_bytes_match_expected_LF": false,
+    "preserved_allowing_only_exact_CRLF_to_LF": true,
+    "original_expected_hashes_modified": false,
+    "five_modules": {
+      "video_workbench/film_render_adapter.py": {
+        "deployed_raw_sha256": "793bf95acf8b043cbf23306f20486726cdaa18bee7fd493878fa68811ced4a53",
+        "lf_canonical_sha256": "352ee3d95ebd41cc031f2b166ee99169b920394b9fba399e59c4e8ac9f8681af",
+        "original_expected_LF_sha256": "352ee3d95ebd41cc031f2b166ee99169b920394b9fba399e59c4e8ac9f8681af",
+        "raw_bytes": 10587,
+        "LF_canonical_bytes": 10393,
+        "CRLF_pairs": 194,
+        "lone_LF_bytes": 0,
+        "bare_CR_bytes": 0
+      },
+      "video_workbench/hyperframes_film_audio.py": {
+        "deployed_raw_sha256": "4d750ff3750a4a7ef420da989ee8174f14fe0fb660ab71d404da8a74edd0af03",
+        "lf_canonical_sha256": "c6f5b54d71a999db69643b3b2666848b99975450edd6a28c7ee4624ce185dbcc",
+        "original_expected_LF_sha256": "c6f5b54d71a999db69643b3b2666848b99975450edd6a28c7ee4624ce185dbcc",
+        "raw_bytes": 10716,
+        "LF_canonical_bytes": 10511,
+        "CRLF_pairs": 205,
+        "lone_LF_bytes": 0,
+        "bare_CR_bytes": 0
+      },
+      "video_workbench/hyperframes_film_browser.py": {
+        "deployed_raw_sha256": "08e4b23f23d77ad90add69d028f0fd5f992f31128498245ca2e255ee9270d182",
+        "lf_canonical_sha256": "478e7c0ba0d630f85f26d68a07b6e5b35286d1e7d11715cc474b1a9a30d908dd",
+        "original_expected_LF_sha256": "478e7c0ba0d630f85f26d68a07b6e5b35286d1e7d11715cc474b1a9a30d908dd",
+        "raw_bytes": 7351,
+        "LF_canonical_bytes": 7235,
+        "CRLF_pairs": 116,
+        "lone_LF_bytes": 0,
+        "bare_CR_bytes": 0
+      },
+      "video_workbench/hyperframes_film_limits.py": {
+        "deployed_raw_sha256": "9afae85059af68c18891afe3fc54761410ff07f1fbd611532ed15c0520e8648b",
+        "lf_canonical_sha256": "585073af53771deee1c62ff56ad5b70bcfa6db2f55ffea2efc0698806c1ca4cd",
+        "original_expected_LF_sha256": "585073af53771deee1c62ff56ad5b70bcfa6db2f55ffea2efc0698806c1ca4cd",
+        "raw_bytes": 4186,
+        "LF_canonical_bytes": 4093,
+        "CRLF_pairs": 93,
+        "lone_LF_bytes": 0,
+        "bare_CR_bytes": 0
+      },
+      "video_workbench/hyperframes_film_snapshot.py": {
+        "deployed_raw_sha256": "5769859c735a5beed2660c704cce8d3622b3f2768a4142cab4d9890ba5d2afc5",
+        "lf_canonical_sha256": "16758651fd120ca104cede3d889cfa0605e4808cb7ab267bb177be82fc317c31",
+        "original_expected_LF_sha256": "16758651fd120ca104cede3d889cfa0605e4808cb7ab267bb177be82fc317c31",
+        "raw_bytes": 14260,
+        "LF_canonical_bytes": 13991,
+        "CRLF_pairs": 269,
+        "lone_LF_bytes": 0,
+        "bare_CR_bytes": 0
+      }
+    }
+  },
+  "startup_recovery": {
+    "initial_new_configmap_directory_mount_rejected_by_existing_no_symlink_guard": true,
+    "API_defaultMode_420_difference_retained": true,
+    "control_rollback_exact_original_template_restored": true,
+    "fresh_plan_after_original_ready_baseline": true,
+    "final_new_configmap_mounts": "one readOnly subPath bind per JSON file",
+    "final_new_configmap_defaultMode": 420,
+    "original_plans_once_intents_and_failure_evidence_preserved": true,
+    "path_guard_weakened": false,
+    "existing_seal_image_anonymous_data_volume": "strict existing container/volume identity, local anonymous exclusive ownership and actual emptiness verified; no new container"
+  },
+  "final_readonly_verifier_cleanup": {
+    "original_operator_sha256": "2bf392efc0b171185296dda442d42471f6ae70ca24fdf722562b4fee60817200",
+    "reason": "ManimFilmResourceClient has no close method; it manages each HTTP request itself",
+    "exact_single_old_line": "finally:client.close()",
+    "exact_single_new_line": "finally:pass",
+    "all_other_verification_code_bytes_unchanged": true,
+    "application_changes": false,
+    "service_mutations": 0
+  },
+  "preservation": {
+    "business_databases_and_history_preserved": true,
+    "creator_unchanged_during_workbench_control_rollout": true,
+    "old_exact_authorities_and_evidence_preserved": true,
+    "technical_verification_new_model_requests": 0,
+    "technical_verification_new_Cairo_requests": 0
+  },
+  "pending_separate_work": {
+    "DSH_original_brief_formal_delivery": "pending_not_started_at_this_record",
+    "full_WikiSkill_R2": "normal mode=full operator launched once; publication and content verification not asserted by this release record",
+    "artistic_quality_or_user_approval_claimed": false
+  },
+  "source_evidence": {
+    "final_runtime_verification": {
+      "operator_evidence_file": "ordinary-current-final-verification-1796065994858092700.json",
+      "local_raw_sha256": "4a1712c7b781501bc222722c7a7d129f032ba141ba07334f34469c6f7bf3816b",
+      "server_receipt_raw_sha256": "f9f5945f26dbed6622f08248b77f28df1f3a29b183b72858decbc7d40ae98110"
+    },
+    "generic_admissions": {
+      "operator_evidence_file": "combined-generic-sealed-1796063070204468900.json",
+      "local_raw_sha256": "c29b6a350e4e00a1aeb6d801a07bb92a1683944f3ede8a0c1c489b67a262ed8e"
+    },
+    "native_AV": {
+      "operator_evidence_file": "combined-media-collect-1796062991181781800.json",
+      "local_raw_sha256": "bb06c36e799c482801fb3e873b31f99ee98fee678aa7a2bb5b4612b60d0acafa"
+    },
+    "preview_AV": {
+      "operator_evidence_file": "combined-media-collect-1796062991185970400.json",
+      "local_raw_sha256": "203ac3b3ae5c95c15bdb9760c37aac4a0dfc8648f867c028a38f774ea99f9992"
+    },
+    "native_cancel_absence": {
+      "operator_evidence_file": "combined-probe-absence-proof-1796061885038942600.json",
+      "local_raw_sha256": "24d62e6c826e9c0fcb84ea689471a929d425a1eb5494683beb3a23e952b8b85f"
+    },
+    "preview_replacement_cancel": {
+      "operator_evidence_file": "preview-cancel-replacement-r2/actual-run-cancel-case-1796062775508448100.json",
+      "local_raw_sha256": "f4c6414351e8b61f9d24308abf2f5ff09e74d1653e597e960748222e7747424c"
+    },
+    "original_preview_late_completion": {
+      "operator_evidence_file": "old-preview-cancel-late-completion.json",
+      "local_raw_sha256": "9581de484323a78757594ef1915c3c13983913acde6987bc3b594c8b4832d227"
+    },
+    "Manim_installed_validation_summary": {
+      "operator_evidence_file": "new-native-manim-collect-1796063903213684200.json",
+      "local_raw_sha256": "7130955fe4a31bb729f1c558bcf29becd07fcb0f8a1d1ba4bb8ace026ebd81f5",
+      "server_receipt_raw_sha256": "6571f323cd2a32b02ba359cfdd3f1e04d789640b771aebb0c3f97cef185dac59"
+    },
+    "creator_runtime_verification": {
+      "operator_evidence_file": "creator-manim-crlf-final-verification-1796064904596995400.json",
+      "local_raw_sha256": "23b29aa9e9db92ba5117aedea692834236379c977e7882e75c1bf2c892e7fde1",
+      "server_receipt_raw_sha256": "c405852abc85e33ba2e58caa1f4ee1557a082f1300ae0015a1cf40159e2a6edc"
+    },
+    "strict_control_rollback": {
+      "operator_evidence_file": "control-startup-rollback-1796065401047508400.json",
+      "local_raw_sha256": "ce7386bd21ba6e4e9b2f9859a8b265806715ff196a02cd4761d8115959795bec"
+    },
+    "actual_creator_sampling_bytes": {
+      "operator_evidence_file": "sampling-crlf-actual-creator-r1/proof.json",
+      "local_raw_sha256": "22e10467d1110a91ff846c681463c44f9a17cbb99a9ab56d934f3c012d1460f6"
+    },
+    "actual_workbench_sampling_bytes": {
+      "operator_evidence_file": "sampling-crlf-actual-workbench-r1/proof.json",
+      "local_raw_sha256": "983c4068750beba25ea0c268febb99ad059b340e98f0d7beb5731e91e0e8b0eb"
+    },
+    "four_module_CRLF_review": {
+      "operator_evidence_file": "sampling-crlf-actual-equivalence-review.json",
+      "local_raw_sha256": "c564051bedbaf417307e0eb252b7074e2bde975502419128d97c3c87e2edb309"
+    },
+    "five_protocol_raw_LF_comparison": {
+      "operator_evidence_file": "creator-protocol-expected-actual-readonly.json",
+      "local_raw_sha256": "9a4391430ff37b433b15097a7b4e1abf9d47ac9eb9a0d9e8f4b826dcdca7ed0f"
+    },
+    "full_R2_start_only": {
+      "operator_evidence_file": "publication-retry-r2/actual-full-start-1796066023332144700.json",
+      "local_raw_sha256": "acdc699029cbd25621e1ae44d6ae9a613655f440360b32443c60c8f9174d5575"
+    }
+  }
+}
