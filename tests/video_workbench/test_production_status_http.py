@@ -35,6 +35,9 @@ def test_owned_project_status_describes_plan_adoption_at_the_current_revision(en
     data = first.json()
     assert data['schema'] == 'video.production-status.v1'
     assert data['project'] == dict(id=project['id'], revision=project['revision'], adopted_plan_version_id=None)
+    assert data['selection'] == dict(project_id=project['id'], revision=0, adopted=None)
+    assert 'adopted_video' not in data['links']
+    assert 'adopt_production_version' not in actions(data)
     assert gateway.jobs == {}
     plan = actions(data)['plan']
     assert plan['idempotency'] == dict(location='header', name='Idempotency-Key')
@@ -95,9 +98,7 @@ def test_narration_recovery_reuses_existing_stop_check_without_starting_speech(f
 def test_completed_draft_and_review_findings_have_exact_source_and_human_confirmation(refinement_environment):
     env = refinement_environment
     project_id = env.project['id']
-    env.app.state.production_run_store.list = lambda owner, project: [dict(id=SOURCE['run_id'],
-        status='completed', phase='completed', current=True, draft_render_id=SOURCE['version_id'],
-        sequence_registration=dict(status='registered', sequence_id=env.sequence['id'], source=SOURCE))]
+    env.app.state.production_run_store.list = lambda owner, project: [completed_run(SOURCE, env.sequence)]
     env.service.rows.append(dict(id='review-1', project_id=project_id, sequence_id=env.sequence['id'],
         status='completed', phase='completed', source=SOURCE,
         review=dict(issues=[dict(id='issue-1', requirement_item={'prompt':'Explain the comparison'},
@@ -106,6 +107,12 @@ def test_completed_draft_and_review_findings_have_exact_source_and_human_confirm
     response = env.client.get(path)
     assert response.status_code == 200
     data = response.json()
+    assert data['selection'] == dict(project_id=project_id, revision=0, adopted=None)
+    assert actions(data)['adopt_production_version'] == dict(action='adopt_production_version',
+        method='POST', path=f'/api/v1/projects/{project_id}/production-selection',
+        body=dict(expected_selection_revision=0), requires_human_confirmation=True,
+        idempotency=dict(location='header', name='Idempotency-Key'),
+        required_input={'version_id': dict(type='string', enum=['draft'])})
     assert data['confirmations'] == [dict(gate='whole_film_review', render_id='draft', status='draft_only',
         method='GET', path='/api/v1/renders/draft/video')]
     endpoint = actions(data)['refine_selected_findings']
@@ -113,4 +120,64 @@ def test_completed_draft_and_review_findings_have_exact_source_and_human_confirm
     assert endpoint['idempotency'] == dict(location='body', name='request_id')
     assert endpoint['body'] == dict(kind='requirements', source=SOURCE, findings=dict(review_operation_id='review-1'))
     assert endpoint['required_input']['findings.issue_ids']['items']['enum'] == ['issue-1']
+    assert env.service.calls == []
+
+
+def completed_run(source, sequence, *, current=True):
+    return dict(id=source['run_id'], status='completed', phase='completed', current=current,
+        draft_render_id=source['version_id'],
+        sequence_registration=dict(status='registered', sequence_id=sequence['id'], source=source))
+
+
+def test_adopted_refinement_source_is_project_wide_and_status_stays_read_only(refinement_environment):
+    env = refinement_environment
+    project_id, sequence_id = env.project['id'], env.sequence['id']
+    ledger = env.app.state.production_sequence_store
+    historical = dict(run_id='older-run', version_id='older-draft', sha256='b' * 64)
+    old_sequence = ledger.create(OWNER, project_id, historical, 'older-sequence')
+    env.app.state.production_run_store.list = lambda owner, project: [
+        completed_run(SOURCE, env.sequence), completed_run(historical, old_sequence, current=False)]
+    refined = dict(SOURCE, version_id='refined', sha256='c' * 64)
+    ledger.bind_source(OWNER, project_id, sequence_id, refined, 'register-refined',
+        expected_revision=env.sequence['revision'])
+    env.service.rows.append(dict(id='refinement', project_id=project_id, sequence_id=sequence_id,
+        source=SOURCE, status='completed', phase='completed', result=dict(source=refined)))
+    selection = ledger.select_production_version(OWNER, project_id, refined['version_id'], 0, 'adopt-refined')
+    sequence_before = ledger.get(OWNER, project_id, sequence_id)
+    operations_before = ledger.operations(OWNER, project_id, sequence_id)
+    path = f'/api/v1/projects/{project_id}/production-status'
+    for display_source, query in ((SOURCE, {}), (historical, {'run_id': historical['run_id']})):
+        response = env.client.get(path, params=query)
+        assert response.status_code == 200
+        data = response.json()
+        assert data['run']['id'] == display_source['run_id']
+        assert data['selection'] == dict(project_id=project_id, revision=1,
+            adopted=dict(refined, sequence_id=sequence_id, video_url='/api/v1/renders/refined/video'))
+        assert data['links']['adopted_video'] == '/api/v1/renders/refined/video'
+        assert actions(data)['request_refinement']['body'] == dict(kind='user_requested', source=refined)
+        assert actions(data)['adopt_production_version']['required_input']['version_id']['enum'] == [
+            'older-draft', 'draft']
+        assert [row['render_id'] for row in data['confirmations']] == [display_source['version_id']]
+    assert ledger.production_selection(OWNER, project_id) == selection
+    assert ledger.get(OWNER, project_id, sequence_id) == sequence_before
+    assert ledger.operations(OWNER, project_id, sequence_id) == operations_before
+    assert len(env.service.rows) == 1 and env.service.calls == []
+
+
+def test_adopted_git_version_has_playback_without_agent_refinement_actions(refinement_environment):
+    env = refinement_environment
+    project_id, sequence_id = env.project['id'], env.sequence['id']
+    ledger = env.app.state.production_sequence_store
+    env.app.state.production_run_store.list = lambda owner, project: [completed_run(SOURCE, env.sequence)]
+    git_edit = dict(SOURCE, version_id='git-edit', sha256='d' * 64)
+    ledger.bind_next_workspace_source(OWNER, project_id, sequence_id, SOURCE, git_edit, 'register-git-edit',
+        expected_revision=env.sequence['revision'])
+    ledger.select_production_version(OWNER, project_id, git_edit['version_id'], 0, 'adopt-git-edit')
+    response = env.client.get(f'/api/v1/projects/{project_id}/production-status')
+    assert response.status_code == 200
+    data = response.json()
+    assert data['selection']['adopted']['version_id'] == git_edit['version_id']
+    assert data['links']['adopted_video'] == '/api/v1/renders/git-edit/video'
+    assert 'request_refinement' not in actions(data)
+    assert 'refine_selected_findings' not in actions(data)
     assert env.service.calls == []

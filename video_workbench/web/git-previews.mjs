@@ -44,7 +44,7 @@ function previewError(code) {
   }[code];
 }
 
-export function createGitPreviewsPanel({ document, getContext, request, refresh, notify, onError, onSuccess,
+export function createGitPreviewsPanel({ document, getContext, request, refresh, notify, onError, onSuccess, selectPlayer,
   makeRequestKey = () => 'git-preview:' + globalThis.crypto.randomUUID() }) {
   const $ = id => document.getElementById(id);
   const field = name => $('production-git-preview-' + name);
@@ -87,7 +87,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
     if (element.value !== value) element.value = value;
   }
 
-  function render() {
+  function render(showPlayer) {
     const { project, epoch } = getContext();
     const entry = project && entries.get(project.id);
     const panel = $('production-git-previews');
@@ -139,7 +139,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       ? previewError(preview.error) ?? '请核对 Git 提交和镜头源码，再检查制作状态。'
       : stale ? '项目已更新，请重新提交单镜头预览后再登记。' : '');
     field('error').hidden = !field('error').textContent;
-    register.hidden = preview?.status !== 'completed' || !media;
+    register.hidden = !showPlayer || preview?.status !== 'completed' || !media;
     register.disabled = register.hidden || !available || stale;
     const retry = $('retry-production-git-request');
     retry.hidden = !entry.intent || entry.busy;
@@ -270,6 +270,7 @@ export function createGitPreviewsPanel({ document, getContext, request, refresh,
       const entry = entryFor(id);
       entry[key] = event.target.value;
       if (key === 'baseId') entry.sceneId = '';
+      if (key === 'previewId') selectPlayer(id);
       notify();
     });
   }

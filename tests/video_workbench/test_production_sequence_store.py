@@ -68,6 +68,80 @@ def requirements(store, sequence_id, key='requirements-1', *, items=None, budget
             if expected_revision is None else expected_revision)
 
 
+def test_project_selection_adopts_and_restores_without_changing_sources_or_allowance(work):
+    store, sequence_id = work
+    candidate = dict(SOURCE, version_id='edited-source')
+    bind(store, sequence_id, candidate)
+    sequence = store.get(OWNER, PROJECT, sequence_id)
+    initial = store.production_selection(OWNER, PROJECT)
+    assert initial['adopted'] is None and initial['revision'] == 0 and initial['history'] == []
+    assert [item['version_id'] for item in initial['versions']] == [candidate['version_id'], SOURCE['version_id']]
+
+    def select(source, revision, key):
+        return store.select_production_version(OWNER, PROJECT, source['version_id'], revision, key)
+
+    adopted = select(candidate, 0, 'adopt-candidate')
+    assert adopted['adopted'] == dict(candidate, sequence_id=sequence_id,
+        video_url='/api/v1/renders/edited-source/video')
+    assert adopted['history'][0]['previous_source'] is None
+    assert adopted['history'][0]['action'] == 'adopt'
+
+    restored = select(SOURCE, 1, 'restore-base')
+    assert restored['adopted']['version_id'] == SOURCE['version_id']
+    assert restored['history'][0]['action'] == 'restore'
+    assert restored['history'][0]['previous_source'] == adopted['adopted']
+    assert restored['history'][0]['request_key'] == 'restore-base'
+    readopted = select(candidate, 2, 'restore-candidate')
+    assert [row['revision'] for row in readopted['history']] == [3, 2, 1]
+    assert select(candidate, 0, 'adopt-candidate') == readopted
+    assert ProductionSequenceStore(store.path).production_selection(OWNER, PROJECT) == readopted
+    assert store.get(OWNER, PROJECT, sequence_id) == sequence
+    assert store.operations(OWNER, PROJECT, sequence_id) == []
+    assert readopted['versions'] == initial['versions']
+    later = bind(store, sequence_id, dict(SOURCE, version_id='later-unselected-source'), key='bind-later')
+    current = store.production_selection(OWNER, PROJECT)
+    assert current['revision'] == 3 and current['adopted'] == readopted['adopted']
+    assert current['versions'][0]['version_id'] == later['version_id']
+
+
+def test_project_selection_rejects_cross_scope_nonregistered_stale_and_changed_intents(work):
+    store, _ = work
+    store.create('bob', PROJECT, dict(SOURCE, version_id='other-owner'), 'other-owner-origin')
+    store.create(OWNER, 'other-project', dict(SOURCE, run_id='other-run', version_id='other-project-source'),
+                 'other-project-origin')
+    for version in ('other-owner', 'other-project-source', 'preview-only'):
+        with error('production_selection_version_not_found'):
+            store.select_production_version(OWNER, PROJECT, version, 0, 'unregistered-key')
+    assert store.production_selection(OWNER, PROJECT)['revision'] == 0
+    store.select_production_version(OWNER, PROJECT, SOURCE['version_id'], 0, 'adopt-source')
+    with error('production_sequence_idempotency_conflict'):
+        store.select_production_version(OWNER, PROJECT, SOURCE['version_id'], 1, 'adopt-source')
+    with error('production_selection_revision_conflict'):
+        store.select_production_version(OWNER, PROJECT, SOURCE['version_id'], 0, 'independent-stale-key')
+    with error('production_selection_version_already_adopted'):
+        store.select_production_version(OWNER, PROJECT, SOURCE['version_id'], 1, 'independent-current-key')
+
+
+def test_competing_stores_only_one_selection_wins_the_revision(work):
+    store, sequence_id = work
+    candidate = bind(store, sequence_id, dict(SOURCE, version_id='another-source'))
+    barrier = threading.Barrier(2)
+
+    def adopt(source):
+        peer = ProductionSequenceStore(store.path)
+        barrier.wait(timeout=10)
+        try:
+            return peer.select_production_version(OWNER, PROJECT, source['version_id'], 0, 'select-' + source['version_id'])
+        except ServiceError as problem:
+            return problem.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(adopt, (SOURCE, candidate)))
+    failures = [result for result in results if isinstance(result, str)]
+    assert failures == ['production_selection_revision_conflict']
+    assert store.production_selection(OWNER, PROJECT) == next(result for result in results if isinstance(result, dict))
+
+
 def test_origin_run_is_stable_identity_while_identical_hashes_are_not_identity(work):
     store, sequence_id = work
     original = store.get(OWNER, PROJECT, sequence_id)

@@ -26,7 +26,7 @@ test('five-shot feedback separates estimated 120, recorded 157 and measured 161 
   assert.match(lines, /目标时长尚未单独记录/);
   assert.match(lines, /方案预计 120 秒/);
   assert.match(lines, /配音 157 秒（5\/5 镜）/);
-  assert.match(lines, /整片草稿：实际 161 秒/);
+  assert.match(lines, /匹配当前逐镜素材的最新整片草稿实际为 161 秒/);
   assert.match(lines, /录音比方案预计长 37 秒/);
 });
 

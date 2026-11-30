@@ -14,6 +14,10 @@ def production_api_contract():
         routes=dict(
             project='GET /api/v1/projects/{project_id}',
             status='GET /api/v1/projects/{project_id}/production-status',
+            production_selection='GET /api/v1/projects/{project_id}/production-selection',
+            adopt_production_version=dict(method='POST', path='/api/v1/projects/{project_id}/production-selection',
+                body_fields=['version_id', 'expected_selection_revision'],
+                headers=['Idempotency-Key'], requires_human_confirmation=True),
             runs='GET /api/v1/projects/{project_id}/production-runs',
             run='GET /api/v1/production-runs/{run_id}',
             retry_preflight='GET /api/v1/production-runs/{run_id}/retry-module (read-only local preparation recovery; remote readiness is checked by the authoring workflow)',

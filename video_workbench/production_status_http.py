@@ -95,13 +95,22 @@ def _recovery(owner, project, run, runs, enabled, narration_configured, actions)
     return checks
 
 
-def _refinement_actions(owner, project_id, project_url, run, refinements, sequences, enabled, actions):
+def _refinement_actions(owner, project_id, project_url, run, adoption, refinements, sequences, enabled, actions):
     if not enabled or run is None or not run.get('current') or run['status'] != 'completed':
         return
     registration = run.get('sequence_registration') or {}
     source = registration.get('source')
     if registration.get('status') != 'registered' or not source:
         return
+    if adoption is not None:
+        if adoption['sequence_id'] != registration['sequence_id']:
+            return
+        selected = _summary(adoption, ('run_id', 'version_id', 'sha256'))
+        # Git workspace results lack formal Agent refinement provenance.
+        if selected != source and not any(item['sequence_id'] == registration['sequence_id']
+                and (item.get('result') or {}).get('source') == selected for item in refinements):
+            return
+        source = selected
     try:
         known = sequences.source_for_run(owner, project_id, source['run_id'], source['version_id'])
     except ServiceError as error:
@@ -146,6 +155,10 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         project = store.project(owner, project_id)
         plans = joint.project(owner, project_id)
         history = runs.list(owner, project_id)
+        selection = (sequences.production_selection(owner, project_id) if sequences is not None
+                     else dict(project_id=project_id, revision=0, adopted=None, versions=[]))
+        adopted_source = selection['adopted']
+        adopted_version_id = adopted_source['version_id'] if adopted_source is not None else None
         current_run = next((row for row in history if row.get('current')), None)
         if run_id is not None:
             run = next((row for row in history if row['id'] == run_id), None)
@@ -166,7 +179,10 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         project_url = _PUBLIC_API + '/projects/' + _path(project_id)
         links = dict(project=project_url, joint_plan=project_url + '/joint-plan',
             production_runs=project_url + '/production-runs', refinements=project_url + '/refinements',
+            production_selection=project_url + '/production-selection',
             **_run_links(run))
+        if adopted_source is not None:
+            links['adopted_video'] = adopted_source['video_url']
         actions = []
         confirmations = []
         enabled = run_workflow.enabled
@@ -202,10 +218,19 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         recovery_allowed = (enabled and not preparing and not active_refinements
             and (not active_runs or run is not None and active_runs == [run['id']]))
         recovery = _recovery(owner, project, run, runs, recovery_allowed, narration_configured, actions)
-        if 'draft_video' in links:
+        if 'draft_video' in links and run['draft_render_id'] != adopted_version_id:
             confirmations.append(dict(gate='whole_film_review', render_id=run['draft_render_id'],
                 status='draft_only', method='GET', path=links['draft_video']))
-        _refinement_actions(owner, project_id, project_url, run, work, sequences,
+        selection_candidates = [source['version_id'] for source in selection['versions']
+                                if source['version_id'] != adopted_version_id]
+        if selection_candidates:
+            actions.append(_mutation('adopt_production_version', links['production_selection'],
+                dict(expected_selection_revision=selection['revision']), confirmation=True,
+                idempotency=_REQUEST_KEY, inputs={'version_id': dict(type='string', enum=selection_candidates)}))
+        refinement_run = run
+        if adopted_source is not None:
+            refinement_run = next((row for row in history if row['id'] == adopted_source['run_id']), None)
+        _refinement_actions(owner, project_id, project_url, refinement_run, adopted_source, work, sequences,
             refinements is not None and refinement_workflow.enabled, actions)
         if preparing:
             actions.append(dict(action='read_plan_progress', method='GET', path=links['joint_plan']))
@@ -215,7 +240,8 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
             actions.append(dict(action='read_refinement_progress', method='GET', path=links['refinements']))
         for item in work:
             source = (item.get('result') or {}).get('source')
-            if source and run is not None and (item.get('source') or {}).get('run_id') == run['id']:
+            if (source and source['version_id'] != adopted_version_id and run is not None
+                    and (item.get('source') or {}).get('run_id') == run['id']):
                 confirmations.append(dict(gate='whole_film_review', render_id=source['version_id'],
                     status='draft_only', method='GET', path=_PUBLIC_API + '/renders/' + _path(source['version_id']) + '/video'))
         current = store.project(owner, project_id)
@@ -223,6 +249,7 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
             raise ServiceError('revision_conflict', 409)
         value = dict(schema='video.production-status.v1',
             project=dict(id=project_id, revision=project['revision'], adopted_plan_version_id=head),
+            selection=_summary(selection, ('project_id', 'revision', 'adopted')),
             planning=dict(operation=operation, adopted_plan_stale=plans['head_stale'],
                 candidate_version_id=candidate['id'] if candidate else None,
                 rendering_admission=adopted_admission, latest_plan=_summary(latest_plan,

@@ -101,12 +101,32 @@
             <p id="production-git-preview-error" class="message error-message" role="alert" hidden></p>
             <button class="text-button" id="retry-production-git-request" type="button" hidden>重试原请求</button>
           </details>
+          <details class="production-formal-versions" id="production-formal-versions" hidden>
+            <summary>正式制作版本</summary>
+            <p id="production-selection-current" class="field-note" role="status"></p>
+            <label id="production-selection-picker" hidden>查看正式版本<select id="production-selection-version"></select></label>
+            <p id="production-selection-error" class="message error-message" role="alert" hidden></p>
+            <button class="text-button" id="production-selection-retry" type="button" hidden>重试原请求</button>
+            <details id="production-selection-history" hidden>
+              <summary>采用与恢复记录</summary>
+              <ol id="production-selection-history-items"></ol>
+            </details>
+          </details>
           <div id="production-run-player" hidden>
             <h3 id="production-run-player-heading">整片预览</h3>
             <p id="production-run-review-note" class="field-note"></p>
+            <div id="production-selection-compare" class="refinement-actions" role="group" aria-label="在同一时间点对比正式版本" hidden>
+              <button id="production-selection-compare-current" type="button" class="button secondary" aria-pressed="false">当前采用版本</button>
+              <button id="production-selection-compare-candidate" type="button" class="button secondary" aria-pressed="false">所选版本</button>
+            </div>
+            <p id="production-selection-seek-note" class="field-note" role="status" hidden></p>
             <video id="production-run-video" controls preload="none" aria-label="整片预览"></video>
             <a id="download-production-run" class="button secondary">下载整片草稿 MP4 ↓</a>
             <button class="button primary" id="register-production-git-preview" type="button" hidden disabled>登记为新制作版本</button>
+            <div id="production-selection-confirmation" class="motion-confirmation" hidden>
+              <label class="checkbox-label"><input id="production-selection-acknowledge" type="checkbox"><span id="production-selection-acknowledge-label"></span></label>
+              <button id="production-selection-apply" type="button" class="button primary" disabled>采用所选版本</button>
+            </div>
           </div>
         </section>
         <div class="operation-banner" id="storyboard-status" role="status" hidden><span class="status-dot"></span><span id="storyboard-status-text"></span><button type="button" class="text-button" id="reload-storyboard" hidden>重新读取拆镜状态</button><button class="text-button" id="cancel-storyboard" type="button">申请取消</button></div>

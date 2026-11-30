@@ -28,19 +28,22 @@ function harness() {
   const $ = id => { assert.ok(nodes.has(id),id); return nodes.get(id); };
   const state = {context:{project:project(),epoch:1,enabled:true,unsaved:false,projectBusy:false,settings:{speech_voices:[{id:'zm_yunjian',name:'云健'}]}},
     calls:[],errors:[],successes:[],data:{runs:[]},gitData:{available:false,bases:[],previews:[]},
-    refreshes:0,transport:null,gitTransport:null,refreshAction:null,changes:0,plays:0};
-  let gitKey = 0;
+    selectionData:null,refreshes:0,transport:null,gitTransport:null,selectionTransport:null,refreshAction:null,changes:0,plays:0};
+  let gitKey = 0, selectionKey = 0;
   const panel = createProductionRunsPanel({document:{getElementById:$,createElement:tag=>new Element(tag)},getContext:()=>state.context,
     request:async(path,options={})=>{
       state.calls.push({path,options});
       if (path.includes('/production-workspace/git-previews')) {
         return state.gitTransport ? state.gitTransport(path,options) : structuredClone(state.gitData);
       }
+      if (path.endsWith('/production-selection')) {
+        return state.selectionTransport ? state.selectionTransport(path,options) : structuredClone(state.selectionData);
+      }
       return state.transport ? state.transport(path,options) : structuredClone(state.data);
     },
     refresh:async()=>{state.refreshes++;await state.refreshAction?.();},onError:error=>state.errors.push(error),onSuccess:value=>state.successes.push(value),
     onChange:()=>state.changes++,onMediaPlay:()=>state.plays++,makeRequestKey:()=> 'production-run:test-key',
-    makeGitRequestKey:()=> 'git-preview:key-' + ++gitKey});
+    makeGitRequestKey:()=> 'git-preview:key-' + ++gitKey,makeSelectionRequestKey:()=> 'selection:key-' + ++selectionKey});
   return {state,panel,$,load:()=>panel.load(state.context.project.id,state.context.epoch)};
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
@@ -566,4 +569,253 @@ test('Git registration requires a fresh catalogue and a preview rendered against
   h.state.context.epoch++;
   h.panel.render();
   assert.equal(gitRegister(h).hidden,true);
+});
+
+const selectionPath = '/api/v1/projects/p1/production-selection';
+const formalSource = (id, hash) => ({version_id:id,run_id:'run-1',sequence_id:'sequence-1',
+  sha256:hash.repeat(64),video_url:'/api/v1/renders/' + id + '/video'});
+const newest = formalSource('newest','c'), current = formalSource('current','b'), oldest = formalSource('oldest','a');
+const eventFor = (source, revision, key, fields={}) => ({source,revision,request_key:key,
+  action:'adopt',created_at:1700000000,...fields});
+const selectionView = (fields={}) => ({project_id:'p1',revision:0,adopted:null,
+  versions:[newest,current,oldest],history:[],...fields});
+const selectionField = (h, name) => h.$('production-selection-' + name);
+async function showFormalVersion(h, versionId) {
+  const picker = selectionField(h,'version');
+  picker.value = versionId;
+  await picker.emit('change');
+}
+async function acknowledgeSelection(h) {
+  const acknowledgement = selectionField(h,'acknowledge');
+  acknowledgement.checked = true;
+  await acknowledgement.emit('change');
+}
+
+test('formal catalogue, viewing and playback stay read-only until explicit version confirmation', async () => {
+  const h = harness();
+  h.state.context.enabled = false;
+  h.state.selectionData = selectionView();
+  h.state.refreshAction = h.load;
+  h.state.selectionTransport = (path, options) => {
+    if (options.method === 'POST') {
+      h.state.selectionData = selectionView({revision:1,adopted:newest,history:[eventFor(newest,1,options.idempotencyKey)]});
+    }
+    return h.state.selectionData;
+  };
+  await h.load();
+  assert.equal(h.$('production-runs-panel').hidden,false);
+  assert.match(selectionField(h,'current').textContent,/尚未采用/);
+  assert.equal(h.$('production-run-player').hidden,true);
+  assert.equal(posts(h).length,0);
+
+  await showFormalVersion(h,newest.version_id);
+  assert.equal(h.$('production-run-video').src,newest.video_url);
+  assert.equal(selectionField(h,'compare').hidden,true);
+  assert.equal(selectionField(h,'apply').disabled,true);
+  await h.$('production-run-video').emit('play');
+  await selectionField(h,'apply').emit('click');
+  assert.equal(posts(h).length,0);
+
+  await acknowledgeSelection(h);
+  await showFormalVersion(h,oldest.version_id);
+  assert.equal(selectionField(h,'apply').disabled,true,'changing versions clears the old confirmation');
+  await showFormalVersion(h,newest.version_id);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.deepEqual(posts(h),[{path:selectionPath,options:{method:'POST',
+    body:{version_id:newest.version_id,expected_selection_revision:0},idempotencyKey:'selection:key-1'}}]);
+  assert.match(selectionField(h,'current').textContent,/当前采用版本 newest/);
+  assert.equal(selectionField(h,'confirmation').hidden,true);
+  assert.equal(selectionField(h,'history-items').children.length,1);
+  assert.equal(h.$('production-run-video').src,newest.video_url);
+});
+
+test('registered history restores earlier versions explicitly and A/B comparison preserves the same time', async () => {
+  const h = harness();
+  const first = eventFor(oldest,1,'older');
+  const second = eventFor(current,2,'current');
+  h.state.selectionData = selectionView({revision:2,adopted:current,history:[second,first]});
+  h.state.refreshAction = h.load;
+  h.state.selectionTransport = (path, options) => {
+    if (options.method === 'POST') {
+      h.state.selectionData = selectionView({revision:3,adopted:oldest,
+        history:[eventFor(oldest,3,options.idempotencyKey,{action:'restore',previous_source:current}),second,first]});
+    }
+    return h.state.selectionData;
+  };
+  await h.load();
+  const history = selectionField(h,'history-items');
+  await history.children[1].children[0].emit('click');
+  assert.equal(h.$('production-run-video').src,oldest.video_url);
+  assert.equal(selectionField(h,'apply').textContent.trim(),'恢复所选版本');
+  assert.equal(selectionField(h,'compare').hidden,false);
+  assert.equal(selectionField(h,'compare-candidate')['aria-pressed'],'true');
+
+  const video = h.$('production-run-video');
+  video.currentTime = 4.25;
+  await selectionField(h,'compare-current').emit('click');
+  assert.equal(video.src,current.video_url);
+  assert.equal(video.preload,'metadata');
+  assert.equal(selectionField(h,'confirmation').hidden,true);
+  video.currentTime = 0;
+  video.readyState = 1;
+  video.duration = 20;
+  video.currentSrc = 'https://test.invalid' + oldest.video_url;
+  await video.emit('loadedmetadata');
+  assert.equal(video.currentTime,0,'stale metadata from the previous source is ignored');
+  video.currentSrc = 'https://test.invalid' + current.video_url;
+  await video.emit('loadedmetadata');
+  assert.equal(video.currentTime,4.25);
+  assert.equal(selectionField(h,'compare-current')['aria-pressed'],'true');
+
+  video.currentTime = 16.75;
+  await selectionField(h,'compare-candidate').emit('click');
+  assert.equal(video.src,oldest.video_url);
+  video.currentSrc = 'https://test.invalid' + oldest.video_url;
+  video.duration = 10;
+  video.currentTime = 0;
+  await video.emit('loadedmetadata');
+  assert.equal(video.currentTime,0);
+  assert.match(selectionField(h,'seek-note').textContent,/16.75 秒前已结束/);
+  await selectionField(h,'compare-current').emit('click');
+  video.currentSrc = 'https://test.invalid' + current.video_url;
+  video.duration = 20;
+  await video.emit('loadedmetadata');
+  assert.equal(video.currentTime,16.75);
+  await selectionField(h,'compare-candidate').emit('click');
+  assert.equal(posts(h).length,0);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.deepEqual(posts(h)[0].options.body,{version_id:oldest.version_id,expected_selection_revision:2});
+  assert.match(history.children[0].textContent,/恢复 oldest/);
+  assert.match(selectionField(h,'current').textContent,/当前采用版本 oldest/);
+});
+
+test('selection conflict requires a fresh acknowledgement and an older registered version is labeled restore', async () => {
+  const h = harness();
+  const adopted = eventFor(current,1,'first');
+  h.state.selectionData = selectionView({revision:1,adopted:current,history:[adopted]});
+  h.state.refreshAction = h.load;
+  h.state.selectionTransport = (path, options) => {
+    if (options.method === 'POST') {
+      h.state.selectionData = selectionView({revision:2,adopted:newest,
+        history:[eventFor(newest,2,'concurrent'),adopted]});
+      throw Object.assign(new Error('conflict'),{status:409});
+    }
+    return h.state.selectionData;
+  };
+  await h.load();
+  await showFormalVersion(h,oldest.version_id);
+  assert.equal(selectionField(h,'apply').textContent.trim(),'恢复所选版本');
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.match(selectionField(h,'current').textContent,/当前采用版本 newest/);
+  assert.match(selectionField(h,'error').textContent,/采用状态已变化/);
+  assert.equal(selectionField(h,'apply').disabled,true);
+  await selectionField(h,'apply').emit('click');
+  assert.equal(posts(h).length,1);
+});
+
+test('selection reconciles the original lost write against history and never repeats it automatically', async () => {
+  const h = harness();
+  h.state.selectionData = selectionView();
+  h.state.refreshAction = h.load;
+  h.state.selectionTransport = (path, options) => {
+    if (options.method === 'POST') {
+      h.state.selectionData = selectionView({revision:2,adopted:current,history:[
+        eventFor(current,2,'another-writer'),eventFor(newest,1,options.idempotencyKey),
+      ]});
+      throw new TypeError('lost response');
+    }
+    return h.state.selectionData;
+  };
+  await h.load();
+  await showFormalVersion(h,newest.version_id);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.equal(posts(h).length,1);
+  assert.equal(selectionField(h,'retry').hidden,true);
+  assert.equal(selectionField(h,'apply').disabled,true);
+  assert.match(selectionField(h,'current').textContent,/当前采用版本 current/);
+  assert.equal(selectionField(h,'history-items').children.length,2);
+});
+
+test('selection retry reuses the exact intent and delayed views cannot switch the player across projects', async () => {
+  const h = harness();
+  h.state.selectionData = selectionView();
+  h.state.refreshAction = h.load;
+  let attempted = false;
+  h.state.selectionTransport = (path, options) => {
+    if (options.method === 'POST') {
+      if (!attempted) {
+        attempted = true;
+        throw new TypeError('lost response');
+      }
+      h.state.selectionData = selectionView({revision:1,adopted:newest,history:[eventFor(newest,1,options.idempotencyKey)]});
+    }
+    return h.state.selectionData;
+  };
+  await h.load();
+  await showFormalVersion(h,newest.version_id);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.equal(selectionField(h,'retry').hidden,false);
+  await selectionField(h,'retry').emit('click');
+  assert.deepEqual(posts(h)[0],posts(h)[1]);
+
+  let release;
+  h.state.selectionTransport = () => new Promise(resolve => {release = resolve;});
+  const oldRead = h.load();
+  h.state.context.project = project('p2');
+  h.state.context.epoch++;
+  h.panel.render();
+  release(h.state.selectionData);
+  await oldRead;
+  assert.equal(h.$('production-formal-versions').hidden,true);
+  assert.equal(h.$('production-run-player').hidden,true);
+  assert.equal(h.$('production-run-video').src,undefined);
+});
+
+test('reload previews and downloads the adopted version while allowing fixed draft, Git and version inspection', async () => {
+  const h = harness();
+  const first = eventFor(current,1,'initial');
+  const next = eventFor(newest,2,'external');
+  const last = eventFor(oldest,3,'external-restore',{action:'restore'});
+  h.state.data = {runs:[readyRun()]};
+  h.state.selectionData = selectionView({revision:1,adopted:current,history:[first]});
+  h.state.gitData = {available:true,bases:[gitBase],previews:[gitRow({status:'completed',preview_url:gitMedia})]};
+  await h.load();
+  const video = h.$('production-run-video'), download = h.$('download-production-run');
+  assert.equal(video.src,current.video_url);
+  assert.equal(download.href,current.video_url);
+  assert.equal(download.download,'version-current.mp4');
+  assert.match(download.textContent,/正式版本/);
+  assert.match(h.$('production-run-player-heading').textContent,/当前采用版本/);
+
+  h.state.selectionData = selectionView({revision:2,adopted:newest,history:[next,first]});
+  await h.load();
+  assert.equal(video.src,newest.video_url,'default playback follows external adoption');
+  await showFormalVersion(h,current.version_id);
+  assert.equal(video.src,current.video_url);
+  h.state.selectionData = selectionView({revision:3,adopted:oldest,history:[last,next,first]});
+  await h.load();
+  assert.equal(video.src,current.video_url,'explicit inspection stays on the chosen version');
+  assert.equal(download.href,current.video_url);
+
+  const draft = selectionField(h,'version').children.find(option => option.textContent.trim() === '查看整片草稿');
+  await showFormalVersion(h,draft.value);
+  assert.equal(video.src,'/api/v1/renders/draft-render/video');
+  assert.match(download.textContent,/整片草稿/);
+  await h.load();
+  assert.equal(video.src,'/api/v1/renders/draft-render/video');
+  await showFormalVersion(h,'');
+  assert.equal(video.src,oldest.video_url);
+  const git = gitField(h,'select');
+  git.value = 'preview-1';
+  await git.emit('change');
+  assert.equal(video.src,gitShot);
+  assert.equal(download.hidden,true);
+  await h.load();
+  assert.equal(video.src,gitShot);
+  assert.equal(posts(h).length,0);
 });

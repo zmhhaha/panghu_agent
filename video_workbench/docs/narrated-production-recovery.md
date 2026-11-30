@@ -9,6 +9,8 @@
 `GET /api/v1/projects/{project_id}/production-status` 返回
 `video.production-status.v1`。默认显示与当前内容一致的最近 run，找不到时
 显示最近的历史 run。传入 `?run_id=...` 可查看同一项目的指定 run。
+两种读取均通过 `selection.adopted` 返回项目采用的正式版本和播放地址，
+并在 `links.adopted_video` 提供播放入口。
 
 - `project` 给出当前 revision 和已采用方案。 `planning`、`run` 和
   `refinements` 保留各自的状态、阶段、错误及原操作链接。
@@ -22,6 +24,21 @@
   方案或待完整观看的草稿。整片播放入口只供人工查看，评审发现沿用原证据身份。
 
 响应丢失时读取同一个项目和 run。写操作重放沿用原请求及原幂等键。
+
+## 采用正式视频版本
+
+`GET /api/v1/projects/{project_id}/production-selection` 返回当前 `revision`、
+已采用的 `adopted`、可用版本和采用历史。每个版本包含原 run、正式制作序列、
+影片版本、文件 SHA-256 和播放路径。首次采用前，`revision` 为 `0`，
+`adopted` 为 `null`。
+
+人工观看并确认版本后，向同一个路径 POST 所选的 `version_id` 和读取到的
+`expected_selection_revision`，并提供 `Idempotency-Key`。采用记录有自己的
+revision，由独立的读写接口保存。发生 revision 冲突时，重新读取得到当前采用结果。
+采用影片后，状态 API 提供的 Agent 精修动作使用该影片的确切来源。Git 改动登记版本
+可采用和播放，其素材来源暂不支持 Agent 精修。
+
+## 续做缺失镜头
 
 先读取项目及原任务，使用**当前项目 revision**：
 

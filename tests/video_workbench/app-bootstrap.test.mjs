@@ -214,6 +214,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       else if (suffix === 'batches') result = { batches: id === batchBusy.id ? [batch] : [] };
       else if (suffix === 'refinements') result = {enabled:false,sequences:[],operations:[]};
       else if (suffix === 'production-workspace/git-previews') result = {available:false,bases:[],previews:[]};
+      else if (suffix === 'production-selection') result = {project_id:id,revision:0,adopted:null,versions:[],history:[]};
       else if (suffix === 'production-runs') result = {runs:productionRunRows.get(id) ?? (id === productionBusy.id ? [{id:'whole-video-run',project_id:id,
         joint_plan_version_id:'adopted-plan',request_key:'production-run:existing',voice:'test-voice',status:'running',phase:'audio',items:[]}] : [])};
       else assert.fail(`Unexpected application request ${path}`);

@@ -1,10 +1,9 @@
 """Durable formal-film refinement allowances, independent of source hashes.
 
-This is an admission ledger, not a production orchestrator or model client.
 One stable sequence owns one automatic round and two explicitly requested user
 rounds. Requirement batches retain that sequence and freeze their own budget.
-Reservation consumes an allowance permanently, even before submission. There
-is deliberately no release, refund, reset, adoption or laboratory API.
+Reservation consumes an allowance permanently, even before submission.
+Project selection records the user's choice among registered film sources.
 """
 from __future__ import annotations
 
@@ -15,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from urllib.parse import quote
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
@@ -150,6 +150,9 @@ class ProductionSequenceStore:
                     position INTEGER PRIMARY KEY AUTOINCREMENT,
                     sequence_id TEXT NOT NULL REFERENCES production_sequences(id),
                     document TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS production_sequence_selection_events
+                    ON production_sequence_events(sequence_id, position)
+                    WHERE json_extract(document, '$.event')='project_version_selected';
             ''')
         finally:
             db.close()
@@ -161,10 +164,10 @@ class ProductionSequenceStore:
         return db
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, read_only=False):
         db = self._connect()
         try:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute('BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield db
             db.commit()
         except BaseException:
@@ -234,6 +237,8 @@ class ProductionSequenceStore:
                 (owner, row['target_id'])).fetchone()
             require(source is not None, 'production_sequence_source_not_found', 404)
             return json.loads(source[0])
+        if row['target_kind'] == 'project_selection':
+            return self._selection_view(db, owner, project_id)
         return self._work(db, owner, project_id, row['target_id'])[1]
 
     @staticmethod
@@ -390,6 +395,58 @@ class ProductionSequenceStore:
             self._event(db, sequence_id, 'source_bound', source=source, revision=sequence['revision'])
             self._remember(db, owner, idem, fingerprint, 'source', source['version_id'])
             return source
+
+    @staticmethod
+    def _selection_view(db, owner, project_id):
+        sources = db.execute('SELECT sequence_id, document FROM production_sequence_sources '
+                             'WHERE owner=? AND project_id=? ORDER BY rowid DESC', (owner, project_id))
+        versions = {}
+        for row in sources:
+            source = source_ref(json.loads(row['document']))
+            version_id = source['version_id']
+            versions[version_id] = dict(source, sequence_id=row['sequence_id'],
+                video_url='/api/v1/renders/' + quote(version_id, safe='') + '/video')
+        rows = db.execute('''SELECT e.document FROM production_sequence_events e
+            JOIN production_sequences s ON s.id=e.sequence_id
+            WHERE s.owner=? AND s.project_id=? AND json_extract(e.document, '$.event')='project_version_selected'
+            ORDER BY e.position DESC''', (owner, project_id))
+        history = [
+            dict(revision=event['selection_revision'], action=event['action'], source=versions[event['version_id']],
+                 previous_source=versions.get(event['previous_version_id']),
+                 request_key=event['request_key'], created_at=event['at'])
+            for event in (json.loads(row['document']) for row in rows)
+        ]
+        return dict(project_id=project_id, revision=history[0]['revision'] if history else 0,
+                    adopted=history[0]['source'] if history else None, versions=list(versions.values()), history=history)
+
+    def production_selection(self, owner, project_id):
+        text(owner)
+        text(project_id)
+        with self._transaction(read_only=True) as db:
+            return self._selection_view(db, owner, project_id)
+
+    def select_production_version(self, owner, project_id, version_id, expected_selection_revision, request_key):
+        version_id = text(version_id)
+        expected = integer(expected_selection_revision, low=0)
+        fingerprint = self._request_hash('select_production_version', project_id,
+            dict(version_id=version_id, expected_selection_revision=expected))
+        with self._transaction() as db:
+            if replay := self._replay(db, owner, project_id, request_key, fingerprint):
+                return replay
+            selection = self._selection_view(db, owner, project_id)
+            require(selection['revision'] == expected, 'production_selection_revision_conflict', 409)
+            candidates = {version['version_id']: version for version in selection['versions']}
+            require(version_id in candidates, 'production_selection_version_not_found', 404)
+            current = (selection['adopted'] or {}).get('version_id')
+            require(version_id != current, 'production_selection_version_already_adopted', 409)
+            ordered = list(candidates)
+            restored = current is not None and (ordered.index(version_id) > ordered.index(current)
+                or any(entry['source']['version_id'] == version_id for entry in selection['history']))
+            self._event(db, candidates[version_id]['sequence_id'], 'project_version_selected',
+                selection_revision=expected + 1, version_id=version_id, previous_version_id=current,
+                action='restore' if restored else 'adopt', request_key=request_key)
+            self._remember(db, owner, request_key, fingerprint, 'project_selection', project_id)
+            return self._selection_view(db, owner, project_id)
 
     def reserve_round(self, owner, project_id, sequence_id, kind, source_version_id, input_sha256, idem,
                       *, expected_revision, requested_by_user=None):

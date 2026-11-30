@@ -1027,6 +1027,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     register_git_preview_routes(app, store=store, workspace=production_workspace, identity=identity,
         mutation=mutation, idempotency=idempotency, media_response=media_response)
 
+    from .production_selection_http import register_production_selection_routes
+    register_production_selection_routes(app, store=store, sequences=production_sequence_store,
+        identity=identity, mutation=mutation, idempotency=idempotency)
+
     from .production_status_http import register_production_status_routes
     register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,
         runs=production_run_store, run_workflow=production_run_workflow, sequences=production_sequence_store,

@@ -1,6 +1,7 @@
 /** One explicit whole-video production intent; media stays a draft for review. */
 import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
+import { createProductionSelectionPanel } from './production-selection.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
@@ -113,15 +114,21 @@ export function createProductionRunRequest(project, { unsaved = false, busy = fa
 
 export function createProductionRunsPanel({ document, getContext, request, refresh,
   onError, onSuccess, onChange = () => {}, onMediaPlay = () => {},
-  makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey }) {
+  makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey }) {
   const $ = id => document.getElementById(id);
   const lists = new Map(), selected = new Map(), sequences = new Map(), errors = new Map();
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
   const audioChoices = new Map();
-  let sequence = 0, mediaKey = null, previewRange = null;
+  let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
   const context = () => getContext();
   const gitPreviews = createGitPreviewsPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeGitRequestKey,
+    selectPlayer: id => productionSelection.clearPlayer(id),
+  });
+  const productionSelection = createProductionSelectionPanel({
+    document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeSelectionRequestKey,
+    selectPlayer: id => gitPreviews.showWholeDraft(id),
+    playbackTime: () => pendingSeek?.time ?? unavailableSeek ?? $('production-run-video').currentTime,
   });
   const audioMode = value => {
     if (renderingAdmissionPending(value)) return undefined;
@@ -146,15 +153,22 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (mediaKey === null) return;
     pause(); mediaKey = null;
     previewRange = null;
+    pendingSeek = null;
+    unavailableSeek = null;
+    $('production-selection-seek-note').hidden = true;
     $('production-run-video').removeAttribute('src');
     $('download-production-run').removeAttribute('href');
   }
-  function showMedia(key, url, label, note, filename, range = null) {
+  function showMedia(key, url, label, note, filename, range = null, seek = null) {
     const video = $('production-run-video'), download = $('download-production-run');
     if (mediaKey !== key) {
       pause();
       mediaKey = key;
       previewRange = range;
+      pendingSeek = Number.isFinite(seek) && seek >= 0 ? { key, url, time: seek } : null;
+      unavailableSeek = null;
+      $('production-selection-seek-note').hidden = true;
+      video.preload = pendingSeek ? 'metadata' : 'none';
       video.src = url;
       video.setAttribute('aria-label', label);
       if (range) {
@@ -177,6 +191,25 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     download.hidden = !filename;
     $('production-run-player').hidden = false;
   }
+  function finishComparisonSeek(event) {
+    const video = event.target;
+    const seek = pendingSeek;
+    if (!seek || seek.key !== mediaKey || video.readyState < 1) return;
+    if (video.currentSrc && new URL(video.currentSrc).pathname !== seek.url) return;
+    pendingSeek = null;
+    if (Number.isFinite(video.duration) && seek.time > video.duration) {
+      unavailableSeek = seek.time;
+      const note = $('production-selection-seek-note');
+      note.textContent = `这个版本在 ${seconds(seek.time)} 秒前已结束。`;
+      note.hidden = false;
+      return;
+    }
+    video.currentTime = seek.time;
+  }
+  function clearMissingComparisonTime() {
+    unavailableSeek = null;
+    $('production-selection-seek-note').hidden = true;
+  }
   function enforcePreviewRange(event) {
     if (!previewRange) return;
     const video = event.target;
@@ -192,10 +225,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   function render() {
     const value = context(), project = value.project, id = project?.id;
     const rows = ordered(rowsFor(id)), run = selectedRun(id), waiting = unresolvedStarts.has(id);
-    const preview = gitPreviews.render(), gitVisible = gitPreviews.visible(id);
+    const formal = productionSelection.render();
+    const preview = gitPreviews.render(!formal?.explicit), gitVisible = gitPreviews.visible(id);
+    const formalVisible = productionSelection.visible(id);
     const wholeDraft = value.enabled || rows.length > 0 || waiting;
-    $('production-runs-panel').hidden = !project || (!wholeDraft && !gitVisible);
-    $('production-runs-heading').textContent = gitVisible ? '制作与预览' : '整片草稿';
+    $('production-runs-panel').hidden = !project || (!wholeDraft && !gitVisible && !formalVisible);
+    $('production-runs-heading').textContent = gitVisible || formalVisible ? '制作与预览' : '整片草稿';
     $('production-run-controls').hidden = !wholeDraft;
     if (!project) { clearMedia(); $('production-run-player').hidden = true; return; }
     const running = rows.some(productionRunUnresolved), adopted = Boolean(project.joint_plan?.version_id && project.scenes?.length);
@@ -243,7 +278,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-run-select').replaceChildren(...options);
     if (run) { selected.set(id, run.id); $('production-run-select').value = run.id; }
     $('production-run-result').hidden = !run;
-    if (!run) { renderPlayer(value, run, false, preview); return; }
+    if (!run) { renderPlayer(value, run, false, preview, formal); return; }
     const total = run.items?.length ?? 0;
     const contentKnown = loaded.get(id) === project.revision && !errors.has(id);
     const steps = Number.isInteger(run.progress?.total) && run.progress.total > 0;
@@ -315,11 +350,18 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       return node;
     });
     $('production-run-items').replaceChildren(...items);
-    renderPlayer(value, run, contentKnown, preview);
+    renderPlayer(value, run, contentKnown, preview, formal);
   }
 
-  function renderPlayer(value, run, contentKnown, preview) {
+  function renderPlayer(value, run, contentKnown, preview, formal) {
     const id = value.project.id;
+    if (formal && (formal.explicit || !preview)) {
+      const { source, label, seek } = formal;
+      showMedia(JSON.stringify([id, 'formal', source.version_id, source.sha256]), source.video_url, label,
+        source.version_id, `version-${source.version_id}.mp4`, null, seek);
+      $('download-production-run').textContent = '下载正式版本 MP4 ↓';
+      return;
+    }
     if (preview?.url) {
       showMedia(JSON.stringify([id, 'git', preview.id]), preview.url, preview.label, preview.note, null, preview.range);
       return;
@@ -337,6 +379,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const note = `${run.current === false ? '这份草稿对应的项目内容已变化。' : !contentKnown ? '此草稿的内容匹配状态尚未确认。' : ''}${duration}${run.audio_mode==='silent'?'请完整观看画面，静态预演评审不能代表完整视频已审阅。':'请完整观看画面与旁白；制作完成、播放或下载都不代表你已试听、采用或核准时序。'}`;
     const url = `/api/v1/renders/${encodeURIComponent(run.draft_render_id)}/video`;
     showMedia(JSON.stringify([id, run.id, run.draft_render_id]), url, label, note, `draft-${run.draft_render_id}.mp4`);
+    $('download-production-run').textContent = '下载整片草稿 MP4 ↓';
   }
 
   async function loadRuns(projectId, epoch) {
@@ -427,20 +470,26 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (id) {
       selected.set(id, event.target.value);
       gitPreviews.showWholeDraft(id);
+      productionSelection.clearPlayer(id);
     }
     notify();
   });
   for (const event of ['loadedmetadata', 'play', 'seeking', 'timeupdate']) {
     $('production-run-video').addEventListener(event, enforcePreviewRange);
   }
+  $('production-run-video').addEventListener('loadedmetadata', finishComparisonSeek);
+  $('production-run-video').addEventListener('seeking', clearMissingComparisonTime);
+  $('production-run-video').addEventListener('play', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', onMediaPlay);
   return { render, start, cancel, pause, hasUnresolvedOperation, currentRun,
     async load(projectId, epoch) {
-      await Promise.all([loadRuns(projectId, epoch), gitPreviews.load(projectId, epoch)]);
+      await Promise.all([loadRuns(projectId, epoch), gitPreviews.load(projectId, epoch),
+        productionSelection.load(projectId, epoch)]);
     },
     managedRenderIds: projectId => new Set(rowsFor(projectId).filter(run => run.status === 'completed'
       && run.draft_render_id).map(run => run.draft_render_id)),
     hasActiveOperation: hasUnresolvedOperation,
     hasRefreshableOperation: id => hasUnresolvedOperation(id)
-      || gitPreviews.hasRefreshableOperation(id ?? context().project?.id) };
+      || gitPreviews.hasRefreshableOperation(id ?? context().project?.id)
+      || productionSelection.hasRefreshableOperation(id ?? context().project?.id) };
 }
