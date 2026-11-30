@@ -20,7 +20,7 @@ def candidate_route_contract(config):
     """Only these explicitly versioned administrative candidates use this gate."""
     if config.profile.name == PROFILE:
         return CONTRACT
-    if config.profile.name == WIKISKILL_PROFILE and config.profile.revision == '4':
+    if config.profile.name == WIKISKILL_PROFILE and config.profile.revision in {'4', '5'}:
         return WIKISKILL_CONTRACT
     raise ServiceError('candidate_model_route_contract_mismatch', 422)
 

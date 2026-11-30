@@ -52,13 +52,22 @@ class WorkerConfigError(RuntimeError):
         super().__init__(self.code)
 
 
+from .execution_budget import MAX_LIFECYCLE_SECONDS, max_timeout_seconds, valid_model_grant_expiry
+
+
 class HostProfile(WireModel):
     name: str = Field(default='workspace-task.v1', pattern=r'^[a-z][a-z0-9_.-]{0,79}$')
     revision: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,100}$')
     runtime_revision: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,100}$')
     image_digest: str = Field(pattern=r'^sha256:[0-9a-f]{64}$')
     enabled: bool = False
-    max_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    max_timeout_seconds: int = Field(default=600, ge=1, le=MAX_LIFECYCLE_SECONDS)
+
+    @model_validator(mode='after')
+    def bounded_profile_timeout(self):
+        if self.max_timeout_seconds > max_timeout_seconds(self.name, self.revision):
+            raise ValueError('Worker profile exceeds its execution budget')
+        return self
 
 
 class ProxyModel(WireModel):
@@ -404,7 +413,7 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
     grant_ok = (secrets.model_proxy_token is not None
                 and secrets.model_proxy_attempt_id == scope.attempt_id
                 and secrets.model_proxy_request_sha256 == scope.request_sha256
-                and now() < secrets.model_proxy_expires_at <= now() + 3600)
+                and valid_model_grant_expiry(policy, secrets.model_proxy_expires_at, now()))
     if (config.engine != 'pi' or not config.profile.enabled or config.model is None
             or not acceptance or not grant_ok
             or scope.execution_binding_sha256 !=

@@ -31,6 +31,7 @@ from .contracts import (MAX_ARTIFACT_BYTES, MAX_INPUT_METADATA_BYTES, ExecutionE
                         StagedInputFile, ProfilePolicy, ServiceError, TERMINAL_STATES,
                         WireModel, WorkerResult, canonical_bytes, sign_receipt, uses_staged_inputs)
 from .engines import EngineRequest, NativeOutcome, StopEvidence
+from .execution_budget import native_execution_window
 from .artifacts import freeze_files, frozen_manifest, unique_paths
 from .staging import ExecutionContext, stage_inputs
 from .input_inbox import InputInbox
@@ -517,9 +518,13 @@ class WorkerHost:
             context = ExecutionContext(inputs=staged_input, checkpoint=staged_checkpoint,
                                        prompt=profile.build_prompt(envelope.task))
             stage = 'validate_request'
+            now = self.clock()
+            try:
+                seconds, deadline = native_execution_window(self.policy, envelope.deadline_at, now)
+            except ValueError as exc:
+                raise ServiceError(str(exc), 409) from None
             request = EngineRequest(envelope.attempt_id, envelope.profile, envelope.task,
-                max(1, min(self.policy.max_timeout_seconds, math.ceil(envelope.deadline_at - self.clock()))),
-                _native_deadline(envelope.deadline_at))
+                seconds, _native_deadline(deadline))
             execute_context = getattr(self.driver, 'execute_with_context', None)
             stage = 'execute_native'
             native = (execute_context(request, workspace, self._emit, self._cancel, context=context)

@@ -76,7 +76,7 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
     """
     if profile == 'video.picture-learning-review.v2':
         return True
-    if profile == 'video.animation-wikiskill-compile.v4' and profile_revision == '4':
+    if profile == 'video.animation-wikiskill-compile.v4' and profile_revision in {'4', '5'}:
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
@@ -181,7 +181,7 @@ class ProbeAuthority:
         from agent_service.model_proxy import ModelProxy, ModelProxySettings, requests
         from agent_service.store import Store
         self.config, self.policy, self.binding = candidate_config(config.model_dump(mode='json'))
-        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision == '4':
+        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision in {'4', '5'}:
             _require_new_model_route_contract(self.config, model_route_contract, model_route_revision)
         self.model_route_preflight = None
         if model_route_contract is not None or model_route_revision is not None:
@@ -212,7 +212,7 @@ class ProbeAuthority:
                 allow_sqlite=True, scenario=scenario)
         self.store.initialize()
         proxy_type = ModelProxy
-        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision == '4':
+        if self.policy.name == 'video.animation-wikiskill-compile.v4' and self.policy.revision in {'4', '5'}:
             authority = self
             class StagedCandidateProxy(ModelProxy):
                 def authorize(proxy, token):
@@ -672,7 +672,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     from agent_service.domain_runtime import DomainExecutionProfile
     from agent_service.resources import measured_package
     config, policy, binding = candidate_config(config.model_dump(mode='json'))
-    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}
     # The new input channel must complete before claiming this execution.
     # Constructing the measured native SDK performs no model request. The
     # worker still requires a successful round trip before host.start below.
@@ -804,7 +804,7 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
                  model_route_contract=None, model_route_revision=None, model_route_reader=None):
     """Public one-shot manifests only; never reads or emits any Secret value."""
     config, policy, _ = candidate_config(config.model_dump(mode='json'))
-    if policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4':
+    if policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}:
         _require_new_model_route_contract(config, model_route_contract, model_route_revision)
     route_preflight = None
     if model_route_contract is not None or model_route_revision is not None:
@@ -927,7 +927,7 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
             scenario_volumes.append(dict(name='scenario-parent', hostPath=dict(path=str(prepared.parent_dir), type='Directory')))
     # Use the exact fixed Worker image for both Pods, so the proxy also has the
     # same neutral profile validators; no native Agent runs in the proxy.
-    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}
     items.append(obj('Pod', 'agent-service', name + '-proxy', spec={**base_spec,
         'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if large_staging else 1200,
         'containers': [dict(name='proxy', image=worker_image, imagePullPolicy='IfNotPresent',
@@ -1043,7 +1043,7 @@ def _candidate_worker_host(policy, driver, receipt_key):
             # round trip. All pins, input bounds and capsule state remain
             # enforced; start still requires the actual SDK to be ready.
             self._validate_envelope(envelope, require_ready=False)
-    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision == '4'
+    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}
     host_class = StagedCandidateHost if large_staging else WorkerHost
     return host_class(replace(policy, enabled=True), driver, CONTROL, WORK, receipt_key)
 
@@ -1144,7 +1144,7 @@ def run_worker(origin):
 def _require_new_model_route_contract(config, contract, revision):
     from agent_service.model_route_readiness import (PROFILE, WIKISKILL_PROFILE,
         candidate_route_contract, picture_review_expectation)
-    if config.profile.name == PROFILE or config.profile.name == WIKISKILL_PROFILE and config.profile.revision == '4':
+    if config.profile.name == PROFILE or config.profile.name == WIKISKILL_PROFILE and config.profile.revision in {'4', '5'}:
         require(contract == candidate_route_contract(config) and config.model is not None and config.model.model == 'llm-trusted',
             'candidate_model_route_contract_required')
         picture_review_expectation(revision)
