@@ -53,7 +53,9 @@ test('knowledge preserves the gallery shell and separates explicit publication f
   const header = source => source.match(/<header class="topbar">([\s\S]*?)<\/header>/)?.[1]
     .replace(/ aria-current="page"/g, '').replace(/\s+/g, ' ').trim();
   assert.ok(header(html)); assert.equal(header(html), header(gallery));
-  assert.match(html, /id="knowledge-publish" class="button primary" type="button" disabled>发布新版本/);
+  assert.match(html, /id="knowledge-publish" class="button primary" type="button" disabled>增量发布/);
+  assert.match(html, /id="knowledge-publish-full" class="button secondary" type="button" disabled>全量重编发布/);
+  assert.match(html, /aria-describedby="knowledge-publish-help"/);
   assert.match(html, /id="knowledge-refresh" class="button secondary" type="button">手动刷新/);
   assert.match(html, /id="knowledge-activate"/);
   assert.doesNotMatch(html, /<form\b|<textarea\b|knowledge-lookup|knowledge-experiences|knowledge-publication-dialog/);
@@ -81,6 +83,25 @@ test('HTTP client uses the same-origin library routes, bound CSRF and exact froz
   await assert.rejects(client.publish(raw, 'other-owner'), /当前账号/);
   for (const id of ['../x', 'x/y', 'x%2fy', '', 'x?other=1']) assert.throws(() => client.release(id), /ID/);
   assert.throws(() => client.publish(JSON.stringify({request_id: requestId, extra: true}), 'opaque-account-a'), /字段/);
+});
+
+test('full publication sends its exact frozen mode and rejects other browser request shapes', async () => {
+  const requests = [];
+  const client = createKnowledgeClient({root, fetch: async (url, options) => {
+    requests.push({url, options}); return response(url.endsWith('/library') ? catalogue() : {});
+  }});
+  await client.catalogue();
+  const raw = '{ "mode": "full", "request_id": "' + requestId + '" }';
+  await client.publish(raw, 'opaque-account-a');
+  assert.equal(requests.at(-1).options.body, raw);
+  assert.equal(requests.at(-1).url, root.href + 'api/method-lab/knowledge/library/jobs');
+  const sent = requests.length;
+  for (const body of [{request_id: requestId, mode: 'incremental'}, {request_id: requestId, mode: 'auto'},
+    {request_id: requestId, mode: null}, {request_id: requestId, mode: ['full']},
+    {request_id: requestId, mode: 'full', extra: true}, {mode: 'full'}])
+    assert.throws(() => client.publish(JSON.stringify(body), 'opaque-account-a'), /字段/);
+  assert.throws(() => client.activate(JSON.stringify({request_id: requestId, release_id: 'release-1', mode: 'full'}), 'opaque-account-a'), /字段/);
+  assert.equal(requests.length, sent);
 });
 
 test('a failed catalogue credential refresh cannot reuse a previous CSRF session', async () => {
@@ -144,18 +165,48 @@ test('a single explicit publication persists one request before POST and prevent
   assert.equal(await h.controller.retryPending(), false); assert.equal(postCalls(h).length, 1);
 });
 
-for (const failure of [new Error('network reset'), new KnowledgeHTTPError(503, 'unavailable'), {schema: 'unexpected'}]) {
-  test('unknown publication persists the original identity across reload without an automatic POST: ' + (failure.message ?? 'mismatched response'), async () => {
+test('full publication freezes its mode before POST and blocks either publication button while in flight', async () => {
+  const pending = deferred(); const h = harness({publish: async raw => {
+    assert.equal(h.store.data.size, 1);
+    assert.deepEqual(JSON.parse(raw), {request_id: requestId, mode: 'full'});
+    assert.equal(JSON.parse([...h.store.data.values()][0]).raw, raw);
+    return pending.promise;
+  }});
+  await h.controller.refresh(); const submitted = h.controller.publish('full');
+  assert.equal(await h.controller.publish(), false); assert.equal(await h.controller.publish('full'), false);
+  pending.resolve(job({requested_publication_mode: 'full', compilation_mode: 'full'})); await submitted;
+  assert.equal(h.controller.state.pending.job_id, 'build-1'); assert.equal(h.controller.working, true);
+  assert.equal(await h.controller.retryPending(), false); assert.equal(postCalls(h).length, 1);
+});
+
+for (const mode of ['incremental', 'full']) {
+ for (const failure of [new Error('network reset'), new KnowledgeHTTPError(503, 'unavailable'), {schema: 'unexpected'}]) {
+  test('unknown ' + mode + ' publication persists the original identity across reload without an automatic POST: ' + (failure.message ?? 'mismatched response'), async () => {
     const h = harness({publish: async () => { if (failure instanceof Error) throw failure; return failure; }});
-    await h.controller.refresh(); await h.controller.publish(); const frozen = h.controller.state.pending;
+    await h.controller.refresh(); await h.controller.publish(mode); const frozen = h.controller.state.pending;
     assert.ok(frozen); assert.equal(frozen.job_id, undefined);
+    assert.deepEqual(JSON.parse(frozen.raw), {request_id: requestId, ...(mode === 'full' ? {mode} : {})});
     const resumed = harness({request: async () => { throw new KnowledgeHTTPError(404, 'not_found'); }}, {storage: h.store});
     await resumed.controller.refresh(); assert.equal(resumed.controller.state.pending.raw, frozen.raw); assert.equal(postCalls(resumed).length, 0);
+    assert.equal(await resumed.controller.publish(), false); assert.equal(await resumed.controller.publish('full'), false);
     await resumed.controller.checkPending(); assert.ok(resumed.controller.state.pending); assert.equal(postCalls(resumed).length, 0);
     assert.match(resumed.controller.state.message, /不会自动/);
     await resumed.controller.retryPending(); assert.equal(postCalls(resumed).length, 1); assert.equal(postCalls(resumed)[0].args[0], frozen.raw);
   });
+ }
 }
+
+test('GET recovery cannot accept a different publication mode or silently replace the pending full request', async () => {
+  for (const mismatch of [{requested_publication_mode: 'incremental', compilation_mode: 'full'},
+    {requested_publication_mode: 'full', compilation_mode: 'incremental'}]) {
+    const h = harness({publish: async () => { throw new Error('lost ack'); }, request: async () => job(mismatch)});
+    await h.controller.refresh(); await h.controller.publish('full'); const frozen = h.controller.state.pending;
+    assert.equal(await h.controller.checkPending(), false);
+    assert.equal(h.controller.state.pending.raw, frozen.raw); assert.equal(h.controller.state.pending.job_id, undefined);
+    assert.match(h.controller.state.message, /发布方式与原请求不一致/);
+    assert.equal(await h.controller.publish(), false); assert.equal(postCalls(h).length, 1);
+  }
+});
 
 test('known in-progress requests recover by GET and poll the same task, without animation or business generation', async () => {
   const h = harness({publish: async () => { throw new Error('lost ack'); }}); await h.controller.refresh(); await h.controller.publish();
@@ -241,6 +292,16 @@ test('invalid stored records cannot be replaced by a new operation', async () =>
   assert.equal(postCalls(h).length, 0); assert.equal(h.controller.state.release.id, 'release-1');
 });
 
+test('an invalid saved full mode blocks both new publication modes and exact replay', async () => {
+  const store = storage(); store.setItem('video.animation-wikiskill.pending.v1:opaque-account-a', JSON.stringify({
+    schema: 'video.animation-wikiskill-pending.v1', kind: 'publish', owner_key: 'opaque-account-a', request_id: requestId,
+    raw: JSON.stringify({request_id: requestId, mode: 'auto'})}));
+  const h = harness({}, {storage: store}); await h.controller.refresh();
+  assert.equal(h.controller.state.storageBlocked, true); assert.equal(await h.controller.publish(), false);
+  assert.equal(await h.controller.publish('full'), false); assert.equal(await h.controller.retryPending(), false);
+  assert.equal(postCalls(h).length, 0);
+});
+
 class Element {
   constructor(tag) { this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this.textContent = ''; this.classList = {toggle() {}}; }
   set innerHTML(_) { throw new Error('Model content must never be interpreted as HTML'); }
@@ -274,7 +335,25 @@ test('empty and failed published states do not display working Wiki or fabricate
   assert.ok(h.document.getElementById('knowledge-detail').all().some(node => node.textContent === '尚无成功发布的 WikiSkill'));
   assert.equal(h.document.getElementById('knowledge-search').disabled, true);
   assert.equal(h.document.getElementById('knowledge-publish').disabled, false);
+  assert.equal(h.document.getElementById('knowledge-publish-full').disabled, false);
   assert.equal(h.calls.length, 1);
+});
+
+test('both mounted publication actions send the chosen mode and disable together until completion', async () => {
+  for (const full of [false, true]) {
+    const pending = deferred(); const h = await mounted({publish: async () => pending.promise});
+    const incremental = h.document.getElementById('knowledge-publish'), rebuild = h.document.getElementById('knowledge-publish-full');
+    assert.equal(incremental.textContent, '增量发布'); assert.equal(rebuild.textContent, '全量重编发布');
+    const sent = (full ? rebuild : incremental).listeners.click();
+    assert.deepEqual(JSON.parse(postCalls(h)[0].args[0]), {request_id: requestId, ...(full ? {mode: 'full'} : {})});
+    assert.equal(incremental.disabled, true); assert.equal(rebuild.disabled, true);
+    assert.equal((full ? rebuild : incremental).textContent, '正在提交…');
+    pending.resolve(job({requested_publication_mode: full ? 'full' : 'incremental', compilation_mode: full ? 'full' : 'incremental'}));
+    await sent;
+    assert.equal(incremental.disabled, true); assert.equal(rebuild.disabled, true);
+    if (full) assert.ok(h.document.getElementById('knowledge-job').all().some(node => node.textContent === '全量重编发布任务'));
+    assert.equal(postCalls(h).length, 1);
+  }
 });
 
 test('Markdown code and frontmatter remain inert complete text', () => {

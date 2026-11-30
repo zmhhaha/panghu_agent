@@ -17,15 +17,19 @@
     <main class="workspace">
       <div class="workspace-actionbar">
         <div class="library-sync" aria-label="知识库进度"><p id="knowledge-sync-status" class="small muted" role="status">正在读取知识库…</p><button id="knowledge-refresh" class="button secondary" type="button">手动刷新</button></div>
-        <button id="knowledge-publish" class="button primary" type="button" disabled>发布新版本</button>
+        <div class="knowledge-publish-actions" role="group" aria-label="发布方式" aria-describedby="knowledge-publish-help">
+          <button id="knowledge-publish" class="button primary" type="button" disabled>增量发布</button>
+          <button id="knowledge-publish-full" class="button secondary" type="button" disabled>全量重编发布</button>
+        </div>
       </div>
+      <p id="knowledge-publish-help" class="small muted">日常更新用增量发布；调整知识组织或取材方向时可全量重编，重新提炼已有学习资料，耗时和用量可能增加。两种方式都不会重跑学习样片。</p>
       <p id="knowledge-message" class="message" role="status" aria-live="polite"></p>
       <section id="knowledge-pending" class="panel pending-request" aria-labelledby="knowledge-pending-title" hidden>
         <h2 id="knowledge-pending-title">原操作结果待核对</h2><p class="muted">原请求已保存在本浏览器。核对不会重新创建任务；明确重送也会使用同一个请求。</p>
         <div class="actions"><button id="knowledge-pending-check" class="button secondary" type="button">核对原请求</button><button id="knowledge-pending-retry" class="button secondary" type="button">重送原请求</button></div>
       </section>
       <section id="knowledge-job" class="panel publication-job" aria-labelledby="knowledge-job-title" hidden></section>
-      <div class="page-heading"><div><p class="eyebrow">学习经验 → WikiSkill → 正式制作</p><h1>知识库</h1><p class="muted">发布时优先整理效果库、图片和视频学习中新增加或变化的经验，校验后更新完整 WikiSkill；记录未变时沿用当前版本。这里展示的就是正式视频制作按需查阅的同一份产物；发布失败时，当前线上版本继续可用。</p></div></div>
+      <div class="page-heading"><div><p class="eyebrow">学习经验 → WikiSkill → 正式制作</p><h1>知识库</h1><p class="muted">增量发布整理新增和变化的经验，记录未变时沿用当前版本；全量重编从本次冻结的全部学习资料重新提炼。校验后更新的完整 WikiSkill，就是正式视频制作按需查阅的同一份产物；发布失败时，当前线上版本继续可用。</p></div></div>
       <div class="knowledge-layout">
         <aside class="catalogue panel" aria-label="整库版本与创作方法目录">
           <label for="knowledge-release">整库版本<select id="knowledge-release" disabled><option value="">正在读取…</option></select></label>

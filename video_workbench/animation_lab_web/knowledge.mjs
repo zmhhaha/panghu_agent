@@ -26,6 +26,7 @@ function validJob(value) {
     && identifier(value.operation_id) && (value.job_id === null || text(value.job_id))
     && (value.release_id === null || identifier(value.release_id))
     && (value.error === null || text(value.error?.code)) && timestamp(value.created_at) && timestamp(value.updated_at)
+    && (value.requested_publication_mode === undefined || ['incremental', 'full'].includes(value.requested_publication_mode))
     && (value.state !== 'published' || identifier(value.release_id)), '发布任务响应不完整');
   return value;
 }
@@ -104,11 +105,15 @@ function validActivation(value, pending) {
 function validBody(raw, kind) {
   requireValue(typeof raw === 'string' && raw.length <= 2000, '操作请求必须先冻结');
   let value; try { value = JSON.parse(raw); } catch { throw new Error('原操作请求无法解析'); }
+  const keys = value && Object.keys(value).sort().join(',');
   requireValue(value && typeof value.request_id === 'string' && UUID.test(value.request_id)
-    && Object.keys(value).sort().join(',') === (kind === 'publish' ? 'request_id' : 'release_id,request_id')
+    && (kind === 'publish' ? keys === 'request_id' || (keys === 'mode,request_id' && value.mode === 'full')
+      : keys === 'release_id,request_id')
     && (kind === 'publish' || identifier(value.release_id)), '原操作请求字段不完整');
   return value;
 }
+
+const fullPublication = pending => pending?.kind === 'publish' && validBody(pending.raw, 'publish').mode === 'full';
 
 export function createKnowledgeClient({fetch: request = globalThis.fetch, root = new URL('./', import.meta.url)} = {}) {
   const base = new URL(root);
@@ -264,17 +269,19 @@ export class KnowledgeController {
   }
   search(query) { this.state.query = String(query); this._selectFirstFile(); this.emit(); }
   selectFile(key) { if (!this.files.some(file => file.key === key)) return false; this.state.selectedFileKey = key; this.emit(); return true; }
-  async publish() { return this._start('publish'); }
+  async publish(mode = 'incremental') { return this._start('publish', undefined, mode); }
   async activate() {
     const release = this.state.catalogue?.releases.find(row => row.id === this.state.selectedReleaseId);
     if (!release || !this.state.release || release.id === this.state.catalogue.active_release_id) return false;
     return this._start('activate', release);
   }
-  async _start(kind, release) {
+  async _start(kind, release, mode) {
     if (!this.actionAvailable) return false;
     let pending;
     try {
-      const body = {request_id: this.uuid(), ...(kind === 'activate' ? {release_id: release.id} : {})};
+      requireValue(kind !== 'publish' || ['incremental', 'full'].includes(mode), '发布方式不正确');
+      const body = {request_id: this.uuid(), ...(kind === 'activate' ? {release_id: release.id}
+        : mode === 'full' ? {mode: 'full'} : {})};
       const raw = JSON.stringify(body); validBody(raw, kind);
       pending = Object.freeze({schema: PENDING_SCHEMA, kind, owner_key: this.state.ownerKey, request_id: body.request_id, raw,
         ...(kind === 'activate' ? {release_id: release.id, release_sha256: release.sha256} : {})});
@@ -289,6 +296,10 @@ export class KnowledgeController {
   }
   _acceptJob(job, pending) {
     validJob(job); requireValue(job.request_id === pending.request_id, '发布任务与原请求不一致');
+    const requestedMode = validBody(pending.raw, 'publish').mode ?? 'incremental';
+    requireValue((job.requested_publication_mode === undefined || job.requested_publication_mode === requestedMode)
+      && (requestedMode !== 'full' || job.compilation_mode === undefined || job.compilation_mode === 'full'),
+    '发布方式与原请求不一致');
     this.state.job = copy(job);
     if (TERMINAL.has(job.state)) this._clear(pending);
     else {
@@ -302,7 +313,9 @@ export class KnowledgeController {
   }
   async _send(pending) {
     if (this.state.actionBusy || this.state.recoveryBusy || pending.owner_key !== this.state.ownerKey || !this.state.catalogue) return false;
-    this.state.actionBusy = true; this.message(pending.kind === 'publish' ? '正在提交原发布请求…' : '正在切换线上版本…'); this.emit();
+    this.state.actionBusy = true; this.message(pending.kind === 'publish'
+      ? fullPublication(pending) ? '正在提交原全量重编发布请求…' : '正在提交原增量发布请求…'
+      : '正在切换线上版本…'); this.emit();
     try {
       const value = await (pending.kind === 'publish' ? this.client.publish(pending.raw, pending.owner_key) : this.client.activate(pending.raw, pending.owner_key));
       if (pending.owner_key !== this.state.ownerKey || this.state.pending !== pending) return false;
@@ -403,10 +416,15 @@ export function mountKnowledgePage(document, controller) {
     get('knowledge-sync-status').textContent = state.catalogueBusy ? '正在读取知识库…' : catalogue
       ? catalogue.active_release_id ? '线上 WikiSkill 已就绪' : '尚无线上 WikiSkill' : '知识库暂不可用';
     get('knowledge-refresh').disabled = false;
+    const submitting = state.actionBusy && state.pending?.kind === 'publish';
+    const submittingFull = submitting && fullPublication(state.pending);
     get('knowledge-publish').disabled = !controller.actionAvailable;
-    get('knowledge-publish').textContent = state.actionBusy && state.pending?.kind === 'publish' ? '正在提交…' : '发布新版本';
+    get('knowledge-publish').textContent = submitting && !submittingFull ? '正在提交…' : '增量发布';
+    get('knowledge-publish-full').disabled = !controller.actionAvailable;
+    get('knowledge-publish-full').textContent = submittingFull ? '正在提交…' : '全量重编发布';
     get('knowledge-message').textContent = state.message; get('knowledge-message').classList.toggle('error', state.error);
     get('knowledge-pending').hidden = !state.pending || (!!state.pending.job_id && state.job?.id === state.pending.job_id);
+    get('knowledge-pending-title').textContent = fullPublication(state.pending) ? '原全量重编请求待核对' : '原操作结果待核对';
     get('knowledge-pending-check').disabled = !catalogue || state.catalogueBusy || state.actionBusy || state.recoveryBusy;
     get('knowledge-pending-retry').disabled = !catalogue || state.catalogueBusy || state.actionBusy || state.recoveryBusy
       || state.storageBlocked || !!state.pending?.job_id;
@@ -414,11 +432,12 @@ export function mountKnowledgePage(document, controller) {
     if (state.job) {
       const job = state.job, heading = el('div', undefined, 'job-heading');
       const unchanged = job.compilation_mode === 'unchanged' && job.no_model_request === true;
-      const title = el('h2', '知识库发布任务'); title.id = 'knowledge-job-title';
+      const title = el('h2', job.requested_publication_mode === 'full' ? '全量重编发布任务' : '知识库发布任务'); title.id = 'knowledge-job-title';
       heading.append(title, el('span', unchanged ? '无需更新' : STATE_LABELS[job.state], 'job-state ' + job.state)); jobPanel.append(heading);
       jobPanel.append(el('p', job.state === 'failed' ? '当前线上版本继续可用。效果库与已发布知识不会因本次失败而清除。'
         : unchanged ? '学习记录没有变化，继续使用当前线上版本；本次未调用模型。'
         : job.state === 'published' ? '整库产物已发布；正式制作可按当前线上版本查阅。'
+        : job.requested_publication_mode === 'full' ? '正在从本次冻结的全部学习资料重新提炼知识，完成后发布完整新版本。'
         : job.compilation_mode === 'incremental' ? '正在整理新增和变化的学习经验，完成后发布完整新版本。'
         : '正在从已冻结的学习经验提炼 WikiSkill。浏览与刷新只读取进度，不会重跑样片或另建任务。', 'muted'));
       if (job.error) jobPanel.append(el('p', '任务记录：' + job.error.code, 'muted small'));
@@ -471,6 +490,7 @@ export function mountKnowledgePage(document, controller) {
   controller.onChange = render;
   get('knowledge-refresh').addEventListener('click', () => controller.refresh());
   get('knowledge-publish').addEventListener('click', () => controller.publish());
+  get('knowledge-publish-full').addEventListener('click', () => controller.publish('full'));
   get('knowledge-release').addEventListener('change', () => controller.selectRelease(get('knowledge-release').value));
   get('knowledge-activate').addEventListener('click', () => controller.activate());
   get('knowledge-search').addEventListener('input', () => controller.search(get('knowledge-search').value));
