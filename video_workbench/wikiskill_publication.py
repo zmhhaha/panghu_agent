@@ -31,7 +31,7 @@ def prepare_publication(store, capture, owner, request, clock):
         compilation_ref = source_ref
         compilation = source
         mode, fallback = 'full', None
-        if base is not None:
+        if base is not None and request.get('mode') != 'full':
             old = store.snapshot(owner, base['snapshot_id'], compilation_revision='4')
             if hasattr(old, '__enter__'):
                 old = stack.enter_context(old)

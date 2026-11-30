@@ -35,8 +35,14 @@ _TABLES = {'wikiskill_snapshots', 'wikiskill_jobs', 'wikiskill_releases',
 
 
 def validate_start(body):
-    require(type(body) is dict and {'request_id'} <= set(body) <= {'request_id', 'note'})
-    return dict(request_id=uuid_identity(body['request_id']), note=text(body.get('note', ''), 4000, empty=True))
+    require(type(body) is dict and {'request_id'} <= set(body) <= {'request_id', 'note', 'mode'})
+    request = dict(request_id=uuid_identity(body['request_id']), note=text(body.get('note', ''), 4000, empty=True))
+    if 'mode' in body:
+        require(type(body['mode']) is str and body['mode'] in {'full', 'incremental'},
+                'animation_wikiskill_publication_mode_invalid')
+        request['mode'] = body['mode']
+    # Do not add a default field to historical request fingerprints.
+    return request
 
 
 def _json(value):
@@ -145,20 +151,29 @@ class AnimationWikiSkillStore:
         from .wikiskill_archive import ARCHIVE_SCHEMA
         identity(owner)
         request = validate_start(body)
+        requested_full = request.get('mode') == 'full'
         document = validate_input(document, compilation_revision='4')
         for item in (source, compilation):
             require(item['schema'] == ARCHIVE_SCHEMA and item['snapshot']['owner'] == owner,
                     'animation_wikiskill_input_binding_mismatch', 409)
             with self.archive.open(owner, item['snapshot']['id'],
-                    expected_sha256=item['snapshot']['sha256'], expected_archive_sha256=item['sha256']):
-                pass
+                    expected_sha256=item['snapshot']['sha256'], expected_archive_sha256=item['sha256']) as frozen:
+                if requested_full and item == compilation:
+                    from .wikiskill_publication import snapshot_input
+                    require(document == snapshot_input(frozen, note=request['note']),
+                            'animation_wikiskill_input_binding_mismatch', 409)
         require(document['snapshot'] == compilation['snapshot'] and document['note'] == request['note'],
+                'animation_wikiskill_input_binding_mismatch', 409)
+        require(not requested_full or compilation_mode == 'full' and source == compilation
+                and plan is None and compilation_fallback is None,
                 'animation_wikiskill_input_binding_mismatch', 409)
         if base is not None:
             validate_release(base)
-            require(base['owner'] == owner and type(plan) is dict
-                and plan['base_release_sha256'] == base['sha256']
-                and plan['current_snapshot'] == source['snapshot'],
+            require(base['owner'] == owner and (
+                requested_full and plan is None
+                or not requested_full and type(plan) is dict
+                    and plan['base_release_sha256'] == base['sha256']
+                    and plan['current_snapshot'] == source['snapshot']),
                 'animation_wikiskill_input_binding_mismatch', 409)
         else:
             require(plan is None and source == compilation,
@@ -170,7 +185,7 @@ class AnimationWikiSkillStore:
             and (compilation_mode != 'full' or source == compilation),
             'animation_wikiskill_input_binding_mismatch', 409)
         from .wikiskill_publication import _INCREMENTAL_CAPACITY_ERRORS
-        require((compilation_fallback is None and (base is None or compilation_mode != 'full'))
+        require((compilation_fallback is None and (base is None or compilation_mode != 'full' or requested_full))
             or (compilation_mode == 'full' and base is not None and type(compilation_fallback) is dict
                 and set(compilation_fallback) == {'reason', 'code'}
                 and compilation_fallback['reason'] == 'incremental_input_exceeds_capacity'
@@ -202,12 +217,14 @@ class AnimationWikiSkillStore:
                 publication_timing=deepcopy(EXTENDED_PUBLICATION_TIMING), compiler_revision='4',
                 base_release=deepcopy(base), incremental_plan=deepcopy(plan),
                 compilation_mode=compilation_mode, compilation_fallback=deepcopy(compilation_fallback),
+                requested_publication_mode=request.get('mode', 'incremental'),
                 no_model_request=unchanged,
                 compilation_summary=dict(source_records=source['record_count'],
                     supplied_records=0 if unchanged else compilation['record_count'],
-                    added=len(plan['added']) if plan else source['record_count'],
-                    changed=len(plan['changed']) if plan else 0,
-                    removed=len(plan['removed']) if plan else 0,
+                    added=None if requested_full and base is not None else len(plan['added']) if plan else source['record_count'],
+                    changed=None if requested_full and base is not None else len(plan['changed']) if plan else 0,
+                    removed=None if requested_full and base is not None else len(plan['removed']) if plan else 0,
+                    delta_counts_available=not (requested_full and base is not None),
                     base_release_id=base['id'] if base else None))
             for item in (source, compilation):
                 head = item['snapshot']
