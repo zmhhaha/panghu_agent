@@ -56,5 +56,5 @@ def register_production_recovery_routes(app, *, identity, film_creation):
             raise ServiceError('film_creation_unavailable',503)
         # _version verifies the owner/project, original package and its digest.
         # It never generates a module, a render or a sampling operation.
-        return JSONResponse(film_creation.store.module_package(owner,version_id),
+        return JSONResponse(film_creation.module_package(owner,version_id),
                             headers={'Cache-Control':'private, no-store'})
