@@ -112,7 +112,8 @@ class ProductionRefinementDriver:
             configuration_sha256=request['configuration_sha256'], module_targets=deepcopy(request['module_targets']),
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
-            review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout)
+            review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout,
+            render_timeout_seconds=request['timeout_seconds'])
         if goals:
             result['shot_objectives'] = goals
         result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
@@ -377,7 +378,8 @@ class ProductionRefinementDriver:
         return dict(expected_revision=context['expected_revision'], film=deepcopy(context['film']),
             film_sha256=context['film_sha256'], module_version_ids=deepcopy(state['module_version_ids']),
             module_targets=deepcopy(context['module_targets']), production_run_id=context['source']['run_id'],
-            timeout_seconds=600, configuration_sha256=context['configuration_sha256'])
+            timeout_seconds=context.get('render_timeout_seconds', 600),
+            configuration_sha256=context['configuration_sha256'])
 
     def prepare(self, stage, key, context, state):
         if stage in {'review', 'verification'}:

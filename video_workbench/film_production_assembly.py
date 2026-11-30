@@ -31,7 +31,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         runtime_fingerprint, runtime_identity, module_targets, host_files,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
-        target_configuration_sha256=None, execution_mode=None, word_keywords=None):
+        target_configuration_sha256=None, execution_mode=None, word_keywords=None, ordinary_capture_policy=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -137,7 +137,13 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         recordings=recordings, boundaries=boundaries,
         assets={name: assets[name] for name in used}, runtime_fingerprint=runtime)
     project_sha = _sha(project['manifest.json'])
-    capture = {} if execution_mode is None else dict(capture_mode=execution_mode)
+    _require(execution_mode is None or ordinary_capture_policy is None,
+        'film_production_capture_policy_conflict', 409)
+    if ordinary_capture_policy is not None:
+        from .hyperframes_film_limits import validate_ordinary_capture_policy
+        ordinary_capture_policy = validate_ordinary_capture_policy(ordinary_capture_policy)
+    mode = execution_mode if execution_mode is not None else (ordinary_capture_policy or {}).get('capture_mode')
+    capture = {} if mode is None else dict(capture_mode=mode)
     bundle = compile_film_browser_bundle(project, expected_project_manifest_sha256=project_sha,
         width=dimensions[0], height=dimensions[1], host_files=host_files, **capture)
     snapshot = freeze_film_execution_snapshot(bundle,
@@ -166,5 +172,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
             module_package_sha256s=[digest(package) for package in frozen])
     if word_keywords:
         manifest['word_keywords'] = deepcopy(word_keywords)
+    if ordinary_capture_policy is not None:
+        manifest['capture_policy'] = deepcopy(ordinary_capture_policy)
     manifest['sha256'] = digest(manifest)
     return dict(snapshot=snapshot, manifest=manifest)

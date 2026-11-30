@@ -16,7 +16,7 @@ from .hyperframes_film_execution import _ordinary
 from .hyperframes_film_snapshot import _release
 from .hyperframes_film_k8s import verify_execution_admission
 from .animation_runtime_capabilities import validate_runtime_capabilities
-from .hyperframes_film_limits import MAX_SECONDS, STREAM_MODE
+from .hyperframes_film_limits import MAX_SECONDS, STREAM_MODE, validate_ordinary_capture_policy
 from .film_production_hosts import read_image_host_files
 
 
@@ -55,6 +55,7 @@ class FilmProductionSettings:
     admission: dict
     source_runtime_admission: dict | None = None
     source_runtime_admission_file: str | None = None
+    capture_policy: dict | None = None
 
     @classmethod
     def from_env(cls, env=None):
@@ -72,10 +73,13 @@ class FilmProductionSettings:
             if not path.is_absolute():
                 raise ValueError()
             value = json.loads(_ordinary(path, 65536))
-            if type(value) is not dict or set(value) != {
-                    'schema', 'image', 'runtime_fingerprint', 'runtime_capabilities',
-                    'trusted_host_sha256', 'execution_admission'} or value['schema'] != 'video.film-production-release.v1':
+            required = {'schema', 'image', 'runtime_fingerprint', 'runtime_capabilities',
+                        'trusted_host_sha256', 'execution_admission'}
+            if (type(value) is not dict or not required <= set(value) <= required | {'capture_policy'}
+                    or value['schema'] != 'video.film-production-release.v1'):
                 raise ValueError()
+            capture_policy = (validate_ordinary_capture_policy(value['capture_policy'])
+                              if 'capture_policy' in value else None)
             runtime, hosts = _release(value['runtime_fingerprint'], value['image'], value['trusted_host_sha256'])
             capabilities = validate_runtime_capabilities(value['runtime_capabilities'])
             identity = capabilities['runtime_identity']
@@ -136,7 +140,7 @@ class FilmProductionSettings:
                     resource_authoring=target_manim.context if target_manim is not None else None)
             return cls(gate == '1', value['image'], runtime, capabilities, hosts, host_files, assets, admission,
                 source_runtime_admission=source_policy,
-                source_runtime_admission_file=source_policy_file or None)
+                source_runtime_admission_file=source_policy_file or None, capture_policy=capture_policy)
         except (ValueError, KeyError, TypeError, OSError, ServiceError):
             raise ValueError('Whole-film production release is unavailable or does not match installed hosts and assets') from None
 

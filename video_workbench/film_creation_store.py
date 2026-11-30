@@ -49,14 +49,14 @@ class FilmCreationStore:
     def __init__(self, store, *, runtime_capabilities=None, runtime_fingerprint=None, host_files=None,
             trusted_host_sha256=None, image=None, assets=None, enabled=False, resource_authoring=None,
             source_runtime_admission=None, source_runtime_admission_file=None,
-            execution_admission_sha256=None, recorded_export=None, _mode='configured'):
+            execution_admission_sha256=None, recorded_export=None, capture_policy=None, _mode='configured'):
         require(type(enabled) is bool)
         self.store, self.enabled, self.recorded_export = store, enabled, recorded_export
         require(_mode in {'configured', 'recovery'}, 'film_creation_configuration_invalid')
         if _mode == 'recovery':
             require(not enabled and all(value is None for value in (runtime_capabilities,
                 runtime_fingerprint, host_files, trusted_host_sha256, image, assets,
-                source_runtime_admission, source_runtime_admission_file, execution_admission_sha256, recorded_export)),
+                source_runtime_admission, source_runtime_admission_file, execution_admission_sha256, recorded_export, capture_policy)),
                 'film_creation_configuration_invalid')
             self.runtime_capabilities = self.runtime = self.hosts = self.image = None
             self.host_files = self.assets = self.configuration = None
@@ -78,6 +78,9 @@ class FilmCreationStore:
             bundle_manifest_sha256=BUNDLE_MANIFEST_SHA256, runtime_capabilities=deepcopy(caps),
             runtime_fingerprint=self.runtime, trusted_host_sha256=self.hosts, image=image,
             renderer_mode='hyperframes-film', max_seconds=MAX_SECONDS, fps=24)
+        if capture_policy is not None:
+            from .hyperframes_film_limits import validate_ordinary_capture_policy
+            self.configuration['capture_policy'] = validate_ordinary_capture_policy(capture_policy)
         if resource_authoring is not None:
             from .manim_film_admission import validate_consumer_context
             self.configuration['resource_authoring'] = validate_consumer_context(resource_authoring,
@@ -873,7 +876,8 @@ class FilmCreationStore:
                 timeout_seconds=request['timeout_seconds'], source_runtime_admission=source_policy,
                 source_runtime_admission_receipt=source_receipt,
                 target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
-                execution_mode=request.get('execution_mode'), word_keywords=keywords)
+                execution_mode=request.get('execution_mode'), word_keywords=keywords,
+                ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None)
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()

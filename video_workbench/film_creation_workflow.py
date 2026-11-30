@@ -95,8 +95,11 @@ class FilmCreationWorkflow:
         admitted = self.render_readiness()
         if admitted is not True and not (type(admitted) is dict and admitted.get('available') is True):
             raise ServiceError('hyperframes_film_not_admitted', 503)
-        return dict(available=True, renderer_mode='hyperframes-film',
+        value = dict(available=True, renderer_mode='hyperframes-film',
             configuration_sha256=self.creation.configuration_sha256, max_seconds=MAX_SECONDS, fps=24)
+        if 'capture_policy' in self.creation.configuration:
+            value['capture_policy'] = dict(self.creation.configuration['capture_policy'])
+        return value
 
     def freeze_configuration(self, owner, project_id):
         self.creation.store.project(owner, project_id)

@@ -68,3 +68,26 @@ def capture_timeout_cap(config, frame_count):
 def render_timeout(frame_count):
     """Old frozen short runs retain their original execution budget."""
     return 600 if frame_count <= LEGACY_MAX_FRAMES else MAX_TIMEOUT_SECONDS
+
+
+def validate_ordinary_capture_policy(value):
+    """Validate operator-owned defaults, separately from recorded recovery."""
+    expected = dict(schema='video.film-capture-policy.v1', capture_mode=STREAM_MODE,
+        capture_lifecycle=PERSISTENT_LIFECYCLE,
+        short_timeout_seconds=EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS,
+        long_timeout_seconds=MAX_TIMEOUT_SECONDS)
+    if (type(value) is not dict or value != expected
+            or type(value.get('short_timeout_seconds')) is not int
+            or type(value.get('long_timeout_seconds')) is not int):
+        raise ServiceError('film_capture_policy_invalid', 503)
+    return dict(expected)
+
+
+def ordinary_render_timeout(frame_count, capture_policy=None):
+    """Only a run freezing the new policy receives its explicit stream budget."""
+    if capture_policy is None:
+        return render_timeout(frame_count)
+    policy = validate_ordinary_capture_policy(capture_policy)
+    if type(frame_count) is not int or not 0 < frame_count <= MAX_FRAMES:
+        raise ServiceError('film_capture_policy_invalid', 503)
+    return policy['short_timeout_seconds' if frame_count <= LEGACY_MAX_FRAMES else 'long_timeout_seconds']

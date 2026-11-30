@@ -19,7 +19,7 @@ from .audio_store import narration_binding, speech_options
 from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
-from .hyperframes_film_limits import MAX_SECONDS, render_timeout
+from .hyperframes_film_limits import MAX_SECONDS, ordinary_render_timeout
 
 
 ACTIVE = frozenset({'queued', 'running'})
@@ -2145,7 +2145,8 @@ class ProductionRunStore:
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
             module_version_ids=[item['module_version_id'] for item in run['items']],
             module_targets=deepcopy(run['module_targets']), production_run_id=run['id'],
-            timeout_seconds=render_timeout(round(run['film']['total_seconds'] * 24)),
+            timeout_seconds=ordinary_render_timeout(round(run['film']['total_seconds'] * 24),
+                run['film_creation_configuration'].get('capture_policy')),
             configuration_sha256=configuration_sha256)
         if 'word_keywords' in run:
             result['word_keywords'] = deepcopy(run['word_keywords'])
