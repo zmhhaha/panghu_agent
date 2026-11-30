@@ -81,6 +81,32 @@ def test_real_candidate_registered_once_without_review_or_allowance(env, monkeyp
     assert env.runs.get(OWNER, run['id']) == result
 
 
+def test_timed_keyword_registers_reconstructed_module_without_repeating_work(env):
+    from video_workbench.word_alignment import build_word_alignment
+
+    source = completed_source(env)
+    project = env.store.project(OWNER, env.project['id'])
+    first = source['items'][0]
+    version = first['audio_version_id']
+    view = env.store.audio_word_alignment(OWNER, version)
+    text = view['beats']['spoken_text']
+    artifact = build_word_alignment(view['beats'], first['audio_sha256'], first['audio_seconds'],
+        [dict(text=text, start_time=.125, end_time=.5)],
+        dict(kind='forced_alignment', provider='fixture', model='fixture', version='1'))
+    env.store.import_audio_word_alignment(OWNER, version, artifact)
+    request = dict(expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1',
+                   reuse_audio_from_run_id=source['id'], word_keywords=[
+                       dict(scene_id=first['scene_id'], spoken_start=0, spoken_end=len(text))])
+    candidate = env.runs.start(OWNER, project['id'], request, 'timed-keyword-candidate')
+    result = finish_reuse(env, candidate)
+    assert result['sequence_registration']['status'] == 'registered'
+    assert result['sequence_id'] == source['sequence_id']
+    assert result['work_budget']['audio_operations'] == 0
+    before = work_counts(env)
+    restarted(env).tick()
+    assert work_counts(env) == before
+
+
 def test_original_audio_and_multilevel_derivatives_keep_same_sequence(env):
     original = completed_source(env)
     first = reuse(env, original)

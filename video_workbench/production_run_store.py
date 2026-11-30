@@ -184,11 +184,30 @@ class ProductionRunStore:
         require(previous_snapshot in (None, run['render_snapshot_sha256']),
             'production_run_sequence_source_changed', 409)
         snapshot = self._film_service().render_snapshot(child['id'])
+        expected_modules = {target['module_id']: item['module_sha256']
+                            for target, item in zip(run['module_targets'], run['items'])}
+        if run.get('word_keywords'):
+            from .hyperframes_film_project import module_identity
+            from .production_word_keywords import compile_keyword_modules
+            modules, boundaries = [], []
+            for index, item in enumerate(run['items']):
+                result = self._frozen_module_package(run, index)['result']
+                module = result['module']
+                require(module['module_id'] in expected_modules
+                        and module_identity(module) == item['module_sha256'],
+                        'production_run_module_package_changed', 409)
+                modules.append(module)
+                incoming = result['incoming_boundary']
+                if incoming is not None:
+                    boundaries.append(incoming['boundary'])
+                    if incoming['transition_module'] is not None:
+                        modules.append(incoming['transition_module'])
+            compiled, _ = compile_keyword_modules(modules, boundaries, run['film'], run['word_keywords'])
+            expected_modules = {module['module_id']: module_identity(module) for module in compiled}
         require(snapshot['sha256'] == run['render_snapshot_sha256']
             and snapshot['project_id'] == run['project_id'] and snapshot['production_run_id'] == run['id']
             and snapshot['film_sha256'] == run['film_sha256']
-            and snapshot['module_sha256'] == {target['module_id']: item['module_sha256']
-                for target, item in zip(run['module_targets'], run['items'])},
+            and snapshot['module_sha256'] == expected_modules,
             'production_run_sequence_snapshot_mismatch', 409)
         checked = validate_film_render_result(child['result'], snapshot,
             runtime_fingerprint=snapshot['runtime_fingerprint'])
