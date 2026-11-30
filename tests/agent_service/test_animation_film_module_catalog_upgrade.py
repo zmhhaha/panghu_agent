@@ -12,13 +12,13 @@ from agent_service.profiles import video_animation_film_module as profile
 from test_animation_review_catalog import IMAGE, public_config
 
 
-def old_catalog(monkeypatch):
+def old_catalog(monkeypatch, revision='animation-film-module-v1'):
     original_verify = profile.verified_bundle
     with monkeypatch.context() as patch:
-        patch.setattr(profile, 'BUNDLE_REVISION', 'animation-film-module-v1')
-        patch.setattr(profile, 'BUNDLE_ROOT', profile.BUNDLE_ROOT.parent / 'animation-film-module-v1')
-        patch.setattr(profile, 'BUNDLE_MANIFEST_SHA256', profile.HISTORICAL_BUNDLES['animation-film-module-v1'][1])
-        patch.setattr(profile, 'verified_bundle', lambda: original_verify('animation-film-module-v1'))
+        patch.setattr(profile, 'BUNDLE_REVISION', revision)
+        patch.setattr(profile, 'BUNDLE_ROOT', profile.BUNDLE_ROOT.parent / revision)
+        patch.setattr(profile, 'BUNDLE_MANIFEST_SHA256', profile.HISTORICAL_BUNDLES[revision][1])
+        patch.setattr(profile, 'verified_bundle', lambda: original_verify(revision))
         manifests, _ = measure_animation_production_bundle(modules=True)
         current, _, _ = prepare_animation_production_catalog(public_config(), worker_image=IMAGE,
             resource_manifests=manifests, source_pool_id='existing-pool', modules=True)
@@ -72,3 +72,19 @@ def test_upgrade_rejects_credential_or_historical_bundle_replacement(monkeypatch
     before = deepcopy(current)
     with pytest.raises(VideoCatalogError, match='existing_catalog_identity_conflict'): upgrade(current)
     assert current == before
+
+
+@pytest.mark.parametrize('revision', ['animation-film-module-v2', 'animation-film-module-v3'])
+def test_recording_v4_upgrade_keeps_all_prior_accepted_bundle_and_execution_pins(monkeypatch, revision):
+    current = old_catalog(monkeypatch, revision)
+    before = deepcopy(current)
+    merged, hosts, _ = upgrade(current)
+    assert current == before
+    previous, after = registry(before), registry(merged)
+    for binding in before['execution_bindings']:
+        assert after.binding_policy(binding['id'], binding['revision']).pins() == previous.binding_policy(
+            binding['id'], binding['revision']).pins()
+    bundles = hosts[profile.PROFILE]['execution_catalog']['capability_bundles']
+    assert bundles[0]['revision'] == 'animation-film-module-v4'
+    assert any(row['revision'] == revision for row in merged['capability_bundles'])
+    assert not merged['routes'][-1]['enabled']

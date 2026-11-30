@@ -85,6 +85,8 @@ ANIMATION_RUNTIME_BUNDLES = (
      frozenset({'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md', 'foundation/SKILL.md'})),
     ('animation-film-module-v3', '0edbd7a41993dd8cd76df31af7c80572ee71452eccea2081c5f85bd0ca2f24e3',
      frozenset({'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md', 'foundation/SKILL.md'})),
+    ('animation-film-module-v4', '9fc299416f12a0a32f5e5eecfe375be3b013c8bcd420fe92146a00fbb937a380',
+     frozenset({'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md', 'foundation/SKILL.md'})),
     ('video-joint-plan-v1', 'bc38815a2f394181383fa4cea3811380dc899f0cf3ad1e61a7e15f84552cc9ca',
      frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})),
     ('animation-review-v1', '165e4bc85eeae28a1fd30028f555b5d5a832f4dfdcfed09904bfd49859126f29', REVIEW_FILES),

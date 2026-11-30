@@ -1605,7 +1605,7 @@ class ProductionRunStore:
                     'production_run_audio_binding_mismatch', 409)
 
     def retry_module(self, owner, run_id, expected_revision, idem):
-        """Retry one deadline-cancelled module after its producer stopped."""
+        """Retry stopped deadline work or one verified pre-admission failure."""
         from .production_module_reuse import _child
 
         require(type(expected_revision) is int and expected_revision >= 1)
@@ -1621,6 +1621,9 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            from .production_recording_reuse import PREPARATION_ERRORS, resume_preparation
+            if run.get('error') in PREPARATION_ERRORS:
+                return resume_preparation(self, db, run, project, expected_revision, idem)
             require(run['status'] == 'failed' and run['phase'] == 'module'
                     and run['error'] == 'production_run_child_cancelled'
                     and self._uses_film(run) and run.get('audio_mode', 'narration') == 'narration'
@@ -1679,6 +1682,35 @@ class ProductionRunStore:
             self._write(db, run)
             return self.public(run, current=True)
 
+    def module_retry_preflight(self, owner, run_id):
+        """Read local recovery custody without initialization, migration or admission."""
+        from contextlib import closing
+        from pathlib import Path
+        from .production_recording_reuse import inspect_preparation
+        path=Path(self.store.path).resolve(strict=True)
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=15)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            run=self._read(db,run_id,owner)
+            project=self.store._project(db,owner,run['project_id'])
+            result=dict(schema='video.production-module-retry-preflight.v1',run_id=run_id,
+                project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
+                admission_readiness_checked=False,submissions=0,new_recordings=0,eligible=False)
+            try:
+                material=inspect_preparation(self,db,run,project)
+            except ServiceError as error:
+                if error.status==404:raise
+                result['reason']=error.code
+                return result
+            result.update(eligible=True,reason=None,prefix_count=material['index'],
+                film_sha256=run['film_sha256'],binding_sha256=run['binding_sha256'],
+                library_binding=deepcopy(run.get('library_binding')),recordings=material['recordings'],
+                modules=material['prefix'],source_configuration_sha256=material['source_configuration']['sha256'],
+                target_configuration_sha256=material['target_configuration']['sha256'],
+                new_scene_modules=len(run['items'])-material['index'],whole_film_renders=1)
+            return result
+
     def cancel(self, owner, run_id):
         with self.store.lock:
             with self.store.transaction() as db:
@@ -1705,6 +1737,8 @@ class ProductionRunStore:
             if child is None:
                 return None
             configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
+            from .production_recording_reuse import child_configuration
+            configuration_sha256 = child_configuration(run, intent['phase'], intent.get('index'))
             if 'source_runtime_admission_receipt' in run:
                 configuration_sha256 = creation.source_runtime_configuration_for_child(
                     run, intent['phase'], intent.get('index'))
@@ -2008,29 +2042,17 @@ class ProductionRunStore:
 
     def _film_child_request(self, run, phase, index, revision):
         self._require_module_reuse(run)
+        from .production_recording_reuse import recovery_receipt, verify_before_admission
+        if recovery_receipt(run) is not None:
+            with self.store.transaction() as db:
+                verify_before_admission(self, db, run)
         configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
         if phase == 'audio':
             return dict(expected_revision=revision)
         if phase == 'module':
             if index:
                 self._frozen_module_package(run, index - 1)
-            result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
-                current_scene_index=index,
-                predecessor_version_id=None if index == 0 else run['items'][index - 1]['module_version_id'],
-                target=deepcopy(run['module_targets'][index]),
-                instruction=('Use the current scene’s communication_objective in film_context to '
-                    'shape what the viewer should understand and what the frame must show.'
-                    if 'communication_objective' in run['film']['scenes'][index] else ''),
-                configuration_sha256=configuration_sha256)
-            if 'rendering_route' in run:
-                result['rendering_intent']=deepcopy(run['rendering_route']['intent'])
-                result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
-            if 'library_binding' in run:
-                result['library_binding'] = deepcopy(run['library_binding'])
-            references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
-            if references:
-                result['resource_references'] = deepcopy(references)
-            return result
+            return self._film_module_request(run, index, revision)
         for module_index in range(len(run['items'])):
             self._frozen_module_package(run, module_index)
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
@@ -2040,6 +2062,27 @@ class ProductionRunStore:
             configuration_sha256=configuration_sha256)
         if 'source_runtime_admission_receipt' in run:
             result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
+        return result
+
+    @staticmethod
+    def _film_module_request(run, index, revision):
+        """Pure request bytes shared by admission and read-only recovery checks."""
+        result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
+            current_scene_index=index,
+            predecessor_version_id=None if index == 0 else run['items'][index - 1]['module_version_id'],
+            target=deepcopy(run['module_targets'][index]),
+            instruction=('Use the current scene’s communication_objective in film_context to '
+                'shape what the viewer should understand and what the frame must show.'
+                if 'communication_objective' in run['film']['scenes'][index] else ''),
+            configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if 'rendering_route' in run:
+            result['rendering_intent']=deepcopy(run['rendering_route']['intent'])
+            result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
+        if 'library_binding' in run:
+            result['library_binding'] = deepcopy(run['library_binding'])
+        references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
+        if references:
+            result['resource_references'] = deepcopy(references)
         return result
 
     def _start_narration_child(self, run, intent, request):

@@ -9,7 +9,9 @@ import pytest
 from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_film_module as P
-from agent_service.profiles.video_animation_film_module_contract import MAX_SOURCE_FILE_BYTES
+from agent_service.profiles.video_animation_film_module_contract import (
+    MAX_SOURCE_FILE_BYTES, STRUCTURED_RECORDING_CONTEXT_SCHEMA,
+)
 from video_workbench.film_creation_store import FilmCreationStore, PENDING_SCHEMA
 from video_workbench.film_creation_workflow import FilmCreationWorkflow
 from video_workbench.film_module_gateway import FilmModuleAgentGateway
@@ -84,8 +86,20 @@ def test_second_scene_receives_both_exact_base_and_current_predecessor_reference
     core = env.creation.operation('module', op['id'])['document']['core_task']
     assert core['base_module'] == original_package['result']['module']
     assert core['film_context']['predecessor']['module']['states'] == predecessor_package['result']['module']['states']
-    assert 'APP-FROZEN-PREDECESSOR-APPEARANCE' in core['scene']['instruction']
-    assert canonical_bytes(predecessor_package['result']['module']['files']).decode() in core['scene']['instruction']
+    context = core['film_context']
+    reference = context['predecessor_appearance']
+    predecessor = predecessor_package['result']['module']
+    assert context['schema'] == STRUCTURED_RECORDING_CONTEXT_SCHEMA
+    assert reference['files'] == predecessor['files']
+    assert reference['files_sha256'] == predecessor['files_sha256']
+    assert canonical_bytes(reference['exit_states']) == canonical_bytes(predecessor['states']['exit'])
+    assert reference['input_sha256'] == predecessor_package['input_sha256']
+    assert reference['result_sha256'] == predecessor_package['result_sha256']
+    assert canonical_bytes(context['film']) == canonical_bytes(original_package['input_document']['film_context']['film'])
+    assert context['film_sha256'] == original_package['input_document']['film_context']['film_sha256']
+    assert core['scene']['instruction'].startswith(request['instruction'])
+    assert 'APP-FROZEN-PREDECESSOR-APPEARANCE' not in core['scene']['instruction']
+    assert canonical_bytes(predecessor['files']).decode() not in core['scene']['instruction']
     env.workflow.tick()
     assert env.workflow.get_module(OWNER, op['id'])['status'] == 'completed'
 
@@ -258,7 +272,9 @@ def test_original_used_asset_checksums_cannot_silently_change(env, monkeypatch):
 
 @pytest.mark.parametrize('source_bytes,code', [
     (2 * 1024 * 1024, 'film_module_input_too_large'),
-    (1280 * 1024, 'film_creation_base_module_input_too_large'),
+    # Backslashes expand in canonical JSON: typed whole-input admission reaches
+    # its 2 MiB bound before the separate application base-module bound.
+    (1280 * 1024, 'film_module_input_too_large'),
 ])
 def test_actual_core_budgets_reject_before_reservation_without_truncating_source(env, monkeypatch, source_bytes, code):
     old_raw = fixtures.raw_result

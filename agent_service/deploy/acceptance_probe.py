@@ -68,7 +68,7 @@ def require(value, code='candidate_probe_invalid'):
         raise ServiceError(code, 422)
 
 
-def _bounded_review_candidate(profile, task, *, profile_revision=None):
+def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_revision=None):
     """Keep historical probes exact; bound only these frozen review candidates.
 
     This selection is candidate-only. A malformed or wrong-role binding fails
@@ -77,6 +77,11 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None):
     if profile == 'video.picture-learning-review.v2':
         return True
     if profile == 'video.animation-wikiskill-compile.v4' and profile_revision == '4':
+        from agent_service.profiles import implementation
+        implementation(profile, profile_revision).validate_task(task)
+        return True
+    if (profile == 'video.animation-film-module.v1' and profile_revision == '1'
+            and bundle_revision == 'animation-film-module-v4'):
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
@@ -190,7 +195,8 @@ class ProbeAuthority:
             require(scenario.document['profile'] == self.policy.name)
             scenario.reserve_uid(uid)
         self.bounded_review_candidate = _bounded_review_candidate(self.policy.name,
-            None if scenario is None else scenario.document['task'], profile_revision=self.policy.revision)
+            None if scenario is None else scenario.document['task'], profile_revision=self.policy.revision,
+            bundle_revision=self.policy.execution_binding.bundle_revision)
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.directory.chmod(0o700)
@@ -356,7 +362,8 @@ class ProbeAuthority:
         from sqlalchemy import func, select
         from agent_service.model_proxy import requests, request_limits, _response_usage
         from agent_service.store import jobs, attempts, worker_allocations
-        require(_bounded_review_candidate(self.policy.name, self.envelope.task, profile_revision=self.policy.revision),
+        require(_bounded_review_candidate(self.policy.name, self.envelope.task, profile_revision=self.policy.revision,
+            bundle_revision=self.policy.execution_binding.bundle_revision),
             'candidate_model_budget_profile_invalid')
         expected = dict(max_requests=8, max_output_tokens=8192)
         records, raw_total = [], 0

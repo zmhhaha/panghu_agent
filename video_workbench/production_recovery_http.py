@@ -1,0 +1,60 @@
+"""Authenticated discovery and original partial-film artifacts; reads never author."""
+from pathlib import Path
+
+from fastapi import Depends
+from fastapi.responses import JSONResponse, Response
+
+from agent_service.contracts import ServiceError
+
+
+def production_api_contract():
+    return dict(schema='video.production-api-discovery.v1',
+        documentation='/api/production-api/docs',
+        authentication='Use the existing video-service identity; mutations also require its write authorization.',
+        routes=dict(
+            project='GET /api/projects/{project_id}',
+            runs='GET /api/projects/{project_id}/production-runs',
+            run='GET /api/production-runs/{run_id}',
+            retry_preflight='GET /api/production-runs/{run_id}/retry-module (read-only local preparation recovery; remote readiness is checked by the authoring workflow)',
+            retry_module=dict(method='POST',path='/api/production-runs/{run_id}/retry-module',
+                body={'expected_revision':'current project integer revision'},
+                headers={'Idempotency-Key':'one persistent key, 8-128 letters, digits, underscore, dot, colon or hyphen'},
+                supported_failures=['production_run_child_cancelled',
+                    'film_appearance_reference_instruction_too_large'],
+                semantics='Strict validated continuation on the same run; preserve original recordings, completed prefix, film and library binding. Local pre-admission recovery requires no submitted child.'),
+            audio='GET /api/audio-versions/{version_id}/audio',
+            module_package='GET /api/film-module-versions/{version_id}/package',
+            workspace='GET /api/projects/{project_id}/production-workspace',
+            refinement='GET /api/projects/{project_id}/refinements'),
+        evaluation=dict(sampling='shared visual sampler',skill='production-review',
+            criteria='existing production criteria; no new aesthetic standard',
+            prerequisite='A completed, stopped and verified whole-film render is required.',
+            audio_scope='Recording/text/clock/encoding checks; visual samples do not establish pronunciation or listening quality.'),
+        recovery_rejections='A changed input, asset, clock, ownership, configuration, active/unknown writer or unverified stop rejects before new admission.',
+        release_binding='Existing batches retain their frozen WikiSkill release; publication never repins an existing film.')
+
+
+def register_production_recovery_routes(app, *, identity, film_creation):
+    @app.get('/api/production-api')
+    @app.get('/api/v1/production-api')
+    def discovery(owner=Depends(identity)):
+        return production_api_contract()
+
+    @app.get('/api/production-api/docs')
+    @app.get('/api/v1/production-api/docs')
+    @app.get('/api/docs')
+    @app.get('/api/v1/docs')
+    def documentation(owner=Depends(identity)):
+        source=Path(__file__).parent/'docs'/'narrated-production-recovery.md'
+        return Response(source.read_text(encoding='utf-8'),media_type='text/markdown',
+                        headers={'Cache-Control':'private, no-store'})
+
+    @app.get('/api/film-module-versions/{version_id}/package')
+    @app.get('/api/v1/film-module-versions/{version_id}/package')
+    def original_module_package(version_id: str,owner=Depends(identity)):
+        if film_creation is None:
+            raise ServiceError('film_creation_unavailable',503)
+        # _version verifies the owner/project, original package and its digest.
+        # It never generates a module, a render or a sampling operation.
+        return JSONResponse(film_creation.store.module_package(owner,version_id),
+                            headers={'Cache-Control':'private, no-store'})

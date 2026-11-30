@@ -1,0 +1,53 @@
+# 有声影片的失败阶段续做
+
+使用现有 video-service 服务身份访问 `GET /api/production-api` 查看合同；
+`GET /api/production-api/docs` 获取本说明。公开 `/api/v1` 入口由服务网关转发，
+认证后的读取不创建任务。写操作仍使用现有服务写权限和 `Idempotency-Key`。
+
+先读取项目及原任务，使用**当前项目 revision**：
+
+```http
+GET /api/projects/{project_id}
+GET /api/production-runs/{run_id}
+GET /api/production-runs/{run_id}/retry-module
+POST /api/production-runs/{run_id}/retry-module
+Idempotency-Key: <one persistent recovery request key>
+Content-Type: application/json
+
+{"expected_revision":26}
+```
+
+`26` 仅为请求示例。该操作继续原 run，不重新生成方案、配音或已完成的镜头。
+GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创建工作，
+`eligible=true` 也不代表远端执行当前可用。POST 会重新检查项目 revision
+及全部证据；后续普通制作流程会在实际新增任务前重新检查远端准入。
+已提交后因期限取消的旧 POST 分支保持原合同，不由这项 GET 预检背书。
+支持已提交模块因期限取消且有真实停止证明的恢复，也支持前镜完整源码交接
+在本地准入前报 `film_appearance_reference_instruction_too_large` 的恢复。
+其他失败不能仅凭错误名称相似调用。
+
+服务在准入前校验所有录音的真实 WAV 字节、SHA、时长、文本、设置及原音频任务
+的完成/停止证据，校验连续已完成模块的原源码包、资产、前驱、输入、目标和配置。
+本地失败必须确实没有模块操作或远端提交，也不能有活动、未知或孤立的写入。
+项目、冻结方案和原影片时钟必须一致。失败不会自动重配音或从头重做。
+
+恢复会保存原失败意图和摘要，生成新的后缀请求键，并记录旧配置与实际继续配置
+的受限交接。已完成模块仍保留原创作身份。只对缺失镜头使用当前准入的结构化
+前镜交接；完整前镜源码、依赖和状态放入类型化上下文，保持旧录音时钟及 film SHA，
+不截断源码，不改成静音，也不把源码塞回有限长度的指令。
+类型化输入上限为 2MiB，单份源码文件上限为 512KiB；超限仍会明确拒绝，
+恢复不会通过截断原件降低输入大小。
+
+响应丢失时，先 GET 原 run，再用**相同**幂等键和原请求正文重放来恢复同一次请求。
+不得通过换键、新建项目或新建 run 猜测性重试。revision 冲突或完整性拒绝应保留
+证据并调查原因，不能修改数据库状态绕过。
+
+可下载原始产物自行核验：
+
+- `GET /api/audio-versions/{version_id}/audio`：原 WAV。
+- `GET /api/film-module-versions/{version_id}/package`：经所属项目、源码和摘要校验的完整原模块包。
+- `GET /api/projects/{project_id}/production-workspace`：已归档的工作区版本；未成片时不保证已有整片 bundle。
+
+旧 batch 保持原来冻结的 WikiSkill release；新知识发版不会静默切换旧影片。
+恢复成功与视觉通过分开记录。成片真正完成后才进入共用采样及原 `production-review`
+Skill；视觉模型看的是样帧，配音绑定、时钟和编码检查不等于自动发音或听感评价。

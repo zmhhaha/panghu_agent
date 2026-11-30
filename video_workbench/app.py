@@ -999,6 +999,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         runs=production_run_store, service=refinement_service, workflow=refinement_workflow,
         identity=identity, mutation=mutation)
 
+    from .production_recovery_http import register_production_recovery_routes
+    register_production_recovery_routes(app, identity=identity, film_creation=film_creation)
+
     @app.middleware('http')
     async def headers(request, call_next):
         # Host validation prevents DNS rebinding of the loopback development service.
@@ -1336,7 +1339,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         production_run_workflow.require_enabled()
         return production_run_store.resume_resources(owner, run_id, body.expected_revision, idempotency(idempotency_key))
 
+    @app.get('/api/production-runs/{run_id}/retry-module')
+    @app.get('/api/v1/production-runs/{run_id}/retry-module')
+    def production_module_retry_preflight(run_id: str, owner=Depends(identity)):
+        return production_run_store.module_retry_preflight(owner, run_id)
+
     @app.post('/api/production-runs/{run_id}/retry-module', status_code=202)
+    @app.post('/api/v1/production-runs/{run_id}/retry-module', status_code=202)
     def retry_production_module(run_id: str, body: Revision, owner=Depends(mutation),
                                 idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         production_run_workflow.require_enabled()

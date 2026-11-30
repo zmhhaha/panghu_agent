@@ -91,10 +91,16 @@ class FilmCreationStore:
             self.configuration['source_runtime_admission'] = validate_policy(source_runtime_admission)
         self.configuration['sha256'] = digest(self.configuration)
         if source_runtime_admission is not None:
-            from .film_source_runtime_admission import validate_target_configuration
-            validate_target_configuration(source_runtime_admission, self.configuration,
+            from .film_source_runtime_admission import exact, load_policy_file, validate_loaded_authority
+            self.source_runtime_authority = validate_loaded_authority(source_runtime_admission, self.configuration,
                 execution_admission_sha256=execution_admission_sha256)
-            self.source_runtime_policy()
+            if source_runtime_admission_file is not None:
+                require(exact(load_policy_file(source_runtime_admission_file), source_runtime_admission),
+                    'film_source_runtime_policy_changed', 409)
+            # A historical mount is retained and verified at its frozen target;
+            # source_runtime_policy() still rejects reuse under the new target.
+            if self.source_runtime_authority['current_target_authorized']:
+                self.source_runtime_policy()
         self._init_schema()
 
     @classmethod
@@ -738,13 +744,9 @@ class FilmCreationStore:
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package)
-            elif predecessor_package is not None:
-                from .film_appearance_context import attach_predecessor_appearance
-                from .formal_drawing_libraries import compact_module_runtime_guidance
-                core = attach_predecessor_appearance(core, predecessor_package,
-                    user_instruction=instruction,
-                    compact_generated_guidance=compact_module_runtime_guidance(caps)
-                        if not prepared and base_reference is None else None)
+            else:
+                from .film_appearance_context import attach_structured_recording_predecessor_appearance
+                core = attach_structured_recording_predecessor_appearance(core, predecessor_package)
             if base_reference is not None:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
