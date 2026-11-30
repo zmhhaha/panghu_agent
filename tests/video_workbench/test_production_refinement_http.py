@@ -21,7 +21,8 @@ class Service:
 
     def start(self, owner, project_id, **body):
         self.calls.append((owner, project_id, body))
-        row = dict(id='operation', project_id=project_id, status='running', phase='review',
+        row = dict(id='operation', project_id=project_id, sequence_id=self.sequence_id,
+                   status='running', phase='review',
                    **body)
         self.rows.append(row)
         return row
@@ -36,6 +37,12 @@ class Service:
         self.calls.append(('cancel', owner, operation_id))
         return self.get(owner, operation_id)
 
+    def review_frame(self, owner, operation_id, frame_id):
+        self.get(owner, operation_id)
+        if owner == OWNER and frame_id == 'frame-1':
+            return b'\xff\xd8\xff' + b'sampled frame'
+        raise ServiceError('production_refinement_evidence_frame_not_found', 404)
+
 
 @pytest.fixture
 def setup(tmp_path):
@@ -47,6 +54,7 @@ def setup(tmp_path):
         headers = {'X-CSRF-Token': token, 'Origin': 'http://127.0.0.1'}
         project = client.post('/api/projects', json=dict(title='作品', script='原稿'), headers=headers).json()
         sequence = app.state.production_sequence_store.create(OWNER, project['id'], SOURCE, 'sequence')
+        service.sequence_id = sequence['id']
         app.state.production_run_store.list = lambda owner, project_id: [dict(sequence_registration=dict(
             status='registered', sequence_id=sequence['id'], source=SOURCE))]
         yield SimpleNamespace(app=app, client=client, headers=headers, project=project, sequence=sequence, service=service)
@@ -97,6 +105,22 @@ def test_requirements_preserve_exact_scope_and_budget_and_cancel_is_explicit(set
     assert h.client.post('/api/refinements/operation/cancel', json={}).status_code == 403
     assert h.client.post('/api/refinements/operation/cancel', json={}, headers=h.headers).status_code == 200
     assert h.service.calls[-1] == ('cancel', OWNER, 'operation')
+
+
+def test_browser_routes_submit_findings_and_serve_referenced_frame(setup):
+    h = setup
+    path = f"/api/v1/projects/{h.project['id']}/refinements"
+    body = dict(source=SOURCE, kind='requirements', request_id='targeted',
+                findings=dict(review_operation_id='review', issue_ids=['finding-1']))
+    assert h.client.post(path, json=body, headers=h.headers).status_code == 202
+    assert h.client.get(path).json()['operations'][0]['findings'] == body['findings']
+    assert h.client.get('/api/v1/refinements/operation').status_code == 200
+    response = h.client.get('/api/v1/refinements/operation/frames/frame-1')
+    assert response.status_code == 200
+    assert response.headers['content-type'] == 'image/jpeg'
+    assert response.content == b'\xff\xd8\xff' + b'sampled frame'
+    assert h.client.get('/api/v1/refinements/operation/frames/missing').status_code == 404
+    assert h.client.post('/api/v1/refinements/operation/cancel', json={}, headers=h.headers).status_code == 200
 
 
 def test_disabled_workflow_keeps_catalogue_readable_and_admits_nothing(setup):

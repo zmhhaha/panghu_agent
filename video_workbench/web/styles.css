@@ -48,3 +48,18 @@
 @media(max-width:600px){.project-list-tabs{grid-column:1;grid-row:1;margin:0;justify-self:start;min-width:150px}.new-project-button{grid-row:1}#project-list{grid-column:1/-1;grid-row:2;max-height:150px}#project-trash-note,#reload-project-trash,#project-delete-status,#reload-project-management{grid-column:1/-1;margin:0}.project-trash-item{min-width:190px;max-width:230px;flex:0 0 auto}.project-management-actions{max-width:145px}.project-management-actions .button{padding:7px 9px;font-size:10px}.project-management-actions .field-note{font-size:10px}.workspace-heading{align-items:flex-start}}
 .scene-adoption-note{display:block;margin-top:8px;color:var(--muted);font-size:10px;line-height:1.6}.scene-card-top{flex-wrap:wrap;gap:6px}
 .production-run-preview-images{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.production-run-preview-images figure{margin:0}.production-run-preview-images img,.production-run-preview-images video{display:block;width:100%;border-radius:8px;background:#f4f1e8}.production-run-preview-images figcaption{font-size:12px;margin-top:6px;color:#637382}
+
+.refinement-player-frame { position: relative; margin: 12px 0; }
+.production-runs-panel .refinement-player-frame video { margin: 0; object-fit: contain; }
+.refinement-evidence-region { position: absolute; border: 2px solid #ffd163; box-shadow: 0 0 0 1px #182732; pointer-events: none; }
+.refinement-finding { margin: 8px 0; padding: 12px; border: 1px solid #d9e5de; border-radius: 8px; background: #fff; }
+.refinement-finding p { margin: 6px 0; }
+.refinement-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.refinement-actions [aria-pressed="true"] { border-color: #89a898; background: #e9f3ed; color: #234c3b; }
+.refinement-frame-button { display: grid; gap: 4px; padding: 4px; border: 1px solid #d9e5de; border-radius: 6px; background: white; text-align: center; }
+.refinement-frame-button img { width: 96px; aspect-ratio: 16 / 9; object-fit: contain; border-radius: 3px; }
+.refinement-frame-button span { color: #405c50; }
+.joint-plan-rendering-options { margin: 14px 0; }
+.joint-plan-rendering-options select { max-width: 320px; }
+.joint-plan-rendering-review { border: 1px solid #dce7e1; padding: 10px 12px; margin: 12px 0; border-radius: 8px; }
+.joint-plan-rendering-review[data-blocked="true"] { border-color: #efd3c4; background: #fff7f2; }

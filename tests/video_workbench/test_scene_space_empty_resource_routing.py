@@ -47,7 +47,7 @@ class SceneReadiness:
     def __init__(self):
         self.calls = []
 
-    def freeze_configuration(self, owner, project_id):
+    def freeze_configuration(self, owner, project_id, *, freeze_evaluation=True):
         self.calls.append((owner, project_id))
         value = dict(available=True, renderer_mode='scene-space', fps=24, max_seconds=300,
                      audio_modes=['silent'], render_capability=render_capability())
@@ -168,6 +168,37 @@ def test_valid_empty_planner_graph_uses_scene_with_and_without_spatial_intent_an
         assert replay.status_code == 202 and replay.json()['id'] == run['id']
         assert len(http.scene.calls) == scene_calls + 1
         http.scene.enabled = True
+
+
+def test_incompatible_intent_does_not_submit_resource_planning(http, monkeypatch):
+    workflow = http.app.state.joint_plan_workflow
+    monkeypatch.setattr(http.app.state.joint_plan_store, 'rendering_foundation', True)
+    monkeypatch.setattr(http.film, 'configuration',
+        dict(runtime_capabilities=dict(allowed_engines=['html-svg'], assets={})))
+    original = workflow.gateway.collect
+
+    def collect(job_id, input_sha256, document):
+        result = original(job_id, input_sha256, document)
+        result['rendering_intent'] = intent(engine='html-svg', space_mode='geometric',
+            required_features=['form'], optional_features=[])
+        return result
+
+    monkeypatch.setattr(workflow.gateway, 'collect', collect)
+    project = http.client.post('/api/projects', json=dict(title='Required form',
+        script='请求先等待。', style='One persistent scene.', production_mode='motion')).json()
+    route = f"/api/projects/{project['id']}/joint-plan"
+    before = http.resources.submissions
+    request = http.client.post(route, json=dict(expected_revision=project['revision']),
+        headers={'Idempotency-Key': 'plan-' + uuid4().hex})
+    assert request.status_code == 202
+    for _ in range(3):
+        workflow.tick()
+    state = http.client.get(route).json()
+    candidate, = state['versions']
+    assert state['operation']['status'] == 'completed'
+    assert not candidate['adoptable'] and candidate['resource_planning']['status'] == 'blocked'
+    assert candidate['rendering_admission']['missing_features'] == ['form']
+    assert http.resources.submissions == before
 
 
 def test_nonempty_and_explicit_resource_graphs_keep_the_film_route(http):

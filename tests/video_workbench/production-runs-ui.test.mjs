@@ -36,6 +36,55 @@ function harness() {
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
 
+test('live compatibility blocks an adopted mismatch and permits the available silent draft path',async()=>{
+  const h=harness();
+  h.state.context.renderingAdmission={compatible:false,audio_modes:[]};
+  await h.load();
+  assert.equal(h.$('start-production-run').disabled,true);
+  assert.match(h.$('production-run-note').textContent,/无法执行已采用方案/);
+  await h.panel.start();
+  assert.equal(posts(h).length,0);
+  h.state.context.renderingAdmission={compatible:true,audio_modes:['silent']};
+  h.state.context.settings.speech_configured=false;
+  h.panel.render();
+  assert.equal(h.$('start-production-run').disabled,false);
+  assert.equal(h.$('production-run-audio-mode').value,'silent');
+  h.state.transport=(path,options)=>options.method==='POST' ? run({audio_mode:'silent'}) : h.state.data;
+  await h.panel.start();
+  assert.equal(posts(h)[0].options.body.audio_mode,'silent');
+});
+
+test('audio defaults to narration when another project only allowed silence', async () => {
+  const h = harness();
+  h.state.context.renderingAdmission = { compatible:true, audio_modes:['silent'] };
+  await h.load();
+  assert.equal(h.$('production-run-audio-mode').value, 'silent');
+  h.state.context.project = project('p2');
+  h.state.context.epoch++;
+  h.state.context.renderingAdmission = { compatible:true, audio_modes:['narration', 'silent'] };
+  await h.load();
+  assert.equal(h.$('production-run-audio-mode').value, 'narration');
+  h.state.transport = (path, options) => options.method === 'POST' ? run({ project_id:'p2' }) : h.state.data;
+  await h.panel.start();
+  assert.equal(posts(h)[0].options.body.audio_mode, undefined);
+});
+
+test('an adopted intent waits for its own rendering admission before enabling production', async () => {
+  const h = harness();
+  h.state.context.project.joint_plan.rendering_intent = { engine:'canvas' };
+  h.state.context.renderingAdmission = null;
+  h.state.context.settings.scene_space_production = true;
+  await h.load();
+  assert.equal(h.$('start-production-run').disabled, true);
+  assert.match(h.$('production-run-note').textContent, /待确认已采用方案的渲染能力/);
+  await h.panel.start();
+  assert.equal(posts(h).length, 0);
+  h.state.context.renderingAdmission = { compatible:true, audio_modes:['silent'] };
+  h.panel.render();
+  assert.equal(h.$('start-production-run').disabled, false);
+  assert.equal(h.$('production-run-audio-mode').value, 'silent');
+});
+
 test('whole-film modules enable draft review without pretending to be old scene versions', async () => {
   const item = { scene_id:'p1-scene', audio_version_id:'recording', module_version_id:'module',
     module_operation_id:'module-task', candidate_current:true };

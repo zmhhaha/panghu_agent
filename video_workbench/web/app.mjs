@@ -192,6 +192,7 @@ const productionRunsPanel = createProductionRunsPanel({
   onMediaPlay: () => { refinementsPanel.pause(); motionPanel.pause(); batchPanel.pause(); $('audio-preview').pause(); closeMotionRender(); pauseProjectPlayer(); },
   getContext: () => ({ project: state.project, epoch: state.epoch,
     enabled: sessionSettings.production_runs_enabled === true, settings: sessionSettings,
+    renderingAdmission: jointPlanPanel.adoptedRenderingAdmission(state.project),
     renders: renderHistories.get(state.projectId) ?? [],
     unsaved: projectHasUnsavedEdits(state.projectId),
     projectBusy: activeOperations(state.project).length > 0 || pending.size > 0

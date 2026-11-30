@@ -8,7 +8,7 @@ const html = await readFile(new URL('../../video_workbench/web/index.html', impo
 class Element {
   constructor(tag = 'div') {
     this.tagName = tag; this.children = []; this.listeners = new Map(); this.value = '';
-    this.checked = false; this.disabled = false; this.hidden = false; this.content = '';
+    this.checked = false; this.disabled = false; this.hidden = false; this.content = ''; this.dataset = {};
     this.classes = new Set(); this.classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
   }
   set textContent(value) { this.content = String(value); this.children = []; }
@@ -66,6 +66,30 @@ async function fill(h) {
   }
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
+
+test('a mismatched rendering plan cannot be adopted and choosing an available alternative only fills replanning',async()=>{
+  const h=harness(),chosen=h.state.data.versions[0];
+  chosen.result.rendering_intent={engine:'html-svg'};
+  chosen.rendering_admission={compatible:false,missing_features:['form'],compatible_engines:['three'],audio_modes:[]};
+  h.state.data.rendering_capabilities={
+    available_engines:['html-svg','three'],
+    routes:[{engine:'three',route:'hyperframes-film',features:['form','scale'],audio_modes:['narration','silent']}],
+  };
+  h.state.transport=(path,options)=>options.method==='POST' ? {id:'new-plan',status:'queued'} : structuredClone(h.state.data);
+  await h.load();
+  const admission=h.$('joint-plan-rendering-admission');
+  assert.equal(admission.hidden,false);
+  assert.match(admission.textContent,/缺少立体形态/);
+  assert.equal(h.$('adopt-joint-plan').disabled,true);
+  await admission.children.find(row=>row.tagName==='button').emit('click');
+  assert.equal(h.$('joint-plan-rendering-engine').value,'three');
+  assert.equal(h.panel.hasDrafts(),true);
+  assert.equal(posts(h).length,0);
+  await h.panel.generate();
+  assert.equal(posts(h).length,1);
+  assert.equal(posts(h)[0].options.body.rendering_engine,'three');
+  assert.equal(chosen.result.rendering_intent.engine,'html-svg');
+});
 
 test('advanced release selection is made once at planning and never publishes or starts media', async () => {
   const h = harness();

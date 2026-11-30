@@ -7,7 +7,7 @@ the original key. No laboratory operation or aesthetic acceptance is created.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import math
@@ -18,8 +18,10 @@ import time
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
+from .animation_creation_service import _run_lock
 from .production_sequence_store import (require, text, prose, source_ref,
     requirement_items, requirement_budget)
+from .production_review_findings import selected_impact, verification_scope
 
 
 TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
@@ -100,6 +102,9 @@ class ProductionRefinementService:
             allowance_operation_id=value.get('allowance_operation_id'),
             children=[{key: deepcopy(row.get(key)) for key in ('stage', 'index', 'key', 'status', 'id',
                 'stop_proven', 'error')} for row in value['children']])
+        if 'findings' in value['request']:
+            result.update(findings=deepcopy(value['request']['findings']),
+                          impact=deepcopy(value['impact']))
         return result
 
     def get(self, owner, operation_id):
@@ -114,10 +119,59 @@ class ProductionRefinementService:
                 (owner, project_id)).fetchall()
         return [self.public(json.loads(row[0])) for row in rows]
 
-    def start(self, owner, project_id, source, *, kind, request_id, instruction=None, items=None, budget=None):
+    def review_frame(self, owner, operation_id, frame_id):
+        value = self._read(operation_id, owner)
+        self.driver.authorize(owner, value['project_id'])
+        result = value.get('result') or {}
+        after = [frame for check in result.get('verification', [])
+                 for frame in check.get('frames', []) if frame['frame_id'] == frame_id]
+        after.extend(frame for scene in result.get('verification_coverage', {}).get('scenes', [])
+                     for frame in scene['frames'] if frame['frame_id'] == frame_id)
+        if after:
+            require(digest(value['verification_context']) == value['verification_context_sha256'],
+                    'production_refinement_context_changed', 409)
+            return self.driver.review_frame(value, frame_id, after[0]['sha256'], verification=True)
+        require('findings' not in value['request'], 'production_refinement_evidence_frame_not_found', 404)
+        frames = [frame for issue in (value.get('review') or {}).get('issues', [])
+                  for frame in issue.get('evidence', {}).get('frames', []) if frame['frame_id'] == frame_id]
+        require(bool(frames), 'production_refinement_evidence_frame_not_found', 404)
+        return self.driver.review_frame(value, frame_id, frames[0]['sha256'])
+
+    def _selected_review(self, owner, project_id, source, findings):
+        operation_id, identities = findings['review_operation_id'], findings['issue_ids']
+        require(type(identities) is list and 1 <= len(identities) <= 12
+                and all(type(identity) is str for identity in identities)
+                and len(set(identities)) == len(identities),
+                'production_refinement_findings_invalid', 422)
+        value = self._read(operation_id, owner)
+        review = value.get('review') or {}
+        require(value['project_id'] == project_id and value['source'] == source
+                and bool(review.get('issues')) and 'findings' not in value['request'],
+                'production_refinement_findings_source_changed', 409)
+        available = {issue['id']: issue for issue in review['issues']
+                     if issue.get('id') and issue.get('requirement_item')
+                     and issue.get('evidence', {}).get('source') == source}
+        require(all(identity in available for identity in identities),
+                'production_refinement_finding_not_found', 404)
+        issues = [available[identity] for identity in identities]
+        return dict(issues=issues, checks=review.get('checks', []),
+                    summary=review['summary'], evidence_scope=review['evidence_scope'],
+                    limitations=review['limitations'], source_review_operation_id=operation_id)
+
+    def start(self, owner, project_id, source, *, kind, request_id, instruction=None, items=None, budget=None,
+              findings=None):
         """Admit formal work only; a requirements task never refunds 1+2 rounds."""
         text(owner); text(project_id); text(request_id, 128)
         source = source_ref(source)
+        selected = None
+        verification_findings = None
+        if findings is not None:
+            require(kind == 'requirements' and items is None and instruction is None,
+                    'production_refinement_findings_invalid', 422)
+            self.driver.authorize(owner, project_id)
+            selected = self._selected_review(owner, project_id, source, findings)
+            items = [issue['requirement_item'] for issue in selected['issues']]
+        default_selected_budget = selected is not None and budget is None
         require(type(kind) is str and kind in {'automatic', 'user_requested', 'requirements'})
         if kind == 'automatic':
             require(instruction is None and items is None and budget is None)
@@ -126,9 +180,13 @@ class ProductionRefinementService:
             require(items is None and budget is None)
         else:
             require(instruction is None)
-            items, budget = requirement_items(items), requirement_budget(budget)
+            items = requirement_items(items)
+            if not default_selected_budget:
+                budget = requirement_budget(budget)
         request = dict(project_id=project_id, source=source, kind=kind, request_id=request_id,
             instruction=instruction, items=items, budget=budget)
+        if selected is not None:
+            request['findings'] = deepcopy(findings)
         fingerprint = digest(request)
         self.driver.authorize(owner, project_id)
         with self._db() as db:
@@ -140,27 +198,43 @@ class ProductionRefinementService:
         # Source is already registered by a real finished formal-film run.
         known = self.sequences.source_for_run(owner, project_id, source['run_id'], source['version_id'])
         require(known is not None and known['source'] == source, 'production_refinement_source_not_registered', 409)
-        context = self.driver.freeze(owner, project_id, source)
+        context = (self.driver.freeze(owner, project_id, source, selected_findings=True)
+                   if selected is not None else self.driver.freeze(owner, project_id, source))
         require(type(context) is dict and context.get('source') == source
             and type(context.get('module_version_ids')) is list and bool(context['module_version_ids'])
             and len(context['module_version_ids']) == len(context.get('film', {}).get('scenes', [])),
             'production_refinement_context_invalid', 502)
-        self.driver.validate_request(context, request)
+        if selected is None:
+            self.driver.validate_request(context, request)
+        else:
+            self.driver.validate_request(context, request, selected=selected)
         count = len(context['module_version_ids'])
         duration = context['film']['scenes'][-1]['end_seconds']
         if kind == 'requirements':
             require(all(row['scope']['kind'] == 'whole_film'
                 or row['scope']['end_seconds'] <= duration for row in items),
                 'production_refinement_requirement_outside_film', 422)
+        impact = selected_impact(items, context['film']['scenes']) if selected is not None else None
+        if impact is not None:
+            author_tasks = len(impact['direct_scene_ids']) + len(impact['continuity_scene_ids'])
+            needed = author_tasks + 1
+            require(author_tasks > 0 and (budget is None or (budget['max_agent_tasks'] >= needed and budget['max_renders'] >= 1)),
+                    'production_refinement_findings_budget_insufficient', 422)
+            budget = dict(max_agent_tasks=needed, max_renders=1)
+            scope = verification_scope(context['film']['scenes'], impact)
+            verification_findings = self.driver.verification_findings(selected['issues'], scope)
         now = time.time()
         value = dict(schema='video.production-refinement.v1', id=str(uuid4()), owner=owner, project_id=project_id,
             request=request, request_sha256=fingerprint, source=source, sequence_id=known['sequence']['id'],
             sequence_revision=known['sequence']['revision'], context=deepcopy(context), context_sha256=digest(context),
             kind=kind, status='admitting', phase='allowance', revision=1, created_at=now, updated_at=now,
-            allowance_operation_id=None, cancel_requested=False, children=[], review=None, result=None, error=None,
+            allowance_operation_id=None, cancel_requested=False, children=[], review=selected, result=None, error=None,
             module_version_ids=deepcopy(context['module_version_ids']),
             budget=budget or dict(max_agent_tasks=count + 1, max_renders=1),
             usage=dict(agent_tasks=0, renders=0))
+        if selected is not None:
+            value.update(impact=impact, first_changed_index=self._first_changed(value),
+                         verification_findings=verification_findings, verification_scope=scope)
         with self._db() as db:
             try:
                 db.execute('INSERT INTO production_refinements VALUES (?,?,?,?,?,?,?)',
@@ -186,14 +260,15 @@ class ProductionRefinementService:
             operation = self.sequences.reserve_round(*args, value['kind'], value['source']['version_id'],
                 digest(dict(context_sha256=value['context_sha256'], request=request)), key,
                 expected_revision=value['sequence_revision'], requested_by_user=user)
-        value.update(allowance_operation_id=operation['id'], status='running', phase='review')
+        phase = 'revision' if 'findings' in request else 'review'
+        value.update(allowance_operation_id=operation['id'], status='running', phase=phase)
         self._save(value)
 
     def cancel(self, owner, operation_id):
         with self.lock:
             value = self._read(operation_id, owner)
             self.driver.authorize(owner, value['project_id'])
-            if value['status'] not in TERMINAL:
+            if value['status'] not in TERMINAL and 'finalization' not in value:
                 value['cancel_requested'] = True
                 self._save(value)
             return self.public(value)
@@ -210,6 +285,26 @@ class ProductionRefinementService:
         # Never end/refund a round while an ambiguous or active child exists.
         require(all(row['status'] in TERMINAL and row.get('stop_proven') is True for row in value['children']),
             'production_refinement_stop_not_proven', 409)
+        if 'findings' in value['request'] and 'finalization' not in value:
+            result = value.get('result')
+            verification = next((row for row in value['children'] if row['stage'] == 'verification'), None)
+            if result and result.get('verification'):
+                if verification and verification['status'] == 'completed':
+                    output = verification['receipt']['output']
+                    result.update(post_revision_agent_review_performed=True,
+                                  verification=output['verification'])
+                    if output.get('coverage'):
+                        result.update(verification_coverage=dict(output['coverage'],
+                            summary=output['summary'], limitations=output['limitations']))
+                else:
+                    reason = (error or (verification or {}).get('error')
+                              or ('post_render_verification_cancelled' if status == 'cancelled'
+                                  else 'post_render_verification_failed'))
+                    for check in result['verification']:
+                        if check['status'] == 'pending':
+                            check.update(status='unavailable', reason=reason)
+            value['finalization'] = dict(status=status, error=error)
+            self._save(value)
         proof = dict(coordinator_id=value['id'], children=[dict(key=row['key'],
             receipt_sha256=digest(row.get('receipt', {}))) for row in value['children']])
         result = value['result'] or dict(error=error, review=value['review'])
@@ -262,6 +357,8 @@ class ProductionRefinementService:
             except ServiceError as error:
                 if error.status >= 500:
                     raise
+                if not self._stop_verification_sampling(value, child):
+                    return
                 child.update(status='failed', stop_proven=True, error=error.code,
                     receipt=dict(unsubmitted=True, preparation_rejected=error.code))
                 self._save(value)
@@ -298,8 +395,41 @@ class ProductionRefinementService:
             error=receipt.get('error'), receipt=deepcopy(receipt))
         self._save(value)
 
+    def _stop_verification_sampling(self, value, child):
+        return child['stage'] != 'verification' or self.driver.stop_verification_sampling(
+            child['key'], value['verification_context'], value)
+
+    def _retain_render(self, value, render):
+        output = render['receipt']['output']
+        source = source_ref(output['source'])
+        require(source['run_id'] == value['source']['run_id'], 'production_refinement_result_lineage_changed', 409)
+        if 'result_binding' not in value:
+            sequence = self.sequences.get(value['owner'], value['project_id'], value['sequence_id'])
+            value['result_binding'] = dict(source=source, expected_revision=sequence['revision'])
+            self._save(value)
+        binding = value['result_binding']
+        require(binding['source'] == source, 'production_refinement_result_changed', 409)
+        self.sequences.bind_source(value['owner'], value['project_id'], value['sequence_id'], source,
+            'film-refinement:' + value['id'] + ':result', expected_revision=binding['expected_revision'])
+        if value['result'] is None:
+            value['result'] = dict(source=source, revision_performed=True, review=value['review'],
+                module_version_ids=deepcopy(value['module_version_ids']), selection='draft_only',
+                aesthetic_status='not_accepted', post_revision_agent_review_performed=False)
+            if 'findings' in value['request']:
+                value['result'].update(impact=deepcopy(value['impact']), verification=[
+                    dict(issue_id=issue['id'], status='pending', source=deepcopy(source))
+                    for issue in value['review']['issues']])
+            self._save(value)
+        return output
+
     def _step(self, value):
         require(digest(value['context']) == value['context_sha256'], 'production_refinement_context_changed', 409)
+        if 'verification_context' in value:
+            require(digest(value['verification_context']) == value['verification_context_sha256'],
+                    'production_refinement_context_changed', 409)
+        if 'finalization' in value:
+            self._finish(value, **value['finalization'])
+            return
         if value['status'] == 'admitting':
             self._admit(value)
         self._allowance(value)
@@ -310,19 +440,27 @@ class ProductionRefinementService:
                 self._advance_child(value, pending)
                 return
             if pending:
+                if not self._stop_verification_sampling(value, pending):
+                    return
                 pending.update(status='cancelled', stop_proven=True, receipt=dict(unsubmitted=True))
                 self._save(value)
+            if 'findings' in value['request'] and value['result'] is None:
+                render = next((row for row in value['children']
+                               if row['stage'] == 'render' and row['status'] == 'completed'), None)
+                if render is not None:
+                    self._retain_render(value, render)
             self._finish(value, 'cancelled')
             return
         if pending:
             self._advance_child(value, pending)
             return
-        failed = next((row for row in value['children'] if row['status'] != 'completed'), None)
+        failed = next((row for row in value['children']
+                       if row['status'] != 'completed' and row['stage'] != 'verification'), None)
         if failed:
             self._finish(value, 'failed', failed.get('error') or 'production_refinement_child_failed')
             return
         review = next((row for row in value['children'] if row['stage'] == 'review'), None)
-        if review is None:
+        if review is None and 'findings' not in value['request']:
             self._advance_child(value, self._child(value, 'review'))
             return
         if value['review'] is None:
@@ -354,20 +492,21 @@ class ProductionRefinementService:
             value['phase'] = 'render'
             self._advance_child(value, self._child(value, 'render'))
             return
-        output = render['receipt']['output']
-        source = source_ref(output['source'])
-        require(source['run_id'] == value['source']['run_id'], 'production_refinement_result_lineage_changed', 409)
-        if 'result_binding' not in value:
-            sequence = self.sequences.get(value['owner'], value['project_id'], value['sequence_id'])
-            value['result_binding'] = dict(source=source, expected_revision=sequence['revision'])
-            self._save(value)
-        binding = value['result_binding']
-        require(binding['source'] == source, 'production_refinement_result_changed', 409)
-        self.sequences.bind_source(value['owner'], value['project_id'], value['sequence_id'], source,
-            'film-refinement:' + value['id'] + ':result', expected_revision=binding['expected_revision'])
-        value['result'] = dict(source=source, revision_performed=True, review=value['review'],
-            module_version_ids=deepcopy(value['module_version_ids']), selection='draft_only',
-            aesthetic_status='not_accepted', post_revision_agent_review_performed=False)
+        output = self._retain_render(value, render)
+        if 'findings' in value['request']:
+            verification = next((row for row in value['children'] if row['stage'] == 'verification'), None)
+            if verification is None:
+                if 'verification_context' not in value:
+                    findings = value.get('verification_findings')
+                    if findings is None:
+                        findings = self.driver.verification_findings(value['review']['issues'])
+                    context = self.driver.verification_context(value['context'], output, findings,
+                                                               value.get('verification_scope'))
+                    value.update(verification_context=context, verification_context_sha256=digest(context),
+                                 phase='verification')
+                    self._save(value)
+                self._advance_child(value, self._child(value, 'verification'))
+                return
         self._finish(value, 'completed')
 
     def tick(self):
@@ -378,22 +517,33 @@ class ProductionRefinementService:
                 value = json.loads(row[0])
                 if value['status'] in TERMINAL:
                     continue
-                try:
-                    self._step(value)
-                except ServiceError as error:
-                    if error.code == 'production_refinement_revision_conflict':
+                # Preparing verification can start an idempotent remote sampler.
+                # Serialize preparation and cancellation across coordinators.
+                lock = (_run_lock(Path(self.path).with_suffix('.' + value['id'] + '.lock'))
+                        if 'findings' in value['request'] else nullcontext(True))
+                with lock as acquired:
+                    if not acquired:
                         continue
-                    # Immutable input/admission errors are retained. Do not
-                    # declare active external work stopped or replenish budget.
-                    value['error'] = error.code
-                    if not value['children'] and value['allowance_operation_id'] is None and error.status < 500:
-                        value.update(status='failed', phase='finished')
-                    if (error.code == 'production_refinement_budget_exhausted'
-                            and value['allowance_operation_id'] is not None
-                            and all(row['status'] in TERMINAL and row.get('stop_proven') for row in value['children'])):
-                        self._finish(value, 'failed', error.code)
-                    else:
-                        self._save(value)
-                except Exception:
-                    value['error'] = 'production_refinement_reconciliation_interrupted'
-                    self._save(value)
+                    if 'findings' in value['request'] and self._read(value['id'])['revision'] != value['revision']:
+                        continue
+                    self._tick_operation(value)
+
+    def _tick_operation(self, value):
+        try:
+            self._step(value)
+        except ServiceError as error:
+            if error.code == 'production_refinement_revision_conflict':
+                return
+            # Immutable input/admission errors are retained until all external work has stopped.
+            value['error'] = error.code
+            if not value['children'] and value['allowance_operation_id'] is None and error.status < 500:
+                value.update(status='failed', phase='finished')
+            if (error.code == 'production_refinement_budget_exhausted'
+                    and value['allowance_operation_id'] is not None
+                    and all(row['status'] in TERMINAL and row.get('stop_proven') for row in value['children'])):
+                self._finish(value, 'failed', error.code)
+            else:
+                self._save(value)
+        except Exception:
+            value['error'] = 'production_refinement_reconciliation_interrupted'
+            self._save(value)

@@ -21,6 +21,8 @@ from .film_render_adapter import validate_film_render_result
 from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
 from .production_refinement_service import time_range_intersects
+from .production_review_findings import bind_findings, verification_coverage, verification_results
+from . import production_review_geometry
 
 
 MAX_USER_CHANGE_PAYLOAD = 12000
@@ -58,7 +60,7 @@ class ProductionRefinementDriver:
                 source_sha256=context['film_sha256'])
             if callable(factory) else self.reviewer)
 
-    def freeze(self, owner, project_id, source):
+    def freeze(self, owner, project_id, source, *, selected_findings=False):
         self.authorize(owner, project_id)
         operation = self.film.operation('render', source['version_id'], owner)
         require(operation['project_id'] == project_id and operation['status'] == 'completed'
@@ -112,24 +114,26 @@ class ProductionRefinementDriver:
             review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout)
         if goals:
             result['shot_objectives'] = goals
+        result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
+                      review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
+        require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
             'production_refinement_skill_review_profile_required', 503)
         repository = self.evaluation_skills or configured_repository()
         result['evaluation_skill_binding'] = validate_binding(repository.freeze('production-review'),
             expected_skill_id='production-review')
-        require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         self._reviewer(result).preflight(result['review_deadline_at'])
         return result
 
     def _bundle(self, key, context, state):
         # UUID task identity controls the directory; caller text is never a path.
-        directory = self.root / state['id'] / 'review'
+        directory = self._review_directory(state, verification='verification_findings' in context)
         if not directory.exists():
             require(self.sampling_client is not None,
                 'production_refinement_shared_sampling_unavailable', 503)
             parent = directory.parent
-            parent.mkdir(exist_ok=True)
+            parent.mkdir(parents=True, exist_ok=True)
             raw = self.film.video(context['owner'], context['source']['version_id'])
             require(hashlib.sha256(raw).hexdigest() == context['source']['sha256'],
                 'production_refinement_source_changed', 409)
@@ -140,6 +144,10 @@ class ProductionRefinementDriver:
             require(fps >= .25, 'production_refinement_review_duration_budget', 422)
             goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
+            if context.get('review_goal_revision') == 'subtitle-checks-v1':
+                goal = (production_review_geometry.SUBTITLE_REVIEW_GUIDANCE + goal)[:8000]
+            if 'verification_findings' in context:
+                goal = self._verification_goal(context['verification_findings'], context.get('verification_scope'))
             sampling_id = self._sampling_id(key, context, state)
             source = dict(owner=context['owner'], project_id=context['project_id'],
                 render_id=context['source']['version_id'], production_run_id=context['source']['run_id'],
@@ -217,6 +225,55 @@ class ProductionRefinementDriver:
             files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
         return document, files
 
+    def _review_directory(self, state, *, verification=False):
+        base = self.root / state['id']
+        return (base / 'verification' if verification else base) / 'review'
+
+    @staticmethod
+    def verification_findings(issues, scope=None):
+        findings = [
+            dict(id=issue['id'], problem=issue['problem'], expected=issue['change_target'],
+                 time_seconds=[frame['time_seconds'] for frame in issue['evidence']['frames']])
+            for issue in issues
+        ]
+        ProductionRefinementDriver._verification_goal(findings, scope)
+        return findings
+
+    @staticmethod
+    def _verification_goal(findings, scope=None):
+        goal = ('仅复核下列选中问题。对每条问题，若修订版在原证据时间附近抽帧能支持结论，'
+                '用 resolved-、persists- 或 uncertain- 加上原问题 ID 作为 issue_id。'
+                '引用相应的新证据帧，在 problem 写下观察。缺少对应抽帧或无法判断时保留不确定。'
+                '不要将未出现的问题当作已解决。选中问题\n'
+                + json.dumps(findings, ensure_ascii=False, separators=(',', ':')))
+        if scope:
+            goal += ('\n同时查看下列镜头时间范围的实际抽帧。用 summary 简述有两侧抽帧支持的相邻镜头衔接，'
+                     '以及在受影响镜头中可见的连续性或共享素材表现，引用帧 ID。将缺少样本的范围写入 limitations。'
+                     '优先用 issues 记录本轮选中问题的复核。镜头范围\n'
+                     + json.dumps(scope, ensure_ascii=False, separators=(',', ':')))
+        require(len(goal) <= 8000, 'production_refinement_verification_input_too_large', 422)
+        return goal
+
+    def verification_context(self, context, output, findings, scope=None):
+        frozen = dict(context, source=deepcopy(output['source']), snapshot_sha256=output['snapshot_sha256'],
+                      review_deadline_at=time.time() + self.review_timeout, verification_findings=findings)
+        if scope:
+            frozen['verification_scope'] = scope
+        return frozen
+
+    def review_frame(self, state, frame_id, expected_sha256, *, verification=False):
+        directory = self._review_directory(state, verification=verification)
+        require(directory.is_dir(), 'production_refinement_evidence_frame_not_found', 404)
+        _, document, files = load_bundle(directory)
+        source = state['verification_context']['source'] if verification else state['source']
+        require(document['media']['sha256'] == source['sha256']
+            and document['source_sha256'] == state['context']['film_sha256'],
+            'production_refinement_review_input_changed', 409)
+        frame = next((row for row in document['observation']['frames'] if row['frame_id'] == frame_id), None)
+        require(frame is not None and frame['sha256'] == expected_sha256,
+            'production_refinement_evidence_frame_not_found', 404)
+        return files[frame['file_name']]
+
     @staticmethod
     def _associate_findings(issues, document):
         goals = document.get('shot_objectives')
@@ -245,14 +302,16 @@ class ProductionRefinementDriver:
             source=context['source'], snapshot_sha256=context['snapshot_sha256']))[:48]
 
     @staticmethod
-    def validate_request(context, request):
+    def validate_request(context, request, *, selected=None):
         """Reject deterministically oversized user input before any allowance.
 
         The frozen author accepts 16,000 instruction characters. Preserve user
         text exactly and reserve 4,000 characters for later observed issues and
         limitations. This check does not execute a reviewer or create a child.
         """
-        state = dict(kind=request['kind'], request=request, review=dict(issues=[], limitations=[]))
+        state = dict(kind=request['kind'], request=request,
+                     review=selected or dict(issues=[], limitations=[]))
+        limit = 16000 if selected is not None else MAX_USER_CHANGE_PAYLOAD
         for index in range(len(context['film']['scenes'])):
             try:
                 instruction = ProductionRefinementDriver._instruction(context, state, index)
@@ -260,7 +319,7 @@ class ProductionRefinementDriver:
                 if error.code == 'production_refinement_instruction_too_large':
                     raise ServiceError('production_refinement_user_input_too_large', 422) from None
                 raise
-            require(len(instruction) <= MAX_USER_CHANGE_PAYLOAD,
+            require(len(instruction) <= limit,
                 'production_refinement_user_input_too_large', 422)
 
     @staticmethod
@@ -282,6 +341,9 @@ class ProductionRefinementDriver:
                 or time_range_intersects(issue['start_seconds'], issue['end_seconds'],
                     item['scope']['start_seconds'], item['scope']['end_seconds'],
                     include_end=item['scope']['end_seconds'] == film_end) for item in items)]
+        if 'findings' in request:
+            issues = [dict(id=issue['id'], start_seconds=issue['start_seconds'], end_seconds=issue['end_seconds'])
+                      for issue in issues]
         task = '本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。'
         if 'communication_objective' in scene:
             task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
@@ -317,7 +379,9 @@ class ProductionRefinementDriver:
             timeout_seconds=600, configuration_sha256=context['configuration_sha256'])
 
     def prepare(self, stage, key, context, state):
-        if stage == 'review':
+        if stage in {'review', 'verification'}:
+            if stage == 'verification':
+                context = state['verification_context']
             reviewer = self._reviewer(context)
             document, files = self._bundle(key, context, state)
             deadline = context['review_deadline_at']
@@ -337,7 +401,9 @@ class ProductionRefinementDriver:
         return digest(request), lambda: self.film.start_render(context['owner'], context['project_id'], request, key)
 
     def lookup(self, stage, key, context, state):
-        if stage == 'review':
+        if stage in {'review', 'verification'}:
+            if stage == 'verification':
+                context = state['verification_context']
             reviewer = self._reviewer(context)
             try:
                 job = reviewer.lookup(key)
@@ -349,19 +415,37 @@ class ProductionRefinementDriver:
             active = job['state'] in {'queued', 'starting', 'running', 'cancelling'}
             status = job['state'] if active else 'completed' if job['state'] == 'completed' else 'cancelled' if job['state'] == 'cancelled' else 'failed'
             receipt = dict(id=job['job_id'], state=status, stop_proven=bool(job.get('stop_proven')), error=None, output=None)
+            receipt['stop_proof_sha256'] = digest(job.get('stop_proof')) if receipt['stop_proven'] else None
             if status == 'completed':
-                document, files = self._bundle(key, context, state)
-                result = reviewer.collect(job['job_id'], digest(document), document)
-                control = reviewer.model_frame_receipt(job['job_id'])
-                observed = validate_model_frame_receipt(document, control, files=files)
+                try:
+                    document, files = self._bundle(key, context, state)
+                    result = reviewer.collect(job['job_id'], digest(document), document)
+                    control = reviewer.model_frame_receipt(job['job_id'])
+                    observed = validate_model_frame_receipt(document, control, files=files)
+                except ServiceError as error:
+                    if (stage == 'verification' and receipt['stop_proven']
+                            and (error.status < 500 or time.time() >= context['review_deadline_at'])):
+                        receipt.update(state='failed', error=error.code)
+                        return receipt
+                    raise
+                if stage == 'verification':
+                    receipt['output'] = dict(verification=verification_results(state['review']['issues'],
+                        result['issues'], document, context['source'], state['id'],
+                        tolerance=1 / context.get('review_viewport', {}).get('fps', 24)),
+                        summary=result['summary'], limitations=deepcopy(result['limitations']), observation=observed,
+                        model_frame_receipt_sha256=digest(control))
+                    if context.get('verification_scope'):
+                        receipt['output']['coverage'] = verification_coverage(
+                            document, context['verification_scope'], context['source'], state['id'])
+                    return receipt
                 issues = self._associate_findings(deepcopy(result['issues']), document)
+                issues, checks = bind_findings(issues, context, document, state['id'])
                 receipt['output'] = dict(issues=issues, summary=result['summary'],
                     evidence_scope=result['evidence_scope'], limitations=deepcopy(result['limitations']),
                     observation=observed, model_frame_receipt_sha256=digest(control),
-                    audio_reviewed=False, continuous_playback_reviewed=False)
+                    audio_reviewed=False, continuous_playback_reviewed=False, checks=checks)
             elif not active:
                 receipt['error'] = 'production_refinement_review_' + job['state']
-            receipt['stop_proof_sha256'] = digest(job.get('stop_proof')) if job.get('stop_proven') else None
             return receipt
         try:
             operation = (self.film.module_by_request_key(context['owner'], key) if stage == 'module'
@@ -390,7 +474,9 @@ class ProductionRefinementDriver:
         return receipt
 
     def cancel(self, stage, key, context, state):
-        if stage == 'review':
+        if stage in {'review', 'verification'}:
+            if stage == 'verification':
+                context = state['verification_context']
             sampler = getattr(self, 'sampling_client', None)
             if sampler is not None:
                 try:sampler.cancel(context['owner'], self._sampling_id(key, context, state))
@@ -414,3 +500,15 @@ class ProductionRefinementDriver:
                 return
             raise
         (self.film.cancel_module if stage == 'module' else self.film.cancel_render)(context['owner'], operation['id'])
+
+    def stop_verification_sampling(self, key, context, state):
+        sampler = self.sampling_client
+        if sampler is None:
+            return True
+        try:
+            receipt = sampler.cancel(context['owner'], self._sampling_id(key, context, state))
+        except ServiceError as error:
+            if error.status == 404:
+                return True
+            raise
+        return receipt.get('stop_proven') is True

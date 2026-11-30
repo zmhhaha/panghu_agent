@@ -9,6 +9,15 @@ const sequence=()=>({id:'sequence',sources:[source],automatic_finished:true,acti
 const automatic=()=>({id:'default',project_id:'project',sequence_id:'sequence',kind:'automatic',source,
   status:'completed',phase:'finished',review:{summary:'仅核对抽帧',issues:[],limitations:['未连续播放']},
   result:{source,revision_performed:false}});
+const finding={
+  id:'finding:issue-one',problem:'左下角文字进入画面边缘',change_target:'保持文字在安全区内',
+  start_seconds:1.25,end_seconds:2.875,
+  requirement_item:{scope:{kind:'time_range',start_seconds:1.25,end_seconds:2.875},
+    problem:'左下角文字进入画面边缘',expected:'保持文字在安全区内'},
+  evidence:{source,measurement_status:'measured',
+    frames:[{frame_id:'frame-004',time_seconds:1.25,image_url:'/api/refinements/default/frames/frame-004'}],
+    region:{x:5,y:70,width:30,height:12},viewport:{width:160,height:90}},
+};
 
 class Element {
   constructor(tag='div'){this.tagName=tag;this.dataset={};this.children=[];this.listeners=new Map();this.content='';this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.pauses=0;}
@@ -19,7 +28,11 @@ class Element {
   replaceChildren(...rows){this.content='';this.children=rows;}
   setAttribute(name,value){this[name]=value;}
   removeAttribute(name){delete this[name];}
-  pause(){this.pauses++;}
+  set src(value){this.url=value;this.readyState=0;}
+  get src(){return this.url;}
+  load(){this.readyState=0;}
+  pause(){this.paused=true;this.pauses++;}
+  find(predicate){return predicate(this) ? this : this.children.map(row=>row.find(predicate)).find(Boolean);}
   addEventListener(name,fn){this.listeners.set(name,[...(this.listeners.get(name)??[]),fn]);}
   async emit(name){for(const fn of this.listeners.get(name)??[])await fn({target:this,preventDefault(){}});}
 }
@@ -126,5 +139,99 @@ test('disabled or stale projects retain previews while blocking refinement reque
   h.state.data.enabled=true;h.state.context.run.current=false;await h.load();
   h.panel.nodes.acknowledged.checked=true;await h.panel.nodes.acknowledged.emit('change');
   h.panel.nodes.instruction.value='改进';await h.panel.nodes.instruction.emit('input');await h.panel.start('user_requested');
+  assert.equal(posts(h).length,0);
+});
+
+test('a measured finding opens the exact frame, persists separately from manual text and requires explicit submit',async()=>{
+  const h=harness(),{player,highlight,history,rows,requirements,acknowledged}=h.panel.nodes;
+  h.state.data.operations[0].review.issues=[finding];
+  h.state.data.operations[0].review.checks=[{check:'subtitle_clipping',status:'unavailable'}];
+  highlight.style={};
+  Object.assign(player,{currentTime:0,duration:4,videoWidth:160,videoHeight:90,clientWidth:320,clientHeight:240});
+  await h.load();
+  assert.match(history.textContent,/字幕裁切 · 无法检测/);
+  const thumbnail=history.find(row=>row.className==='refinement-frame-button');
+  assert.equal(thumbnail.children[0].src,'/api/v1/refinements/default/frames/frame-004');
+  await thumbnail.emit('click');
+  assert.equal(player.preload,'metadata');
+  player.readyState=1;
+  await player.emit('loadedmetadata');
+  assert.equal(player.currentTime,1.25);
+  assert.equal(highlight.hidden,false);
+  assert.equal(highlight.style.left,'10px');
+  assert.equal(highlight.style.top,'170px');
+  player.currentTime=2;
+  await player.emit('timeupdate');
+  assert.equal(highlight.hidden,true);
+
+  const manualProblem=rows.find(row=>row.tagName==='textarea');
+  manualProblem.value='已有手填写法';
+  await manualProblem.emit('input');
+  await history.find(row=>row.content==='加入修改要求').emit('click');
+  assert.equal(requirements.open,true);
+  assert.match(rows.textContent,/左下角文字/);
+  assert.equal(posts(h).length,0);
+  await h.panel.start('requirements');
+  assert.equal(posts(h).length,0);
+  acknowledged.checked=true;
+  await acknowledged.emit('change');
+  h.state.transport=(path,options)=>{
+    if(options.method!=='POST')return structuredClone(h.state.data);
+    const row={...automatic(),id:'submitted',kind:'requirements',request_id:options.body.request_id,status:'running',result:null};
+    h.state.data.operations.unshift(row);
+    return row;
+  };
+  await h.panel.start('requirements');
+  assert.deepEqual(posts(h)[0].options.body,{source,kind:'requirements',request_id:'film-refinement:test',
+    findings:{review_operation_id:'default',issue_ids:[finding.id]}});
+  assert.equal(rows.find(row=>row.tagName==='textarea').value,'已有手填写法');
+});
+
+test('unbound evidence stays inert and the A/B toggle preserves the reviewed time across media metadata',async()=>{
+  const h=harness(),{history,player,compareBefore,compareAfter,compareBar}=h.panel.nodes;
+  const revised={...source,version_id:'revised',sha256:'b'.repeat(64)};
+  h.state.data.operations.unshift({...automatic(),id:'revision',kind:'requirements',result:{source:revised,revision_performed:true}});
+  h.state.data.operations[0].review.issues=[{...finding,evidence:{...finding.evidence,source:revised}}];
+  h.state.data.sequences[0].sources.push(revised);
+  await h.load();
+  assert.equal(history.find(row=>row.tagName==='img'),undefined);
+  assert.equal(history.find(row=>row.content==='加入修改要求'),undefined);
+  Object.assign(player,{currentTime:1.875,readyState:1,duration:4});
+  await history.find(row=>row.content==='对比修改前后').emit('click');
+  assert.equal(compareBar.hidden,false);
+  assert.equal(compareBefore['aria-pressed'],'true');
+  await compareAfter.emit('click');
+  assert.equal(player.src,'/api/v1/renders/revised/video');
+  player.currentTime=0;player.readyState=1;
+  await player.emit('loadedmetadata');
+  assert.equal(player.currentTime,1.875);
+  assert.equal(compareAfter['aria-pressed'],'true');
+  assert.equal(posts(h).length,0);
+});
+
+test('post-render evidence seeks only into its exact revised version and opens same-time comparison',async()=>{
+  const h=harness(),{history,player,compareBefore,compareAfter}=h.panel.nodes;
+  const revised={...source,version_id:'revised',sha256:'b'.repeat(64)};
+  h.state.data.sequences[0].sources.push(revised);
+  const revision={...automatic(),id:'revision',kind:'requirements'};
+  revision.review.issues=[finding];
+  revision.result={source:revised,revision_performed:true,verification:[
+    {issue_id:finding.id,status:'resolved_in_sample',source:revised,detail:'复核样本中位于安全区',
+      frames:[{frame_id:'post-frame-003',time_seconds:1.75,image_url:'/api/v1/refinements/revision/frames/post-frame-003'}]},
+  ]};
+  h.state.data.operations.unshift(revision);
+  await h.load();
+  assert.match(history.textContent,/复核抽帧中已解决/);
+  const thumbnail=history.find(row=>row.className==='refinement-frame-button'&&row.textContent.includes('复核证据帧'));
+  await thumbnail.emit('click');
+  assert.equal(compareAfter['aria-pressed'],'true');
+  assert.equal(player.src,'/api/v1/renders/revised/video');
+  player.readyState=1;
+  await player.emit('loadedmetadata');
+  assert.equal(player.currentTime,1.75);
+  await compareBefore.emit('click');
+  player.currentTime=0;player.readyState=1;
+  await player.emit('loadedmetadata');
+  assert.equal(player.currentTime,1.75);
   assert.equal(posts(h).length,0);
 });

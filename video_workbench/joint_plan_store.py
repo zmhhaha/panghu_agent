@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections import OrderedDict
 from copy import deepcopy
+from threading import Lock
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
@@ -20,6 +22,7 @@ from .explanation_store import scene_visual_binding, visual_generation_descripti
 from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
+from .spatial_rendering_route import planning_admission
 
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -32,6 +35,8 @@ MAX_TOTAL_JSON_BYTES = 128 * 1024 * 1024
 # These limits measure stored JSON, not SQLite/WAL disk usage.
 OUTPUT_RESERVE_BYTES = 1024 * 1024 + 16384
 SKILL_OUTPUT_RESERVE_BYTES = OUTPUT_RESERVE_BYTES + 2 * 1024 * 1024
+RENDERING_CAPABILITIES_CACHE_SECONDS = 15
+RENDERING_CAPABILITIES_CACHE_SIZE = 64
 
 
 def _require(value, code='invalid_joint_plan_request', status=422):
@@ -53,6 +58,9 @@ class JointPlanStore:
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
         self.rendering_foundation = rendering_foundation
+        self.rendering_capabilities = None
+        self._rendering_capabilities_cache = OrderedDict()
+        self._rendering_capabilities_lock = Lock()
         self.allowed_engines = (['html-svg'] if runtime_capabilities is None else
                                 validate_runtime_capabilities(runtime_capabilities)['allowed_engines'])
         with store.transaction() as db:
@@ -145,7 +153,46 @@ class JointPlanStore:
                     else version['input_binding_sha256'])
         return expected != binding
 
+    def _rendering_capabilities(self, owner, project_id, *, cached=False):
+        if self.rendering_capabilities is None:
+            return None
+        self.store.project(owner, project_id)
+        if not cached:
+            return self.rendering_capabilities(owner, project_id)
+        key = (owner, project_id)
+        with self._rendering_capabilities_lock:
+            entry = self._rendering_capabilities_cache.pop(key, None)
+            if entry is not None and time.monotonic() < entry[0]:
+                self._rendering_capabilities_cache[key] = entry
+                return deepcopy(entry[1])
+        capabilities = self.rendering_capabilities(owner, project_id)
+        with self._rendering_capabilities_lock:
+            expires = time.monotonic() + RENDERING_CAPABILITIES_CACHE_SECONDS
+            self._rendering_capabilities_cache[key] = (expires, deepcopy(capabilities))
+            self._rendering_capabilities_cache.move_to_end(key)
+            if len(self._rendering_capabilities_cache) > RENDERING_CAPABILITIES_CACHE_SIZE:
+                self._rendering_capabilities_cache.popitem(last=False)
+        return capabilities
+
+    @staticmethod
+    def _rendering_admission(version, capabilities):
+        intent = version['result'].get('rendering_intent')
+        if intent is not None and capabilities is not None:
+            resources = version.get('resource_plan')
+            return planning_admission(intent, capabilities,
+                has_resources=resources is not None and (type(resources) is not dict or resources.get('nodes') != []))
+        return None
+
+    def _version_status(self, version, binding, head, capabilities):
+        version['stale'] = self._stale(version, binding, head)
+        admission = self._rendering_admission(version, capabilities)
+        if admission is not None:
+            version['rendering_admission'] = admission
+        version['adoptable'] = (not version['stale'] and (admission is None or admission['compatible'])
+            and version.get('resource_planning', {}).get('status', 'completed') == 'completed')
+
     def project(self, owner, project_id):
+        capabilities = self._rendering_capabilities(owner, project_id, cached=True)
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
             binding, head = self._binding(project), self._head(db, owner, project_id)
@@ -153,31 +200,37 @@ class JointPlanStore:
                 'SELECT document FROM joint_plan_versions WHERE owner=? AND project_id=? ORDER BY rowid',
                 (owner, project_id))]
             for version in versions:
-                version['stale'] = self._stale(version, binding, head)
-                version['adoptable'] = not version['stale'] and version.get('resource_planning', {}).get('status', 'completed') == 'completed'
+                self._version_status(version, binding, head, capabilities)
             latest = db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? '
                                 'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
             latest_op = json.loads(latest['document']) if latest else None
             adopted = next((v for v in versions if v['id'] == head['version_id']), None)
-            return dict(operation=self._public(latest_op) if latest_op else None,
+            result = dict(operation=self._public(latest_op) if latest_op else None,
                 brief=latest_op['document']['brief'] if latest_op else None,
-                instruction=latest_op['document'].get('instruction', '') if latest_op else '',
+                instruction=(latest_op.get('user_instruction', latest_op['document'].get('instruction', ''))
+                             if latest_op else ''),
                 preserve_script=latest_op['document']['preserve_script'] if latest_op else False,
                 head_version_id=head['version_id'], head_stale=bool(head['version_id'] and
                     (adopted is None or adopted['stale'])), versions=versions)
+            if capabilities is not None:
+                result['rendering_capabilities'] = capabilities
+            return result
 
     def version(self, owner, version_id):
+        with self.store.transaction() as db:
+            project_id = self._version(db, owner, version_id)['project_id']
+        capabilities = self._rendering_capabilities(owner, project_id, cached=True)
         with self.store.transaction() as db:
             version = self._version(db, owner, version_id)
             project = self.store._project(db, owner, version['project_id'])
             head = self._head(db, owner, project['id'])
-            version['stale'] = self._stale(version, self._binding(project), head)
-            version['adoptable'] = not version['stale'] and version.get('resource_planning', {}).get('status', 'completed') == 'completed'
+            self._version_status(version, self._binding(project), head, capabilities)
             return version
 
     def start(self, owner, project_id, request, idem, *, timeout=600):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
-                 and set(request) <= {'expected_revision', 'brief', 'instruction', 'preserve_script', 'library_release_id', 'use_wikiskill'}
+                 and set(request) <= {'expected_revision', 'brief', 'instruction', 'preserve_script',
+                     'library_release_id', 'use_wikiskill', 'rendering_engine'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1)
         use_wikiskill = request.get('use_wikiskill', True)
         _require(type(use_wikiskill) is bool, 'production_skill_loading_policy_invalid')
@@ -191,18 +244,34 @@ class JointPlanStore:
         _require(type(idem) is str and 1 <= len(idem) <= 128 and all(33 <= ord(c) <= 126 for c in idem))
         _require(type(timeout) in (int, float) and 1 <= timeout <= 600)
         fingerprint = digest(dict(project_id=project_id, request=request, timeout=timeout))
+        with self.store.transaction() as db:
+            replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
+                                (owner, idem)).fetchone()
+            if replay is None:
+                self.store._revision(self.store._project(db, owner, project_id), request['expected_revision'])
+        if replay is not None:
+            _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
+            return self._public(json.loads(replay['document']))
+        capabilities = self._rendering_capabilities(owner, project_id)
+        engines = list(self.allowed_engines if capabilities is None else capabilities['available_engines'])
+        _require(bool(engines), 'spatial_rendering_route_unavailable', 503)
+        if 'rendering_engine' in request:
+            _require(request['rendering_engine'] in engines, 'spatial_rendering_engine_unavailable', 409)
+            engines = [request['rendering_engine']]
+        instruction = request.get('instruction', '')
+        if capabilities is not None and type(instruction) is str:
+            lines = [f"{row['engine']} ({row['route']}, {'/'.join(row['audio_modes'])}): {', '.join(row['features'])}"
+                     for row in capabilities['routes'] if row['engine'] in engines]
+            note = ('Admitted renderer choices. Use only listed features for each route. '
+                    'A scene-space choice requires fixed-view layered or geometric Canvas and no external resources.\n'
+                    + '\n'.join(lines))
+            joined = '\n\n'.join(filter(None, (instruction, note)))
+            if len(joined) <= 2000:
+                instruction = joined
         library_binding = None
         if callable(getattr(self.skill_adapter, 'pin', None)):
             # The creative batch starts here. A request replay never refreshes
             # active; the adapter also survives a crash before this row commits.
-            with self.store.transaction() as db:
-                replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
-                                    (owner, idem)).fetchone()
-                if replay is None:
-                    self.store._revision(self.store._project(db, owner, project_id), request['expected_revision'])
-            if replay:
-                _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
-                return self._public(json.loads(replay['document']))
             library_binding = self.skill_adapter.pin(owner,
                 'video-joint-plan-request:' + digest(dict(owner=owner, project_id=project_id, idem=idem)),
                 request.get('library_release_id'), use_wikiskill=use_wikiskill)
@@ -231,9 +300,9 @@ class JointPlanStore:
             _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
             document = dict(schema_version='video-joint-plan-input.v1', **self._content(project),
-                            brief=request['brief'], instruction=request.get('instruction', ''),
+                            brief=request['brief'], instruction=instruction,
                             preserve_script=request.get('preserve_script', False), method_delivery=None,
-                            allowed_engines=list(self.allowed_engines), require_communication_objectives=True)
+                            allowed_engines=engines, require_communication_objectives=True)
             if self.rendering_foundation:
                 from agent_service.spatial_rendering_contract import foundation_guidance
                 document['rendering_foundation'] = foundation_guidance()
@@ -245,6 +314,9 @@ class JointPlanStore:
                 method_prepared=False,
                 cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
                 deadline_at=now + timeout, created_at=now, version_id=None)
+            if capabilities is not None:
+                op['user_instruction'] = request.get('instruction', '')
+                op['rendering_capabilities'] = capabilities
             if library_binding is not None:
                 op['library_binding'] = library_binding
                 op['output_reserve_bytes'] = SKILL_OUTPUT_RESERVE_BYTES
@@ -529,6 +601,10 @@ class JointPlanStore:
                     version['library_binding'] = op['library_binding']
                 if delivered is not None:
                     version['skill_tool_evidence'] = delivered['evidence']
+                admission = self._rendering_admission(version, op.get('rendering_capabilities'))
+                if resource_planning and admission is not None and not admission['compatible']:
+                    resource_planning = False
+                    version['resource_planning'] = dict(status='blocked', error=admission['error'])
                 _require(_size(version) <= op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) - 8192,
                     'joint_plan_candidate_too_large', 413)
                 op.update(status='running' if resource_planning else 'completed', error=None, version_id=version['id'])
@@ -588,6 +664,7 @@ class JointPlanStore:
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1
                  and (request['expected_head_version_id'] is None or
                       type(request['expected_head_version_id']) is str))
+        capabilities = self._rendering_capabilities(owner, project_id)
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
@@ -596,6 +673,11 @@ class JointPlanStore:
             head = self._head(db, owner, project_id)
             _require(head['version_id'] == request['expected_head_version_id'], 'joint_plan_head_conflict', 409)
             _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+            admission = self._rendering_admission(version, capabilities)
+            if version['id'] != head['version_id'] and admission is not None and not admission['compatible']:
+                error = ServiceError(admission['error'], 409)
+                error.details = {key: admission[key] for key in ('missing_features', 'compatible_engines')}
+                raise error
             _require(version.get('resource_planning', {}).get('status', 'completed') == 'completed',
                 'joint_plan_resources_not_ready', 409)
             self._require_idle(db, project_id)

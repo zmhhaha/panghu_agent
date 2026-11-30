@@ -324,6 +324,7 @@ class JointPlanRequest(ExplanationRequest):
     preserve_script: bool = Field(default=False, strict=True)
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
+    rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
 
 
 class JointPlanResourceRecovery(Revision):
@@ -863,6 +864,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         scene_space_adapter,owned_scene_space_client=configured_scene_space_production(store,
             library_adapter=skill_adapter,fallback_agent_client=owned_production_client or (
                 gateway.client if isinstance(gateway,VideoAgentGateway) else None))
+    if rendering_foundation_enabled:
+        from .spatial_rendering_route import planning_capabilities
+        joint_plan_store.rendering_capabilities = lambda owner, project_id: planning_capabilities(
+            owner, project_id, film_creation, scene_space_adapter)
     production_sequence_store = _production_sequence_ledger(store)
     from .production_workspace import ProductionWorkspace
     production_workspace = ProductionWorkspace.configured(store, production_sequence_store,
@@ -1043,7 +1048,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             code, status, headers = exc.detail['code'], exc.status_code, exc.headers
         else:
             return await http_exception_handler(request, exc)
-        return JSONResponse({'detail': {'code': code, 'message': MESSAGES.get(code, code)}},
+        detail = {'code': code, 'message': MESSAGES.get(code, code)}
+        if isinstance(exc, ServiceError) and code in {'spatial_rendering_engine_unavailable',
+                'spatial_rendering_required_features_unavailable', 'spatial_rendering_optional_downgrade_forbidden'}:
+            detail.update(getattr(exc, 'details', {}))
+        return JSONResponse({'detail': detail},
                             status_code=status, headers=headers)
 
     @app.exception_handler(RequestValidationError)

@@ -17,6 +17,10 @@ export const productionRunUnresolved = run => Boolean(run?.id && (!TERMINAL.has(
 const pathFor = id => `/api/v1/projects/${encodeURIComponent(id)}/production-runs`;
 const positive = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
 const seconds = value => Math.round(value * 1000) / 1000;
+const renderingAdmissionPending = value => Boolean(value.project?.joint_plan?.rendering_intent
+  && value.renderingAdmission === null);
+const audioModes = value => value.renderingAdmission?.audio_modes
+  ?? (value.settings?.scene_space_production===true ? ['narration','silent'] : ['narration']);
 
 export function productionResourceProgress(run) {
   const nodes = Array.isArray(run?.resources?.nodes)
@@ -76,6 +80,9 @@ export function productionRunErrorLabel(code) {
     production_run_film_too_long: '实际录音与留白超过当前 5 分钟制作上限，已保留录音，请缩短内容后再制作。',
     production_run_film_configuration_changed: '制作服务版本已变化，已暂停后续制作。已有结果保留，请重新核对。',
     film_creation_configuration_changed: '制作服务版本已变化，已暂停后续制作。已有结果保留，请重新核对。',
+    spatial_rendering_engine_unavailable: '已采用方案的渲染引擎当前不可用，请返回整片方案重新规划。',
+    spatial_rendering_required_features_unavailable: '渲染引擎缺少已采用方案要求的能力，请返回整片方案查看。',
+    spatial_rendering_route_unavailable: '当前暂无可用的渲染路径，请重新读取整片方案。',
     production_run_film_unavailable: '整片制作依赖暂未就绪，请稍后再试。',
     production_runs_disabled: '整片草稿制作暂未启用，已有草稿仍可查看。',
     production_skill_new_plan_required: '请先重新统筹并采用整片方案，以固定本次制作的技能版本。已有作品保留。',
@@ -109,8 +116,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const $ = id => document.getElementById(id);
   const lists = new Map(), selected = new Map(), sequences = new Map(), errors = new Map();
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
+  const audioChoices = new Map();
   let sequence = 0, mediaKey = null;
   const context = () => getContext();
+  const audioMode = value => {
+    if (renderingAdmissionPending(value)) return undefined;
+    const modes = audioModes(value), choice = audioChoices.get(value.project?.id);
+    return modes.includes(choice) ? choice : modes.includes('narration') ? 'narration' : modes[0];
+  };
   const same = value => context().project?.id === value.project?.id && context().epoch === value.epoch;
   const rowsFor = id => lists.get(id) ?? [];
   const ordered = rows => [...rows].sort((a,b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
@@ -140,27 +153,39 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-runs-panel').hidden = !project || (!value.enabled && !rows.length && !waiting);
     if (!project) { clearMedia(); return; }
     const running = rows.some(productionRunUnresolved), adopted = Boolean(project.joint_plan?.version_id && project.scenes?.length);
-    const audioChoice=value.settings?.scene_space_production===true;
-    const silent=audioChoice && $('production-run-audio-mode').value==='silent';
-    const narrationUnavailable=audioChoice && !silent && value.settings?.speech_configured===false;
+    const audioSelect=$('production-run-audio-mode');
+    const checkingRendering = renderingAdmissionPending(value);
+    const modes = checkingRendering ? [] : audioModes(value);
+    const incompatible=value.renderingAdmission?.compatible===false;
+    const audioChoice=modes.includes('silent');
+    const mode = audioMode(value);
+    audioSelect.value = mode ?? '';
+    const silent = mode === 'silent';
+    const narrationUnavailable=(audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
     $('production-run-audio-choice').hidden=!audioChoice;
-    $('production-run-audio-mode').disabled=running || busy.has(id);
+    audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
     $('start-production-run').disabled = !value.enabled || loaded.get(id) !== project.revision || !adopted
-      || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable;
+      || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
+      || incompatible || checkingRendering;
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
       : !adopted ? '先在上方审阅并采用整片方案，再一键制作有声草稿。'
+      : checkingRendering ? '待确认已采用方案的渲染能力，请重新读取状态。'
+      : incompatible ? '当前渲染能力无法执行已采用方案。请返回整片方案查看缺少的能力并重新规划。'
       : value.unsaved ? '请先保存或重新载入未保存的项目修改。草稿输入会保留。'
       : running ? '本次制作使用已确认方案和统一音色。可查看进度或申请取消。'
       : value.projectBusy ? '项目中还有其他任务，请等待结束后再制作整片草稿。'
       : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
     if(silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
-      $('production-run-note').textContent='先规划并绘制完整场景，再核对预演，复用场景完成镜头漫游。无需逐镜确认。';
+      $('production-run-note').textContent=value.renderingAdmission
+        ? '使用已采用的整片方案制作无旁白草稿，完成后可播放审阅。'
+        : '先规划并绘制完整场景，再核对预演，复用场景完成镜头漫游。无需逐镜确认。';
     }
-    if(narrationUnavailable && value.enabled && !running && !waiting){
-      $('production-run-note').textContent='旁白服务尚未就绪，可选择「无旁白，安静看景」制作场景漫游。';
+    if(narrationUnavailable && value.enabled && !running && !waiting && !incompatible){
+      $('production-run-note').textContent=audioChoice
+        ? '旁白服务尚未就绪，可选择无旁白制作。' : '旁白服务尚未就绪，请稍后再制作有声草稿。';
     }
     if (value.enabled && positive(value.settings?.production_run_max_seconds)) {
       $('production-run-note').textContent += ` 当前单次最多 ${value.settings.production_run_max_seconds} 秒。`;
@@ -290,11 +315,16 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   async function start() {
     const value = context(), project = value.project, id = project?.id;
     if (!value.enabled || !project || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
-    if(value.settings?.scene_space_production===true && value.settings?.speech_configured===false
-      && $('production-run-audio-mode').value!=='silent') { onError(new Error('旁白服务尚未就绪，请选择无旁白制作。'));return; }
+    if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
+    const modes=audioModes(value);
+    const silent = audioMode(value) === 'silent';
+    if ((modes.includes('silent')||value.renderingAdmission) && value.settings?.speech_configured===false && !silent) {
+      onError(new Error(modes.includes('silent') ? '旁白服务尚未就绪，请选择无旁白制作。' : '旁白服务尚未就绪，请稍后再试。'));
+      return;
+    }
     let intent;
     try { intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
-      audioMode:value.settings?.scene_space_production===true && $('production-run-audio-mode').value==='silent'?'silent':undefined }); }
+      audioMode:silent?'silent':undefined }); }
     catch (error) { onError(error); return; }
     const key = makeRequestKey();
     sequences.set(id, ++sequence);
@@ -306,7 +336,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       lists.set(id, [...rowsFor(id).filter(row => row.id !== run.id), run]);
       unresolvedStarts.delete(id); selected.set(id, run.id);
       if (same(value)) onSuccess(intent.body.audio_mode==='silent'
-        ? '无旁白草稿制作已开始。将自动规划场景、核对预演并完成漫游，完成后请看整片。'
+        ? '无旁白草稿制作已开始，完成后请观看整片。'
         : '整片草稿制作已开始。将自动完成配音、动画与合成，完成后请看整片。');
     } catch (error) {
       if (Number.isInteger(error?.status) && error.status < 500) unresolvedStarts.delete(id);
@@ -335,7 +365,13 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   }
 
   $('start-production-run').addEventListener('click', start);
-  $('production-run-audio-mode').addEventListener('change',notify);
+  $('production-run-audio-mode').addEventListener('change', event => {
+    const value = context(), id = value.project?.id;
+    if (id && !renderingAdmissionPending(value) && audioModes(value).includes(event.target.value)) {
+      audioChoices.set(id, event.target.value);
+    }
+    notify();
+  });
   $('cancel-production-run').addEventListener('click', cancel);
   $('reload-production-runs').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   $('production-run-select').addEventListener('change', event => {

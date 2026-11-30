@@ -49,6 +49,10 @@
               <div class="explanation-brief-grid"><label>讲给谁听 <span class="optional">选填</span><input id="joint-plan-audience" maxlength="300" placeholder="例如：第一次接触这个概念的观众"></label><label>讲述方式<select id="joint-plan-tone"><option value="conversational">自然口语 · 便于理解</option><option value="precise">严谨说明 · 清楚准确</option><option value="storytelling">循序讲述 · 用过程解释</option></select></label></div>
               <label>希望观众理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如：理解这个过程为什么有效，以及关键步骤之间的关系。"></textarea></label>
               <label>制作要求 <span class="optional">选填</span><textarea id="joint-plan-instruction" rows="3" maxlength="2000" placeholder="例如：用一个贯穿的例子，不堆砌术语，让画面跟随讲解逐步展开。"></textarea></label>
+              <div class="joint-plan-rendering-options" id="joint-plan-rendering-options" hidden>
+                <label>渲染引擎<select id="joint-plan-rendering-engine"></select></label>
+                <p class="field-note" id="joint-plan-rendering-note"></p>
+              </div>
               <label class="checkbox-label joint-plan-preserve"><input id="joint-plan-preserve-script" type="checkbox">保留原稿措辞，只安排段落与画面</label><p class="field-note">未勾选时，可在保留事实和原意的基础上，把原稿整理成更适合讲述的旁白。原始总文稿始终保留。</p>
               <details id="joint-plan-library-options"><summary>高级：动效 WikiSkill</summary><label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载动效 WikiSkill</label><label>本次统筹使用<select id="joint-plan-library-release"><option value="">当前正式版（默认）</option></select></label><p class="field-note" id="joint-plan-library-note">从统筹到画面制作、打磨固定本次选择。关闭知识仍提供平台工具和 HyperFrames 运行规范。</p></details>
               <div class="explanation-actions"><p class="field-note" id="joint-plan-form-note"></p><button class="text-button" id="reload-joint-plan" type="button">重新读取方案</button><button class="button primary" id="generate-joint-plan" type="submit" disabled>生成整片方案</button></div>
@@ -57,6 +61,7 @@
             <div class="operation-banner" id="joint-plan-status" role="status" hidden><span class="status-dot"></span><span id="joint-plan-status-text"></span><button class="text-button" id="cancel-joint-plan" type="button" hidden>申请取消</button></div>
             <div class="explanation-version-row"><label>审阅整片方案<select id="joint-plan-version" disabled><option>尚无整片方案</option></select></label><button class="text-button" id="joint-plan-new-candidate" type="button" hidden>查看最新候选 →</button></div>
             <p class="field-note" id="joint-plan-empty">方案完成后，可查看整体目标、视觉方向、旁白和各段落的画面展开。全片统一使用项目音色。</p>
+            <div id="joint-plan-rendering-admission" class="joint-plan-rendering-review" aria-live="polite" hidden></div>
             <div id="joint-plan-review" class="explanation-review" aria-live="polite"></div>
             <div class="explanation-adoption" id="joint-plan-adoption" hidden><p id="joint-plan-adoption-note" class="field-note"></p><label class="checkbox-label"><input id="confirm-joint-plan-adoption" type="checkbox">我已审阅完整方案，确认采用全部段落</label><button class="button primary" id="adopt-joint-plan" type="button" disabled>采用整份方案</button></div>
           </div>

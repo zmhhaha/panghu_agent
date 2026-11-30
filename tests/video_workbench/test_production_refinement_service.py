@@ -8,6 +8,7 @@ import pytest
 from agent_service.contracts import ServiceError, digest
 from video_workbench.production_refinement_service import ProductionRefinementService
 from video_workbench.production_refinement_driver import ProductionRefinementDriver
+from video_workbench.production_review_findings import bind_findings, verification_coverage, verification_results
 from video_workbench.production_sequence_store import ProductionSequenceStore
 
 
@@ -25,17 +26,27 @@ class Driver:
         self.unknown_once, self.fail_once = False, None
         self.preparation_failure = None
         self.next_output_source = None
+        self.verification_reports = True
+        self.sampling_stopped = True
 
     def authorize(self, owner, project):
         if (owner, project) != (OWNER, PROJECT):
             raise ServiceError('not_found', 404)
 
-    def freeze(self, owner, project, source):
+    def freeze(self, owner, project, source, *, selected_findings=False):
         return dict(owner=owner, project_id=project, source=deepcopy(source),
             module_version_ids=['m0', 'm1', 'm2'],
-            film=dict(scenes=[dict(start_seconds=i * 3, end_seconds=(i + 1) * 3) for i in range(3)]))
+            film=dict(scenes=[dict(scene_id='s' + str(i), start_seconds=i * 3, end_seconds=(i + 1) * 3)
+                              for i in range(3)]))
 
     validate_request = staticmethod(ProductionRefinementDriver.validate_request)
+    verification_findings = staticmethod(ProductionRefinementDriver.verification_findings)
+
+    def verification_context(self, context, output, findings, scope=None):
+        return dict(context, source=output['source'], verification_findings=findings, verification_scope=scope)
+
+    def stop_verification_sampling(self, key, context, state):
+        return self.sampling_stopped
 
     def prepare(self, stage, key, context, state):
         if self.preparation_failure:
@@ -45,10 +56,26 @@ class Driver:
             preceding=state['module_version_ids'][:index] if index is not None else state['module_version_ids']))
         def submit():
             self.calls.append((stage, key, deepcopy(state['module_version_ids'])))
-            output = (dict(issues=deepcopy(self.issues), summary='Synthetic review.',
-                limitations=['Sampled frames only; no audio.'], evidence_scope='sampled_frames') if stage == 'review'
-                else dict(version_id='revised-' + str(index)) if stage == 'module'
-                else dict(source=self.next_output_source or dict(SOURCE, version_id='render-' + state['id'], sha256='b' * 64)))
+            if stage == 'review':
+                output = dict(issues=deepcopy(self.issues), summary='Synthetic review.',
+                    limitations=['Sampled frames only; no audio.'], evidence_scope='sampled_frames')
+            elif stage == 'module':
+                output = dict(version_id='revised-' + str(index))
+            elif stage == 'verification':
+                frames = [dict(frame_id=identity, time_seconds=seconds, sha256='d' * 64)
+                          for identity, seconds in [('frame-adjacent', 2.5), ('frame-after', 3.5)]]
+                original = state['review']['issues']
+                reports = [dict(issue_id='resolved-' + issue['id'], problem='Visible separation.',
+                                frame_ids=['frame-after']) for issue in original] if self.verification_reports else []
+                verification = state['verification_context']
+                document = dict(observation=dict(frames=frames))
+                output = dict(verification=verification_results(original, reports, document,
+                    verification['source'], state['id']), summary='Transition sample available.',
+                    limitations=['No continuity-suffix sample.'],
+                    coverage=verification_coverage(document, verification['verification_scope'],
+                                                   verification['source'], state['id']))
+            else:
+                output = dict(source=self.next_output_source or dict(SOURCE, version_id='render-' + state['id'], sha256='b' * 64))
             self.children[key] = dict(id=key, state='completed', stop_proven=True, output=output, error=None)
             if self.fail_once == stage:
                 self.fail_once = None
@@ -117,6 +144,143 @@ def test_no_issues_is_not_permission_to_invent_changes_or_acceptance(work):
     assert result['result']['revision_performed'] is False
     assert result['review']['limitations'] == ['Sampled frames only; no audio.']
     assert result['aesthetic_status'] == 'not_accepted'
+
+
+@pytest.fixture
+def reviewed(work):
+    service, _, driver, _ = work
+    frame = dict(frame_id='frame-1', time_seconds=3.5, sha256='c' * 64)
+    raw = dict(ISSUE, issue_id='subtitle-safe-area-1', kind='composition',
+               severity='major', frame_ids=[frame['frame_id']])
+    driver.issues, checks = bind_findings([raw],
+        dict(source=SOURCE, film=dict(total_seconds=9), subtitles=False),
+        dict(observation=dict(frames=[frame])), 'archive-1')
+    assert [row['status'] for row in checks] == ['unavailable', 'findings']
+    reference = finish(service, start(service))
+    finding = reference['review']['issues'][0]
+    selection = dict(review_operation_id=reference['id'], issue_ids=[finding['id']])
+    driver.calls.clear()
+    return reference, finding, selection
+
+
+def test_selected_findings_reuse_original_evidence_and_bound_existing_requirements(work, reviewed):
+    service, _, driver, _ = work
+    reference, finding, selection = reviewed
+    assert finding['evidence']['source'] == SOURCE
+    assert finding['evidence']['frames'][0]['time_seconds'] == 3.5
+    assert 'region' not in finding['evidence']
+    with pytest.raises(ServiceError, match='production_refinement_findings_source_changed'):
+        start(service, 'requirements', 'wrong-source', source=reference['result']['source'], findings=selection)
+    with pytest.raises(ServiceError, match='production_refinement_finding_not_found'):
+        start(service, 'requirements', 'unknown-finding', findings=dict(selection, issue_ids=['missing']))
+    with pytest.raises(ServiceError, match='production_refinement_findings_budget_insufficient'):
+        start(service, 'requirements', 'small-budget', findings=selection,
+              budget=dict(max_agent_tasks=1, max_renders=1))
+    operation = start(service, 'requirements', 'selected-findings', findings=selection)
+    assert operation['impact'] == dict(direct_scene_ids=['s1'], continuity_scene_ids=['s2'])
+    assert operation['budget'] == dict(max_agent_tasks=3, max_renders=1)
+    assert start(service, 'requirements', 'selected-findings', findings=selection)['id'] == operation['id']
+    result = finish(service, operation)
+    assert [stage for stage, _, _ in driver.calls] == ['module', 'module', 'render', 'verification']
+    assert result['result']['post_revision_agent_review_performed'] is True
+    assert result['result']['verification'][0]['issue_id'] == finding['id']
+    assert result['result']['verification'][0]['status'] == 'resolved_in_sample'
+    assert result['result']['verification'][0]['source'] == result['result']['source']
+    assert result['result']['verification'][0]['frames'][0]['time_seconds'] == 3.5
+    coverage = result['result']['verification_coverage']
+    assert coverage['source'] == result['result']['source']
+    assert [(scene['scene_id'], scene['role'], len(scene['frames'])) for scene in coverage['scenes']] == [
+        ('s0', 'adjacent', 1), ('s1', 'direct', 1), ('s2', 'continuity', 0)]
+    assert [(cut['before_frame_id'], cut['after_frame_id']) for cut in coverage['transitions']] == [
+        ('frame-adjacent', 'frame-after'), ('frame-after', None)]
+    assert coverage['limitations'] == ['No continuity-suffix sample.']
+
+
+@pytest.mark.parametrize('failure, status', [('verification', 'unavailable'), (None, 'inconclusive')])
+def test_selected_findings_keep_render_if_recheck_fails_or_omits_issue(work, reviewed, failure, status):
+    service, sequences, driver, _ = work
+    driver.fail_once = failure
+    driver.verification_reports = False
+    result = finish(service, start(service, 'requirements', 'selected-findings', findings=reviewed[2]))
+    assert result['status'] == 'completed'
+    assert result['result']['post_revision_agent_review_performed'] == (failure is None)
+    assert result['result']['verification'][0]['status'] == status
+    revised = result['result']['source']
+    assert revised != SOURCE
+    assert sequences.source_for_run(OWNER, PROJECT, revised['run_id'], revised['version_id'])['source'] == revised
+
+
+def test_cancel_during_verification_waits_for_sampling_stop_and_keeps_render(work, reviewed):
+    service, sequences, driver, _ = work
+    operation = start(service, 'requirements', 'selected-findings', findings=reviewed[2])
+    for _ in range(20):
+        current = service.get(OWNER, operation['id'])
+        if any(child['stage'] == 'render' and child['status'] == 'completed' for child in current['children']):
+            break
+        service.tick()
+    else:
+        pytest.fail('render never completed')
+    original_prepare = driver.prepare
+    def preparing(stage, *args):
+        if stage == 'verification':
+            raise ServiceError('production_refinement_sampling_pending', 503)
+        return original_prepare(stage, *args)
+    driver.prepare = preparing
+    service.tick()
+    service.cancel(OWNER, operation['id'])
+    driver.sampling_stopped = False
+    service.tick()
+    running = service.get(OWNER, operation['id'])
+    assert running['status'] == 'running'
+    assert running['children'][-1]['stop_proven'] is False
+    assert running['result']['verification'][0]['status'] == 'pending'
+    driver.sampling_stopped = True
+    result = finish(service, operation)
+    assert result['status'] == 'cancelled'
+    assert result['result']['verification'][0]['status'] == 'unavailable'
+    assert result['children'][-1]['stop_proven'] is True
+    assert [stage for stage, _, _ in driver.calls] == ['module', 'module', 'render']
+    revised = result['result']['source']
+    assert sequences.source_for_run(OWNER, PROJECT, revised['run_id'], revised['version_id'])['source'] == revised
+
+
+def test_oversized_recheck_is_rejected_before_spending(work):
+    service, sequences, driver, sequence = work
+    frame = dict(frame_id='frame-1', time_seconds=3.5, sha256='c' * 64)
+    raw = dict(ISSUE, issue_id='subtitle-safe-area-1', kind='composition', severity='major',
+               frame_ids=[frame['frame_id']], problem='x' * 4000, change_target='y' * 4000)
+    driver.issues, _ = bind_findings([raw], dict(source=SOURCE, film=dict(total_seconds=9)),
+        dict(observation=dict(frames=[frame])), 'archive-1')
+    reference = finish(service, start(service))
+    findings = dict(review_operation_id=reference['id'], issue_ids=[reference['review']['issues'][0]['id']])
+    driver.calls.clear()
+    with pytest.raises(ServiceError, match='production_refinement_verification_input_too_large'):
+        start(service, 'requirements', 'oversized', findings=findings)
+    assert driver.calls == []
+    assert [row['kind'] for row in sequences.operations(OWNER, PROJECT, sequence)] == ['automatic']
+
+
+def test_selected_recheck_resumes_after_ledger_finish_response_is_lost(work, reviewed):
+    service, sequences, driver, _ = work
+    operation = start(service, 'requirements', 'selected-findings', findings=reviewed[2])
+    original = sequences.finish
+    def lose_response(*args, **kwargs):
+        original(*args, **kwargs)
+        sequences.finish = original
+        raise OSError('The ledger response was lost.')
+    sequences.finish = lose_response
+    for _ in range(20):
+        service.tick()
+        if service.get(OWNER, operation['id'])['error'] == 'production_refinement_reconciliation_interrupted':
+            break
+    else:
+        pytest.fail('the result was never committed to the sequence ledger')
+    service = ProductionRefinementService(service.path, sequences, driver)
+    service.cancel(OWNER, operation['id'])
+    result = finish(service, operation)
+    assert result['status'] == 'completed'
+    assert result['result']['verification'][0]['status'] == 'resolved_in_sample'
+    assert [stage for stage, _, _ in driver.calls] == ['module', 'module', 'render', 'verification']
 
 
 def test_auto_then_two_user_rounds_then_explicit_requirements(work):

@@ -1,10 +1,12 @@
 """Owner-scoped formal-film refinement routes; lab budgets are not involved."""
 from fastapi import Depends
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from agent_service.contracts import ServiceError
 from .production_sequence_store import TERMINAL
+from .visual_sampling import image_mime
 
 
 class RefinementSource(BaseModel):
@@ -12,6 +14,12 @@ class RefinementSource(BaseModel):
     run_id: str = Field(min_length=1, max_length=200)
     version_id: str = Field(min_length=1, max_length=200)
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class SelectedFindings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    review_operation_id: str = Field(min_length=1, max_length=128)
+    issue_ids: list[str] = Field(min_length=1, max_length=12)
 
 
 class RefinementRequest(BaseModel):
@@ -22,6 +30,7 @@ class RefinementRequest(BaseModel):
     instruction: str | None = Field(default=None, min_length=1, max_length=16000)
     items: list[dict] | None = Field(default=None, min_length=1, max_length=64)
     budget: dict | None = None
+    findings: SelectedFindings | None = None
 
 
 def register_refinement_routes(app, *, store, sequences, runs, service, workflow, identity, mutation):
@@ -63,21 +72,33 @@ def register_refinement_routes(app, *, store, sequences, runs, service, workflow
                     operations=operations, sequences=summaries)
 
     @app.get('/api/projects/{project_id}/refinements')
+    @app.get('/api/v1/projects/{project_id}/refinements')
     def project_refinements(project_id: str, owner=Depends(identity)):
         return project_catalogue(owner, project_id)
 
     @app.post('/api/projects/{project_id}/refinements', status_code=202)
+    @app.post('/api/v1/projects/{project_id}/refinements', status_code=202)
     def start_refinement(project_id: str, body: RefinementRequest, owner=Depends(mutation)):
         authorize(owner, project_id)
         return require_service().start(owner, project_id, **body.model_dump(exclude_none=True))
 
     @app.get('/api/refinements/{operation_id}')
+    @app.get('/api/v1/refinements/{operation_id}')
     def read_refinement(operation_id: str, owner=Depends(identity)):
         if service is None:
             raise ServiceError('production_refinement_not_found', 404)
         return service.get(owner, operation_id)
 
+    @app.get('/api/refinements/{operation_id}/frames/{frame_id}')
+    @app.get('/api/v1/refinements/{operation_id}/frames/{frame_id}')
+    def refinement_frame(operation_id: str, frame_id: str, owner=Depends(identity)):
+        if service is None:
+            raise ServiceError('production_refinement_not_found', 404)
+        frame = service.review_frame(owner, operation_id, frame_id)
+        return Response(frame, media_type=image_mime(frame), headers={'Cache-Control': 'private, no-store'})
+
     @app.post('/api/refinements/{operation_id}/cancel')
+    @app.post('/api/v1/refinements/{operation_id}/cancel')
     def cancel_refinement(operation_id: str, owner=Depends(mutation)):
         if service is None:
             raise ServiceError('production_refinement_not_found', 404)

@@ -29,6 +29,81 @@ def preferred_route(intent):
             and value['space_mode'] in {'layered', 'geometric'} and fixed_view else 'hyperframes-film')
 
 
+def scene_features(cap):
+    available = {'scale'}
+    api = cap.get('artwork_api_revision', 0)
+    extensions = cap.get('artwork_extensions', {})
+    if type(api) is int and api >= 2 and type(extensions) is dict and extensions.get('coverage'):
+        available.add('coverage')
+    if type(api) is int and api >= 3 and cap.get('geometry_runtime_sha256'):
+        available.add('form')
+    appearance = cap.get('appearance', {})
+    if (type(appearance) is dict and appearance.get('schema') == 'video.scene-appearance-capability.v1'
+            and appearance.get('surface_runtime_sha256') == cap.get('surface_runtime_sha256')):
+        available.update(set(appearance.get('features', [])) & APPEARANCE_FEATURES)
+    return available
+
+
+def planning_capabilities(owner, project_id, film, scene_space):
+    """Describe the same renderer releases that production preflights."""
+    routes = []
+    if film is not None and film.enabled:
+        try:
+            frozen = film.freeze_configuration(owner, project_id)
+        except ServiceError:
+            frozen = {}
+        if frozen.get('available') is True and frozen.get('renderer_mode') == 'hyperframes-film':
+            caps = film.configuration.get('runtime_capabilities', {})
+            routes.extend(dict(engine=engine, route='hyperframes-film', audio_modes=['silent', 'narration'],
+                features=sorted(film_features(caps, engine)))
+                for engine in caps.get('allowed_engines', ()) if engine in FILM_FEATURES)
+    scene_space_enabled = scene_space is not None and scene_space.enabled
+    if scene_space_enabled:
+        try:
+            frozen = scene_space.freeze_configuration(owner, project_id, freeze_evaluation=False)
+        except ServiceError:
+            frozen = {}
+        caps = frozen.get('render_capability', {})
+        if (frozen.get('available') is True and frozen.get('renderer_mode') == 'scene-space'
+                and caps.get('admitted') is True and 'canvas' in caps.get('engines', ())):
+            routes.append(dict(engine='canvas', route='scene-space', features=sorted(scene_features(caps)),
+                audio_modes=frozen['audio_modes']))
+    return dict(available_engines=sorted({row['engine'] for row in routes}), routes=routes,
+        scene_space_enabled=scene_space_enabled)
+
+
+def planning_admission(intent, capabilities, *, has_resources=False):
+    alternatives = {}
+    errors = {}
+    for engine in dict.fromkeys([intent['engine'], *capabilities['available_engines']]):
+        proposed = dict(intent, engine=engine)
+        route = preferred_route(proposed)
+        if (route == 'scene-space' and not has_resources and capabilities.get('scene_space_enabled')
+                and not any(entry['route'] == 'scene-space' for entry in capabilities['routes'])):
+            errors[engine] = ServiceError('spatial_rendering_route_unavailable', 503)
+            continue
+        modes = []
+        for entry in capabilities['routes']:
+            if entry['engine'] != engine or (entry['route'] != 'hyperframes-film'
+                    and (route != 'scene-space' or has_resources)):
+                continue
+            try:
+                resolve_quality(proposed, entry['features'])
+            except ServiceError as error:
+                errors.setdefault(engine, error)
+                continue
+            modes.extend(entry['audio_modes'])
+        if modes:
+            alternatives[engine] = sorted(set(modes))
+    engine = intent['engine']
+    error = errors.get(engine)
+    compatible = engine in alternatives
+    code = None if compatible else (error.code if error else 'spatial_rendering_engine_unavailable')
+    return dict(compatible=compatible, error=code, compatible_engines=sorted(alternatives),
+        audio_modes=alternatives.get(engine, []),
+        missing_features=[] if compatible or error is None else getattr(error, 'details', {}).get('missing_features', []))
+
+
 def admit_route(intent, configuration, *, audio_mode):
     value = validate_rendering_intent(intent)
     preferred = preferred_route(value)
@@ -43,17 +118,7 @@ def admit_route(intent, configuration, *, audio_mode):
             raise ServiceError('spatial_rendering_engine_unavailable', 409)
         if audio_mode not in configuration.get('audio_modes', []):
             raise ServiceError('spatial_rendering_audio_mode_not_admitted', 409)
-        available = {'scale'}
-        api=cap.get('artwork_api_revision',0)
-        extensions=cap.get('artwork_extensions',{})
-        if type(api) is int and api>=2 and type(extensions) is dict and extensions.get('coverage'):
-            available.add('coverage')
-        if type(api) is int and api>=3 and cap.get('geometry_runtime_sha256'):
-            available.add('form')
-        appearance = cap.get('appearance', {})
-        if (type(appearance) is dict and appearance.get('schema') == 'video.scene-appearance-capability.v1'
-                and appearance.get('surface_runtime_sha256') == cap.get('surface_runtime_sha256')):
-            available.update(set(appearance.get('features', [])) & APPEARANCE_FEATURES)
+        available = scene_features(cap)
         evidence = 'admitted_fixed_view_canvas_runtime_not_artistic_acceptance'
     else:
         caps = configuration.get('runtime_capabilities', {})

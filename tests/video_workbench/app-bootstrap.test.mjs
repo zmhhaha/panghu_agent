@@ -112,7 +112,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   const productionRunRows = new Map();
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
   let allowProjectCreate = false;
-  const fetchFixture = async (path, options) => {
+  const fetchFixture = async (requestedPath, options) => {
+    const path = requestedPath.replace(/^\/api\/v1(?=\/)/, '/api');
     calls.push(path);
     if (options.method !== 'GET') {
       mutationCalls.push({ path, method: options.method });
@@ -446,7 +447,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       auditionScene.audio_operation = completed; audition.revision++;
       await $('refresh-all').emit('click');
       assert.equal($('audio-version-select').value, auditionAudio.id, 'Completion preserves the historical audition');
-      assert.equal(audio.src, '/api/audio-versions/audition-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/audition-audio/audio');
       assert.equal(audio.paused, false); assert.equal(audio.currentTime, 1.25);
       assert.equal(button.hidden, false); assert.equal(button.disabled, false);
       assert.equal(button.textContent, '试听本次配音 A2 · 另一音色');
@@ -455,7 +456,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('motion-timing-audio').play();
       await button.emit('click');
       assert.equal($('audio-version-select').value, changed.id);
-      assert.equal(audio.src, '/api/audio-versions/changed-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/changed-audio/audio');
       assert.equal(audio.paused, false); assert.equal(audio.currentTime, 0);
       assert.equal($('motion-timing-audio').paused, true, 'The existing media mutex handles explicit audition');
       assert.equal(button.hidden, true);
@@ -509,7 +510,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('refresh-all').emit('click');
       assert.equal(button.textContent, '试听本次配音 A3 · 上传录音', 'A later operation resolves its own exact recording without inferring a voice');
       assert.match($('audio-status-text').textContent, /^上传配音/);
-      await button.emit('click'); assert.equal(audio.src, '/api/audio-versions/unrelated-newer-audio/audio');
+      await button.emit('click'); assert.equal(audio.src, '/api/v1/audio-versions/unrelated-newer-audio/audio');
       assert.equal(auditionScene.head_audio_version_id, auditionAudio.id);
       $('audio-version-select').value = auditionAudio.id; await $('audio-version-select').emit('change');
       auditionScene.audio_operation = completed; audition.revision++;
@@ -517,14 +518,14 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       const play = audio.play;
       audio.play = async () => { throw new Error('Offline autoplay rejection'); };
       await button.emit('click'); audio.play = play;
-      assert.equal(audio.src, '/api/audio-versions/changed-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/changed-audio/audio');
       assert.match($('success-message').textContent, /已切换到配音 A2.*点击播放/);
       assert.equal($('global-error').hidden, true);
       $('audio-version-select').value = auditionAudio.id; await $('audio-version-select').emit('change');
       const secondSceneButton = $('scene-list').children.find(row => row.dataset.sceneId === secondDraftScene.id);
       await secondSceneButton.emit('click'); await nextTurn();
       assert.equal(button.hidden, true); assert.equal(audio.paused, true);
-      assert.equal(audio.src, '/api/audio-versions/audition-second-audio/audio');
+      assert.equal(audio.src, '/api/v1/audio-versions/audition-second-audio/audio');
       assert.equal($('project-speech-voice').value, 'test-voice', 'Scene switches preserve the unsaved project voice');
       const firstSceneButton = $('scene-list').children.find(row => row.dataset.sceneId === auditionScene.id);
       await firstSceneButton.emit('click'); await nextTurn();
@@ -716,7 +717,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       current.items[1].candidate_current=true;
       await $('refresh-all').emit('click');
       $('production-run-select').value=old.id;await $('production-run-select').emit('change');
-      assert.equal($('production-run-video').src,'/api/renders/older-render/video');
+      assert.equal($('production-run-video').src,'/api/v1/renders/older-render/video');
       assert.match($('production-run-review-note').textContent,/项目内容已变化/);
       assert.match($('project-meta').textContent,/整片草稿实际 24.5 秒/,'Reviewing history does not replace current project duration');
       assert.ok($('scene-list').children.every(card=>/草稿画面就绪/.test(card.textContent)));
