@@ -101,6 +101,14 @@ class FilmCreationWorkflow:
         self.creation.store.project(owner, project_id)
         return self.readiness()
 
+    def git_render_readiness(self):
+        if not (self.enabled and self.creation.enabled and self.renderer is not None
+                and callable(self.render_readiness)):
+            raise ServiceError('film_creation_unavailable', 503)
+        admitted = self.render_readiness()
+        if admitted is not True and not (type(admitted) is dict and admitted.get('available') is True):
+            raise ServiceError('hyperframes_film_not_admitted', 503)
+
     def export_readiness(self):
         """Independent execution gate; this continuation never probes an author."""
         settings = self.creation.recorded_export
@@ -226,6 +234,9 @@ class FilmCreationWorkflow:
             return
         if op['configuration_sha256'] != self.creation.configuration_sha256:
             raise ServiceError('film_creation_configuration_changed', 409)
+        if op.get('git_edit') is not None:
+            self.git_render_readiness()
+            return
         receipt = op.get('request', {}).get('source_runtime_admission_receipt')
         if receipt is not None:
             from agent_service.contracts import digest

@@ -63,3 +63,10 @@
 .joint-plan-rendering-options select { max-width: 320px; }
 .joint-plan-rendering-review { border: 1px solid #dce7e1; padding: 10px 12px; margin: 12px 0; border-radius: 8px; }
 .joint-plan-rendering-review[data-blocked="true"] { border-color: #efd3c4; background: #fff7f2; }
+.production-run-controls > label { display: block; margin-top: 16px; }
+.production-git-previews { margin-top: 16px; padding: 14px 0; border-block: 1px solid #d9e5de; }
+.production-git-previews summary { cursor: pointer; color: #254d3d; font-weight: 650; }
+.production-git-preview-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px; }
+.production-git-previews form .button, #production-git-preview-history { margin-top: 12px; }
+#production-git-preview-detail, #production-run-review-note, #production-git-preview-source { overflow-wrap: anywhere; }
+@media (max-width: 600px) { .production-run-controls > .button { width: 100%; } }

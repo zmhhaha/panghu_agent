@@ -64,6 +64,8 @@ class ProductionWorkspace:
                 ON production_workspace_publications(commit_sha,retry_at)''')
             db.execute('''INSERT OR IGNORE INTO metadata VALUES('production_workspace_source_cursor', ?)''',
                        (str(sequences.workspace_source_position()),))
+        from .production_git_previews import ProductionGitPreviews
+        self.git_previews = ProductionGitPreviews(self)
 
     def admit(self, db, run):
         self._enqueue(db, run['owner'], run['project_id'], 'runs', run['id'], run['id'], _plan(run))
@@ -117,6 +119,8 @@ class ProductionWorkspace:
         inputs = dict(snapshot_sha256=snapshot['sha256'], runtime=snapshot['runtime_fingerprint'],
                       image=snapshot['image'], release_hosts=snapshot['trusted_host_sha256'],
                       plan=_plan(run), render_id=operation['id'])
+        if operation.get('git_edit') is not None:
+            inputs['git_edit'] = operation['git_edit']
         return self._project_files(files, inputs, full=full)
 
     @staticmethod
@@ -145,6 +149,7 @@ class ProductionWorkspace:
         return self.git.publish(path, dict(files, **{'workspace.json': self._manifest(row, document, inputs)}))
 
     def tick(self):
+        self.git_previews.tick()
         self._collect_versions()
         with self.store.transaction() as db:
             row = db.execute('''SELECT * FROM production_workspace_publications

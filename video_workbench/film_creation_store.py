@@ -154,6 +154,10 @@ class FilmCreationStore:
                 selection='draft_only', content_state='current' if current else 'stale')
             if op.get('result'):
                 result.update({key: value for key, value in op['result'].items() if key != 'path'})
+            if op.get('git_registered') is True:
+                result['formal_registration'] = 'registered'
+                result['git_edit'] = {key: deepcopy(value) for key, value in op['git_edit'].items()
+                                      if key != 'source_paths'}
         if op.get('resource_authoring'):
             result['resource_authoring'] = dict(kind='manim', status=op.get('resource_status', 'queued'),
                 stop_proven=op.get('resource_stop_proven', False),
@@ -878,6 +882,24 @@ class FilmCreationStore:
                 (op['id'], owner, project_id, idem, fingerprint, packed(op), packed(snapshot)))
             return self.public(op)
 
+    def admit_git_render(self, db, base, snapshot, proof, render_id, preview_id, revision):
+        project_id, owner = base['project_id'], base['owner']
+        require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?',
+                           (project_id,)).fetchone()[0] < 64, 'film_creation_render_limit', 409)
+        request = dict(base['request'], expected_revision=revision, timeout_seconds=snapshot['timeout_seconds'])
+        self._film(db, owner, project_id, request)
+        idem = 'git-preview:' + preview_id
+        now = time.time()
+        op = dict(base, id=render_id, request_key=idem, request_sha256=digest(request), request=request,
+            status='queued', error=None, created_at=now, finished_at=None, deadline_at=now + request['timeout_seconds'],
+            snapshot_sha256=snapshot['sha256'], submit_attempted=False, cancel_requested=False, stop_proven=False,
+            result=None, git_edit=proof, git_registered=False)
+        # The original assembly's Agent receipts do not describe the Git edit.
+        op.pop('assembly_manifest', None)
+        db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?,?,?,?,NULL)',
+                   (render_id, owner, project_id, idem, digest(proof), packed(op), packed(snapshot)))
+        return self.public(op)
+
     def active_operations(self):
         with self.store.transaction() as db:
             return [json.loads(row[0]) for table in _TABLES.values()
@@ -1014,7 +1036,7 @@ class FilmCreationStore:
             return [self.public(op, current=self._current(op, project))
                 for row in db.execute(
                 'SELECT document FROM film_render_operations WHERE owner=? AND project_id=? ORDER BY rowid DESC',
-                (owner, project_id)) if (op := json.loads(row[0]))]
+                (owner, project_id)) if (op := json.loads(row[0])) and op.get('git_registered') is not False]
 
     def video(self, owner, operation_id):
         with self.store.transaction() as db:

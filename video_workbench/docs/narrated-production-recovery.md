@@ -1,16 +1,35 @@
 # 有声影片的失败阶段续做
 
-使用现有 video-service 服务身份访问 `GET /api/production-api` 查看合同；
-`GET /api/production-api/docs` 获取本说明。公开 `/api/v1` 入口由服务网关转发，
+使用现有 video-service 服务身份访问 `GET /api/v1/production-api` 查看合同。
+`GET /api/v1/production-api/docs` 返回本说明。公开 `/api/v1` 入口由服务网关转发，
 认证后的读取不创建任务。写操作仍使用现有服务写权限和 `Idempotency-Key`。
+
+## 读取正式制作状态
+
+`GET /api/v1/projects/{project_id}/production-status` 返回
+`video.production-status.v1`。默认显示与当前内容一致的最近 run，找不到时
+显示最近的历史 run。传入 `?run_id=...` 可查看同一项目的指定 run。
+
+- `project` 给出当前 revision 和已采用方案。 `planning`、`run` 和
+  `refinements` 保留各自的状态、阶段、错误及原操作链接。
+- `next_actions` 给出运行中任务的读取路径和可用写接口。写接口附有已知的精确输入、
+  仍需提供的字段和幂等键位置。
+  `required_input` 中的点号用于表示嵌套字段，例如 `findings.issue_ids`。
+  需要人工决策的采用和精修操作带有 `requires_human_confirmation`。
+- `recovery` 报告旁白、模块和导出接口的本地预检结果。 `eligible` 表示原件及停止
+  条件符合该预检。实际执行仍由旧接口重新核对 revision、原件和远端准入。
+- `links` 提供原录音、模块包及已完成草稿。 `confirmations` 给出待采用的
+  方案或待完整观看的草稿。整片播放入口只供人工查看，评审发现沿用原证据身份。
+
+响应丢失时读取同一个项目和 run。写操作重放沿用原请求及原幂等键。
 
 先读取项目及原任务，使用**当前项目 revision**：
 
 ```http
-GET /api/projects/{project_id}
-GET /api/production-runs/{run_id}
-GET /api/production-runs/{run_id}/retry-module
-POST /api/production-runs/{run_id}/retry-module
+GET /api/v1/projects/{project_id}
+GET /api/v1/production-runs/{run_id}
+GET /api/v1/production-runs/{run_id}/retry-module
+POST /api/v1/production-runs/{run_id}/retry-module
 Idempotency-Key: <one persistent recovery request key>
 Content-Type: application/json
 
@@ -44,9 +63,9 @@ GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创�
 
 可下载原始产物自行核验：
 
-- `GET /api/audio-versions/{version_id}/audio`：原 WAV。
-- `GET /api/film-module-versions/{version_id}/package`：经所属项目、源码和摘要校验的完整原模块包。
-- `GET /api/projects/{project_id}/production-workspace`：已归档的工作区版本；未成片时不保证已有整片 bundle。
+- `GET /api/v1/audio-versions/{version_id}/audio` 返回原 WAV。
+- `GET /api/v1/film-module-versions/{version_id}/package` 返回经所属项目、源码和摘要校验的完整原模块包。
+- `GET /api/v1/projects/{project_id}/production-workspace` 返回已归档的工作区版本。
 
 旧 batch 保持原来冻结的 WikiSkill release；新知识发版不会静默切换旧影片。
 本次恢复预算只覆盖缺失镜头和一次整片导出，不自动启动额外改片，也不占用或
@@ -58,18 +77,18 @@ GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创�
 ## 所有镜头完成后的单次续导出
 
 若有声影片的全部模块、原录音均已完成，但整片导出失败，可先读取
-`GET /api/production-runs/{run_id}/retry-export`。预检只核对本地原件与真实
+`GET /api/v1/production-runs/{run_id}/retry-export`。预检只核对本地原件与真实
 停止记录，不提交任务、不查询作者或远端准入。实际重试接口为：
 
 ```http
-POST /api/production-runs/{run_id}/retry-export
+POST /api/v1/production-runs/{run_id}/retry-export
 Idempotency-Key: one-persistent-export-retry-key
 Content-Type: application/json
 
 {"expected_revision":26,"timeout_seconds":3600,"execution_mode":"streaming-png-v2"}
 ```
 
-同样支持 `/api/v1/`。revision 与执行预算必须明确传入；显式流式续导出不得超过
+请求中明确传入 revision 与执行预算。显式流式续导出不得超过
 3600 秒，且不能超过这次精确执行准入授权的预算。原有默认值、历史非流式上限
 及旧操作的冻结期限保持原样；续导出会创建独立的新期限。
 旧导出必须已处于失败终态且有停止证明，活动、未知、孤立或无停止证据的工作
@@ -81,3 +100,16 @@ Content-Type: application/json
 换影片、补画或自动改片。作者配置与原包保持原身份；显式流式捕获走独立准入的
 导出配置、执行端与日志。服务未配置这一执行准入时会拒绝，不能将模式字段发给
 旧执行端。新导出成功后沿用现有序列登记及评审入口，仍不声称已完成视觉评价。
+
+## 预览 Git 中的镜头改动
+
+用 `GET /api/v1/projects/{project_id}/production-workspace/git-previews` 读取
+`bases` 和 `previews`。从已归档基线选出 `base_version_id` 和 `scene_id`，
+向同一路径 POST 当前项目的 `expected_revision` 和完整的 40 位小写
+`commit_sha`，并提供独立的 `Idempotency-Key`。
+
+用同一路径 GET 观察原预览的状态。完成后读取其 `start_seconds`、`end_seconds`
+和 `preview_url`，播放这个镜头对应的整片时钟区间。人工确认后，使用新幂等键向
+`POST /api/v1/projects/{project_id}/production-workspace/git-previews/{preview_id}/register`
+发送预览请求采用的原 `expected_revision`。登记返回的 `registered_version_id`
+是工作区候选版本。请求响应丢失时，用原幂等键及原请求恢复同一次提交。

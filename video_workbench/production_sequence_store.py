@@ -368,6 +368,29 @@ class ProductionSequenceStore:
             self._remember(db, owner, idem, fingerprint, 'source', source['version_id'])
             return source
 
+    def bind_next_workspace_source(self, owner, project_id, sequence_id, base, source, idem, *, expected_revision):
+        base, source = source_ref(base), source_ref(source)
+        require(base['run_id'] == source['run_id'] and base['version_id'] != source['version_id'],
+                'production_workspace_source_changed', 409)
+        fingerprint = self._request_hash('bind_next_workspace_source', project_id,
+            dict(sequence_id=text(sequence_id), base=base, source=source))
+        with self._transaction() as db:
+            if replay := self._replay(db, owner, project_id, idem, fingerprint):
+                return replay
+            sequence = self._sequence(db, owner, project_id, sequence_id)
+            self._cas(sequence, expected_revision)
+            previous = db.execute('SELECT document FROM production_sequence_sources WHERE owner=? AND project_id=? '
+                                  'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
+            require(previous is not None and json.loads(previous[0]) == base
+                    and self._source(db, owner, project_id, sequence_id, base['version_id']) == base,
+                    'production_workspace_version_head_changed', 409)
+            require(self._register_source(db, owner, project_id, sequence_id, source),
+                    'production_workspace_source_changed', 409)
+            self._bump_sequence(db, sequence)
+            self._event(db, sequence_id, 'source_bound', source=source, revision=sequence['revision'])
+            self._remember(db, owner, idem, fingerprint, 'source', source['version_id'])
+            return source
+
     def reserve_round(self, owner, project_id, sequence_id, kind, source_version_id, input_sha256, idem,
                       *, expected_revision, requested_by_user=None):
         """Reserve one complete film round, never an allowance per scene."""

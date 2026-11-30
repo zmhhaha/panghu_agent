@@ -131,3 +131,42 @@ class WorkspaceGit:
                 name[len(prefix) + 1:]: self._git(root, 'cat-file', 'blob', identity.decode()).stdout
                 for name, identity in entries.items()
             }
+
+    def read_shot_edit(self, base, candidate, path, source_path, expected_files):
+        if any(type(value) is not str or not _COMMIT.fullmatch(value.encode('ascii', errors='replace'))
+               for value in (base, candidate)):
+            raise ServiceError('production_workspace_commit_invalid', 422)
+        prefix = worktree_path(path)
+        source = prefix + '/' + worktree_path(source_path)
+        if not source_path.startswith('project/modules/') or source_path not in expected_files:
+            raise ServiceError('production_workspace_path_invalid', 422)
+        with TemporaryDirectory(prefix='video-workspace-') as root:
+            self._initialize(root)
+            head = self._head(root)
+            if head is None or self._git(root, 'merge-base', '--is-ancestor', base, head, allowed=(0, 1, 128)).returncode:
+                raise ServiceError('production_workspace_commit_missing', 404)
+            fetched = self._git(root, 'fetch', '--no-tags', '--', self.remote, candidate, allowed=(0, 1, 128))
+            if fetched.returncode or self._git(root, 'cat-file', '-t', candidate).stdout.strip() != b'commit':
+                raise ServiceError('production_workspace_commit_missing', 404)
+            if self._git(root, 'merge-base', '--is-ancestor', base, candidate, allowed=(0, 1, 128)).returncode:
+                raise ServiceError('production_workspace_commit_base_changed', 409)
+            expected = {
+                prefix + '/' + worktree_path(name): self._git(root, 'hash-object', '--stdin', data=raw).stdout.strip()
+                for name, raw in expected_files.items()
+            }
+            branch_base = self._git(root, 'merge-base', head, candidate).stdout.strip().decode('ascii')
+            if self._tree(root, base, prefix) != expected or self._tree(root, branch_base, prefix) != expected:
+                raise ServiceError('production_workspace_source_changed', 409)
+            changed = self._git(root, 'diff-tree', '--no-commit-id', '-r', '--no-renames', '--name-only',
+                                '-z', branch_base, candidate, '--').stdout
+            if changed != source.encode('utf-8') + b'\0':
+                raise ServiceError('production_workspace_shot_edit_scope_changed', 409)
+            current = self._tree(root, candidate, prefix)
+            identity = current.get(source)
+            if not identity or not _COMMIT.fullmatch(identity) or identity == expected[source]:
+                raise ServiceError('production_workspace_shot_edit_scope_changed', 409)
+            object_id = identity.decode('ascii')
+            size = int(self._git(root, 'cat-file', '-s', object_id).stdout)
+            if not 0 < size <= 512 * 1024:
+                raise ServiceError('production_workspace_shot_source_too_large', 413)
+            return self._git(root, 'cat-file', 'blob', object_id).stdout

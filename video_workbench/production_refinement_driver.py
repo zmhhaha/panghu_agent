@@ -63,6 +63,7 @@ class ProductionRefinementDriver:
     def freeze(self, owner, project_id, source, *, selected_findings=False):
         self.authorize(owner, project_id)
         operation = self.film.operation('render', source['version_id'], owner)
+        require(not operation.get('git_edit'), 'production_refinement_git_module_provenance_unsupported', 409)
         require(operation['project_id'] == project_id and operation['status'] == 'completed'
             and operation['stop_proven'] is True and not operation['cancel_requested']
             and operation['request']['production_run_id'] == source['run_id'],

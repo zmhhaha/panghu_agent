@@ -16,7 +16,7 @@ class Element {
   removeAttribute(name) { delete this[name]; }
   pause() { this.paused = true; this.pauses++; }
   addEventListener(name, callback) { if (!this.listeners.has(name)) this.listeners.set(name, []); this.listeners.get(name).push(callback); }
-  async emit(name) { for (const callback of this.listeners.get(name) ?? []) await callback({ target:this, preventDefault() {} }); }
+  async emit(name) { for (const callback of this.listeners.get(name) ?? []) await callback({ type:name,target:this, preventDefault() {} }); }
 }
 const project = (id = 'p1') => ({ id, revision:4, script:'保留的原始总文稿。', speech_settings:{voice:'zm_yunjian'},
   joint_plan:{version_id:'approved-plan'}, scenes:[{id:`${id}-scene`,title:'示例段落',narration:'旁白',head_audio_version_id:null,head_version_id:null}] });
@@ -27,11 +27,20 @@ function harness() {
   const nodes = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match=>[match[1],new Element()]));
   const $ = id => { assert.ok(nodes.has(id),id); return nodes.get(id); };
   const state = {context:{project:project(),epoch:1,enabled:true,unsaved:false,projectBusy:false,settings:{speech_voices:[{id:'zm_yunjian',name:'云健'}]}},
-    calls:[],errors:[],successes:[],data:{runs:[]},refreshes:0,transport:null,refreshAction:null,changes:0,plays:0};
+    calls:[],errors:[],successes:[],data:{runs:[]},gitData:{available:false,bases:[],previews:[]},
+    refreshes:0,transport:null,gitTransport:null,refreshAction:null,changes:0,plays:0};
+  let gitKey = 0;
   const panel = createProductionRunsPanel({document:{getElementById:$,createElement:tag=>new Element(tag)},getContext:()=>state.context,
-    request:async(path,options={})=>{state.calls.push({path,options});return state.transport?state.transport(path,options):structuredClone(state.data);},
+    request:async(path,options={})=>{
+      state.calls.push({path,options});
+      if (path.includes('/production-workspace/git-previews')) {
+        return state.gitTransport ? state.gitTransport(path,options) : structuredClone(state.gitData);
+      }
+      return state.transport ? state.transport(path,options) : structuredClone(state.data);
+    },
     refresh:async()=>{state.refreshes++;await state.refreshAction?.();},onError:error=>state.errors.push(error),onSuccess:value=>state.successes.push(value),
-    onChange:()=>state.changes++,onMediaPlay:()=>state.plays++,makeRequestKey:()=> 'production-run:test-key'});
+    onChange:()=>state.changes++,onMediaPlay:()=>state.plays++,makeRequestKey:()=> 'production-run:test-key',
+    makeGitRequestKey:()=> 'git-preview:key-' + ++gitKey});
   return {state,panel,$,load:()=>panel.load(state.context.project.id,state.context.epoch)};
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
@@ -376,4 +385,185 @@ test('terminal partial runs describe unfinished work without claiming operations
   assert.match(h.$('production-run-items').textContent,/配音尚未完成.*动画尚未完成/);
   assert.doesNotMatch(h.$('production-run-items').textContent,/正在制作/);
   assert.equal(h.panel.currentRun(h.state.context.project),null);
+});
+
+const gitPath = '/api/v1/projects/p1/production-workspace/git-previews';
+const gitCommit = 'a'.repeat(40);
+const gitBase = {version_id:'production-v1',commit_sha:'b'.repeat(40),scenes:[
+  {scene_id:'p1-scene',title:'示例镜头',source_path:'scenes/example.js'},
+]};
+const gitRow = (fields = {}) => ({id:'preview-1',project_id:'p1',request_key:'git-preview:key-1',
+  status:'queued',base_version_id:gitBase.version_id,scene_id:'p1-scene',commit_sha:gitCommit,
+  expected_revision:4,start_seconds:3,end_seconds:7,...fields});
+const gitMedia = gitPath + '/preview-1/video';
+const gitShot = gitMedia + '#t=3,7';
+const gitField = (h, name) => h.$('production-git-preview-' + name);
+const gitRegister = h => h.$('register-production-git-preview');
+async function fillGitPreview(h, commit = gitCommit) {
+  gitField(h,'base').value = gitBase.version_id;
+  await gitField(h,'base').emit('change');
+  gitField(h,'scene').value = 'p1-scene';
+  await gitField(h,'scene').emit('change');
+  gitField(h,'commit').value = commit;
+  await gitField(h,'commit').emit('input');
+}
+
+test('Git preview checks the full SHA and renders with an exact base, scene and revision before explicit registration', async () => {
+  const h = harness();
+  h.state.context.enabled = false;
+  h.state.gitData = {available:true,bases:[gitBase],previews:[]};
+  h.state.refreshAction = h.load;
+  h.state.gitTransport = (path, options) => {
+    if (options.method !== 'POST') return h.state.gitData;
+    const row = path.endsWith('/register')
+      ? gitRow({status:'registered',preview_url:gitMedia,registered_version_id:'production-v2'})
+      : gitRow();
+    h.state.gitData.previews = [row];
+    return row;
+  };
+  await h.load();
+  assert.equal(h.$('production-runs-panel').hidden,false);
+  assert.equal(h.$('production-run-controls').hidden,true);
+  assert.equal(h.$('production-git-previews').hidden,false);
+  assert.equal(posts(h).length,0);
+  await fillGitPreview(h,gitCommit.slice(0,7));
+  assert.equal(h.$('start-production-git-preview').disabled,true);
+  await gitField(h,'form').emit('submit');
+  assert.equal(posts(h).length,0);
+  await fillGitPreview(h,gitCommit.toUpperCase());
+  await gitField(h,'form').emit('submit');
+  assert.deepEqual(posts(h),[{path:gitPath,options:{method:'POST',
+    body:{base_version_id:gitBase.version_id,scene_id:'p1-scene',commit_sha:gitCommit,expected_revision:4},
+    idempotencyKey:'git-preview:key-1'}}]);
+  assert.equal(h.panel.hasRefreshableOperation(),true);
+  assert.equal(h.panel.hasUnresolvedOperation(),false);
+  assert.equal(h.$('production-run-player').hidden,true);
+  assert.equal(gitRegister(h).disabled,true);
+  assert.match(gitField(h,'status').textContent,/等待渲染/);
+  h.state.gitData.previews = [gitRow({status:'completed',preview_url:gitMedia})];
+  await h.load();
+  assert.equal(h.$('production-run-video').src,gitShot);
+  assert.equal(h.$('download-production-run').hidden,true);
+  assert.equal(h.panel.hasRefreshableOperation(),false);
+  await h.$('production-run-video').emit('play');
+  assert.equal(posts(h).length,1);
+  assert.equal(gitRegister(h).disabled,false);
+  await gitRegister(h).emit('click');
+  assert.deepEqual(posts(h)[1],{path:gitPath + '/preview-1/register',options:{method:'POST',
+    body:{expected_revision:4},idempotencyKey:'git-preview:key-2'}});
+  assert.match(gitField(h,'detail').textContent,/已登记版本 production-v2/);
+  assert.equal(gitRegister(h).hidden,true);
+  assert.equal(h.$('production-run-video').src,gitShot);
+});
+
+test('Git preview selection and whole-draft history share one player and reject unrelated media', async () => {
+  const h = harness();
+  h.state.data = {runs:[readyRun({id:'latest',created_at:2}),
+    readyRun({id:'older',current:false,created_at:1,draft_render_id:'older-render'})]};
+  h.state.gitData = {available:true,bases:[gitBase],previews:[
+    gitRow({status:'completed',preview_url:gitMedia}),
+    gitRow({id:'unrelated',status:'completed',preview_url:gitMedia}),
+    gitRow({id:'failure',status:'failed',error:'production_workspace_commit_missing'}),
+    gitRow({id:'..',status:'completed',preview_url:gitPath + '/../video'}),
+    gitRow({id:'other-project',project_id:'p2',status:'completed',preview_url:gitMedia}),
+  ]};
+  await h.load();
+  const select = gitField(h,'select');
+  assert.equal(h.$('production-run-video').src,'/api/v1/renders/draft-render/video');
+  assert.equal(select.children.some(option => option.value === 'other-project'),false);
+  assert.equal(select.children.some(option => option.value === '..'),false);
+  select.value = 'preview-1';
+  await select.emit('change');
+  const video = h.$('production-run-video');
+  assert.equal(video.src,gitShot);
+  video.currentTime = 0;
+  await video.emit('loadedmetadata');
+  assert.equal(video.currentTime,3);
+  video.currentTime = 8;
+  video.paused = false;
+  await video.emit('seeking');
+  assert.equal(video.currentTime,3);
+  assert.equal(video.paused,true);
+  video.currentTime = 7;
+  video.paused = false;
+  await video.emit('timeupdate');
+  assert.equal(video.currentTime,3);
+  assert.equal(video.paused,true);
+  const pauses=video.pauses;
+  h.panel.render();
+  assert.equal(h.$('production-run-video').pauses,pauses);
+  h.$('production-run-select').value = 'older';
+  await h.$('production-run-select').emit('change');
+  assert.equal(h.$('production-run-video').src,'/api/v1/renders/older-render/video');
+  assert.equal(h.$('download-production-run').hidden,false);
+  video.currentTime = 8;
+  await video.emit('seeking');
+  assert.equal(video.currentTime,8);
+  select.value = 'unrelated';
+  await select.emit('change');
+  assert.equal(h.$('production-run-player').hidden,true);
+  assert.equal(gitRegister(h).hidden,true);
+  select.value = 'failure';
+  await select.emit('change');
+  assert.match(gitField(h,'error').textContent,/找不到该提交/);
+  assert.equal(gitRegister(h).hidden,true);
+  assert.equal(posts(h).length,0);
+});
+
+test('Git preview requests recover by original key and catalogue reads do not leak into a switched project', async () => {
+  const h = harness();
+  h.state.gitData = {available:true,bases:[gitBase],previews:[]};
+  h.state.refreshAction = h.load;
+  let handled = false;
+  h.state.gitTransport = (path, options) => {
+    if (options.method !== 'POST') return h.state.gitData;
+    if (!handled) { handled = true; throw new TypeError('lost response'); }
+    const row = gitRow();
+    h.state.gitData.previews = [row];
+    return row;
+  };
+  await h.load();
+  await fillGitPreview(h);
+  await gitField(h,'form').emit('submit');
+  await h.load();
+  assert.equal(posts(h).length,1);
+  assert.equal(h.$('retry-production-git-request').hidden,false);
+  await h.$('retry-production-git-request').emit('click');
+  assert.deepEqual(posts(h)[1],posts(h)[0]);
+  assert.equal(h.$('retry-production-git-request').hidden,true);
+  let release;
+  h.state.gitTransport = () => new Promise(done => {release = done;});
+  const oldRead = h.load();
+  h.state.context.project = project('p2');
+  h.state.context.epoch++;
+  h.panel.render();
+  release({available:true,bases:[gitBase],previews:[gitRow({status:'completed',preview_url:gitMedia})]});
+  await oldRead;
+  assert.equal(h.$('production-git-previews').hidden,true);
+  assert.equal(h.$('production-run-player').hidden,true);
+  assert.equal(h.panel.hasRefreshableOperation(),false);
+});
+
+test('Git registration requires a fresh catalogue and a preview rendered against the current project revision', async () => {
+  const h = harness();
+  h.state.gitData = {available:true,bases:[gitBase],previews:[gitRow({status:'completed',preview_url:gitMedia})]};
+  await h.load();
+  gitField(h,'select').value = 'preview-1';
+  await gitField(h,'select').emit('change');
+  assert.equal(gitRegister(h).disabled,false);
+  h.state.context.project.revision++;
+  h.panel.render();
+  assert.equal(gitRegister(h).disabled,true);
+  await gitRegister(h).emit('click');
+  assert.equal(posts(h).length,0);
+  await h.load();
+  assert.equal(gitRegister(h).disabled,true);
+  assert.match(gitField(h,'error').textContent,/项目已更新/);
+  h.state.gitData.previews = [gitRow({status:'completed',preview_url:gitMedia,expected_revision:5})];
+  await h.load();
+  assert.equal(gitRegister(h).disabled,false);
+  h.state.context.project = project('p2');
+  h.state.context.epoch++;
+  h.panel.render();
+  assert.equal(gitRegister(h).hidden,true);
 });

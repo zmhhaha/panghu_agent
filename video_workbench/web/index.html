@@ -68,19 +68,45 @@
         </details>
         <section class="production-runs-panel" id="production-runs-panel" aria-labelledby="production-runs-heading" hidden>
           <div class="section-heading"><div><span class="eyebrow">从方案到完整视频</span><h2 id="production-runs-heading">整片草稿</h2></div><button class="text-button" id="reload-production-runs" type="button">重新读取制作状态</button></div>
-          <p id="production-run-note" class="field-note"></p>
-          <label id="production-run-audio-choice" hidden>声音方式<select id="production-run-audio-mode"><option value="narration">有旁白</option><option value="silent">无旁白，安静看景</option></select></label>
-          <button class="button primary" id="start-production-run" type="button" disabled>制作整片有声草稿</button>
-          <p id="production-run-error" class="message error-message" role="alert" hidden></p>
-          <label id="production-run-history" hidden>历史制作<select id="production-run-select"></select></label>
-          <div id="production-run-result" hidden>
-            <p id="production-run-status" class="production-run-status" role="status" aria-live="polite"></p>
-            <p id="production-run-voice" class="field-note"></p>
-            <p id="production-run-problem" class="message error-message" role="alert" hidden></p>
-            <section id="production-run-previews" hidden><h3>制作预演</h3><p class="field-note">这里保留关键画面、短片预演和修正前的画面，完整视频请在完成后查看。</p><div id="production-run-preview-images" class="production-run-preview-images"></div></section>
-            <details class="production-run-details"><summary>查看逐段制作进度</summary><ol id="production-run-items"></ol></details>
-            <button id="cancel-production-run" class="text-button" type="button" hidden>申请取消本次制作</button>
-            <div id="production-run-player" hidden><h3 id="production-run-player-heading">整片预览</h3><p id="production-run-review-note" class="field-note"></p><video id="production-run-video" controls preload="none" aria-label="整片有声草稿"></video><a id="download-production-run" class="button secondary">下载整片草稿 MP4 ↓</a></div>
+          <div class="production-run-controls" id="production-run-controls">
+            <p id="production-run-note" class="field-note"></p>
+            <label id="production-run-audio-choice" hidden>声音方式<select id="production-run-audio-mode"><option value="narration">有旁白</option><option value="silent">无旁白，安静看景</option></select></label>
+            <button class="button primary" id="start-production-run" type="button" disabled>制作整片有声草稿</button>
+            <p id="production-run-error" class="message error-message" role="alert" hidden></p>
+            <label id="production-run-history" hidden>历史制作<select id="production-run-select"></select></label>
+            <div id="production-run-result" hidden>
+              <p id="production-run-status" class="production-run-status" role="status" aria-live="polite"></p>
+              <p id="production-run-voice" class="field-note"></p>
+              <p id="production-run-problem" class="message error-message" role="alert" hidden></p>
+              <section id="production-run-previews" hidden><h3>制作预演</h3><p class="field-note">这里保留关键画面、短片预演和修正前的画面，完整视频请在完成后查看。</p><div id="production-run-preview-images" class="production-run-preview-images"></div></section>
+              <details class="production-run-details"><summary>查看逐段制作进度</summary><ol id="production-run-items"></ol></details>
+              <button id="cancel-production-run" class="text-button" type="button" hidden>申请取消本次制作</button>
+            </div>
+          </div>
+          <details class="production-git-previews" id="production-git-previews" hidden>
+            <summary>Git 单镜头预览</summary>
+            <p class="field-note" id="production-git-preview-note"></p>
+            <form id="production-git-preview-form" hidden>
+              <div class="production-git-preview-fields">
+                <label>基准制作版本<select id="production-git-preview-base" required></select></label>
+                <label>镜头<select id="production-git-preview-scene" aria-describedby="production-git-preview-source" required></select></label>
+                <label>Git 提交 SHA<input id="production-git-preview-commit" type="text" autocomplete="off" spellcheck="false" maxlength="40" pattern="[0-9a-fA-F]{40}" placeholder="40 位 SHA" required></label>
+              </div>
+              <p class="field-note" id="production-git-preview-source" hidden></p>
+              <button class="button secondary" id="start-production-git-preview" type="submit" disabled>渲染单镜头预览</button>
+            </form>
+            <label id="production-git-preview-history" hidden>预览记录<select id="production-git-preview-select"></select></label>
+            <p id="production-git-preview-status" class="production-run-status" role="status" aria-live="polite" hidden></p>
+            <p id="production-git-preview-detail" class="field-note" hidden></p>
+            <p id="production-git-preview-error" class="message error-message" role="alert" hidden></p>
+            <button class="text-button" id="retry-production-git-request" type="button" hidden>重试原请求</button>
+          </details>
+          <div id="production-run-player" hidden>
+            <h3 id="production-run-player-heading">整片预览</h3>
+            <p id="production-run-review-note" class="field-note"></p>
+            <video id="production-run-video" controls preload="none" aria-label="整片预览"></video>
+            <a id="download-production-run" class="button secondary">下载整片草稿 MP4 ↓</a>
+            <button class="button primary" id="register-production-git-preview" type="button" hidden disabled>登记为新制作版本</button>
           </div>
         </section>
         <div class="operation-banner" id="storyboard-status" role="status" hidden><span class="status-dot"></span><span id="storyboard-status-text"></span><button type="button" class="text-button" id="reload-storyboard" hidden>重新读取拆镜状态</button><button class="text-button" id="cancel-storyboard" type="button">申请取消</button></div>

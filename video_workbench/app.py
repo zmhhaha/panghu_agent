@@ -1023,6 +1023,17 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .production_recovery_http import register_production_recovery_routes
     register_production_recovery_routes(app, identity=identity, film_creation=film_creation)
 
+    from .production_git_preview_http import register_git_preview_routes
+    register_git_preview_routes(app, store=store, workspace=production_workspace, identity=identity,
+        mutation=mutation, idempotency=idempotency, media_response=media_response)
+
+    from .production_status_http import register_production_status_routes
+    register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,
+        runs=production_run_store, run_workflow=production_run_workflow, sequences=production_sequence_store,
+        refinements=refinement_service, refinement_workflow=refinement_workflow, identity=identity,
+        narration_configured=speech_client is not None,
+        scene_space_enabled=bool(scene_space_adapter is not None and scene_space_adapter.enabled))
+
     @app.middleware('http')
     async def headers(request, call_next):
         # Host validation prevents DNS rebinding of the loopback development service.
