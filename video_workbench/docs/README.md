@@ -44,7 +44,7 @@
 | 同一效果从零重做、知识加载与技术重试 | [设计与实施拆分](fresh-rebuild-and-skill-loading-design.md)、[实现验证](fresh-rebuild-validation-20261117.md) | 效果归属与创作继承分开；知识开关、冻结恢复及候选人工采用 |
 | 外部 Agent 使用效果库 | [结构化 JSON API](animation-lab-agent-api.md) | 请求、凭据边界、幂等、轮询、反馈及下载；无需模拟填写网页 |
 | 理解知识库 | [整库 WikiSkill 发布](animation-knowledge-workbench.md) | 手动快照、自动编译、同产物浏览、最近五版与正式批次冻结 |
-| 将学习案例提炼为制作可用知识 | [案例质量与 WikiSkill 提炼设计](learning-case-quality.md) | 具体画法、原则与引擎实现、可搜索描述、定向编译及实际采用；设计与候选案例不等于已发布或画质验收 |
+| 将学习案例提炼为可选创作知识 | [案例质量与 WikiSkill 提炼设计](learning-case-quality.md) | 优先已有实验室资料的具体画法、引擎适用与检索；创作自由，正式片案例入口暂缓，设计不等于已发布或画质验收 |
 | 扩容与增量编译 | [600 MiB 与增量发布](wikiskill-incremental-capacity.md) | 磁盘归档、有效差异、未改原文复用、基线 CAS 与真实验证边界 |
 | 理解协作创作 | [通用协作与创作指导](general-creative-collaboration.md)、[视频职责协作](collaborative-effect-authoring.md) | 与绘制技术无关的调度核心，以及视频适配、预算、质量证据 |
 | 理解正式修订 | [制作序列与额度账本](production-sequence-ledger.md)、[明确问题输入](film-module-revision-input.md) | 自动一轮、用户最多追加两轮及后续有界需求；不限制开发者持续实验 |
