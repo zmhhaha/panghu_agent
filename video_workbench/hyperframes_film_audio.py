@@ -17,6 +17,7 @@ import tempfile
 import time
 
 from agent_service.contracts import ServiceError, digest
+from .hyperframes_film_limits import film_frame_range
 from .hyperframes_film_project import FPS, MAX_SECONDS, verify_film_project
 from .speech import inspect_wav
 
@@ -84,7 +85,13 @@ def _schedule(manifest):
     return count, tracks
 
 
-def _filters(tracks, count):
+def audio_window_has_narration(frames, tracks):
+    first, last = frames.start * (SAMPLE_RATE // FPS), frames.stop * (SAMPLE_RATE // FPS)
+    return any(row['delivery_start_sample'] < last and row['delivery_end_sample'] > first
+               for row in tracks)
+
+
+def _filters(tracks, count, frames=None):
     filters = [f'anullsrc=sample_rate={SAMPLE_RATE}:channel_layout=stereo,'
                f'atrim=end_sample={count},asetpts=PTS-STARTPTS[bed]']
     labels = ['[bed]']
@@ -105,6 +112,11 @@ def _filters(tracks, count):
             f'atrim=end_sample={count},asetpts=PTS-STARTPTS[delivery]')
     else:
         filters.append('[bed]anull[delivery]')
+    if frames is not None:
+        filters[-1] = filters[-1].removesuffix('[delivery]') + '[project_audio]'
+        first, last = frames.start * (SAMPLE_RATE // FPS), frames.stop * (SAMPLE_RATE // FPS)
+        filters.append(f'[project_audio]atrim=start_sample={first}:end_sample={last},'
+                       'asetpts=PTS-STARTPTS[delivery]')
     return ';'.join(filters)
 
 
@@ -114,7 +126,8 @@ class FilmAudioMix:
     receipt: dict
 
 
-def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmpeg', timeout_seconds=120):
+def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmpeg', timeout_seconds=120,
+                   frame_window=None):
     """Actually mix verified narration; return WAV bytes and a sealed receipt.
 
     The caller provides an existing scratch directory. All subprocess inputs
@@ -128,7 +141,9 @@ def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmp
     _require(type(files) is dict, 'hyperframes_film_audio_package_invalid')
     frozen = dict(files)
     manifest = verify_film_project(frozen, expected_manifest_sha256=expected_manifest_sha256)
-    count, tracks = _schedule(manifest)
+    source_count, tracks = _schedule(manifest)
+    frames = film_frame_range(manifest['clock']['frame_count'], frame_window)
+    count = len(frames) * (SAMPLE_RATE // FPS)
     root = Path(scratch_dir)
     _require(root.is_absolute() and root.is_dir() and not root.is_symlink()
         and root.resolve() == root, 'hyperframes_film_audio_scratch_invalid')
@@ -142,7 +157,7 @@ def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmp
     version = _run([str(binary), '-version'], cwd=root, deadline=deadline).stdout
     _require(0 < len(version) <= 65536 and version.startswith(b'ffmpeg version '),
              'hyperframes_film_audio_binary_invalid', 502)
-    graph = _filters(tracks, count)
+    graph = _filters(tracks, source_count, frames if frame_window is not None else None)
     with tempfile.TemporaryDirectory(prefix='hf-audio-', dir=root) as temporary:
         work = Path(temporary)
         command = [str(binary), '-hide_banner', '-loglevel', 'error', '-nostdin', '-n',
@@ -172,9 +187,9 @@ def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmp
     receipt = dict(schema=SCHEMA, status='mixed',
         evidence_scope='actual_audio_mix_only_not_scene_or_hyperframes_video_execution',
         film_manifest_sha256=expected_manifest_sha256, film_sha256=manifest['film_sha256'],
-        clock=dict(fps=FPS, frame_count=manifest['clock']['frame_count'],
+        clock=dict(fps=FPS, frame_count=len(frames),
             sample_boundary_policy='floor_each_absolute_rational_boundary', sample_rate=SAMPLE_RATE,
-            sample_count=count), narration_tracks=tracks, contains_narration=bool(tracks),
+            sample_count=count), narration_tracks=tracks, contains_narration=audio_window_has_narration(frames, tracks),
         sound_effects_mixed=False,
         conversion_policy='delivery_only_48000_pcm_original_wav_bytes_unchanged_no_speed_change',
         gain_policy='unity_without_normalization_mono_duplicated_stereo_preserved',
@@ -184,5 +199,7 @@ def mix_film_audio(files, *, expected_manifest_sha256, scratch_dir, ffmpeg='ffmp
         filter_graph=graph, filter_graph_sha256=_sha(graph.encode('utf-8')),
         output=dict(format='wav-pcm_s16le', sample_rate=info.sample_rate, channels=info.channels,
             sample_width=info.sample_width, sample_count=info.frame_count, bytes=len(raw), sha256=_sha(raw)))
+    if frame_window is not None:
+        receipt['frame_window'] = deepcopy(frame_window)
     receipt['sha256'] = digest(receipt)
     return FilmAudioMix(raw, receipt)

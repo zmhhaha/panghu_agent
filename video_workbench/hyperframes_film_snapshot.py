@@ -20,7 +20,8 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest, safe_
 from .hyperframes_film_browser import HOST_NAMES, MAX_BUNDLE_BYTES, verify_film_browser_bundle
 from .hyperframes_film_project import MAX_FILES as PROJECT_FILES, MAX_MODULES
 from .motion_snapshot import _runtime
-from .hyperframes_film_limits import MAX_FRAMES, LEGACY_MAX_FRAMES, MAX_TIMEOUT_SECONDS
+from .hyperframes_film_audio import _schedule, audio_window_has_narration
+from .hyperframes_film_limits import MAX_FRAMES, frozen_capture_mode, capture_timeout_cap, film_frame_range
 
 SCHEMA = 'video.hyperframes-film-execution-snapshot.v1'
 TRANSPORT_SCHEMA = 'video.hyperframes-film-archive.v1'
@@ -95,13 +96,12 @@ def _bundle(files, checksum, runtime, hosts):
     require(bundle['root_config']['host_files_sha256'] == hosts
         and all(sha(files['host/' + name]) == checksum for name, checksum in hosts.items()),
         'hyperframes_film_snapshot_host_mismatch', 409)
-    # Longer packages require the new streaming lifecycle; old short bundles
-    # retain their original root configuration and capture behavior.
+    # Capture mode is frozen by the trusted browser compiler, independently of
+    # duration. Historical bundles retain their original compiled behavior.
     require(0 < project['clock']['frame_count'] <= MAX_FRAMES,
             'hyperframes_film_snapshot_duration_budget')
-    if project['clock']['frame_count'] > LEGACY_MAX_FRAMES:
-        require(bundle['root_config'].get('capture_lifecycle') == 'persistent-active-modules-v1',
-                'hyperframes_film_snapshot_streaming_required')
+    require(frozen_capture_mode(bundle['root_config'], project['clock']['frame_count']) is not None,
+        'hyperframes_film_snapshot_capture_mode_invalid')
     require(bundle['root_config']['width'] % 2 == bundle['root_config']['height'] % 2 == 0,
             'hyperframes_film_snapshot_even_dimensions_required')
     return bundle, project
@@ -183,12 +183,13 @@ def unpack_film_archive(raw):
 
 
 def _metadata(files, bundle, project, *, project_revision, production_run_id,
-              image, runtime, hosts, timeout_seconds, archive):
+              image, runtime, hosts, timeout_seconds, archive, frame_window=None):
     require(type(project_revision) is int and project_revision >= 1
         and type(production_run_id) is str and _RUN.fullmatch(production_run_id)
-        and type(timeout_seconds) is int and 1 <= timeout_seconds <= (
-            MAX_TIMEOUT_SECONDS if project['clock']['frame_count'] > LEGACY_MAX_FRAMES else 1200))
-    return dict(schema=SCHEMA, project_id=project['film']['project_id'],
+        and type(timeout_seconds) is int
+        and capture_timeout_cap(bundle['root_config'], project['clock']['frame_count']) is not None
+        and 1 <= timeout_seconds <= capture_timeout_cap(bundle['root_config'], project['clock']['frame_count']))
+    value = dict(schema=SCHEMA, project_id=project['film']['project_id'],
         project_revision=project_revision, production_run_id=production_run_id,
         image=image, runtime_fingerprint=runtime, trusted_host_sha256=hosts,
         bundle_sha256=sha(files['browser-manifest.json']),
@@ -201,16 +202,22 @@ def _metadata(files, bundle, project, *, project_revision, production_run_id,
             bytes=len(archive), file_count=len(files), raw_bytes=sum(map(len, files.values()))),
         execution=dict(status='not_submitted', backend='isolated-full-film-pvc-job-1',
             evidence_scope='frozen_full_project_not_execution_or_adoption'))
+    if frame_window is not None:
+        frames = film_frame_range(project['clock']['frame_count'], frame_window)
+        _, tracks = _schedule(project)
+        value.update(frame_window=deepcopy(frame_window),
+                     window_contains_narration=audio_window_has_narration(frames, tracks))
+    return value
 
 
 def freeze_film_execution_snapshot(files, *, expected_bundle_sha256, runtime_fingerprint,
-        trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600):
+        trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600, frame_window=None):
     runtime, hosts = _release(runtime_fingerprint, image, trusted_host_sha256)
     bundle, project = _bundle(files, expected_bundle_sha256, runtime, hosts)
     archive = pack_film_archive(files)
     result = _metadata(files, bundle, project, project_revision=project_revision,
         production_run_id=production_run_id, image=image, runtime=runtime, hosts=hosts,
-        timeout_seconds=timeout_seconds, archive=archive)
+        timeout_seconds=timeout_seconds, archive=archive, frame_window=frame_window)
     require(len(canonical_bytes(result)) <= MAX_METADATA_BYTES,
             'hyperframes_film_snapshot_metadata_budget', 413)
     result['archive_base64'] = base64.b64encode(archive).decode('ascii')
@@ -250,7 +257,7 @@ def decode_film_execution_snapshot(snapshot, *, expected_snapshot_sha256,
     try:
         expected = _metadata(files, bundle, project, project_revision=metadata['project_revision'],
             production_run_id=metadata['production_run_id'], image=image, runtime=runtime, hosts=hosts,
-            timeout_seconds=metadata['timeout_seconds'], archive=archive)
+            timeout_seconds=metadata['timeout_seconds'], archive=archive, frame_window=metadata.get('frame_window'))
     except (KeyError, ValueError, TypeError):
         raise ServiceError('hyperframes_film_snapshot_invalid', 422) from None
     require(metadata == expected, 'hyperframes_film_snapshot_metadata_changed', 409)
