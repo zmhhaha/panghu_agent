@@ -413,6 +413,8 @@ class KubernetesWorkerAdapter:
             return self._status(envelope, 'failed')
         if pod['metadata'].get('deletionTimestamp'):
             return self._status(envelope, 'cancelling')
+        if not allocation['worker_start_claimed'] and self._preparation_expired(envelope):
+            return self._status(envelope, 'cancelling')
         if not pod.get('status', {}).get('podIP'):
             return self._status(envelope, 'preparing')
         remote = self._remote(envelope, pod)
@@ -440,6 +442,15 @@ class KubernetesWorkerAdapter:
             return remote.inspect(envelope)
         finally:
             remote.close()
+
+    def _preparation_expired(self, envelope):
+        from .execution_budget import preparation_deadline
+        cutoff = preparation_deadline(self.pool.policy, envelope.deadline_at)
+        if cutoff is not None and self.clock() > cutoff:
+            self.store.cancel(None, None, envelope.job_id)
+            self.cancel(envelope)
+            return True
+        return False
 
     def _stage_input_batch(self, remote, envelope):
         """Bound each controller turn and reauthorize every individual file.

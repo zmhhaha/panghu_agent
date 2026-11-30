@@ -174,6 +174,9 @@ class JobModelLimits(WireModel):
     max_output_tokens: int = Field(strict=True, ge=1, le=131072)
 
 
+from .execution_budget import MAX_LIFECYCLE_SECONDS, max_timeout_seconds
+
+
 class JobRequest(WireModel):
     api_version: Literal['1'] = '1'
     profile: str = Field(pattern=r'^[a-z][a-z0-9_.-]{0,79}$')
@@ -182,7 +185,7 @@ class JobRequest(WireModel):
     task: dict[str, Any]
     inputs: list[InputRef] = Field(default_factory=list, max_length=MAX_INPUT_FILES)
     checkpoint_ref: CheckpointRef | None = None
-    timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    timeout_seconds: int = Field(default=600, ge=1, le=MAX_LIFECYCLE_SECONDS)
     execution_deadline_at: float | None = Field(default=None, gt=0)
     model_limits: JobModelLimits | None = None
 
@@ -195,6 +198,8 @@ class JobRequest(WireModel):
 
     @model_validator(mode='after')
     def bounded_task(self):
+        if self.timeout_seconds > max_timeout_seconds(self.profile, self.profile_revision):
+            raise ValueError('Timeout exceeds this profile revision budget')
         if self.execution_deadline_at is not None and not math.isfinite(self.execution_deadline_at):
             raise ValueError('A finite absolute execution deadline is required')
         if len(canonical_bytes(self.task)) > task_byte_limit(self.profile):
@@ -455,7 +460,7 @@ class ProfilePolicy:
         if (self.engine not in {'pi', 'hermes'} or not self.name or not self.revision
                 or not self.runtime_revision or not re.fullmatch(r'sha256:[0-9a-f]{64}', self.image_digest)
                 or type(self.enabled) is not bool or type(self.supports_inputs) is not bool
-                or not 1 <= self.max_timeout_seconds <= 3600):
+                or not 1 <= self.max_timeout_seconds <= max_timeout_seconds(self.name, self.revision)):
             raise ValueError('Invalid server-owned profile policy')
         if self.execution_binding is not None:
             if (not isinstance(self.execution_binding, ExecutionBindingPins)

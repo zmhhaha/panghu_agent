@@ -10,6 +10,7 @@ import hashlib
 import math
 import time
 
+from agent_service.execution_budget import max_timeout_seconds
 from agent_service.contracts import ServiceError, canonical_bytes
 from agent_service.profiles import video_animation_review as visual
 from agent_service.profiles import video_animation_create as creation
@@ -90,7 +91,8 @@ class _AnimationGateway(MotionAgentGateway):
         route = matches[0]
         _require(route.get('configured') is True and route.get('ready') is True
                  and route.get('supports_inputs') is True and type(route.get('max_timeout_seconds')) is int
-                 and 1 <= route['max_timeout_seconds'] <= 3600, 'animation_profile_unavailable', 503)
+                 and 1 <= route['max_timeout_seconds'] <= max_timeout_seconds(self.profile, self.profile_revision),
+                 'animation_profile_unavailable', 503)
         required = route.get('required_model_capabilities')
         expected = {'text', 'tool_calls', *({'vision'} if self.visual_input else set())}
         _require(type(required) is list and all(type(item) is str for item in required)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+from agent_service.execution_budget import compilation_data_revision
 import json
 from pathlib import Path
 import sqlite3
@@ -30,6 +31,10 @@ PUBLICATION_TIMING = dict(schema='video.animation-wikiskill-publication-timing.v
 EXTENDED_PUBLICATION_SECONDS = 4200
 EXTENDED_PUBLICATION_TIMING = dict(schema='video.animation-wikiskill-publication-timing.v2',
     publication_seconds=EXTENDED_PUBLICATION_SECONDS, native_max_seconds=3600, collection_reserve_seconds=450)
+FULL_PUBLICATION_SECONDS = 9600
+FULL_PUBLICATION_TIMING = dict(schema='video.animation-wikiskill-publication-timing.v3',
+    publication_seconds=FULL_PUBLICATION_SECONDS, native_max_seconds=7200,
+    preparation_seconds=3600, execution_seconds=3600, collection_reserve_seconds=450)
 _TABLES = {'wikiskill_snapshots', 'wikiskill_jobs', 'wikiskill_releases',
            'wikiskill_active', 'wikiskill_activations'}
 
@@ -53,9 +58,10 @@ def collection_reserve_seconds(operation):
     """New jobs reserve collection time; historical jobs keep their exact clocks."""
     revision = stored_compiler_revision(operation)
     if 'publication_timing' not in operation:
-        require(revision not in {'3', '4'}, 'animation_wikiskill_publication_timing_invalid', 409)
+        require(revision not in {'3', '4', '5'}, 'animation_wikiskill_publication_timing_invalid', 409)
         return None
-    expected = EXTENDED_PUBLICATION_TIMING if revision in {'3', '4'} else PUBLICATION_TIMING
+    expected = (FULL_PUBLICATION_TIMING if revision == '5' else
+        EXTENDED_PUBLICATION_TIMING if revision in {'3', '4'} else PUBLICATION_TIMING)
     require(operation['publication_timing'] == expected
         and operation['deadline_at'] == operation['created_at'] + expected['publication_seconds'],
         'animation_wikiskill_publication_timing_invalid', 409)
@@ -65,7 +71,7 @@ def collection_reserve_seconds(operation):
 def stored_compiler_revision(operation):
     """Missing markers belong to the unchanged historical compiler contract."""
     revision = operation.get('compiler_revision', '1')
-    require(type(revision) is str and revision in {'1', '2', '3', '4'},
+    require(type(revision) is str and revision in {'1', '2', '3', '4', '5'},
             'animation_wikiskill_compiler_revision_invalid', 409)
     return revision
 
@@ -204,6 +210,8 @@ class AnimationWikiSkillStore:
             require((pointer[0] if pointer else None) == (base['id'] if base else None),
                     'animation_wikiskill_base_changed', 409)
             now, job_id = self.clock(), str(uuid4())
+            revision = '5' if compilation_mode == 'full' else '4'
+            timing = FULL_PUBLICATION_TIMING if revision == '5' else EXTENDED_PUBLICATION_TIMING
             value = dict(schema=JOB_SCHEMA, id=job_id, owner=owner, request_id=request['request_id'],
                 request_sha256=fingerprint, state='published' if unchanged else 'queued',
                 snapshot_id=source['snapshot']['id'], snapshot_sha256=source['snapshot']['sha256'],
@@ -213,8 +221,8 @@ class AnimationWikiSkillStore:
                 operation_id=job_id, job_id=None, release_id=base['id'] if unchanged else None, error=None,
                 created_at=now, updated_at=now, remote_state=None, remote_stop_proven=False,
                 remote_receipt=None, submission_attempted=False,
-                deadline_at=now + EXTENDED_PUBLICATION_SECONDS,
-                publication_timing=deepcopy(EXTENDED_PUBLICATION_TIMING), compiler_revision='4',
+                deadline_at=now + timing['publication_seconds'],
+                publication_timing=deepcopy(timing), compiler_revision=revision,
                 base_release=deepcopy(base), incremental_plan=deepcopy(plan),
                 compilation_mode=compilation_mode, compilation_fallback=deepcopy(compilation_fallback),
                 requested_publication_mode=request.get('mode', 'incremental'),
@@ -244,8 +252,8 @@ class AnimationWikiSkillStore:
         identity(owner)
         request = validate_start(body)
         stored_compiler_revision({'compiler_revision': compilation_revision})
-        snapshot = validate_snapshot(snapshot, compilation_revision=compilation_revision)
-        document = validate_input(document, compilation_revision=compilation_revision)
+        snapshot = validate_snapshot(snapshot, compilation_revision=compilation_data_revision(compilation_revision))
+        document = validate_input(document, compilation_revision=compilation_data_revision(compilation_revision))
         require(snapshot['owner'] == owner and document['snapshot']['sha256'] == snapshot['sha256']
             and document['snapshot']['owner'] == owner and document['note'] == request['note'],
             'animation_wikiskill_input_binding_mismatch', 409)
@@ -260,7 +268,8 @@ class AnimationWikiSkillStore:
                 (owner,)).fetchone()
             require(active_job is None, 'animation_wikiskill_publication_in_progress', 409)
             now, job_id = self.clock(), str(uuid4())
-            timing = EXTENDED_PUBLICATION_TIMING if compilation_revision == '3' else PUBLICATION_TIMING
+            timing = (FULL_PUBLICATION_TIMING if compilation_revision == '5' else
+                EXTENDED_PUBLICATION_TIMING if compilation_revision in {'3', '4'} else PUBLICATION_TIMING)
             value = dict(schema=JOB_SCHEMA, id=job_id, owner=owner, request_id=request['request_id'],
                 request_sha256=fingerprint, state='queued', snapshot_id=snapshot['id'],
                 snapshot_sha256=snapshot['sha256'], input_sha256=digest(document),
@@ -306,7 +315,7 @@ class AnimationWikiSkillStore:
             if value.get('schema') == ARCHIVE_SCHEMA:
                 return self.archive.open(owner, snapshot_id, expected_sha256=row['sha256'],
                     expected_archive_sha256=value['sha256'])
-            value = validate_snapshot(value, compilation_revision=compilation_revision)
+            value = validate_snapshot(value, compilation_revision=compilation_data_revision(compilation_revision))
             require(value['sha256'] == row['sha256'], 'animation_wikiskill_snapshot_changed', 409)
             return value
 
@@ -376,7 +385,7 @@ class AnimationWikiSkillStore:
                     scope='host_validated_authored_patch_merge_no_new_media_validation')
         else:
             result = validate_result(result, operation['input_sha256'], operation['input_document'],
-                                     compilation_revision=revision)
+                                     compilation_revision=compilation_data_revision(revision))
         with self._transaction() as db:
             row, value = self._job(db, owner, job_id)
             require(row['lease_token'] == token and value['state'] == 'running'
@@ -385,7 +394,7 @@ class AnimationWikiSkillStore:
             if collection_reserve_seconds(value) is not None:
                 require(self.clock() < value['deadline_at'],
                     'animation_wikiskill_publication_deadline_expired', 409)
-            if revision == '4':
+            if revision in {'4', '5'}:
                 pointer = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
                 base = value.get('base_release')
                 require((pointer[0] if pointer else None) == (base['id'] if base else None),

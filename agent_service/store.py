@@ -499,8 +499,9 @@ class Store(FileStoreMixin):
         for key, maximum in bounds.items():
             if key in pins and (type(pins[key]) is not int or not 1 <= pins[key] <= maximum):
                 raise ServiceError('invalid_execution_pins', 503)
+        from .execution_budget import max_timeout_seconds
         seconds = request.get("timeout_seconds")
-        if type(seconds) is not int or not 1 <= seconds <= 3600:
+        if type(seconds) is not int or not 1 <= seconds <= max_timeout_seconds(request.get("profile"), request.get("profile_revision")):
             raise ServiceError("invalid_timeout", 422)
         absolute_deadline = request.get('execution_deadline_at')
         if (absolute_deadline is not None and (type(absolute_deadline) not in (int, float)
