@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from .film_creation_store import packed
+from .production_git_preview_render import build_git_snapshot, supports_git_base
 from .production_sequence_store import require
 
 
@@ -96,8 +97,7 @@ class ProductionGitPreviews:
                     if error.status == 404:
                         continue
                     raise
-                if ('execution_mode' in operation['request'] or operation['request'].get('source_runtime_admission_receipt')
-                        or operation['configuration_sha256'] != self.film.creation.configuration_sha256):
+                if not supports_git_base(self.film.creation, operation):
                     continue
                 scenes = [dict(scene_id=shot['scene_id'], title=shot['title'], source_path=path)
                           for shot, path in zip(operation['request']['film']['scenes'],
@@ -138,6 +138,7 @@ class ProductionGitPreviews:
             if error.status == 404:
                 raise ServiceError('production_workspace_preview_renderer_unsupported', 409) from None
             raise
+        require(supports_git_base(self.film.creation, operation), 'production_git_preview_release_unavailable', 409)
         self.film.git_render_readiness()
         files, inputs = self.workspace._version_files(base, document)
         scenes = self._scenes(files)
@@ -153,10 +154,10 @@ class ProductionGitPreviews:
             if replay := self._replay(db, owner, idem, fingerprint):
                 return replay
             self.store._revision(project, request['expected_revision'])
-            from .production_git_preview_render import build_git_snapshot
             snapshot = build_git_snapshot(self.film.creation, db, owner, operation, index,
                                           scene['source_path'], raw, project['revision'])
             proof = dict(schema='video.formal-git-module-edit.v1', base=source, base_commit=base['commit_sha'],
+                base_configuration_sha256=operation['configuration_sha256'],
                 candidate_commit=request['commit_sha'], source_path=scene['source_path'], source_sha256=sha256(raw).hexdigest(),
                 scene_id=scene['scene_id'], source_paths=[item['source_path'] for item in scenes])
             self.film.creation.admit_git_render(db, operation, snapshot, proof, render_id, preview_id, project['revision'])

@@ -19,6 +19,18 @@ def _require(condition, code='production_git_preview_source_invalid', status=422
         raise ServiceError(code, status)
 
 
+def supports_git_base(creation, operation):
+    # Authoring policy can change independently of the admitted renderer.
+    configuration = operation['configuration']
+    return (operation['status'] == 'completed' and operation.get('stop_proven') is True
+            and operation.get('result') is not None
+            and 'execution_mode' not in operation['request']
+            and not operation['request'].get('source_runtime_admission_receipt')
+            and configuration['image'] == creation.image
+            and configuration['runtime_fingerprint'] == creation.runtime
+            and configuration['trusted_host_sha256'] == creation.hosts)
+
+
 def overlay_git_source(snapshot, files, scene_index, source_path, candidate_bytes, project_revision):
     """Keep the film clock, media, declared states and trusted browser host."""
     manifest = json.loads(files['project/manifest.json'])
@@ -78,12 +90,7 @@ def build_git_snapshot(creation, db, owner, base_render, scene_index, source_pat
                        candidate_bytes, project_revision):
     """Prepare the full-timeline render used for preview and later registration."""
     sealed = creation._read(db, 'render', base_render['id'], owner)
-    _require(sealed['status'] == 'completed' and sealed.get('stop_proven') is True
-             and sealed.get('result') is not None, 'production_git_preview_base_not_ready', 409)
-    _require('execution_mode' not in sealed['request']
-             and not sealed['request'].get('source_runtime_admission_receipt')
-             and sealed['configuration_sha256'] == creation.configuration_sha256,
-             'production_git_preview_release_unavailable', 409)
+    _require(supports_git_base(creation, sealed), 'production_git_preview_release_unavailable', 409)
     row = db.execute('SELECT snapshot FROM film_render_operations WHERE id=?', (sealed['id'],)).fetchone()
     _require(row is not None, 'production_git_preview_base_not_ready', 409)
     snapshot = json.loads(row[0])

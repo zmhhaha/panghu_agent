@@ -37,6 +37,7 @@ function previewError(code) {
     production_workspace_shot_source_too_large: '镜头源码超过 Git 预览支持的大小上限。',
     production_workspace_preview_scene_missing: '基准制作版本中没有这个镜头。',
     production_workspace_preview_renderer_unsupported: '该制作版本暂不支持 Git 单镜头预览。',
+    production_git_preview_release_unavailable: '该制作版本绑定的渲染环境当前不可用。',
     production_workspace_preview_not_ready: '单镜头预览尚未完成，请重新读取制作状态。',
     production_git_preview_source_unchanged: '提交中的镜头源码与基准版本相同。',
     revision_conflict: '项目已更新，请重新读取制作状态后再试。',

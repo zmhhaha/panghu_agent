@@ -886,12 +886,14 @@ class FilmCreationStore:
         project_id, owner = base['project_id'], base['owner']
         require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?',
                            (project_id,)).fetchone()[0] < 64, 'film_creation_render_limit', 409)
-        request = dict(base['request'], expected_revision=revision, timeout_seconds=snapshot['timeout_seconds'])
+        request = dict(base['request'], expected_revision=revision, timeout_seconds=snapshot['timeout_seconds'],
+                       configuration_sha256=self.configuration_sha256)
         self._film(db, owner, project_id, request)
         idem = 'git-preview:' + preview_id
         now = time.time()
         op = dict(base, id=render_id, request_key=idem, request_sha256=digest(request), request=request,
             status='queued', error=None, created_at=now, finished_at=None, deadline_at=now + request['timeout_seconds'],
+            configuration=deepcopy(self.configuration), configuration_sha256=self.configuration_sha256,
             snapshot_sha256=snapshot['sha256'], submit_attempted=False, cancel_requested=False, stop_proven=False,
             result=None, git_edit=proof, git_registered=False)
         # The original assembly's Agent receipts do not describe the Git edit.

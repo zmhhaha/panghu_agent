@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_workspace import ProductionWorkspace, _archive_files
 from video_workbench.production_workspace_git import WorkspaceGit
@@ -113,6 +113,13 @@ def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(
     for _ in range(2):
         workspace.tick()
     previews = workspace.git_previews
+    original_configuration = env.creation.configuration_sha256
+    updated = dict(env.creation.configuration, bundle_manifest_sha256=digest('new authoring bundle'))
+    updated.pop('sha256')
+    monkeypatch.setattr(env.creation, 'configuration', dict(updated, sha256=digest(updated)))
+    with monkeypatch.context() as patch:
+        patch.setattr(env.creation, 'image', 'different-renderer-image')
+        assert previews.catalogue(OWNER, project_id)['bases'] == []
     catalogue = previews.catalogue(OWNER, project_id)
     base = catalogue['bases'][0]
     scene = base['scenes'][1]
@@ -136,6 +143,9 @@ def test_verified_git_shot_becomes_next_formal_version_on_explicit_registration(
         previews.register(OWNER, project_id, operation['id'], revision, 'register-first')
     with env.store.transaction() as db:
         row = previews._row(db, OWNER, project_id, operation['id'])
+        render = env.creation._read(db, 'render', row['render_id'], OWNER)
+        assert render['configuration_sha256'] == env.creation.configuration_sha256
+        assert render['git_edit']['base_configuration_sha256'] == original_configuration
     finish_render(env, row['render_id'])
     assert previews.catalogue(OWNER, project_id)['previews'][0]['status'] == 'completed'
     with pytest.raises(ServiceError, match='production_sequence_source_not_found'):
