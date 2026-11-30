@@ -26,7 +26,7 @@ def validate_request(request):
     require(type(request) is dict and set(request) == {
         'expected_revision', 'timeout_seconds', 'execution_mode'}, 'invalid_production_export_retry_request')
     require(type(request['expected_revision']) is int and request['expected_revision'] >= 1
-        and type(request['timeout_seconds']) is int and 1 <= request['timeout_seconds'] <= 1200
+        and type(request['timeout_seconds']) is int and 1 <= request['timeout_seconds'] <= 3600
         and request['execution_mode'] == STREAM_MODE, 'invalid_production_export_retry_request')
 
 

@@ -20,8 +20,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest, safe_
 from .hyperframes_film_browser import HOST_NAMES, MAX_BUNDLE_BYTES, verify_film_browser_bundle
 from .hyperframes_film_project import MAX_FILES as PROJECT_FILES, MAX_MODULES
 from .motion_snapshot import _runtime
-from .hyperframes_film_limits import (MAX_FRAMES, LEGACY_MAX_FRAMES, MAX_TIMEOUT_SECONDS,
-    frozen_capture_mode)
+from .hyperframes_film_limits import MAX_FRAMES, frozen_capture_mode, capture_timeout_cap
 
 SCHEMA = 'video.hyperframes-film-execution-snapshot.v1'
 TRANSPORT_SCHEMA = 'video.hyperframes-film-archive.v1'
@@ -186,8 +185,9 @@ def _metadata(files, bundle, project, *, project_revision, production_run_id,
               image, runtime, hosts, timeout_seconds, archive):
     require(type(project_revision) is int and project_revision >= 1
         and type(production_run_id) is str and _RUN.fullmatch(production_run_id)
-        and type(timeout_seconds) is int and 1 <= timeout_seconds <= (
-            MAX_TIMEOUT_SECONDS if project['clock']['frame_count'] > LEGACY_MAX_FRAMES else 1200))
+        and type(timeout_seconds) is int
+        and capture_timeout_cap(bundle['root_config'], project['clock']['frame_count']) is not None
+        and 1 <= timeout_seconds <= capture_timeout_cap(bundle['root_config'], project['clock']['frame_count']))
     return dict(schema=SCHEMA, project_id=project['film']['project_id'],
         project_revision=project_revision, production_run_id=production_run_id,
         image=image, runtime_fingerprint=runtime, trusted_host_sha256=hosts,

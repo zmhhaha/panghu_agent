@@ -13,6 +13,7 @@ from agent_service.contracts import canonical_bytes,digest
 from agent_service.profiles.video_animation_film_module_contract import validate_author_film
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .hyperframes_film_browser import HOST_NAMES
+from .hyperframes_film_limits import EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS
 from .hyperframes_film_snapshot import _release
 
 SCHEMA='video.film-recorded-export-admission.v1'
@@ -20,7 +21,8 @@ RECEIPT_SCHEMA='video.film-recorded-export-receipt.v1'
 CONFIGURATION_SCHEMA='video.film-recorded-export-configuration.v1'
 SCOPE='exact-completed-recorded-module-film-export-only'
 CAPTURE_MODE='streaming-png-v2'
-BUDGET=dict(new_scene_modules=0,new_recordings=0,whole_film_renders=1,max_timeout_seconds=1200)
+BUDGET=dict(new_scene_modules=0,new_recordings=0,whole_film_renders=1,
+    max_timeout_seconds=EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS)
 EVIDENCE_FIELDS=frozenset({'runtime_delta','short_stream_completion','cancellation',
     'source_determinism','source_inventory'})
 MODULE_FIELDS=frozenset({'scene_id','operation_id','version_id','package_sha256',
@@ -114,7 +116,7 @@ def validate_policy(value):
         require(library.get('use_wikiskill') is True and type(library.get('release_sequence')) is int and library['release_sequence']>0)
         checksum(library.get('release_sha256'));identifier(library.get('release_id'))
     from .hyperframes_film_limits import LEGACY_MAX_FRAMES,MAX_TIMEOUT_SECONDS
-    maximum=1200 if round(film['total_seconds']*24)<=LEGACY_MAX_FRAMES else MAX_TIMEOUT_SECONDS
+    maximum=EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS if round(film['total_seconds']*24)<=LEGACY_MAX_FRAMES else MAX_TIMEOUT_SECONDS
     require(type(value['budget']['max_timeout_seconds']) is int and 1<=value['budget']['max_timeout_seconds']<=maximum)
     modules,recordings=source['modules'],source['recordings']
     require(type(modules) is list and type(recordings) is list and len(modules)==len(recordings)==count)

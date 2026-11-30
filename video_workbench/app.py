@@ -262,7 +262,7 @@ class Revision(Fields):
 
 
 class ProductionExportRetry(Revision):
-    timeout_seconds: int = Field(ge=1, le=1200, strict=True)
+    timeout_seconds: int = Field(ge=1, le=3600, strict=True)
     execution_mode: Literal['streaming-png-v2']
 
 

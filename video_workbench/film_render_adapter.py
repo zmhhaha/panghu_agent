@@ -18,7 +18,6 @@ from . import media
 from .hyperframes_film_snapshot import verify_film_execution_snapshot
 from .motion_render_adapter import (RemoteMotionRenderer, IDENTITY, TERMINAL, UNAVAILABLE,
     safe_progress, safe_diagnostic)
-from .hyperframes_film_limits import LEGACY_MAX_FRAMES
 
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
 _STATES = TERMINAL | {'queued', 'running', 'cancelling'}
@@ -79,9 +78,11 @@ class RemoteFilmRenderer(RemoteMotionRenderer):
             wait_seconds=1800 if wait_seconds is None else wait_seconds)
 
     def _wait_budget(self, snapshot):
-        if self._automatic_wait and snapshot['clock']['frame_count'] > LEGACY_MAX_FRAMES:
-            # Include the fixed Job deadline and its cleanup margin. This
-            # never grants the job a longer execution deadline or overrides
+        if self._automatic_wait:
+            # The render entry has already verified the frozen mode and time
+            # grant. Include that fixed Job deadline and its cleanup margin.
+            # Historical short grants remain <=1200, below the default wait.
+            # This never grants the job a longer execution deadline or overrides
             # a caller's explicitly bounded polling/recovery policy.
             return max(self.wait_seconds, snapshot['timeout_seconds'] + 150)
         return self.wait_seconds

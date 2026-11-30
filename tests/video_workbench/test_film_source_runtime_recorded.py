@@ -175,6 +175,15 @@ def test_recorded_receipt_cannot_select_another_run_intent_package_or_wav(record
         recordings=case.env.creation._recordings(db,case.env.store._project(db,OWNER,case.source['project_id']),case.source['film'])
     assert admission.validate_recordings(case.policy,recordings)
     assert receipt['new_scene_modules']==receipt['new_recordings']==0 and receipt['whole_film_renders']==1
+    assert receipt['max_timeout_seconds']==3600
+    limited=deepcopy(case.policy);limited['budget']['max_timeout_seconds']=1200;seal(limited)
+    limited_configuration=admission.execution_configuration(limited)
+    limited_receipt=admission.make_receipt(limited,case.source,case.source['id'],limited_configuration,export_intent_key=key)
+    assert limited_receipt['max_timeout_seconds']==1200
+    over=deepcopy(limited_receipt);over['max_timeout_seconds']=3600;seal(over)
+    with pytest.raises(ServiceError):
+        admission.validate_receipt(limited,over,target_run_id=case.source['id'],
+            target_configuration_sha256=limited_configuration['sha256'])
     for change in ('run','key','configuration','wav'):
         altered=deepcopy(receipt)
         if change=='run':altered['target_run_id']='different-run'
@@ -197,18 +206,19 @@ def test_recorded_receipt_cannot_select_another_run_intent_package_or_wav(record
 
 def test_recorded_policy_rejects_rehashed_capability_budget_and_inventory_expansion(recorded_bridge):
     case=recorded_bridge
-    for change in ('author','recording','exports','timeout','engines','target_resource','module_config','audio','delta','bool_budget','evidence_path'):
+    for change in ('author','recording','exports','timeout','engines','target_resource','module_config','audio','delta','bool_budget','bool_timeout','evidence_path'):
         policy=deepcopy(case.policy)
         if change=='author':policy['budget']['new_scene_modules']=1
         elif change=='recording':policy['budget']['new_recordings']=1
         elif change=='exports':policy['budget']['whole_film_renders']=2
-        elif change=='timeout':policy['budget']['max_timeout_seconds']=1201
+        elif change=='timeout':policy['budget']['max_timeout_seconds']=3601
         elif change=='engines':policy['target']['runtime_capabilities']['allowed_engines'].append('canvas')
         elif change=='target_resource':policy['target']['resource_authoring']={}
         elif change=='module_config':policy['source']['modules'][0]['configuration_sha256']='0'*64
         elif change=='audio':policy['source']['recordings'][0]['audio_sha256']='0'*64
         elif change=='delta':policy['host_delta']=[dict(file='hyperframes_film_browser.mjs',source_sha256='0'*64,target_sha256='1'*64)]
         elif change=='bool_budget':policy['budget']['whole_film_renders']=True
+        elif change=='bool_timeout':policy['budget']['max_timeout_seconds']=True
         else:policy['evidence']['runtime_delta']['reference']='subdirectory/report.json'
         seal(policy)
         with pytest.raises(ServiceError):admission.validate_policy(policy)

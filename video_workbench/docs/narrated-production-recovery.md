@@ -66,10 +66,12 @@ POST /api/production-runs/{run_id}/retry-export
 Idempotency-Key: one-persistent-export-retry-key
 Content-Type: application/json
 
-{"expected_revision":26,"timeout_seconds":1200,"execution_mode":"streaming-png-v2"}
+{"expected_revision":26,"timeout_seconds":3600,"execution_mode":"streaming-png-v2"}
 ```
 
-同样支持 `/api/v1/`。revision 与执行预算必须明确传入；短片不得超过 1200 秒。
+同样支持 `/api/v1/`。revision 与执行预算必须明确传入；显式流式续导出不得超过
+3600 秒，且不能超过这次精确执行准入授权的预算。原有默认值、历史非流式上限
+及旧操作的冻结期限保持原样；续导出会创建独立的新期限。
 旧导出必须已处于失败终态且有停止证明，活动、未知、孤立或无停止证据的工作
 会阻止重试。项目内容、录音、全部模块包、资产、时钟、目标及 WikiSkill 绑定
 均重新校验。服务保留原失败操作、snapshot、期限和完整原 run，持久保存一次

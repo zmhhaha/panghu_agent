@@ -17,8 +17,8 @@ from video_workbench import hyperframes_film_execution as X
 from video_workbench import hyperframes_film_export as E
 from video_workbench import hyperframes_film_snapshot as S
 from video_workbench.hyperframes_film_browser import verify_film_browser_bundle
-from video_workbench.hyperframes_film_limits import (FRAME_FILES_MODE, PERSISTENT_LIFECYCLE,
-    STREAM_MODE, frozen_capture_mode)
+from video_workbench.hyperframes_film_limits import (EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS,
+    FRAME_FILES_MODE, PERSISTENT_LIFECYCLE, STREAM_MODE, capture_timeout_cap, frozen_capture_mode, render_timeout)
 from test_hyperframes_film_streaming import long_bundle, synthetic_stream_capture
 
 
@@ -60,17 +60,51 @@ def test_840_frame_mode_only_changes_trusted_capture_metadata_not_five_modules_c
     assert S.decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'], **release) == files
 
 
-@pytest.mark.parametrize('mode', [None, STREAM_MODE])
-def test_short_capture_mode_cannot_expand_the_1200_second_execution_grant(mode, monkeypatch, tmp_path):
+@pytest.mark.parametrize('mode,cap', [(None, 1200), (STREAM_MODE, 3600), (FRAME_FILES_MODE, 1200)])
+def test_only_explicit_short_stream_mode_has_the_3600_second_cap(mode, cap, monkeypatch, tmp_path):
     files, checksum, release = short_bundle(mode)
+    root = json.loads(files['host/config.json'])
+    assert capture_timeout_cap(root, 840) == cap
+    assert render_timeout(840) == 600
+    assert EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS == 3600
+    accepted = S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
+        project_revision=1, production_run_id='short-persistent-test', timeout_seconds=cap, **release)
+    assert S.decode_film_execution_snapshot(accepted, expected_snapshot_sha256=accepted['sha256'], **release) == files
     monkeypatch.setattr(E, '_run', lambda *args, **kwargs: pytest.fail('reject before starting a process'))
     with pytest.raises(ServiceError):
         S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
-            project_revision=1, production_run_id='short-persistent-test', timeout_seconds=1201, **release)
+            project_revision=1, production_run_id='short-persistent-test', timeout_seconds=cap + 1, **release)
     with pytest.raises(ServiceError):
         E.export_film_browser_bundle(files, expected_bundle_sha256=checksum,
-            scratch_dir=tmp_path, timeout_seconds=3600)
+            scratch_dir=tmp_path, timeout_seconds=cap + 1)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_rehashing_a_legacy_short_timeout_does_not_acquire_the_streaming_grant():
+    files, checksum, release = short_bundle()
+    snapshot = S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
+        project_revision=1, production_run_id='short-persistent-test', timeout_seconds=1200, **release)
+    snapshot['timeout_seconds'] = 3600
+    snapshot['sha256'] = digest({key: value for key, value in snapshot.items() if key != 'sha256'})
+    with pytest.raises(ServiceError):
+        S.decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'], **release)
+
+
+def test_rehashing_stream_mode_to_frame_files_cannot_keep_a_3600_second_grant():
+    files, _, release = short_bundle(STREAM_MODE)
+    modified, checksum = changed_root(files, lambda root: (root.update(capture_mode=FRAME_FILES_MODE),
+        root.pop('capture_lifecycle')))
+    with pytest.raises(ServiceError):
+        S.freeze_film_execution_snapshot(modified, expected_bundle_sha256=checksum,
+            project_revision=1, production_run_id='short-persistent-test', timeout_seconds=3600, **release)
+
+
+@pytest.mark.parametrize('mode', [None, STREAM_MODE])
+def test_default_short_deadline_remains_600_seconds_for_both_modes(mode):
+    files, checksum, release = short_bundle(mode)
+    snapshot = S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
+        project_revision=1, production_run_id='short-persistent-test', **release)
+    assert snapshot['timeout_seconds'] == 600
 
 
 @pytest.mark.parametrize('change', [
@@ -111,14 +145,14 @@ def test_35_second_stream_uses_one_real_encoder_and_passes_executor_custody_with
     files, checksum, release = short_bundle(STREAM_MODE)
     original = dict(files)
     snapshot = S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
-        project_revision=1, production_run_id='short-persistent-test', timeout_seconds=1200, **release)
+        project_revision=1, production_run_id='short-persistent-test', timeout_seconds=3600, **release)
     scratch, inputs, output = [tmp_path / name for name in ('scratch', 'inputs', 'output')]
     for path in (scratch, inputs, output):
         path.mkdir()
     synthetic_stream_capture(monkeypatch)
     started = time.monotonic()
     exported = E.export_film_browser_bundle(files, expected_bundle_sha256=checksum,
-        scratch_dir=scratch, timeout_seconds=1200)
+        scratch_dir=scratch, timeout_seconds=3600)
     elapsed = time.monotonic() - started
     record_property('synthetic_transport_real_encoding_seconds', elapsed)
     assert files == original and not list(scratch.iterdir())

@@ -23,8 +23,8 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .hyperframes_film_audio import mix_film_audio
 from .hyperframes_film_browser import verify_film_browser_bundle
 from .hyperframes_film_limits import (
-    MAX_FRAMES, LEGACY_MAX_FRAMES, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
-    MAX_STREAM_FRAME_BYTES, STREAM_MODE, frozen_capture_mode,
+    MAX_FRAMES, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
+    MAX_STREAM_FRAME_BYTES, STREAM_MODE, frozen_capture_mode, capture_timeout_cap,
 )
 
 SCHEMA = 'video.hyperframes-film-offline-export.v1'
@@ -251,8 +251,10 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
     mode = frozen_capture_mode(config, count)
     _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
     streaming = mode == STREAM_MODE
-    # A faster capture mode does not enlarge a short film's time grant.
-    _require(timeout_seconds <= (MAX_TIMEOUT_SECONDS if count > LEGACY_MAX_FRAMES else 1200))
+    # Only the explicit, verified short-stream contract admits an hour. A
+    # historical short bundle never acquires that cap from its receipt alone.
+    cap = capture_timeout_cap(config, count)
+    _require(cap is not None and timeout_seconds <= cap)
     _require(0 < count <= MAX_FRAMES, 'hyperframes_film_export_duration_budget')
     # yuv420p's even dimensions are a delivery requirement, not a silent crop.
     _require(config['width'] % 2 == 0 and config['height'] % 2 == 0,

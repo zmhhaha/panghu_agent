@@ -1752,7 +1752,7 @@ class ProductionRunStore:
             result = dict(schema='video.production-export-retry-preflight.v1', run_id=run_id,
                 project_id=run['project_id'], expected_revision=project['revision'], run_sha256=digest(run),
                 admission_readiness_checked=False, submissions=0, new_recordings=0, new_scene_modules=0,
-                whole_film_renders=1, maximum_timeout_seconds=1200, eligible=False)
+                whole_film_renders=1, maximum_timeout_seconds=3600, eligible=False)
             try:
                 material = inspect(self, db, run, project)
             except ServiceError as error:

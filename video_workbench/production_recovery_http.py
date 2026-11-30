@@ -25,7 +25,7 @@ def production_api_contract():
             export_retry_preflight='GET /api/production-runs/{run_id}/retry-export (read-only stopped narrated export custody; does not probe admission)',
             retry_export=dict(method='POST',path='/api/production-runs/{run_id}/retry-export',
                 body={'expected_revision':'current project integer revision',
-                    'timeout_seconds':'explicit integer 1-1200', 'execution_mode':'streaming-png-v2'},
+                    'timeout_seconds':'explicit integer 1-3600, additionally bounded by its exact admitted policy', 'execution_mode':'streaming-png-v2'},
                 headers={'Idempotency-Key':'one persistent key, 8-128 letters, digits, underscore, dot, colon or hyphen'},
                 semantics='One new export on the same run after a verified stopped failure; reuse all completed modules and original recordings, frozen film and library binding; no authoring or speech. Requires independently admitted recorded-export execution.'),
             audio='GET /api/audio-versions/{version_id}/audio',
