@@ -29,7 +29,7 @@ from agent_service.runtime import adapter
 ])
 def test_cli_tool_selection_exposes_only_contract_authorized_tools(name, expected):
     from agent_service.domain_runtime import DomainExecutionProfile
-    profile = DomainExecutionProfile(SimpleNamespace(name=name), 'fixture-bundle')
+    profile = DomainExecutionProfile(SimpleNamespace(name=name, revision='1'), 'fixture-bundle')
     assert profile.allowed_tools == expected
 
 

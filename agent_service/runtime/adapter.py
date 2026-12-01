@@ -31,6 +31,7 @@ from ..pi_cage import PI_PACKAGE, PI_VERSION, PI_CLI, verify_runtime
 
 COMPACTOR_PATH = Path(__file__).with_name("jsonl_compactor.mjs")
 COMPACTOR_SHA256 = "7d7b158694e9b2eca70770ca657d3e945e3f2998c5f8328d4f193de1b426c791"
+RUNTIME_VERSION_PROBE_TIMEOUT_SECONDS = 60.0
 OUTPUT_STAT_KEYS = frozenset({"raw_bytes", "raw_lines", "raw_max_line_bytes", "output_bytes",
                               "output_lines", "output_max_line_bytes", "message_updates", "tool_updates"})
 MODEL_RETRY_DELAY_SECONDS = 2.0
@@ -454,11 +455,11 @@ class PiRuntime:
             for stream, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
                 threading.Thread(target=read_version, args=(pipe, stream), daemon=True).start()
             responses = []
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + RUNTIME_VERSION_PROBE_TIMEOUT_SECONDS
             while len(responses) < 2:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, 5)
+                    raise subprocess.TimeoutExpired(command, RUNTIME_VERSION_PROBE_TIMEOUT_SECONDS)
                 stream, data = chunks.get(timeout=remaining)
                 if len(data) > 100:
                     raise RuntimeExecutionError("runtime_not_ready", "Runtime version output exceeds its bound")

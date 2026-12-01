@@ -28,6 +28,7 @@ from fastapi import Request
 from agent_service.contracts import (ExecutionEnvelope, InlineFile, StagedInputFile, JobRequest, ServiceError,
     TERMINAL_STATES, WorkerResult, canonical_bytes, digest, verify_receipt)
 from agent_service.confinement import ensure_controller_confinement
+from agent_service.runtime import RuntimeExecutionError
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
     _read_operator_json, build_pi_runtime_settings, host_policy, PI_ADAPTER_REVISION)
 
@@ -672,6 +673,25 @@ def _record_learning_source_check(event, observations):
                 if type(check.get(key)) is int and 1 <= check[key] <= 524290}))
 
 
+def _native_readiness_before_model(policy):
+    return (policy.engine == 'pi' and policy.revision == '1' and policy.name in {
+        'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'})
+
+
+def _candidate_failure(error):
+    code = error.code if isinstance(error, ServiceError) else 'candidate_probe_failed'
+    value = dict(status='candidate_probe_failed', code=code, error_type=type(error).__name__,
+        production_acceptance_created=False)
+    if isinstance(error, RuntimeExecutionError) and error.code in {
+            'runtime_not_ready', 'configuration_missing', 'process_safety_unverified',
+            'runtime_busy', 'runtime_error', 'unsafe_workspace', 'cancelled', 'timed_out',
+            'runtime_protocol_error', 'runtime_idle_timeout', 'runtime_output_limit',
+            'runtime_raw_output_limit', 'runtime_exit', 'event_sink_error', 'model_mismatch',
+            'model_error', 'model_http_transient'}:
+        value['runtime_error_code'] = error.code
+    return value
+
+
 def build_candidate_driver(config, credentials, scope, stopper, observations):
     """Explicit admin-only factory using measured preflights, no acceptance file."""
     from agent_service.domain_runtime import DomainExecutionProfile
@@ -681,7 +701,8 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     # The new input channel must complete before claiming this execution.
     # Constructing the measured native SDK performs no model request. The
     # worker still requires a successful round trip before host.start below.
-    require(not policy.enabled and (large_staging or observations['model_round_trip']['status'] == 200)
+    require(not policy.enabled and (large_staging or _native_readiness_before_model(policy)
+        or observations.get('model_round_trip', {}).get('status') == 200)
         and observations['isolation']['detached_writers_stopped'] is True
         and observations['isolation']['read_only_mount_measured'] is True)
     root, manifest, checksum, skills, hashes = measured_package(config, policy, CONTROL)
@@ -773,11 +794,18 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
         **preliminary._source_provenance())
     # These prerequisite booleans are derived from this actual probe, not from a
     # manufactured production approval or a user-supplied all-true record.
-    runtime = PiRuntime(replace(settings, capability_verified=bool(pi_version and node_version),
+    verified_settings = replace(settings, capability_verified=bool(pi_version and node_version),
         model_verified=observations.get('model_round_trip', {}).get('status') == 200,
         isolation_verified=all(observations['isolation'].get(key) is True for key in
             ('control_unreadable', 'input_write_denied', 'caps_empty', 'no_new_privileges',
-             'read_only_mount_measured', 'arbitrary_mount_denied', 'detached_writers_stopped', 'private_kernel_scope'))), profile=profile)
+             'read_only_mount_measured', 'arbitrary_mount_denied', 'detached_writers_stopped', 'private_kernel_scope')))
+    if _native_readiness_before_model(policy):
+        # Keep the actual measured version cache for the immediate start check.
+        # Normal identity invalidation and its existing TTL still apply.
+        preliminary.settings = verified_settings
+        runtime = preliminary
+    else:
+        runtime = PiRuntime(verified_settings, profile=profile)
     def wire(request):
         require(request.execution_id == scope.attempt_id, 'candidate_scope_mismatch')
         require(not stopper.consumed, 'candidate_scope_consumed')
@@ -1106,7 +1134,8 @@ def run_worker(origin):
         response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
         _record_candidate_round_trip(driver, observations, response)
     staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
-    if not staged:
+    native_first = _native_readiness_before_model(policy)
+    if not staged and not native_first:
         round_trip()
     stopper = StopGroup(*[LinuxUidStopController(CONTROL / name, scope.attempt_id, scope.pod_uid,
         scope.request_sha256, agent_uid=uid) for name, uid in
@@ -1118,6 +1147,10 @@ def run_worker(origin):
     try:
         if staged:
             envelope = _stage_candidate_inputs(host, envelope, client, origin, headers, pod_uid, observations)
+            round_trip(driver)
+        elif native_first:
+            # The real SDK has passed local resource/version checks. Its model
+            # flag stays false until this actual completed connectivity response.
             round_trip(driver)
         # This local WorkerHost admission is confined to the administrative
         # process. The operator registry and all production routes stay disabled.
@@ -1228,9 +1261,7 @@ def main(argv=None):
         return 0
     except Exception as error:
         # HTTP/native/model exceptions and package dictionaries may carry keys.
-        code = error.code if isinstance(error, ServiceError) else 'candidate_probe_failed'
-        print(json.dumps({'status': 'candidate_probe_failed', 'code': code,
-            'error_type': type(error).__name__, 'production_acceptance_created': False}), flush=True)
+        print(json.dumps(_candidate_failure(error)), flush=True)
         return 1
 
 
