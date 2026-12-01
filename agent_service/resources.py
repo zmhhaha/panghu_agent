@@ -135,7 +135,7 @@ def measured_package(config, policy, control_root):
     elif policy.name == 'video.animation-wikiskill-compile.v4':
         from .profiles import video_animation_wikiskill_v4 as module
         if policy.revision in {'4', '5'}:
-            module = module.large_bundle()
+            module = module.large_bundle(policy.revision, bundle_revision=pins.bundle_revision)
         root = module.BUNDLE_ROOT
         mandatory = {'manifest.json', *module.BUNDLE_FILES}
         module.verified_bundle()

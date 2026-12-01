@@ -50,6 +50,7 @@ def installed_sdk(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bundle, 'BUNDLE_ROOT', InstalledPath(bundle.BUNDLE_ROOT))
     monkeypatch.setattr(bundle, 'LARGE_BUNDLE_ROOT', InstalledPath(bundle.LARGE_BUNDLE_ROOT))
+    monkeypatch.setattr(bundle, 'ERRATA_BUNDLE_ROOT', InstalledPath(bundle.ERRATA_BUNDLE_ROOT))
     monkeypatch.setattr(probe, 'CONTROL', InstalledPath(tmp_path / 'control'))
     monkeypatch.setattr(probe, 'WORK', tmp_path / 'workspace')
     probe.CONTROL.mkdir(mode=0o700)
@@ -102,7 +103,7 @@ def test_real_factory_keeps_old_settings_and_measures_exact_new_package(installe
     assert type(driver.runtime.settings) is adapter.RuntimeSettings
     assert driver.runtime.settings.model_max_tokens == (8192 if revision == '4' else 32768)
     assert driver.runtime._custom_model_definition()['maxTokens'] == (8192 if revision == '4' else 32768)
-    assert driver.runtime.settings.bundle_root == (bundle.LARGE_BUNDLE_ROOT if revision == '4' else bundle.BUNDLE_ROOT)
+    assert driver.runtime.settings.bundle_root == (bundle.ERRATA_BUNDLE_ROOT if revision == '4' else bundle.BUNDLE_ROOT)
     assert driver.runtime.settings.model_verified is (revision != '4')
     assert driver.ready is (revision != '4')
     assert ('model_round_trip' in measured) is (revision != '4')

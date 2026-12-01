@@ -58,6 +58,7 @@ def animation_profile_bundles():
         (wikiskill_v3.BUNDLE_ROOT, wikiskill_v3.BUNDLE_FILES, wikiskill_v3.verified_bundle),
         (wikiskill_v4.BUNDLE_ROOT, wikiskill_v4.BUNDLE_FILES, wikiskill_v4.verified_bundle),
         (wikiskill_v4.large_bundle().BUNDLE_ROOT, wikiskill_v4.BUNDLE_FILES, wikiskill_v4.verified_large_bundle),
+        (wikiskill_v4.ERRATA_BUNDLE_ROOT, wikiskill_v4.BUNDLE_FILES, wikiskill_v4.verified_errata_bundle),
         (film_module.BUNDLE_ROOT, film_module.BUNDLE_FILES, film_module.verified_bundle),
         (film_module.BUNDLE_ROOT.parent / 'animation-film-module-v1', film_module.BUNDLE_FILES,
          lambda: film_module.verified_bundle('animation-film-module-v1')),
@@ -543,7 +544,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             'agent_service/resources/animation-wikiskill-v2/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md')} | {
             'agent_service/resources/' + revision + '/' + name
-                for revision in ('animation-wikiskill-v3', 'animation-wikiskill-v4','animation-wikiskill-incremental')
+                for revision in ('animation-wikiskill-v3', 'animation-wikiskill-v4','animation-wikiskill-incremental',
+                                 'animation-wikiskill-incremental-errata-v1')
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md')} | {
             'agent_service/resources/animation-collaboration-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'collaboration-procedure/SKILL.md')} | {

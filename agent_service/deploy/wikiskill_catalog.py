@@ -48,7 +48,7 @@ def role(profile):
 def measure_wikiskill_bundle(profile, profile_revision='1'):
     module = role(profile)
     if profile == PROFILES[4] and profile_revision in {'4', '5'}:
-        module = module.large_bundle()
+        module = module.large_bundle(profile_revision)
     content = module.verified_bundle()
     raw = (module.BUNDLE_ROOT / 'manifest.json').read_bytes()
     require(hashlib.sha256(raw).hexdigest() == module.BUNDLE_MANIFEST_SHA256,
@@ -74,7 +74,7 @@ def prepare_wikiskill_catalog(current, *, profile, worker_image, source_pool_id,
         'wikiskill_worker_latest_digest_required')
     manifests, _ = measure_wikiskill_bundle(profile, profile_revision)
     if profile == PROFILES[4] and profile_revision in {'4', '5'}:
-        module = module.large_bundle()
+        module = module.large_bundle(profile_revision)
     require(resource_manifests == manifests, 'wikiskill_bundle_manifest_mismatch')
     pool, source = _pool(current, existing, source_pool_id)
     previous_environment = existing.environment(source.tool_environment.name, source.tool_environment.revision)

@@ -18,10 +18,11 @@ PROFILE='video.animation-wikiskill-compile.v4'
 def measure_registered(config, tmp_path, monkeypatch):
     policy=host_policy(config);bundle=_host_registry(config).bundle(
         policy.execution_binding.bundle_name,policy.execution_binding.bundle_revision)
+    selected=module.large_bundle(config.profile.revision,bundle_revision=bundle.revision)
     copied=tmp_path/'image-owned-large-bundle';copied.mkdir()
     for item in bundle.resources:
         target=copied/item.name;target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes((module.LARGE_BUNDLE_ROOT/item.name).read_bytes())
+        target.write_bytes((selected.BUNDLE_ROOT/item.name).read_bytes())
 
     class OwnedStat:
         def __init__(self,value):
@@ -35,7 +36,8 @@ def measure_registered(config, tmp_path, monkeypatch):
             except ValueError:return value
             return OwnedStat(value)
 
-    root=OwnedPath(copied);monkeypatch.setattr(module,'LARGE_BUNDLE_ROOT',root)
+    root=OwnedPath(copied);monkeypatch.setattr(module,
+        'ERRATA_BUNDLE_ROOT' if bundle.revision==module.ERRATA_BUNDLE_REVISION else 'LARGE_BUNDLE_ROOT',root)
     control=tmp_path/'control';control.mkdir()
     actual_root,manifest,checksum,skills,hashes=resources.measured_package(config,policy,control)
     expected=dict(bundle_revision=bundle.revision,
@@ -62,4 +64,4 @@ def test_budget_revision_and_original_revision_measure_the_registered_large_bund
         worker_image=IMAGE,source_pool_id='existing-pool',resource_manifests=manifests)
     config=HostConfig.model_validate(hosts[PROFILE])
     result=measure_registered(config,tmp_path,monkeypatch)
-    assert result['bundle_revision']==module.LARGE_BUNDLE_REVISION
+    assert result['bundle_revision']==module.large_bundle(revision).BUNDLE_REVISION
