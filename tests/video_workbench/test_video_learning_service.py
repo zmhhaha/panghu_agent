@@ -334,6 +334,11 @@ def test_manual_capture_keeps_unverified_motion_audio_and_never_publishes(system
     records = service.capture_wikiskill_records('developer')
     works = [row['content'] for row in records if row['kind'] == 'video_learning_work']
     assert len(works) == 1 and all(row['audio_verified'] is False for row in works)
+    descriptions = [row['content'] for row in records if row['kind'] == 'video_learning_rendering_method']
+    assert len(descriptions) == len(works)
+    from video_workbench.wikiskill_capture import iter_learning_records
+    streamed = {row['record_id']: row for row in iter_learning_records(service.store, 'developer', 'video')}
+    assert all(streamed[row['record_id']] == row for row in records if row['kind'] == 'video_learning_rendering_method')
     assert all(row['continuous_motion_verified'] is False for row in works)
     assert calls == len(author.submissions) + len(reviewer.submissions)
     assert service.get('developer', project['id'])['published'] is False

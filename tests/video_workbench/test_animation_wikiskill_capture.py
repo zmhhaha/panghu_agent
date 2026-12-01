@@ -47,6 +47,9 @@ def test_capture_contains_exact_original_inputs_results_source_and_scoped_opinio
     assert by_id['feedback:' + opinion['id']]['content'] == persisted_opinion
     assert any(row['kind'] == 'feedback_withdrawal' and row['content']['feedback_id'] == opinion['id'] for row in captured)
     assert {'commission', 'operation', 'operation_input', 'operation_result', 'method', 'demonstration', 'effect'} <= {row['kind'] for row in captured}
+    descriptions = [row['content'] for row in captured if row['kind'] == 'effect_rendering_method']
+    assert descriptions and all(row['implementation']['primary_engine'] == 'html-svg' for row in descriptions)
+    assert all(row['evidence']['original_backend'] == 'unknown' for row in descriptions)
     assert all(row['sha256'] == digest(row['content']) for row in captured)
     frozen = make_snapshot(OWNER, captured)
     assert validate_input_files(build_input(frozen), input_files(frozen)) == frozen

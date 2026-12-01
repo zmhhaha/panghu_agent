@@ -463,6 +463,11 @@ def test_manual_release_capture_is_exact_static_records_and_never_executes(syste
     assert validate_snapshot(snapshot) == snapshot
     works = [row['content'] for row in records if row['kind'] == 'picture_work']
     assert len(works) == 2 and all(row['verification_scope'] == 'static_only' for row in works)
+    descriptions = [row['content'] for row in records if row['kind'] == 'picture_rendering_method']
+    assert len(descriptions) == len(works)
+    from video_workbench.wikiskill_capture import iter_learning_records
+    streamed = {row['record_id']: row for row in iter_learning_records(service.store, 'developer', 'picture')}
+    assert all(streamed[row['record_id']] == row for row in records if row['kind'] == 'picture_rendering_method')
     assert all(row['motion_verified'] is False and row['audio_verified'] is False for row in works)
     assert service.capture_wikiskill_records('other') == []
     assert before == (len(author.submissions), len(reviewer.submissions), len(renderer.calls))

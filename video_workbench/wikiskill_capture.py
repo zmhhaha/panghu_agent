@@ -4,6 +4,7 @@ import json
 
 from agent_service.contracts import digest
 from .picture_learning_store import owner_id
+from .rendering_method_description import describe_rendering_method
 
 
 def iter_learning_records(store, owner, kind):
@@ -34,6 +35,12 @@ def iter_learning_records(store, owner, kind):
                     audio_verified=False, model_opinion_is_developer_acceptance=False)
                 content['motion_verified' if kind == 'picture' else 'continuous_motion_verified'] = False
                 yield record(kind + '-work:' + candidate['id'], prefix + '_work', content)
+                description = describe_rendering_method(candidate,
+                    goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
+                    evidence_scope=content['verification_scope'])
+                if description is not None:
+                    yield record(kind + '-rendering-method:' + candidate['id'],
+                        prefix + '_rendering_method', description)
         for row in db.execute('SELECT document FROM ' + kind + '_operations WHERE owner=? ORDER BY id', (owner,)):
             operation = json.loads(row['document'])
             identity = kind + '-operation:' + operation['id']

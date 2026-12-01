@@ -6,6 +6,8 @@ document so a creator can reason about cost before writing its own source.
 """
 from __future__ import annotations
 
+from .rendering_method_description import rendering_method_guidance
+
 
 def learning_execution_guidance():
     """Return fresh input data for the picture/video learning creator.
@@ -16,6 +18,7 @@ def learning_execution_guidance():
     """
     return dict(
         schema='video.learning-execution-guidance.v1',
+        rendering_method=rendering_method_guidance(),
         objective=(
             'Achieve the supplied visual target and criteria. Technology is a means, '
             'not an acceptance criterion unless the developer explicitly requires it. '
