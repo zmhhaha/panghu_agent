@@ -54,12 +54,13 @@ Content-Type: application/json
 ```
 
 `26` 仅为请求示例。该操作继续原 run，不重新生成方案、配音或已完成的镜头。
-GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创建工作，
-`eligible=true` 也不代表远端执行当前可用。POST 会重新检查项目 revision
+GET 预检覆盖本地指令超限失败，以及下文严格限定的已停止输出格式失败；不创建工作，
+`eligible=true` 也不代表作者执行准入当前可用。POST 会重新检查项目 revision
 及全部证据；后续普通制作流程会在实际新增任务前重新检查远端准入。
 已提交后因期限取消的旧 POST 分支保持原合同，不由这项 GET 预检背书。
 支持已提交模块因期限取消且有真实停止证明的恢复，也支持前镜完整源码交接
-在本地准入前报 `film_appearance_reference_instruction_too_large` 的恢复。
+在本地准入前报 `film_appearance_reference_instruction_too_large` 的恢复，
+以及已提交后经真实 native 证据核实的 `worker_output_invalid` 恢复。
 其他失败不能仅凭错误名称相似调用。
 
 服务在准入前校验所有录音的真实 WAV 字节、SHA、时长、文本、设置及原音频任务
@@ -77,6 +78,30 @@ GET 预检只覆盖本地指令超限失败的原产物和恢复条件，不创�
 响应丢失时，先 GET 原 run，再用**相同**幂等键和原请求正文重放来恢复同一次请求。
 不得通过换键、新建项目或新建 run 猜测性重试。revision 冲突或完整性拒绝应保留
 证据并调查原因，不能修改数据库状态绕过。
+
+### 已停止的输出格式失败
+
+Workbench 的 `agent_failed` 不是通用重试许可。本分支只接受原模块已提交且真实
+native job 为 `failed/worker_output_invalid`、停止证明完整、全部尝试用量完整，
+并且没有 artifact、manifest、checkpoint 或模块版本的情形。活动、未知停止、
+其他失败、用户取消或任何有效输出都会拒绝。每场景最多一次已提交模块重试；
+准入前失败的既有恢复不计为已提交重试，也不能重置该上限。
+
+此分支的 GET 额外按原 operation 身份读取 native job 与 artifact 清单，验证
+job/business/profile、attempt/fence、request/result SHA、执行绑定和停止证据。
+它只读取，不提交、取消或重新收集输出。网络读取放在写事务外，读取前后重新核对
+同一个 run、项目和原件；POST 再做 revision/CAS、录音、前序模块及孤立任务检查。
+响应不明时仍沿原幂等键读取或重放，不使用第二个键试探。
+
+恢复 receipt 保留原失败任务、输入与请求 SHA、原创作 core SHA、native 停止和用量，
+原任务保持 failed。替换模块使用新的 operation ID 和对应的
+`video-film-module:<new-operation-id>` consumer ID。因此完整输入 SHA 会合法改变；
+创作 core、影片、前序源码、Wiki 内容和运行时配置保持一致，catalog 除 consumer ID
+及其自摘要外保持一致。不能强行复用旧 consumer，也不能声称两次完整输入字节相同。
+
+2026-12-01 的 DSH 实例、部署与测试证据见
+[输出格式失败恢复记录](terminal-module-recovery-release-20261201.md)。恢复被接受与
+原影片完成分别记录，整片完成后的统一采样和原 `production-review` 标准继续适用。
 
 可下载原始产物自行核验：
 

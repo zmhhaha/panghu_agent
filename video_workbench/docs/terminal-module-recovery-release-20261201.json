@@ -1,0 +1,139 @@
+{
+  "schema": "terminal-module-recovery-release.v1",
+  "date": "2026-12-01",
+  "scope": "Verified code/deployment and one accepted same-run recovery; not film or visual acceptance.",
+  "source_revision": "060a37cfe514d828e28fa235c46b2e378ab50c8b",
+  "base_revision": "a32acff73084fdd22dd964fec1a76fb743267565",
+  "application_revision": "126bc377d22c2253a9bbc091941edc1a0e160fb3",
+  "image": "arm-cluster-master:5000/video-workbench:latest@sha256:c9d78f60673207071c802d2a0b89457f1f789f2d67a61e9364e769ee12a6b932",
+  "build_context_sha256": "f4c51c27994476f18660ad5e753061180012ed70c6bda9834a719f5bc861ffb0",
+  "testing": {
+    "main_passed": 98,
+    "final_get_discovery_passed": 5,
+    "final_identity_passed": 2,
+    "distinct_checks": 99,
+    "passing_executions": 105,
+    "single_99_test_run": false,
+    "intermediate_test_assertions_corrected": true
+  },
+  "deployment": {
+    "verified": true,
+    "ready": true,
+    "healthy": true,
+    "protected_deployments": 93,
+    "mounted_configmaps_preserved": 7,
+    "logical_evaluation_files_preserved": 16,
+    "sampling_delivery_files_preserved": 4,
+    "business_custody_preserved": true,
+    "pi_control_redeployed": false
+  },
+  "original_failure": {
+    "operation_id": "e5c32377-711e-4de7-af15-b5232d46b599",
+    "native_job_id": "a47a3309-993a-432b-80d8-1c78a3d5a1f5",
+    "state": "failed",
+    "error": "worker_output_invalid",
+    "event_phase": "collect_output",
+    "validation": "invalid_json/strict_json",
+    "before_deadline": true,
+    "stop_proven": true,
+    "artifact_items": [],
+    "artifact_manifest": null,
+    "checkpoint": null,
+    "module_version": null,
+    "request_count": 6,
+    "input_tokens": 166037,
+    "output_tokens": 11131,
+    "total_tokens": 177168,
+    "completeness": "complete"
+  },
+  "recovery": {
+    "project_id": "067e2006-bcb2-4681-b833-ba4efbf98641",
+    "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+    "expected_revision": 56,
+    "request_id": "dsh-terminal-module-retry-20261201-1db2f88d-scene3-r1",
+    "posts": 1,
+    "receipt_sha256": "849765d2fc4a4426bfad3844776ed077deb40c1be3820e245fbc806bdfc6dc99",
+    "observed_state": "running",
+    "observed_phase": "module",
+    "observed_error": null,
+    "observed_draft_render_id": null,
+    "recordings_preserved": 5,
+    "prefix_modules_preserved": 2,
+    "replacement_operation_id": "3f56be2b-e3b9-4dac-9433-7cabe7b2421a",
+    "film_sha256": "13dcc2b4394f7862a224f0e709aa295c28c1303197922fb6f5423121978838de",
+    "wiki_binding": {
+      "batch_id": "video-joint-plan-request:d373b188d08fe53200c4108fa6f7020bb079e1fe1004b348ad704617b9fef212",
+      "publisher_owner": "27714443",
+      "release_id": "37347e8c-494f-4aa3-bdc4-9085ca02439e",
+      "release_sequence": 9,
+      "release_sha256": "1ba4bee11992893b5d7a5f513d1e853b071bffb75bfcde8555b14f80696be52f",
+      "use_wikiskill": true
+    },
+    "previous_input_sha256": "5038ce4f4de415c14a139cf3f0812f7f923e1139605a006e87f588b383616eff",
+    "previous_request_sha256": "03b05167b9b934758f061f217511debeb068fe9b3464ab51b8aec3aba01fc38f",
+    "creative_core_sha256": "b45a410c62e58b17193d9bd2fa09423ab7ad9794e25d2faaec18bfd18d15c8ec",
+    "replacement_consumer_id": "video-film-module:3f56be2b-e3b9-4dac-9433-7cabe7b2421a",
+    "full_new_input_sha256_not_in_this_evidence": true,
+    "new_usage_not_in_this_evidence": true,
+    "content_identity_rule": "creative core and catalog except consumer/self-digest identical; new complete input hash may differ"
+  },
+  "openspec": {
+    "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "change_id": "improve-learning-case-quality-and-wikiskill-reuse",
+    "before_revision": "e11e7d103ab13dfdfda20410695d383951049132",
+    "revision": "2f93f5950589d683060664049725fd58d81b962e",
+    "valid": true,
+    "exact_readback": true,
+    "task_status": {
+      "total": 44,
+      "completed": 39,
+      "remaining": 5
+    },
+    "completed_now": [
+      "12.2",
+      "12.3"
+    ],
+    "pending": [
+      "5.3",
+      "6.3",
+      "9.1",
+      "9.2",
+      "12.4"
+    ]
+  },
+  "evidence": [
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\terminal-module-retry-code-validation-20261201.json",
+      "sha256": "7fb094308266e42cb8c2fae397596d61025805332a2933c0bbd090ff6bca6254"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\terminal-module-wb-release-r1\\verify-1796100224525798200.json",
+      "sha256": "9f58c69f75732967ac965365fa0bcfba435e595f22805aa8c40378bddfdd3130"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\terminal-module-wb-release-r1\\rollout-plan-060a37cfe514.json",
+      "sha256": "6d6c4a42d7dc5980625b57b1a4a0a137dfc5828eb51869664df8f2ea4319a523"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\terminal-module-retry-preflight-1796100267222850200.json",
+      "sha256": "17fcab548bcbf567a1b89027d37a3074afacc7d0e1a308ed0e9d518510687499"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\terminal-module-retry-submit-1796100322534913400.json",
+      "sha256": "d8ad6b090ef15c1c964a7b8a9abc3a4d33ff05e94fc8e36fe40ba16783f45d2e"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\module3-failure-readonly-r1\\terminal-recovery-progress-spec-closeout-1796100751186470600.json",
+      "sha256": "c1f41240bbdf335dc3482dda211ed93e7f9f49db316fe4cf06d87294ad61ea4f"
+    }
+  ],
+  "limitations": {
+    "actual_film_completed": false,
+    "sampled": false,
+    "reviewed": false,
+    "artistic_improvement_claimed": false,
+    "second_film_started": false,
+    "nine_oclock_condition_open": false,
+    "evaluation_standard_changed": false
+  }
+}
