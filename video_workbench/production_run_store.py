@@ -1643,11 +1643,17 @@ class ProductionRunStore:
                     'production_run_audio_binding_mismatch', 409)
 
     def retry_module(self, owner, run_id, expected_revision, idem):
-        """Retry stopped deadline work or one verified pre-admission failure."""
+        """Retry stopped deadline work or one narrowly verified module failure."""
         from .production_module_reuse import _child
 
         require(type(expected_revision) is int and expected_revision >= 1)
         require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
+        with self.store.lock, self.store.transaction() as db:
+            candidate = self._read(db, run_id, owner)
+            terminal = candidate.get('error') == 'agent_failed' and candidate.get('phase') == 'module'
+        if terminal:
+            from .production_terminal_module_retry import resume
+            return resume(self, owner, run_id, expected_revision, idem)
         with self.store.lock, self.store.transaction() as db:
             run = self._read(db, run_id, owner)
             project = self.store._project(db, owner, run['project_id'])
@@ -1733,6 +1739,11 @@ class ProductionRunStore:
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             run=self._read(db,run_id,owner)
+            terminal = run.get('error') == 'agent_failed' and run.get('phase') == 'module'
+            if terminal:
+                db.rollback()
+                from .production_terminal_module_retry import preflight
+                return preflight(self, owner, run_id)
             project=self.store._project(db,owner,run['project_id'])
             result=dict(schema='video.production-module-retry-preflight.v1',run_id=run_id,
                 project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
@@ -2129,6 +2140,10 @@ class ProductionRunStore:
         if recovery_receipt(run) is not None:
             with self.store.transaction() as db:
                 verify_before_admission(self, db, run)
+        from .production_terminal_module_retry import SCHEMA as TERMINAL_RETRY, verify as verify_terminal
+        if any(r.get('schema') == TERMINAL_RETRY for r in run.get('module_retries', [])):
+            with self.store.transaction() as db:
+                verify_terminal(self, db, run)
         from .production_export_retry import verify as verify_export
         with self.store.transaction() as db:
             exported = verify_export(self, db, run)

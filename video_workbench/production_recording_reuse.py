@@ -193,6 +193,11 @@ def _no_orphans(db,run):
             and child.get('configuration_sha256')==expected_configuration
             and type(configuration) is dict and configuration.get('sha256')==expected_configuration
             and digest({k:v for k,v in configuration.items() if k!='sha256'})==expected_configuration)
+        from .production_terminal_module_retry import SCHEMA as TERMINAL_RETRY, verify_failed_child
+        if retry.get('schema') == TERMINAL_RETRY:
+            verify_failed_child(db, run, retry, child)
+            known[key] = child['id']
+            continue
         require(child.get('id')==retry.get('previous_operation_id') and child.get('job_id')==retry.get('previous_job_id')
             and child.get('request_sha256')==retry.get('previous_request_sha256')
             and child.get('input_sha256')==retry.get('previous_input_sha256')

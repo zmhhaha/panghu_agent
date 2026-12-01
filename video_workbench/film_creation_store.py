@@ -761,6 +761,8 @@ class FilmCreationStore:
                     'film_creation_base_module_input_too_large', 413)
             require(db.execute('SELECT count(*) FROM film_module_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 256,
                 'film_creation_operation_limit', 409)
+            from .production_terminal_module_retry import guard_child
+            guard_child(db, owner, project_id, scene_id, request, idem, task=core)
             now = time.time()
             op = dict(id=str(uuid4()), kind='module', owner=owner, project_id=project_id, scene_id=scene_id,
                 request_key=idem, request_sha256=digest(request), request=deepcopy(request),
@@ -811,6 +813,9 @@ class FilmCreationStore:
             elif current['status'] in ACTIVE and not current['cancel_requested']:
                 require(current['document'] == op['document'] and not current['submit_attempted'],
                     'film_creation_frozen_input_changed', 409)
+                from .production_terminal_module_retry import guard_child
+                guard_child(db, current['owner'], current['project_id'], current['scene_id'],
+                    current['request'], current['request_key'], document=document, operation_id=operation_id)
                 current.update(document=document, input_sha256=digest(document))
                 self._write(db, current)
             return current

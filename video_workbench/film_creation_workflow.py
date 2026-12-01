@@ -154,6 +154,19 @@ class FilmCreationWorkflow:
         """Forward read-only prefix custody using the caller's transaction."""
         return self.creation.module_reuse_material(db, owner, version_id)
 
+    def module_retry_failure_evidence(self, owner, operation_id):
+        """Read the exact stopped native child and its empty artifact inventory."""
+        from .production_terminal_module_retry import native_evidence, require
+        child = self.creation.operation('module', operation_id)
+        require(child.get('owner') == owner and child.get('status') == 'failed'
+            and child.get('error') == 'agent_failed' and child.get('stop_proven') is True
+            and child.get('job_id') and self.gateway is not None)
+        job = self.gateway.lookup(operation_id)
+        require(type(job) is dict and job.get('job_id') == child['job_id'])
+        self.gateway._refs(child['document'], child['input_ref'])
+        artifacts = self.gateway._remote(self.gateway.client.artifacts, child['job_id'])
+        return native_evidence(child, job, artifacts)
+
     def source_runtime_policy(self):
         return self.creation.source_runtime_policy()
 

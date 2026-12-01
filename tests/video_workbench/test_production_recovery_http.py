@@ -133,6 +133,8 @@ def test_authenticated_discovery_and_docs_do_not_create_work(http):
         assert response.status_code == 200
         value = response.json()
         assert value['routes']['retry_module']['body'] == {'expected_revision': 'current project integer revision'}
+        assert 'agent_failed' in value['routes']['retry_module']['supported_failures']
+        assert 'worker_output_invalid' in value['routes']['retry_module']['terminal_failure_constraint']
         assert value['evaluation']['skill'] == 'production-review'
         assert client.get(prefix + '/production-api/docs', headers=headers).status_code == 200
     assert database_snapshot(env.store) == before
