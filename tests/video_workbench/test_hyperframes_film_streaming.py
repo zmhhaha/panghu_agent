@@ -14,6 +14,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from video_workbench import hyperframes_film_export as E
 from video_workbench import hyperframes_film_snapshot as S
 from video_workbench.hyperframes_film_browser import HOST_NAMES, compile_film_browser_bundle
+from video_workbench.hyperframes_film_limits import render_timeout
 from video_workbench import hyperframes_film_project as H
 from test_hyperframes_film_project import inputs, module
 from test_hyperframes_film_export import png
@@ -166,12 +167,44 @@ def test_long_capture_cannot_claim_streaming_without_bound_storage_and_fresh_rec
     assert list(tmp_path.iterdir())==[]
 
 
-def test_300_second_snapshot_freezes_stream_lifecycle_and_long_execution_budget():
+def test_new_render_budget_preserves_the_short_film_boundary():
+    assert render_timeout(60 * 24) == 600
+    assert render_timeout(60 * 24 + 1) == 10800
+    assert render_timeout(300 * 24) == 10800
+
+
+@pytest.mark.parametrize('timeout_seconds', [3600, 10800])
+def test_300_second_snapshot_freezes_stream_lifecycle_and_long_execution_budget(timeout_seconds):
+    from video_workbench.hyperframes_film_execution import film_job_resources
     files,checksum,release=long_bundle((60,60,60,60,60))
     snapshot=S.freeze_film_execution_snapshot(files,expected_bundle_sha256=checksum,
-        project_revision=1,production_run_id='long-film-test',timeout_seconds=3600,**release)
+        project_revision=1,production_run_id='long-film-test',timeout_seconds=timeout_seconds,**release)
+    original=canonical_bytes(snapshot)
     assert snapshot['clock']['frame_count']==7200
+    assert snapshot['timeout_seconds']==timeout_seconds
     assert S.decode_film_execution_snapshot(snapshot,expected_snapshot_sha256=snapshot['sha256'],**release)==files
+    assert canonical_bytes(snapshot)==original
+    resources=film_job_resources(snapshot,expected_snapshot_sha256=snapshot['sha256'],
+        namespace='film-executor',pvc_name='film-data',operation_key='e'*64,release_id='long-budget-test',**release)
+    assert resources['job']['spec']['activeDeadlineSeconds']==timeout_seconds+60
+
+
+@pytest.mark.parametrize('durations,timeout_seconds,accepted', [
+    ((60,),1200,True),
+    ((60,),1201,False),
+    ((60,1),10801,False),
+])
+def test_execution_budget_upper_bound_keeps_legacy_short_snapshot_limit(durations,timeout_seconds,accepted):
+    files,checksum,release=long_bundle(durations)
+    options=dict(expected_bundle_sha256=checksum,project_revision=1,
+        production_run_id='bounded-film-test',timeout_seconds=timeout_seconds,**release)
+    if accepted:
+        snapshot=S.freeze_film_execution_snapshot(files,**options)
+        assert snapshot['timeout_seconds']==timeout_seconds
+        assert S.decode_film_execution_snapshot(snapshot,expected_snapshot_sha256=snapshot['sha256'],**release)==files
+    else:
+        with pytest.raises(ServiceError):
+            S.freeze_film_execution_snapshot(files,**options)
 
 
 def test_long_duration_is_bounded_before_execution():
