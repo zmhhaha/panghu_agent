@@ -59,6 +59,16 @@ def measured_package(config, policy, control_root):
         mandatory = {'research-procedure/SKILL.md', 'task-template.md', 'LICENSE'}
         from .profiles.research import verified_bundle
         verified_bundle()
+    elif policy.name in {'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'}:
+        if policy.name == 'video.joint-plan.v3':
+            from .profiles import video_joint_plan_mixed as role
+        elif policy.name == 'video.animation-film-module.v2':
+            from .profiles import video_animation_film_module_mixed as role
+        else:
+            from .profiles import video_resource_plan_mixed as role
+        root = role.BUNDLE_ROOT
+        mandatory = {'manifest.json', *role.BUNDLE_FILES}
+        role.verified_bundle()
     elif policy.name == 'video.resource-plan.v1':
         from .profiles.video_resource_plan import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
         root = BUNDLE_ROOT

@@ -46,8 +46,8 @@ PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'video.picture-learning-review.v2',
     'video.reference-learning-author.v1', 'video.reference-learning-review.v1',
     'video.animation-production.v1', 'video.animation-production.v2',
-    'video.animation-production.v3', 'video.animation-film-module.v1', 'video.joint-plan.v1',
-    'video.resource-plan.v1', 'video.animation-wikiskill-compile.v1', 'video.joint-plan.v2',
+    'video.animation-production.v3', 'video.animation-film-module.v1', 'video.animation-film-module.v2', 'video.joint-plan.v1',
+    'video.resource-plan.v1', 'video.resource-plan.v2', 'video.joint-plan.v3', 'video.animation-wikiskill-compile.v1', 'video.joint-plan.v2',
     'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4', 'video.animation-collaboration.v1',
     'video.animation-manim-recipe.v1'}
 FIXTURE_PROFILES = {'ppt.plan_initial.v1', 'research.revise.v1'}
@@ -82,6 +82,11 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
         return True
     if (profile == 'video.animation-film-module.v1' and profile_revision == '1'
             and bundle_revision == 'animation-film-module-v4'):
+        from agent_service.profiles import implementation
+        implementation(profile, profile_revision).validate_task(task)
+        return True
+    if (profile == 'video.animation-film-module.v2' and profile_revision == '1'
+            and bundle_revision == 'animation-film-module-v5'):
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True

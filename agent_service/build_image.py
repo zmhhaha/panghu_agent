@@ -55,6 +55,12 @@ PRODUCTION_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'production-procedure/SK
 # older observe/review resources still referenced by immutable accepted Hosts.
 # These pins deliberately remain independent of importing the service runtime.
 ANIMATION_RUNTIME_BUNDLES = (
+    ('video-joint-plan-v3', 'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f',
+     frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})),
+    ('animation-film-module-v5', '56580badaf61384c0cefa8e974064c791c1197b28f2c53eea6d70b6e3bcf3a9d',
+     frozenset({'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md', 'foundation/SKILL.md'})),
+    ('video-resource-plan-v2', '9be6fe88239f1723dc8dc9e9313b7af4d9846d97c5b759daf050671f4406c01e',
+     frozenset({'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md'})),
     ('reference-learning-v1', '4bfbd0f9bb20c8a055417287c67e6be14fc05089fba28d8618dad16d40eb119e',
      frozenset({'CONTRACT.md', 'LICENSE', 'learning-procedure/SKILL.md'})),
     ('picture-learning-v1', 'f99ab90f2863220a59a6d760bb5a422717830d46774d76df45ef2ccd1a8ecde6',
