@@ -1,0 +1,120 @@
+{
+  "schema": "mixed-rendering-design-record.v1",
+  "created_at": 1796106231.194262,
+  "change_id": "add-scene-space-layer-camera-learning",
+  "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+  "before_revision": "e3267b67f2da05aaef5f5384467db0b796365f8b",
+  "revision": "29cca7228c1021db4febf18974b1b3def37e012a",
+  "task_status": {
+    "total": 44,
+    "completed": 30,
+    "remaining": 14
+  },
+  "modified_artifacts": [
+    "proposal.md",
+    "design.md",
+    "tasks.md",
+    "specs/scene-space-layer-camera/spec.md"
+  ],
+  "validated": true,
+  "exact_readback": true,
+  "implementation_deployed": false,
+  "model_requests": 0,
+  "new_films": 0,
+  "planning_flag": {
+    "deployment_uid": "77ca24d0-4f87-4fcf-b7cc-150336b98d07",
+    "image": "arm-cluster-master:5000/video-workbench:latest@sha256:c9d78f60673207071c802d2a0b89457f1f789f2d67a61e9364e769ee12a6b932",
+    "planning_flag": [
+      {
+        "name": "VIDEO_SPATIAL_FOUNDATION_PLANNING_ENABLED",
+        "value": "1"
+      }
+    ],
+    "spec_sha256": "dae12d3d9fa87a8f9d566732a532547eb0ed368352ed00a89d21c980b773878f"
+  },
+  "actual_modules": [
+    {
+      "name": "module-00-afe8fbdc-eebd-4566-9b71-bbcdc8d5f3a3.json",
+      "sha256": "9e1441d024f2d1153272afc09a63cc79935cb47ec5078b21019d30bd64ecc72d"
+    },
+    {
+      "name": "module-01-53c00369-45f4-4886-86a7-b6a598df14c2.json",
+      "sha256": "24873d36494c0ae57344741a39d39e3c091d58ce5d95b98a87f45fa8b39654f4"
+    },
+    {
+      "name": "module-01-989f937b-ed14-4bb1-8da2-7fac15d81628.json",
+      "sha256": "5b7391e5aec26cecf2dba2807454aa27fdf00ecfad096b5fbc533731d98d7903"
+    },
+    {
+      "name": "module-02-165b2096-978f-4c5a-b602-ce762a70078e.json",
+      "sha256": "3eb0a694a36294b3adf0fe24d73e45b5d52be02f3c4a0c75da6fa834cc353210"
+    },
+    {
+      "name": "module-02-4eb6a2c1-3fe2-42c2-87ce-b577d33903b3.json",
+      "sha256": "5d45756277e510f3be01c0308b313694ffbdee7a94f2b7212416690641970121"
+    },
+    {
+      "name": "module-03-3ef7c799-a02c-4026-8b04-bfc6fd10e87b.json",
+      "sha256": "b50c61215392df8d37f92c8cc5fe3e43d855370703c9d4da5c9fbdfd46d9a082"
+    },
+    {
+      "name": "module-03-4e83936f-b56c-48ff-81ee-5896c408654b.json",
+      "sha256": "db8822c68e25bdd63c5862b7e4f8b21fcca4acdbca60c9fe3e3670ff586e0c91"
+    },
+    {
+      "name": "module-04-886e5138-c873-4c32-80ac-d74100247531.json",
+      "sha256": "367fc0e44944011fcb2f24119e8a939915bff3e15f088d66d253368f96b64952"
+    },
+    {
+      "name": "module-04-e232dd33-9e8f-49e2-9b9a-291e2abd7626.json",
+      "sha256": "2078f0623138be94f7d34379ff422b8e87242225bca8e1478013b248595edd7f"
+    }
+  ],
+  "source_revision": "060a37cfe514d828e28fa235c46b2e378ab50c8b",
+  "source_files": {
+    "agent_service/profiles/video_joint_plan_contract.py": "1c9369d122c95a53798cff35c2e050abce1d69bc8f371f9bdb03c4f642b639d6",
+    "agent_service/spatial_rendering_contract.py": "91f3e5f41ac51aefce7f30c14f3c148e2fb81123839dbe1a05534af43a36ee7a",
+    "video_workbench/production_run_store.py": "8a531ab06cb6a06683f0e7cd2f296b4f1300b59855d6ef2065ca88d6c554b511",
+    "video_workbench/film_creation_store.py": "e8d740c7ab593c324f3613f89393f6e42c302c60e08c7d0a8a87f2a61956f49d",
+    "agent_service/profiles/video_animation_film_module_spatial.py": "cfb33546ee86d0edcb15df64d0475398c978fb8e50c4a29f9dfd8a8a95b5c09b",
+    "video_workbench/motion_renderer/hyperframes_film.mjs": "436d8f8a8360f81c95517fac5d84acff6203f233e8bbb9898bfbc33a566bb313",
+    "video_workbench/motion_renderer/hyperframes_film_realm_guard.mjs": "ccf7dfea98a56cb0d22b58d0745d3e5f08917e31edc491862ed021ae68d8155e",
+    "video_workbench/formal_drawing_libraries.py": "994442652090d6fc05c46b56fa5690a95d9bf0b1ac23ecf26d26e6647494fd06"
+  },
+  "document": {
+    "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\terminal-module-recovery-docs-source\\video_workbench\\docs\\mixed-rendering-design-20261201.md",
+    "sha256": "18f7552540b6aa408c33cce0964678c1b913f92964da9bd99c7c197aba568608",
+    "line_endings": "LF"
+  },
+  "validation": {
+    "projectId": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "id": "add-scene-space-layer-camera-learning",
+    "valid": true,
+    "result": {
+      "items": [
+        {
+          "id": "add-scene-space-layer-camera-learning",
+          "type": "change",
+          "valid": true,
+          "issues": [],
+          "durationMs": 93
+        }
+      ],
+      "summary": {
+        "totals": {
+          "items": 1,
+          "passed": 1,
+          "failed": 0
+        },
+        "byType": {
+          "change": {
+            "items": 1,
+            "passed": 1,
+            "failed": 0
+          }
+        }
+      },
+      "version": "1.0"
+    }
+  }
+}
