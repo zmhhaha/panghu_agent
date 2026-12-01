@@ -14,6 +14,8 @@ import re
 import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.execution_budget import compilation_data_revision
+from agent_service.animation_wikiskill_contract import RESULT_SCHEMA as COMPILATION_RESULT_SCHEMA
 from agent_service.compilation_input_tools import (COMPILATION_INPUT_ENVIRONMENT_NAME,
     COMPILATION_EVIDENCE_ENVIRONMENT_NAME, COMPILATION_EVIDENCE_EXTENSION_SHA256,
     COMPILATION_CHECKED_ENVIRONMENT_NAME, COMPILATION_CHECKED_FILES,
@@ -166,8 +168,8 @@ def _role_capture(root, envelope, result, raw):
             require(raw[name] == value, 'wikiskill_admission_input_mismatch')
     if envelope.profile in COMPILER_PROFILES:
         document = module.validate_input(decode_video_json(raw[module.INPUT_NAME]),
-            compilation_revision=envelope.profile_revision)
-        module.validate_input_files(document, inputs, compilation_revision=envelope.profile_revision)
+            compilation_revision=compilation_data_revision(envelope.profile_revision))
+        module.validate_input_files(document, inputs, compilation_revision=compilation_data_revision(envelope.profile_revision))
         artifact_names = {module.RESULT_NAME}
     else:
         from agent_service.profiles.video_joint_plan import planner_task
@@ -192,14 +194,17 @@ def _role_capture(root, envelope, result, raw):
         require(item.content() == raw[item.name], 'wikiskill_admission_artifact_mismatch')
     value = decode_video_json(raw[module.RESULT_NAME])
     if envelope.profile in COMPILER_PROFILES:
-        if large:
+        # Stopped full-compile artifacts have already expanded compact addresses.
+        # Validate that canonical normalized result directly; incremental patches
+        # still need their original complete-context validation.
+        if large and value.get('schema') != COMPILATION_RESULT_SCHEMA:
             from agent_service.compilation_large_preflight import validate_compilation_output
             artifact = validate_compilation_output(value, document, inputs)
         else:
             artifact = module.validate_result(value, digest(document), document,
-                compilation_revision=envelope.profile_revision)
+                compilation_revision=compilation_data_revision(envelope.profile_revision))
         facts = dict(compiled_package_count=len(artifact['packages']) + len(artifact.get('retained_package_ids', [])),
-            frozen_record_count=len(document['records']), evidence_scope=artifact.get('evidence_scope', module.validate_input(document, compilation_revision=envelope.profile_revision)['evidence_scope']),
+            frozen_record_count=len(document['records']), evidence_scope=artifact.get('evidence_scope', module.validate_input(document, compilation_revision=compilation_data_revision(envelope.profile_revision))['evidence_scope']),
             new_media_validation_performed=False)
     else:
         evidence = validate_tool_evidence(decode_video_json(raw[EVIDENCE_NAME]), snapshot, packages,
