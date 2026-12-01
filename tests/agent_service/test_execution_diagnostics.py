@@ -102,6 +102,16 @@ class DiagnosticTests(unittest.TestCase):
                 log_execution_failure('worker_host', 'collect_output', ServiceError(code, 422))
             self.assertEqual(self.records(capture)[0]['code'], code)
 
+    def test_film_path_rejection_logs_only_fixed_code_and_category(self):
+        failure = ServiceError('film_module_path_invalid', 422)
+        failure.args = (SECRET,)
+        failure.source = SECRET
+        failure.details = dict(source=SECRET, path=str(self.root / SECRET), message=SECRET)
+        with self.assertLogs(LOGGER, level='WARNING') as capture:
+            log_execution_failure('worker_host', 'collect_output', failure)
+        self.assertEqual(self.records(capture), [dict(event='execution_failure', component='worker_host',
+            stage='collect_output', category='service_error', code='film_module_path_invalid', errno=None)])
+
     def test_profile_validation_logs_reviewed_code_and_keeps_public_error(self):
         runtime = PiRuntime(self.settings, profile=Profile(
             validation_error=ProfileError('invalid_native_request', SECRET)))

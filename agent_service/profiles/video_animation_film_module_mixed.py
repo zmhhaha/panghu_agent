@@ -19,12 +19,16 @@ INPUT_NAME = 'animation-film-module-input.json'
 INPUT_ROLE = 'animation_film_module_input'
 RESULT_NAME = 'animation-film-module-result.json'
 EVIDENCE_NAME = 'animation-skill-tool-evidence.json'
-INSTRUCTION_REVISION = 'animation-film-module-instructions-5'
-BUNDLE_REVISION = 'animation-film-module-v5'
+INSTRUCTION_REVISION = 'animation-film-module-instructions-6'
+BUNDLE_REVISION = 'animation-film-module-v6'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md', 'foundation/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = '56580badaf61384c0cefa8e974064c791c1197b28f2c53eea6d70b6e3bcf3a9d'
-HISTORICAL_BUNDLES = {BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256)}
+BUNDLE_MANIFEST_SHA256 = 'd28776606c469f523ddc9db06d5f82985c3f7d8494519eaa942de886162b28d6'
+HISTORICAL_BUNDLES = {
+    'animation-film-module-v5': ('animation-film-module-instructions-5',
+        '56580badaf61384c0cefa8e974064c791c1197b28f2c53eea6d70b6e3bcf3a9d'),
+    BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256),
+}
 
 
 def verified_bundle(bundle_revision=BUNDLE_REVISION):

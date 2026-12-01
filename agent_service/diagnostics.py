@@ -66,6 +66,7 @@ _NAMED_CATEGORIES = {'RuntimeExecutionError': 'runtime_error', 'ProfileError': '
 # malformed evidence from a recorded source/access mismatch.
 SAFE_OUTPUT_CODES = frozenset({'invalid_workflow_evidence',
     'spatial_rendering_intent_invalid', 'spatial_rendering_feature_unknown',
+    'film_module_path_invalid',
     'workflow_writing_requirement_missing',
     'workflow_evidence_source_mismatch', 'workflow_observation_mismatch',
     'workflow_full_text_not_acquired', 'workflow_search_budget_exhausted',

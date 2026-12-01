@@ -48,8 +48,15 @@ def animation_profile_bundles():
         video_animation_collaboration as collaboration, video_picture_learning as picture_learning,
         video_picture_review_v2 as picture_review_v2,
         video_reference_learning as reference_learning,
-        video_joint_plan_skills as joint_skills, video_resource_plan as resource_plan)
+        video_joint_plan_skills as joint_skills, video_resource_plan as resource_plan,
+        video_joint_plan_mixed as mixed_joint, video_animation_film_module_mixed as mixed_film,
+        video_resource_plan_mixed as mixed_resource)
     return (
+        (mixed_joint.BUNDLE_ROOT, mixed_joint.BUNDLE_FILES, mixed_joint.verified_bundle),
+        (mixed_film.BUNDLE_ROOT, mixed_film.BUNDLE_FILES, mixed_film.verified_bundle),
+        (mixed_film.BUNDLE_ROOT.parent / 'animation-film-module-v5', mixed_film.BUNDLE_FILES,
+         lambda: mixed_film.verified_bundle('animation-film-module-v5')),
+        (mixed_resource.BUNDLE_ROOT, mixed_resource.BUNDLE_FILES, mixed_resource.verified_bundle),
         (reference_learning.BUNDLE_ROOT, reference_learning.BUNDLE_FILES, reference_learning.verified_bundle),
         (picture_learning.BUNDLE_ROOT, picture_learning.BUNDLE_FILES, picture_learning.verified_bundle),
         (picture_review_v2.BUNDLE_ROOT, picture_review_v2.BUNDLE_FILES, picture_review_v2.verified_bundle),
@@ -537,7 +544,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
             'agent_service/resources/' + revision + '/' + name
             for revision in ('animation-film-module-v1', 'animation-film-module-v2',
-                             'animation-film-module-v3', 'animation-film-module-v4', 'animation-manim-recipe-v1')
+                         'animation-film-module-v3', 'animation-film-module-v4',
+                         'animation-film-module-v5', 'animation-film-module-v6', 'animation-manim-recipe-v1')
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'author-procedure/SKILL.md',
                          'foundation/SKILL.md')} | {
             'agent_service/resources/animation-wikiskill-v1/' + name
@@ -553,6 +561,10 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
             'agent_service/resources/video-resource-plan-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
+        'agent_service/resources/video-joint-plan-v3/' + name
+        for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
+        'agent_service/resources/video-resource-plan-v2/' + name
+        for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
             'agent_service/resources/picture-learning-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'learning-procedure/SKILL.md')} | {
             'agent_service/resources/picture-review-v2/' + name

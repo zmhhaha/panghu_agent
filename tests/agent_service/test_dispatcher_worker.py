@@ -220,6 +220,66 @@ def test_control_restart_reconciles_without_put_again(setup_chain):
     assert driver.calls == 1
 
 
+@pytest.mark.parametrize('code,expected_code,classification', [
+    ('film_module_path_invalid', 'film_module_path_invalid', 'invalid_output_contract'),
+    ('film_module_unreviewed_private_code', 'worker_output_invalid', 'handoff_failure'),
+])
+def test_film_path_failure_keeps_only_reviewed_code_in_signed_stopped_handoff(
+        setup_chain, monkeypatch, caplog, code, expected_code, classification):
+    import logging
+    from agent_service.profiles.text import TextProfile
+
+    _, _, host, _, adapter, store, app = setup_chain()
+    secret = 'PRIVATE_FILM_SOURCE_TOKEN_AND_PATH'
+    def invalid(*args, **kwargs):
+        error = ServiceError(code, 422)
+        error.args = (secret,)
+        error.source = secret
+        error.details = dict(source=secret, path='/private/'+secret, message=secret)
+        raise error
+    monkeypatch.setattr(TextProfile, 'collect_output', invalid)
+    job = submit(app)
+    dispatcher = Dispatcher(store, {'pi': adapter})
+    with caplog.at_level(logging.WARNING, logger='agent_service.diagnostics'):
+        running = dispatcher.dispatch_once()
+        host._thread.join(5)
+        assert not host._thread.is_alive()
+        final = dispatcher.poll(running)
+    assert final['state'] == 'failed' and final['outcome']['error_code'] == expected_code
+    assert store.get_artifacts('t', 'ppt', job['job_id']) == [] and store.active() is None
+    result = WorkerResult.model_validate(host._state['result'])
+    assert result.error_code == expected_code and result.stop_receipt is not None
+    assert verify_receipt(dispatcher._envelope(running), result, KEY, host.clock())
+    assert host._state['output_failure'] == dict(stage='collect_output', classification=classification)
+    records = [record for record in caplog.records if record.name == 'agent_service.diagnostics']
+    assert [json.loads(record.getMessage()) for record in records] == [dict(
+        event='execution_failure', component='worker_host', stage='collect_output', category='service_error',
+        code=code if code == 'film_module_path_invalid' else 'unclassified_error', errno=None)]
+    assert all(record.exc_info is None and not record.stack_info for record in records)
+    assert secret not in caplog.text + json.dumps(final) + json.dumps(host._state['output_failure'])
+
+
+def test_film_path_allowlist_does_not_replace_missing_physical_stop_proof(setup_chain, monkeypatch):
+    from agent_service.profiles.text import TextProfile
+
+    _, _, host, _, adapter, store, app = setup_chain(stopped=False)
+    calls = []
+    def invalid(*args, **kwargs):
+        calls.append(True)
+        raise ServiceError('film_module_path_invalid', 422)
+    monkeypatch.setattr(TextProfile, 'collect_output', invalid)
+    job = submit(app)
+    dispatcher = Dispatcher(store, {'pi': adapter})
+    running = dispatcher.dispatch_once()
+    host._thread.join(5)
+    assert not host._thread.is_alive()
+    final = dispatcher.poll(running)
+    assert calls == [] and final['state'] == 'quarantined'
+    result = WorkerResult.model_validate(host._state['result'])
+    assert result.error_code == 'worker_execution_unresolved' and result.stop_receipt is None
+    assert store.get_artifacts('t', 'ppt', job['job_id']) == [] and store.active() is not None
+
+
 def test_tampered_artifact_is_rejected(setup_chain):
     _, _, host, _, adapter, store, app = setup_chain()
     submit(app)

@@ -87,7 +87,7 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
         implementation(profile, profile_revision).validate_task(task)
         return True
     if (profile == 'video.animation-film-module.v2' and profile_revision == '1'
-            and bundle_revision == 'animation-film-module-v5'):
+            and bundle_revision in {'animation-film-module-v5', 'animation-film-module-v6'}):
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
