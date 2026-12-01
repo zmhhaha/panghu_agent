@@ -41,6 +41,7 @@ from .learning_source_validation import SYNTAX_ERROR
 
 
 _SCHEMA_OUTPUT_CODES = frozenset({'reference_learning_protocol_invalid','reference_learning_result_binding_mismatch',
+    'spatial_rendering_intent_invalid', 'spatial_rendering_feature_unknown',
     'reference_learning_input_binding_mismatch','reference_learning_source_changed','invalid_video_source',
     'learning_source_manifest_invalid', 'learning_source_utf8_invalid', 'worker_output_invalid'})
 _FILE_OUTPUT_CODES = frozenset({'learning_output_manifest_file_invalid', 'learning_source_file_invalid'})

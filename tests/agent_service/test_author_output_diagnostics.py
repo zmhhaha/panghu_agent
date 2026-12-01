@@ -79,6 +79,31 @@ def test_untrusted_exception_details_never_become_diagnostic_text():
         stage='collect_output',classification='invalid_json',reason='strict_json',line=4,column=2,offset=10)
 
 
+@pytest.mark.parametrize('code',['spatial_rendering_intent_invalid','spatial_rendering_feature_unknown'])
+def test_known_spatial_contract_failure_keeps_real_code_and_signed_failed_result(
+        setup_chain,monkeypatch,caplog,code):
+    from agent_service.profiles.text import TextProfile
+    _,driver,host,_,adapter,store,app=setup_chain()
+    secret='PRIVATE_SOURCE_MUST_NOT_ENTER_DIAGNOSTICS'
+    def invalid(*args,**kwargs):
+        error=ServiceError(code,422)
+        error.details={'message':secret,'path':'/private/'+secret}
+        raise error
+    monkeypatch.setattr(TextProfile,'collect_output',invalid)
+    submitted=submit(app)
+    dispatcher=Dispatcher(store,{'pi':adapter})
+    running=dispatcher.dispatch_once();host._thread.join(5)
+    assert not host._thread.is_alive()
+    final=dispatcher.poll(running)
+    assert final['state']=='failed' and final['outcome']['error_code']==code
+    assert store.get_artifacts('t','ppt',submitted['job_id'])==[] and store.active() is None
+    assert host._state['output_failure']==dict(stage='collect_output',classification='invalid_output_contract')
+    result=WorkerResult.model_validate(host._state['result'])
+    assert verify_receipt(dispatcher._envelope(running),result,KEY,host.clock())
+    assert secret not in json.dumps(final)+json.dumps(host._state['output_failure'])+caplog.text
+    assert code in caplog.text
+
+
 @pytest.mark.parametrize('payload',[
     dict(event='output_validation_failed',phase='collect_output',code='PRIVATE_SOURCE'),
     dict(event='output_validation_failed',phase='/private/path',code='invalid_json'),
