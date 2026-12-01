@@ -23,7 +23,7 @@ SVG = '<svg xmlns="http://www.w3.org/2000/svg"><text>任务</text></svg>'
 def env(tmp_path):
     app = create_app(db_path=tmp_path / 'projects.db', local_mode=True,
                      background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='可恢复的项目', script='请求进入队列。')).json()
         yield client, app, project
@@ -118,7 +118,7 @@ def test_owner_isolation_in_lists_transitions_and_media(env):
 
 def test_http_owner_cannot_see_or_restore_someone_elses_trash(tmp_path):
     app = create_app(db_path=tmp_path / 'owners.db', background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         def login(owner):
             client.headers['X-Forwarded-User'] = owner
             client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']

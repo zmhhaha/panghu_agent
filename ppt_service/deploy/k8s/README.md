@@ -2,14 +2,14 @@
 
 PPT 使用 `ppt-service` namespace，公开地址为 `https://ppt-service.panghuer.top`。在服务器仓库的 `panghu_agent/ppt_service` 目录运行 [deploy.sh](../../deploy.sh)，完成镜像构建与推送、数据库初始化或升级、存储检查和网站发布。
 
-网站与 OAuth 代理位于同一 Pod，Service 只暴露代理的 4180 端口；API 仅监听 `127.0.0.1:8000`。网站使用 `data/postgres` 中的独立 `ppt_service` 数据库和自己的 CephFS 文件卷。网站发布保留线上已有的执行开关；发布本身不会创建模型任务，执行器接入见 [Hermes 部署说明](../hermes/README.md)。
+网站与 OAuth 代理位于同一 Pod。统一入口将浏览器请求送至 4180，将带机器凭据的 API 请求送至 8000。应用只接受来自同 Pod 回环连接的浏览器身份。网站使用 `data/postgres` 中的独立 `ppt_service` 数据库和自己的 CephFS 文件卷。网站发布保留线上已有的执行开关；发布本身不会创建模型任务，执行器接入见 [Hermes 部署说明](../hermes/README.md)。
 
 ## 配置归属
 
 | 内容 | 配置位置 |
 | --- | --- |
-| Casdoor 应用、公开 client ID、精确邮箱名单 | [OAuth 配置](../../../../oauth/k8s/PPT.md) |
-| OIDC 与数据库凭据 | [Vault 配置](../../../../vault/inventory/PPT-SERVICE.md)，路径 `secret/ppt-service/...` |
+| Casdoor 共享应用、公开 client ID 和回调地址 | [OAuth 配置](../../../../oauth/k8s/PPT.md) |
+| OAuth、机器身份与数据库凭据 | [Vault 配置](../../../../vault/inventory/PPT-SERVICE.md) |
 | 域名、Tunnel、入口两端网络许可及缓存规则 | [Cloudflare 配置](../../../../cloudflare-tunnel/PPT.md) |
 | 可选 VPS/nginx/frpc 入口 | [VPS 配置](../../../../vps/PPT.md) |
 | 镜像、数据库、存储与权限合同 | [CONTRACT.md](CONTRACT.md) |
@@ -19,9 +19,7 @@ Casdoor 和 Cloudflare 由用户在后台配置。公开认证配置集中在仓
 ## 域名统一
 
 公开域名、回调和允许的 Origin 统一使用 `ppt-service.panghuer.top`；Kubernetes namespace
-仍是 `ppt-service`，域名切换本身不改变 `ppt-site`、Secret 和 PVC 名称。域名切换后的
-首次部署应提供现有应用的 `PPT_CLIENT_ID`，或使用 `configure-ppt.py` 生成新的
-`PPT_AUTH_CONFIG`，以更新线上原有的域名配置。用户需要在新域名重新登录。
+仍是 `ppt-service`，域名切换本身不改变 `ppt-site`、Secret 和 PVC 名称。部署默认采用仓库中的共享 Casdoor 应用和当前回调地址。
 
 新任务的 Kubernetes metadata 前缀为 `ppt-service.panghuer.top/`。控制器将前缀记录在
 私有 authority journal 中；缺少此前缀字段的历史任务继续使用旧前缀，按原有精确 UID、
@@ -33,13 +31,14 @@ Casdoor 和 Cloudflare 由用户在后台配置。公开认证配置集中在仓
 
 服务器需要 Docker、kubectl、Python 3.11+ 和 PyYAML，使用 Linux ARM64。kubectl 默认读取 `/etc/kubernetes/super-admin.conf`，可通过 `KUBECONFIG` 指定其他配置。构建主机及各节点应能访问 `arm-cluster-master:5000`；构建还需下载固定基础镜像和锁定依赖，无需宿主机 Node/pnpm 或旧 API 开发镜像。
 
-先在后台创建专属 Casdoor 应用，在 Vault 准备 [三条凭据](../../../../vault/inventory/PPT-SERVICE.md#路径和消费者)，并按 Cloudflare 文档配置 Tunnel、缓存与实际 Connector 的双端网络策略。有效 Casdoor 登录账号均可访问，无需配置邮箱名单。两份数据库 URL 使用各自计划的 migrator/runtime 密码。共享 `data/postgres` 必须已就绪；PPT 部署不会创建或重配它的 StatefulSet、管理员登录或 PVC。
+在共享 Casdoor 应用中登记 PPT 回调地址。在 Vault 准备 OAuth 和数据库凭据，以及机器凭据验证配置 `secret/service-auth/services/ppt-service`。按实际公网入口配置路由与网络策略。 [Vault 配置](../../../../vault/inventory/PPT-SERVICE.md)
+
+两份数据库 URL 使用各自计划的 migrator/runtime 密码。共享 `data/postgres` 必须已就绪；PPT 部署不会创建或重配它的 StatefulSet、管理员登录或 PVC。
 
 首次部署：
 
 ```bash
 cd <仓库目录>/panghu_agent/ppt_service
-export PPT_CLIENT_ID='<Casdoor 实际 PPT client ID>'
 bash deploy.sh
 ```
 
@@ -58,11 +57,9 @@ bash deploy.sh --skip-build
 
 常用配置：
 
-- `PPT_CLIENT_ID`：公开 client ID，首次部署需要；后续未提供时可复用线上已有的有效公开配置。
+- `PPT_CLIENT_ID`：为独立环境指定其他 Casdoor client ID。默认读取仓库的共享配置。
 - `PPT_AUTH_CONFIG`：由 `oauth/k8s/configure-ppt.py` 生成的两份公开 ConfigMap 文件，可代替 `PPT_CLIENT_ID`。
 - `PPT_SITE_IMAGE`：已推送、经过核对的站点完整 registry digest。
-
-`PPT_OWNER_CONFIG` 已废弃，设置它会在集群变更前终止发布，请先清除。由白名单版本升级时，必须提供 `PPT_CLIENT_ID` 或更新后的 `PPT_AUTH_CONFIG`，替换旧的代理/API 认证字段；旧配置会被校验拒绝。新 Pod 不挂载 `ppt-owner`，集群里的旧名单不参与访问判断。
 
 构建可通过 `REGISTRY`、`IMAGE_TAG` 或完整 `IMAGE` 指定仓库和 tag，完整选项见 `bash build.sh --help`。`bash deploy.sh --dry-run` 只列部署计划。原 Hermes Worker 镜像入口为 `build_worker.sh`，网站发布不启动执行器。
 
@@ -98,7 +95,7 @@ kubectl -n ppt-service get pods,pvc,externalsecret
 kubectl -n ppt-service rollout status deployment/ppt-site --timeout=300s
 ```
 
-站点就绪后访问 `https://ppt-service.panghuer.top`，完成 [真实登录、邮箱准入、Cookie/CSRF 和匿名资产拒绝检查](../../../../oauth/k8s/PPT.md#6-部署后验收)。网络策略应实际允许入口 4180、数据库 5432 和指定 Casdoor HTTPS 路径，并拒绝其他访问；Pod Ready 不能代替这些检查。
+站点就绪后访问 `https://ppt-service.panghuer.top`，完成 [真实登录、浏览器 CSRF、机器身份与项目归属检查](../../../../oauth/k8s/PPT.md#部署后验证)。从统一入口检查浏览器端口 4180 和机器端口 8000，并确认应用到数据库 5432 和 Casdoor HTTPS 的连通性。
 
 凭据同步失败先看 [ESO 排错](../../../../vault/inventory/PPT-SERVICE.md#排查首次部署的凭据同步失败)。数据库初始化、迁移或目录检查失败时，先查对应错误和已有资源状态，保留数据；修复原因后重跑 `bash deploy.sh`。凭据值、完整数据库 URL 和 Pod 环境不要输出到日志。
 

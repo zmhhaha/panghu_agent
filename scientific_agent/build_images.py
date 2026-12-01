@@ -24,7 +24,7 @@ def build_context(target, destination):
     files = {DOCKERFILES[target]}
     if target == 'ui':
         files |= {'scientific_agent/__init__.py', 'scientific_agent/workbench_server.py',
-                  'scientific_agent/requirements-api.lock'}
+                  'scientific_agent/requirements-api.lock', 'service_auth/__init__.py'}
         files |= {'scientific_agent/web/' + name for name in UI_FILES}
         for source in (ROOT / 'scientific_agent/web/src').rglob('*'):
             relative = source.relative_to(ROOT)
@@ -38,6 +38,9 @@ def build_context(target, destination):
         for directory in ('scientific_agent', 'app/api', 'pi_worker/research_tools', 'tools'):
             for source in (ROOT / directory).glob('*.py'):
                 files.add(source.relative_to(ROOT).as_posix())
+        files -= {'scientific_agent/agent_client.py', 'scientific_agent/agent_projection.py',
+                  'scientific_agent/pi_projection.py', 'scientific_agent/pi_report_versions.py',
+                  'tools/email_client.py'}
         files |= {'app/__init__.py', 'pi_worker/__init__.py', 'scientific_agent/requirements-api.lock'}
         files |= {'scientific_skills/' + name for name in SKILL_FILES}
     with tarfile.open(destination, 'w') as archive:

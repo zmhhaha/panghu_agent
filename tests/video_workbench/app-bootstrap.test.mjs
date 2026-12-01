@@ -116,6 +116,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
   let allowProjectCreate = false;
   const fetchFixture = async (requestedPath, options) => {
+    assert.ok(requestedPath.startsWith('/api/v1/'), 'Browser requests use the public API');
     const path = requestedPath.replace(/^\/api\/v1(?=\/)/, '/api');
     calls.push(path);
     if (options.method !== 'GET') {

@@ -192,7 +192,7 @@ raise SystemExit(result.returncode)
 
     def rehearsal(self):
         self.python('dependencies', '-c',
-            'import cryptography,fastapi,httpx,jwt,multipart,psycopg,pydantic,sqlalchemy;'
+            'import fastapi,httpx,multipart,psycopg,pydantic,sqlalchemy;'
             'print(\'{"required_dependencies_present":true}\')')
         self.bootstrap()
         legacy = self.python('seed-legacy', LEGACY_FIXTURE, 'seed', metadata=True)

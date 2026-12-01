@@ -5,7 +5,6 @@ import remarkGfm from 'remark-gfm';
 import { api, ApiError } from './api';
 import { accessNames, emptyRequirements, isActiveJob, jobNames, taskStageNames, papersFor, paperAccess, paperVerification, editableSections, stageNames, stages, type Evidence, type OutlineOutput, type Paper, type PlanOutput, type Project, type Requirements, type Selection, type Stage, type Version } from './domain';
 import { useWorkspace } from './useWorkspace';
-import LegacyReports from './LegacyReports';
 import JobDetails, {JobTiming} from './JobDetails';
 import {EvidenceHistory,ManualEvidence,ReportImport,ImportReview,versionOrigin} from './Recovery';
 import {BibliographicDetails,QualityNote,RetrievalDetails} from './SourceDetails';
@@ -39,7 +38,7 @@ export default function App(){
   useEffect(()=>{const protectDrafts=(event:BeforeUnloadEvent)=>{if(drafts.current.size){event.preventDefault();event.returnValue='';}};window.addEventListener('beforeunload',protectDrafts);return()=>window.removeEventListener('beforeunload',protectDrafts);},[]);
   const workspace=useWorkspace();const {project,projects,busy,loading,error,notice,mutate}=workspace;
   const [activeStage,setActiveStage]=useState<Stage>('goal');const [search,setSearch]=useState('');const [creating,setCreating]=useState(false);const [question,setQuestion]=useState('');
-  const [legacy,setLegacy]=useState(false);const [history,setHistory]=useState(false);const [mobileProjects,setMobileProjects]=useState(false);const [paper,setPaper]=useState<Paper|null>(null);
+  const [history,setHistory]=useState(false);const [mobileProjects,setMobileProjects]=useState(false);const [paper,setPaper]=useState<Paper|null>(null);
   const previousProject=useRef('');const previousServerStage=useRef<Stage>('goal');
   useEffect(()=>{if(!project)return;if(previousProject.current!==project.id||previousServerStage.current!==project.stage){setActiveStage(project.stage);setPaper(null);}previousProject.current=project.id;previousServerStage.current=project.stage;},[project?.id,project?.stage]);
   const activeJob=project?.jobs.find(job=>job.id===project.active_job_id)??project?.jobs.find(isActiveJob);
@@ -55,7 +54,6 @@ export default function App(){
       <div className="search"><Search size={16}/><input aria-label="搜索项目" placeholder="搜索研究项目" value={search} onChange={event=>setSearch(event.target.value)}/></div>
       <div className="sidebar-caption">我的研究 <span>{projects.length}</span></div>
       <nav className="project-list">{projects.filter(item=>item.title.toLowerCase().includes(search.toLowerCase())).map(item=><button className={`project-item ${item.id===workspace.selectedId?'selected':''}`} key={item.id} onClick={()=>{workspace.select(item.id);setMobileProjects(false);}}><span className="project-item-title">{item.title||'未命名研究'}</span><span className="project-meta"><i className={item.active_job_id?'running':''}/>{item.active_job_id?'执行中':stageNames[item.stage]??'草稿'}<time>{date(item.updated_at)}</time></span></button>)}</nav>
-      <div className="sidebar-foot"><p>每一项研究，都有可追溯的依据。</p><button className="quiet" onClick={()=>setLegacy(true)}>查看旧版任务与报告 <ArrowRight size={13}/></button></div>
     </aside>
     <main className="main">
       <header className="topbar"><div className="breadcrumb"><button className="icon-button mobile-menu" aria-label="打开项目列表" onClick={()=>setMobileProjects(!mobileProjects)}><Menu size={20}/></button><FlaskConical size={16}/><span>科研工作台</span><span className="separator">/</span><span>{project?'研究项目':'欢迎回来'}</span></div><div className="header-actions"><button className="quiet" disabled={busy} onClick={()=>{workspace.setError(null);workspace.refresh().catch(workspace.setError);workspace.refreshList().catch(workspace.setError);}}><RefreshCw size={15}/>刷新状态</button><button className="quiet" onClick={()=>setHistory(true)} disabled={!project}><History size={16}/>任务历史</button></div></header>
@@ -75,7 +73,6 @@ export default function App(){
         </section><aside className="context-panel" aria-label="研究上下文"><ContextPanel project={project} stage={activeStage} paper={paper} onClose={()=>setPaper(null)}/></aside></div>
       </>}
     </main>
-    {legacy&&<LegacyReports onClose={()=>setLegacy(false)}/>}
     {creating&&<div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="new-project-title"><button className="icon-button modal-close" aria-label="关闭新建项目" onClick={()=>setCreating(false)}><X/></button><div className="eyebrow">NEW RESEARCH</div><h2 id="new-project-title">你想研究什么？</h2><p>先用一句话描述问题，其他要求可以稍后补充。</p><form onSubmit={create}><Field label="研究问题"><textarea autoFocus rows={4} maxLength={4000} placeholder="例如：软件可重复构建有哪些实现方法和局限？" value={question} onChange={event=>setQuestion(event.target.value)} required/></Field><div className="actions"><button type="button" onClick={()=>setCreating(false)}>取消</button><Primary disabled={busy||!question.trim()}>建立项目 <ArrowRight size={16}/></Primary></div></form></section></div>}
     {history&&project&&<div className="drawer-backdrop" onClick={()=>setHistory(false)}><aside className="history-drawer" role="dialog" aria-modal="true" aria-labelledby="history-title" onClick={event=>event.stopPropagation()}><header><div><div className="eyebrow">EXECUTION HISTORY</div><h2 id="history-title">任务历史</h2></div><button className="icon-button" aria-label="关闭任务历史" onClick={()=>setHistory(false)}><X/></button></header><p className="muted">每一次规划、检索和写作都是独立的有限任务。</p>{!project.jobs.length?<Empty title="还没有执行任务">保存要求不会调用模型。</Empty>:project.jobs.slice().reverse().map((job,index)=><article className="job-card" key={job.id}><div><strong>{taskStageNames[job.action??job.stage??'']??`阶段任务 ${project.jobs.length-index}`}</strong><span className="tag">{jobNames[job.status]??job.status}</span></div><small>{date(job.created_at)}</small><p>{job.message||''}</p><JobDetails projectId={project.id} job={job}/>{['failed','timed_out','invalid_result','cancelled'].includes(job.status)&&<button disabled={busy||Boolean(activeJob)||job.diagnostic?.retryable===false} onClick={()=>mutate(()=>api.action(project,'retry',{job_id:job.id}),'已请求重试')}>重试本次任务</button>}{isActiveJob(job)&&<button disabled={busy} onClick={()=>mutate(()=>api.action(project,'cancel',{job_id:job.id}),'已申请取消')}>取消</button>}</article>)}</aside></div>}
   </div></DraftContext.Provider>;

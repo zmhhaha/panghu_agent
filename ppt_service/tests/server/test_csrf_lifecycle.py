@@ -1,12 +1,13 @@
 """Independent browser documents retain matching CSRF headers after /me reads."""
 import re
 import pytest
+from service_auth import CSRF_COOKIE
 from test_auth import auth_client
 
 
 def test_profile_reads_keep_other_documents_mutations_valid(auth_client):
-    _,client,token=auth_client
-    auth={'Authorization':'Bearer '+token()}
+    _,client,browser=auth_client
+    auth=browser()
     first=client.get('/api/v1/me',headers=auth)
     assert first.status_code==200
     saved=first.json()['csrf_token']
@@ -23,9 +24,9 @@ def test_profile_reads_keep_other_documents_mutations_valid(auth_client):
 
 @pytest.mark.parametrize('invalid',['short','A'*42,'A'*44,'A'*42+'B','A'*42+'=','A'*42+'/'])
 def test_profile_replaces_only_invalid_csrf_cookie(auth_client,invalid):
-    _,client,token=auth_client
-    client.cookies.set('ppt_csrf',invalid,domain='ppt.test',path='/')
-    response=client.get('/api/v1/me',headers={'Authorization':'Bearer '+token()})
+    _,client,browser=auth_client
+    client.cookies.set(CSRF_COOKIE,invalid,domain='ppt.test',path='/')
+    response=client.get('/api/v1/me',headers=browser())
     assert response.status_code==200
     replacement=response.json()['csrf_token']
     assert replacement!=invalid
@@ -36,5 +37,5 @@ def test_profile_replaces_only_invalid_csrf_cookie(auth_client,invalid):
 
 def test_profile_does_not_reuse_cookies_without_authenticated_identity(auth_client):
     _,client,_=auth_client
-    client.cookies.set('ppt_csrf','A'*43,domain='ppt.test',path='/')
+    client.cookies.set(CSRF_COOKIE,'A'*43,domain='ppt.test',path='/')
     assert client.get('/api/v1/me').status_code==401

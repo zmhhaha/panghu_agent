@@ -133,6 +133,18 @@ class ProductionRunStore:
                 resources=deepcopy(run.get('resource_progress', {})))
         if 'scene_space' in run:
             result['scene_space'] = deepcopy(run['scene_space'])
+            preview_prefix = f"/api/production-runs/{run['id']}/scene-previews/"
+            spatial = result['scene_space']
+            previews = [*spatial.get('previews', []), *spatial.get('preview_clips', [])]
+            for attempt in spatial.get('retained_attempts', []):
+                previews.extend(attempt.get('previews', []))
+            for preview in previews:
+                url = preview.get('url')
+                if not isinstance(url, str) or not url.startswith(preview_prefix):
+                    continue
+                identifier = url[len(preview_prefix):]
+                if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}', identifier) and preview.get('render_id', identifier) == identifier:
+                    preview['url'] = '/api/v1/' + url[len('/api/'):]
             for public_item, item in zip(result['items'],raw_items):
                 public_item.update(world_source_sha256=item.get('world_source_sha256'),
                     scene_space_plan_sha256=item.get('scene_space_plan_sha256'))

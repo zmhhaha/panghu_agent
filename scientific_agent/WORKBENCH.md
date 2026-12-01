@@ -29,15 +29,20 @@
 
 ## 公共配置
 
-域名仍为 `https://scientific-agent.panghuer.top`，继续使用现有 OAuth2 代理、Casdoor
-应用和 Cloudflare 入口。无需新建入口或供应商 Key。业务 API 使用原有 Vault/ESO
-投影的 Agent 调用令牌，模型仍由 Agent 服务和 llm-service 管理。
+公开域名为 `https://scientific-agent.panghuer.top`。浏览器经 Cloudflare 和现有 OAuth2
+代理登录 Casdoor。DSH、Hermes 等调用方可用独立的 Bearer Token 访问同域
+`/api/v1`。科研 API 调用执行服务时使用 Vault 和 ESO 投影的独立令牌，
+模型由 Agent 服务和 llm-service 管理。
 
-现有 `ui:7860` 由 React 静态页面和同源 Python 网关提供；内部 API 仍为
-`api:80 → 8000`。网关只接受已验证 OAuth 代理写入的身份，转发时丢弃浏览器的
-Authorization、Cookie 和额外身份头。写请求同时校验精确 Origin 与 CSRF token。
-网络策略仅允许既有 `oauth/oauth2-proxy-scientific-agent` Pod 进入 UI，UI 进入 API；
-两条均只约束入站，不改变共享服务的出站配置。
+工作台从项目读取证据、报告版本和导出。旧的一轮式任务及报告接口已退役，
+相关地址返回 HTTP 404。报告下载使用
+`/api/v1/projects/{project_id}/versions/{version_id}/download`。
+
+`ui:7860` 提供 React 静态页面和同源 Python 网关。浏览器会话从 OAuth2 代理取得身份，
+写请求校验精确 Origin 与 CSRF token。机器请求经 `oauth/service-auth-ingress` 进入网关，
+由公共认证模块读取 `service-auth-credentials` Secret，检查凭据哈希、有效期和目标服务。
+项目归属使用稳定身份，例如 `service:dsh`。网关将验证后的身份与必要的请求元数据
+转发至内部 API `api:80 → 8000`。网络策略仅允许这两个代理进入 UI，以及 UI 进入内部 API。
 
 ## 在服务器构建与部署
 

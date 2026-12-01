@@ -126,7 +126,7 @@ test('scene-space silent production preserves one explicit audio choice and offe
   assert.doesNotMatch(JSON.stringify(posts(h)[0].options.body),/shot|camera|layer|object/);
   const value=run({renderer_mode:'scene-space',audio_mode:'silent',current:true,status:'completed',
     phase:'completed',draft_render_id:'scene-film',scene_space:{plan_sha256:'plan',previews:[
-      {frame:0,status:'completed',url:'/api/production-runs/run-1/scene-previews/preview-one'},
+      {frame:0,status:'completed',url:'/api/v1/production-runs/run-1/scene-previews/preview-one'},
       {frame:24,status:'completed',url:'javascript:alert(1)'}]},
     items:[{scene_id:'p1-scene',title:'山水',audio_status:'not_requested',audio_version_id:null,
       world_source_sha256:'world-source',scene_space_plan_sha256:'plan',candidate_current:true}]});
@@ -179,7 +179,7 @@ test('scene-space media rejects cross-run, cross-path and noncanonical URLs in e
   const invalid=[undefined,'',prefix,prefix+'../other',prefix+'%2e%2e%2fother',prefix+'ss-image/extra',
     prefix+'ss-image?download=1',prefix+'ss-image#fragment',prefix+'ss-image\\other',prefix+'ss-image\n',
     prefix+'ss-image%2fother','/api/production-runs/run-2/scene-previews/ss-image',
-    '/api/production-runs/run-1/cancel','/api/v1/production-runs/run-1/scene-previews/ss-image',
+    '/api/production-runs/run-1/cancel','/api/v1/production-runs/run-2/scene-previews/ss-image',
     'https://example.test'+prefix+'ss-image','//example.test'+prefix+'ss-image','javascript:alert(1)'];
   for(const url of invalid){
     const h=harness();h.state.data={runs:[run({status:'failed',scene_space:{

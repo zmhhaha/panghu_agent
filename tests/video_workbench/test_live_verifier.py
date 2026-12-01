@@ -17,7 +17,8 @@ from video_workbench.deploy.verify_live import Runner, Settings, VerificationFai
 
 
 TOKEN = 'synthetic-live-verifier-token-0000000000000000'
-CSRF = 'c' * 64
+CSRF = 'c' * 43
+CSRF_COOKIE = '__Host-service_csrf=' + 'a' * 64 + '.' + CSRF
 FIELDS = ('title', 'narration', 'visual_description', 'duration_seconds', 'format')
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720"><text x="20" y="50">文稿到镜头</text></svg>'
 HTML = '<!doctype html><html><head><title>审阅</title></head><body><h1>审阅与导出</h1></body></html>'
@@ -183,8 +184,11 @@ class Peer:
         path, method = request.url.path, request.method
         if method != 'GET':
             assert request.headers['x-csrf-token'] == CSRF
+            assert request.headers['cookie'] == CSRF_COOKIE
         if path == '/api/session':
-            return self.response(dict(user_id='operator@example.invalid', csrf_token=CSRF, agent_configured=True))
+            return httpx.Response(200,
+                json=dict(user_id='operator@example.invalid', csrf_token=CSRF, agent_configured=True),
+                headers={'Set-Cookie': CSRF_COOKIE + '; Path=/; HttpOnly; SameSite=Strict; Secure'})
         if path == '/api/projects' and method == 'POST':
             self.project = dict(json.loads(request.content), id=self.uid(), revision=1,
                                 updated_at=1000.0, scenes=[], storyboard_operation=None)

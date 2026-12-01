@@ -4,22 +4,19 @@ from __future__ import annotations
 import copy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
-from types import SimpleNamespace
 import unittest
 
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.testclient import TestClient
-import jwt
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
-from ppt_service.server.auth import Identity, Settings
+from service_auth import issue_csrf
+from ppt_service.server.auth import Identity, Settings, authenticate
 from ppt_service.server.acceptance import AcceptanceBase, AcceptanceError, AcceptanceService, ReviewContext, create_acceptance_router
 from ppt_service.server.acceptance.contracts import PageDescriptor, PublishCommand, ReviewCommand, SourceBinding, SourceQualityDiagnostic
 from ppt_service.server.acceptance.domain import ProgrammaticContext, RenderedPage, REQUIRED_PROGRAMMATIC_GATES
@@ -49,10 +46,6 @@ def context():
 
 
 class AcceptanceTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
     def setUp(self):
         self.temp = TemporaryDirectory(prefix="ppt-human-review-test-")
         self.addCleanup(self.temp.cleanup)
@@ -72,20 +65,21 @@ class AcceptanceTests(unittest.TestCase):
         self.service = AcceptanceService(self.sessions, self.resolve)
         self.app = FastAPI()
         self.app.state.settings = Settings(
-            self.db_url, self.temp.name, oidc_issuer=OWNER.issuer, oidc_audience="ppt",
+            self.db_url, self.temp.name, auth_issuer=OWNER.issuer,
             trusted_proxy_cidrs=("127.0.0.1/32",), allowed_origins=("https://ppt.test",),
         )
-        self.app.state.jwks = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=self.signing_key.public_key()))
+        @self.app.get('/me')
+        def profile(request: Request, response: Response, owner=Depends(authenticate)):
+            return {'csrf_token': issue_csrf(request, response)}
+
         self.app.include_router(create_acceptance_router(self.service))
         self.client = TestClient(self.app, base_url="https://ppt.test", client=("127.0.0.1", 12345))
         self.addCleanup(self.client.close)
-        self.client.cookies.set("ppt_csrf", "test-csrf", domain="ppt.test", path="/")
+        self.csrf = self.client.get("/me", headers={"X-Forwarded-User": OWNER.sub}).json()["csrf_token"]
 
-    def headers(self, **claims):
-        payload = {"iss": OWNER.issuer, "sub": OWNER.sub, "aud": "ppt", "email": "alice@ppt.test", "email_verified": True, "iat": datetime.now(timezone.utc),
-                   "exp": datetime.now(timezone.utc) + timedelta(minutes=5)} | claims
-        return {"Authorization": "Bearer " + jwt.encode(payload, self.signing_key, algorithm="RS256"),
-                "Origin": "https://ppt.test", "X-CSRF-Token": "test-csrf", "Idempotency-Key": "operation-one"}
+    def headers(self, sub=OWNER.sub):
+        return {"X-Forwarded-User": sub, "Origin": "https://ppt.test",
+                "X-CSRF-Token": self.csrf, "Idempotency-Key": "operation-one"}
 
     def visual(self, revision=0, verdict="pass"):
         return {"kind": "visual_review", "expected_revision": revision,
@@ -137,10 +131,10 @@ class AcceptanceTests(unittest.TestCase):
             response = client.get(ROOT, headers=self.headers() | {"X-Forwarded-For": "127.0.0.1"})
             self.assertEqual(response.status_code, 401)
 
-    def test_signed_claims_wrong_issuer_audience_expiry_reject(self):
-        for claims in ({"iss": "https://wrong.test"}, {"aud": "wrong"}, {"email": "not-an-email"}, {"exp": datetime.now(timezone.utc) - timedelta(seconds=60)}):
-            with self.subTest(claims=claims):
-                self.assertEqual(self.client.get(ROOT, headers=self.headers(**claims)).status_code, 401)
+    def test_invalid_proxy_identity_rejected(self):
+        for sub in ("", "with spaces", "service:dsh"):
+            with self.subTest(sub=sub):
+                self.assertEqual(self.client.get(ROOT, headers=self.headers(sub)).status_code, 401)
 
     def test_csrf_origin_and_missing_cookie_reject(self):
         for overrides in ({"Origin": "https://evil.test"}, {"X-CSRF-Token": "wrong"}, {"Origin": ""}):
@@ -153,10 +147,11 @@ class AcceptanceTests(unittest.TestCase):
     def test_cross_user_and_cross_issuer_are_not_found(self):
         response = self.client.get(ROOT, headers=self.headers(sub="stable-bob"))
         self.assertEqual(response.status_code, 404)
-        self.app.state.settings.oidc_issuer = "https://second-issuer.test"
-        response = self.client.get(ROOT, headers=self.headers(iss="https://second-issuer.test"))
+        self.app.state.settings.auth_issuer = "https://second-issuer.test"
+        self.csrf = self.client.get("/me", headers=self.headers()).json()["csrf_token"]
+        response = self.client.get(ROOT, headers=self.headers())
         self.assertEqual(response.status_code, 404)
-        response = self.client.post(ROOT + "/records", json=self.visual(), headers=self.headers(iss="https://second-issuer.test"))
+        response = self.client.post(ROOT + "/records", json=self.visual(), headers=self.headers())
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.count(), 0)
 

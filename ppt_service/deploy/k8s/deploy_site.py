@@ -29,7 +29,7 @@ POSTGRES_POD = 'postgres-0'
 POSTGRES_ADMIN = 'appuser'
 POSTGRES_HOST = 'postgres.data.svc.cluster.local'
 TARGET_SCHEMA_REVISION = 4
-SECRET_NAMES = ('ppt-database-migrator', 'ppt-database-runtime', 'ppt-oidc')
+SECRET_NAMES = ('ppt-database-migrator', 'ppt-database-runtime', 'ppt-oidc', 'service-auth-credentials')
 BOOTSTRAP_MARKER = 'ppt-service-bootstrap-v1'
 IMAGE_PATTERN = re.compile(r'[^\s@]+@sha256:[0-9a-f]{64}\Z')
 RUNTIME_CHECK = """import os
@@ -135,11 +135,12 @@ def validate_auth(documents):
         raise DeployError('PPT_AUTH_CONFIG must contain exactly ppt-auth and ppt-oidc')
     auth = maps['ppt-auth']
     proxy = tomllib.loads(maps['ppt-oidc']['oauth2-proxy.cfg'])
-    client = auth.get('OIDC_AUDIENCE', '')
+    client = proxy.get('client_id', '')
     required_proxy = {
         'http_address': '0.0.0.0:4180', 'provider': 'oidc',
         'upstreams': ['http://127.0.0.1:8000/'], 'pass_host_header': True,
-        'reverse_proxy': True, 'proxy_websockets': True, 'pass_authorization_header': True,
+        'reverse_proxy': True, 'proxy_websockets': True, 'pass_authorization_header': False,
+        'pass_user_headers': True, 'prefer_email_to_user': False, 'skip_auth_strip_headers': True,
         'pass_access_token': False, 'api_routes': ['^/api/'],
         'cookie_name': '__Host-ppt', 'cookie_path': '/', 'cookie_secure': True,
         'cookie_httponly': True, 'cookie_samesite': 'lax',
@@ -150,19 +151,16 @@ def validate_auth(documents):
         'oidc_issuer_url', 'redirect_url', 'client_id', 'scope',
         'cookie_expire', 'skip_provider_button',
     }
-    if (not isinstance(client, str) or not client or 'REQUIRED_' in client or proxy.get('client_id') != client
-            or set(auth) != {'OIDC_ISSUER', 'OIDC_JWKS_URL', 'OIDC_AUDIENCE', 'ALLOWED_ORIGINS'}
-            or auth.get('OIDC_JWKS_URL') != 'https://auth.panghuer.top/.well-known/jwks'
+    if (not isinstance(client, str) or not client or 'REQUIRED_' in client
+            or set(auth) != {'SERVICE_AUTH_ISSUER', 'ALLOWED_ORIGINS'}
             or any(type(proxy.get(key)) is not type(value) or proxy.get(key) != value
                    for key, value in required_proxy.items())
             or set(proxy) - allowed_proxy_keys
             or proxy.get('scope') != 'openid email profile'
-            or 'INVITATION_SUBJECTS' in auth
-            or auth.get('OIDC_ISSUER') != 'https://auth.panghuer.top'
-            or proxy.get('oidc_issuer_url') != auth['OIDC_ISSUER']
+            or auth.get('SERVICE_AUTH_ISSUER') != 'https://auth.panghuer.top'
+            or proxy.get('oidc_issuer_url') != auth['SERVICE_AUTH_ISSUER']
             or auth.get('ALLOWED_ORIGINS') != 'https://ppt-service.panghuer.top'
             or proxy.get('redirect_url') != 'https://ppt-service.panghuer.top/oauth2/callback'
-            or proxy.get('pass_authorization_header') is not True
             or any(proxy.get(key) for key in ('ssl_insecure_skip_verify',
                 'insecure_oidc_skip_issuer_verification', 'insecure_oidc_allow_unverified_email'))):
         raise DeployError('PPT authentication configuration is incomplete or violates the shared contract')
@@ -358,6 +356,7 @@ class Deployment:
                 'ppt-database-migrator': ('secret/ppt-service/database-migrator', 'DATABASE_URL'),
                 'ppt-database-runtime': ('secret/ppt-service/database-runtime', 'DATABASE_URL'),
                 'ppt-oidc': ('secret/ppt-service/oidc', 'CLIENT_SECRET, COOKIE_SECRET'),
+                'service-auth-credentials': ('secret/service-auth/services/ppt-service', 'credentials.json'),
             }
             required = '; '.join(f'ExternalSecret/{name} -> {path} fields {fields}'
                                  for name, (path, fields) in vault_requirements.items() if name in names)
@@ -506,14 +505,9 @@ class Deployment:
                 return validate_auth(list(yaml.safe_load_all(module.render_configuration(client_id))))
             except (DeployError, OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
                 raise DeployError('PPT_CLIENT_ID could not render valid authentication configuration; check the client ID and oauth/k8s/configure-ppt.py template') from None
-        existing = [self.get('configmap', name) for name in ('ppt-auth', 'ppt-oidc')]
-        if all(existing):
-            return validate_auth(existing)
-        raise DeployError('Set PPT_CLIENT_ID or PPT_AUTH_CONFIG for the first website deployment')
+        return validate_auth(load_documents(REPOSITORY / 'oauth/k8s/ppt-proxy-configmap.yaml'))
 
     def deploy(self, *, image):
-        if os.getenv('PPT_OWNER_CONFIG'):
-            raise DeployError('PPT_OWNER_CONFIG is obsolete; PPT now admits all authenticated Casdoor users')
         base = load_base()
         self.apply([doc for doc in base if doc['kind'] == 'Namespace'])
         self.lock()
@@ -536,7 +530,9 @@ class Deployment:
             self.apply([doc for doc in base if doc['kind'] not in ('Namespace', 'Deployment', 'StatefulSet')
                         and doc is not data_claim])
             self.apply(load_documents(REPOSITORY / 'vault/inventory/ppt-service-externalsecret.yaml'))
-            print('Synchronizing the three Vault credentials for the existing data/postgres instance.', flush=True)
+            service_auth_secrets = load_documents(REPOSITORY / 'vault/inventory/service-auth-externalsecret.yaml')
+            self.apply([doc for doc in service_auth_secrets if doc['metadata']['namespace'] == NAMESPACE])
+            print('Synchronizing Vault database, OAuth and machine authentication Secrets.', flush=True)
             self.wait_secrets(*SECRET_NAMES)
             for secret_name, role in (('ppt-database-migrator', 'ppt_migrator'),
                                       ('ppt-database-runtime', 'ppt_runtime')):
@@ -593,7 +589,7 @@ def main(argv=None):
     if os.getenv('NAMESPACE', NAMESPACE) != NAMESPACE:
         parser.error('This deployment is fixed to ppt-service')
     if args.dry_run:
-        print('Plan: server build/verify/push (unless --skip-build); namespace and deployment lock; public OIDC client and three Vault credentials; PPT logical database initialization/reuse on the existing data/postgres instance; schema migration; runtime and state initialization Jobs; website rollout. Casdoor/Tunnel remain administrator-managed. Pi execution remains disabled.')
+        print('Plan: server build/verify/push (unless --skip-build); namespace and deployment lock; public OAuth and shared machine authentication configuration; PPT logical database initialization/reuse on the existing data/postgres instance; schema migration; runtime and state initialization Jobs; website rollout. Casdoor/Tunnel remain administrator-managed. Pi execution remains disabled.')
         return 0
     try:
         if not args.skip_build:

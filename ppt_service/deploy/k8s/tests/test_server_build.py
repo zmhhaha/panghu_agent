@@ -82,6 +82,9 @@ class BuildTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.service = self.root / 'repository/panghu_agent/ppt_service'
+        shared = self.service.parent / 'service_auth'
+        shared.mkdir(parents=True)
+        (shared / '__init__.py').write_bytes((SERVICE.parent / 'service_auth/__init__.py').read_bytes())
         for relative in ('__init__.py', 'requirements-api.lock',
                          *('server/' + name for name in BUILD.SERVER_FILES),
                          *('web/' + name for name in BUILD.WEB_FILES),
@@ -181,6 +184,8 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn(b'SECRET_SENTINEL', fake.context)
         with tarfile.open(fileobj=io.BytesIO(fake.context)) as archive:
             names = set(archive.getnames())
+            self.assertEqual(archive.extractfile('code/service_auth/__init__.py').read(),
+                             (SERVICE.parent / 'service_auth/__init__.py').read_bytes())
             self.assertEqual(archive.extractfile('requirements-api.lock').read(),
                              (SERVICE / 'requirements-api.lock').read_bytes())
             self.assertEqual(archive.extractfile('web/pnpm-lock.yaml').read(),

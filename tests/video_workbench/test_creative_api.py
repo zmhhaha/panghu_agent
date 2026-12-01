@@ -125,7 +125,7 @@ def test_programmatic_creative_gate_requires_a_boolean(tmp_path, value):
 def test_session_distinguishes_creative_gate_and_configured_service(tmp_path, motion, creative, configured, expected):
     gateway = CreativeGateway() if configured else None
     app = app_for(tmp_path / 'state.db', gateway, motion_enabled=motion, creative_enabled=creative)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         session = client.get('/api/session').json()
         assert session['creative_enabled'] is (motion and creative)
@@ -138,7 +138,7 @@ def test_session_distinguishes_creative_gate_and_configured_service(tmp_path, mo
 def test_api_creative_kind_freezes_the_released_strategy_and_current_recording(tmp_path):
     gateway = CreativeGateway()
     app = app_for(tmp_path / 'state.db', gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app)
         response = generate(client, project, scene_id)
@@ -169,7 +169,7 @@ def test_api_creative_kind_freezes_the_released_strategy_and_current_recording(t
 def test_missing_current_recording_rejects_creative_before_any_submission(tmp_path):
     gateway = CreativeGateway()
     app = app_for(tmp_path / 'state.db', gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app, audio=False)
         response = generate(client, project, scene_id)
@@ -182,7 +182,7 @@ def test_missing_current_recording_rejects_creative_before_any_submission(tmp_pa
 def test_api_recording_precondition_prevents_a_stale_tab_from_using_a_replaced_voice(tmp_path):
     gateway = CreativeGateway()
     app = app_for(tmp_path / 'state.db', gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app)
         old = client.get(f'/api/projects/{project["id"]}/motion').json()
@@ -205,7 +205,7 @@ def test_api_recording_precondition_prevents_a_stale_tab_from_using_a_replaced_v
 def test_creative_timing_is_read_only_until_explicit_review_and_audio_changes_stale_the_candidate(tmp_path):
     gateway = CreativeGateway()
     app = app_for(tmp_path / 'state.db', gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app)
         assert generate(client, project, scene_id).status_code == 202
@@ -249,7 +249,7 @@ def test_disabling_new_creative_generation_preserves_readable_history(tmp_path):
     gateway = CreativeGateway()
     path = tmp_path / 'state.db'
     app = app_for(path, gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app)
         assert generate(client, project, scene_id).status_code == 202
@@ -258,7 +258,7 @@ def test_disabling_new_creative_generation_preserves_readable_history(tmp_path):
         version_id = project['scenes'][0]['motion']['versions'][0]['id']
         original = client.get(f'/api/motion-versions/{version_id}').json()
     disabled = app_for(path, gateway, creative_enabled=False)
-    with TestClient(disabled) as client:
+    with TestClient(disabled, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         assert client.get('/api/session').json()['creative_configured'] is False
         assert client.get(f'/api/motion-versions/{version_id}').json() == original
@@ -272,7 +272,7 @@ def test_disabling_new_creative_generation_preserves_readable_history(tmp_path):
 def test_creative_routes_preserve_owner_csrf_and_origin_boundaries(tmp_path):
     gateway = CreativeGateway()
     app = app_for(tmp_path / 'state.db', gateway)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         login(client)
         project, scene_id = scene_for(client, app)
         assert generate(client, project, scene_id).status_code == 202

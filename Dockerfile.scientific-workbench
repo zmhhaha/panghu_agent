@@ -12,6 +12,7 @@ WORKDIR /app
 COPY scientific_agent/requirements-api.lock /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && pip check
 COPY scientific_agent/__init__.py scientific_agent/workbench_server.py /app/scientific_agent/
+COPY service_auth/__init__.py /app/service_auth/
 COPY --from=web /build/dist/ /app/scientific_agent/web/dist/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10000:10000

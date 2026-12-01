@@ -1,8 +1,6 @@
-"""Site boundary checks using the existing signed-RS256 fixture, no auth override."""
-from datetime import datetime, timedelta, timezone
+"""Site boundary checks using the trusted proxy identity fixture, no auth override."""
 from pathlib import Path
 import os
-import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, select, func
@@ -25,7 +23,7 @@ def site_client(auth_client, tmp_path, monkeypatch):
     monkeypatch.delenv('PPT_LOCAL_TEST_ONLY', raising=False)
     monkeypatch.delenv('PPT_EXECUTION_ENABLED', raising=False)
     monkeypatch.delenv('PPT_EXECUTION_BACKEND', raising=False)
-    api, _, token = auth_client
+    api, _, browser = auth_client
     dist = tmp_path / 'dist'
     (dist / 'assets').mkdir(parents=True)
     (dist / 'index.html').write_text('<!doctype html><html>built app</html>')
@@ -34,13 +32,12 @@ def site_client(auth_client, tmp_path, monkeypatch):
     (dist / 'assets/source.ts').write_text('private source')
     (dist / 'assets/.hidden.js').write_text('hidden')
     site = create_site(api.state.settings, api.state.engine, dist)
-    site.state.jwks = api.state.jwks
     client = TestClient(site, base_url='https://ppt.test', client=('127.0.0.1', 12345))
-    return site, client, token, dist
+    return site, client, browser, dist
 
 
-def login(client, token):
-    headers = {'Authorization': 'Bearer ' + token(), 'X-Auth-Request-User': 'mallory'}
+def login(client, browser):
+    headers = browser()
     me = client.get('/api/v1/me', headers=headers)
     assert me.status_code == 200
     assert me.json()['sub'] == 'stable-alice'
@@ -50,19 +47,18 @@ def login(client, token):
 
 
 def test_enabled_kubernetes_admission_keeps_auth_csrf_and_idempotency(site_client, monkeypatch):
-    old, _, token, dist = site_client
+    old, _, browser, dist = site_client
     monkeypatch.setenv('PPT_EXECUTION_ENABLED', 'true')
     monkeypatch.setenv('PPT_EXECUTION_BACKEND', 'kubernetes')
     site = create_site(old.state.settings, old.state.engine, dist)
-    site.state.jwks = old.state.jwks
     c = TestClient(site, base_url='https://ppt.test', client=('127.0.0.1', 12345))
-    headers = login(c, token)
+    headers = login(c, browser)
     project = c.post('/api/v1/projects', headers=headers,
                      json={'title': 'Hermes canary', 'external_model_ack': True}).json()
     path = '/api/v1/projects/' + project['id'] + '/plans'
     body = {'expected_revision': project['revision']}
     assert c.post(path, json=body).status_code == 401
-    assert c.post(path, headers={'Authorization': headers['Authorization']}, json=body).status_code == 403
+    assert c.post(path, headers=browser(), json=body).status_code == 403
     assert c.post(path, headers=headers | {'X-CSRF-Token': 'wrong'}, json=body).status_code == 403
     headers['Idempotency-Key'] = 'hermes-admission'
     first = c.post(path, headers=headers, json=body)
@@ -74,8 +70,8 @@ def test_enabled_kubernetes_admission_keeps_auth_csrf_and_idempotency(site_clien
 
 
 def test_real_identity_project_settings_and_static(site_client):
-    site, c, token, dist = site_client
-    headers = login(c, token)
+    site, c, browser, dist = site_client
+    headers = login(c, browser)
     result = c.post('/api/v1/projects', headers=headers, json={'title': 'Private', 'page_count': 6})
     assert result.status_code == 201
     project = result.json()
@@ -105,8 +101,8 @@ def test_real_identity_project_settings_and_static(site_client):
     '/assets/%2e%2e/index.html', '/assets/%2e%2e/%2e%2e/server/auth.py',
     '/assets/%252e%252e/index.html', '/assets/%5c..%5cindex.html'])
 def test_unknown_paths_never_return_index(site_client, path):
-    _, c, token, _ = site_client
-    result = c.get(path, headers={'Authorization': 'Bearer ' + token()})
+    _, c, browser, _ = site_client
+    result = c.get(path, headers=browser())
     assert result.status_code == 404
     assert result.headers['content-type'].startswith('application/json')
     assert 'built app' not in result.text
@@ -114,13 +110,13 @@ def test_unknown_paths_never_return_index(site_client, path):
 
 @pytest.mark.parametrize('suffix', ['plans', 'plans/1/confirm', 'generations', 'revisions', 'review-revisions'])
 def test_execution_auth_then_csrf_then_503_without_jobs(site_client, suffix):
-    site, c, token, _ = site_client
+    site, c, browser, _ = site_client
     path = '/api/v1/projects/any/' + suffix
     assert c.post(path, json={}).status_code == 401
-    bearer = {'Authorization': 'Bearer ' + token()}
-    assert c.post(path, headers=bearer, json={}).status_code == 403
-    assert c.post(path, headers=bearer | {'Origin': 'https://ppt.test'}, json={}).status_code == 403
-    headers = login(c, token)
+    identity = browser()
+    assert c.post(path, headers=identity, json={}).status_code == 403
+    assert c.post(path, headers=identity | {'Origin': 'https://ppt.test'}, json={}).status_code == 403
+    headers = login(c, browser)
     assert c.post(path, headers=headers | {'Origin': 'https://evil.test'}, json={}).status_code == 403
     assert c.post(path, headers=headers | {'X-CSRF-Token': 'wrong'}, json={}).status_code == 403
     response = c.post(path, headers=headers, json={})
@@ -132,27 +128,21 @@ def test_execution_auth_then_csrf_then_503_without_jobs(site_client, suffix):
     assert c.post(path + '/extra', headers=headers, json={}).status_code == 404
 
 
-@pytest.mark.parametrize('claims', [{'iss': 'wrong'}, {'aud': 'wrong'}, {'sub': ''},
-    {'email': 'unlisted@example.test'}, {'sub': 123}, {'exp': datetime.now(timezone.utc) - timedelta(minutes=1)}])
-def test_invalid_claims_on_static_api_and_execution(site_client, claims):
-    _, c, token, _ = site_client
-    headers = {'Authorization': 'Bearer ' + token(**claims)}
+@pytest.mark.parametrize('sub', ['', 'with spaces', 'service:dsh'])
+def test_invalid_identity_on_static_api_and_execution(site_client, sub):
+    _, client, browser, _ = site_client
+    headers = browser(sub)
     for path in ('/', '/assets/app.js', '/api/v1/me'):
-        assert c.get(path, headers=headers).status_code == 401
-    assert c.post('/api/v1/projects/p/plans', headers=headers).status_code == 401
+        assert client.get(path, headers=headers).status_code == 401
+    assert client.post('/api/v1/projects/p/plans', headers=headers).status_code == 401
 
 
-def test_wrong_algorithm_and_untrusted_physical_peer(site_client):
-    site, c, token, _ = site_client
-    invalid = jwt.encode({'sub': 'stable-alice'}, 'fake-signing-key', algorithm='HS256')
-    for path in ('/', '/assets/app.js', '/api/v1/me'):
-        assert c.get(path, headers={'Authorization': 'Bearer ' + invalid}).status_code == 401
-    other = TestClient(site, base_url='https://ppt.test', client=('192.0.2.3', 12345))
-    headers = {'Authorization': 'Bearer ' + token(), 'X-Forwarded-For': '127.0.0.1',
-               'Forwarded': 'for=127.0.0.1', 'X-Real-IP': '127.0.0.1'}
-    for path in ('/', '/assets/app.js', '/api/v1/me'):
-        assert other.get(path, headers=headers).status_code == 401
-    assert other.post('/api/v1/projects/p/plans', headers=headers).status_code == 401
+def test_browser_identity_requires_physical_proxy_peer(site_client):
+    site, _, browser, _ = site_client
+    with TestClient(site, base_url='https://ppt.test', client=('192.0.2.3', 12345)) as other:
+        for path in ('/', '/assets/app.js', '/api/v1/me'):
+            assert other.get(path, headers=browser()).status_code == 401
+        assert other.post('/api/v1/projects/p/plans', headers=browser()).status_code == 401
 
 
 @pytest.mark.parametrize('name,value', [('PPT_LOCAL_TEST_ONLY', '1'), ('PPT_LOCAL_TEST_ONLY', '0'),
@@ -218,12 +208,11 @@ def test_actual_built_package(auth_client, monkeypatch):
         pytest.skip('Set PPT_SITE_TEST_DIST to a separately built frontend for packaging integration')
     monkeypatch.delenv('PPT_LOCAL_TEST_ONLY', raising=False)
     monkeypatch.delenv('PPT_EXECUTION_ENABLED', raising=False)
-    api, _, token = auth_client
+    api, _, browser = auth_client
     dist = Path(dist_value)
     site = create_site(api.state.settings, api.state.engine, dist)
-    site.state.jwks = api.state.jwks
     c = TestClient(site, base_url='https://ppt.test', client=('127.0.0.1', 12345))
-    headers = login(c, token)
+    headers = login(c, browser)
     response = c.get('/', headers=headers)
     assert response.status_code == 200
     assert response.content == (dist / 'index.html').read_bytes()

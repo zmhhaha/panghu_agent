@@ -880,17 +880,17 @@ class SceneSpaceProductionAdapter:
             plan_sha256=row['plan_sha256'],source_sha256=row['source_sha256'],
             render_id=row['render_id'],error=row['error'],
             previews=[dict(frame=p['frame'],render_id=p['render_id'],status=p['status'],
-                url='/api/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
+                url='/api/v1/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
                     if p['render_id'] and p['status']=='completed' else None) for p in row['previews']],
             visual_review=deepcopy(row['review']['result']['review']) if row.get('review') and row['review'].get('result') else None,
             preview_clips=[dict(start_frame=p['start_frame'],end_frame=p['end_frame'],
                 render_id=p['render_id'],status=p['status'],
-                url='/api/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
+                url='/api/v1/production-runs/'+run['id']+'/scene-previews/'+p['render_id']
                     if p['render_id'] and p['status']=='completed' else None) for p in row.get('clips',[])],
             preview_attempt=row.get('attempt',0),repair_limit=row['configuration'].get('max_pre_export_repairs',0),
             retained_attempts=[dict(attempt=a['attempt'],source_sha256=a['source_sha256'],
                 review_score=(a.get('review') or {}).get('score'),
-                previews=[dict(frame=p['frame'],url='/api/production-runs/'+run['id']+
+                previews=[dict(frame=p['frame'],url='/api/v1/production-runs/'+run['id']+
                     '/scene-previews/'+p['render_id']) for p in a['previews'] if p['status']=='completed'])
                 for a in row.get('attempts',[])],
             layout_gate=deepcopy((row.get('gate') or {}).get('layout_report')),

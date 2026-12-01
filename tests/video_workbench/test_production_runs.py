@@ -689,7 +689,7 @@ def test_default_new_admission_requires_motion_gate(tmp_path):
         trusted_hosts={'testserver'}, joint_plan_enabled=True, motion_enabled=False, creative_enabled=True,
         speech_client=speech, creative_gateway=object(), method_adapter=object(),
         motion_renderer=object(), motion_runtime=RUNTIME)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/api/session').json()['production_runs_enabled'] is False
 
 
@@ -719,5 +719,5 @@ def test_owner_csrf_request_key_and_gate_api(tmp_path, monkeypatch):
         assert client.post('/api/production-runs/' + run['id'] + '/cancel').status_code == 404
     disabled = create_app(db_path=tmp_path / 'default.db', background=False, local_mode=True,
         trusted_hosts={'testserver'})
-    with TestClient(disabled) as client:
+    with TestClient(disabled, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/api/session').json()['production_runs_enabled'] is False

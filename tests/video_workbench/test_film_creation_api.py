@@ -127,7 +127,7 @@ def test_env_factory_installs_whole_film_path_without_borrowing_old_credentials(
     assert app.state.film_creation.gateway is None
     assert app.state.film_creation.renderer is None
     assert app.state.production_run_store.film_creation is app.state.film_creation
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         session = client.get('/api/session').json()
         assert session['production_runs_enabled'] is False
     with pytest.raises(ServiceError) as error:
@@ -159,7 +159,7 @@ def test_removing_new_admission_release_does_not_hide_previous_film_media(tmp_pa
     monkeypatch.setenv('VIDEO_FILM_PRODUCTION_ENABLED', '0')
     app = create_app(db_path=store.path, local_mode=True, background=False, trusted_hosts={'testserver'})
     assert app.state.film_creation is not None and not app.state.film_creation.enabled
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/api/renders/previous-film/video').content == raw
         rows = client.get(f'/api/projects/{project["id"]}/renders').json()['renders']
         assert rows[0]['id'] == 'previous-film' and rows[0]['content_state'] == 'stale'

@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from app.api.scientific_agent import create_app
 from scientific_agent.agent_client import FILES, ScientificAgentClient
+from scientific_agent.agent_transport import WorkspaceAgentClient
 from scientific_agent.agent_config import AgentServiceSettings, execution_backend
 from scientific_agent.agent_projection import ScientificAgentProjection
 from scientific_agent.pi_client import WorkerError
@@ -268,25 +269,10 @@ class ScientificAgentTests(unittest.TestCase):
             self.worker.result(job['task_id'])
         self.assertEqual(caught.exception.code, 'artifact_size_mismatch')
 
-    def test_agent_backend_public_api_uses_same_publication_workflow(self):
-        app = create_app(self.db, self.worker, self.projection, start_reconciler=False)
-        with TestClient(app) as client:
-            client.headers['X-Forwarded-User'] = 'owner'
-            response = client.post('/scientific-research', json={'topic': 'API fixture', 'engine': 'agent-service'},
-                headers={'Idempotency-Key': 'api-fixture'})
-            self.assertEqual(response.status_code, 200, response.text)
-            task = response.json()['id']
-            self.peer.complete()
-            self.projection.reconcile()
-            response = client.get('/scientific-research/' + task)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()['status'], 'done')
-            self.assertEqual(response.json()['engine'], 'agent-service')
-
     def test_api_factory_defaults_to_agent_service_without_a_worker_dependency(self):
         with patch.dict(os.environ, {}, clear=True):
             app = create_app(self.db, start_reconciler=False)
-        self.assertIsInstance(app.state.worker, ScientificAgentClient)
+        self.assertIsInstance(app.state.worker, WorkspaceAgentClient)
         self.assertEqual(app.state.worker.backend, 'agent-service')
         self.assertFalse(hasattr(app.state.worker, 'legacy_worker'))
 
@@ -321,7 +307,7 @@ class ScientificAgentTests(unittest.TestCase):
             app = create_app(self.db, start_reconciler=False)
             with TestClient(app):
                 pass
-        self.assertIsInstance(app.state.worker, ScientificAgentClient)
+        self.assertIsInstance(app.state.worker, WorkspaceAgentClient)
         self.assertFalse(hasattr(app.state.worker, 'legacy_worker'))
         self.assertEqual(self.db._query("SELECT name FROM sqlite_master WHERE name LIKE 'scientific_retired_pi_%'"), [])
 
@@ -332,7 +318,7 @@ class ScientificAgentTests(unittest.TestCase):
             # Injection remains an offline-test boundary, not another production
             # backend. It must not read or accept an operator's retired setting.
             with patch('app.api.scientific_agent.execution_backend') as config:
-                app = create_app(self.db, self.worker, self.projection, start_reconciler=False)
+                app = create_app(self.db, self.worker, start_reconciler=False)
             config.assert_not_called()
         self.assertIs(app.state.worker, self.worker)
 
@@ -352,7 +338,6 @@ class ScientificAgentConfigTests(unittest.TestCase):
                 'SCIENTIFIC_AGENT_SERVICE_TOKEN_FILE': str(credential)})
             self.assertEqual(config.token, TOKEN)
             self.assertNotIn(TOKEN, repr(config))
-        self.assertEqual(config.generation_revision, 'v1')
         self.assertFalse(hasattr(config, 'model'))
 
 

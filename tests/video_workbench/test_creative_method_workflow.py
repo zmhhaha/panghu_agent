@@ -211,7 +211,7 @@ def test_old_caller_configuration_does_not_configure_the_new_production_gateway(
                      motion_enabled=True, creative_enabled=True)
     assert app.state.workflow.gateway is not None
     assert app.state.motion_workflow.creative_gateway is None
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = OWNER
         assert client.get('/api/session').json()['creative_configured'] is False
 

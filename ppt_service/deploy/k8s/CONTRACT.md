@@ -18,7 +18,7 @@ repository manifest digest to `../../rendered/image.txt`. A local Docker image I
 or mutable tag is not that digest. `PPT_SITE_IMAGE` can provide an explicit
 verified digest. The original Hermes worker build is `../../build_worker.sh`.
 
-The ordinary deployment command synchronizes three Vault-backed Secrets,
+The ordinary deployment command synchronizes the Vault-backed Secrets,
 uses the operator-side administrative connection to `data/postgres-0` to
 initialize a new dedicated logical database or migrate a complete existing one,
 checks runtime privileges and storage, and rolls out the website. It does not
@@ -53,28 +53,26 @@ dry-run alone do not verify SSO, CSI mounts, CNI traffic or model execution.
 | `migrate-job` | One-off schema migration using the same site image and its own database role |
 | Existing `data/postgres` | Shared PostgreSQL instance with dedicated `ppt_service` database and `ppt_migrator`/`ppt_runtime` roles; administered outside PPT workloads |
 
-Only `ppt-site:4180` is exposed as a website Service port. Uvicorn serves
-`ppt_service.server.site:create_site` on `127.0.0.1:8000`, with
-`--no-proxy-headers`; the same-Pod oauth2-proxy is its caller. The trusted peer
-list is exactly loopback. The site uses `/usr/local/bin/python`, working directory
-`/opt/ppt-service` and built assets at `/opt/ppt-service/web/dist`.
+The PPT ClusterIP Service exposes port 4180 for OAuth and port 8000 for the
+application. Uvicorn runs the site on port 8000 with `--no-proxy-headers`.
+Browser identity arrives from the same-Pod oauth2-proxy over loopback. The
+shared ingress sends machine API requests to port 8000 over the cluster
+network. The site loads its public assets from `/opt/ppt-service/web/dist`.
 
 Startup and liveness probes check loopback `/healthz`; readiness also requires
 the runtime connection to read the current schema revision. oauth2-proxy uses
 `/ping` and `/ready`. Website and proxy share a network namespace, so network
 policy cannot isolate those two containers from each other.
 
-Both containers admit all valid Casdoor-authenticated users. The proxy uses
-`email_domains = ["*"]` and the API has no email-list membership check. Neither
-container mounts or reads `ppt-owner`; old cluster ConfigMaps are left unused.
-Resource ownership remains bound to the verified issuer and stable subject,
-so opening admission does not expose one user's projects to another.
+OAuth2 Proxy validates Casdoor sessions and forwards the stable `sub` in
+`X-Forwarded-User`. The site accepts this header only from the loopback peer,
+using the configured Casdoor issuer and subject for project ownership.
+Browser mutations require the configured Origin and an identity-bound CSRF token.
 
-Casdoor enforces email verification through its registration and login policies.
-The API does not additionally require or evaluate an `email_verified` claim.
-It still requires a valid signed email, alongside
-signature, issuer, audience and token-time checks. The proxy's OIDC security
-settings remain in effect.
+Machine requests use independent Bearer credentials. The shared application
+module validates each credential's hash, expiry, target service and read or
+write permission against the mounted credentials file. Each machine principal
+owns its own projects.
 
 ## Required configuration and credentials
 
@@ -86,9 +84,11 @@ Secrets are local to `ppt-service`; values are managed in Vault and mapped by
 | Website and trusted controller | `ppt-database-runtime` | `DATABASE_URL` |
 | Schema migration | `ppt-database-migrator` | `DATABASE_URL` |
 | OAuth proxy | `ppt-oidc` | `client-secret`, `cookie-secret` |
+| Website | `service-auth-credentials` | `credentials.json` |
 
 Vault CLI records are `secret/ppt-service/oidc`,
-`secret/ppt-service/database-runtime` and `secret/ppt-service/database-migrator`.
+`secret/ppt-service/database-runtime`, `secret/ppt-service/database-migrator` and
+`secret/service-auth/services/ppt-service`.
 ExternalSecret references use the
 corresponding KV v2 `secret/data/ppt-service/...` paths and explicit properties.
 The application and migration Job do not receive a Vault token or Kubernetes
@@ -118,12 +118,10 @@ for rollback and is not part of the default credential manifest. Workers receive
 or long-lived provider/gateway token. Do not log URLs, Secret contents or
 complete environment dumps.
 
-Public authentication settings are owned by
-[oauth/k8s](../../../../oauth/k8s/PPT.md). The proxy client ID and API audience
-must match the dedicated Casdoor application. Actual RS256 tokens, issuer,
-audience, expiry, valid signed email and allowlist membership, JWKS, forwarded identity, Cookie behavior,
-Origin and CSRF are verified during deployment acceptance. The base does not
-duplicate the shared authentication ConfigMaps.
+The OAuth ConfigMaps use the shared Casdoor application and an exact public
+callback. Deployment acceptance verifies OAuth session forwarding, browser
+Origin and CSRF, machine credential expiry and scope, and project ownership.
+[OAuth configuration](../../../../oauth/k8s/PPT.md)
 
 ## Storage and security
 
@@ -172,6 +170,7 @@ rollback operation.
 | Source | Destination | Allowed port |
 | --- | --- | --- |
 | PPT workloads | `kube-system` Pods labeled `k8s-app=kube-dns` | UDP/TCP 53 |
+| `oauth/app=service-auth-ingress` | `ppt-site` | TCP 4180 and 8000 |
 | Selected Cloudflare Connector, or optional `frpc/app=frpc` | `ppt-site` | TCP 4180 |
 | Website, migration and trusted controller | Namespace `data`, Pod label `app=postgres` | TCP 5432 |
 | Website/OAuth proxy | Exact `ingress-nginx` controller serving `auth.panghuer.top` | TCP 443 |

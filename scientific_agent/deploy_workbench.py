@@ -38,29 +38,38 @@ def resources(namespace, api_image, ui_image):
     api = renderer.api_patch(namespace, api_image, execution_backend='agent-service')
     ui = {'spec': {'template': {'spec': {
         'automountServiceAccountToken': False,
-        'volumes': [{'name': 'source', '$patch': 'delete'}],
+        'volumes': [{'name': 'source', '$patch': 'delete'},
+                    {'name': 'service-auth', 'secret': {'secretName': 'service-auth-credentials',
+                        'defaultMode': 0o444,
+                        'items': [{'key': 'credentials.json', 'path': 'credentials.json'}]}}],
         'containers': [{'name': 'ui', 'image': ui_image, 'imagePullPolicy': 'IfNotPresent',
             'command': ['python', '-m', 'uvicorn', 'scientific_agent.workbench_server:app',
                 '--host', '0.0.0.0', '--port', '7860', '--no-proxy-headers', '--no-access-log'],
-            'volumeMounts': [{'mountPath': '/app/app/ui/agent.py', '$patch': 'delete'}],
+            'volumeMounts': [{'mountPath': '/app/app/ui/agent.py', '$patch': 'delete'},
+                             {'name': 'service-auth', 'mountPath': '/etc/service-auth', 'readOnly': True}],
             'securityContext': {'runAsNonRoot': True, 'runAsUser': 10000, 'runAsGroup': 10000,
                 'readOnlyRootFilesystem': True, 'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}},
             'resources': {'requests': {'cpu': '50m', 'memory': '96Mi'}, 'limits': {'cpu': '1', 'memory': '256Mi'}},
             'env': [{'name': 'API_BASE', 'value': f'http://api.{namespace}.svc.cluster.local'},
                     {'name': 'SCIENTIFIC_PUBLIC_ORIGIN', 'value': 'https://scientific-agent.panghuer.top'},
+                    {'name': 'SERVICE_AUTH_ISSUER', 'value': 'https://auth.panghuer.top'},
+                    {'name': 'SERVICE_AUTH_TOKENS_FILE', 'value': '/etc/service-auth/credentials.json'},
                     {'name': 'GRADIO_ROOT_PATH', '$patch': 'delete'}, {'name': 'GRADIO_SERVER_PORT', '$patch': 'delete'}],
             'readinessProbe': {'httpGet': {'path': '/healthz', 'port': 7860}, 'initialDelaySeconds': 3, 'periodSeconds': 5},
             'livenessProbe': {'httpGet': {'path': '/healthz', 'port': 7860}, 'initialDelaySeconds': 15, 'periodSeconds': 20}}]}}}}
     policies = []
-    for name, label, peer, port in (
-        ('scientific-ui-from-oauth', 'ui', {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'oauth'}},
-            'podSelector': {'matchLabels': {'app': 'oauth2-proxy-scientific-agent'}}}, 7860),
-        ('scientific-api-from-ui', 'research-api', {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': namespace}},
-            'podSelector': {'matchLabels': {'app': 'ui'}}}, 8000)):
+    for name, label, peers, port in (
+        ('scientific-ui-from-oauth', 'ui',
+            [('oauth', 'oauth2-proxy-scientific-agent'), ('oauth', 'service-auth-ingress')], 7860),
+        ('scientific-api-from-ui', 'research-api', [(namespace, 'ui')], 8000)):
         policies.append({'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
             'metadata': {'name': name, 'namespace': namespace}, 'spec': {
                 'podSelector': {'matchLabels': {'app': label}}, 'policyTypes': ['Ingress'],
-                'ingress': [{'from': [peer], 'ports': [{'protocol': 'TCP', 'port': port}]}]}})
+                'ingress': [{'from': [
+                    {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': peer_namespace}},
+                     'podSelector': {'matchLabels': {'app': peer_app}}}
+                    for peer_namespace, peer_app in peers
+                ], 'ports': [{'protocol': 'TCP', 'port': port}]}]}})
     return api, ui, {'apiVersion': 'v1', 'kind': 'List', 'items': policies}
 
 

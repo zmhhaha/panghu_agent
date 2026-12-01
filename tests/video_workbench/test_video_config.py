@@ -95,7 +95,7 @@ def test_unconfigured_is_editable_but_not_ready(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert AgentSettings.from_env({}) is None
     app = create_app(db_path=tmp_path / 'db', background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/healthz').json() == {'status': 'ok'}
         assert client.get('/readyz').status_code == 503
         assert client.get('/api/session').status_code == 401
@@ -151,11 +151,11 @@ def test_configured_probes_use_no_remote_calls_and_detect_db_failure(tmp_path, m
     monkeypatch.setenv('VIDEO_AGENT_TOKEN_FILE', str(token))
     monkeypatch.delenv('VIDEO_AGENT_TOKEN', raising=False)
     app = create_app(db_path=tmp_path / 'db', background=False, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/healthz').status_code == 200
         assert client.get('/readyz').json() == {'status': 'ready'}
         with sqlite3.connect(app.state.store.path) as db:
-            db.execute('DROP TABLE metadata')
+            db.execute('DROP TABLE projects')
         assert client.get('/readyz').json() == {'status': 'not_ready'}
         assert client.get('/readyz').status_code == 503
         assert client.get('/healthz').status_code == 200

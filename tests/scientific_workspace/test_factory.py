@@ -8,38 +8,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.scientific_agent import create_app
-from scientific_agent.agent_client import ScientificAgentClient
+from scientific_agent.agent_transport import WorkspaceAgentClient
 from scientific_agent.pi_client import WorkerError
-from scientific_agent.pi_projection import sql
+from scientific_agent.storage import sql
 from scientific_agent.workspace import WorkspaceStore
 from test_workspace import SQLite, Agent
 
 
-class Database(SQLite):
-    def init_db(self, service):
-        assert service == 'scientific'
-        self._execute('CREATE TABLE IF NOT EXISTS scientific_tasks '
-            '(id TEXT PRIMARY KEY,topic TEXT,status TEXT,user_id TEXT,report TEXT,error TEXT)')
-        self._execute('CREATE TABLE IF NOT EXISTS scientific_reports '
-            '(id TEXT PRIMARY KEY,task_id TEXT,topic TEXT,summary TEXT,keywords TEXT,content TEXT,'
-            'model_used TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
-
-    def get_report(self, report_id):
-        rows = self._query('SELECT * FROM scientific_reports WHERE id=' + sql(report_id))
-        return rows[0] if rows else None
-
-    def get_report_by_task(self, task_id):
-        rows = self._query('SELECT * FROM scientific_reports WHERE task_id=' + sql(task_id))
-        return rows[0] if rows else None
-
-    def get_task(self, task_id):
-        rows = self._query('SELECT * FROM scientific_tasks WHERE id=' + sql(task_id))
-        return rows[0] if rows else None
-
-
 @pytest.fixture
 def factory():
-    database = Database()
+    database = SQLite()
     remote = Agent(WorkspaceStore(database))
     def transport(method, url, headers, body, timeout, limit):
         parsed = urlsplit(url)
@@ -60,7 +38,7 @@ def factory():
         except WorkerError as exc:
             return exc.status, {'content-type': 'application/json'}, json.dumps(
                 {'detail': {'code': exc.code}}).encode('utf-8')
-    worker = ScientificAgentClient(database, 'http://agent.fixture', 's' * 40,
+    worker = WorkspaceAgentClient('http://agent.fixture', 's' * 40,
         transport=transport, providers=('crossref',), max_results=2)
     app = create_app(database=database, worker=worker, start_reconciler=False)
     with TestClient(app, headers={'X-Forwarded-User': 'alice'}) as client:
@@ -138,9 +116,6 @@ def test_real_factory_upload_two_gates_draft_revision_and_private_export(factory
     assert export.json()['references'] and export.json()['evidence'] and export.json()['claims']
     assert client.get(export_path, headers={'X-Forwarded-User': 'bob'}).status_code == 404
     assert remote.posts == 5 and remote.acks == 5
-    # Staged outputs are private project versions; they never enter the legacy
-    # shared report list or create invented legacy planning confirmations.
-    assert client.get('/scientific-reports').json() == []
 
 
 def test_factory_identity_revision_conflict_and_get_owner_isolation(factory):
@@ -161,27 +136,28 @@ def test_factory_identity_revision_conflict_and_get_owner_isolation(factory):
     assert replay.status_code == 200 and replay.json()['revision'] == 1
 
 
-def test_factory_legacy_owned_aliases_remain_private_before_pagination(factory):
+def test_retired_routes_do_not_disclose_or_change_historical_rows(factory):
     client, _, remote, database = factory
-    owner_task, owner_report, alias_task, shared = [str(uuid4()) for _ in range(4)]
-    for task_id in (owner_task, owner_report):
-        database._execute('INSERT INTO scientific_pi_index '
-            '(id,user_id,input_digest,job,email,dispatch,created_at,updated_at) VALUES ('
-            + ','.join(map(sql, (task_id, 'bob', 'a' * 64, '{}', '', 'prepared', 'now', 'now'))) + ')')
-    records = [(owner_task, owner_task, 'Owned task report'),
-               (alias_task, owner_task, 'Alias by task'),
-               (owner_report, alias_task, 'Alias by report id'),
-               (shared, shared, 'Legacy shared report')]
-    for report_id, task_id, title in records:
-        database._execute('INSERT INTO scientific_reports (id,task_id,topic,content) VALUES ('
-            + ','.join(map(sql, (report_id, task_id, title, '# ' + title))) + ')')
-    for report_id in (owner_task, alias_task, owner_report):
-        assert client.get('/scientific-reports/' + report_id).status_code == 404
-        assert client.get('/scientific-download/' + report_id).status_code == 404
-    rows = client.get('/scientific-reports', params={'limit': 1, 'offset': 0})
-    assert rows.status_code == 200 and [row['id'] for row in rows.json()] == [shared]
-    assert client.get('/scientific-reports/' + shared).status_code == 200
-    assert client.get('/scientific-download/' + shared).text == '# Legacy shared report'
-    bob_rows = client.get('/scientific-reports', headers={'X-Forwarded-User': 'bob'}).json()
-    assert len(bob_rows) == 4
+    report_id = str(uuid4())
+    database._execute('CREATE TABLE scientific_reports (id TEXT PRIMARY KEY, content TEXT)')
+    database._execute('INSERT INTO scientific_reports VALUES (' + sql(report_id) + ", '# Historical report')")
+    routes = [
+        ('POST', '/scientific-research'),
+        ('GET', f'/scientific-research/{report_id}'),
+        ('POST', f'/scientific-research/{report_id}/cancel'),
+        ('GET', f'/scientific-research/{report_id}/artifacts'),
+        ('GET', f'/scientific-research/{report_id}/citations'),
+        ('GET', '/scientific-reports'),
+        ('GET', f'/scientific-reports/{report_id}'),
+        ('GET', f'/scientific-report-versions/{report_id}/download'),
+        ('GET', f'/scientific-report-snapshots/{report_id}'),
+        ('POST', f'/scientific-reports/{report_id}/revision-previews'),
+        ('POST', f'/scientific-revision-previews/{report_id}/start'),
+        ('POST', f'/scientific-report-versions/{report_id}/adopt'),
+        ('GET', f'/scientific-download/{report_id}'),
+    ]
+    for method, path in routes:
+        assert client.request(method, path).status_code == 404, (method, path)
+    assert database._query('SELECT * FROM scientific_reports') == [
+        {'id': report_id, 'content': '# Historical report'}]
     assert remote.posts == 0

@@ -256,7 +256,7 @@ def test_app_does_not_fall_back_to_old_method_author_without_skill_configuration
     app = create_app(db_path=tmp_path / 'app.db', background=False, local_mode=True,
         trusted_hosts={'testserver'}, motion_enabled=True, creative_enabled=True,
         creative_gateway=object(), method_adapter=object())
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert app.state.motion_store.skill_production is True
         assert client.get('/api/session').json()['creative_configured'] is False
         assert app.state.production_run_workflow.enabled is False
@@ -285,7 +285,7 @@ def test_app_real_workflow_submits_new_role_without_calling_historical_gateway(t
             motion_enabled=True, creative_enabled=True, creative_gateway=HistoricalGateway(), method_adapter=object(),
             skill_gateway=gateway, skill_adapter=adapter, creative_capabilities=RUNTIME_CAPABILITIES,
             motion_runtime=RUNTIME_V2)
-        with TestClient(app) as browser:
+        with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as browser:
             assert browser.get('/api/session').json()['creative_configured'] is True
             assert app.state.motion_workflow.require_gateway('creative') is gateway
             peer.motion = app.state.motion_store

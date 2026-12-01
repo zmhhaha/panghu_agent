@@ -35,6 +35,7 @@ def package(output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     inputs = {}
     inputs['code/ppt_service/__init__.py'] = read_regular(SERVICE / '__init__.py')
+    inputs['code/service_auth/__init__.py'] = read_regular(SERVICE.parent / 'service_auth/__init__.py')
     for name in SERVER_FILES:
         inputs['code/ppt_service/server/' + name] = read_regular(SERVICE / 'server' / name)
     index = read_regular(SERVICE / 'web/dist/index.html', 1024**2)

@@ -200,7 +200,7 @@ test('stale audio never plays and immutable audio paths encode untrusted identif
   const timeline = { scenes: [{ id: 's', start_seconds: 0, duration_seconds: 8,
     audio_version_id: 'old', audio_duration_seconds: 4, audio_stale: true }] };
   assert.equal(timelinePosition(timeline, 1).speaking, false);
-  assert.equal(audioPath('../other?a=1'), '/api/audio-versions/..%2Fother%3Fa%3D1/audio');
+  assert.equal(audioPath('../other?a=1'), '/api/v1/audio-versions/..%2Fother%3Fa%3D1/audio');
 });
 
 test('delivery issues identify scene order, titles and missing or stale adopted resources', () => {

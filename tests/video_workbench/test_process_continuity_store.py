@@ -213,7 +213,7 @@ def test_legacy_candidate_missing_compiler_keeps_original_diagram_version(tmp_pa
 def test_process_api_proposals_keep_recordings_optional_and_explain_invalid_choices(state):
     base, motion, continuity, project_id = state
     app = create_app(db_path=base.path, background=False, motion_enabled=True, trusted_hosts={'testserver'})
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = OWNER
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         path = f'/api/projects/{project_id}/continuity/proposals'

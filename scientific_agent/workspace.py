@@ -17,7 +17,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4, uuid5
 
 from .pi_contracts import utc_now, parse_timestamp
-from .pi_projection import sql
+from .storage import sql
 from .pi_sections import index_sections, select_section
 from .workspace_materials import parse_material, doi_material
 

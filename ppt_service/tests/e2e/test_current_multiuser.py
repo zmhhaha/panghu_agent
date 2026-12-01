@@ -1,11 +1,9 @@
-"""Current Agent review ACLs through in-process ASGI and real RS256 identities.
+"""Current Agent review ACLs through in-process ASGI and trusted proxy identities.
 
-Only temporary, synthetic data is used. No worker/model runs; the signatures,
-database, request authentication and storage readers are real. These are API
+Only temporary, synthetic data is used. No worker/model runs; the database, request authentication and storage readers are real. These are API
 contract checks, not proxy, browser, rendering or PowerPoint acceptance.
 """
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -33,12 +31,10 @@ class CurrentMultiuserTests(E2ECase):
     def independent_client(self, who='bob', *, issuer=None):
         app = self.app
         if issuer:
-            app = create_app(replace(self.settings, oidc_issuer=issuer), self.engine)
-            app.state.jwks = SimpleNamespace(get_signing_key_from_jwt=
-                lambda _: SimpleNamespace(key=self.key.public_key()))
+            app = create_app(replace(self.settings, auth_issuer=issuer), self.engine)
         client = TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 23456))
         self.addCleanup(client.close)
-        auth = {'Authorization': 'Bearer ' + self.token(who, **({'iss': issuer} if issuer else {}))}
+        auth = {'X-Forwarded-User': who}
         response = client.get('/api/v1/me', headers=auth)
         self.assertEqual(response.status_code, 200, response.text)
         return client, auth | {'Origin': ORIGIN, 'X-CSRF-Token': response.json()['csrf_token']}

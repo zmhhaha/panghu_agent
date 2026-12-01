@@ -272,7 +272,7 @@ def main():
         engine = create_engine("sqlite:////tmp/p2-oidc/database.sqlite", connect_args={"check_same_thread": False})
         migrate(engine)
         settings = Settings("sqlite:////tmp/p2-oidc/database.sqlite", str(work / "state"),
-            oidc_issuer=ISSUER, oidc_audience=CLIENT, jwks_url=ISSUER + "/jwks",
+            auth_issuer=ISSUER,
             trusted_proxy_cidrs=("127.0.0.1/32", "::1/128"),
             allowed_origins=(PROXY,))
         site = create_site(settings, engine, "/opt/ppt-service/web/dist")
@@ -280,7 +280,8 @@ def main():
 
         async def observed_site(scope, receive, send):
             if scope["type"] == "http" and scope["path"] == "/api/v1/me":
-                seen.append(dict(scope.get("headers", [] )).get(b"authorization", b"").decode())
+                headers = dict(scope.get("headers", []))
+                seen.append((headers.get(b"x-forwarded-user"), headers.get(b"authorization")))
             return await site(scope, receive, send)
 
         server = uvicorn.Server(uvicorn.Config(observed_site, host="127.0.0.1", port=8000,
@@ -333,11 +334,12 @@ def main():
             c.expires is not None and 28740 <= c.expires - int(time.time()) <= 28860
             for c in session_cookies))
         check("synthetic_session_cookie_under_4096_bytes", all(len(c.name) + len(c.value) + 1 < 4096 for c in session_cookies))
-        status, _, raw = http(session, PROXY + "/api/v1/me", {"Authorization": "Bearer synthetic-injected-token",
-                                                               "X-Auth-Request-User": "synthetic-attacker"})
+        status, _, raw = http(session, PROXY + "/api/v1/me")
         identity = json.loads(raw) if status == 200 else {}
-        check("session_id_token_replaces_inbound_authorization", status == 200 and seen[-1] == "Bearer " + fixture.issued_token)
-        check("real_api_checks_issuer_audience_subject", identity.get("issuer") == ISSUER and identity.get("sub") == SUBJECT)
+        check("proxy_forwards_stable_subject_without_id_token",
+              status == 200 and seen[-1] == (SUBJECT.encode(), None))
+        check("real_api_uses_configured_issuer_and_proxy_subject",
+              identity.get("issuer") == ISSUER and identity.get("sub") == SUBJECT)
         check("authenticated_identity_contract", bool(identity.get("csrf_token")) and isinstance(identity.get("quota"), dict))
         payload = json.dumps({"title": "Synthetic OIDC project"}).encode()
         base = {"Content-Type": "application/json"}
@@ -367,28 +369,8 @@ def main():
         check("first_subject_cannot_read_new_project", http(session, PROXY + "/api/v1/projects/" + json.loads(raw)["id"])[0] == 404)
 
         direct = request.build_opener(request.HTTPSHandler(context=context))
-        check("real_api_admits_without_email_verified", http(direct, "http://127.0.0.1:8000/api/v1/me",
-              {"Authorization": "Bearer " + fixture.token(omit=("email_verified",))})[0] == 200)
-        check("real_api_admits_new_valid_email", http(direct, "http://127.0.0.1:8000/api/v1/me",
-              {"Authorization": "Bearer " + fixture.token(sub=NEW_SUBJECT, email=NEW_EMAIL)})[0] == 200)
-        valid_claims = {"iss": ISSUER, "aud": CLIENT, "sub": SUBJECT, "iat": int(time.time()),
-                        "exp": int(time.time()) + 300, "email": EMAIL}
-        variants = {"wrong_issuer": fixture.token(iss="https://wrong.example.invalid"),
-            "wrong_audience": fixture.token(aud="wrong-client"),
-            "missing_email": fixture.token(omit=("email",)), "invalid_email": fixture.token(email="invalid"),
-            "expired": fixture.token(exp=int(time.time()) - 60),
-            "wrong_signature": jwt.encode(valid_claims,
-                                          rsa.generate_private_key(public_exponent=65537, key_size=2048), algorithm="RS256", headers={"kid": "synthetic-key-1"}),
-            "unsupported_hs256": jwt.encode(valid_claims,
-                                            "synthetic-hs256-key-that-is-not-an-rsa-key", algorithm="HS256", headers={"kid": "synthetic-key-1"})}
-        for name, token in variants.items():
-            check("real_api_rejects_" + name, http(direct, "http://127.0.0.1:8000/api/v1/me", {"Authorization": "Bearer " + token})[0] == 401)
-        fixture.keys["synthetic-key-2"] = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        check("new_jwks_kid_rotation_accepted", http(direct, "http://127.0.0.1:8000/api/v1/me", {"Authorization": "Bearer " + fixture.token("synthetic-key-2")})[0] == 200)
-        fixture.keys["synthetic-key-3"] = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        fixture.jwks_available = False
-        check("unavailable_jwks_unknown_kid_rejected", http(direct, "http://127.0.0.1:8000/api/v1/me", {"Authorization": "Bearer " + fixture.token("synthetic-key-3")})[0] == 401)
-        fixture.jwks_available = True
+        check("application_requires_authenticated_identity",
+              http(direct, "http://127.0.0.1:8000/api/v1/me")[0] == 401)
         signout = request.build_opener(request.HTTPSHandler(context=context),
             request.HTTPCookieProcessor(jar), NoRedirect())
         http(signout, PROXY + "/oauth2/sign_out")

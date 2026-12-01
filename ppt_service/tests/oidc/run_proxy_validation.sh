@@ -4,7 +4,10 @@ set -euo pipefail
 case_dir=${1:?absolute dedicated case directory required}
 [[ "$case_dir" == /root/ppt-service-p2-oidc-20261023-r* ]]
 [[ -d "$case_dir/input" && ! -e "$case_dir/output" ]]
-site_id=${PPT_SITE_IMAGE_ID:?set the rebuilt authenticated-access site image config ID explicitly}
+site_id=${PPT_SITE_IMAGE_ID:?set the rebuilt site image config ID explicitly}
+fixture_dependencies=${PPT_OIDC_FIXTURE_DEPENDENCIES:?set the absolute path to the installed fixture packages}
+[[ "$fixture_dependencies" = /* ]]
+[[ -f "$fixture_dependencies/jwt/__init__.py" && -f "$fixture_dependencies/cryptography/__init__.py" ]]
 [[ "$site_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'PPT_SITE_IMAGE_ID must be an immutable sha256 image config ID' >&2; exit 2; }
 proxy_id=sha256:c410cd2f0b69eadd73498ede45579e847177e1fd45947fe3500091409c532867
 owner=ppt-p2-oidc-20261023
@@ -60,6 +63,8 @@ docker run --rm --name "$test_name" --pull=never --network none --read-only \
   --mount "type=bind,src=$case_dir/input,dst=/tests,readonly" \
   --mount "type=bind,src=$case_dir/bin,dst=/probe-bin,readonly" \
   --mount "type=bind,src=$case_dir/output,dst=/evidence" \
+  --mount "type=bind,src=$fixture_dependencies,dst=/fixture-dependencies,readonly" \
+  --env PYTHONPATH=/opt/ppt-service:/fixture-dependencies \
   --entrypoint /usr/local/bin/python "$site_id" /tests/synthetic_oidc.py \
   --template /tests/oauth2-proxy.cfg --binary /probe-bin/oauth2-proxy --output /evidence/summary.json \
   > "$case_dir/output/checks.log" 2>&1

@@ -42,10 +42,16 @@ def sha(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--fixture-dependencies', required=True, type=Path,
+                        help='directory with Python 3.13 ARM64 PyJWT and cryptography fixture packages')
     args = parser.parse_args()
     if sys.platform != 'linux' or os.geteuid() != 0:
         raise RuntimeError('linux_server_root_required')
     os.umask(0o077)
+    fixture_dependencies = args.fixture_dependencies.resolve(strict=True)
+    if not all((fixture_dependencies / name / '__init__.py').is_file()
+               for name in ('cryptography', 'jwt')):
+        raise RuntimeError('fixture_dependency_directory_invalid')
     root = Path(__file__).resolve().parents[3]
     commit = command(['git', '-C', str(root), 'rev-parse', 'HEAD']).stdout.decode().strip()
     sources = [Path(__file__).resolve(), root / 'ppt_service/tests/oidc/synthetic_oidc.py',
@@ -102,7 +108,9 @@ def main():
             '--security-opt=no-new-privileges', '--memory=1g', '--cpus=1', '--pids-limit=128',
             '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m,uid=10000,gid=10000,mode=700',
             '-v', str(inputs) + ':/tests:ro', '-v', str(evidence) + ':/evidence:rw',
-            '-v', str(binary) + ':/probe-bin:ro', '--entrypoint', '/usr/local/bin/python',
+            '-v', str(binary) + ':/probe-bin:ro',
+            '-v', str(fixture_dependencies) + ':/fixture-dependencies:ro',
+            '--env', 'PYTHONPATH=/opt/ppt-service:/fixture-dependencies', '--entrypoint', '/usr/local/bin/python',
             images['site'], '/tests/synthetic_oidc.py', '--template', '/tests/oauth2-proxy.cfg',
             '--binary', '/probe-bin/oauth2-proxy', '--output', '/evidence/summary.json'], timeout=180, check=False)
         (args.output / 'checks.private.log').write_bytes(result.stdout + result.stderr)

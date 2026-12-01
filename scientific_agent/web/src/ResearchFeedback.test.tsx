@@ -108,7 +108,7 @@ describe('research feedback workflow',()=>{
 
   it('pins every reading and trace download to the explicitly selected report version',()=>{
     render(<ReportDownloads projectId="project-one" version={{id:'selected-v',created_at:'2026-11-03T16:00:00Z'}} isFinal/>);
-    for(const [name,format] of [['下载 定稿 阅读版 Markdown','reading-markdown'],['下载 定稿 Word','docx'],['下载 定稿 PDF','pdf'],['下载 定稿 Markdown','markdown'],['下载来源记录','sources']])expect(screen.getByRole('link',{name})).toHaveAttribute('href',`/api/v1/research/projects/project-one/versions/selected-v/download?format=${format}`);
+    for(const [name,format] of [['下载 定稿 阅读版 Markdown','reading-markdown'],['下载 定稿 Word','docx'],['下载 定稿 PDF','pdf'],['下载 定稿 Markdown','markdown'],['下载来源记录','sources']])expect(screen.getByRole('link',{name})).toHaveAttribute('href',`/api/v1/projects/project-one/versions/selected-v/download?format=${format}`);
     expect(screen.getByText(/以下文件均对应当前所选版本/)).toHaveTextContent('北京时间');
   });
 

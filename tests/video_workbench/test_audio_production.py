@@ -38,7 +38,7 @@ def env(tmp_path):
         return dict(path=path, duration_seconds=snapshot['duration_seconds'])
     app = create_app(db_path=tmp_path / 'state.db', trusted_hosts={'testserver'},
                      background=False, speech_client=speech, renderer=renderer, render_enabled=True)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-Forwarded-User'] = 'alice'
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         yield client, app, calls, snapshots

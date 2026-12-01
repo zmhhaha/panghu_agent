@@ -13,7 +13,6 @@ from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 
-from app.api.scientific_agent import create_app as create_public_app
 from pi_worker.app import WorkerSettings, create_app as create_worker_app
 from pi_worker.scheduler import Scheduler
 from pi_worker.store import QueueStore
@@ -188,9 +187,8 @@ class IntegrationHarness:
         self.worker = PiClient("http://worker.test", self.TOKEN, self.transport)
         self.projection = PiProjection(self.db, self.worker, BUNDLE_REVISION, self.RUNTIME_REVISION,
                                        notifier=lambda *args: (_ for _ in ()).throw(AssertionError("email must not be sent")))
-        self.public_app = create_public_app(self.db, self.worker, self.projection, start_reconciler=False)
-        self.public_http = self.stack.enter_context(TestClient(self.public_app))
-        self.public_http.headers['X-Forwarded-User'] = 'trusted-fixture-user'
+        self.db.init_db('scientific')
+        self.projection.initialize()
         self.scheduler = Scheduler(self.store, self.runtime, self.root)
 
     def close(self):
@@ -207,8 +205,8 @@ class IntegrationHarness:
                    "engine": "pi", "mode": "review", "timeout_seconds": 1800,
                    "email": ""}
         payload.update(overrides)
-        return self.public_http.post("/scientific-research", json=payload,
-                                     headers={"Idempotency-Key": key,"X-Forwarded-User": user})
+        row = self.projection.prepare(payload, key=key)
+        return self.projection.dispatch(row)
 
     def execute_next(self):
         claim = self.store.claim()

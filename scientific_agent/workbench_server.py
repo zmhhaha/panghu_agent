@@ -1,15 +1,8 @@
-"""Same-origin scientific UI gateway behind the existing OAuth2 proxy.
-
-Only the OAuth proxy may reach this Pod (see workbench deployment policy). It
-overwrites X-Forwarded-User. Run uvicorn with --no-proxy-headers: browser-supplied
-forwarded address/identity headers are never relayed to the internal API.
-"""
+"""Scientific workbench gateway for proxy sessions and service credentials."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
-import secrets
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request as UpstreamRequest, build_opener, ProxyHandler, HTTPRedirectHandler
@@ -18,25 +11,15 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-COOKIE = '__Host-research_csrf'
+from service_auth import authenticate, issue_csrf, require_write
+
 MAX_BODY = 12 * 1024 * 1024
 MAX_RESPONSE = 24 * 1024 * 1024
-TOKEN = re.compile(r'[A-Za-z0-9_-]{43}\Z')
-READ_ROUTES = ('/scientific-reports', '/scientific-report-versions', '/scientific-download')
 
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-
-
-def authenticated_user(request):
-    value = request.headers.get('x-forwarded-user', '').strip()
-    if not value:
-        raise HTTPException(401, detail={'code': 'authentication_required'})
-    if len(value) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise HTTPException(401, detail={'code': 'invalid_identity'})
-    return value
 
 
 def checked_url(value, *, origin=False):
@@ -48,12 +31,17 @@ def checked_url(value, *, origin=False):
     return value.rstrip('/')
 
 
-def create_app(*, api_base=None, public_origin=None, static_root=None, transport=None):
+def create_app(*, api_base=None, public_origin=None, static_root=None, transport=None,
+               auth_issuer=None, auth_tokens_file=None):
     api_base = checked_url(api_base or os.getenv('API_BASE', 'http://api.scientific-agent.svc.cluster.local'))
     public_origin = checked_url(public_origin or os.getenv('SCIENTIFIC_PUBLIC_ORIGIN', 'https://scientific-agent.panghuer.top'), origin=True)
     static_root = Path(static_root or os.getenv('SCIENTIFIC_WEB_ROOT', Path(__file__).parent / 'web' / 'dist')).resolve()
     opener = build_opener(ProxyHandler({}), NoRedirect())
     app = FastAPI(title='Scientific workbench gateway', docs_url=None, redoc_url=None, openapi_url=None)
+
+    def principal_for(request):
+        return authenticate(request, service='scientific-agent', issuer=auth_issuer,
+                            token_file=auth_tokens_file)
 
     def forward(method, path, query, headers, body):
         target = api_base + path + ('?' + query if query else '')
@@ -90,31 +78,17 @@ def create_app(*, api_base=None, public_origin=None, static_root=None, transport
         return JSONResponse({'ok': ready, 'frontend_ready': ready}, status_code=200 if ready else 503)
 
     @app.get('/api/v1/research/me')
-    def me(request: Request):
-        user = authenticated_user(request)
-        token = request.cookies.get(COOKIE, '')
-        if not TOKEN.fullmatch(token):
-            token = secrets.token_urlsafe(32)
-        response = JSONResponse({'user_id': user, 'csrf_token': token})
-        response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite='strict', path='/')
-        return response
+    def me(request: Request, response: Response):
+        principal = principal_for(request)
+        return {'user_id': principal.subject, 'csrf_token': issue_csrf(request, response)}
 
     @app.api_route('/{path:path}', methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'])
     async def route(path: str, request: Request):
         full_path = '/' + path
         workspace = full_path == '/api/v1/research' or full_path.startswith('/api/v1/research/')
-        legacy = any(full_path == prefix or full_path.startswith(prefix + '/') for prefix in READ_ROUTES)
-        legacy = legacy or bool(re.fullmatch(r'/scientific-research/[0-9a-f-]{36}/citations', full_path))
-        if workspace or legacy:
-            user = authenticated_user(request)
-            if legacy and request.method not in {'GET', 'HEAD'}:
-                raise HTTPException(405)
-            if request.method not in {'GET', 'HEAD'}:
-                token = request.cookies.get(COOKIE, '')
-                header = request.headers.get('x-csrf-token', '')
-                if (request.headers.get('origin') != public_origin or not TOKEN.fullmatch(token) or not TOKEN.fullmatch(header)
-                        or not secrets.compare_digest(token, header)):
-                    raise HTTPException(403, detail={'code': 'csrf_rejected'})
+        if workspace:
+            principal = principal_for(request)
+            require_write(request, principal, allowed_origins=(public_origin,))
             try:
                 length = int(request.headers.get('content-length', '0'))
             except ValueError:
@@ -126,9 +100,9 @@ def create_app(*, api_base=None, public_origin=None, static_root=None, transport
                 data.extend(chunk)
                 if len(data) > MAX_BODY:
                     raise HTTPException(413, detail={'code': 'upload_too_large'})
-            # Explicit allowlist, never pass Authorization, Cookie, browser
-            # forwarding headers or model configuration to the internal API.
-            headers = {'X-Forwarded-User': user}
+            # Project ownership uses the authenticated subject. Forward only the
+            # request metadata needed by the internal API.
+            headers = {'X-Forwarded-User': principal.subject}
             for name in ('Content-Type', 'Idempotency-Key', 'Accept'):
                 if request.headers.get(name):
                     headers[name] = request.headers[name]

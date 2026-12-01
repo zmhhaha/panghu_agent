@@ -303,9 +303,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-run-problem').textContent = run.blocked_reason
       ? '本次制作仍在等待上游停止或结果确认，已暂停后续任务；请继续读取状态，不要重复制作。'
       : run.error ? productionRunErrorLabel(run.error) : '';
-    const previewPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
+    const publicPrefix=`/api/v1/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
+    const storedPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const publicPreview=item=>{
-      if(typeof item.url!=='string' || !item.url.startsWith(previewPrefix)) return null;
+      if(typeof item.url!=='string') return null;
+      const previewPrefix=item.url.startsWith(publicPrefix) ? publicPrefix : storedPrefix;
+      if(!item.url.startsWith(previewPrefix)) return null;
       const renderId=item.url.slice(previewPrefix.length);
       // Accept exactly one internal identifier before exposing the public route.
       if(!renderId || renderId.length>200 || !/^[A-Za-z0-9]/.test(renderId)

@@ -13,7 +13,7 @@ function server(initial:Project|null,handler?:(call:Call)=>Response|Promise<Resp
   let current=initial;const calls:Call[]=[];
   if(initial)localStorage.setItem('scientific-project',initial.id);
   const fetchMock=vi.fn(async(input:RequestInfo|URL,init:RequestInit={})=>{
-    const path=String(input).replace('/api/v1/research','');const body=typeof init.body==='string'?JSON.parse(init.body):{};const call={path,init,body};calls.push(call);
+    const path=String(input).replace('/api/v1','');const body=typeof init.body==='string'?JSON.parse(init.body):{};const call={path,init,body};calls.push(call);
     const custom=handler?.(call);if(custom!==undefined)return custom;
     if(path==='/me')return response({user_id:'researcher',csrf_token:'test-csrf'});
     if(path==='/projects'&&(init.method??'GET')==='GET')return response({projects:current?[current]:[]});
@@ -128,16 +128,6 @@ describe('project workflow',()=>{
     server(project({stage:'review',input_revision:8,current_version_id:'v1',versions:[{id:'v1'}]}),call=>call.path.endsWith('/versions/v1')?response({id:'v1',input_revision:3,stale:false,report_markdown:'# 历史报告',sources:[],references:[],revision_sections:[{section_id:'s1',title:'历史章节'}]}):undefined);
     render(<App/>);await screen.findByText(/该版本依据已不是当前方案或证据/);await userEvent.type(screen.getByRole('textbox',{name:'修改意见'}),'请润色');
     expect(screen.getByRole('button',{name:/生成修改候选/})).toBeDisabled();
-  });
-  it('opens actual legacy history and renders its saved content and citation evidence',async()=>{
-    const backend=server(null,call=>{
-      if(call.path.startsWith('/scientific-reports?'))return response([{id:'old-report',topic:'历史科研课题',summary:'原来的成果'}]);
-      if(call.path==='/scientific-reports/old-report')return response({id:'old-report',topic:'历史科研课题',content:'# 原始历史报告\n\n保留原文内容。'});
-      if(call.path==='/scientific-research/old-report/citations')return response({availability:'available',citations:[{n:1,status:'resolved',paper:{paper_id:'old-source',title:'已保存的历史来源',availability:{metadata:{available:true},abstract:{available:true},full_text:{available:false}},verification:{status:'verified'}},evidence:[{evidence_id:'old-e',paper_id:'old-source',finding:'当时记录的实际证据'}],claims:[]}]});
-    });render(<App/>);await userEvent.click(await screen.findByRole('button',{name:/查看旧版任务与报告/}));
-    await userEvent.click(await screen.findByRole('button',{name:/历史科研课题/}));await screen.findByRole('heading',{name:'原始历史报告'});
-    expect(await screen.findByRole('heading',{name:'已保存的历史来源'})).toBeInTheDocument();expect(screen.getByText('当时记录的实际证据')).toBeInTheDocument();
-    expect(backend.calls.some(call=>call.init.method&&call.init.method!=='GET')).toBe(false);
   });
   it('preserves inline code while making actual citation text interactive',async()=>{
     server(project({stage:'review',current_version_id:'v1',versions:[{id:'v1'}]}),call=>call.path.endsWith('/versions/v1')?response({id:'v1',report_markdown:'# 报告\n\n示例代码 `[1]`；实际引文 [1]。\n\n[外部链接](https://example.org)',sources:[{paper_id:'p1',title:'实际来源'}],references:[{n:1,paper_id:'p1'}],section_index:{sections:[]}}):undefined);
