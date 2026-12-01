@@ -66,9 +66,14 @@ def measured_package(config, policy, control_root):
             from .profiles import video_animation_film_module_mixed as role
         else:
             from .profiles import video_resource_plan_mixed as role
-        root = role.BUNDLE_ROOT
         mandatory = {'manifest.json', *role.BUNDLE_FILES}
-        role.verified_bundle()
+        if policy.name == 'video.animation-film-module.v2':
+            role.verified_bundle(pins.bundle_revision)
+            root = (role.BUNDLE_ROOT if pins.bundle_revision == role.BUNDLE_REVISION
+                else role.BUNDLE_ROOT.parent / pins.bundle_revision)
+        else:
+            root = role.BUNDLE_ROOT
+            role.verified_bundle()
     elif policy.name == 'video.resource-plan.v1':
         from .profiles.video_resource_plan import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
         root = BUNDLE_ROOT
