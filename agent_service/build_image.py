@@ -67,6 +67,8 @@ ANIMATION_RUNTIME_BUNDLES = (
      frozenset({'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md'})),
     ('animation-wikiskill-incremental', 'f4635f6f73fa2ddbffb2ee5ca4be5bfcfbf06dc202b42221212cf2b0beb145d0',
      frozenset({'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md'})),
+    ('animation-wikiskill-incremental-errata-v1', '68b28e07ad75ba525d3296311bbe40e07c0102f2504cede32f22ff269a6f12a4',
+     frozenset({'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md'})),
     ('animation-wikiskill-v3', '528e7d1f8daccff8425de2f4c763683d45137b989bebbaad998fe4a95f97c10c',
      frozenset({'CONTRACT.md', 'LICENSE', 'compile-procedure/SKILL.md'})),
     ('animation-wikiskill-v2', '8c9d0891c0d7dceb965ea63fc8b5c95dc82353bda7eee93b977473161d6eaa78',

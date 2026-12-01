@@ -68,7 +68,7 @@ def _bundle(package, registry, binding, policy):
         and policy.revision == binding.profile_revision, 'wikiskill_admission_profile_not_allowed')
     module, handler = profile_module(binding.profile), implementation(binding.profile, binding.profile_revision)
     if binding.profile == PROFILES[4] and binding.profile_revision in {'4', '5'}:
-        module = module.large_bundle()
+        module = module.large_bundle(binding.profile_revision, bundle_revision=binding.bundle.revision)
     contract = registry.contract(binding.profile, binding.profile_revision)
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
