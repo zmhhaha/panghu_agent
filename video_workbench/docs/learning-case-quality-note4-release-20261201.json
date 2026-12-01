@@ -1,0 +1,206 @@
+{
+  "schema": "learning-case-quality-note4-release-record.v1",
+  "date": "2026-12-01",
+  "scope": "Actual full7/noop8, note qualification R1/R2, and revision4-only technical rollout; business correction and DSH pending at the recorded root start cutoff.",
+  "full7": {
+    "release_id": "55526597-ceb5-4667-b5c5-2debeb81cc54",
+    "sha256": "8c19679ff349c322cec9a41b6663ea107039ad1e82812d3541d34ff65a2720b7",
+    "mode": "full",
+    "source_records": 7378,
+    "source_equals_compilation": true,
+    "request_count": 50,
+    "input_tokens": 2992115,
+    "output_tokens": 20626,
+    "total_tokens": 3012741,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "stopped": true,
+    "content_unqualified_pass": false
+  },
+  "noop8": {
+    "release_id": "57bb831f-60ba-4af7-a4d9-2e5f0ca92373",
+    "sha256": "d154c199a127cd156ce3f43ecf158ad6153667aaaafaabf6d130f1f755ca8f50",
+    "mode": "incremental",
+    "request_count": 9,
+    "total_tokens": 214990,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "stopped": true,
+    "packages_index_and_7_files_unchanged": true,
+    "summary_unchanged": false,
+    "limitations_unchanged": false,
+    "semantic_correction_accepted": false
+  },
+  "qualification_r1": {
+    "state": "failed",
+    "request_count": 8,
+    "total_tokens": 91449,
+    "usage_status": "complete",
+    "stopped": true,
+    "admitted": false,
+    "error": "animation_skill_package_changed",
+    "input_tokens": 90289,
+    "output_tokens": 1160,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "retrospective_usage_verified_on": "2026-12-01",
+    "retrospective_usage_note": "Eight actual provider-response bytes/SHA verified using the existing JSON/SSE usage parser; failure and lack of admission remain unchanged."
+  },
+  "qualification_r2": {
+    "state": "completed",
+    "request_count": 6,
+    "input_tokens": 60589,
+    "output_tokens": 951,
+    "total_tokens": 61540,
+    "cache_read_tokens": 12032,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "worker_proxy_stopped": true,
+    "technical_only": true,
+    "report_sha256": "65c5508657ca71359b1545df84c8a4dfca549165027c182db138a85cfc1d3546",
+    "accepted_binding_sha256": "5b50e27deac20c2090ffb7111ba923406a16b362e62b66448718bb0b18c2e2be"
+  },
+  "bundle": {
+    "name": "animation-wikiskill-incremental-errata-v1",
+    "manifest_sha256": "68b28e07ad75ba525d3296311bbe40e07c0102f2504cede32f22ff269a6f12a4",
+    "skill_sha256": "b7bf9c001096c00b31e2202c62a080b4157847ca5992caf47a86b95e1ef9bf47",
+    "old_bundle_unchanged": true
+  },
+  "rollout": {
+    "roles": [
+      "api",
+      "dispatcher"
+    ],
+    "source_control": "5d841e8c727552cbfed38774ec5e9dbda02f3964",
+    "control_digest": "sha256:eb5a178c678a14bd27a36c1e55f520d175158bc6f93aa15289c7eda17e42b965",
+    "pi_source": "bcf67b241be9452c28527a263f26cbc3ae7adc60",
+    "pi_digest": "sha256:f8306466caf3dc6d886b4d331ba9bcc184137e3ad10e30fc33bccd62483f6cbb",
+    "combination_sha256": "8772767dca315b3ae8c3f886c55a6e280ebbaf74c662ff6042c34bd593944905",
+    "api_pod_uid": "f96708d3-6744-414b-a278-25758961de2c",
+    "dispatcher_pod_uid": "5b9b2719-3e52-43c1-be7a-3374b3fc29d3",
+    "uid_start": 341245184,
+    "uid_count": 65536,
+    "uid_permanent": true,
+    "uid_reusable": false,
+    "uid_proof_sha256": "d0cf0b4863ef1e379023ab8c023cb8b527737ea97377972c647ac7239830e5a7",
+    "ready_verified": true,
+    "protected_specs_unchanged": true,
+    "creator_updated": false,
+    "profile5_updated": false,
+    "global_idle_required": false
+  },
+  "business_correction": {
+    "request_id": "6d2d93f2-d57b-4193-a142-bdc255b9bddd",
+    "request_sha256": "34a9ffce31d55789673932ffb281657ca871496077eae94114895f059ed08fd3",
+    "observed_start": "2026-12-01T10:53:29+08:00",
+    "base_sequence": 8,
+    "state_at_recorded_cutoff": "started_result_pending",
+    "new_release_id": null,
+    "new_release_sequence": null,
+    "total_tokens": null,
+    "usage_status": "not_yet_reported_in_this_record",
+    "publication_accepted": false,
+    "reader_verified": false
+  },
+  "dsh": {
+    "project_id": "067e2006-bcb2-4681-b833-ba4efbf98641",
+    "started_with_corrected_release": false,
+    "completed": false,
+    "quality_improvement_claimed": false,
+    "evaluation": "production-review@e07",
+    "knowledge_optional": true
+  },
+  "second_film": {
+    "admitted": false,
+    "cutoff_check": "2026-12-01T09:02:13+08:00",
+    "closed": true
+  },
+  "git": {
+    "control_branch": "codex/wikiskill-note-control-20261201",
+    "control_remote_head_verified": "5d841e8c727552cbfed38774ec5e9dbda02f3964",
+    "main_merge_claimed": false,
+    "frozen_source_heads_advanced_for_docs": false,
+    "docs_base": "be3e1f0e2545b278a3cb854b00ccd31cf92c0f77"
+  },
+  "tasks": {
+    "total": 40,
+    "done": 34,
+    "pending": [
+      "5.3",
+      "6.3",
+      "8.6",
+      "9.1",
+      "9.2",
+      "11.4"
+    ]
+  },
+  "evidence": [
+    {
+      "operation_relative_path": "publication-budget-r4/full-publication-verification.json",
+      "sha256": "d92222bc8831c2895399076ce75843310e68d6efb6d96dd2cc2bd931cc353728"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq7-content-audit-55526597/content-audit.json",
+      "sha256": "5c0d3998b86e27efde736be9964566cec4fb52f2e00eaede9bd472251ca9d83f"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq7-rainbow-erratum-preparation/actual-erratum-evidence-1796089154396695100.json",
+      "sha256": "64916c1335f8b85b9443d38168ade297a85fd60af4b6038c824232928ce48831"
+    },
+    {
+      "operation_relative_path": "note-erratum-qualification-materials-r2/independent-report.json",
+      "sha256": "65c5508657ca71359b1545df84c8a4dfca549165027c182db138a85cfc1d3546"
+    },
+    {
+      "operation_relative_path": "note-erratum-qualification-materials-r2/root-accept-1796092874527668000.json",
+      "sha256": "8d407441bf77754e6b53b372e1c1f2181f6591107ad7d2181a08d05bb12c1cc6"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-rollout-r1/root-note-uid-reserve-all-1796093230053180500.json",
+      "sha256": "68ff35cd8c62ab0078b10452016432d567251402e8be01ddc0f15b40b9b18fc7"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-rollout-r1/root-note-uid-derive-all-1796093282109040800.json",
+      "sha256": "853303d7191197b958f8de223f2f8e71b3adcb43584aba3bbed619b32abef4b7"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-rollout-r1/root-note-verify-api-1796093439488122900.json",
+      "sha256": "4adf68930c6a5e97813c63226b5123e10cffd1d65e0c923cd789f31e2b4a66e0"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-rollout-r1/root-note-verify-dispatcher-1796093520602430300.json",
+      "sha256": "05a7e41721d75879f7e3abcfc4d497fc48078ddfeb1fa535de55b6dd5df05842"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-rollout-r1/creator-route-readonly-1796093552032096600.json",
+      "sha256": "4f79c2a7e846fbb53af375ac900a18bc31974386cba675e934751d5aabdbae2b"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq8-rainbow-erratum-r2-preparation/preparation.json",
+      "sha256": "b9caf5cedf91411e8fdc67697d07cf71387798fdb7ede1f75ec982f944a85e02"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r1/validation-final.json",
+      "sha256": "403c924bbf68fda585f788adde5752b1c888601821ec486593ae9c8a22c83b32"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r1/readback-final.json",
+      "sha256": "bd8571915f993a9e349f79f8d936b04319ff483333af0d228e4e3a60adf17a9e"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r2/r1-usage-recheck.json",
+      "sha256": "2e685ecda215301cfbc241c2b542a555510c44442a64136188f45e34f62465c1"
+    }
+  ],
+  "openspec": {
+    "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "change_id": "improve-learning-case-quality-and-wikiskill-reuse",
+    "starting_revision": "87e2f92aa78c42ceab695dd1b2bfda6e5327818d",
+    "final_revision": "beff024167e5018606285cbd0538c4b46f1c3baf",
+    "service_validated": true,
+    "validation_issues": 0,
+    "readback_exact": true,
+    "local_openspec_written": false
+  },
+  "later_status_record": "learning-case-quality-seq9-dsh-progress-20261201.json"
+}

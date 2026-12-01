@@ -1,0 +1,204 @@
+{
+  "schema": "wikiskill-knowledge-release-verification.v1",
+  "date": "2026-11-30",
+  "release": {
+    "id": "5509296e-d5f2-4fea-a70c-ccb47eb45f94",
+    "sequence": 5,
+    "sha256": "3514539b5ae6a61f205b17881deb05e882c711f1ea5365c3be97dbd6c96bb2a7",
+    "active": true,
+    "source_snapshot_id": "74590430-7a37-4d4e-8b51-c82038bbde2c",
+    "source_snapshot_sha256": "ed6b2a989af1ceb8a50c006ec5aec15f00a3c1757605c80b1fe7af80b757c916"
+  },
+  "scope": "Three existing animation-laboratory effect commissions, their source and scoped original reviews, and genuine curation feedback. Formal-video ingestion remains deferred.",
+  "publication": {
+    "job_id": "e119a419-5c26-4824-8d6f-aaba7f66e625",
+    "agent_job_id": "91dfb66e-916d-4722-a68a-06991fb05894",
+    "state": "published",
+    "mode": "incremental",
+    "snapshot_records": 6603,
+    "new_feedback_records": 3,
+    "selected_original_records": 24,
+    "supplied_records": 45,
+    "remote_stop_proven": true
+  },
+  "packages": {
+    "before": 6,
+    "after": 9,
+    "files": 12,
+    "new_attachments": 3,
+    "new": [
+      "three-shell-thickness-and-materials",
+      "canvas-ink-stroke-groups-and-fog-mask",
+      "svg-wavefront-glow-and-frame-timing"
+    ],
+    "navigation_updated": [
+      "animation-authoring-foundation",
+      "spatial-trigger-coordination",
+      "ink-structure-and-reveal"
+    ],
+    "retained_exact": [
+      "causal-comparison-and-arrival",
+      "enclosure-and-depth-reveal",
+      "visible-state-handoffs"
+    ]
+  },
+  "verification": {
+    "source_manifest_matches_actual_preflight": true,
+    "new_index_sources_in_actual_closure": true,
+    "content_review": "passed_with_scope_limits",
+    "node_and_python_reader_identical": true,
+    "attachments_read_as_exact_bytes": true,
+    "offered_by_engine": {
+      "html-svg": 4,
+      "canvas": 5,
+      "three": 4,
+      "all": 9
+    },
+    "old_queries": [
+      {
+        "query": "水墨 山水",
+        "total": 0,
+        "skill_ids": []
+      },
+      {
+        "query": "云雾 遮挡",
+        "total": 1,
+        "skill_ids": [
+          "three-shell-thickness-and-materials"
+        ]
+      },
+      {
+        "query": "皴法 笔触",
+        "total": 0,
+        "skill_ids": []
+      },
+      {
+        "query": "图层 景深",
+        "total": 0,
+        "skill_ids": []
+      },
+      {
+        "query": "网格 空间",
+        "total": 0,
+        "skill_ids": []
+      },
+      {
+        "query": "多物体 协同 触发",
+        "total": 0,
+        "skill_ids": []
+      },
+      {
+        "query": "材质 接触 溶解",
+        "total": 1,
+        "skill_ids": [
+          "three-shell-thickness-and-materials"
+        ]
+      }
+    ],
+    "old_release_unchanged": true,
+    "old_source_archive_unchanged": true,
+    "runtime_unchanged": true,
+    "specific_mechanism_queries": [
+      {
+        "query": "笔组 遮罩",
+        "total": 1,
+        "skill_ids": [
+          "canvas-ink-stroke-groups-and-fog-mask"
+        ]
+      },
+      {
+        "query": "内外壁 材质",
+        "total": 1,
+        "skill_ids": [
+          "three-shell-thickness-and-materials"
+        ]
+      },
+      {
+        "query": "波前 辉光",
+        "total": 1,
+        "skill_ids": [
+          "svg-wavefront-glow-and-frame-timing"
+        ]
+      },
+      {
+        "query": "距离 延迟",
+        "total": 1,
+        "skill_ids": [
+          "svg-wavefront-glow-and-frame-timing"
+        ]
+      },
+      {
+        "query": "同帧 时钟",
+        "total": 1,
+        "skill_ids": [
+          "svg-wavefront-glow-and-frame-timing"
+        ]
+      },
+      {
+        "query": "前后 遮挡",
+        "total": 1,
+        "skill_ids": [
+          "three-shell-thickness-and-materials"
+        ]
+      },
+      {
+        "query": "亮折带 雾退",
+        "total": 1,
+        "skill_ids": [
+          "canvas-ink-stroke-groups-and-fog-mask"
+        ]
+      },
+      {
+        "query": "种子 笔组",
+        "total": 1,
+        "skill_ids": [
+          "canvas-ink-stroke-groups-and-fog-mask"
+        ]
+      },
+      {
+        "query": "铰接 厚度",
+        "total": 1,
+        "skill_ids": [
+          "three-shell-thickness-and-materials"
+        ]
+      },
+      {
+        "query": "中途 叠压",
+        "total": 1,
+        "skill_ids": [
+          "svg-wavefront-glow-and-frame-timing"
+        ]
+      }
+    ],
+    "empty_reads_and_decisions_accepted_by_current_catalogs": true
+  },
+  "limitations": [
+    "Old broad Chinese queries remain incomplete; the occlusion hit does not establish an ink-fog recipe hit.",
+    "Code snippets were read as knowledge and not executed.",
+    "Three static structure evidence does not establish full mechanical motion; Canvas ink remains immature; SVG overlap at 3.625 seconds and regressed outcome remain.",
+    "No new authoring, learning round, render, speech, evaluation, formal-film ingestion, or claim of improved artistic quality.",
+    "WikiSkill remains optional; independent creation and zero use remain valid."
+  ],
+  "usage": {
+    "request_count": 19,
+    "input_tokens": 903230,
+    "output_tokens": 24058,
+    "total_tokens": 927288,
+    "cost_status": "unknown"
+  },
+  "remaining_tasks": [
+    "5.3: common Chinese search descriptions",
+    "6.3: future work quality under original e07 and shared sampling"
+  ],
+  "openspec": {
+    "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "change_id": "improve-learning-case-quality-and-wikiskill-reuse",
+    "revision": "734199ef1d302b1c9d08797017af92f69649d1f1",
+    "validated": true,
+    "task_status": {
+      "total": 24,
+      "completed": 22,
+      "remaining": 2
+    }
+  }
+}

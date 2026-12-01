@@ -1,0 +1,250 @@
+{
+  "schema": "learning-case-quality-seq9-dsh-progress.v1",
+  "date": "2026-12-01",
+  "scope": "Actual accepted seq9 library and original DSH planning/start followed by the same run audio5 failure; no artistic or final-media acceptance.",
+  "release": {
+    "id": "37347e8c-494f-4aa3-bdc4-9085ca02439e",
+    "sequence": 9,
+    "sha256": "1ba4bee11992893b5d7a5f513d1e853b071bffb75bfcde8555b14f80696be52f",
+    "snapshot_id": "45d4dc27-ee09-4430-a516-69158fb4513d",
+    "snapshot_sha256": "c74c4218ca02be5e70dea8808d31232ac806208de28e86a63a3d3e416c4d51a1",
+    "input_sha256": "a3b21d6510c33107486b787ce05bef4ea16a62b82839a3c238a747c1a8c0511d"
+  },
+  "publication": {
+    "id": "a48b0d66-4d77-4d03-90d3-654e9cf311a7",
+    "native_job_id": "bfd0c4e4-92ab-4e3f-81a0-9635f0ad8ce7",
+    "state": "published",
+    "mode": "incremental",
+    "base_sequence": 8,
+    "stopped": true,
+    "request_count": 22,
+    "input_tokens": 885201,
+    "output_tokens": 17196,
+    "total_tokens": 902397,
+    "authoritative": true,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "actual_operation_statistics": {
+      "added": 232,
+      "base_release_id": "57bb831f-60ba-4af7-a4d9-2e5f0ca92373",
+      "changed": 11,
+      "delta_counts_available": true,
+      "removed": 0,
+      "source_records": 7968,
+      "supplied_records": 266
+    },
+    "inherited_summary_is_current_statistics": false,
+    "inherited_summary_old_added": 358
+  },
+  "acceptance": {
+    "only_target_paragraph_changed": true,
+    "other_six_files_unchanged": true,
+    "target_file_sha256": "c4b6379a51c2a35780a317b66fa60f6bc20dfcd8c903ac533273c52b52b337b0",
+    "unrelated_prefix_and_suffix_preserved": true,
+    "index_14_sources_preserved": true,
+    "summary_limitations_preserved": true,
+    "source_fact_scope": "Operator supplied excerpt from independently read frozen original; no claim current worker read absent unchanged originals.",
+    "reader_python_node_identical": true,
+    "reader_four_catalogs": true,
+    "all_7_files_actually_read_by_audit": true,
+    "all_attachments_read_by_creator": false,
+    "used_video_source_records": 14,
+    "package_count": 1,
+    "file_count": 7,
+    "entire_library_curated": false,
+    "human_approval_claimed": false,
+    "artistic_improvement_claimed": false,
+    "lineage": "Actual full7 -> actual semantic-noop8 -> actual incremental correction9 based on8"
+  },
+  "query_gaps": [
+    "皴法 笔触",
+    "图层 景深",
+    "网格 空间",
+    "多物体 协同 触发",
+    "材质 接触 溶解",
+    "ink depth",
+    "brush rock mist",
+    "causal delay arrival",
+    "spatial trigger coordination",
+    "material contact dissolve",
+    "enclosure depth reveal",
+    "笔组 遮罩",
+    "内外壁 材质",
+    "波前 辉光",
+    "距离 延迟",
+    "同帧 时钟",
+    "亮折带 雾退",
+    "种子 笔组",
+    "铰接 厚度",
+    "中途 叠压",
+    "视点",
+    "viewpoint",
+    "尺度",
+    "焦点",
+    "handoff",
+    "曝光",
+    "结构",
+    "sphere",
+    "球面",
+    "纹理",
+    "texture",
+    "标注",
+    "取景",
+    "ink",
+    "留白",
+    "分层",
+    "色表",
+    "scalar",
+    "图例",
+    "转场"
+  ],
+  "dsh": {
+    "project_id": "067e2006-bcb2-4681-b833-ba4efbf98641",
+    "original_input_sha256": "39f304ff69c93d53884c615ad8298ff64d507daa4cc064e4b7c337d655ae6dc1",
+    "plan_version_id": "7fd90d2b-c515-48ac-b49c-8ce109346cff",
+    "plan_candidate_sha256": "05031a9740818fe37f823ed77164a279055394bd88f70a21800fa22d29977a9e",
+    "planned_duration_seconds": 45,
+    "planned_scenes": 5,
+    "plan_adopted": true,
+    "library_binding": {
+      "batch_id": "video-joint-plan-request:d373b188d08fe53200c4108fa6f7020bb079e1fe1004b348ad704617b9fef212",
+      "publisher_owner": "27714443",
+      "release_id": "37347e8c-494f-4aa3-bdc4-9085ca02439e",
+      "release_sequence": 9,
+      "release_sha256": "1ba4bee11992893b5d7a5f513d1e853b071bffb75bfcde8555b14f80696be52f",
+      "use_wikiskill": true
+    },
+    "skill_searches": 1,
+    "read_path": "SKILL.md",
+    "read_bytes": 2199,
+    "declared_action": "adapt",
+    "source_adoption_or_quality_proven": false,
+    "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+    "start_observed_at": 1796095583.1734107,
+    "start_project_revision": 45,
+    "start_status": "running",
+    "start_phase": "audio",
+    "latest_observed_at": 1796095772.5622683,
+    "latest_project_revision": 54,
+    "latest_status": "failed",
+    "latest_phase": "audio",
+    "latest_error": "speech_duration_profile_unsupported",
+    "failed_scene_index": 5,
+    "recordings_preserved": [
+      {
+        "scene_id": "8a4fc3cc-0e21-427d-a850-2eb45caef1c1",
+        "audio_version_id": "55c2a493-9d27-42f5-aa1a-ec720781cf34",
+        "audio_sha256": "a152cbbba1dca2f83aa07e633b1490e4ebedc20f31e1d7fa2493e7892e70865d",
+        "audio_seconds": 5.0
+      },
+      {
+        "scene_id": "3508135e-70b2-47c7-965e-965aae98c042",
+        "audio_version_id": "c98e341a-3b00-4b40-9698-c22241c32047",
+        "audio_sha256": "1013bd99c8b39b72fe37254bcff96ae4ac27c8fb131368a2a761977df37df07d",
+        "audio_seconds": 7.0
+      },
+      {
+        "scene_id": "4003bf73-ebb8-45cd-9e1c-7659e2fb9bad",
+        "audio_version_id": "2ba8c04a-03b4-48f6-9e65-1be24be2d094",
+        "audio_sha256": "2253e071c6ec98945671e5c5c1d7a6dd2a090c7971977725b94fea83e41c94ec",
+        "audio_seconds": 8.0
+      },
+      {
+        "scene_id": "4793fd01-82ee-4cdc-b67d-802ef83c9a21",
+        "audio_version_id": "6441d874-76f5-4dd2-8509-a6a856cde9e6",
+        "audio_sha256": "30c205f0a15d5831b1e4e7f14d6b4bbd80404a7db871701e4c34565bfa218575",
+        "audio_seconds": 6.0
+      }
+    ],
+    "modules_created": 0,
+    "renders_created_for_this_run": 0,
+    "draft_render_id": null,
+    "actual_duration_seconds": null,
+    "review_status": "not_reviewed",
+    "completed": false,
+    "recovery_performed_by_this_subtask": false,
+    "original_standard": "production-review@e07",
+    "unified_sampling_unchanged": true,
+    "audio_standard_unchanged": true
+  },
+  "qualification_r1_usage_correction": {
+    "request_count": 8,
+    "input_tokens": 90289,
+    "output_tokens": 1160,
+    "total_tokens": 91449,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "failed": true,
+    "admitted": false,
+    "provider_responses_rechecked": true
+  },
+  "tasks": {
+    "total": 40,
+    "done": 36,
+    "pending": [
+      "5.3",
+      "6.3",
+      "9.1",
+      "9.2"
+    ]
+  },
+  "second_film_admitted": false,
+  "main_merge_claimed": false,
+  "frozen_source_heads_advanced": false,
+  "evidence": [
+    {
+      "operation_relative_path": "publication-budget-r4/seq8-rainbow-erratum-r2-preparation/actual-erratum-evidence-1796094876158006900.json",
+      "sha256": "fde3f5b87f602648dce0532080a3194202ba6af7ef04d3bfdc00f56ae04d82d4"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq8-rainbow-erratum-r2-preparation/corrected-release-export.json",
+      "sha256": "3c1a20ee5fefb4b778ddbabfd1174b50cf052cc99aef8b41629d43b081aa4bdc"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq8-rainbow-erratum-r2-preparation/corrected-native-reader.json",
+      "sha256": "6557b7b66a082e8384b5700b883ed27aa06851220361cd9b21241d9c39fe13aa"
+    },
+    {
+      "operation_relative_path": "publication-budget-r4/seq8-rainbow-erratum-r2-preparation/root-content-audit.json",
+      "sha256": "3a69ead99311cc897e2e31e0422ec736cff2883a9d11fc1a6def179dac673d21"
+    },
+    {
+      "operation_relative_path": "dsh-full-test/corrected-chain-acceptance-r2.json",
+      "sha256": "7534057c27f628399f1ff4af18f4d2b06974ee1d572e67c6975943073d62d106"
+    },
+    {
+      "operation_relative_path": "dsh-full-test/start-run-1796095583695333500.json",
+      "sha256": "5ce5b49123a55be2042bbec4521e93488766a29c35080a39a11530c159501539"
+    },
+    {
+      "operation_relative_path": "dsh-full-test/status-1796095773079380000.json",
+      "sha256": "024e31c82e959de7b4ea19e67e204d36ff21e624c8a38eb46e4ef892c6f4fece"
+    },
+    {
+      "operation_relative_path": "note-erratum-qualification-materials/actual-r1-failure-diagnosis-1796091978569400700/evidence.json",
+      "sha256": "5c4ca6ca297d93f508ee6e4f25e1e6d8a8e77d766d9925007cfabe73cbda4bb1"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r2/r1-usage-recheck.json",
+      "sha256": "2e685ecda215301cfbc241c2b542a555510c44442a64136188f45e34f62465c1"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r2/validation-final.json",
+      "sha256": "c9288ea66072b27e8968d888ce957595d5fa8510747cfeda06c587be36d44fbf"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r2/readback-final.json",
+      "sha256": "9002515ea558982008c4b39b5e105a10de14a0a66c5a144d125c949ad5897c40"
+    }
+  ],
+  "openspec": {
+    "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "change_id": "improve-learning-case-quality-and-wikiskill-reuse",
+    "starting_revision": "beff024167e5018606285cbd0538c4b46f1c3baf",
+    "final_revision": "90d9a84789d8b1bf141bbc7636d63f635cab1d5c",
+    "service_validated": true,
+    "validation_issues": 0,
+    "modified_artifacts_exact": true,
+    "unmodified_artifacts_exact": true
+  }
+}
