@@ -81,7 +81,7 @@ def test_get_preflight_then_same_run_retry_retains_five_recordings_and_two_modul
     retained = journal(env, source['id'])
     assert retained['items'][:2] == source['items'][:2]
     from video_workbench.production_terminal_module_retry import guard_child, core
-    changed = core(old['document']); changed['instruction'] += ' different creative task'
+    changed = deepcopy(core(old['document'])); changed['scene']['instruction'] += ' different creative task'
     with env.store.transaction() as db:
         with pytest.raises(ServiceError, match='terminal_module_retry_unverified'):
             guard_child(db, OWNER, source['project_id'], old['scene_id'], old['request'],
