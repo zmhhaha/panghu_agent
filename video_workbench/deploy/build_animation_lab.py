@@ -20,7 +20,12 @@ DOCKERFILE = 'video_workbench/Dockerfile.animation-lab'
 SOURCE_FILES = frozenset({
     DOCKERFILE, DOCKERFILE + '.dockerignore',
     'video_workbench/requirements-animation-lab.txt',
-    'agent_service/__init__.py', 'agent_service/contracts.py',
+    'video_workbench/deploy/check_animation_lab_image.py',
+    'agent_service/__init__.py', 'agent_service/contracts.py', 'agent_service/execution_budget.py',
+    'agent_service/evaluation_skills.py', 'agent_service/resources/evaluation-skill-recipes-v1.json',
+    'agent_service/resources/evaluation-skills-v1/catalog.json',
+    'agent_service/resources/evaluation-skills-v1/capability-review/SKILL.md',
+    'agent_service/resources/evaluation-skills-v1/capability-review/references/guidance.md',
     'agent_service/diagnostics.py', 'agent_service/engines.py',
     'agent_service/profiles/__init__.py', 'agent_service/profiles/base.py',
     'agent_service/profiles/video.py',

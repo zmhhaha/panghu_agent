@@ -26,6 +26,7 @@ RUN test -n "${SOURCE_REVISION}"
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
 ENV ANIMATION_LAB_SOURCE_REVISION=${SOURCE_REVISION}
 USER 10001:10001
+RUN python -m video_workbench.deploy.check_animation_lab_image
 VOLUME ["/data", "/evaluations"]
 EXPOSE 8766
 CMD ["python", "-m", "video_workbench.animation_lab", "--data-dir", "/data", "--assets-dir", "/opt/animation-lab-assets", "--evaluations-dir", "/evaluations", "--port", "8766"]
