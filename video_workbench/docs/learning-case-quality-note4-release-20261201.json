@@ -34,11 +34,17 @@
   "qualification_r1": {
     "state": "failed",
     "request_count": 8,
-    "total_tokens": null,
-    "usage_status": "not_verified_in_this_record",
+    "total_tokens": 91449,
+    "usage_status": "complete",
     "stopped": true,
     "admitted": false,
-    "error": "animation_skill_package_changed"
+    "error": "animation_skill_package_changed",
+    "input_tokens": 90289,
+    "output_tokens": 1160,
+    "usage_completeness": "complete",
+    "cost_status": "unknown",
+    "retrospective_usage_verified_on": "2026-12-01",
+    "retrospective_usage_note": "Eight actual provider-response bytes/SHA verified using the existing JSON/SSE usage parser; failure and lack of admission remain unchanged."
   },
   "qualification_r2": {
     "state": "completed",
@@ -180,6 +186,10 @@
     {
       "operation_relative_path": "compiler-note-release-spec-docs-r1/readback-final.json",
       "sha256": "bd8571915f993a9e349f79f8d936b04319ff483333af0d228e4e3a60adf17a9e"
+    },
+    {
+      "operation_relative_path": "compiler-note-release-spec-docs-r2/r1-usage-recheck.json",
+      "sha256": "2e685ecda215301cfbc241c2b542a555510c44442a64136188f45e34f62465c1"
     }
   ],
   "openspec": {
@@ -191,5 +201,6 @@
     "validation_issues": 0,
     "readback_exact": true,
     "local_openspec_written": false
-  }
+  },
+  "later_status_record": "learning-case-quality-seq9-dsh-progress-20261201.json"
 }
