@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 
-from agent_service.contracts import digest
+from agent_service.contracts import ServiceError, digest
 
 SCHEMA='video.production-module-preparation-resume.v1'
 ERROR='production_run_module_preparation_resume_invalid'
@@ -261,6 +261,41 @@ def _recording_plan(run):
     return digest(plan)
 
 
+def _verify_same_configuration_recording_ledger(runs, run, plan_sha256, source, target):
+    # Legacy runs without a resource plan relied on the original WAV and prefix checks.
+    if source != target or (plan_sha256 is None and 'resource_plan_registration' not in run):
+        return
+    code = 'production_run_module_recovery_resources_unverified'
+    registration = run.get('resource_plan_registration')
+    require(runs.resource_stage is not None and plan_sha256 is not None
+            and isinstance(registration, dict) and registration.get('status') == 'registered'
+            and registration.get('operation_id') == run['id']
+            and registration.get('request_sha256') == plan_sha256, code)
+    ledger = runs.resource_stage.ledger
+    try:
+        view = ledger.get(run['owner'], run['id'])
+    except ServiceError as error:
+        if error.code != 'resource_plan_not_found':
+            raise
+        raise ServiceError(code, 409) from error
+    definitions = {node['id']: node for node in run['resource_plan']['nodes']}
+    recordings = {item['scene_id']: item for item in run['items']}
+    require(view.get('project_id') == run['project_id'] and view.get('request_sha256') == plan_sha256
+            and view.get('status') == 'completed' and view.get('stop_proven') is True
+            and view['usage']['attempts'] == 0 and len(definitions) == len(recordings)
+            and set(view['nodes']) == set(definitions), code)
+    for node_id, definition in definitions.items():
+        node = view['nodes'][node_id]
+        item = recordings[definition['inputs']['scene_id']]
+        content = (node.get('output') or {}).get('content', {})
+        require(node.get('definition') == definition and node.get('status') == 'completed'
+                and node.get('stop_proven') is True and node.get('attempts') == []
+                and node['task'] is None and content.get('scene_id') == item['scene_id']
+                and content.get('audio_version_id') == item['audio_version_id']
+                and content.get('audio_sha256') == item['audio_sha256']
+                and content.get('input_sha256') == definition['inputs']['input_sha256'], code)
+
+
 def inspect_preparation(runs,db,run,project):
     require(run.get('status')=='failed' and run.get('phase')=='module' and run.get('error') in PREPARATION_ERRORS
         and run.get('renderer_mode')=='hyperframes-film' and run.get('audio_mode','narration')=='narration'
@@ -293,6 +328,7 @@ def inspect_preparation(runs,db,run,project):
     require(source['sha256']==run['film_creation_configuration']['configuration_sha256'])
     target=deepcopy(runs._film_service().configuration)
     configuration_edge(source,target)
+    _verify_same_configuration_recording_ledger(runs, run, resource_plan_sha256, source, target)
     entries=_prefix(runs,db,run,index,source)
     previous_request=runs._film_module_request(run,index,intent['request']['expected_revision'])
     require(digest(previous_request)==intent.get('request_sha256'))
@@ -311,7 +347,10 @@ def verify_before_admission(runs,db,run):
     request=runs._film_module_request(run,receipt['prefix_count'],receipt['previous_intent']['request']['expected_revision'])
     request['configuration_sha256']=receipt['source_configuration']['sha256']
     require(digest(request)==receipt['previous_request_sha256'])
-    require(_recording_plan(run)==receipt['resource_plan_sha256'])
+    plan_sha256 = _recording_plan(run)
+    require(plan_sha256 == receipt['resource_plan_sha256'])
+    _verify_same_configuration_recording_ledger(
+        runs, run, plan_sha256, receipt['source_configuration'], receipt['target_configuration'])
     require(_recordings(runs,db,run)==receipt['recordings']
         and _prefix(runs,db,run,receipt['prefix_count'],receipt['source_configuration'])==receipt['prefix'])
     _no_orphans(db,run)

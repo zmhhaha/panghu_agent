@@ -138,6 +138,44 @@ def test_ambiguous_or_changed_custody_rejects_before_any_resume_or_new_child(env
     assert snapshot(env)==before
 
 
+@pytest.mark.parametrize('change', ['attempts', 'output', 'active_task'])
+def test_same_configuration_recovery_rechecks_registered_recordings(env, monkeypatch, change):
+    # Keep the original admitted configuration while rejecting scene 2 before submission.
+    run = begin(env)
+    audio_phase(env)
+    finish_module(env, children(env, 'film_module_operations')[0]['id'])
+    with monkeypatch.context() as patch:
+        def fail_preparation(*args, **kwargs):
+            raise ServiceError('film_appearance_reference_instruction_too_large', 413)
+        patch.setattr(env.facade, 'start_module', fail_preparation)
+        env.runs.tick()
+    env.runs.tick()
+    source = journal(env, run['id'])
+    ledger = env.runs.resource_stage.ledger
+    actual = ledger.get(OWNER, run['id'])
+    assert actual['status'] == 'completed' and actual['usage']['attempts'] == 0
+    assert env.runs.module_retry_preflight(OWNER, run['id'])['eligible']
+    bad = deepcopy(actual)
+    node = next(iter(bad['nodes'].values()))
+    if change == 'attempts':
+        bad['usage']['attempts'] = 1
+    elif change == 'output':
+        node['output']['content']['audio_sha256'] = '0' * 64
+    else:
+        node['task'] = {'id': 'unexpected-task'}
+    before = snapshot(env)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, 'get', lambda owner, run_id: bad)
+        assert env.runs.module_retry_preflight(OWNER, run['id'])['eligible'] is False
+        with pytest.raises(ServiceError, match='production_run_module_recovery_resources_unverified'):
+            retry(env, source)
+    assert snapshot(env) == before
+    queued = retry(env, source)
+    assert queued['status'] == 'queued' and retry(env, source) == queued
+    assert queued['module_retries'][-1]['source_configuration'] == queued['module_retries'][-1]['target_configuration']
+    assert ledger.get(OWNER, run['id']) == actual
+
+
 def test_configuration_edge_accepts_only_exact_known_author_bundle_delta(env):
     from agent_service.profiles import video_animation_film_module as role
     target=deepcopy(env.creation.configuration);source=deepcopy(target)
