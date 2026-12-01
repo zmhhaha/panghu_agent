@@ -1,0 +1,314 @@
+{
+  "schema": "dsh-wikiskill9-film-completion-evidence.v1",
+  "date": "2026-12-01",
+  "project_id": "067e2006-bcb2-4681-b833-ba4efbf98641",
+  "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+  "run_status": "completed",
+  "final_source": {
+    "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+    "sha256": "84fbcbc3fb630e3531fb24b3ebd3d46d4cb382c0ebe52cb5a879709bc5114733",
+    "version_id": "54fb64fc-7279-4c19-b5f6-aa2a2136bb7c"
+  },
+  "base_source": {
+    "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+    "sha256": "f3e246056f00af90352ea8ebcfbc071fa13b90bc62544db45f9fbd6a30e16b0e",
+    "version_id": "19e502ff-3919-412b-bfd4-2efcf88b1013"
+  },
+  "duration_seconds": 30,
+  "film_sha256": "13dcc2b4394f7862a224f0e709aa295c28c1303197922fb6f5423121978838de",
+  "library_binding": {
+    "batch_id": "video-joint-plan-request:d373b188d08fe53200c4108fa6f7020bb079e1fe1004b348ad704617b9fef212",
+    "publisher_owner": "27714443",
+    "release_id": "37347e8c-494f-4aa3-bdc4-9085ca02439e",
+    "release_sequence": 9,
+    "release_sha256": "1ba4bee11992893b5d7a5f513d1e853b071bffb75bfcde8555b14f80696be52f",
+    "use_wikiskill": true
+  },
+  "runtime_source_revision": "060a37cfe514d828e28fa235c46b2e378ab50c8b",
+  "normal_refinement": {
+    "id": "b3af48e8-f84b-47d0-aa17-0335b70659ef",
+    "status": "completed",
+    "child_count": 6,
+    "all_children_completed_and_stopped": true,
+    "fixed_minor_issues": [
+      "overlapping labels",
+      "late-arrival closing wording"
+    ],
+    "revised_scene_numbers": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "reused_scene_numbers": [
+      1
+    ],
+    "post_revision_review": false
+  },
+  "artifacts": {
+    "transfer_files": 20,
+    "distinct_base_final_module_packages": 9,
+    "original_recordings": 5,
+    "all_file_bytes_and_hashes_verified": true,
+    "module_contracts_verified": true,
+    "final_binding_verified": true,
+    "full_av_decode_verified": true,
+    "all_five_wavs_fully_decoded": true,
+    "clock": {
+      "fps": 24,
+      "frame_count": 720,
+      "sample_rate": 48000,
+      "sample_count": 1440000
+    }
+  },
+  "review": {
+    "status": "verified_for_bound_source",
+    "source": {
+      "run_id": "1db2f88d-b683-4ffc-ab4a-e7ad04b70f95",
+      "sha256": "f3e246056f00af90352ea8ebcfbc071fa13b90bc62544db45f9fbd6a30e16b0e",
+      "version_id": "19e502ff-3919-412b-bfd4-2efcf88b1013"
+    },
+    "final_source_covered": false,
+    "evaluation_skill_id": "production-review",
+    "evaluation_skill_commit": "e07aae489a406c26dd8d6d84ba8253e59f22bfc8",
+    "evaluation_skill_sha256": "8326dfca4fd0c3fe3bd693c1c2de13b58676169bbc6da542c6a602d6d355ddbe",
+    "frame_count": 23,
+    "actual_native_vision_image_transport_verified": true,
+    "original_sampler_bytes_verified": true,
+    "schema_mapping_correction": "local R2 explicit mapping only; original tools/evidence/service/standard unchanged",
+    "prompt_understanding_independently_checked": false,
+    "audio_listened": false,
+    "continuous_playback_watched": false,
+    "artistic_acceptance": false
+  },
+  "final_wiki_reading": [
+    {
+      "scene": 1,
+      "version_id": "afe8fbdc-eebd-4566-9b71-bbcdc8d5f3a3",
+      "read_paths": [
+        "SKILL.md",
+        "references/geometry-propagation.md"
+      ],
+      "declared_actions": [
+        "adapt"
+      ],
+      "source_anchor_targets": 3
+    },
+    {
+      "scene": 2,
+      "version_id": "989f937b-ed14-4bb1-8da2-7fac15d81628",
+      "read_paths": [
+        "SKILL.md",
+        "references/texture-labels.md"
+      ],
+      "declared_actions": [
+        "adapt"
+      ],
+      "source_anchor_targets": 1
+    },
+    {
+      "scene": 3,
+      "version_id": "4eb6a2c1-3fe2-42c2-87ce-b577d33903b3",
+      "read_paths": [
+        "SKILL.md",
+        "references/texture-labels.md"
+      ],
+      "declared_actions": [
+        "adapt"
+      ],
+      "source_anchor_targets": 1
+    },
+    {
+      "scene": 4,
+      "version_id": "4e83936f-b56c-48ff-81ee-5896c408654b",
+      "read_paths": [
+        "SKILL.md",
+        "references/texture-labels.md"
+      ],
+      "declared_actions": [
+        "adapt"
+      ],
+      "source_anchor_targets": 2
+    },
+    {
+      "scene": 5,
+      "version_id": "886e5138-c873-4c32-80ac-d74100247531",
+      "read_paths": [
+        "SKILL.md"
+      ],
+      "declared_actions": [
+        "adapt"
+      ],
+      "source_anchor_targets": 1
+    }
+  ],
+  "displayed_comparison": {
+    "width": 1632,
+    "height": 2050,
+    "source": {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\display-comparison\\wiki2-wiki4-wiki9-scene-comparison.png",
+      "bytes": 1269123,
+      "sha256": "b14a07509251743f836b3c39d83f8ba3bbc77d6680f1e4d61730d875f00983de"
+    },
+    "clock_scope": "fixed 70 percent of each corresponding shot",
+    "formal_sampling_or_score": false,
+    "single_variable_experiment": false,
+    "root_viewed": true,
+    "observation": "Text placement clearer; solar/earth materials and palm remain flat; no user approval or Wiki-only causal claim."
+  },
+  "selected_author_usage": {
+    "jobs": 10,
+    "scope": "5 base success + original failed third + 4 revision authors",
+    "base_plus_failed": {
+      "requests": 35,
+      "total_tokens": 983805
+    },
+    "final_revision": {
+      "requests": 23,
+      "total_tokens": 865929
+    },
+    "total": {
+      "request_count": 58,
+      "input_tokens": 1746797,
+      "output_tokens": 102937,
+      "total_tokens": 1849734,
+      "cache_read_tokens": 1004800,
+      "cache_write_tokens": 0
+    },
+    "complete": true,
+    "all_physically_stopped": true,
+    "reported_cost": null,
+    "cost_status": "unknown",
+    "excludes": [
+      "review",
+      "render",
+      "narration",
+      "planning",
+      "Wiki compilation"
+    ]
+  },
+  "retained_failure": {
+    "operation_id": "e5c32377-711e-4de7-af15-b5232d46b599",
+    "native_job_id": "a47a3309-993a-432b-80d8-1c78a3d5a1f5",
+    "error": "worker_output_invalid/invalid_json/strict_json",
+    "total_tokens": 177168,
+    "original_evidence_and_recovery_receipt_retained": true
+  },
+  "openspec": {
+    "project_id": "ec663f5a-53d3-4a0e-9037-933eb788d183",
+    "change_id": "improve-learning-case-quality-and-wikiskill-reuse",
+    "before_revision": "2f93f5950589d683060664049725fd58d81b962e",
+    "revision": "e3267b67f2da05aaef5f5384467db0b796365f8b",
+    "valid": true,
+    "exact_readback": true,
+    "task_status": {
+      "total": 44,
+      "completed": 43,
+      "remaining": 1
+    },
+    "completed_now": [
+      "6.3",
+      "9.1",
+      "9.2",
+      "12.4"
+    ],
+    "pending": [
+      "5.3"
+    ],
+    "apply_or_archive_performed": false
+  },
+  "evidence": [
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\local-transfer-1796104048354443500.json",
+      "bytes": 16516,
+      "sha256": "5c42c1dea93a60ccd22e0de34964d20c44f7be7e1bbfeea86561712b68b2b769"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\independent-media-verification-1796104229446117300.json",
+      "bytes": 31744,
+      "sha256": "fd619fd3950401125844466b607292ac3cf4a4deeaa0f60bb7aad945b59005d5"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\formal-artifact-verification\\dsh-review-b3af48e8-20261201-r2-captured-proof\\independent-saved-review-audit-1796104226679277400.json",
+      "bytes": 3929,
+      "sha256": "d943a9481d149fa61c6419669726cf46bd705879ad20ae7c6c84d1a82bef2f5f"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\base-author-stopproof-usage-SUMMARY-20261201.json",
+      "bytes": 11360,
+      "sha256": "3e042a707819478187329e55dc483d6f38dc68fec349b6d9a73dd62f0bdf0411"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\final-revision-author-stopproof-usage-SUMMARY-20261201.json",
+      "bytes": 8407,
+      "sha256": "2ee5a566bddde01d9d1a0229fb4d3b1e5e61e163afcefd5714e3dbdbc0b162cb"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\all-selected-author-stopproof-usage-SUMMARY-20261201.json",
+      "bytes": 4756,
+      "sha256": "f3ca807d43be9beb31319927f8f0948b463cd0f4411fa78a17f72ec6c855fcf4"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\formal-artifact-verification\\retained-frame-schema-r2-validation-20261201.json",
+      "bytes": 2857,
+      "sha256": "f8e5bfe7719c1ee8faf859bc920721f2ca2d6d667149b6706d0ada1a37bc7958"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\source.json",
+      "bytes": 72700,
+      "sha256": "396c9c897b7165126a092688b3a6b6a9850a299686a8734290cc54ea455af7b8"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\skills.json",
+      "bytes": 54845,
+      "sha256": "64f3b84a1c71ceedc7730fc408c4ba6fbbd22f41e6f8ba4c0929354c33517add"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\provenance.json",
+      "bytes": 155398,
+      "sha256": "cd5ab606d1d9fec87111a08629e877c34f1e446d02ad3309451d831119ee61b7"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\delivery-summary.json",
+      "bytes": 5229,
+      "sha256": "475006652c06ca908dca616ab371fd0aab0b9761a7ea539014521b949358ba7c"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\制作与核验说明.md",
+      "bytes": 3380,
+      "sha256": "9b9075e8633969899f5b7903bd797745cdda5c735c090620a1974a3de5acfcc4"
+    },
+    {
+      "path": "D:\\codex-work\\artifacts\\dsh-sunlight-wikiskill-full-20261201\\54fb64fc-7279-4c19-b5f6-aa2a2136bb7c\\display-comparison\\wiki2-wiki4-wiki9-scene-comparison.png",
+      "bytes": 1269123,
+      "sha256": "b14a07509251743f836b3c39d83f8ba3bbc77d6680f1e4d61730d875f00983de"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\base-author-stopproof-usage-1796102640831112300.json",
+      "bytes": 125895,
+      "sha256": "2d24287c088036a9872510e53d5ad2903a4821c7e5541af6a06f6b0bee896c60"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\final-revision-author-stopproof-usage-1796104283027564600.json",
+      "bytes": 87372,
+      "sha256": "4d72e32fccf694c04f6152cf05617bc65984eeed8ff503352e7f48ecaa552a91"
+    },
+    {
+      "path": "D:\\codex-work\\operations\\video-case-quality-20261130\\implementation-video-r1\\dsh-full-test\\film-completion-spec-closeout-1796104847219797000.json",
+      "bytes": 111418,
+      "sha256": "1dcb8b0bd247d696ca751a3dd90c9b36973c177644fb60cbf923d0ed6fff1972"
+    }
+  ],
+  "limitations": {
+    "final_reviewed_again": false,
+    "human_artistic_approval": false,
+    "audio_listened": false,
+    "continuous_playback_watched": false,
+    "all_learned_methods_applied": false,
+    "wiki_only_quality_improvement_proven": false,
+    "second_film_started": false,
+    "nine_oclock_condition_met": false,
+    "formal_film_auto_imported_to_wiki": false,
+    "large_media_private_raw_or_secret_committed": false
+  }
+}
