@@ -15,13 +15,14 @@ from agent_service.profiles.video_animation_film_module import (
 from agent_service.profiles.video_animation_film_module_contract import (
     INPUT_SCHEMA, CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA, STRUCTURED_RECORDING_CONTEXT_SCHEMA,
     CORE_FIELDS, DECISION_SCOPE, MAX_TOOL_EVIDENCE_BYTES,
-    require, validate_core_task, validate_input, validate_result, module_metadata, is_silent_task,
+    require, module_metadata, is_silent_task,
 )
 from agent_service.skill_tool_evidence import validate_tool_evidence
 from .animation_skill_production import validate_delivery
 from .hyperframes_film_project import module_identity
 from .motion import validate_alignment
 from .animation_runtime_capabilities import with_drawing_context_guidance
+from .mixed_rendering import module_contract, validate_core_task
 
 CREATIVE_SCHEMA = 'video.creative-film-module.v1'
 ADAPTER_REVISION = 'creative-hyperframes-composable-module-1'
@@ -51,11 +52,17 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
     if communication_objective is not None:
         value['scene']['communication_objective'] = deepcopy(communication_objective)
     if spatial_rendering is not None:
-        from agent_service.profiles.video_animation_film_module_spatial import validate_spatial_offer, spatial_instruction
-        offer = validate_spatial_offer(spatial_rendering)
+        from agent_service.mixed_rendering_contract import OFFER_SCHEMA, validate_rendering_offer
+        if spatial_rendering.get('schema') == OFFER_SCHEMA:
+            offer = validate_rendering_offer(spatial_rendering)
+            guidance = '\n'.join(offer['instructions'])
+        else:
+            from agent_service.profiles.video_animation_film_module_spatial import validate_spatial_offer, spatial_instruction
+            offer = validate_spatial_offer(spatial_rendering)
+            guidance = spatial_instruction(offer)
         value['constraints']['spatial_rendering'] = offer
         current = value['scene']['instruction']
-        value['scene']['instruction'] = current + ('\n\n' if current else '') + spatial_instruction(offer)
+        value['scene']['instruction'] = current + ('\n\n' if current else '') + guidance
     value = validate_core_task(value)
     if not is_silent_task(value):
         validate_alignment(value['scene']['alignment'], value['scene']['beats'])
@@ -68,11 +75,11 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
 def build_module_input(core_task, skill_delivery):
     core = validate_core_task(core_task)
     delivery = validate_delivery(skill_delivery)
-    return validate_module_input(dict(schema=INPUT_SCHEMA, **core, skill_catalog=delivery['catalog']))
+    return validate_module_input(dict(schema=module_contract(core).INPUT_SCHEMA, **core, skill_catalog=delivery['catalog']))
 
 
 def validate_module_input(document):
-    document = validate_input(document)
+    document = module_contract(document).validate_input(document)
     if not is_silent_task(document):
         validate_alignment(document['scene']['alignment'], document['scene']['beats'])
     return document
@@ -91,7 +98,7 @@ def collect_module_result(input_document, result, evidence, *, skill_delivery, f
             'creative_film_module_evidence_too_large', 413)
     reads = {event['receipt']['package_sha256'] for event in evidence['events']
              if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
-    output = validate_result(result, input_sha256, document,
+    output = module_contract(document).validate_result(result, input_sha256, document,
         read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'])
     # Application-side pure compiler validation catches drift in worker modules.
     module = output['module']
@@ -105,21 +112,27 @@ def collect_module_result(input_document, result, evidence, *, skill_delivery, f
         if transition is not None:
             require(incoming['boundary']['transition']['module_sha256'] == module_identity(transition),
                     'creative_film_module_boundary_mismatch', 409)
-    revision = frozen_profile.get('bundle_revision') if type(frozen_profile) is dict else BUNDLE_REVISION
-    require(revision in HISTORICAL_BUNDLES, 'creative_film_module_profile_unknown', 409)
-    instruction_revision, bundle_sha = HISTORICAL_BUNDLES[revision]
-    profile = dict(name=PROFILE, revision='1', instruction_revision=instruction_revision,
+    mixed = document['schema'] == 'video.animation-film-module-input.v2'
+    if mixed:
+        from agent_service.profiles import video_animation_film_module_mixed as role
+        role_profile, bundles, default_revision, prompt_builder = role.PROFILE, role.HISTORICAL_BUNDLES, role.BUNDLE_REVISION, role.build_prompt_for_bundle
+    else:
+        role_profile, bundles, default_revision, prompt_builder = PROFILE, HISTORICAL_BUNDLES, BUNDLE_REVISION, build_prompt_for_bundle
+    revision = frozen_profile.get('bundle_revision') if type(frozen_profile) is dict else default_revision
+    require(revision in bundles, 'creative_film_module_profile_unknown', 409)
+    instruction_revision, bundle_sha = bundles[revision]
+    profile = dict(name=role_profile, revision='1', instruction_revision=instruction_revision,
         bundle_revision=revision, bundle_manifest_sha256=bundle_sha,
-        prompt_sha256=hashlib.sha256(build_prompt_for_bundle(
+        prompt_sha256=hashlib.sha256(prompt_builder(
             {'input_sha256': input_sha256}, revision).encode('utf-8')).hexdigest())
     require(frozen_profile is None or frozen_profile == profile, 'creative_film_module_profile_changed', 409)
     require(not is_silent_task(document) or revision != 'animation-film-module-v1',
         'creative_film_module_silent_profile_not_admitted', 409)
     require(document['film_context']['schema'] != STRUCTURED_CONTEXT_SCHEMA
-        or revision in {'animation-film-module-v3', 'animation-film-module-v4'},
+        or mixed or revision in {'animation-film-module-v3', 'animation-film-module-v4'},
         'creative_film_module_structured_profile_not_admitted', 409)
     require(document['film_context']['schema'] != STRUCTURED_RECORDING_CONTEXT_SCHEMA
-        or revision == 'animation-film-module-v4',
+        or mixed or revision == 'animation-film-module-v4',
         'creative_film_module_structured_profile_not_admitted', 409)
     package = dict(schema=CREATIVE_SCHEMA, adapter_revision=ADAPTER_REVISION,
         input_document=document, input_sha256=input_sha256, profile=profile,

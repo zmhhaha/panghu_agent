@@ -110,7 +110,8 @@ class FilmProductionSettings:
             # Image digest and the frozen project asset inventory bind these
             # bytes without changing the legacy motion-runtime.v3 schema.
             if capabilities['schema'] in {'video.animation-runtime-capabilities.v2',
-                    'video.animation-runtime-capabilities.v3', 'video.animation-runtime-capabilities.v4'}:
+                    'video.animation-runtime-capabilities.v3', 'video.animation-runtime-capabilities.v4',
+                    'video.animation-runtime-capabilities.v5'}:
                 from .animejs_library import ASSETS as ANIME_ASSETS
                 expected_assets.update(ANIME_ASSETS)
             if capabilities.get('drawing_libraries'):
@@ -125,6 +126,12 @@ class FilmProductionSettings:
                 spatial_assets = read_spatial_assets()
                 expected_assets.update({name: hashlib.sha256(raw).hexdigest() for name, raw in spatial_assets.items()})
                 if any(assets.get('assets/' + name) != raw for name, raw in spatial_assets.items()):
+                    raise ValueError()
+            if capabilities.get('composition_libraries'):
+                from .film_composition_library import read_assets as composition_assets, validate_libraries as validate_composition
+                validate_composition(capabilities['composition_libraries'], capabilities['assets'])
+                expected_assets.update({name: hashlib.sha256(raw).hexdigest() for name, raw in composition_assets().items()})
+                if any(assets.get('assets/' + name) != raw for name, raw in composition_assets().items()):
                     raise ValueError()
             if any(checksum != expected_assets[key] for key, checksum in capabilities['assets'].items()):
                 raise ValueError()

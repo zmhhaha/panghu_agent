@@ -5,7 +5,7 @@ import json
 import pytest
 
 from agent_service.contracts import ServiceError,digest
-from agent_service.profiles.video_animation_film_module import HISTORICAL_BUNDLES
+from agent_service.profiles.video_animation_film_module import HISTORICAL_BUNDLES, PROFILE as HISTORICAL_PROFILE
 from video_workbench import film_source_runtime_admission as admission
 from video_workbench.film_creation_store import FilmCreationStore
 from test_film_source_runtime_admission import bridge,seal,target_store
@@ -15,6 +15,7 @@ from test_production_film_runs import env
 def old_policy(case):
     # Synthetic policy metadata only; this does not relabel real module files.
     policy=deepcopy(case.policy)
+    policy['source']['configuration']['profile']=HISTORICAL_PROFILE
     policy['source']['configuration']['bundle_manifest_sha256']=HISTORICAL_BUNDLES['animation-film-module-v3'][1]
     seal(policy['source']['configuration'])
     return seal(policy)
@@ -39,8 +40,21 @@ def test_historical_mount_loads_at_frozen_target_without_granting_current_reuse(
     assert authority['frozen_target_configuration_sha256']!=creation.configuration_sha256
     with pytest.raises(ServiceError,match='target_configuration_mismatch'):
         creation.source_runtime_policy()
-    # Neither another execution release nor another configuration field is
-    # accepted by the author-only loading edge.
+    # A separately frozen current streaming policy is not a regrant of the
+    # historical target. Its fields still pass their own strict validator.
+    current=deepcopy(creation.configuration)
+    current['capture_policy']=dict(schema='video.film-capture-policy.v1',
+        capture_mode='streaming-png-v2', capture_lifecycle='persistent-active-modules-v1',
+        short_timeout_seconds=3600, long_timeout_seconds=10800)
+    seal(current)
+    assert admission.validate_loaded_authority(policy,current,
+        execution_admission_sha256=bridge.target_kwargs['execution_admission_sha256'])['current_target_authorized'] is False
+    current['capture_policy']['short_timeout_seconds']=7200;seal(current)
+    with pytest.raises(ServiceError):
+        admission.validate_loaded_authority(policy,current,
+            execution_admission_sha256=bridge.target_kwargs['execution_admission_sha256'])
+    # Current author fields and its execution identity are independently
+    # checked; an inert historical mount cannot relax those requirements.
     for field,value in [('max_seconds',299),('profile_revision','changed')]:
         changed=deepcopy(creation.configuration);changed[field]=value;seal(changed)
         with pytest.raises(ServiceError):

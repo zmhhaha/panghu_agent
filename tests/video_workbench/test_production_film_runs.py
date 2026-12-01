@@ -60,12 +60,26 @@ class CreationFacade:
         return self.creation.cancel_render(owner, child_id)
 
 
+def current_plan_fixture(store, joint, project, *, engines=('html-svg',)):
+    """Synthetic current-plan fixture, never a production migration of old jobs."""
+    from video_workbench.mixed_rendering import default_choices
+    with store.transaction() as db:
+        current = store._project(db, OWNER, project['id'])
+        for scene in current['scenes']:
+            scene.setdefault('joint_plan', {})['rendering_choices'] = default_choices(list(engines))
+        store._save(db, current)
+        db.execute('UPDATE joint_plan_heads SET applied_binding_sha256=? WHERE project_id=?',
+            (joint._binding(current), project['id']))
+        return current
+
+
 @pytest.fixture
 def env(tmp_path):
     store = Store(tmp_path / 'business.db')
     joint = JointPlanStore(store)
     motion, production = CandidateMotion(store), CandidateProduction(store)
     project = seed(store, joint)
+    project = current_plan_fixture(store, joint, project)
     renderer = Path(__file__).resolve().parents[2] / 'video_workbench/motion_renderer'
     hosts = {name: (renderer / name).read_bytes() for name in HOST_NAMES}
     host_sha = {name: hashlib.sha256(raw).hexdigest() for name, raw in hosts.items()}
@@ -191,11 +205,15 @@ def finish_module(env, operation_id):
         path.write_bytes(item.content())
     (workspace / 'output.json').write_bytes(canonical_bytes(raw_result(document)))
     attempt = str(uuid4())
-    envelope = SimpleNamespace(profile=P.PROFILE, profile_revision='1', attempt_id=attempt,
+    if document.get('schema') == 'video.animation-film-module-input.v2':
+        from agent_service.profiles.video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
+        handler = VideoAnimationFilmModuleMixedProfile()
+    else:
+        handler = P.VideoAnimationFilmModuleProfile()
+    envelope = SimpleNamespace(profile=handler.name, profile_revision='1', attempt_id=attempt,
         task={'input_sha256': digest(document)}, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
     proof = StopEvidence(execution_id=attempt, all_writers_stopped=True,
         resource_ids=('synthetic-stopped-module-writer',))
-    handler = P.VideoAnimationFilmModuleProfile()
     evidence = handler.create_tool_observer(workspace, envelope.task).finish(attempt)
     artifacts = handler.collect_output_with_host_evidence(workspace, envelope, proof, evidence)
     result, tool_evidence = [json.loads(item.content()) for item in artifacts]
@@ -360,7 +378,15 @@ def test_unavailable_start_rejects_before_recordings_and_historical_replay_keeps
     assert not children(env, 'audio_operations')
     env.facade.ready = True
     historical = ProductionRunStore(env.store, env.joint, env.motion, env.production)
-    request = dict(expected_revision=env.project['revision'], joint_plan_version_id='adopted-plan-1')
+    # Create a truthful synthetic historical source before replaying it through
+    # the current facade; no production plan is silently migrated.
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        for scene in project['scenes']:
+            scene['joint_plan'].pop('rendering_choices')
+        env.store._save(db, project)
+    project = env.store.project(OWNER, env.project['id'])
+    request = dict(expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1')
     old = historical.start(OWNER, env.project['id'], request, 'historical-run-key')
     env.facade.ready = False
     replay = env.runs.start(OWNER, env.project['id'], request, 'historical-run-key')
@@ -392,7 +418,7 @@ def test_full_film_over_runtime_limit_is_rejected_after_measuring_original_recor
 
 
 def test_clearly_overlong_confirmed_plan_is_rejected_before_any_paid_child(env):
-    env.project = seed(env.store, env.joint, count=13)  # 13 planned scenes * 8s.
+    env.project = current_plan_fixture(env.store, env.joint, seed(env.store, env.joint, count=13))  # 13 planned scenes * 8s.
     with pytest.raises(ServiceError, match='production_run_film_plan_too_long'):
         begin(env)
     assert not children(env, 'audio_operations')

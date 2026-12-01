@@ -584,6 +584,12 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         {key: value for key, value in run.items() if key != 'operations'})
                     for candidate in run.get('candidates', []):
                         methods.update(candidate.get('method_versions', []))
+                        from .rendering_method_description import describe_rendering_method
+                        description = describe_rendering_method(candidate,
+                            goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
+                            evidence_scope='captured_effect_records_not_full_motion_or_human_acceptance')
+                        if description is not None:
+                            add('effect-rendering-method:' + candidate['id'], 'effect_rendering_method', description)
                     methods.update(run['frozen'].get('method_versions', []))
                     for operation in sorted(run['operations'], key=lambda row: row['id']):
                         identity = 'operation:' + operation['id']
@@ -1287,6 +1293,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             if set(data.get('constraints', {}).get('allowed_engines', [])) & {'canvas', 'three'}:
                 from .animation_runtime_capabilities import drawing_context_budget
                 data['constraints']['native_drawing_context_budget'] = drawing_context_budget()
+            from .rendering_method_description import rendering_method_guidance
+            data.setdefault('constraints', {})['rendering_method_guidance'] = rendering_method_guidance()
         allowed_engines = data.get('constraints', {}).get('allowed_engines', ['html-svg'])
         if previous_request is None and retry_source is None and 'canvas' in allowed_engines:
             provider=getattr(self.renderer,'scene_space_capabilities',None)

@@ -50,9 +50,10 @@ def upgraded_env(value):
 
 def spatial_request(value):
     request = module_request(value)
-    request['rendering_intent'] = intent('three')
-    request['rendering_quality'] = resolve_quality(request['rendering_intent'],
-        film_features(value.creation.runtime_capabilities, 'three'))
+    option = intent('three')
+    request['rendering_choices'] = dict(schema='video.rendering-choices.v1', preferred_engine='three', options=[option])
+    request['rendering_qualities'] = {'three': resolve_quality(option,
+        film_features(value.creation.runtime_capabilities, 'three'))}
     return request
 
 
@@ -62,6 +63,7 @@ def with_three_result(monkeypatch):
     def raw_result(document):
         raw = original(document)
         raw['module'].update(engine='three', assets=frozen_assets)
+        raw['rendering_selection'] = dict(primary_engine='three', techniques=[dict(engine='three', purpose='Synthetic custody geometry')], reason='The frozen option requires native perspective.')
         return raw
     monkeypatch.setattr(F, 'raw_result', raw_result)
 
@@ -175,7 +177,7 @@ def test_actual_frozen_module_input_has_complete_library_custody_and_only_real_t
     assert {'assets/' + name for name in S.ASSET_NAMES} <= set(core['assets'])
     assert 'APP-FROZEN-SPATIAL-LIBRARIES' in core['scene']['instruction']
     assert canonical_bytes(env.creation.runtime_capabilities['spatial_libraries']).decode() in core['scene']['instruction']
-    assert {'lighting', 'texture', 'atmosphere'} <= set(core['constraints']['spatial_rendering']['quality']['enabled_features'])
+    assert {'lighting', 'texture', 'atmosphere'} <= set(core['constraints']['spatial_rendering']['qualities']['three']['enabled_features'])
     assert env.catalog_calls == env.gateway.calls == []
 
 

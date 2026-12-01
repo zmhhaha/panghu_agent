@@ -13,10 +13,9 @@ from threading import Lock
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
-from agent_service.profiles.video_joint_plan import (
-    validate_joint_plan_input, validate_joint_plan_result,
+from .mixed_rendering import (
+    validate_joint_plan_input, validate_joint_plan_result, planning_method_task,
 )
-from agent_service.profiles.video_joint_plan_contract import planning_method_task
 from .audio_store import speech_options
 from .explanation_store import scene_visual_binding, visual_generation_description
 from agent_service.video_shot_objective import validate_communication_objective
@@ -176,6 +175,20 @@ class JointPlanStore:
 
     @staticmethod
     def _rendering_admission(version, capabilities):
+        if version['result'].get('schema_version') == 'video-joint-plan-result.v2' and capabilities is not None:
+            from .mixed_rendering import validate_rendering_choices
+            from agent_service.spatial_rendering_contract import resolve_quality
+            for scene in version['result']['scenes']:
+                choices = validate_rendering_choices(scene['rendering_choices'])
+                for option in choices['options']:
+                    matches = [row for row in capabilities['routes'] if row['route'] == 'hyperframes-film' and row['engine'] == option['engine']]
+                    if not matches:
+                        return dict(compatible=False, error='spatial_rendering_engine_unavailable', missing_features=[], compatible_engines=[])
+                    try:
+                        resolve_quality(option, matches[0]['features'])
+                    except ServiceError as error:
+                        return dict(compatible=False, error=error.code, missing_features=getattr(error, 'details', {}).get('missing_features', []), compatible_engines=[])
+            return dict(compatible=True, error=None, missing_features=[], compatible_engines=capabilities['available_engines'])
         intent = version['result'].get('rendering_intent')
         if intent is not None and capabilities is not None:
             resources = version.get('resource_plan')
@@ -253,7 +266,8 @@ class JointPlanStore:
             _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
         capabilities = self._rendering_capabilities(owner, project_id)
-        engines = list(self.allowed_engines if capabilities is None else capabilities['available_engines'])
+        engines = list(self.allowed_engines if capabilities is None else sorted({
+            row['engine'] for row in capabilities['routes'] if row['route'] == 'hyperframes-film'}))
         _require(bool(engines), 'spatial_rendering_route_unavailable', 503)
         if 'rendering_engine' in request:
             _require(request['rendering_engine'] in engines, 'spatial_rendering_engine_unavailable', 409)
@@ -263,7 +277,7 @@ class JointPlanStore:
             lines = [f"{row['engine']} ({row['route']}, {'/'.join(row['audio_modes'])}): {', '.join(row['features'])}"
                      for row in capabilities['routes'] if row['engine'] in engines]
             note = ('Admitted renderer choices. Use only listed features for each route. '
-                    'A scene-space choice requires fixed-view layered or geometric Canvas and no external resources.\n'
+                    'Choose separately per scene; each module can combine the admitted supporting drawing APIs.\n'
                     + '\n'.join(lines))
             joined = '\n\n'.join(filter(None, (instruction, note)))
             if len(joined) <= 2000:
@@ -299,13 +313,10 @@ class JointPlanStore:
                      .fetchone()[0] < MAX_PROJECT_OPERATIONS, 'joint_plan_operation_limit', 409)
             _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
-            document = dict(schema_version='video-joint-plan-input.v1', **self._content(project),
+            document = dict(schema_version='video-joint-plan-input.v2', **self._content(project),
                             brief=request['brief'], instruction=instruction,
                             preserve_script=request.get('preserve_script', False), method_delivery=None,
                             allowed_engines=engines, require_communication_objectives=True)
-            if self.rendering_foundation:
-                from agent_service.spatial_rendering_contract import foundation_guidance
-                document['rendering_foundation'] = foundation_guidance()
             document = validate_joint_plan_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
@@ -357,7 +368,9 @@ class JointPlanStore:
         return None
 
     def _resource_recovery_source(self, db, owner, project_id, operation_id, request):
-        from agent_service.profiles.video_resource_plan_contract import validate_input
+        from .mixed_rendering import resource_contract
+        def validate_input(document):
+            return resource_contract(document).validate_input(document)
         project = self.store._project(db, owner, project_id)
         source = self._op(db, operation_id, owner)
         _require(source['project_id'] == project_id, 'not_found', 404)
@@ -417,7 +430,7 @@ class JointPlanStore:
 
     def recover_resources(self, owner, project_id, operation_id, request, idem, source_job):
         """Append one recovery child/version; the failed source is never rewritten."""
-        from .resource_planning_coordinator import stopped
+        from .resource_planning_coordinator import stopped, stage_profile
         fingerprint = self._resource_recovery_fingerprint(project_id, operation_id, request, idem)
         with self.store.transaction() as db:
             replay = self._resource_recovery_replay(db, owner, project_id, operation_id, fingerprint, idem)
@@ -426,7 +439,7 @@ class JointPlanStore:
             source, version, stage = self._resource_recovery_source(db, owner, project_id, operation_id, request)
             _require(type(source_job) is dict and source_job.get('job_id') == stage['job_id']
                 and source_job.get('state') in {'completed', 'failed', 'needs_input', 'timed_out', 'quarantined'}
-                and stopped(source_job), 'joint_plan_resource_recovery_stop_unproven', 409)
+                and stopped(source_job, stage_profile(source['resource_planning'])), 'joint_plan_resource_recovery_stop_unproven', 409)
             observed = {key: deepcopy(source_job[key]) for key in ('job_id', 'state', 'pins', 'attempt', 'stop_proof', 'stop_proven')}
             now = time.time()
             lineage = dict(schema='video.joint-plan-resource-recovery.v1', source_operation_id=operation_id,
@@ -449,7 +462,7 @@ class JointPlanStore:
             new_op['resource_planning'] = new_stage
             new_version = deepcopy(version)
             new_version.update(id=new_op['version_id'], operation_id=new_op['id'], created_at=now, resource_recovery=lineage,
-                resource_planning=dict(status='pending', profile='video.resource-plan.v1', origin='agent_resource_planner',
+                resource_planning=dict(status='pending', profile=stage_profile(new_stage), origin='agent_resource_planner',
                     operation_id=new_stage['operation_id']))
             self._capacity(db, project_id, extra_bytes=_size(new_op) + _size(new_version), active_delta=1,
                 reserve_bytes=new_op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
@@ -613,7 +626,8 @@ class JointPlanStore:
                     op['resource_planning'] = dict(operation_id=str(uuid4()), status='pending', document=None,
                         input_ref=None, job_id=None, submit_attempted=False, stop_proven=True,
                         cancel_attempts=0, next_cancel_at=0, error=None)
-                    version['resource_planning'] = dict(status='pending', profile='video.resource-plan.v1',
+                    version['resource_planning'] = dict(status='pending', profile=('video.resource-plan.v2'
+                        if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video.resource-plan.v1'),
                         origin='agent_resource_planner', operation_id=op['resource_planning']['operation_id'])
                 self._capacity(db, project['id'], extra_bytes=_size(version) + _size(op) - old_size,
                     active_delta=0 if resource_planning else -1,
@@ -720,6 +734,8 @@ class JointPlanStore:
                             'expression', 'visual_steps', 'delivery_note', 'source_quotes')},
                         visual_style=result['visual_style'], continuity=result['continuity'],
                         visual_binding_sha256=scene_visual_binding(scene))
+                    if 'rendering_choices' in proposed:
+                        scene['joint_plan']['rendering_choices'] = deepcopy(proposed['rendering_choices'])
                     if 'communication_objective' in proposed:
                         scene['joint_plan']['communication_objective'] = deepcopy(proposed['communication_objective'])
                     visual_generation_description(scene, enforce_limit=True)

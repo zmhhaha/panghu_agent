@@ -9,16 +9,30 @@ import time
 
 from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_resource_plan import PROFILE
-from agent_service.profiles.video_resource_plan_contract import INPUT_SCHEMA, validate_input, validate_result, require
+from agent_service.profiles.video_resource_plan_contract import require
+from .mixed_rendering import resource_contract
 from .joint_plan_store import ACTIVE, TERMINAL, OUTPUT_RESERVE_BYTES, _json, _size
 from .agent import _uuid, _sha, _finite_number
 
 
-def stopped(job):
+def validate_input(document):
+    return resource_contract(document).validate_input(document)
+
+
+def validate_result(result, checksum, document):
+    return resource_contract(document).validate_result(result, checksum, document)
+
+
+def stage_profile(stage):
+    return ('video.resource-plan.v2' if (stage.get('document') or {}).get('schema_version')
+        == 'video-resource-plan-input.v2' else PROFILE)
+
+
+def stopped(job, profile=PROFILE):
     attempt, proof, pins = (job.get(key) for key in ('attempt', 'stop_proof', 'pins'))
     return (job.get('stop_proven') is True and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
         and type(attempt.get('fence')) is int and attempt['fence'] >= 1
-        and type(pins) is dict and pins.get('profile') == PROFILE and pins.get('profile_revision') == '1'
+        and type(pins) is dict and pins.get('profile') == profile and pins.get('profile_revision') == '1'
         and type(proof) is dict and proof.get('stop_proven') is True
         and proof.get('attempt_id') == attempt['attempt_id'] and type(proof.get('fence')) is int
         and proof['fence'] == attempt['fence']
@@ -66,7 +80,7 @@ class ResourcePlanningCoordinator:
             annotation = {key: deepcopy(stage[key]) for key in (
                 'operation_id', 'status', 'input_sha256', 'joint_input_sha256', 'joint_result_sha256',
                 'producer_catalog_sha256', 'result_sha256', 'job_id', 'stop_proven', 'error') if key in stage}
-            annotation.update(profile=PROFILE, origin='agent_resource_planner')
+            annotation.update(profile=stage_profile(stage), origin='agent_resource_planner')
             if result is not None:
                 require(terminal == 'completed' and not op['cancel_requested'], 'resource_planning_late_result', 409)
                 result = validate_result(result, stage['input_sha256'], stage['document'])
@@ -89,7 +103,8 @@ class ResourcePlanningCoordinator:
             return op
         version = self.store.version(op['owner'], op['version_id'])
         producers = self.producer_catalog(op['owner'])
-        document = dict(schema_version=INPUT_SCHEMA, joint_input=op['document'], joint_input_sha256=op['input_sha256'],
+        document = dict(schema_version=('video-resource-plan-input.v2'
+            if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video-resource-plan-input.v1'), joint_input=op['document'], joint_input_sha256=op['input_sha256'],
             joint_result=version['result'], joint_result_sha256=digest(version['result']),
             producer_catalog=producers, producer_catalog_sha256=digest(producers))
         document = validate_input(document)
@@ -155,7 +170,7 @@ class ResourcePlanningCoordinator:
         stage = op['resource_planning']
         stopping = op['cancel_requested'] or time.time() >= op['deadline_at']
         if job['state'] == 'completed':
-            if not stopped(job):
+            if not stopped(job, stage_profile(stage)):
                 return self._update(operation_id, dict(error='resource_planning_stop_unproven'))
             if stopping:
                 return self._update(operation_id, dict(stop_proven=True, error=None),
@@ -169,7 +184,7 @@ class ResourcePlanningCoordinator:
                 return self._update(operation_id, dict(stop_proven=True, error=error.code), terminal='failed')
             return self._update(operation_id, dict(stop_proven=True, error=None), terminal='completed', result=result)
         if job['state'] in {'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
-            if not stopped(job):
+            if not stopped(job, stage_profile(stage)):
                 return self._update(operation_id, dict(error='resource_planning_stop_unproven'))
             terminal = 'cancelled' if op['cancel_requested'] else 'timed_out' if stopping else 'failed'
             return self._update(operation_id, dict(stop_proven=True, error='resource_planning_agent_' + job['state']), terminal=terminal)

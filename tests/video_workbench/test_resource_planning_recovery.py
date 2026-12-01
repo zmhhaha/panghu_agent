@@ -32,7 +32,8 @@ class ResourcePeer:
         self.submissions+=1;self.document=deepcopy(document);self.deadline_at=deadline_at
         assert input_ref['sha256']==digest(document)
         attempt_id=str(uuid4());job_id=str(uuid4());state='failed' if self.submissions==1 else 'running' if self.new_running else 'completed'
-        job=dict(job_id=job_id,state=state,pins=dict(profile='video.resource-plan.v1',profile_revision='1'),
+        job=dict(job_id=job_id,state=state,pins=dict(profile='video.resource-plan.v2'
+            if document['schema_version']=='video-resource-plan-input.v2' else 'video.resource-plan.v1',profile_revision='1'),
             attempt=dict(attempt_id=attempt_id,fence=self.submissions),stop_proven=state!='running',
             stop_proof=dict(stop_proven=state!='running',attempt_id=attempt_id,fence=self.submissions,
                 request_sha256='a'*64,result_sha256='b'*64,resource_ids=['synthetic-resource-'+job_id],observed_at=time.time()))

@@ -104,9 +104,14 @@ def raw_result(document, *, transform=False, decisions=None):
         if transform:
             incoming['transition'] = dict(module=raw_module(document, transition=True, entry_x=1, exit_x=2),
                                           start_frame=21, end_frame=27)
-    return dict(schema=C.RESULT_SCHEMA, input_sha256=digest(document), module=module,
+    result = dict(schema=C.RESULT_SCHEMA, input_sha256=digest(document), module=module,
         strategy=dict(description='Author an original lifecycle module.', tradeoffs='Nonvisual custody fixture.'),
         incoming_boundary=incoming, skill_decisions=[] if decisions is None else decisions)
+    if document.get('schema') == 'video.animation-film-module-input.v2':
+        result['schema'] = 'video.animation-film-module-result.v2'
+        result['rendering_selection'] = dict(primary_engine=module['engine'],
+            techniques=[dict(engine=module['engine'], purpose='Synthetic custody fixture')], reason='Fixture uses native DOM.')
+    return result
 
 
 def stage(tmp_path, *, index=0, predecessor=None, count=0):

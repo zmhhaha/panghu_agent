@@ -43,6 +43,14 @@ def joint_result(document):
             duration_seconds=8, pronunciation={}, key_points=['Waiting precedes execution'],
             expression='Track one object through changing relationships.', visual_steps=['Arrive', 'Wait', 'Execute'],
             delivery_note='', source_quotes=[document['project']['script']])], method_decision=None, warnings=[])
+    if document['schema_version'] == 'video-joint-plan-input.v2':
+        from video_workbench.mixed_rendering import default_choices, validate_joint_plan_result as validate_current
+        value['schema_version'] = 'video-joint-plan-result.v2'
+        for scene in value['scenes']:
+            scene['rendering_choices'] = default_choices(document['allowed_engines'])
+            scene['communication_objective'] = dict(understanding='Understand the waiting process.',
+                narration_excerpt=scene['narration'], visual_relation='One request reaches the queue before execution.')
+        return validate_current(value, digest(document), document)
     return validate_joint_plan_result(value, digest(document), document)
 
 
@@ -62,7 +70,7 @@ def planning_result(document, *, with_node=True):
         dependencies=[], objective='Make the change in waiting state visibly understandable.',
         required_capabilities=['manim'], key_effects=['persistent-subject'], local_timing=dict(fps=24, frame_count=24),
         placement=dict(segment_id='queue', start_frame=12))] if with_node else []
-    return dict(schema_version=RESULT_SCHEMA, input_sha256=digest(document),
+    return dict(schema_version='video-resource-plan-result.v2' if document['schema_version'] == 'video-resource-plan-input.v2' else RESULT_SCHEMA, input_sha256=digest(document),
         resource_plan=dict(nodes=nodes, budget=dict(max_attempts=1, max_attempts_per_node=1)),
         reason='The small geometric transformation supports the original visual objective.' if with_node
             else 'Runtime drawing suffices for this expression.', warnings=[])
@@ -103,7 +111,7 @@ class ResourceGateway:
         attempt_id = getattr(self, 'attempt_id', None) or str(uuid4())
         self.attempt_id = attempt_id
         return dict(job_id=self.job_id, state='cancelled' if cancelled else 'running' if self.running else 'completed',
-            pins=dict(profile=PROFILE, profile_revision='1'), attempt=dict(attempt_id=attempt_id, fence=1),
+            pins=dict(profile='video.resource-plan.v2' if self.document['schema_version'] == 'video-resource-plan-input.v2' else PROFILE, profile_revision='1'), attempt=dict(attempt_id=attempt_id, fence=1),
             stop_proven=self.proof and (not self.running or cancelled),
             stop_proof=dict(stop_proven=self.proof, attempt_id=attempt_id, fence=1,
                 request_sha256='a' * 64, result_sha256='b' * 64, resource_ids=['synthetic-planner'], observed_at=1000))

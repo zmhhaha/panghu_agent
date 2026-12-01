@@ -78,9 +78,9 @@ function schedule(manifest){
 // verifiedManifest and its external digest must come from the independent
 // package verifier. This function validates scheduling shape, not byte custody.
 export function createHyperFramesFilmHost({verifiedManifest,manifestSha256,
- trustedLoadModule,createRoot,removeRoot,reuseActiveModules=false}={}){
+ trustedLoadModule,createRoot,removeRoot,reorderRoots=()=>{},reuseActiveModules=false}={}){
  check(sha(manifestSha256)&&typeof trustedLoadModule==='function'&&typeof createRoot==='function'
-  &&typeof removeRoot==='function','hyperframes_film_host_input_invalid');
+  &&typeof removeRoot==='function'&&typeof reorderRoots==='function','hyperframes_film_host_input_invalid');
  const manifest=freeze(copy(verifiedManifest)),modules=schedule(manifest);
  let status='idle',busy=false,completedFrame=null,entries=[],completedSeeks=0;
  const snapshot=()=>({protocol:PROTOCOL,status,completed_frame:completedFrame,completed_seeks:completedSeeks,
@@ -155,6 +155,9 @@ export function createHyperFramesFilmHost({verifiedManifest,manifestSha256,
     await exports.mount(entry.root,context);
    }
    entries=planned.map(({module})=>entries.find(entry=>entry.module.module_id===module.module_id));
+   // A retained incoming scene may precede a newly re-entered outgoing scene
+   // in the factory's real root tree. Restore compositing order before drawing.
+   await reorderRoots(entries.map(entry=>entry.root));
    // Mount all participants before rendering so both sides and their authored
    // transition share one completed global-frame operation.
    for(let index=0;index<planned.length;index++)await entries[index].exports.renderAt(planned[index].context);

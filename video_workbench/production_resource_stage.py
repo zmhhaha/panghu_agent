@@ -33,12 +33,20 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
     """Add recording dependencies unless the run explicitly requests silence."""
     require(value is None or type(value) is dict and set(value) <= {'nodes', 'budget'},
         'production_resource_plan_invalid')
+    explicit = value is not None
     value = {} if value is None else deepcopy(value)
     require(type(audio_mode) is str and audio_mode in {'narration', 'silent'})
     silent = audio_mode == 'silent'
     nodes = value.get('nodes', [])
     require(type(nodes) is list and len(nodes) <= 32)
     if silent and not nodes:
+        if explicit:
+            budget = value.get('budget')
+            require(set(value) == {'nodes', 'budget'} and type(budget) is dict
+                and set(budget) == {'max_attempts', 'max_attempts_per_node'}
+                and all(type(count) is int and 1 <= count <= 32 for count in budget.values())
+                and budget['max_attempts_per_node'] <= budget['max_attempts'],
+                'production_resource_plan_invalid')
         return None
     scenes = {scene['id']: scene for scene in frozen['scenes']}
     reserved = {audio_node_id(scene_id) for scene_id in scenes}

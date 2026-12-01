@@ -3,6 +3,17 @@ from .base import ProfileImplementation, ProfileLimits
 
 
 def implementation(name, revision='1'):
+    if name in {'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'}:
+        if revision != '1':
+            raise ValueError('No reviewed profile implementation')
+        if name == 'video.joint-plan.v3':
+            from .video_joint_plan_mixed import VideoJointPlanMixedProfile
+            return VideoJointPlanMixedProfile()
+        if name == 'video.animation-film-module.v2':
+            from .video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
+            return VideoAnimationFilmModuleMixedProfile()
+        from .video_resource_plan_mixed import VideoResourcePlanMixedProfile
+        return VideoResourcePlanMixedProfile()
     if name == 'video.picture-learning-review.v2':
         if revision != '1':
             raise ValueError('No reviewed profile implementation')

@@ -3,34 +3,48 @@ from copy import deepcopy
 import pytest
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.mixed_rendering_contract import CHOICES_SCHEMA
 from agent_service.spatial_rendering_contract import foundation_guidance
-from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result
+from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
+from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result as validate_historical_result
 from test_joint_plan_api import env, start, adopt, proposal
 from test_spatial_rendering_route import intent
 
 
-def test_planning_offer_is_frozen_and_required_intent_survives_adoption(env):
+def choices(*engines, required_features=None):
+    return dict(schema=CHOICES_SCHEMA, preferred_engine=engines[0], options=[
+        intent(engine=engine, space_mode='planar', camera_mode='static',
+            required_features=required_features or ['scale', 'coverage'], optional_features=[])
+        for engine in engines])
+
+
+def test_each_scene_choices_are_frozen_and_survive_adoption(env):
     client,app,gateway,project=env
     app.state.joint_plan_store.rendering_foundation=True
+    app.state.joint_plan_store.allowed_engines=['html-svg', 'canvas']
     original=gateway.collect
     def collect(job_id,input_sha256,document):
         result=original(job_id,input_sha256,document)
-        assert document['rendering_foundation']==foundation_guidance()
-        result['rendering_intent']=intent(engine='html-svg',space_mode='planar',
-            required_features=['scale','coverage'],optional_features=[])
+        assert document['schema_version']=='video-joint-plan-input.v2'
+        assert 'rendering_foundation' not in document
+        result['scenes'][0]['rendering_choices']=choices('html-svg', 'canvas')
+        result['scenes'][1]['rendering_choices']=choices('canvas')
         return result
     gateway.collect=collect
     assert start(client,project,preserve_script=True).status_code==202
     app.state.joint_plan_workflow.tick()
     state=app.state.joint_plan_store.project('local-developer',project['id'])
     candidate=state['versions'][0]
-    assert candidate['result']['rendering_intent']['space_mode']=='planar'
+    assert 'rendering_intent' not in candidate['result']
+    expected=[scene['rendering_choices'] for scene in candidate['result']['scenes']]
     adopted=adopt(client,app,project,candidate)
     assert adopted.status_code==200
-    assert adopted.json()['joint_plan']['rendering_intent']==candidate['result']['rendering_intent']
+    assert 'rendering_intent' not in adopted.json()['joint_plan']
+    assert [scene['joint_plan']['rendering_choices'] for scene in adopted.json()['scenes']]==expected
+    assert expected[0]['preferred_engine']=='html-svg' and expected[1]['preferred_engine']=='canvas'
 
 
-def test_new_offer_rejects_missing_intent_while_legacy_result_remains_valid(env):
+def test_new_plan_requires_scene_choices_while_frozen_historical_contract_remains_valid(env):
     client,app,gateway,project=env
     assert start(client,project,preserve_script=True).status_code==202
     op=app.state.joint_plan_store.project('local-developer',project['id'])['operation']
@@ -38,29 +52,37 @@ def test_new_offer_rejects_missing_intent_while_legacy_result_remains_valid(env)
         saved=app.state.joint_plan_store._op(db,op['id'])
     document=saved['document'];result=proposal(document,digest(document))
     assert validate_joint_plan_result(result,digest(document),document)
-    fresh=deepcopy(document);fresh['rendering_foundation']=foundation_guidance()
-    result['input_sha256']=digest(fresh)
+    missing=deepcopy(result);missing['scenes'][0].pop('rendering_choices')
     with pytest.raises(ServiceError):
-        validate_joint_plan_result(result,digest(fresh),fresh)
+        validate_joint_plan_result(missing,digest(document),document)
+    legacy=deepcopy(document);legacy['schema_version']='video-joint-plan-input.v1'
+    legacy['rendering_foundation']=foundation_guidance()
+    historical=deepcopy(result);historical.update(schema_version='video-joint-plan-result.v1',
+        input_sha256=digest(legacy), rendering_intent=choices('html-svg')['options'][0])
+    for scene in historical['scenes']:
+        scene.pop('rendering_choices')
+    assert validate_historical_result(historical,digest(legacy),legacy)
+    with pytest.raises(ServiceError):
+        validate_joint_plan_result(historical,digest(document),document)
 
 
-def test_incompatible_rendering_intent_blocks_adoption_and_guides_regeneration(env):
+def test_incompatible_scene_choice_blocks_adoption_and_allows_regeneration(env):
     client, app, gateway, project = env
     plans = app.state.joint_plan_store
     plans.rendering_foundation = True
     plans.rendering_capabilities = lambda owner, project_id: dict(available_engines=['canvas', 'html-svg'],
         routes=[dict(engine='html-svg', route='hyperframes-film', features=['coverage', 'scale'],
                      audio_modes=['narration', 'silent']),
-                dict(engine='canvas', route='scene-space', features=['coverage', 'form', 'scale'],
-                     audio_modes=['silent'])])
+                dict(engine='canvas', route='hyperframes-film', features=['coverage', 'form', 'scale'],
+                     audio_modes=['narration', 'silent'])])
     submitted = []
 
     def collect(job_id, input_sha256, document):
         submitted.append(document)
         result = proposal(document, input_sha256)
         engine = 'html-svg' if 'html-svg' in document['allowed_engines'] else 'canvas'
-        result['rendering_intent'] = intent(engine=engine, space_mode='geometric',
-            required_features=['form'], optional_features=[])
+        for scene in result['scenes']:
+            scene['rendering_choices'] = choices(engine, required_features=['form'])
         return result
 
     gateway.collect = collect
@@ -70,13 +92,13 @@ def test_incompatible_rendering_intent_blocks_adoption_and_guides_regeneration(e
     state = client.get(route).json()
     assert state['rendering_capabilities']['available_engines'] == ['canvas', 'html-svg']
     assert state['instruction'] == ''
-    assert 'canvas (scene-space, silent): coverage, form, scale' in submitted[0]['instruction']
+    assert 'canvas (hyperframes-film, narration/silent): coverage, form, scale' in submitted[0]['instruction']
     assert submitted[0]['allowed_engines'] == ['canvas', 'html-svg']
     candidate, = state['versions']
     assert not candidate['stale'] and not candidate['adoptable']
-    assert candidate['rendering_admission'] == dict(compatible=False, audio_modes=[],
+    assert candidate['rendering_admission'] == dict(compatible=False,
         error='spatial_rendering_required_features_unavailable', missing_features=['form'],
-        compatible_engines=['canvas'])
+        compatible_engines=[])
     before = app.state.store.project('local-developer', project['id'])
     rejected = adopt(client, app, project, candidate)
     assert rejected.status_code == 409
@@ -91,7 +113,8 @@ def test_incompatible_rendering_intent_blocks_adoption_and_guides_regeneration(e
     app.state.joint_plan_workflow.tick()
     assert submitted[1]['allowed_engines'] == ['canvas']
     compatible = client.get(route).json()['versions'][-1]
-    assert compatible['adoptable'] and compatible['rendering_admission']['audio_modes'] == ['silent']
+    assert compatible['adoptable'] and compatible['rendering_admission']['compatible']
+    assert all(scene['rendering_choices']['preferred_engine']=='canvas' for scene in compatible['result']['scenes'])
     assert adopt(client, app, project, compatible).status_code == 200
 
 
@@ -114,8 +137,8 @@ def test_rendering_capability_reads_reuse_snapshot_while_mutations_check_live(en
 
     def collect(job_id, input_sha256, document):
         result = original(job_id, input_sha256, document)
-        result['rendering_intent'] = intent(engine='html-svg', space_mode='planar',
-            required_features=['coverage'], optional_features=[])
+        for scene in result['scenes']:
+            scene['rendering_choices'] = choices('html-svg', required_features=['coverage'])
         return result
 
     gateway.collect = collect

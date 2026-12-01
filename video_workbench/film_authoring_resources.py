@@ -7,7 +7,7 @@ asset references through that role's unchanged input fields.
 from copy import deepcopy
 
 from agent_service.contracts import canonical_bytes, digest
-from agent_service.profiles.video_animation_film_module_contract import validate_core_task
+from .mixed_rendering import validate_core_task
 from .manim_generated_assets import decode_generated_assets, merge_generated_assets
 from .manim_method_coordinator import authoring_request
 from .manim_method_resources import method_resource

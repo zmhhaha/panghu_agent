@@ -15,8 +15,8 @@ from video_workbench.hyperframes_film_snapshot import decode_film_execution_snap
 from fastapi.testclient import TestClient
 from video_workbench.app import create_app
 from video_workbench.film_creation_workflow import FilmCreationWorkflow
-from agent_service.profiles.video_animation_film_module import PROFILE
-from test_production_film_runs import env, finish_module, children, OWNER
+from agent_service.profiles.video_animation_film_module_mixed import PROFILE
+from test_production_film_runs import env, finish_module, children, OWNER, current_plan_fixture
 from test_production_runs import seed
 
 
@@ -119,6 +119,8 @@ def failed_whole_film(env, *, count=None):
                 (OWNER, project['id'], 'adopted-plan-1', env.joint._binding(project)))
             env.store._save(db, project)
         env.project = env.store.project(OWNER, env.project['id'])
+        env.project = current_plan_fixture(env.store, env.joint, env.project,
+            engines=env.creation.runtime_capabilities['allowed_engines'])
     real_film_facade(env)
     run = start(env, 'original-whole-film-render-failure')
     env.runs.tick()

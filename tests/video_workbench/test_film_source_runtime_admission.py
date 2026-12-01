@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.profiles.video_animation_film_module import PROFILE
+from agent_service.profiles.video_animation_film_module_mixed import PROFILE
 from video_workbench import film_source_runtime_admission as admission
 from video_workbench.app import create_app
 from video_workbench.film_creation_store import FilmCreationStore
@@ -55,6 +55,10 @@ def bridge(env, monkeypatch):
         result = raw_result(document)
         result['module']['engine'] = 'canvas'
         result['module']['assets'] = sorted(env.creation.assets)
+        if 'rendering_selection' in result:
+            result['rendering_selection'] = dict(primary_engine='canvas',
+                techniques=[dict(engine='canvas', purpose='Synthetic source custody fixture.')],
+                reason='The fixture freezes the Canvas authoring identity; it makes no pixel claim.')
         return result
 
     monkeypatch.setattr(fixtures, 'raw_result', fixture_result)

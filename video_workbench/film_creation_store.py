@@ -12,7 +12,8 @@ import time
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.profiles.video_animation_film_module import PROFILE, BUNDLE_MANIFEST_SHA256
+from agent_service.mixed_rendering_contract import choice_engines
+from agent_service.profiles.video_animation_film_module_mixed import PROFILE, BUNDLE_MANIFEST_SHA256
 from agent_service.profiles.video_animation_film_module_contract import (
     CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, FILM_CLOCK_SCHEMA, validate_author_film,
 )
@@ -618,19 +619,17 @@ class FilmCreationStore:
 
     @staticmethod
     def _spatial_offer(request, capabilities, *, frozen=False):
-        """Resolve only the admitted film backend's authorable feature boundary."""
-        require(('rendering_intent' in request) == ('rendering_quality' in request),
+        """Resolve every current per-shot choice against the admitted film host."""
+        from .mixed_rendering import rendering_offer, default_choices
+        require('rendering_qualities' not in request or 'rendering_choices' in request,
             'film_creation_rendering_requirements_incomplete')
-        if 'rendering_intent' not in request:
-            return None
-        from agent_service.spatial_rendering_contract import validate_rendering_intent, resolve_quality
-        from agent_service.profiles.video_animation_film_module_spatial import make_spatial_offer
-        from .spatial_rendering_route import film_features
-        intent = validate_rendering_intent(request['rendering_intent'])
-        require(intent['engine'] in capabilities['allowed_engines'], 'film_creation_rendering_engine_not_admitted', 409)
-        quality = resolve_quality(intent, film_features(capabilities, intent['engine'], frozen=frozen))
-        require(request['rendering_quality'] == quality, 'film_creation_rendering_quality_changed', 409)
-        return make_spatial_offer(intent, quality)
+        require('rendering_intent' not in request and 'rendering_quality' not in request,
+            'production_rendering_choices_required', 409)
+        offer = rendering_offer(request.get('rendering_choices', default_choices(capabilities['allowed_engines'])),
+            capabilities, frozen=frozen)
+        require('rendering_qualities' not in request or request['rendering_qualities'] == offer['qualities'],
+            'film_creation_rendering_quality_changed', 409)
+        return offer
 
     def _check_spatial_binding(self, op):
         """Persisted new inputs retain their exact offer through retries/recovery."""
@@ -638,12 +637,31 @@ class FilmCreationStore:
         actual = core['constraints'].get('spatial_rendering')
         if not ('spatial_rendering' in op or 'rendering_intent' in op['request'] or actual is not None):
             return None
+        from agent_service.mixed_rendering_contract import OFFER_SCHEMA, validate_rendering_offer, choice_engines
+        if actual is not None and actual.get('schema') == OFFER_SCHEMA:
+            expected = validate_rendering_offer(op.get('spatial_rendering'))
+            require(op['request_sha256'] == digest(op['request']) and actual == expected
+                and core['constraints']['allowed_engines'] == choice_engines(expected['choices']),
+                'film_creation_rendering_requirements_changed', 409)
+            requested = self._spatial_offer(dict(op['request'], rendering_choices=expected['choices'])
+                if op.get('base_module_reference') and not any(key in op['request'] for key in ('rendering_choices', 'rendering_intent'))
+                else op['request'], op['configuration']['runtime_capabilities'], frozen=True)
+            require(requested == expected, 'film_creation_rendering_requirements_changed', 409)
+            return expected
         from agent_service.profiles.video_animation_film_module_spatial import validate_spatial_offer
         expected = validate_spatial_offer(op.get('spatial_rendering'))
         require(op['request_sha256'] == digest(op['request']) and actual == expected
             and core['constraints']['allowed_engines'] == [expected['intent']['engine']],
             'film_creation_rendering_requirements_changed', 409)
-        requested = self._spatial_offer(op['request'], op['configuration']['runtime_capabilities'], frozen=True)
+        requested = None
+        if 'rendering_intent' in op['request']:
+            from agent_service.profiles.video_animation_film_module_spatial import make_spatial_offer
+            from agent_service.spatial_rendering_contract import resolve_quality
+            from .spatial_rendering_route import film_features
+            intent = op['request']['rendering_intent']
+            quality = resolve_quality(intent, film_features(op['configuration']['runtime_capabilities'], intent['engine'], frozen=True))
+            require(op['request']['rendering_quality'] == quality, 'film_creation_rendering_quality_changed', 409)
+            requested = make_spatial_offer(intent, quality)
         require(requested is None or requested == expected, 'film_creation_rendering_requirements_changed', 409)
         return expected
 
@@ -651,7 +669,7 @@ class FilmCreationStore:
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
-             'rendering_intent', 'rendering_quality'})
+             'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities'})
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
         if 'base_module_version_id' in request:
@@ -661,6 +679,8 @@ class FilmCreationStore:
             if replay := self._replay(db, owner, idem, 'module', fingerprint):
                 return replay
             self._configured(request)
+            require('rendering_intent' not in request and 'rendering_quality' not in request,
+                'production_rendering_choices_required', 409)
             spatial_offer = self._spatial_offer(request, self.runtime_capabilities)
             project, film = self._film(db, owner, project_id, request)
             library_binding = deepcopy(request.get('library_binding', project.get('joint_plan', {}).get('library_binding')))
@@ -699,8 +719,19 @@ class FilmCreationStore:
                 base_package = self._version(db, owner, request['base_module_version_id'])[1]
                 inherited_offer = base_package['input_document']['constraints'].get('spatial_rendering')
                 if inherited_offer is not None:
+                    from agent_service.mixed_rendering_contract import OFFER_SCHEMA, validate_rendering_offer
                     from agent_service.profiles.video_animation_film_module_spatial import validate_spatial_offer
-                    inherited_offer = validate_spatial_offer(inherited_offer)
+                    if inherited_offer.get('schema') == OFFER_SCHEMA:
+                        inherited_offer = validate_rendering_offer(inherited_offer)
+                    else:
+                        from agent_service.mixed_rendering_contract import CHOICES_SCHEMA, make_rendering_offer
+                        historical_offer = validate_spatial_offer(inherited_offer)
+                        inherited_intent = historical_offer['intent']
+                        inherited_offer = make_rendering_offer(dict(schema=CHOICES_SCHEMA,
+                            preferred_engine=inherited_intent['engine'], options=[inherited_intent]),
+                            {inherited_intent['engine']: historical_offer['quality']})
+                    if not any(key in request for key in ('rendering_choices', 'rendering_intent')):
+                        spatial_offer = inherited_offer
                     require(spatial_offer is None or spatial_offer == inherited_offer,
                         'film_creation_base_rendering_requirements_changed', 409)
                     spatial_offer = inherited_offer
@@ -733,7 +764,7 @@ class FilmCreationStore:
                     current_scene_index=index, predecessor=predecessor), instruction=instruction,
                 module_id=target['module_id'], namespace=target['namespace'], transition_target=target['transition_target'],
                 runtime_identity=caps['runtime_identity'],
-                allowed_engines=[spatial_offer['intent']['engine']] if spatial_offer else caps['allowed_engines'],
+                allowed_engines=choice_engines(spatial_offer['choices']),
                 assets={name: hashlib.sha256(raw).hexdigest() for name, raw in
                     self._assets_for_operations(db, owner, resource_dependencies).items()}, style=film['style'],
                 base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective)
@@ -742,7 +773,7 @@ class FilmCreationStore:
             from .spatial_three_library import attach_spatial_libraries
             core = attach_spatial_libraries(core, caps)
             from .formal_drawing_libraries import attach_drawing_libraries
-            if spatial_offer is None or spatial_offer['intent']['engine'] == 'canvas':
+            if 'canvas' in core['constraints']['allowed_engines']:
                 core = attach_drawing_libraries(core, caps)
             from .film_authoring_resources import attach_film_resource, merge_film_resources
             merge_film_resources(self.assets, [*self._resource_records(db, owner, resource_dependencies), *prepared])
@@ -750,6 +781,8 @@ class FilmCreationStore:
                 core = attach_film_resource(core, resource['descriptor'], resource['assets'],
                     placement=resource['reference']['placement'],
                     resource_version_id=resource['reference']['resource_version_id'])
+            from .film_composition_library import attach_composition_library
+            core = attach_composition_library(core, caps)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package)
@@ -980,7 +1013,10 @@ class FilmCreationStore:
         op = self.operation('module', operation_id)
         spatial_offer = self._check_spatial_binding(op)
         package = collect_module_result(op['document'], **delivered)
-        if spatial_offer is not None:
+        if spatial_offer is not None and 'choices' in spatial_offer:
+            from agent_service.mixed_rendering_contract import validate_rendering_selection
+            validate_rendering_selection(package['result']['rendering_selection'], spatial_offer, package['result']['module'])
+        elif spatial_offer is not None:
             require(package['engine'] == spatial_offer['intent']['engine']
                 and package['result']['module']['engine'] == spatial_offer['intent']['engine'],
                 'film_creation_rendering_engine_mismatch', 409)

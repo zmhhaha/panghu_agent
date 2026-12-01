@@ -27,8 +27,11 @@ def core(document):
 
 def native_evidence(child, job, artifacts):
     from .film_creation_workflow import stopped_module_job
-    from agent_service.profiles.video_animation_film_module import HISTORICAL_BUNDLES
-    require(type(job) is dict and stopped_module_job(job)
+    from agent_service.profiles import video_animation_film_module as historical_role
+    from agent_service.profiles import video_animation_film_module_mixed as mixed_role
+    role = mixed_role if child['document'].get('schema') == 'video.animation-film-module-input.v2' else historical_role
+    HISTORICAL_BUNDLES = role.HISTORICAL_BUNDLES
+    require(type(job) is dict and stopped_module_job(job, role.PROFILE)
         and job.get('job_id') == child.get('job_id')
         and job.get('business_ref') == 'video-film-module:' + child['id']
         and job.get('state') == 'failed' and job.get('error_code') == 'worker_output_invalid'

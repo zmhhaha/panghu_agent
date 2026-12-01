@@ -13,9 +13,11 @@ from agent_service.contracts import canonical_bytes, digest
 from agent_service.profiles.video_animation_film_module_contract import (
     INPUT_MAX_BYTES, CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA,
     STRUCTURED_RECORDING_CONTEXT_SCHEMA,
-    module_metadata, require, validate_core_task,
+    module_metadata, require,
 )
 
+
+from .mixed_rendering import validate_core_task
 
 SCHEMA = 'video.film-predecessor-appearance-reference.v1'
 BEGIN = 'APP-FROZEN-PREDECESSOR-APPEARANCE\n'

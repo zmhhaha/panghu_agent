@@ -112,6 +112,19 @@ test('a persistent module render failure releases its already mounted realm',asy
  assert.equal(f.host.getState().status,'failed');
 });
 
+test('trusted root ordering completes before drawing and a failed reorder releases every participant',async()=>{
+ const gate=deferred(),events=[];
+ const f=fixture({overrides:{reuseActiveModules:true,
+  async reorderRoots(roots){events.push(['order',roots.length]);await gate.promise;},
+  trustedLoadModule(module){return {mount(){},renderAt(){events.push(['draw',module.module_id]);},dispose(){}};}}});
+ const running=f.host.renderFrame(32);await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(events,[['order',3]]);gate.resolve();await running;
+ assert.deepEqual(events.slice(1),[['draw','two'],['draw','three'],['draw','bridge']]);await f.host.dispose();
+ const broken=fixture({overrides:{reorderRoots(){throw Error('root_order_failed');}}});
+ await assert.rejects(broken.host.renderFrame(32),/root_order_failed/);
+ assert.equal(broken.host.getState().live_roots,0);assert.equal(broken.host.getState().completed_frame,null);
+});
+
 test('overlap participants share global frame with unmodified local enter/exit time',async()=>{
  const f=fixture();
  for(const [frame,phases,locals] of [[30,['active','entering','active'],[14,-2,0]],

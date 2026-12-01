@@ -1404,6 +1404,12 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                         dict(candidate, project_id=run['project_id'], experiment_id=run['id'],
                              verification_scope='static_only', motion_verified=False, audio_verified=False,
                              model_opinion_is_developer_acceptance=False))
+                    from .rendering_method_description import describe_rendering_method
+                    description = describe_rendering_method(candidate,
+                        goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
+                        evidence_scope='static_only')
+                    if description is not None:
+                        add('picture-rendering-method:' + candidate['id'], 'picture_rendering_method', description)
             for row in db.execute('SELECT document FROM picture_operations WHERE owner=? ORDER BY id', (owner,)):
                 op = json.loads(row['document'])
                 identity = 'picture-operation:' + op['id']

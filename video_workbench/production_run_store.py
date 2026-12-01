@@ -783,8 +783,17 @@ class ProductionRunStore:
         with self.store.transaction() as db:
             rendering_project = self.store._project(db,owner,project_id)
             rendering_intent = deepcopy(rendering_project.get('joint_plan',{}).get('rendering_intent'))
+            scene_choices = {scene['id']: deepcopy((scene.get('joint_plan') or {}).get('rendering_choices'))
+                for scene in rendering_project['scenes']}
+            has_scene_choices = bool(scene_choices) and all(scene_choices.values())
+        require(not any(scene_choices.values()) or has_scene_choices, 'production_rendering_choices_required', 409)
+        if self.film_creation is not None or self.scene_space_adapter is not None:
+            require(has_scene_choices, 'production_rendering_choices_required', 409)
         rendering_route = None
-        if rendering_intent is not None:
+        if has_scene_choices:
+            require(self.film_creation is not None, 'spatial_rendering_route_unavailable', 503)
+            use_scene_space = False
+        elif rendering_intent is not None:
             from .spatial_rendering_route import preferred_route
             use_scene_space = preferred_route(rendering_intent) == 'scene-space'
             if use_scene_space:
@@ -877,7 +886,11 @@ class ProductionRunStore:
             'production_run_resources_require_film', 503)
         require('resource_plan' not in request or self.film_creation is not None,
             'production_run_resources_require_film', 503)
-        if rendering_intent is not None:
+        if has_scene_choices:
+            from .mixed_rendering import admit_scene_choices
+            rendering_route = admit_scene_choices(rendering_project, configuration,
+                self.film_creation.configuration['runtime_capabilities'])
+        elif rendering_intent is not None:
             from .spatial_rendering_route import admit_route
             admission = deepcopy(configuration)
             if not use_scene_space:
@@ -896,6 +909,8 @@ class ProductionRunStore:
                 return self.public(run, current=current and self._matches(run, project, db))
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
+            require({scene['id']: (scene.get('joint_plan') or {}).get('rendering_choices') for scene in project['scenes']} == scene_choices,
+                'spatial_rendering_choices_changed', 409)
             require(project.get('joint_plan',{}).get('rendering_intent') == rendering_intent,
                 'spatial_rendering_intent_changed',409)
             head = self.joint._head(db, owner, project_id)
@@ -2185,7 +2200,12 @@ class ProductionRunStore:
                 'shape what the viewer should understand and what the frame must show.'
                 if 'communication_objective' in run['film']['scenes'][index] else ''),
             configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
-        if 'rendering_route' in run:
+        if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
+            route = run['rendering_route']['scenes'][index]
+            require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)
+            result['rendering_choices'] = deepcopy(route['choices'])
+            result['rendering_qualities'] = deepcopy(route['qualities'])
+        elif 'rendering_route' in run:
             result['rendering_intent']=deepcopy(run['rendering_route']['intent'])
             result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
         if 'library_binding' in run:

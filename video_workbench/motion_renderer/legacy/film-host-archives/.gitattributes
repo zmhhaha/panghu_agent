@@ -1,0 +1,2 @@
+*.mjs -text
+manifest.json -text

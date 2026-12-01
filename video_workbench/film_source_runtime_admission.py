@@ -170,6 +170,37 @@ def validate_loaded_authority(policy, configuration, *, execution_admission_sha2
     policy=validate_policy(policy)
     require(type(configuration) is dict and configuration.get('sha256')
         ==digest({k:v for k,v in configuration.items() if k!='sha256'}))
+    from agent_service.profiles import video_animation_film_module_mixed as mixed
+    if configuration.get('profile') == mixed.PROFILE:
+        # This is an inert historical authority beside a separately admitted
+        # current author/runtime. Verify both identities independently; never
+        # replace old executable hashes or migrate its execution permission.
+        require(configuration.get('profile_revision') == '1'
+            and configuration.get('bundle_manifest_sha256') == mixed.BUNDLE_MANIFEST_SHA256,
+            'film_source_runtime_target_configuration_mismatch')
+        from .film_source_runtime_admission_recorded import author_configuration
+        current = deepcopy(configuration)
+        if 'capture_policy' in current:
+            from .hyperframes_film_limits import validate_ordinary_capture_policy
+            validate_ordinary_capture_policy(current.pop('capture_policy'))
+            current['sha256'] = digest({k:v for k,v in current.items() if k!='sha256'})
+        current = author_configuration(current)
+        require(current['runtime_capabilities']['runtime_identity']['admission_id']
+            == 'hyperframes-film-execution-v1@' + execution_admission_sha256,
+            'film_source_runtime_target_configuration_mismatch')
+        frozen = deepcopy(policy['source']['configuration'])
+        for key in ('image', 'runtime_fingerprint', 'trusted_host_sha256', 'runtime_capabilities'):
+            frozen[key] = deepcopy(policy['target'][key])
+        if 'resource_authoring' in frozen:
+            frozen['resource_authoring'] = deepcopy(policy['target']['resource_authoring'])
+        frozen['source_runtime_admission'] = policy
+        frozen['sha256'] = digest({k:v for k,v in frozen.items() if k!='sha256'})
+        validate_target_configuration(policy, frozen,
+            execution_admission_sha256=policy['target']['execution_admission_sha256'])
+        authorized = exact(configuration, frozen)
+        return dict(schema='video.film-loaded-source-authority.v1', policy_sha256=policy['sha256'],
+            current_target_authorized=authorized, current_configuration_sha256=configuration['sha256'],
+            frozen_target_configuration_sha256=frozen['sha256'])
     original_bundle=policy['source']['configuration']['bundle_manifest_sha256']
     historical={value[1] for key,value in HISTORICAL_BUNDLES.items() if key!=BUNDLE_REVISION}
     frozen=deepcopy(configuration)

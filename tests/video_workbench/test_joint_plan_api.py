@@ -48,6 +48,11 @@ def proposal(document, checksum):
             source_quotes=[text]) for i, text in enumerate(halves)],
         method_decision=(dict(delivery_sha256=document['method_delivery']['sha256'], decisions=[])
                          if document['method_delivery'] is not None else None), warnings=[])
+    if document.get('schema_version') == 'video-joint-plan-input.v2':
+        from video_workbench.mixed_rendering import default_choices
+        result['schema_version'] = 'video-joint-plan-result.v2'
+        for scene in result['scenes']:
+            scene['rendering_choices'] = default_choices(document['allowed_engines'])
     if document.get('require_communication_objectives'):
         for i, scene in enumerate(result['scenes']):
             scene['communication_objective'] = dict(understanding=f'理解步骤 {i + 1}',

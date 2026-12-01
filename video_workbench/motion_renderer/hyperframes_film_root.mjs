@@ -15,6 +15,9 @@ document.body.setAttribute('data-width',String(config.width));document.body.setA
 window.__HF_EXPORT_RENDER_SEEK_CONFIG={mode:'preview-phase',diagnostics:false,step:1/120,
  offsetFraction:.5,fps:24,fpsSource:'render-options',owner:'runtime'};
 const instances=new Map();let serial=0;
+const rootOrder=new Map([...manifest.scenes.map(row=>row.module_id),
+ ...manifest.boundaries.flatMap(row=>row.transition?[row.transition.module_id]:[])]
+ .map((id,index)=>[id,index]));
 function timeout(operation,label,milliseconds=15000){
  let timer;return Promise.race([operation,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label)),milliseconds);})])
   .finally(()=>clearTimeout(timer));
@@ -49,6 +52,7 @@ const host=createHyperFramesFilmHost({verifiedManifest:manifest,manifestSha256:c
  createRoot(module){
   const instance=instances.get(module.module_id),iframe=document.createElement('iframe');
   instance.iframe=iframe;iframe.setAttribute('sandbox','allow-scripts');
+  iframe.setAttribute('data-film-module-id',module.module_id);
   iframe.style.cssText=`position:absolute;inset:0;width:${config.width}px;height:${config.height}px;border:0;background:transparent`;
   const token=crypto.randomUUID();
   instance.ready=timeout(new Promise((resolve,reject)=>{
@@ -64,7 +68,24 @@ const host=createHyperFramesFilmHost({verifiedManifest:manifest,manifestSha256:c
    instance.removeReady=()=>window.removeEventListener('message',onReady);window.addEventListener('message',onReady);
   }),'film_realm_ready_timeout').finally(()=>instance.removeReady());
   instance.ready.catch(()=>{});
-  iframe.src='/realms/'+module.namespace+'/index.html#'+token;container.append(iframe);return iframe;
+  iframe.src='/realms/'+module.namespace+'/index.html#'+token;
+  // Insert the new, unconnected document in its canonical position. This keeps
+  // retained realms mounted and avoids moving already connected SVG/WebGL
+  // documents just because an earlier scene re-enters on a reverse seek.
+  const rank=rootOrder.get(module.module_id);
+  const before=[...container.children].find(child=>rootOrder.get(child.getAttribute('data-film-module-id'))>rank);
+  container.insertBefore(iframe,before??null);return iframe;
+ },
+ reorderRoots(roots){
+  for(let index=0;index<roots.length;index++){
+   const root=roots[index],before=container.children[index]??null;
+   if(root===before)continue;
+   // append/insertBefore disconnects an iframe and can reload its document,
+   // losing the live realm and channel. Chromium's state-preserving move keeps
+   // the mounted instance while changing the actual DOM compositing order.
+   if(typeof container.moveBefore!=='function')throw Error('film_root_state_preserving_move_unavailable');
+   container.moveBefore(root,before);
+  }
  },
  removeRoot(root,module){
   const instance=instances.get(module.module_id);instance?.removeReady?.();instance?.port?.close();
@@ -83,7 +104,9 @@ Object.defineProperty(window,'__trustedFilmBrowser',{configurable:false,writable
  async seekFrame(frame,{fresh=false}={}){
   if(fresh)await host.resetInstances();
   const result=await clock.seekFrame(frame);
-  return {...result,...(config.capture_lifecycle?{fresh_reconstruction:fresh}:{}),realms:[...instances.values()].map(instance=>({module_id:instance.module.module_id,
+  return {...result,...(config.capture_lifecycle?{fresh_reconstruction:fresh}:{}),
+   root_module_order:[...container.children].map(root=>root.getAttribute('data-film-module-id')),
+   realms:[...instances.values()].map(instance=>({module_id:instance.module.module_id,
    module_sha256:instance.module.module_sha256,instance_id:instance.id,sandbox:instance.iframe.getAttribute('sandbox'),
    realm_origin:instance.effectiveOrigin,context:instance.context,observation:instance.observation})),execution_scope:'technical_realm_lifecycle_not_formal_film_delivery'};
  },async close(){await clock.close();return {remaining_iframes:container.querySelectorAll('iframe').length,...host.getState()};}

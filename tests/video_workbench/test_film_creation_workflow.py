@@ -32,7 +32,7 @@ OWNER = 'film-owner'
 
 
 class StoppedGateway:
-    profile = P.PROFILE
+    profile = 'video.animation-film-module.v2'
 
     def __init__(self, creation, adapter, root):
         self.creation, self.skill_adapter, self.root = creation, adapter, root
@@ -73,7 +73,7 @@ class StoppedGateway:
         identity = next(key for key, value in self.jobs.items() if value == job_id)
         attempt = str(uuid4())
         return dict(job_id=job_id, state=self.state, stop_proven=self.proven,
-            pins=dict(profile=P.PROFILE, profile_revision='1'),
+            pins=dict(profile='video.animation-film-module.v2' if self.documents[identity].get('schema') == 'video.animation-film-module-input.v2' else P.PROFILE, profile_revision='1'),
             attempt=dict(attempt_id=attempt, fence=1),
             stop_proof=dict(stop_proven=self.proven, attempt_id=attempt, fence=1,
                 request_sha256='a' * 64, result_sha256='b' * 64,
@@ -89,7 +89,11 @@ class StoppedGateway:
             target = workspace / 'inputs' / item.name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(item.content())
-        handler = P.VideoAnimationFilmModuleProfile()
+        if document.get('schema') == 'video.animation-film-module-input.v2':
+            from agent_service.profiles.video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
+            handler = VideoAnimationFilmModuleMixedProfile()
+        else:
+            handler = P.VideoAnimationFilmModuleProfile()
         observer = handler.create_tool_observer(workspace, {'input_sha256': checksum})
         raw = raw_result(document)
         for key in delivery['packages']:
@@ -100,7 +104,7 @@ class StoppedGateway:
                     source_file=raw['module']['entry'], source_anchor='node.id="subject"')]))
         (workspace / 'output.json').write_bytes(canonical_bytes(raw))
         attempt = str(uuid4())
-        envelope = SimpleNamespace(profile=P.PROFILE, profile_revision='1', attempt_id=attempt,
+        envelope = SimpleNamespace(profile=handler.name, profile_revision='1', attempt_id=attempt,
             task={'input_sha256': checksum}, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
         artifacts = handler.collect_output_with_host_evidence(workspace, envelope,
             StopEvidence(execution_id=attempt, all_writers_stopped=True, resource_ids=('fixture-stopped-agent',)),

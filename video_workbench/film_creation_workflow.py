@@ -12,7 +12,8 @@ import threading
 import time
 
 from agent_service.contracts import ServiceError
-from agent_service.profiles.video_animation_film_module import PROFILE
+from agent_service.profiles.video_animation_film_module import PROFILE as HISTORICAL_PROFILE
+from agent_service.profiles.video_animation_film_module_mixed import PROFILE
 from .agent import _uuid
 from .film_creation_store import ACTIVE, PENDING_SCHEMA
 from .hyperframes_film_limits import MAX_SECONDS
@@ -22,7 +23,7 @@ _SHA = re.compile(r'[0-9a-f]{64}\Z')
 CANCEL_DELAYS = (2, 5, 15, 30)
 
 
-def stopped_module_job(job):
+def stopped_module_job(job, profile=HISTORICAL_PROFILE):
     """A terminal state alone is not evidence that all original writers stopped."""
     attempt, proof, pins = (job.get(name) for name in ('attempt', 'stop_proof', 'pins'))
     if not (job.get('stop_proven') is True and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
@@ -30,7 +31,7 @@ def stopped_module_job(job):
             and type(proof) is dict and proof.get('stop_proven') is True
             and proof.get('attempt_id') == attempt['attempt_id']
             and type(proof.get('fence')) is int and proof['fence'] == attempt['fence']
-            and type(pins) is dict and pins.get('profile') == PROFILE and pins.get('profile_revision') == '1'
+            and type(pins) is dict and pins.get('profile') == profile and pins.get('profile_revision') == '1'
             and all(type(proof.get(name)) is str and _SHA.fullmatch(proof[name])
                 for name in ('request_sha256', 'result_sha256'))
             and type(proof.get('resource_ids')) is list and 1 <= len(proof['resource_ids']) <= 64
@@ -358,7 +359,8 @@ class FilmCreationWorkflow:
         op = self.creation.operation('module', op['id'])
         state = job['state']
         if state in {'completed', 'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
-            if not stopped_module_job(job):
+            expected_profile = PROFILE if op['document'].get('schema') == 'video.animation-film-module-input.v2' else HISTORICAL_PROFILE
+            if not stopped_module_job(job, expected_profile):
                 self.creation.update_operation('module', op['id'], status='cancelling', error='film_module_stop_unproven')
                 return
             self.creation.update_operation('module', op['id'], stop_proven=True)

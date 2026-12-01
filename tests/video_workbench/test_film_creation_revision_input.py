@@ -69,11 +69,12 @@ def test_exact_previous_module_files_and_states_reach_same_frozen_author_without
     assert revised['status'] == 'completed' and revised['version_id'] != base['version_id']
     delivered = env.gateway.documents[op['id']]
     assert delivered['base_module'] == package['result']['module']
-    assert delivered['scene']['instruction'] == request['instruction']
+    assert delivered['scene']['instruction'].startswith(request['instruction'] + '\n\n')
+    assert 'preferred_engine is not mandatory' in delivered['scene']['instruction']
     assert delivered['scene']['audio_sha256'] == package['input_document']['scene']['audio_sha256']
     assert delivered['constraints']['runtime_identity'] == package['input_document']['constraints']['runtime_identity']
     assert canonical_bytes(env.workflow.module_package(OWNER, base['version_id'])) == original_bytes
-    assert env.gateway.profile == P.PROFILE
+    assert env.gateway.profile == 'video.animation-film-module.v2'
     assert P.VideoAnimationFilmModuleProfile().required_tools == ('read_inputs', 'skill_search', 'skill_read', 'write')
 
 
@@ -110,7 +111,7 @@ def test_real_http_client_upload_preserves_complete_base_without_new_tools_or_jo
     op = revise(env, revision_request(env, base))
     prepared = env.creation.prepare_module(op['id'], env.adapter)
     peer = Peer()
-    peer.profile['profile'] = P.PROFILE
+    peer.profile['profile'] = 'video.animation-film-module.v2'
     with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as client:
         gateway = FilmModuleAgentGateway(client, env.adapter)
         receipt = gateway.upload(prepared['document'])

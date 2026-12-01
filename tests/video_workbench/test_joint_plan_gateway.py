@@ -11,7 +11,8 @@ from agent_service.artifacts import frozen_manifest
 from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes
 from agent_service.profiles.video_joint_plan_contract import FACT_REVIEW_WARNING
-from video_workbench.joint_plan_gateway import JointPlanAgentGateway, PROFILE
+from video_workbench.joint_plan_gateway import HistoricalJointPlanAgentGateway as JointPlanAgentGateway
+PROFILE = 'video.joint-plan.v1'
 
 
 JOB, ATTEMPT, INPUT, ARTIFACT = [str(UUID(int=i)) for i in (80, 81, 82, 83)]

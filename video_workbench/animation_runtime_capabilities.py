@@ -45,7 +45,8 @@ def validate_runtime_capabilities(value):
     from .animejs_library import ASSETS as ANIME_ASSETS, validate_libraries
     from .ink_landscape_library import ASSETS as INK_ASSETS
     from .spatial_three_library import ASSET_NAMES as SPATIAL_ASSETS
-    v4 = type(value) is dict and value.get('schema') == 'video.animation-runtime-capabilities.v4'
+    v5 = type(value) is dict and value.get('schema') == 'video.animation-runtime-capabilities.v5'
+    v4 = v5 or type(value) is dict and value.get('schema') == 'video.animation-runtime-capabilities.v4'
     v3 = type(value) is dict and value.get('schema') == 'video.animation-runtime-capabilities.v3'
     v2 = type(value) is dict and value.get('schema') == 'video.animation-runtime-capabilities.v2'
     fields = {'schema', 'allowed_engines', 'assets', 'runtime_identity'}
@@ -55,9 +56,11 @@ def validate_runtime_capabilities(value):
         fields.add('drawing_libraries')
     if v4:
         fields.add('spatial_libraries')
+    if v5:
+        fields.add('composition_libraries')
     valid = type(value) is dict and set(value) == fields and type(value['schema']) is str and value['schema'] in {
         SCHEMA, 'video.animation-runtime-capabilities.v2', 'video.animation-runtime-capabilities.v3',
-        'video.animation-runtime-capabilities.v4'}
+        'video.animation-runtime-capabilities.v4', 'video.animation-runtime-capabilities.v5'}
     if not valid:
         raise ServiceError('animation_runtime_capabilities_invalid', 422)
     engines, assets = value['allowed_engines'], value['assets']
@@ -65,6 +68,7 @@ def validate_runtime_capabilities(value):
             and all(type(engine) is str and engine in ENGINES for engine in engines)
             and len(engines) == len(set(engines))
             and type(assets) is dict and set(assets) <= (
+                ASSETS | set(ANIME_ASSETS) | set(INK_ASSETS) | SPATIAL_ASSETS | {'film_composition.mjs'} if v5 else
                 ASSETS | set(ANIME_ASSETS) | set(INK_ASSETS) | SPATIAL_ASSETS if v4 else
                 ASSETS | set(ANIME_ASSETS) | set(INK_ASSETS) if v3 else
                 ASSETS | set(ANIME_ASSETS) if v2 else ASSETS)
@@ -88,9 +92,12 @@ def validate_runtime_capabilities(value):
             raise ServiceError('film_drawing_library_not_admitted', 422)
     if 'three' in engines and assets.get('three.module.min.js') != THREE_ASSET_SHA256:
         raise ServiceError('animation_runtime_three_asset_not_admitted', 422)
-    if v4:
+    if v4 and (not v5 or value['spatial_libraries'] or set(assets) & SPATIAL_ASSETS):
         from .spatial_three_library import validate_libraries as validate_spatial_libraries
         validate_spatial_libraries(value['spatial_libraries'], assets, frozen=True)
         if 'three' not in engines:
             raise ServiceError('film_spatial_library_not_admitted', 422)
+    if v5:
+        from .film_composition_library import validate_libraries as validate_composition_libraries
+        validate_composition_libraries(value['composition_libraries'], assets, frozen=True)
     return deepcopy(value)

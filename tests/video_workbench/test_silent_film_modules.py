@@ -68,7 +68,8 @@ def test_formal_silent_children_have_no_recording_inputs_and_render_one_real_fro
             document['film_context']['current_scene_index'] == 0)
         assert document['scene']['narration'] == ''
         assert document['scene']['alignment'] is document['scene']['beats'] is document['scene']['audio_sha256'] is None
-        assert package['profile']['bundle_revision'] == profile.BUNDLE_REVISION
+        from agent_service.profiles.video_animation_film_module_mixed import BUNDLE_REVISION as current_bundle
+        assert package['profile']['bundle_revision'] == current_bundle
         assert validate_module_input(document) == document
     op = env.workflow.start_render(OWNER, env.project['id'], render_request(env, modules), 'explicit-silent-render')
     env.workflow.tick()

@@ -90,7 +90,7 @@ def compact_module_runtime_guidance(capabilities):
 
 def attach_drawing_libraries(core, capabilities):
     """Supply API custody and module lifecycle, never an artistic composition."""
-    from agent_service.profiles.video_animation_film_module_contract import validate_core_task
+    from .mixed_rendering import validate_core_task
     core = validate_core_task(core)
     libraries = capabilities.get('drawing_libraries')
     if not libraries:
@@ -101,7 +101,8 @@ def attach_drawing_libraries(core, capabilities):
         raise ServiceError('film_drawing_library_assets_missing', 409)
     guidance = (
         'Optional fixed Canvas 2D drawing library: ink-landscape. Its exact descriptor is below. '
-        'Use the declared Canvas engine and import * as ink from "/project/assets/ink-landscape.mjs"; '
+        'This library reference requires the Canvas primary backend; if a different primary is selected, '
+        'use an independently implemented method or an actually admitted adapter. Import * as ink from "/project/assets/ink-landscape.mjs"; '
         'as an ES module. Declare both assets/ink-landscape.mjs and '
         'assets/ink-landscape.LICENSE.txt in each module that uses it. Do not fetch or inline replacements. '
         'This is a composable film module, not a learning page: export mount(root,context), '

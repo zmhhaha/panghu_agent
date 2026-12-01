@@ -28,8 +28,8 @@ EMPTY = dict(nodes=[], budget=dict(max_attempts=1, max_attempts_per_node=1))
 class JointPeer(Gateway):
     def collect(self, job_id, input_sha256, document):
         result = proposal(document, input_sha256)
-        if 'rendering_foundation' in document:
-            result['rendering_intent'] = intent(required_features=['scale', 'coverage'], optional_features=[])
+        assert document['schema_version']=='video-joint-plan-input.v2'
+        assert 'rendering_foundation' not in document and 'rendering_intent' not in result
         return result
 
 
@@ -147,7 +147,7 @@ def unchanged(http, project, candidate, raw):
     assert source['requirements_sha256'] == digest(current['joint_plan']['resource_plan'])
 
 
-def test_valid_empty_planner_graph_uses_scene_with_and_without_spatial_intent_and_replays(http):
+def test_valid_empty_planner_graph_uses_current_film_choices_and_replays(http):
     for foundation in (True, False):
         project, candidate, raw = adopted(http, foundation=foundation)
         assert project['joint_plan']['resource_plan'] == EMPTY
@@ -155,8 +155,10 @@ def test_valid_empty_planner_graph_uses_scene_with_and_without_spatial_intent_an
         response, body, key = start(http, project, candidate)
         assert response.status_code == 202, response.text
         run = response.json()
-        assert run['renderer_mode'] == 'scene-space'
-        assert len(http.scene.calls) == scene_calls + 1 and len(http.film.calls) == film_calls
+        assert run['renderer_mode'] == 'hyperframes-film'
+        assert run['rendering_route']['schema']=='video.per-shot-rendering-route.v1'
+        assert run['rendering_route']['scenes'][0]['choices']==project['scenes'][0]['joint_plan']['rendering_choices']
+        assert len(http.scene.calls) == scene_calls and len(http.film.calls) == film_calls + 1
         with http.app.state.store.transaction() as db:
             journal = json.loads(db.execute('SELECT document FROM production_runs WHERE id=?', (run['id'],)).fetchone()[0])
         assert journal['frozen']['joint_plan']['resource_plan'] == EMPTY
@@ -166,11 +168,11 @@ def test_valid_empty_planner_graph_uses_scene_with_and_without_spatial_intent_an
         replay = http.client.post(f'/api/projects/{project["id"]}/production-runs', json=body,
             headers={'Idempotency-Key': key})
         assert replay.status_code == 202 and replay.json()['id'] == run['id']
-        assert len(http.scene.calls) == scene_calls + 1
+        assert len(http.scene.calls) == scene_calls and len(http.film.calls) == film_calls + 1
         http.scene.enabled = True
 
 
-def test_incompatible_intent_does_not_submit_resource_planning(http, monkeypatch):
+def test_incompatible_scene_choice_does_not_submit_resource_planning(http, monkeypatch):
     workflow = http.app.state.joint_plan_workflow
     monkeypatch.setattr(http.app.state.joint_plan_store, 'rendering_foundation', True)
     monkeypatch.setattr(http.film, 'configuration',
@@ -179,8 +181,9 @@ def test_incompatible_intent_does_not_submit_resource_planning(http, monkeypatch
 
     def collect(job_id, input_sha256, document):
         result = original(job_id, input_sha256, document)
-        result['rendering_intent'] = intent(engine='html-svg', space_mode='geometric',
-            required_features=['form'], optional_features=[])
+        for scene in result['scenes']:
+            scene['rendering_choices']=dict(schema='video.rendering-choices.v1',preferred_engine='html-svg',
+                options=[intent(engine='html-svg',space_mode='geometric',required_features=['form'],optional_features=[])])
         return result
 
     monkeypatch.setattr(workflow.gateway, 'collect', collect)
@@ -233,7 +236,9 @@ def test_malformed_empty_graphs_cannot_bypass_resource_validation_or_admit_work(
         response, _, _ = start(http, project, candidate)
         assert response.status_code == 422, response.text
         assert response.json()['detail']['code'] == 'production_resource_plan_invalid'
-        assert len(http.scene.calls) == scene_calls and len(http.film.calls) == film_calls
+        # Fresh formal work checks its film host before normalizing resources.
+        # This readiness read must not create a production run or child job.
+        assert len(http.scene.calls) == scene_calls and len(http.film.calls) == film_calls + 1
         with http.app.state.store.transaction() as db:
             assert db.execute('SELECT COUNT(*) FROM production_runs WHERE project_id=?', (project['id'],)).fetchone()[0] == 0
             assert db.execute('SELECT document FROM joint_plan_versions WHERE id=?', (candidate['id'],)).fetchone()[0] == raw

@@ -545,6 +545,12 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
                         project_id=run['project_id'], experiment_id=run['id'],
                         verification_scope='sampled_frames_only', continuous_motion_verified=False,
                         audio_verified=False, model_opinion_is_developer_acceptance=False))
+                    from .rendering_method_description import describe_rendering_method
+                    description = describe_rendering_method(candidate,
+                        goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
+                        evidence_scope='sampled_frames_only')
+                    if description is not None:
+                        add('video-rendering-method:' + candidate['id'], 'video_learning_rendering_method', description)
             for row in db.execute('SELECT document FROM video_operations WHERE owner=? ORDER BY id', (owner,)):
                 op = json.loads(row['document'])
                 identity = 'video-operation:' + op['id']

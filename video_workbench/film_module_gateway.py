@@ -12,7 +12,7 @@ from .creative_film_module_contract import validate_module_input
 from .skill_production_gateway import SkillProductionAgentGateway
 
 
-class FilmModuleAgentGateway(SkillProductionAgentGateway):
+class HistoricalFilmModuleAgentGateway(SkillProductionAgentGateway):
     profile = PROFILE
     input_name, input_role, result_name = INPUT_NAME, INPUT_ROLE, RESULT_NAME
     business_prefix = 'video-film-module:'
@@ -21,3 +21,27 @@ class FilmModuleAgentGateway(SkillProductionAgentGateway):
     validate_input = staticmethod(validate_module_input)
     validate_result = staticmethod(validate_result)
     profile_implementation = VideoAnimationFilmModuleProfile
+
+
+class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
+    from agent_service.profiles.video_animation_film_module_mixed import (
+        PROFILE as profile, VideoAnimationFilmModuleMixedProfile as profile_implementation)
+    from agent_service.profiles.video_animation_film_module_mixed_contract import validate_result as _result_validator
+    validate_result = staticmethod(_result_validator)
+
+    def _historical(self, document):
+        return (HistoricalFilmModuleAgentGateway(self.client, self.skill_adapter, self.profile_revision)
+            if document.get('schema') == 'video.animation-film-module-input.v1' else None)
+
+    def upload(self, document):
+        gateway = self._historical(document)
+        return gateway.upload(document) if gateway else super().upload(document)
+
+    def prepare_submission(self, operation_id, document, deadline_at, input_ref=None):
+        gateway = self._historical(document)
+        return (gateway.prepare_submission(operation_id, document, deadline_at, input_ref) if gateway
+            else super().prepare_submission(operation_id, document, deadline_at, input_ref))
+
+    def collect(self, job_id, input_sha256, document):
+        gateway = self._historical(document)
+        return gateway.collect(job_id, input_sha256, document) if gateway else super().collect(job_id, input_sha256, document)

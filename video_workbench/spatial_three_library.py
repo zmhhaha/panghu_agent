@@ -109,7 +109,7 @@ def enable_in_capabilities(capabilities):
 def available_features(capabilities, engine, *, frozen=False):
     if engine != 'three' or not capabilities.get('spatial_libraries'):
         return frozenset()
-    _require(capabilities.get('schema') == CAPABILITY_SCHEMA
+    _require(capabilities.get('schema') in {CAPABILITY_SCHEMA, 'video.animation-runtime-capabilities.v5'}
         and 'three' in capabilities.get('allowed_engines', []))
     validate_libraries(capabilities['spatial_libraries'], capabilities['assets'], frozen=frozen)
     return FEATURES
@@ -155,9 +155,9 @@ def module_policy(engine, used_assets, project_files):
 
 
 def attach_spatial_libraries(core, capabilities):
-    from agent_service.profiles.video_animation_film_module_contract import validate_core_task
+    from .mixed_rendering import validate_core_task
     core = validate_core_task(core)
-    if core['constraints']['allowed_engines'] != ['three'] or not available_features(capabilities, 'three'):
+    if 'three' not in core['constraints']['allowed_engines'] or not available_features(capabilities, 'three'):
         return core
     libraries = capabilities['spatial_libraries']
     spec = libraries[LIBRARY_ID]
