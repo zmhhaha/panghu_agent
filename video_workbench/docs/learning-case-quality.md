@@ -1,5 +1,7 @@
 # 学习案例到 WikiSkill 的可用知识提炼
 
+最新进展见文末“2026-12-01：全量发布、勘误资格与4号正式绑定的真实进展”；此前各时间截点与失败记录保留。
+
 本设计优先解决三个问题：可借鉴的方法不够具体、引擎适用性影响发现、检索描述未表达实际视觉问题。WikiSkill 提供可选的创作知识，模型可以选择、组合、改造、放弃，也可以依据自身能力自主创作更好的效果。现有学习库、Wiki 编译发布、技能检索、按需读取和原始源码锚点继续承担各自职责。评审仍使用 `production-review@e07`，统一采样、已有预算和运行时合同保持。
 
 ## 0. 知识来源与创作自由
@@ -254,3 +256,53 @@ R5 的首次后置独立报告真实失败：`deploy/wikiskill_acceptance.py` �
 预算修复没有提升传输速度。当前原合同仍需要完整 manifest 与每条原始记录文件，逐文件鉴权、PUT、哈希、fsync 和持久收据；已支持在同一 exact attempt 内跳过确认接收的文件，也已避免每个文件重读整个大型请求。新的 full 不能复用已消失的旧 R3 inbox、删减未读记录或悄悄换成打包协议。此前约 43 分 06 秒为 native 输入准备的聚合耗时，不应称作模型提炼时间；未独立 profile SQL、HTTP 与 fsync，不能武断归因某一个环节。
 
 截至上述真实进度，新全量发布结果、正文广度与 reader 验收尚未完成。任务 8.6、10.3 及正式影片 9.1–9.3 保留待完成；原 DSH 任务尚未以本次新 full release 重新策划或运行。Wiki 仍可选，不设置读取、采用或复刻配额。正式影片继续按原目标、原 e07、统一采样与音频标准验收；仅第一片真实完成且第二片准入时的可信时钟仍早于北京时间九点，才可启动用户允许的四分钟以内第二片。
+
+## 2026-12-01：全量发布、勘误资格与4号正式绑定的真实进展
+
+本节更新此前07:47的进度截点，保留此前失败、草稿和冻结来源历史。构建、技术资格、部署、知识发布、内容验收和成片验收分开记载；没有主线合并或正式影片效果改善的结论。
+
+### 全量7与未改正文的维护8
+
+实际全量 R4 已发布 sequence7，release `55526597-ceb5-4667-b5c5-2debeb81cc54`、SHA `8c19679ff349c322cec9a41b6663ea107039ad1e82812d3541d34ff65a2720b7`。7378条完整来源的 source==compilation，无增量计划或补丁合并；50次请求，输入2992115、输出20626、合计3012741 token，用量完整，费用金额unknown，原生任务完成且停止。结果为 `animation-foundation` 一个包、一个SKILL和六个Markdown参考附件；14条实际引用原件经独立完整性核对。它包含镜头与世界坐标、深度遮挡、纹理缓存、水墨组织、共享事件和光学方法；完整投送不代表全库已读或全部方法都已覆盖。
+
+独立正文核对发现 `references/geometry-propagation.md` 的7210案例把圆雨滴的42度外部出射角，混入液滴接触角、切线和上部形变建议。这是局部实质来源错配，不能以其余正文有用或技术发布通过抵消；8.6内容验收仍待真正修正。
+
+正常维护随后确实发布 sequence8，release `57bb831f-60ba-4af7-a4d9-2e5f0ca92373`、SHA `d154c199a127cd156ce3f43ecf158ad6153667aaaafaabf6d130f1f755ca8f50`。原生9次请求、214990 token完整，任务已停止。它的包、来源索引和全部七个文件与7逐字节相同，summary和limitations确有变化；因此是实际发布的语义未修正版，不能称正文勘误成功。真实affected集合为空，固定指导默认retain unaffected，尽管host原本允许完整替换。失败发布与真实链路full7→noop8继续保留。
+
+### 最小指导修复与真实资格
+
+修复只增加独立版本化能力包 `animation-wikiskill-incremental-errata-v1`：manifest SHA `68b28e07ad75ba525d3296311bbe40e07c0102f2504cede32f22ff269a6f12a4`，SKILL SHA `b7bf9c001096c00b31e2202c62a080b4157847ca5992caf47a86b95e1ef9bf47`。旧 `animation-wikiskill-incremental` 的全部字节与身份保留。现有TaskContract、工具、数据revision4和3600秒预算不变；资源解析按实际绑定选择，历史4和当前5仍可精确解析原包，不能用默认新包替代旧身份。
+
+当前经认证、SHA绑定的顶层note可请求有来源依据的局部完整包替换，优先于默认retain；无关内容保持。旧记录和历史note不成为指令；note也不覆盖工具白名单、输出合同、来源/plan/base身份、证据范围或撤回。目标不是事实证明，实际正文仍需发布后语义核对。没有新的评价标准、维护专用接口或手改发布旁路。
+
+| 本阶段技术资格 | 实际结果 | 边界 |
+| --- | --- | --- |
+| note资格R1 | 8次请求后failed，已真实停止，无admission | 目标文字虽改对，但write复制旧files_sha256/package SHA，原checker拒绝 `animation_skill_package_changed`；本记录未核实其完整token数，记unknown而非0 |
+| note资格R2 | 6次请求含连通性，输入60589、输出951、合计61540 token，用量完整；worker/proxy均已停止 | 仅细化一次性输入中的五字段draft与读取说明；应用源码、镜像、组合和原checker未变。真实目标差异、host merge及无关内容保全通过 |
+
+R2实际报告 SHA `65c5508657ca71359b1545df84c8a4dfca549165027c182db138a85cfc1d3546`，稳定组合 SHA `8772767dca315b3ae8c3f886c55a6e280ebbaf74c662ff6042c34bd593944905`；disabled-host准入后的binding SHA为 `5b50e27deac20c2090ffb7111ba923406a16b362e62b66448718bb0b18c2e2be`。旧未准入pins的d4e不是准入后pins；一次真实4号资格不能声称覆盖5号或业务勘误、视觉和成片质量。25项Pi侧及8项control侧针对性回归通过，不代表全服务测试无历史失败。
+
+### 正常构建及仅4号路由的实际部署
+
+Pi源码冻结为 `bcf67b241be9452c28527a263f26cbc3ae7adc60`，实际worker镜像 `arm-cluster-master:5000/agent-service-wikiskill-compiler:latest@sha256:f8306466caf3dc6d886b4d331ba9bcc184137e3ad10e30fc33bccd62483f6cbb`。control直接基于实际778f移植必要修复，源码 `5d841e8c727552cbfed38774ec5e9dbda02f3964`，实际镜像 `arm-cluster-master:5000/agent-service-control:latest@sha256:eb5a178c678a14bd27a36c1e55f520d175158bc6f93aa15289c7eda17e42b965`；原93f068a正式制作修复仍为祖先。两者均通过原正常builder、latest标签和实证donor构建，无新Dockerfile或镜像版本标签。Pi还包含原ec255 reporter修复；control自身源字节核验采用自己的build-material，不能拿Pi文件代替。
+
+root只为新4号生产池永久预约一次UID范围 `341245184 / 65536`，不可复用，保留历史扫描、稳定锁与账本原子写；proof SHA `d0cf0b4863ef1e379023ab8c023cb8b527737ea97377972c647ac7239830e5a7`。没有复用旧5号范围或伪造旧proof。
+
+API和dispatcher已分别完成一次完整spec CAS更新与真实Ready核验。API新Pod UID `f96708d3-6744-414b-a278-25758961de2c`，dispatcher新Pod UID `5b9b2719-3e52-43c1-be7a-3374b3fc29d3`；两者运行实际eb5镜像、源码5d841，源文件原始哈希与control自身构建材料一致，重启0，protected specs unchanged。旧4号当前池仅禁用，历史不可变合同、包、绑定和host保留；当前4号selector转到新组合877和errata包，GET预检ready、3600秒。
+
+5号整组保持原bundle、e38 worker、binding `binding-a832b67b5a94ab5ce89f`、准入pins `96716622d23d4b4dfbc0ee75975eaa63368ccc85b113693bb6add9195596634c`、7200秒及ready状态，旧host ConfigMap/UID/data摘要不变。creator本轮没有滚动更新，仍为3ea镜像、5363源码、原Pod UID `6ec85071-64b6-4e8e-bca8-e50507e256b9`。workbench、renderer、原e07、统一采样和音频标准均未因本次指导修复改变。creator audit只检查owner27714443的Wiki发布是否在途，不把其他会话学习任务当全局空闲门槛。
+
+源码5d841已正常推送 `codex/wikiskill-note-control-20261201` 并以远端分支核对；Pi bcf在其独立codex分支保留。冻结的两个源码HEAD没有为补文档而推进。本次文档从旧be3历史另建独立docs分支；没有main合并证明，也不宣称已经合入main。
+
+### 当前业务勘误、reader与DSH仍待验收
+
+技术部署后，root于北京时间10:53:29只启动一次正常业务勘误R2，请求 `6d2d93f2-d57b-4193-a142-bdc255b9bddd`，请求SHA `34a9ffce31d55789673932ffb281657ca871496077eae94114895f059ed08fd3`，实际基线为8。此处只记录该次真实启动截点；本记录尚未取得新的published release、最终正文或reader验收证据，**不能称sequence9已发布或勘误已完成**。业务轮次的未知用量不记0，也不混入已结清的小资格用量。
+
+后续须以真实产物核对目标语义、其余六文件、目标后缀、14条来源索引、summary/limitations的保全要求，并通过原reader实际读取；不能将技术fixture目标差异当作真实知识修正。通过后，再将实际full7→noop8→真实更正版完整来源链绑定到原DSH项目 `067e2006-bcb2-4681-b833-ba4efbf98641`，按原目标、原e07、统一采样和音频要求新策划、采纳并正式制作。本轮DSH尚未开始，不声称已改善或完成，Wiki仍是可选参考。
+
+当前40项任务中34项完成、6项待办：5.3仍为已实测中文检索缺口，6.3作品效果、8.6知识内容、9.1/9.2正式影片和11.4真实勘误/reader闭环均未完成；11.2指导修复和11.3实际构建/资格/部署已完成。9.3的九点准入条件已于09:02:13核对不满足并关闭，没有创建第二片，不能倒用旧时钟重新准入。
+
+
+实际身份和证据文件摘要见 [4号绑定上线记录](learning-case-quality-note4-release-20261201.json)。
+
+OpenSpec已在映射项目中从fresh revision `87e2f92aa78c42ceab695dd1b2bfda6e5327818d`按CAS更新到 `beff024167e5018606285cbd0538c4b46f1c3baf`，服务端validate通过、issues为0，四份修改artifacts已精确readback；没有在本地写入openspec副本。11.2/11.3已done，其余六项pending与上述清单一致。
