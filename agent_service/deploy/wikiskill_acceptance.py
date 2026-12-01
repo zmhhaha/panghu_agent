@@ -64,19 +64,19 @@ def sha(raw):
 
 def _bundle(package, registry, binding, policy):
     require(binding.profile in PROFILES and (binding.profile_revision == '1'
-        or binding.profile == PROFILES[4] and binding.profile_revision in {'2', '3', '4'})
+        or binding.profile == PROFILES[4] and binding.profile_revision in {'2', '3', '4', '5'})
         and policy.revision == binding.profile_revision, 'wikiskill_admission_profile_not_allowed')
     module, handler = profile_module(binding.profile), implementation(binding.profile, binding.profile_revision)
-    if binding.profile == PROFILES[4] and binding.profile_revision == '4':
-        module = module.large_bundle()
+    if binding.profile == PROFILES[4] and binding.profile_revision in {'4', '5'}:
+        module = module.large_bundle(binding.profile_revision, bundle_revision=binding.bundle.revision)
     contract = registry.contract(binding.profile, binding.profile_revision)
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     tools = set(handler.required_tools)
     require(contract.task_schema == handler.task_schema and contract.output_schema == handler.output_schema
         and all(getattr(contract, key) == value for key, value in handler.limits.as_dict().items())
-        and (binding.profile != PROFILES[4] or binding.profile_revision not in {'3', '4'}
-            or contract.max_timeout_seconds == handler.max_timeout_seconds == 3600)
+        and (binding.profile != PROFILES[4] or binding.profile_revision not in {'3', '4', '5'}
+            or contract.max_timeout_seconds == handler.max_timeout_seconds == (7200 if binding.profile_revision == '5' else 3600))
         and set(environment.capabilities) == {handler.output_schema},
         'wikiskill_admission_contract_mismatch')
     require(bundle.name == bundle.revision == module.BUNDLE_REVISION
@@ -90,7 +90,7 @@ def _bundle(package, registry, binding, policy):
             'wikiskill_admission_tools_mismatch')
     elif binding.profile == PROFILES[4]:
         capacity = binding.profile_revision in {'2', '3'}
-        large = binding.profile_revision == '4'
+        large = binding.profile_revision in {'4', '5'}
         files = COMPILATION_LARGE_FILES if large else COMPILATION_CAPACITY_FILES if capacity else COMPILATION_CHECKED_FILES
         require(environment.name == (COMPILATION_LARGE_ENVIRONMENT_NAME if large else COMPILATION_CAPACITY_ENVIRONMENT_NAME if capacity else COMPILATION_CHECKED_ENVIRONMENT_NAME)
             and tools == {'read_compilation_input', 'write', 'check_compilation_output'}
@@ -143,10 +143,10 @@ def _bundle(package, registry, binding, policy):
 def _role_capture(root, envelope, result, raw):
     """Bind exact new-role inputs, stopped artifacts and host-owned tool evidence."""
     require(envelope.profile in PROFILES and (envelope.profile_revision == '1'
-        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4'}),
+        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4', '5'}),
         'wikiskill_admission_profile_not_allowed')
     module, handler = profile_module(envelope.profile), implementation(envelope.profile, envelope.profile_revision)
-    large = envelope.profile == PROFILES[4] and envelope.profile_revision == '4'
+    large = envelope.profile == PROFILES[4] and envelope.profile_revision in {'4', '5'}
     if large:
         from agent_service.compilation_large_preflight import CompilationInputFiles
         raw[module.INPUT_NAME] = _capture(root, module.INPUT_NAME, handler.limits.max_input_bytes)
@@ -231,7 +231,7 @@ def assess_candidate(candidate_dir, *, source_root=None):
     require(all(type(value) is dict for value in docs.values()))
     envelope, result = verify_parent({name:docs[name] for name in PARENT_FILES.values()})
     require(envelope.profile in PROFILES and (envelope.profile_revision == '1'
-        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4'}) and envelope.engine == 'pi'
+        or envelope.profile == PROFILES[4] and envelope.profile_revision in {'2', '3', '4', '5'}) and envelope.engine == 'pi'
         and not envelope.checkpoint_inputs and envelope.checkpoint_ref is None,
         'wikiskill_admission_profile_not_allowed')
     profile, proof = envelope.profile, result.stop_receipt
@@ -337,10 +337,10 @@ def assess_candidate(candidate_dir, *, source_root=None):
         'wikiskill_admission_model_calls_missing')
     trip = observation.get('model_round_trip',{})
     model_budget_proof = None
-    if profile == PROFILES[4] and envelope.profile_revision == '4':
+    if profile == PROFILES[4] and envelope.profile_revision in {'4', '5'}:
         from agent_service.deploy.candidate_model_budget import verify_model_budget
         model_budget_proof = verify_model_budget(record, envelope, calls, observation,
-            profile=profile, profile_revision='4', error_prefix='wikiskill_admission',
+            profile=profile, profile_revision=envelope.profile_revision, error_prefix='wikiskill_admission',
             proof_schema='video.wikiskill-incremental-model-budget-proof.v1')
     require(trip.get('api_mode') == 'responses' and type(trip.get('status')) is int and trip['status'] == 200
         and trip.get('response_sha256') in {row['response_sha256'] for row in calls},
@@ -370,7 +370,7 @@ def assess_candidate(candidate_dir, *, source_root=None):
     require(all(_capture(root,name) == value for name,value in raw.items()),
             'wikiskill_admission_capture_changed')
     input_hashes = {name: sha(value) for name, value in inputs.items()}
-    if envelope.profile == PROFILES[4] and envelope.profile_revision == '4':
+    if envelope.profile == PROFILES[4] and envelope.profile_revision in {'4', '5'}:
         require(input_hashes == {item.name: item.sha256 for item in envelope.inputs}, 'wikiskill_admission_capture_changed')
     report = dict(schema='video-wikiskill-independent-review.v1', suite=SUITES[profile],
         evidence_origin='captured_real_candidate',profile=profile,profile_revision=envelope.profile_revision,engine='pi',

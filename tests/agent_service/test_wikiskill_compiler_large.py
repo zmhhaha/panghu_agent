@@ -152,7 +152,7 @@ def test_revision4_pins_new_bundle_tools_and_disabled_catalog():
     assert receipt['route_enabled'] is receipt['pool_enabled'] is False
     host = hosts[handler.name]
     assert host['execution_catalog']['tool_environments'][0]['name'] == tools.COMPILATION_LARGE_ENVIRONMENT_NAME
-    assert host['execution_catalog']['capability_bundles'][0]['name'] == 'animation-wikiskill-incremental'
+    assert host['execution_catalog']['capability_bundles'][0]['name'] == 'animation-wikiskill-incremental-errata-v1'
     from agent_service.deploy.acceptance_probe import candidate_config
     from agent_service.deploy.video_catalog import registry
     from agent_service.deploy.wikiskill_acceptance import _bundle

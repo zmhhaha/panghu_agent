@@ -84,6 +84,9 @@ def required_model_capabilities(handler):
     return tuple(sorted(required))
 
 
+from .execution_budget import MAX_LIFECYCLE_SECONDS, max_timeout_seconds
+
+
 class TaskContract(_Record):
     name: str = Field(pattern=NAME)
     revision: str = Field(pattern=REVISION)
@@ -91,7 +94,7 @@ class TaskContract(_Record):
     output_schema: OutputSchema
     required_tools: tuple[Tool, ...] = Field(min_length=2, max_length=6)
     required_model_capabilities: tuple[Literal['text', 'tool_calls', 'vision'], ...] = Field(min_length=2, max_length=3)
-    max_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    max_timeout_seconds: int = Field(default=600, ge=1, le=MAX_LIFECYCLE_SECONDS)
     max_input_bytes: int | None = Field(default=None, ge=1, le=64 * 1024 * 1024)
     max_input_total_bytes: int | None = Field(default=None, ge=1, le=MAX_INPUT_TOTAL_BYTES)
     max_input_files: int | None = Field(default=None, ge=1, le=MAX_INPUT_FILES)
@@ -106,8 +109,10 @@ class TaskContract(_Record):
 
     @model_validator(mode='after')
     def reviewed_handler(self):
+        if self.max_timeout_seconds > max_timeout_seconds(self.name, self.revision):
+            raise ValueError('Task contract exceeds this profile revision budget')
         handler = implementation(self.name, self.revision)
-        if (self.name == 'video.animation-wikiskill-compile.v4' and self.revision == '3'
+        if (self.name == 'video.animation-wikiskill-compile.v4' and self.revision in {'3', '5'}
                 and self.max_timeout_seconds != handler.max_timeout_seconds):
             raise ValueError('The extended WikiSkill revision requires its exact native budget')
         if (self.task_schema != handler.task_schema or self.output_schema != handler.output_schema
