@@ -40,8 +40,8 @@ class RoutedGateway(Gateway):
 
 def create(store, revision, *, request=None):
     request = request or dict(request_id=str(uuid4()))
-    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=revision)
-    document = C.build_input(frozen, compilation_revision=revision)
+    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=('4' if revision == '5' else revision))
+    document = C.build_input(frozen, compilation_revision=('4' if revision == '5' else revision))
     return store.create('publisher', request, frozen, document, compilation_revision=revision)
 
 
@@ -79,7 +79,7 @@ def test_explicit_creation_freezes_each_revision_budget(tmp_path, revision, oute
     assert restarted.store.operation('publisher', job['id']) == original
 
 
-def test_new_manual_publication_uses_revision_four_without_changing_historical_file_bytes(tmp_path):
+def test_new_full_publication_uses_revision_five_without_changing_historical_file_bytes(tmp_path):
     source = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision='2')
     newer = C.make_snapshot('publisher', records(), captured_at=1000., snapshot_id=source['id'], compilation_revision='3')
     assert newer == source
@@ -96,11 +96,11 @@ def test_new_manual_publication_uses_revision_four_without_changing_historical_f
     gateway = RoutedGateway()
     coordinator = WikiSkillCoordinator(store, gateway, lambda _: records(), clock=lambda: 1000.)
     job = coordinator.start('publisher', dict(request_id=str(uuid4())))
-    assert job['compiler_revision'] == '4' and job['deadline_at'] == 5200.
+    assert job['compiler_revision'] == '5' and job['deadline_at'] == 10600.
     assert coordinator.advance('publisher', job['id'])['state'] == 'prepared'
     assert coordinator.advance('publisher', job['id'])['state'] == 'running'
-    assert gateway.revisions == ['4', '4']
-    assert gateway.submission_timing == [dict(deadline_at=5200., collection_reserve_seconds=450)]
+    assert gateway.revisions == ['5', '5']
+    assert gateway.submission_timing == [dict(deadline_at=10600., collection_reserve_seconds=450, native_max_seconds=7200)]
 
 
 @pytest.mark.parametrize('revision,reserve,outer,native', [
@@ -110,9 +110,9 @@ def test_real_gateway_http_carries_only_selected_native_window(monkeypatch, revi
     monkeypatch.setattr('video_workbench.animation_wikiskill_gateway.time.time', lambda: 1000.)
     peer = Peer(AnimationWikiSkillGateway)
     peer.profiles[0].update(profile_revision=revision, max_timeout_seconds=3600)
-    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=revision)
-    document = C.build_input(frozen, compilation_revision=revision)
-    files = C.input_files(frozen, document, compilation_revision=revision)
+    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=('4' if revision == '5' else revision))
+    document = C.build_input(frozen, compilation_revision=('4' if revision == '5' else revision))
+    files = C.input_files(frozen, document, compilation_revision=('4' if revision == '5' else revision))
     with AgentClient('http://agent.invalid', 'offline-budget-token-'+'a'*32,
             transport=httpx.MockTransport(peer)) as client:
         gateway = AnimationWikiSkillGateway(client, profile_revision=revision)
@@ -125,6 +125,40 @@ def test_real_gateway_http_carries_only_selected_native_window(monkeypatch, revi
     assert peer.request['task'] == dict(input_sha256=digest(document))
     assert peer.uploads == files
     assert sum(call.method == 'POST' and call.url.path == '/v1/jobs' for call in peer.calls) == 1
+
+
+def test_normal_full_route_preserves_7200_after_front_upload(monkeypatch):
+    monkeypatch.setattr('video_workbench.animation_wikiskill_gateway.time.time', lambda: 1406.)
+    peer=Peer(AnimationWikiSkillGateway)
+    peer.profiles[0].update(profile_revision='5',max_timeout_seconds=7200)
+    frozen=C.make_snapshot('publisher',records(),captured_at=1000.,compilation_revision='4')
+    document=C.build_input(frozen,compilation_revision='4')
+    with AgentClient('http://agent.invalid','offline-budget-token-'+'a'*32,
+            transport=httpx.MockTransport(peer)) as client:
+        gateway=AnimationWikiSkillGateway(client,profile_revision='5')
+        refs=gateway.upload(document,C.input_files(frozen,document,compilation_revision='4'))
+        assert gateway.preflight(10600.)['max_timeout_seconds']==7200
+        gateway.prepare_submission('normal-new-full',document,10600.,refs,
+            collection_reserve_seconds=450,native_max_seconds=7200)()
+        assert peer.request['timeout_seconds']==7200
+        assert peer.request['execution_deadline_at']==10150.
+        # An expired front allowance must not silently truncate the execution
+        # hour. It fails before another paid submission instead.
+        monkeypatch.setattr('video_workbench.animation_wikiskill_gateway.time.time',lambda:2950.001)
+        with pytest.raises(ServiceError,match='full_execution_window_unavailable'):
+            gateway.prepare_submission('spent-front-window',document,10600.,refs,
+                collection_reserve_seconds=450,native_max_seconds=7200)
+        peer.profiles[0].update(profile_revision='4')
+        with pytest.raises(ServiceError,match='profile_unavailable'):
+            AnimationWikiSkillGateway(client,profile_revision='4').preflight(10600.)
+
+
+def test_direct_revision_five_creation_also_freezes_its_v3_clock(tmp_path):
+    from video_workbench.animation_wikiskill_store import FULL_PUBLICATION_TIMING
+    store=AnimationWikiSkillStore(tmp_path/'direct-v5.sqlite3',clock=lambda:1000.)
+    job=create(store,'5')
+    assert job['compiler_revision']=='5' and job['deadline_at']==10600.
+    assert job['publication_timing']==FULL_PUBLICATION_TIMING
 
 
 @pytest.mark.parametrize('reserve', [0, 250, 449, 451])
@@ -148,12 +182,12 @@ def test_historical_gateway_cannot_borrow_new_reserve(monkeypatch, revision):
     monkeypatch.setattr('video_workbench.animation_wikiskill_gateway.time.time', lambda: 1000.)
     peer = Peer(AnimationWikiSkillGateway)
     peer.profiles[0].update(profile_revision=revision, max_timeout_seconds=3600)
-    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=revision)
-    document = C.build_input(frozen, compilation_revision=revision)
+    frozen = C.make_snapshot('publisher', records(), captured_at=1000., compilation_revision=('4' if revision == '5' else revision))
+    document = C.build_input(frozen, compilation_revision=('4' if revision == '5' else revision))
     with AgentClient('http://agent.invalid', 'offline-budget-token-'+'a'*32,
             transport=httpx.MockTransport(peer)) as client:
         gateway = AnimationWikiSkillGateway(client, profile_revision=revision)
-        refs = gateway.upload(document, C.input_files(frozen, document, compilation_revision=revision))
+        refs = gateway.upload(document, C.input_files(frozen, document, compilation_revision=('4' if revision == '5' else revision)))
         with pytest.raises(ServiceError, match='timing_invalid'):
             gateway.prepare_submission('old-window', document, 5200., refs, collection_reserve_seconds=450)
     assert peer.request is None

@@ -5,6 +5,8 @@ its original operation key, including after process death or a 404 lookup.
 """
 from __future__ import annotations
 
+from agent_service.execution_budget import compilation_data_revision
+
 import time
 
 from agent_service.animation_wikiskill_contract import make_snapshot, build_input, input_files, require
@@ -102,7 +104,7 @@ class WikiSkillCoordinator:
                 self.store.change(owner, job_id, token, state='uploading', error=None)
                 snapshot = self.store.snapshot(owner,
                     operation.get('compilation_snapshot_id', operation['snapshot_id']), compilation_revision=revision)
-                if revision == '4':
+                if revision in {'4', '5'}:
                     with snapshot:
                         refs = gateway.upload(document, snapshot.input_files(document))
                 else:
@@ -115,6 +117,8 @@ class WikiSkillCoordinator:
                         error=dict(code='animation_wikiskill_deadline_expired_before_submission'))
                     return self.store.get(owner, job_id)
                 timing = {} if reserve is None else dict(collection_reserve_seconds=reserve)
+                if revision == '5':
+                    timing['native_max_seconds'] = operation['publication_timing']['native_max_seconds']
                 admit = gateway.prepare_submission(operation['operation_id'], document,
                     operation['deadline_at'], operation['input_refs'], **timing)
                 self.store.change(owner, job_id, token, state='submitting', submission_attempted=True, error=None)

@@ -8,10 +8,11 @@ from copy import deepcopy
 
 from agent_service.animation_wikiskill_contract import (
     INPUT_NAME, RESULT_NAME, INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
-    validate_input, validate_input_files, validate_result, require, compilation_native_max_seconds,
+    validate_input, validate_input_files, validate_result, require,
     compilation_manifest_limit,
 )
 from .agent import _uuid, _sha, _finite_number
+from agent_service.execution_budget import compilation_data_revision, compilation_native_max_seconds
 from .animation_review_gateway import _AnimationGateway
 
 
@@ -40,20 +41,20 @@ class AnimationWikiSkillGateway(_AnimationGateway):
     input_limit, output_limit = INPUT_MAX_BYTES, OUTPUT_MAX_BYTES
 
     def __init__(self, client, profile_revision='1'):
-        require(type(profile_revision) is str and profile_revision in {'1', '2', '3', '4'},
+        require(type(profile_revision) is str and profile_revision in {'1', '2', '3', '4', '5'},
                 'animation_wikiskill_compiler_revision_invalid')
         super().__init__(client, profile_revision=profile_revision)
-        self.input_limit = compilation_manifest_limit(profile_revision)
+        self.input_limit = compilation_manifest_limit(compilation_data_revision(profile_revision))
 
     def for_revision(self, revision):
         """Each durable operation retains its own admitted compiler contract."""
         return type(self)(self.client, profile_revision=revision)
 
     def validate_input(self, document):
-        return validate_input(document, compilation_revision=self.profile_revision)
+        return validate_input(document, compilation_revision=compilation_data_revision(self.profile_revision))
 
     def validate_result(self, result, input_sha256, document):
-        if self.profile_revision == '4':
+        if self.profile_revision in {'4', '5'}:
             from agent_service.animation_wikiskill_incremental import PATCH_SCHEMA
             from agent_service.contracts import canonical_bytes, digest
             require(digest(self.validate_input(document)) == input_sha256,
@@ -69,11 +70,11 @@ class AnimationWikiSkillGateway(_AnimationGateway):
                     'animation_wikiskill_result_binding_mismatch')
                 return deepcopy(result)
         return validate_result(result, input_sha256, document,
-                               compilation_revision=self.profile_revision)
+                               compilation_revision=compilation_data_revision(self.profile_revision))
 
     def _files(self, document, files=None):
         self._document_bytes(document)
-        validate_input_files(document, files, compilation_revision=self.profile_revision)
+        validate_input_files(document, files, compilation_revision=compilation_data_revision(self.profile_revision))
         return files
 
     def upload(self, document, files=None):
@@ -92,7 +93,7 @@ class AnimationWikiSkillGateway(_AnimationGateway):
         return refs
 
     def prepare_submission(self, operation_id, document, deadline_at, input_refs=None, *,
-                           collection_reserve_seconds=0):
+                           collection_reserve_seconds=0, native_max_seconds=None):
         key = self._operation_key(operation_id)
         raw = self._document_bytes(document)
         expected = {self.input_name: hashlib.sha256(raw).hexdigest(),
@@ -109,7 +110,7 @@ class AnimationWikiSkillGateway(_AnimationGateway):
                 'animation_wikiskill_input_refs_invalid')
             names.add(ref['path'])
             ids.add(ref['input_id'])
-        allowed_reserves = {450} if self.profile_revision in {'3', '4'} else {0, 250}
+        allowed_reserves = {450} if self.profile_revision in {'3', '4', '5'} else {0, 250}
         require(type(collection_reserve_seconds) is int and collection_reserve_seconds in allowed_reserves,
             'animation_wikiskill_publication_timing_invalid', 409)
         # Only the publisher's new timing marker supplies this reserve. The
@@ -117,7 +118,13 @@ class AnimationWikiSkillGateway(_AnimationGateway):
         # revision has its own admitted 3600s route and outer collection margin.
         execution_deadline = deadline_at - collection_reserve_seconds
         route = self.preflight(execution_deadline)
+        maximum = compilation_native_max_seconds(self.profile_revision)
+        require(native_max_seconds is None or native_max_seconds == maximum,
+            'animation_wikiskill_publication_timing_invalid', 409)
         remaining = execution_deadline - time.time()
+        if self.profile_revision == '5':
+            require(native_max_seconds == 7200 and route['max_timeout_seconds'] >= maximum
+                and remaining >= maximum, 'animation_wikiskill_full_execution_window_unavailable', 409)
         require(remaining > 0, 'animation_wikiskill_deadline_expired', 409)
         request = dict(api_version='1', profile=self.profile, profile_revision=self.profile_revision,
             business_ref=self.business_prefix + operation_id, task=dict(input_sha256=hashlib.sha256(raw).hexdigest()),

@@ -66,7 +66,7 @@ def start(work, request=None):
 def test_first_full_then_unchanged_is_zero_model_and_replay_never_recaptures(tmp_path):
     work, source = setup(tmp_path)
     job = start(work)
-    assert job['compiler_revision'] == '4' and job['compilation_mode'] == 'full'
+    assert job['compiler_revision'] == '5' and job['compilation_mode'] == 'full'
     assert finish(work, job)['state'] == 'published'
     active = work[0].active('publisher')
     submissions = len(work[1].submissions)
