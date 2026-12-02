@@ -272,6 +272,10 @@ def route_private(handler, owner, method, path, body=None):
         if pieces == ['knowledge', 'library', 'active']:
             _send_wikiskill(handler, _wikiskill(service).activate(owner, body))
             return True
+        if len(pieces) == 5 and pieces[:3] == ['knowledge', 'library', 'jobs'] and pieces[4] == 'recover-stopped-full':
+            receipt = _wikiskill(service).recover_stopped_full(owner, _identifier(pieces[3], encoded=True), body)
+            _send_wikiskill(handler, receipt)
+            return True
         if len(pieces) == 3 and pieces[2] == 'trash' and pieces[0] in {'commissions', 'effects'}:
             action = service.trash_commission if pieces[0] == 'commissions' else service.trash_effect
             _send_bounded(handler, action(owner, _identifier(pieces[1], encoded=True), body))

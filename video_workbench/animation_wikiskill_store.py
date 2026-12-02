@@ -362,7 +362,6 @@ class AnimationWikiSkillStore:
 
     def publish(self, owner, job_id, token, result):
         from .wikiskill_video_catalog import attach_cases
-        from agent_service.animation_wikiskill_contract import REQUIRED_VIDEO_EVIDENCE
 
         operation = self.operation(owner, job_id, token)
         revision = stored_compiler_revision(operation)
@@ -389,14 +388,7 @@ class AnimationWikiSkillStore:
                     source_input_sha256=digest(full_input), merged_result_sha256=digest(result),
                     scope='host_validated_authored_patch_merge_no_new_media_validation')
         else:
-            input_document = operation['input_document']
-            data_revision = compilation_data_revision(revision)
-            result = validate_result(result, operation['input_sha256'], input_document,
-                                     compilation_revision=data_revision)
-            if any(row['kind'] in REQUIRED_VIDEO_EVIDENCE for row in input_document['records']):
-                with self.snapshot(owner, operation['snapshot_id'], compilation_revision=data_revision) as source:
-                    result = validate_result(attach_cases(result, source), operation['input_sha256'], input_document,
-                        compilation_revision=data_revision, require_admitted_video_evidence=True)
+            result = self._full_result(operation, result, compilation_data_revision(revision))
         with self._transaction() as db:
             row, value = self._job(db, owner, job_id)
             require(row['lease_token'] == token and value['state'] == 'running'
@@ -410,24 +402,74 @@ class AnimationWikiSkillStore:
                 base = value.get('base_release')
                 require((pointer[0] if pointer else None) == (base['id'] if base else None),
                         'animation_wikiskill_base_changed', 409)
-            sequence = db.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM wikiskill_releases WHERE owner=?',
-                (owner,)).fetchone()[0]
-            release = dict(schema=RELEASE_SCHEMA, id=str(uuid4()), owner=owner, sequence=sequence,
-                job_id=job_id, snapshot_id=value['snapshot_id'], snapshot_sha256=value['snapshot_sha256'],
-                input_sha256=value['input_sha256'], created_at=self.clock(),
-                **{key: deepcopy(result[key]) for key in
-                    ('summary', 'packages', 'index', 'exclusions', 'limitations', 'evidence_scope')})
-            release['sha256'] = digest(release)
-            validate_release(release)
-            db.execute('INSERT INTO wikiskill_releases VALUES (?,?,?,?,?)',
-                (release['id'], owner, sequence, job_id, _json(release)))
-            db.execute('INSERT INTO wikiskill_active VALUES (?,?,?) ON CONFLICT(owner) DO UPDATE SET release_id=excluded.release_id,activated_at=excluded.activated_at',
-                (owner, release['id'], self.clock()))
+            release = self._commit_release(db, value, result)
             value.update(state='published', release_id=release['id'], error=None, updated_at=self.clock())
             if merge_receipt is not None:
                 value['compilation_merge'] = merge_receipt
             self._save(db, value)
             return deepcopy(release)
+
+    def _full_result(self, operation, result, revision, *, check_archive=False):
+        from .wikiskill_publication import snapshot_input
+        from .wikiskill_video_catalog import attach_cases
+        from agent_service.animation_wikiskill_contract import REQUIRED_VIDEO_EVIDENCE
+
+        document, checksum = operation['input_document'], operation['input_sha256']
+        result = validate_result(result, checksum, document, compilation_revision=revision)
+        has_cases = any(row['kind'] in REQUIRED_VIDEO_EVIDENCE for row in document['records'])
+        if has_cases or check_archive:
+            with self.snapshot(operation['owner'], operation['snapshot_id'], compilation_revision=revision) as source:
+                if check_archive:
+                    require(snapshot_input(source, note=document['note']) == document,
+                            'animation_wikiskill_snapshot_changed', 409)
+                if has_cases:
+                    result = validate_result(attach_cases(result, source), checksum, document,
+                        compilation_revision=revision, require_admitted_video_evidence=True)
+        return result
+
+    def publish_stopped_full_recovery(self, owner, job_id, operation, result, receipt):
+        from .wikiskill_stopped_recovery import require_operation
+
+        require_operation(operation)
+        result = self._full_result(operation, result, '4', check_archive=True)
+        with self._transaction() as db:
+            _, value = self._job(db, owner, job_id)
+            prior = value.get('stopped_full_recovery')
+            if prior:
+                require(all(prior[key] == item for key, item in receipt.items()),
+                        'animation_wikiskill_recovery_conflict', 409)
+                return prior
+            require(value == operation, 'animation_wikiskill_recovery_conflict', 409)
+            base = value.get('base_release')
+            pointer = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
+            require((pointer[0] if pointer else None) == (base['id'] if base else None),
+                    'animation_wikiskill_base_changed', 409)
+            require(db.execute("SELECT 1 FROM wikiskill_jobs WHERE owner=? AND state NOT IN ('published','failed')",
+                (owner,)).fetchone() is None, 'animation_wikiskill_publication_in_progress', 409)
+            release = self._commit_release(db, value, result)
+            receipt = dict(receipt, release_id=release['id'], release_sha256=release['sha256'],
+                           release_sequence=release['sequence'], published_result_sha256=digest(result))
+            receipt['sha256'] = digest(receipt)
+            value['stopped_full_recovery'] = receipt
+            self._save(db, value)
+            return receipt
+
+    def _commit_release(self, db, value, result):
+        owner, job_id = value['owner'], value['id']
+        sequence = db.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM wikiskill_releases WHERE owner=?',
+            (owner,)).fetchone()[0]
+        release = dict(schema=RELEASE_SCHEMA, id=str(uuid4()), owner=owner, sequence=sequence,
+            job_id=job_id, snapshot_id=value['snapshot_id'], snapshot_sha256=value['snapshot_sha256'],
+            input_sha256=value['input_sha256'], created_at=self.clock(),
+            **{key: deepcopy(result[key]) for key in
+                ('summary', 'packages', 'index', 'exclusions', 'limitations', 'evidence_scope')})
+        release['sha256'] = digest(release)
+        validate_release(release)
+        db.execute('INSERT INTO wikiskill_releases VALUES (?,?,?,?,?)',
+            (release['id'], owner, sequence, job_id, _json(release)))
+        db.execute('INSERT INTO wikiskill_active VALUES (?,?,?) ON CONFLICT(owner) DO UPDATE SET release_id=excluded.release_id,activated_at=excluded.activated_at',
+            (owner, release['id'], self.clock()))
+        return release
 
     @staticmethod
     def _release(db, owner, release_id, *, include_archived=False):

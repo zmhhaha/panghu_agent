@@ -68,6 +68,16 @@ class WikiSkillCoordinator:
     def recover_activation(self, owner, request_id):
         return self.store.recover_activation(owner, request_id)
 
+    def recover_stopped_full(self, owner, job_id, body):
+        from .wikiskill_stopped_recovery import recover_candidate, require_operation
+
+        operation = self.store.operation(owner, job_id)
+        require_operation(operation)
+        gateway = self._gateway_for_revision(operation['compiler_revision'])
+        remote = gateway.poll(operation['job_id'])
+        result, receipt = recover_candidate(operation, remote, gateway.stopped, body)
+        return self.store.publish_stopped_full_recovery(owner, job_id, operation, result, receipt)
+
     def advance(self, owner, job_id):
         token = self.store.acquire(owner, job_id)
         if token is None:
