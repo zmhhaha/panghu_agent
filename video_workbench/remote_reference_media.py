@@ -591,7 +591,7 @@ class RemoteReferenceMedia:
         descriptor['quality']['unsupported_format_count'] = len(raw_formats) - len(formats)
         if descriptor['quality']['unsupported_format_count']:
             descriptor['quality']['limitation'] += ' Some source formats use unsupported transports; only HTTPS/443 media is admitted.'
-        return descriptor, media_url, {'Referer': canonical}
+        return descriptor, media_url, {'Referer': canonical}, data.get('desc')
 
     @staticmethod
     def _descriptor(source_url, *, provider, source_id, title, duration, selected, available, has_audio):
@@ -661,11 +661,15 @@ class RemoteReferenceMedia:
             source_id='https-media:' + hashlib.sha256(source_url.encode()).hexdigest(),
             title=Path(urlsplit(source_url).path).name[:500], duration=metadata['duration'],
             selected=metadata['selected'], available=[metadata['selected']], has_audio=metadata['has_audio'])
-        return descriptor, source_url, {}
+        return descriptor, source_url, {}, None
+
+    def describe_for_catalogue(self, source_url, *, deadline_at=None):
+        budget = _Budget(deadline_at, self.max_fetch_bytes)
+        descriptor, _, _, description = self._resolve(source_url, budget)
+        return descriptor, description
 
     def describe(self, source_url, *, deadline_at=None):
-        budget = _Budget(deadline_at, self.max_fetch_bytes)
-        descriptor, _, _ = self._resolve(source_url, budget)
+        descriptor, _ = self.describe_for_catalogue(source_url, deadline_at=deadline_at)
         return descriptor
 
     @staticmethod
@@ -728,7 +732,7 @@ class RemoteReferenceMedia:
         _require(quality in {'overview', 'detail'}, 'remote_reference_quality_invalid')
         crop = validate_crop(crop)
         budget = _Budget(deadline_at, self.max_fetch_bytes)
-        current, media_url, headers = self._resolve(source.get('source_url'), budget)
+        current, media_url, headers, _ = self._resolve(source.get('source_url'), budget)
         _require(current['source_snapshot_sha256'] == source.get('source_snapshot_sha256')
             and current['source_id'] == source.get('source_id'), 'remote_reference_source_changed', 409)
         frames, requests, seen = [], [], {}

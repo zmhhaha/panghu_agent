@@ -250,25 +250,44 @@ def test_technical_retry_reuses_evidence_and_fresh_experiment_fetches_again(tmp_
 
 
 def test_video_remote_clip_and_independent_analysis_use_same_source_without_storing_video(tmp_path):
-    remote = Remote()
+    class DescribedRemote(Remote):
+        def describe_for_catalogue(self, url):
+            return self.describe(url), '发布者简介：\n结构与光效。'
+
+    remote = DescribedRemote()
     author, reviewer = VideoGateway(), AnalysisRequestGateway()
     service = VideoLearningService(tmp_path / 'videos', author_gateway=author,
         review_gateway=reviewer, renderer=object(), remote_media_adapter=remote)
-    ref, _ = register(service, picture=False)
+    ref, request = register(service, picture=False)
+    stored = service.store.read('references', OWNER, ref['id'])
+    assert stored['description'] == '发布者简介：\n结构与光效。'
+    assert stored['source'] == remote.source
+    assert service.upload_reference(OWNER, request) == ref and remote.describes == [URL]
     project = service.start(OWNER, dict(request_id=uuid4().hex, title='Pond turn', goal='Inspect the turn.',
         reference_ids=[ref['id']], start_seconds=21, end_seconds=29, use_wikiskill=False))
     assert remote.reads[0]['times'] == list(range(21, 29))
     frozen = service.inspect(OWNER, project['id'], project['latest_experiment_id'])['frozen']
+    assert 'description' not in frozen['references'][0]
     assert len(frozen['reference_observation']['frames']) == 8
     assert frozen['reference_sources'][0]['start_seconds'] == 21
-    assert service.catalogue(OWNER)['projects'][0]['reference_url'] is None
+    catalogue = service.catalogue(OWNER)
+    assert catalogue['projects'][0]['reference_url'] is None
+    first_sha = frozen['reference_observation']['frames'][0]['sha256']
+    frame_artifact = 'reference-' + first_sha
+    assert catalogue['references'][0]['original_frame_url'] == (
+        service.prefix + '/projects/' + project['id'] + '/artifacts/' + frame_artifact)
+    frame_path, mime = service.artifact(OWNER, project['id'], frame_artifact)
+    assert mime == 'image/jpeg' and hashlib.sha256(frame_path.read_bytes()).hexdigest() == first_sha
     assert all(not path.read_bytes().startswith(b'\x00\x00\x00') for path in service.store.blobs.iterdir())
     analysis = service.analyze_reference(OWNER, ref['id'], dict(request_id=uuid4().hex, max_seconds=900))
+    assert 'description' not in service.store.analysis(OWNER, analysis['id'])['frozen']['reference']
     for _ in range(12):
         analysis = service.advance(OWNER, analysis['id'])
         if analysis['state'] in {'failed', 'cancelled', 'completed'}:
             break
     assert analysis['state'] == 'completed', analysis
+    card = service.catalogue(OWNER)['references'][0]
+    assert card['description_source'] == 'source' and card['description'] == stored['description']
     assert len(analysis['observation_request_history']) == 1
     assert len(reviewer.submissions) == 2 and reviewer.submissions[0] != reviewer.submissions[1]
     initial, continued = [upload[0] for upload in reviewer.uploads]

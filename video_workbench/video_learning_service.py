@@ -23,9 +23,41 @@ from .video_learning_media import VideoLearningMedia, MAX_UPLOAD, MAX_DURATION, 
 from .video_learning_analysis import VideoLearningAnalysis
 from .video_learning_repair import VideoLearningRepairMixin
 from .video_learning_recovery import VideoSourceRecoveryMixin
-from .remote_reference_service import remote_reference, MAX_SOURCE_SECONDS
+from .remote_reference_service import _SHA, finite, remote_reference, MAX_SOURCE_SECONDS
 
 PREFIX = '/api/video-lab'
+
+
+def _original_clip_times(project, runs):
+    request_id = project.get('request_id')
+    initial = None
+    for run in runs:
+        if run.get('work_kind') == 'transfer' or run.get('mode') not in (None, 'initial'):
+            continue
+        if request_id and run.get('request_id') == request_id:
+            initial = run
+            break
+        if initial is None and run.get('mode') == 'initial':
+            initial = run
+    frozen = (initial or {}).get('frozen') or {}
+    if not isinstance(frozen, dict):
+        return {}
+    for clip in (frozen, frozen.get('clip') or {}):
+        if not isinstance(clip, dict):
+            continue
+        start, end = clip.get('start_seconds'), clip.get('end_seconds')
+        if type(start) in (int, float) and type(end) in (int, float) and 0 <= start < end:
+            return dict(start_seconds=start, end_seconds=end)
+    return {}
+
+
+def _catalogue_original_frame(frames, reference_id, observation, url_prefix):
+    """Keep the earliest measured frame among original observations of one kind."""
+    for frame in (observation or {}).get('frames', []):
+        pts, sha = frame.get('actual_pts'), frame.get('sha256')
+        if finite(pts) and isinstance(sha, str) and _SHA.fullmatch(sha):
+            if reference_id not in frames or pts < frames[reference_id][0]:
+                frames[reference_id] = (pts, url_prefix + sha)
 
 
 def author_output_contract(*, file_handoff=False):
@@ -121,6 +153,12 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
         # New video requests use the current video defaults, including
         # continue/fresh. Technical retry copies the prior frozen budget.
         return PictureLearningService._budget(body, dict(max_rounds=1, max_seconds=3600))
+
+    def _reference(self, owner, identity):
+        reference = super()._reference(owner, identity)
+        # Learning operations freeze this document. Source descriptions are for browsing only.
+        reference.pop('description', None)
+        return reference
 
     def _reference_public(self, row):
         if remote_reference(row):
@@ -483,7 +521,18 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
 
     def catalogue(self, owner):
         owner_id(owner)
+        analyses, analysis_frames, summaries = [], {}, {}
+        for analysis in self.store.analyses(owner):
+            analyses.append(self._analysis_public(analysis))
+            ref_id = analysis['reference_id']
+            _catalogue_original_frame(analysis_frames, ref_id, analysis.get('observation'),
+                f"{self.prefix}/references/{ref_id}/analyses/{analysis['id']}/frames/")
+            if analysis['state'] == 'completed' and ref_id not in summaries:
+                summary = ((analysis.get('result') or {}).get('analysis') or {}).get('summary')
+                if isinstance(summary, str) and summary.strip():
+                    summaries[ref_id] = summary.strip()
         projects = []
+        project_frames = {}
         for project in self.store.list('projects', owner):
             runs = self.store.list('experiments', owner, project_id=project['id'])
             latest = next(run for run in runs if run['id'] == project['latest_experiment_id'])
@@ -492,7 +541,17 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             preview = next((item for item in candidates if item['id'] == chosen), None)
             preview = preview or (candidates[0] if candidates else None)
             row = {key: deepcopy(value) for key, value in project.items() if key != 'owner'}
-            reference = self._reference(owner, project['reference_ids'][0])
+            row.update(_original_clip_times(project, runs))
+            ref_id = project['reference_ids'][0]
+            reference = self._reference(owner, ref_id)
+            if remote_reference(reference) and ref_id not in analysis_frames:
+                for run in runs:
+                    frozen = run['frozen']
+                    if run.get('work_kind') == 'transfer' or run.get('mode') == 'transfer':
+                        continue
+                    if any(source['reference_id'] == ref_id for source in frozen.get('reference_sources', [])):
+                        _catalogue_original_frame(project_frames, ref_id, frozen.get('reference_observation'),
+                            f"{self.prefix}/projects/{project['id']}/artifacts/reference-")
             row.update(state=latest['state'], experiments_count=len(runs),
                 latest_experiment_request_id=latest['request_id'],
                 reference_url=None if remote_reference(reference) else
@@ -500,6 +559,19 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
                 preview_url=self.prefix + '/projects/' + project['id'] + '/artifacts/'
                     + preview['artifacts']['poster']['id'] if preview else None)
             projects.append(row)
+        references = []
+        for reference in self.store.list('references', owner):
+            ref_id = reference['id']
+            card = self._reference_public(reference)
+            frame = analysis_frames.get(ref_id) or project_frames.get(ref_id)
+            if frame:
+                card['original_frame_url'] = frame[1]
+            description = reference.get('description')
+            if isinstance(description, str) and description.strip():
+                card.update(description=description.strip(), description_source='source')
+            elif ref_id in summaries:
+                card.update(description=summaries[ref_id], description_source='analysis')
+            references.append(card)
         return dict(schema='video.reference-learning-catalog.v1', enabled=self._enabled(),
             owner_key=hashlib.sha256(owner.encode('utf-8')).hexdigest(), projects=projects,
             availability=dict(enabled=self._enabled(), reason=None if self._enabled() else '视频学习执行器尚未配置'),
@@ -507,8 +579,7 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
                 clip_seconds=60, max_rounds=8, max_seconds=3600, max_width=1280, max_height=720, fps=24,
                 remote_reference_duration_seconds=MAX_SOURCE_SECONDS,
                 supplemental_observation_requests=4, supplemental_observation_frames=32),
-            references=[self._reference_public(value) for value in self.store.list('references', owner)],
-            analyses=[self._analysis_public(value) for value in self.store.analyses(owner)],
+            references=references, analyses=analyses,
             capabilities=dict(explicit_clip=True, long_video_candidate_analysis=True,
                 remote_video_reference=True, on_demand_reference_observation=True,
                 sampled_visual_comparison=True, continuous_motion_observation=False, audio_observation=False,

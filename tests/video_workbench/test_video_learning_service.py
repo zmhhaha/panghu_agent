@@ -176,7 +176,8 @@ def test_reproduction_and_transfer_preserve_mp4_source_and_actual_visual_inputs(
     review = reviewer.uploads[0][0]
     assert {row['purpose'] for row in review['observation']['frames']} == {'reference', 'output'}
     submissions = (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
-    assert service.catalogue('developer')['projects'][0]['preview_url']
+    row = service.catalogue('developer')['projects'][0]
+    assert row['preview_url'] and (row['start_seconds'], row['end_seconds']) == (0, 2)
     service.get('developer', project['id'])
     assert submissions == (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
 
@@ -354,7 +355,9 @@ def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(syste
     assert service.store.analysis('developer', analysis['id'])['frozen']['sample_count'] == 24
     assert service.analyze_reference('developer', ref['id'], body)['id'] == analysis['id']
     assert not author.submissions and not reviewer.submissions and not renderer.calls
-    assert not service.catalogue('developer')['projects']
+    before = service.catalogue('developer')
+    assert not before['projects']
+    assert not {'original_frame_url', 'description', 'description_source'}.intersection(before['references'][0])
     assert service.pending() == [dict(owner='developer', id=analysis['id'])]
     service.advance('developer', analysis['id'])
     result = service.advance('developer', analysis['id'])
@@ -366,7 +369,18 @@ def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(syste
     assert len(reviewer.submissions) == 1 and not author.submissions and not renderer.calls
     catalogue = service.catalogue('developer')
     assert not catalogue['projects'] and catalogue['analyses'][0]['id'] == analysis['id']
-    assert catalogue['references'][0]['id'] == ref['id']
+    card = catalogue['references'][0]
+    frame_sha = result['observation']['frames'][0]['sha256']
+    assert card['id'] == ref['id']
+    assert card['original_frame_url'] == f"{service.prefix}/references/{ref['id']}/analyses/{analysis['id']}/frames/{frame_sha}"
+    assert card['description'] == result['result']['analysis']['summary']
+    assert card['description_source'] == 'analysis'
+    frame_path, mime = service.analysis_reference_artifact('developer', ref['id'], analysis['id'], frame_sha)
+    assert mime == 'image/jpeg' and hashlib.sha256(frame_path.read_bytes()).hexdigest() == frame_sha
+    assert not service.catalogue('other-owner')['references']
+    with pytest.raises(ServiceError) as error:
+        service.analysis_reference_artifact('other-owner', ref['id'], analysis['id'], frame_sha)
+    assert error.value.status == 404
     service.get_analysis('developer', ref['id'], analysis['id'])
     assert len(reviewer.submissions) == 1
     with pytest.raises(ServiceError) as error:

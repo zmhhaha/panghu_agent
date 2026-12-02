@@ -96,7 +96,12 @@ class RemoteReferenceServiceMixin:
         existing = self.store.request(owner, 'reference', body['request_id'], body)
         if existing:
             return self._remote_reference_public(self._reference(owner, existing))
-        source = self.remote_media.describe(body['source_url'])
+        description = None
+        describe_for_catalogue = getattr(self.remote_media, 'describe_for_catalogue', None)
+        if not picture and callable(describe_for_catalogue):
+            source, description = describe_for_catalogue(body['source_url'])
+        else:
+            source = self.remote_media.describe(body['source_url'])
         require(finite(source['duration_seconds']) and 0 < source['duration_seconds'] <= MAX_SOURCE_SECONDS,
             'remote_reference_duration_invalid')
         if picture:
@@ -108,6 +113,8 @@ class RemoteReferenceServiceMixin:
             has_audio=source['has_audio'], source_url=source['source_url'])
         if picture:
             row.update(timestamp_seconds=body['timestamp_seconds'], crop=crop)
+        elif isinstance(description, str) and description.strip():
+            row['description'] = description.strip()
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = self.store.request(owner, 'reference', body['request_id'], body, db=db)

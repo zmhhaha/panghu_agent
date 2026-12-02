@@ -247,7 +247,7 @@ test('mounted reference cards group immutable attempts and default to the latest
     [['ref-a','a-latest'],['ref-b','b-success']]);
   assert.match(cards[0].textContent,/分析失败/);assert.match(cards[0].textContent,/latest_analysis_failed/);
   assert.match(cards[0].textContent,/3 次分析/);assert.doesNotMatch(cards[0].textContent,/待选学习片段/);
-  assert.match(get('video-count').textContent,/2 个参考视频 · 4 次分析/);
+  assert.equal(get('video-count').textContent,'2 部原片 · 0 支样片 · 4 次分析');
   await clickButton(cards[0],'查看分析与候选');
   assert.equal(analysisAttempt(get('video-analysis-detail'),'a-latest').getAttribute('aria-pressed'),'true');
   assert.deepEqual(all(detailsNamed(get('video-analysis-detail'),'分析历史')).filter(node=>node.tagName==='BUTTON')
@@ -298,12 +298,12 @@ test('history browsing shows the selected failure and submits an old successful 
   assert.equal(posts[0].body.goal,'学习云瀑的前后遮挡');assert.deepEqual(input,snapshot);
 });
 
-test('search includes older goals and candidate titles while the form lists one latest card per selected reference', async t => {
+test('film search uses the original title while the form lists one latest card per selected reference', async t => {
   const {app,get,requests}=mountedAnalysisLibrary(t,deepFreeze(referenceAnalysisCatalog()));await app.ready;
-  for(const query of ['historical-goal','hiddenwaterfall']) {
-    get('video-search').value=query;await get('video-search').handlers.input();
-    assert.deepEqual(analysisCards(get('video-analyses')).map(node=>node.getAttribute('data-analysis-id')),['a-latest']);
-  }
+  get('video-search').value='山水漫游';await get('video-search').handlers.input();
+  assert.deepEqual(analysisCards(get('video-analyses')).map(node=>node.getAttribute('data-analysis-id')),['a-latest']);
+  get('video-search').value='HiddenWaterfall';await get('video-search').handlers.input();
+  assert.equal(analysisCards(get('video-analyses')).length,0);
   get('video-search').value='does-not-exist';await get('video-search').handlers.input();
   assert.equal(analysisCards(get('video-analyses')).length,0);
   get('video-search').value='';await get('video-search').handlers.input();
@@ -315,6 +315,72 @@ test('search includes older goals and candidate titles while the form lists one 
   await analysisAttempt(get('video-analysis-detail'),'a-success').handlers.click();
   await clickButton(get('video-analysis-detail'),'返回填写需求');
   assert.equal(get('video-form-panel').hidden,false);assert.equal(get('video-reference-id').value,'ref-a');
+  assert.ok(requests.every(row=>row.method==='GET'));
+});
+
+test('film and rendered-sample views keep independent filters and pages without losing analysis-only sources', async t => {
+  const input = referenceAnalysisCatalog();
+  input.references[0].url = '/api/video-lab/references/ref-a/media';
+  const duplicates = [
+    {id:'remote-one', source_id:'BV-demo:p1', source_type:'video-url', file_name:'分组验证原片', created_at:900,
+      description:'来自采样的摘要', description_source:'analysis', original_frame_url:'https://untrusted.example/frame.jpg',
+      source_url:'javascript:void(0)'},
+    {id:'remote-two', source_id:'BV-demo:p1', source_type:'video-url', file_name:'同一原片新登记', created_at:890,
+      description:'原片作者写的简介', description_source:'source', original_frame_url:'/api/video-lab/references/remote-two/analyses/example/frames/frame',
+      source_url:'https://www.bilibili.com/video/BV1BxWu6SESe/?p=1'},
+    {id:'other-part', source_id:'BV-demo:p2', source_type:'video-url', file_name:'该视频第二分P', created_at:880,
+      description:'第二分P的采样概括', description_source:'analysis'},
+  ];
+  input.references.push(...duplicates, ...Array.from({length:15}, (_, index) => ({id:'ref-'+index, file_name:'第'+index+'部原片'})));
+  input.projects = [
+    project({id:'rendered', reference_ids:['remote-one'], title:'转场复现', start_seconds:21.5, end_seconds:24,
+      preview_url:'/api/video-lab/projects/rendered/artifacts/poster'}),
+    project({id:'failed', reference_ids:['remote-two'], title:'未出片项目'}),
+  ];
+  const {app,get,requests} = mountedAnalysisLibrary(t, deepFreeze(input));
+  await app.ready;
+  const films = get('video-analyses');
+  assert.equal(get('video-count').textContent, '19 部原片 · 1 支样片 · 4 次分析');
+  assert.equal(films.children.length,15);
+  const first = films.children[0], titleLink = first.querySelector('a');
+  const toggle = all(first).find(node=>node.className.includes('video-film-toggle'));
+  const contents = all(first).find(node=>node.id===toggle.getAttribute('aria-controls'));
+  assert.equal(titleLink.textContent,'分组验证原片');
+  assert.equal(titleLink.href,'https://www.bilibili.com/video/BV1BxWu6SESe/?p=1');
+  assert.equal(titleLink.target,'_blank');
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(contents.hidden,true);
+  await toggle.handlers.click();
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(contents.hidden,false);
+  assert.equal(films.children[1].querySelector('a'),null);
+  const uploaded = films.children.find(node=>node.textContent.includes('山水漫游.mp4'));
+  assert.equal(uploaded.querySelector('a').href,root.href+'api/video-lab/references/ref-a/media');
+  assert.match(films.children[0].querySelector('img').src,/references\/remote-two\/analyses\/example\/frames\/frame$/);
+  assert.match(films.children[0].textContent,/原片作者写的简介/);
+  assert.doesNotMatch(films.children[0].textContent,/来自采样的摘要/);
+  assert.equal(films.children[1].querySelector('img'),null);
+  assert.match(films.children[1].textContent,/分析摘要 · 第二分P的采样概括/);
+  assert.match(films.children[0].textContent,/转场复现.*未出片项目/);
+  assert.match(films.children[0].textContent,/0:21\.5–0:24/);
+  await get('video-next').handlers.click();
+  assert.equal(get('video-page').textContent,'第 2 / 2 页');
+  await get('video-browse-samples').handlers.click();
+  assert.match(get('video-cards').textContent,/转场复现/);
+  assert.doesNotMatch(get('video-cards').textContent,/未出片项目/);
+  get('video-search').value='不存在的样片';
+  await get('video-search').handlers.input();
+  assert.match(get('video-cards').textContent,/没有符合条件的样片/);
+  await get('video-browse-films').handlers.click();
+  assert.equal(get('video-page').textContent,'第 2 / 2 页');
+  await get('video-prev').handlers.click();
+  assert.equal(all(films.children[0]).find(node=>node.className.includes('video-film-toggle')).getAttribute('aria-expanded'),'true');
+  get('video-search').value='霓虹城市';
+  await get('video-search').handlers.input();
+  assert.equal(get('video-pagination').hidden,true);
+  assert.equal(analysisCards(films)[0].getAttribute('data-analysis-id'),'b-success');
+  await get('video-browse-samples').handlers.click();
+  assert.equal(get('video-search').value,'不存在的样片');
   assert.ok(requests.every(row=>row.method==='GET'));
 });
 
@@ -546,6 +612,7 @@ test('video approval form waits for submission and keeps its chosen version acro
   t.after(()=>{globalThis.FormData=NativeFormData;});
   const app=mountVideoLibrary(formDoc,{root,fetcher,storage:memoryStorage(),uuid:()=>uuid,schedule:()=>1,unschedule:()=>{}});
   await app.ready;
+  await get('video-browse-samples').handlers.click();
   await all(get('video-cards')).find(row=>row.tagName==='BUTTON'&&row.textContent===p.title).handlers.click();
   await all(get('video-detail')).find(row=>row.tagName==='BUTTON'&&row.textContent==='认可并验证换内容').handlers.click();
   assert.equal(sent.length,0);assert.equal(get('video-minutes').value,'60');

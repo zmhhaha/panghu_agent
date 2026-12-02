@@ -43,12 +43,13 @@ class Response:
 class Transport:
     def __init__(self, media, *, change=False):
         self.media, self.calls, self.change = media, [], change
+        self.description = '制作札记\n第二段'
 
     def open(self, url, *, budget, method='GET', headers=None):
         budget.begin()
         self.calls.append((url, method, headers))
         if 'x/web-interface/view' in url:
-            body = dict(code=0, data=dict(bvid='BV1BxWu6SESe', title='A video',
+            body = dict(code=0, data=dict(bvid='BV1BxWu6SESe', title='A video', desc=self.description,
                 pages=[dict(cid=123, duration=2)]))
             return Response(json.dumps(body).encode(), budget)
         if 'x/player/playurl' in url:
@@ -189,14 +190,20 @@ def test_redirect_to_private_address_is_rejected_before_connect(monkeypatch):
 def test_bilibili_describe_uses_metadata_only_and_omits_playback_urls(tmp_path, video):
     transport = Transport(video)
     adapter = RemoteReferenceMedia(tmp_path, transport=transport)
-    source = adapter.describe('https://www.bilibili.com/video/BV1BxWu6SESe/')
+    url = 'https://www.bilibili.com/video/BV1BxWu6SESe/'
+    source, description = adapter.describe_for_catalogue(url)
     assert len(transport.calls) == 2
+    assert description == transport.description
+    assert 'description' not in source and 'desc' not in source
     assert source['source_id'] == 'bilibili:BV1BxWu6SESe:p1'
     assert source['width'] == 1280 and source['height'] == 720
     assert source['source_identity_scope'] == 'provider_metadata'
     assert len(source['quality']['available']) == 2
     assert 'cdn.bilivideo.com' not in json.dumps(source)
     assert 'media_sha256' not in source
+    transport.description = '更新后的简介'
+    assert adapter.describe(url) == source
+    assert adapter.observe(source, times=[.5])['source_snapshot'] == source
     assert list(tmp_path.iterdir()) == []
 
 

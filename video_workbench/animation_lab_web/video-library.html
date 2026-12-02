@@ -28,9 +28,26 @@
       <section id="video-home" aria-labelledby="video-title">
         <div class="page-heading"><div><p class="eyebrow">观察参考 · 真实绘制 · 比较学习</p><h1 id="video-title">视频学习库</h1><p class="muted">从一个明确效果片段中学习画面、运动机制与节奏。保留源码、完整视频和参考对照，再换内容验证方法。</p></div><span id="video-count" class="count"></span></div>
         <p id="video-availability" class="muted" role="status"></p>
-        <div class="gallery-tools"><label class="search-label" for="video-search">查找项目或参考<input id="video-search" type="search" placeholder="名称或学习目标" autocomplete="off"></label></div>
-        <div id="video-cards" class="gallery-grid" aria-live="polite"></div>
-        <section id="video-analyses-section" class="video-analysis-library" hidden aria-labelledby="video-analyses-title"><div class="page-heading"><div><h2 id="video-analyses-title">参考视频</h2><p class="small muted">打开卡片查看分析与候选，再选择要学习的片段。</p></div></div><div id="video-analyses" class="gallery-grid"></div></section>
+        <div class="video-browse-tools">
+          <div class="video-browse-switch" role="group" aria-label="浏览方式">
+            <button id="video-browse-films" class="button" type="button" aria-pressed="true" aria-controls="video-analyses-section">按原片</button>
+            <button id="video-browse-samples" class="button" type="button" aria-pressed="false" aria-controls="video-cards">按样片</button>
+          </div>
+          <label class="search-label" for="video-search">
+            <span id="video-search-label">查找原片</span>
+            <input id="video-search" type="search" placeholder="搜索原片名称" autocomplete="off">
+          </label>
+        </div>
+        <section id="video-analyses-section" aria-labelledby="video-analyses-title">
+          <h2 id="video-analyses-title" class="video-visually-hidden">参考视频</h2>
+          <div id="video-analyses" class="video-film-list"></div>
+        </section>
+        <div id="video-cards" class="gallery-grid" aria-live="polite" hidden></div>
+        <nav id="video-pagination" class="video-pagination" aria-label="学习库分页" hidden>
+          <button id="video-prev" class="button secondary" type="button">上一页</button>
+          <span id="video-page" class="small muted" aria-live="polite" aria-atomic="true"></span>
+          <button id="video-next" class="button secondary" type="button">下一页</button>
+        </nav>
         <div id="video-empty" class="empty-state" hidden><span aria-hidden="true">▷</span><h2>从一段想学会的效果开始</h2><p>明确要学习的画面、运动或节奏。先复现参考片段，再在预算允许时换内容验证一次。</p><button id="video-empty-new" class="button primary" type="button">提交参考片段</button></div>
       </section>
       <section id="video-detail" hidden aria-label="学习项目详情"></section>
