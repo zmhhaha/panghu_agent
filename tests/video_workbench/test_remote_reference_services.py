@@ -10,9 +10,12 @@ import pytest
 
 from agent_service.contracts import ServiceError, digest
 from video_workbench.picture_learning_service import PictureLearningService
+from video_workbench.remote_reference_media import SOURCE_METADATA_CHANGED
 from video_workbench.video_learning_service import VideoLearningService
+from video_workbench.visual_sampling import VisualSamplingService
+from test_native_sampling import receipt
 from test_picture_learning_service import Gateway, Renderer
-from test_video_learning_service import Gateway as VideoGateway
+from test_video_learning_service import Gateway as VideoGateway, Renderer as VideoRenderer, finish, real_mp4
 
 
 URL = 'https://example.com/reference.mp4'
@@ -247,6 +250,103 @@ def test_technical_retry_reuses_evidence_and_fresh_experiment_fetches_again(tmp_
     service.advance(OWNER, retry['latest_experiment_id'])
     fresh = service.experiment(OWNER, project['id'], dict(request_id=uuid4().hex, mode='fresh'))
     assert len(remote.reads) == 2 and fresh['state'] == 'queued'
+
+
+@pytest.fixture
+def finished_remote_clip(tmp_path, real_mp4):
+    class SamplingGateway(VideoGateway):
+        def model_frame_receipt(self, job_id):
+            document = self._job(job_id)['document']
+            files = next(files for uploaded, files in self.uploads if uploaded == document)
+            return receipt(document['observation']['frames'], files)
+
+    remote = Remote()
+    author, reviewer = SamplingGateway(), SamplingGateway()
+    service = VideoLearningService(tmp_path / 'videos', author_gateway=author,
+        review_gateway=reviewer, renderer=VideoRenderer(tmp_path / 'renders', real_mp4),
+        remote_media_adapter=remote)
+    service.sampling_service = VisualSamplingService(tmp_path / 'samples')
+    ref, _ = register(service, picture=False)
+    project = service.start(OWNER, dict(request_id=uuid4().hex, title='Retain scoped frames',
+        goal='Improve the approach phase.', reference_ids=[ref['id']],
+        width=320, height=180, start_seconds=21, end_seconds=23, use_wikiskill=False))
+    project = finish(service, project)
+    assert project['state'] == 'completed', project.get('error')
+    return service, remote, project
+
+
+def test_continue_uses_retained_clip_after_metadata_drift(finished_remote_clip, monkeypatch):
+    service, remote, project = finished_remote_clip
+    prior_id = project['latest_experiment_id']
+    prior = service.store.read('experiments', OWNER, prior_id)['frozen']
+    fresh_observe = remote.observe
+    reads = []
+
+    def changed(source, *, times, **kwargs):
+        reads.append((source['source_id'], times))
+        raise ServiceError(SOURCE_METADATA_CHANGED, 409)
+
+    monkeypatch.setattr(remote, 'observe', changed)
+    fresh = dict(request_id=uuid4().hex, mode='fresh', use_wikiskill=False)
+    with pytest.raises(ServiceError, match=SOURCE_METADATA_CHANGED):
+        service.experiment(OWNER, project['id'], fresh)
+    body = dict(fresh, request_id=uuid4().hex, mode='continue')
+    continued = service.experiment(OWNER, project['id'], body)
+    eid = continued['latest_experiment_id']
+    assert eid != prior_id and continued['state'] == 'queued'
+    assert service.experiment(OWNER, project['id'], body)['latest_experiment_id'] == eid
+    frozen = service.store.read('experiments', OWNER, eid)['frozen']
+    assert frozen['reference_observation_retained_only'] is True
+    assert frozen['reference_sources'] == prior['reference_sources']
+    assert frozen['reference_observation'] == prior['reference_observation']
+    finished = finish(service, continued)
+    assert finished['state'] == 'completed', finished
+    for gateway in (service.author, service.reviewer):
+        document, files = gateway.uploads[-1]
+        assert document['experiment_id'] == eid
+        assert document['constraints']['reference_observation_retained_only'] is True
+        assert not document['observation_request_history']
+        references = [f for f in document['observation']['frames'] if f['purpose'] == 'reference']
+        assert [f['sha256'] for f in references] == [
+            f['sha256'] for f in prior['reference_observation']['frames']]
+        assert all(hashlib.sha256(files[f['file_name']]).hexdigest() == f['sha256'] for f in references)
+        handoff = dict(schema=service.protocol.RESULT_SCHEMA, input_sha256=digest(document),
+            mode=document['mode'], evidence_scope='sampled_frames_only', source=None, review=None,
+            transfer_task=None, method=None, observation_request=dict(
+                reference_id=prior['reference_sources'][0]['reference_id'],
+                times=[21.5], quality='detail', reason='Inspect the transition.'))
+        with pytest.raises(ServiceError, match='reference_observation_retained_only'):
+            service.protocol.validate_result(handoff, digest(document), document)
+    assert len(reads) == 2
+
+    monkeypatch.setattr(remote, 'observe', fresh_observe)
+    refreshed = service.experiment(OWNER, project['id'], dict(body, request_id=uuid4().hex))
+    run = service.store.read('experiments', OWNER, refreshed['latest_experiment_id'])
+    assert 'reference_observation_retained_only' not in run['frozen']
+    assert len(remote.reads) == 2
+
+
+@pytest.mark.parametrize('problem, code', [
+    ('identity', 'remote_reference_sampling_unavailable'),
+    ('blob', 'picture_learning_artifact_changed'),
+])
+def test_continue_rejects_unrelated_source_or_changed_frame(finished_remote_clip, monkeypatch, problem, code):
+    service, remote, project = finished_remote_clip
+    prior_id = project['latest_experiment_id']
+    previous = service.store.read('experiments', OWNER, prior_id)['frozen']
+    failure = SOURCE_METADATA_CHANGED if problem == 'blob' else 'remote_reference_source_changed'
+    if problem == 'blob':
+        sha = previous['reference_observation']['frames'][0]['sha256']
+        service.store.blob_path(sha).write_bytes(b'changed pixels')
+
+    def changed(*args, **kwargs):
+        raise ServiceError(failure, 409)
+
+    monkeypatch.setattr(remote, 'observe', changed)
+    with pytest.raises(ServiceError, match=code):
+        service.experiment(OWNER, project['id'], dict(request_id=uuid4().hex, mode='continue',
+            use_wikiskill=False))
+    assert service.get(OWNER, project['id'])['latest_experiment_id'] == prior_id
 
 
 def test_video_remote_clip_and_independent_analysis_use_same_source_without_storing_video(tmp_path):

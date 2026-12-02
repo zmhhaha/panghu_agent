@@ -31,6 +31,7 @@ from agent_service.contracts import ServiceError, digest
 
 
 SOURCE_SCHEMA = 'video.remote-reference-source.v1'
+SOURCE_METADATA_CHANGED = 'remote_reference_source_changed_metadata'
 MAX_DURATION = 6 * 60 * 60
 MAX_DETAIL_BYTES = 2 * 1024 * 1024
 MAX_OVERVIEW_BYTES = 96 * 1024
@@ -736,8 +737,10 @@ class RemoteReferenceMedia:
         crop = validate_crop(crop)
         budget = _Budget(deadline_at, self.max_fetch_bytes)
         current, media_url, headers, _ = self._resolve(source.get('source_url'), budget)
-        _require(current['source_snapshot_sha256'] == source.get('source_snapshot_sha256')
-            and current['source_id'] == source.get('source_id'), 'remote_reference_source_changed', 409)
+        _require(all(current[key] == source.get(key) for key in ('provider', 'source_id', 'source_url')),
+            'remote_reference_source_changed', 409)
+        _require(current['source_snapshot_sha256'] == source.get('source_snapshot_sha256'),
+            SOURCE_METADATA_CHANGED, 409)
         frames, requests, seen = [], [], {}
         with tempfile.TemporaryDirectory(prefix='remote-observation-', dir=self.root) as directory:
             with _RangeProxy(self.transport, media_url, budget, headers) as proxy:

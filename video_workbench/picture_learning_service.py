@@ -511,7 +511,7 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                     learned_method=deepcopy(candidate.get('method')))
             budget = self._budget(body, prior['budget'])
             self._refresh_remote_frozen(frozen, deadline_at=now + budget['max_seconds'],
-                observation_scope='experiment-'+eid)
+                observation_scope='experiment-'+eid, allow_retained_clip=mode == 'continue')
             if self.protocol is protocol:
                 self._refresh_still_frozen(frozen, eid, owner, now+budget['max_seconds'])
         run = (self._new_manual_transfer(owner, project_id, eid, body, now) if mode == 'transfer'

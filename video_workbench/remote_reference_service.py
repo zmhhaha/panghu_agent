@@ -9,7 +9,9 @@ import math
 import re
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.reference_observation_contract import validate_remote_frame
 from .picture_learning_store import identifier, new_id, owner_id, require
+from .remote_reference_media import SOURCE_METADATA_CHANGED
 
 
 SOURCE_TYPE = 'video-url'
@@ -192,6 +194,7 @@ class RemoteReferenceServiceMixin:
         saved=sampler.prepare(owner,sampling_id,source,policy,provider=provider,deadline_at=deadline_at)
         require(saved.get('error')!='remote_reference_frame_outside_scope',
             'remote_reference_frame_outside_scope',409)
+        require(saved.get('error') != SOURCE_METADATA_CHANGED, SOURCE_METADATA_CHANGED, 409)
         require(saved.get('status')=='completed','remote_reference_sampling_unavailable',409)
         observed=deepcopy(saved['source']['observation'])
         rows=sampler.read_frames(owner,sampling_id)
@@ -229,16 +232,50 @@ class RemoteReferenceServiceMixin:
             'remote_reference_frame_outside_scope', 409)
         return observed
 
-    def _refresh_remote_frozen(self, frozen, *, deadline_at,observation_scope=None):
+    def _verify_retained_remote_clip(self, frozen, source):
+        observation = frozen.get('reference_observation') or {}
+        coverage = observation.get('coverage') or {}
+        frames = observation.get('frames')
+        start, end = source['start_seconds'], source['end_seconds']
+        require(frozen.get('reference_sources') == [source]
+            and finite(start) and finite(end) and 0 <= start < end <= source['duration_seconds']
+            and coverage.get('scope') == 'sampled_frames_only'
+            and coverage.get('source_snapshot_sha256') == source['source_snapshot_sha256']
+            and coverage.get('source_identity_scope') == 'provider_metadata'
+            and type(frames) is list and bool(frames),
+            'remote_reference_retained_evidence_invalid', 409)
+        for frame in frames:
+            actual, relative = frame.get('actual_pts'), frame.get('clip_time')
+            require(frame.get('reference_id') == source['reference_id']
+                and frame.get('source_snapshot_sha256') == source['source_snapshot_sha256']
+                and finite(actual) and finite(relative)
+                and math.isclose(relative, actual - start, rel_tol=0, abs_tol=1e-6)
+                and 'time_base' in frame and 'pts_ticks' in frame,
+                'remote_reference_retained_evidence_invalid', 409)
+            validate_remote_frame(dict(frame, purpose='reference'), [source])
+            self.store.read_blob(frame.get('sha256'))
+
+    def _refresh_remote_frozen(self, frozen, *, deadline_at, observation_scope=None,
+                               allow_retained_clip=False):
         refs = frozen['references']
         if 'clip' in frozen:
             ref = refs[0]
             if remote_reference(ref):
                 clip = frozen['clip']
-                frozen['reference_observation'] = self._remote_sample_reference(ref,
-                    clip['start_seconds'], clip['end_seconds'], deadline_at=deadline_at,observation_scope=observation_scope)
-                frozen['reference_sources'] = [self._remote_source_input(ref,
-                    clip['start_seconds'], clip['end_seconds'])]
+                start, end = clip['start_seconds'], clip['end_seconds']
+                source = self._remote_source_input(ref, start, end)
+                try:
+                    observed = self._remote_sample_reference(ref, start, end,
+                        deadline_at=deadline_at, observation_scope=observation_scope)
+                except ServiceError as error:
+                    if not allow_retained_clip or error.code != SOURCE_METADATA_CHANGED:
+                        raise
+                    self._verify_retained_remote_clip(frozen, source)
+                    frozen['reference_observation_retained_only'] = True
+                else:
+                    frozen['reference_observation'] = observed
+                    frozen['reference_sources'] = [source]
+                    frozen.pop('reference_observation_retained_only', None)
         else:
             frozen.update(self._remote_picture_frozen(refs, deadline_at=deadline_at,observation_scope=observation_scope))
 
@@ -308,6 +345,11 @@ class RemoteReferenceServiceMixin:
                 for frame in document['observation']['frames'] if frame['purpose'] == 'reference'],
             'selection': 'One anchor per reference and latest requested detail frames within role input capacity.',
             'continuous_motion_verified': False, 'audio_verified': False}
+        if run['frozen'].get('reference_observation_retained_only'):
+            document['constraints']['reference_observation_retained_only'] = True
+            document['observation']['coverage']['selection'] = (
+                'Previously captured frames from this clip. The source metadata changed. '
+                'Use the supplied frames and finish the current role without requesting more frames.')
         return document
 
     def _queue_remote_observation(self, run, operation, result):

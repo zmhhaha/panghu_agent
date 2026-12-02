@@ -129,6 +129,8 @@ def validate_result(result, context):
     request = result.get('observation_request')
     if request is None:
         return False
+    require(not context['constraints'].get('reference_observation_retained_only'),
+        'reference_observation_retained_only')
     require(context['work_kind'] == 'reproduction' and context['mode'] != 'transfer_plan',
         'reference_observation_transfer_forbidden')
     require(len(context.get('observation_request_history', [])) < MAX_REQUESTS,
@@ -143,7 +145,9 @@ def validate_result(result, context):
 
 PROMPT = '''
 REMOTE REFERENCE OBSERVATIONS: reference_sources are scoped source descriptors, not observed pixels.
-Use only supplied image pixels as visual evidence. If more reference detail or times are necessary,
+Use only supplied image pixels as visual evidence. When constraints.reference_observation_retained_only
+is true, use only the previously captured frames and finish your normal role output without an
+observation_request. Otherwise, if more reference detail or times are necessary,
 use the existing write tool to write output.json as a REFERENCE READ HANDOFF and finish immediately.
 Keep the normal result schema/input_sha256/mode/evidence_scope; set source, review, transfer_task
 and method to null; add observation_request = {"reference_id":"the permitted reference id",
