@@ -91,7 +91,8 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
             HISTORICAL_BUNDLES, VideoAnimationFilmModuleMixedProfile,
         )
         if bundle_revision in HISTORICAL_BUNDLES:
-            VideoAnimationFilmModuleMixedProfile(bundle_revision).validate_task(task)
+            revision_vision = type(task) is dict and 'revision_evidence_sha256' in task
+            VideoAnimationFilmModuleMixedProfile(bundle_revision, revision_vision=revision_vision).validate_task(task)
             return True
     from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
     from agent_service.profiles.evaluation_skill_task import FIELD
@@ -744,7 +745,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     elif {'skill_search', 'skill_read'} & set(environment.tools):
         from agent_service.skill_tools import verified_skill_tools_extensions
         try:
-            extensions += verified_skill_tools_extensions()
+            extensions += verified_skill_tools_extensions(environment.name)
         except (OSError, ValueError):
             raise ServiceError('candidate_probe_invalid', 422) from None
     elif 'read_compilation_input' in environment.tools:

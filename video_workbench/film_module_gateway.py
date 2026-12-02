@@ -3,13 +3,16 @@
 Reuse the frozen Skill transport and host-observed tool evidence. A registered
 implementation does not grant a caller or make an unadmitted profile ready.
 """
+from agent_service.contracts import canonical_bytes, digest
+from agent_service.film_revision_evidence import MANIFEST_NAME, validate_revision_evidence
 from agent_service.profiles.video_animation_film_module import (
     PROFILE, INPUT_NAME, INPUT_ROLE, RESULT_NAME, INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     VideoAnimationFilmModuleProfile,
 )
 from agent_service.profiles.video_animation_film_module_contract import validate_result
 from .creative_film_module_contract import validate_module_input
-from .skill_production_gateway import SkillProductionAgentGateway
+from .skill_production_gateway import SkillProductionAgentGateway, _require
+from .visual_sampling import verify_delivery
 
 
 class HistoricalFilmModuleAgentGateway(SkillProductionAgentGateway):
@@ -28,6 +31,9 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
         PROFILE as profile, VideoAnimationFilmModuleMixedProfile as profile_implementation)
     from agent_service.profiles.video_animation_film_module_mixed_contract import validate_result as _result_validator
     validate_result = staticmethod(_result_validator)
+
+    def for_revision_evidence(self, evidence):
+        return _FilmModuleRevisionAgentGateway(self.client, self.skill_adapter, self.profile_revision, evidence)
 
     def _historical(self, document):
         return (HistoricalFilmModuleAgentGateway(self.client, self.skill_adapter, self.profile_revision)
@@ -49,3 +55,43 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
     def validate_input_receipt(self, document, input_ref):
         gateway = self._historical(document) or self
         gateway._refs(document, input_ref)
+
+
+class _FilmModuleRevisionAgentGateway(FilmModuleAgentGateway):
+    """Hold one immutable attachment through upload, replay and stopped collection."""
+
+    def __init__(self, client, skill_adapter, profile_revision, evidence):
+        super().__init__(client, skill_adapter, profile_revision)
+        self.attachment = validate_revision_evidence(evidence)
+
+    def _historical(self, document):
+        _require(document.get('schema') == 'video.animation-film-module-input.v2',
+            'film_revision_evidence_mixed_author_required', 409)
+        return None
+
+    def _files(self, document):
+        files, delivery = super()._files(document)
+        files[MANIFEST_NAME] = canonical_bytes(self.attachment['manifest'])
+        files.update(self.attachment['files'])
+        limits = self.profile_implementation.limits
+        _require(len(files) <= limits.max_input_files and sum(map(len, files.values())) <= limits.max_input_total_bytes,
+            'skill_production_inputs_too_large', 413)
+        return files, delivery
+
+    def _task(self, document, input_sha256):
+        return dict(input_sha256=input_sha256, revision_evidence_sha256=digest(self.attachment['manifest']))
+
+    def preflight(self, deadline_at):
+        route = super().preflight(deadline_at)
+        _require('vision' in route['required_model_capabilities'],
+            'film_revision_vision_not_admitted', 503)
+        return route
+
+    def verify_revision_delivery(self, job):
+        receipt = self._remote(self.client.model_image_evidence, job['job_id'])
+        _require(type(receipt) is dict and receipt.get('schema') == 'agent-model-image-evidence.v1'
+            and receipt.get('job_id') == job['job_id']
+            and receipt.get('attempt_id') == job['attempt']['attempt_id']
+            and receipt.get('request_sha256') == job['stop_proof']['request_sha256'],
+            'film_revision_evidence_delivery_mismatch', 409)
+        return verify_delivery(self.attachment['manifest']['frames'], self.attachment['files'], receipt)

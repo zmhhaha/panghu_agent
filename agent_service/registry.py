@@ -226,10 +226,13 @@ class ToolEnvironment(_Record):
                     or self.revision != compilation_input_environment_revision(self.model_dump(mode='json'))):
                 raise ValueError('Compilation reader requires its fixed extension identity and tool scope')
         elif {'skill_search', 'skill_read'} & set(self.tools):
-            from .skill_tools import (SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE,
-                                      skill_tools_environment_revision)
-            if (self.name != SKILL_TOOLS_ENVIRONMENT_NAME or set(self.tools) != TOOL_SCOPE
-                    or self.revision != skill_tools_environment_revision(self.model_dump(mode='json'))):
+            from .skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME,
+                                      TOOL_SCOPE, skill_tools_environment_revision)
+            if (self.name not in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME}
+                    or set(self.tools) != TOOL_SCOPE
+                    or self.revision != skill_tools_environment_revision(self.model_dump(mode='json'))
+                    or self.name == FILM_REVISION_ENVIRONMENT_NAME
+                    and self.capabilities != ('video-animation-film-module-output.v2',)):
                 raise ValueError('Skill tools require their fixed extensions and exact tool scope')
         elif 'read_inputs' in self.tools:
             from .input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
@@ -300,6 +303,11 @@ def _identity(contract, bundle, environment, binding):
     c, b, e, x = (_parse(cls, value) for cls, value in
                   ((TaskContract, contract), (CapabilityBundle, bundle),
                    (ToolEnvironment, environment), (ExecutionBinding, binding)))
+    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+    if (e.name == FILM_REVISION_ENVIRONMENT_NAME
+            and (c.name != 'video.animation-film-module.v2' or b.revision != 'animation-film-module-v7'
+                 or 'vision' not in x.model_policy.capabilities)):
+        raise ValueError('Film revision environment requires the mixed author and an image-capable model')
     if ((x.profile, x.profile_revision) != (c.name, c.revision)
             or (x.bundle.name, x.bundle.revision) != (b.name, b.revision)
             or (x.tool_environment.name, x.tool_environment.revision) != (e.name, e.revision)

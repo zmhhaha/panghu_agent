@@ -138,8 +138,11 @@ def resume(runs, owner, run_id, expected_revision, idem):
             previous_error=child['error'], previous_finished_at=child['finished_at'],
             film_deadline_at=child['deadline_at'], native_completion=collected['native'],
             completion_event=collected['event'], package_sha256=digest(package), created_at=time.time())
+        options = {}
+        if 'revision_model_delivery' in collected:
+            options['revision_delivery'] = collected['revision_model_delivery']
         version = service.register_module_result(db, child, package,
-            completion=dict(native=collected['native'], event=collected['event']))
+            completion=dict(native=collected['native'], event=collected['event']), **options)
         runs._bind_module_result(run, index, child, package, predecessor)
         receipt['version_id'] = version['id']
         receipt['sha256'] = digest(receipt)

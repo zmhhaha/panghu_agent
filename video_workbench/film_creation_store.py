@@ -136,6 +136,9 @@ class FilmCreationStore:
                 CREATE TABLE IF NOT EXISTS film_module_resources (
                     operation_id TEXT PRIMARY KEY,owner TEXT NOT NULL,project_id TEXT NOT NULL,
                     document TEXT NOT NULL,envelope BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS film_module_revision_frames (
+                    operation_id TEXT NOT NULL,owner TEXT NOT NULL,file_name TEXT NOT NULL,data BLOB NOT NULL,
+                    PRIMARY KEY(operation_id,file_name));
                 CREATE TABLE IF NOT EXISTS film_prepared_resources (
                     resource_version_id TEXT PRIMARY KEY,owner TEXT NOT NULL,project_id TEXT NOT NULL,
                     document TEXT NOT NULL,envelope BLOB NOT NULL);
@@ -665,7 +668,19 @@ class FilmCreationStore:
         require(requested is None or requested == expected, 'film_creation_rendering_requirements_changed', 409)
         return expected
 
-    def start_module(self, owner, project_id, scene_id, request, idem):
+    def module_revision_evidence(self, owner, operation_id):
+        from agent_service.film_revision_evidence import validate_revision_evidence
+
+        with self.store.transaction() as db:
+            op = self._read(db, 'module', operation_id, owner)
+            manifest = op.get('revision_evidence')
+            require(manifest is not None, 'film_revision_evidence_not_found', 404)
+            files = {row['file_name']: bytes(row['data']) for row in db.execute(
+                'SELECT file_name,data FROM film_module_revision_frames WHERE owner=? AND operation_id=?',
+                (owner, operation_id))}
+            return validate_revision_evidence(dict(manifest=manifest, files=files))
+
+    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
@@ -674,7 +689,12 @@ class FilmCreationStore:
             'film_creation_rendering_requirements_incomplete')
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
-        fingerprint = digest(dict(project_id=project_id, scene_id=scene_id, request=request))
+        identity = dict(project_id=project_id, scene_id=scene_id, request=request)
+        if revision_evidence is not None:
+            from agent_service.film_revision_evidence import validate_revision_evidence
+            revision_evidence = validate_revision_evidence(revision_evidence)
+            identity['revision_evidence_sha256'] = digest(revision_evidence['manifest'])
+        fingerprint = digest(identity)
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'module', fingerprint):
                 return replay
@@ -818,6 +838,21 @@ class FilmCreationStore:
                     resource_submit_attempted=False, resource_status='queued', resource_stop_proven=False)
             if base_reference is not None:
                 op['base_module_reference'] = base_reference
+            if revision_evidence is not None:
+                manifest = revision_evidence['manifest']
+                source = manifest['source']
+                source_run = db.execute('SELECT document FROM production_runs WHERE id=? AND owner=? AND project_id=?',
+                    (source['run_id'], owner, project_id)).fetchone()
+                source_run = json.loads(source_run[0]) if source_run is not None else {}
+                source_items = source_run.get('items', [])
+                require(source['scene_id'] == scene_id and source['film_sha256'] == request['film_sha256']
+                    and source['module_version_id'] == request.get('base_module_version_id')
+                    and source_run.get('film_sha256') == request['film_sha256'] and index < len(source_items)
+                    and source_items[index].get('module_version_id') == source['module_version_id'],
+                    'film_revision_evidence_task_mismatch', 409)
+                op['revision_evidence'] = manifest
+                db.executemany('INSERT INTO film_module_revision_frames VALUES(?,?,?,?)',
+                    [(op['id'], owner, name, raw) for name, raw in revision_evidence['files'].items()])
             db.execute('INSERT INTO film_module_operations VALUES(?,?,?,?,?,?,?)',
                 (op['id'], owner, project_id, scene_id, idem, fingerprint, packed(op)))
             return self.public(op)
@@ -1036,7 +1071,13 @@ class FilmCreationStore:
         return package
 
     @staticmethod
-    def register_module_result(db, op, package, *, completion=None):
+    def register_module_result(db, op, package, *, completion=None, revision_delivery=None):
+        if 'revision_evidence' in op:
+            expected_frames = [row['frame_id'] for row in op['revision_evidence']['frames']]
+            require(type(revision_delivery) is dict and revision_delivery.get('frame_ids') == expected_frames
+                and revision_delivery.get('evidence_scope') == 'completed_upstream_transport',
+                'film_revision_evidence_delivery_mismatch', 409)
+            op['revision_model_delivery'] = deepcopy(revision_delivery)
         now = time.time()
         version = dict(id=str(uuid4()), operation_id=op['id'], owner=op['owner'],
             project_id=op['project_id'], scene_id=op['scene_id'], film_sha256=op['film_sha256'],
@@ -1049,7 +1090,7 @@ class FilmCreationStore:
         FilmCreationStore._write(db, op)
         return version
 
-    def complete_module(self, operation_id, delivered, *, read_completion=None):
+    def complete_module(self, operation_id, delivered, *, read_completion=None, revision_delivery=None):
         op = self.operation('module', operation_id)
         package = self.module_result_package(op, delivered)
         completion = None
@@ -1069,7 +1110,8 @@ class FilmCreationStore:
                     if expired:
                         from .production_module_completion import verify_completion
                         verify_completion(op, completion)
-                    self.register_module_result(db, op, package, completion=completion if expired else None)
+                    self.register_module_result(db, op, package, completion=completion if expired else None,
+                        revision_delivery=revision_delivery)
                     return self.public(op)
             # A terminal event is needed only when collection misses the deadline.
             # Keep the transaction closed while reading that event from Agent.

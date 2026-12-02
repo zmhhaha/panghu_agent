@@ -10,7 +10,9 @@ from .video_animation_film_module_mixed_contract import (
     require, checksum, validate_input, validate_result, normalize_agent_result,
 )
 from ..animation_skills_contract import MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, bundle_files
-from ..contracts import InlineFile, canonical_bytes
+from ..contracts import InlineFile, canonical_bytes, digest
+from ..film_revision_evidence import (MANIFEST_NAME as REVISION_MANIFEST_NAME, MAX_MANIFEST_BYTES,
+    MAX_IMAGE_BYTES, validate_revision_evidence, validate_revision_manifest)
 from ..engines import StopEvidence
 from ..skill_tool_evidence import load_skill_bundle, SkillToolObserver, validate_tool_evidence
 
@@ -82,13 +84,20 @@ class VideoAnimationFilmModuleMixedProfile:
         max_artifact_bytes=OUTPUT_MAX_BYTES + MAX_TOOL_EVIDENCE_BYTES,
         max_artifact_file_bytes=max(OUTPUT_MAX_BYTES, MAX_TOOL_EVIDENCE_BYTES), max_artifact_files=2)
 
-    def __init__(self, bundle_revision=BUNDLE_REVISION):
-        require(bundle_revision in HISTORICAL_BUNDLES, 'film_module_bundle_integrity')
+    def __init__(self, bundle_revision=BUNDLE_REVISION, *, revision_vision=False):
+        require(bundle_revision in HISTORICAL_BUNDLES and (not revision_vision or bundle_revision == BUNDLE_REVISION),
+            'film_module_bundle_integrity')
         self.bundle_revision = bundle_revision
+        self.revision_vision = revision_vision
+        if revision_vision:
+            self.required_model_capabilities = ('text', 'tool_calls', 'vision')
 
     def validate_task(self, task):
-        require(type(task) is dict and set(task) == {'input_sha256'})
+        require(type(task) is dict and (set(task) == {'input_sha256'}
+            or self.revision_vision and set(task) == {'input_sha256', 'revision_evidence_sha256'}))
         checksum(task['input_sha256'])
+        if 'revision_evidence_sha256' in task:
+            checksum(task['revision_evidence_sha256'])
 
     def _input(self, workspace, task, input_root=None):
         self.validate_task(task)
@@ -101,6 +110,19 @@ class VideoAnimationFilmModuleMixedProfile:
         require(snapshot == context['skill_catalog'], 'film_module_catalog_binding_mismatch')
         expected = {row.name: row.content() for row in bundle_files(snapshot, packages)}
         expected[INPUT_NAME] = raw
+        if 'revision_evidence_sha256' in task:
+            attachment = _read(root, REVISION_MANIFEST_NAME, MAX_MANIFEST_BYTES)
+            manifest = validate_revision_manifest(decode_video_json(attachment))
+            source = manifest['source']
+            require(canonical_bytes(manifest) == attachment and digest(manifest) == task['revision_evidence_sha256']
+                and context['base_module'] is not None and source['scene_id'] == context['scene']['scene_id']
+                and source['film_sha256'] == context['film_context']['film_sha256'],
+                'film_revision_evidence_task_mismatch', 409)
+            files = {row['file_name']: _read(root, row['file_name'], MAX_IMAGE_BYTES)
+                     for row in manifest['frames']}
+            validate_revision_evidence(dict(manifest=manifest, files=files))
+            expected[REVISION_MANIFEST_NAME] = attachment
+            expected.update(files)
         entries = list(root.rglob('*'))
         require(not any(path.is_symlink() or getattr(path, 'is_junction', lambda: False)()
                         for path in [root, *root.parents, *entries]), 'film_module_unexpected_input')
@@ -120,7 +142,13 @@ class VideoAnimationFilmModuleMixedProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
-        return build_prompt_for_bundle(task, self.bundle_revision)
+        prompt = build_prompt_for_bundle({'input_sha256': task['input_sha256']}, self.bundle_revision)
+        if 'revision_evidence_sha256' in task:
+            prompt += ('\nThe fixed read_inputs call also supplies the sampled preview images and their immutable '
+                'time and source manifest, SHA-256 ' + task['revision_evidence_sha256'] + '. '
+                'Use those actual images together with the frozen base source and the requested correction. '
+                'Keep their observed timing and scope distinct from creative instructions.')
+        return prompt
 
     def collect_output(self, workspace, envelope, proof):
         require(False, 'film_module_host_evidence_required', 409)

@@ -12,7 +12,8 @@ from agent_service.deploy.animation_review_catalog import _model, _pool
 from agent_service.deploy.video_catalog import append_row, registry, require
 from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
 from agent_service.profiles import implementation
-from agent_service.skill_tools import SKILL_TOOLS_ENVIRONMENT_NAME, skill_tools_environment_revision
+from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME,
+    skill_tools_environment_revision)
 from agent_service.registry import (CapabilityBundle, ExecutionBinding, TaskContract,
     ToolEnvironment, binding_fingerprint, required_model_capabilities)
 from agent_service.worker_entry import HostConfig, PI_ADAPTER_REVISION, host_policy
@@ -49,9 +50,11 @@ def measure_mixed_rendering_bundle(profile):
 
 
 def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_manifests,
-        source_pool_id, model_policy=None, runtime_revision=None,
+        source_pool_id, model_policy=None, runtime_revision=None, revision_vision=False,
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     module = role(profile)
+    require(type(revision_vision) is bool and (not revision_vision or profile == 'video.animation-film-module.v2'),
+        'mixed_rendering_revision_vision_profile_invalid')
     role_name = profile.replace('.', '-')
     bundle_revision = module.BUNDLE_REVISION
     bundle_manifest_sha = module.BUNDLE_MANIFEST_SHA256
@@ -68,8 +71,14 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     source_environment = existing.environment(source_binding.tool_environment.name,
                                                source_binding.tool_environment.revision)
     require(source_environment is not None, 'animation_production_source_environment_required')
+    model_capabilities = {'text', 'tool_calls'}
+    if revision_vision:
+        model_capabilities.add('vision')
+        if model_policy is None:
+            model_policy = source_binding.model_policy.model_dump(mode='json')
+            model_policy['capabilities'] = sorted(set(model_policy['capabilities']) | {'vision'})
     model = _model(source_binding.model_policy if model_policy is None else model_policy,
-                   {'text', 'tool_calls'}, 'animation_production_model_policy_required')
+                   model_capabilities, 'animation_production_model_policy_required')
     handler = implementation(profile)
     contract = TaskContract.model_validate(dict(name=profile, revision='1',
         task_schema=handler.task_schema, output_schema=handler.output_schema,
@@ -81,7 +90,10 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
         license='MIT', required_tools=list(handler.required_tools),
         resources=[dict(name='manifest.json', sha256=bundle_manifest_sha)]
             + [dict(name=row['path'], sha256=row['sha256']) for row in rows]))
-    environment_data = dict(name=SKILL_TOOLS_ENVIRONMENT_NAME if skills else READ_INPUTS_ENVIRONMENT_NAME,
+    environment_name = SKILL_TOOLS_ENVIRONMENT_NAME if skills else READ_INPUTS_ENVIRONMENT_NAME
+    if revision_vision:
+        environment_name = FILM_REVISION_ENVIRONMENT_NAME
+    environment_data = dict(name=environment_name,
         tools=list(handler.required_tools), capabilities=[handler.output_schema],
         image_digest=worker_image.rsplit('@', 1)[1],
         runtime_revision=runtime_revision or source_environment.runtime_revision)
@@ -138,7 +150,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
             acceptance_suite=SUITES[profile],
             worker_host_config_map=host_name, worker_pool_id=host_name,
             model_policy_sha256=digest(model.model_dump(mode='json')),
-            required_model_capabilities=sorted(contract.required_model_capabilities),
+            required_model_capabilities=sorted(model_capabilities),
             max_model_calls_per_attempt=16 if profile == 'video.animation-film-module.v2' else 8, route_enabled=False, pool_enabled=False,
             acceptance_created=False, uid_reserved=False)],
         bundles=[dict(bundle_revision=bundle_revision,
@@ -159,7 +171,7 @@ def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expect
 
 
 def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_binding_id,
-        expected_binding_revision, worker_image, resource_manifests, runtime_revision=None,
+        expected_binding_revision, worker_image, resource_manifests, runtime_revision=None, revision_vision=False,
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     """Prepare a disabled replacement for one active planner or author binding."""
     require(profile in {'video.joint-plan.v3', 'video.animation-film-module.v2'}, 'mixed_rendering_profile_invalid')
@@ -173,7 +185,9 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
             'joint_plan_upgrade_active_binding_mismatch')
     old_binding = previous.binding(*selector)
     require(old_binding.bundle.revision in role_module.HISTORICAL_BUNDLES
-            and old_binding.bundle.revision != role_module.BUNDLE_REVISION, 'joint_plan_upgrade_source_bundle_invalid')
+        and (old_binding.bundle.revision != role_module.BUNDLE_REVISION
+            or revision_vision and old_binding.tool_environment.name == SKILL_TOOLS_ENVIRONMENT_NAME),
+        'joint_plan_upgrade_source_bundle_invalid')
     pools = [pool for pool in current['kubernetes_workers'] if pool['enabled']
              and (pool.get('binding_id'), pool.get('binding_revision')) == selector]
     require(len(pools) == 1, 'joint_plan_upgrade_active_pool_required')
@@ -185,7 +199,8 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
     staged['routes'].pop(index)
     candidate, hosts, report = prepare_mixed_rendering_catalog(
         staged, profile=profile, worker_image=worker_image, resource_manifests=resource_manifests,
-        source_pool_id=pools[0]['pool_id'], runtime_revision=runtime_revision, model_proxy_url=model_proxy_url)
+        source_pool_id=pools[0]['pool_id'], runtime_revision=runtime_revision,
+        revision_vision=revision_vision, model_proxy_url=model_proxy_url)
     replacement = candidate['routes'].pop()
     require(replacement['profile'] == profile and not replacement['enabled']
             and replacement['binding_revision'] != expected_binding_revision, 'joint_plan_upgrade_new_binding_required')

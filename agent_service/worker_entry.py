@@ -458,7 +458,7 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
         elif {'skill_search', 'skill_read'} & set(environment.tools):
             from .skill_tools import verified_skill_tools_extensions
             try:
-                extensions += verified_skill_tools_extensions()
+                extensions += verified_skill_tools_extensions(environment.name)
             except (OSError, ValueError):
                 raise WorkerConfigError() from None
         elif 'read_compilation_input' in environment.tools:

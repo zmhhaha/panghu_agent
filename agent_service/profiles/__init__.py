@@ -12,7 +12,9 @@ def implementation_for_binding(policy):
         from .video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
         if policy.execution_binding is None:
             raise ValueError('Missing film module execution binding')
-        return VideoAnimationFilmModuleMixedProfile(policy.execution_binding.bundle_revision)
+        from ..skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+        return VideoAnimationFilmModuleMixedProfile(policy.execution_binding.bundle_revision,
+            revision_vision=policy.execution_binding.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME)
     return implementation(policy.name, policy.revision)
 
 

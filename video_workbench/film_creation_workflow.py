@@ -198,7 +198,7 @@ class FilmCreationWorkflow:
             and child.get('job_id') and self.gateway is not None)
         job = self.gateway.lookup(operation_id)
         require(type(job) is dict and job.get('job_id') == child['job_id'])
-        self.gateway._refs(child['document'], child['input_ref'])
+        self._module_gateway(child)._refs(child['document'], child['input_ref'])
         artifacts = self.gateway._remote(self.gateway.client.artifacts, child['job_id'])
         return native_evidence(child, job, artifacts)
 
@@ -212,10 +212,14 @@ class FilmCreationWorkflow:
             and child['stop_proven'] is True and not child['cancel_requested'] and self.gateway is not None,
             ERROR, 409)
         completion = self._verified_module_completion(child, self.gateway.lookup(operation_id))
-        self.gateway.validate_input_receipt(child['document'], child['input_ref'])
-        delivered = self.gateway.collect(child['job_id'], child['input_sha256'], child['document'],
+        gateway = self._module_gateway(child)
+        gateway.validate_input_receipt(child['document'], child['input_ref'])
+        delivered = gateway.collect(child['job_id'], child['input_sha256'], child['document'],
             expected_manifest_sha256=completion['native']['artifact_manifest_sha256'])
-        return dict(completion, package=self.creation.module_result_package(child, delivered))
+        recovered = dict(completion, package=self.creation.module_result_package(child, delivered))
+        if 'revision_evidence' in child:
+            recovered['revision_model_delivery'] = gateway.verify_revision_delivery(gateway.poll(child['job_id']))
+        return recovered
 
     def _verified_module_completion(self, op, job):
         from .production_module_completion import ERROR, verify_event
@@ -244,16 +248,19 @@ class FilmCreationWorkflow:
             raise ServiceError('film_resource_not_admitted', 503)
         return validate_producer_capabilities(self.resource_client.capabilities(owner), context)
 
-    def start_module(self, owner, project_id, scene_id, request, idem):
+    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None):
         try:
             self.creation.module_by_request_key(owner, idem)
         except ServiceError as exc:
             if exc.status != 404:
                 raise
             self.readiness()
+            if revision_evidence is not None:
+                self.gateway.for_revision_evidence(revision_evidence).preflight(time.time() + 600)
             if 'resource_authoring' in request:
                 self.preflight_resources(owner)
-        return self.creation.start_module(owner, project_id, scene_id, request, idem)
+        options = {} if revision_evidence is None else {'revision_evidence': revision_evidence}
+        return self.creation.start_module(owner, project_id, scene_id, request, idem, **options)
 
     def start_render(self, owner, project_id, request, idem):
         try:
@@ -364,6 +371,12 @@ class FilmCreationWorkflow:
                     raise ServiceError('film_source_runtime_receipt_mismatch', 409)
         self.readiness()
 
+    def _module_gateway(self, op):
+        if 'revision_evidence' in op:
+            evidence = self.creation.module_revision_evidence(op['owner'], op['id'])
+            return self.gateway.for_revision_evidence(evidence)
+        return self.gateway
+
     def _module(self, initial):
         op = self.creation.operation('module', initial['id'])
         if op['status'] not in ACTIVE:
@@ -379,6 +392,7 @@ class FilmCreationWorkflow:
             op = self.creation.operation('module', op['id'])
         if self.gateway is None:
             raise ServiceError('film_module_profile_unavailable', 503)
+        gateway = self._module_gateway(op)
         if not op['job_id']:
             if not op['submit_attempted']:
                 self._new_admission(op)
@@ -387,9 +401,9 @@ class FilmCreationWorkflow:
                 if op['cancel_requested']:
                     return
                 if op['input_ref'] is None:
-                    receipt = self.gateway.upload(op['document'])
+                    receipt = gateway.upload(op['document'])
                     op = self.creation.update_operation('module', op['id'], input_ref=receipt)
-                admit = self.gateway.prepare_submission(op['id'], op['document'], op['deadline_at'], input_ref=op['input_ref'])
+                admit = gateway.prepare_submission(op['id'], op['document'], op['deadline_at'], input_ref=op['input_ref'])
                 if self.stopping.is_set():
                     return
                 op = self.creation.claim_submission('module', op['id'])
@@ -424,9 +438,12 @@ class FilmCreationWorkflow:
                 return
             self.creation.update_operation('module', op['id'], stop_proven=True)
             if state == 'completed':
-                delivered = self.gateway.collect(op['job_id'], op['input_sha256'], op['document'])
+                delivered = gateway.collect(op['job_id'], op['input_sha256'], op['document'])
+                options = {}
+                if 'revision_evidence' in op:
+                    options['revision_delivery'] = gateway.verify_revision_delivery(job)
                 self.creation.complete_module(op['id'], delivered,
-                    read_completion=lambda: self._verified_module_completion(op, job))
+                    read_completion=lambda: self._verified_module_completion(op, job), **options)
             else:
                 self.creation.update_operation('module', op['id'],
                     status='failed' if state == 'quarantined' else state,

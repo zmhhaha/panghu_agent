@@ -24,13 +24,15 @@ from agent_service.deploy.mixed_rendering_catalog import PROFILES, SUITES, role 
 from agent_service.profiles import implementation
 from agent_service.animation_skills_contract import bundle_files
 from agent_service.skill_tool_evidence import load_skill_bundle, validate_tool_evidence
-from agent_service.skill_tools import (SKILL_TOOLS_ENVIRONMENT_NAME,
-    SKILL_TOOLS_EXTENSION_SHA256, SKILL_TASK_EXTENSION_SHA256,
+from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, FILM_REVISION_EXTENSION_SHA256,
+    SKILL_TOOLS_ENVIRONMENT_NAME, SKILL_TOOLS_EXTENSION_SHA256, SKILL_TASK_EXTENSION_SHA256,
     skill_tools_environment_revision)
+from agent_service.film_revision_evidence import MANIFEST_NAME as REVISION_MANIFEST_NAME, validate_revision_evidence
 from agent_service.profiles.video import decode_video_json
 from agent_service.registry import binding_fingerprint, required_model_capabilities
 from agent_service.worker_entry import HostConfig, _host_registry, accepted_host, host_policy
 from video_workbench.animation_candidate_import import EXPORT_NAMES, _pod
+from video_workbench.visual_sampling import verify_delivery
 
 
 EVIDENCE_NAME = 'animation-skill-tool-evidence.json'
@@ -64,11 +66,15 @@ def _bundle(package, registry, binding, policy):
         and set(contract.required_tools) == set(bundle.required_tools) == set(environment.tools) == tools,
         'mixed_rendering_admission_contract_mismatch')
     if 'skill_search' in tools:
-        require(environment.name == SKILL_TOOLS_ENVIRONMENT_NAME
+        require(environment.name in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME}
             and environment.revision == skill_tools_environment_revision(environment.model_dump(mode='json'))
             and sha(_capture(package, 'read_skill_task_extension.mjs', 128 * 1024)) == SKILL_TASK_EXTENSION_SHA256
             and sha(_capture(package, 'skill_tools_extension.mjs', 128 * 1024)) == SKILL_TOOLS_EXTENSION_SHA256,
             'mixed_rendering_admission_tools_mismatch')
+        if environment.name == FILM_REVISION_ENVIRONMENT_NAME:
+            require('vision' in binding.model_policy.capabilities
+                and sha(_capture(package, 'read_film_revision_extension.mjs', 128 * 1024)) == FILM_REVISION_EXTENSION_SHA256,
+                'mixed_rendering_admission_tools_mismatch')
     else:
         from agent_service.input_tools import (READ_INPUTS_ENVIRONMENT_NAME,
             READ_INPUTS_EXTENSION_SHA256, read_inputs_environment_revision)
@@ -115,13 +121,31 @@ def _role_capture(root, envelope, result, raw):
         require(raw[name] == value, 'mixed_rendering_admission_input_mismatch')
     document = (module.validate_joint_plan_input(decode_video_json(raw[module.INPUT_NAME]))
         if envelope.profile == 'video.joint-plan.v3' else module.validate_input(decode_video_json(raw[module.INPUT_NAME])))
+    expected_task = {'input_sha256': digest(document)}
+    revision_manifest = None
+    if 'revision_evidence_sha256' in envelope.task:
+        require(envelope.profile == 'video.animation-film-module.v2' and REVISION_MANIFEST_NAME in inputs)
+        revision_manifest = decode_video_json(inputs[REVISION_MANIFEST_NAME])
+        require(type(revision_manifest) is dict and type(revision_manifest.get('frames')) is list
+            and all(type(row) is dict and type(row.get('file_name')) is str for row in revision_manifest['frames']))
+        revision_files = {row['file_name']: inputs.get(row['file_name']) for row in revision_manifest['frames']}
+        validate_revision_evidence(dict(manifest=revision_manifest, files=revision_files))
+        source = revision_manifest['source']
+        require(inputs[REVISION_MANIFEST_NAME] == canonical_bytes(revision_manifest)
+            and document['base_module'] is not None and source['scene_id'] == document['scene']['scene_id']
+            and source['film_sha256'] == document['film_context']['film_sha256'],
+            'mixed_rendering_admission_revision_evidence_mismatch')
+        expected_task['revision_evidence_sha256'] = digest(revision_manifest)
     require(raw[module.INPUT_NAME] == canonical_bytes(document)
-        and envelope.task == {'input_sha256': digest(document)}, 'mixed_rendering_admission_input_mismatch')
+        and envelope.task == expected_task, 'mixed_rendering_admission_input_mismatch')
     skills = 'skill_search' in handler.required_tools
     if skills:
         snapshot, packages = load_skill_bundle(root)
         expected = {item.name: item.content() for item in bundle_files(snapshot, packages)}
         expected[module.INPUT_NAME] = canonical_bytes(document)
+        if revision_manifest is not None:
+            expected[REVISION_MANIFEST_NAME] = inputs[REVISION_MANIFEST_NAME]
+            expected.update(revision_files)
         require(document['skill_catalog'] == snapshot and inputs == expected,
             'mixed_rendering_admission_input_mismatch')
     else:
@@ -135,6 +159,8 @@ def _role_capture(root, envelope, result, raw):
         require(item.content() == raw[item.name], 'mixed_rendering_admission_artifact_mismatch')
     value = decode_video_json(raw[module.RESULT_NAME])
     facts = {}
+    if revision_manifest is not None:
+        facts['_revision_manifest'] = revision_manifest
     if skills:
         evidence = validate_tool_evidence(decode_video_json(raw[EVIDENCE_NAME]), snapshot, packages,
             attempt_id=envelope.attempt_id, input_sha256=digest(document))
@@ -178,6 +204,16 @@ def assess_candidate(candidate_dir, *, source_root=None):
     record, observation = docs['candidate-evidence.json'], docs['candidate-result.json']['observations']
     host, policy, binding = candidate_config(docs['host-config.json'])
     registry = _host_registry(host)
+    revision_manifest = facts.pop('_revision_manifest', None)
+    require((revision_manifest is not None) == (binding.tool_environment.name == FILM_REVISION_ENVIRONMENT_NAME),
+        'mixed_rendering_admission_revision_evidence_required')
+    if revision_manifest is not None:
+        receipt = record.get('model_image_evidence')
+        require(type(receipt) is dict and receipt.get('schema') == 'agent-model-image-evidence.v1'
+            and receipt.get('job_id') == envelope.job_id and receipt.get('attempt_id') == envelope.attempt_id
+            and receipt.get('request_sha256') == envelope.request_sha256,
+            'mixed_rendering_admission_revision_delivery_mismatch')
+        facts['revision_model_delivery'] = verify_delivery(revision_manifest['frames'], inputs, receipt)
     combination = binding_fingerprint(registry.contract(profile, envelope.profile_revision),
         registry.bundle(binding.bundle.name, binding.bundle.revision),
         registry.environment(binding.tool_environment.name, binding.tool_environment.revision), binding)

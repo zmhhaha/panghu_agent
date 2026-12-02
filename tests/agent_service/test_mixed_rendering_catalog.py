@@ -128,3 +128,34 @@ def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_poo
     host, candidate_policy, candidate_binding = candidate_config(hosts[profile])
     assert not candidate_policy.enabled and candidate_binding.acceptance is None
     assert candidate_policy.execution_binding.bundle_revision == module.BUNDLE_REVISION
+
+
+def test_vision_upgrade_keeps_v7_prompt_bundle_and_previous_environment():
+    from agent_service.deploy.mixed_rendering_catalog import prepare_mixed_rendering_upgrade_candidate
+    from agent_service.profiles import implementation_for_binding
+    from agent_service.skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+
+    profile = 'video.animation-film-module.v2'
+    manifests, _ = measure_mixed_rendering_bundle(profile)
+    live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
+        resource_manifests=manifests, source_pool_id='existing-pool')
+    route = live['routes'][-1]
+    raw_binding = live['execution_bindings'][-1]
+    selector = (raw_binding['id'], raw_binding['revision'])
+    old_policy = registry(live).binding_policy(*selector)
+    raw_binding['acceptance'] = dict(suite=SUITES[profile], report_sha256='c' * 64,
+        combination_sha256=old_policy.execution_binding.combination_sha256)
+    route['enabled'] = True
+    live['kubernetes_workers'][-1].update(enabled=True, uid_start=12000000, uid_count=65536)
+    baseline = deepcopy(live)
+    staged, hosts, _ = prepare_mixed_rendering_upgrade_candidate(live, profile=profile,
+        expected_binding_id=selector[0], expected_binding_revision=selector[1], worker_image=IMAGE,
+        resource_manifests=manifests, revision_vision=True)
+    _, candidate, binding = candidate_config(hosts[profile])
+    assert live == baseline and not staged['routes'][-1]['enabled']
+    assert candidate.execution_binding.bundle_revision == old_policy.execution_binding.bundle_revision
+    assert candidate.execution_binding.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME
+    assert 'vision' in binding.model_policy.capabilities
+    assert registry(staged).binding_policy(*selector).pins() == registry(live).binding_policy(*selector).pins()
+    task = {'input_sha256': '1' * 64}
+    assert implementation_for_binding(candidate).build_prompt(task) == implementation_for_binding(old_policy).build_prompt(task)
