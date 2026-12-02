@@ -19,7 +19,7 @@ from test_animation_review_catalog import IMAGE, public_config
 
 @pytest.mark.parametrize(('role', 'revision'), [
     (film, 'animation-film-module-v5'), (film, 'animation-film-module-v6'),
-    (planner, 'video-joint-plan-v3'), (planner, 'video-joint-plan-v4'),
+    (planner, 'video-joint-plan-v3'), (planner, 'video-joint-plan-v4'), (planner, 'video-joint-plan-v5'),
 ])
 def test_registered_role_resource_measurement_uses_recorded_bundle_revision(monkeypatch, tmp_path, role, revision):
     source_root = role.BUNDLE_ROOT.parent
@@ -93,5 +93,5 @@ def test_registered_role_resource_measurement_uses_recorded_bundle_revision(monk
         if revision == 'video-joint-plan-v3':
             assert hashlib.sha256(prompt.encode()).hexdigest() == '1b9bec811fc7ae7f8183c001634b5409f4c029b0f1f032f95a443d4d86733ad1'
         else:
-            assert prompt == planner.VideoJointPlanMixedProfile().build_prompt(task)
+            assert prompt == planner.VideoJointPlanMixedProfile(revision).build_prompt(task)
             assert role.HISTORICAL_BUNDLES[revision][0] in prompt
