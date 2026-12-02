@@ -12,7 +12,7 @@ from agent_service.contracts import ServiceError,digest
 from video_workbench.app import create_app
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.scene_space_production import SceneSpaceProductionAdapter
-from test_scene_space_production import scene_env,gated_scene_env,legacy_env,begin,finish,OWNER
+from test_scene_space_production import scene_env,gated_scene_env,legacy_env,restore_queued_scene_run,finish,OWNER
 
 
 def raw_run(env,run_id):
@@ -41,7 +41,7 @@ def evidence_for(job,*,calls=4,tokens=120668):
 
 
 @pytest.fixture
-def recovery_env(gated_scene_env,monkeypatch):
+def recovery_env(gated_scene_env,monkeypatch,request):
     env=gated_scene_env
     submit=env.author.prepare_submission
     def unknown(*args,**kwargs):
@@ -55,7 +55,9 @@ def recovery_env(gated_scene_env,monkeypatch):
     document=env.adapter._render_document
     def unavailable(*args,**kwargs):raise ServiceError('scene_appearance_usage_unknown',409)
     monkeypatch.setattr(env.adapter,'_render_document',unavailable)
-    public=begin(env,key='original-source-failed');finish(env)
+    env.seed_has_evaluation_skill = getattr(request, 'param', True)
+    public = restore_queued_scene_run(env, with_skill=env.seed_has_evaluation_skill)
+    finish(env)
     source=raw_run(env,public['id'])
     assert source['status']=='failed' and source['error']=='scene_appearance_usage_unknown' and not source['draining']
     assert len(env.author.submissions)==1 and not env.reviewer.submissions and not env.renderer.submissions

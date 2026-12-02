@@ -25,7 +25,7 @@ from test_production_refinement_driver import baseline, state
 from test_production_refinement_shared_sampling import driver
 from test_visual_sampling_http import env as sampling_env, fake_decoder
 from test_film_review_proxy import work as proxy_work, OWNER as PROXY_OWNER, binding as proxy_binding
-from test_scene_space_production import gated_scene_env, scene_env, legacy_env, begin, finish, OWNER as SCENE_OWNER
+from test_scene_space_production import gated_scene_env, scene_env, legacy_env, restore_queued_scene_run, finish, OWNER as SCENE_OWNER
 from test_scene_source_recovery import recovery_env, raw_run, request_for as recovery_request
 from test_scene_review_continuation import continuation_env, request_for as continuation_request
 
@@ -172,7 +172,7 @@ def test_new_creation_run_uses_new_release_without_reinterpreting_existing_run(c
 
 def test_scene_static_review_uses_original_picture_package_and_frozen_gate(gated_scene_env):
     env = gated_scene_env
-    run = begin(env, key='frozen-scene-evaluation')
+    run = restore_queued_scene_run(env)
     env.adapter.evaluation_skills = NoNewFreeze()
     finish(env)
     row = env.adapter._read(SCENE_OWNER, run['id'])
@@ -187,20 +187,9 @@ def test_scene_static_review_uses_original_picture_package_and_frozen_gate(gated
     assert 'evaluation_skill_binding' not in job['document']
 
 
-def keep_historical_scene_configuration(monkeypatch):
-    from video_workbench.scene_space_production import SceneSpaceProductionAdapter
-    original = SceneSpaceProductionAdapter.freeze_configuration
-    def unbound(self, owner, project_id, **options):
-        options['freeze_evaluation'] = False
-        return original(self, owner, project_id, **options)
-    monkeypatch.setattr(SceneSpaceProductionAdapter, 'freeze_configuration', unbound)
-
-
-@pytest.mark.parametrize('historical', [False, True])
-def test_scene_source_recovery_inherits_binding_or_original_absence(request, monkeypatch, historical):
-    if historical:
-        keep_historical_scene_configuration(monkeypatch)
-    env = request.getfixturevalue('recovery_env')
+@pytest.mark.parametrize('recovery_env', [True, False], indirect=True, ids=['bound', 'unbound'])
+def test_scene_source_recovery_inherits_binding_or_original_absence(recovery_env):
+    env = recovery_env
     parent = raw_run(env, env.source['id'])
     frozen = deepcopy(parent['scene_space_configuration'].get('evaluation_skill_binding'))
     env.adapter.evaluation_skills = NoNewFreeze()
@@ -211,15 +200,13 @@ def test_scene_source_recovery_inherits_binding_or_original_absence(request, mon
     assert saved['configuration'] == parent['scene_space_configuration']
     job = next(iter(env.reviewer.jobs.values()))
     assert job.get('evaluation_skill_binding') == frozen
-    assert ('evaluation_skill_binding' in job) is not historical
+    assert ('evaluation_skill_binding' in job) is env.seed_has_evaluation_skill
     assert len(env.author.submissions) == 1
 
 
-@pytest.mark.parametrize('historical', [False, True])
-def test_scene_review_continuation_reuses_samples_and_original_review_content(request, monkeypatch, historical):
-    if historical:
-        keep_historical_scene_configuration(monkeypatch)
-    env = request.getfixturevalue('continuation_env')
+@pytest.mark.parametrize('recovery_env', [True, False], indirect=True, ids=['bound', 'unbound'])
+def test_scene_review_continuation_reuses_samples_and_original_review_content(continuation_env):
+    env = continuation_env
     parent = raw_run(env, env.parent['id'])
     old = env.adapter._read(SCENE_OWNER, parent['id'])
     frozen = deepcopy(parent['scene_space_configuration'].get('evaluation_skill_binding'))
@@ -233,7 +220,7 @@ def test_scene_review_continuation_reuses_samples_and_original_review_content(re
     assert saved['previews'] == old['previews'] and saved['source'] == old['source']
     job = env.reviewer._job(saved['review']['job_id'])
     assert job.get('evaluation_skill_binding') == frozen
-    assert ('evaluation_skill_binding' in job) is not historical
+    assert ('evaluation_skill_binding' in job) is env.seed_has_evaluation_skill
     assert len(env.author.submissions) == 1
 
 

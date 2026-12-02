@@ -36,7 +36,8 @@ TOKEN = 'unit-matrix-private-caller-' + 'a'*40
 @contextmanager
 def private_client(sampler, root):
     transport = FormalSamplingTransport(root, sampler)
-    idle = SimpleNamespace(pending=lambda limit=100: [])
+    idle = SimpleNamespace(pending=lambda limit=100: [],
+                           advance=lambda *_: pytest.fail('idle creation fixture was scheduled'))
     server = CreationHTTPServer(idle, TOKEN, sampling_transport=transport)
     worker = Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
     worker.start()

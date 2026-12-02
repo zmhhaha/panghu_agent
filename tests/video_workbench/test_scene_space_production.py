@@ -167,6 +167,33 @@ def gated_scene_env(scene_env):
     return env
 
 
+def restore_queued_scene_run(env, *, with_skill=True):
+    """Restore the pre-mixed admission from bdfc0bc, then use the normal replay entry point."""
+    path = Path(__file__).resolve().parents[1] / 'fixtures/scene_space/queued-review-run.json'
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    project, run = saved['project'], saved['run']
+    configuration = saved['configuration']
+    if with_skill:
+        configuration['evaluation_skill_binding'] = saved['evaluation_skill_binding']
+    checksum = saved['bound_configuration_sha256' if with_skill else 'unbound_configuration_sha256']
+    assert digest(configuration) == checksum
+    configuration['configuration_sha256'] = checksum
+    # Admission persisted two identical copies. The fixture stores their content once.
+    run['scene_space_configuration'] = run['film_creation_configuration'] = configuration
+    with env.store.transaction() as db:
+        db.execute('INSERT INTO projects (id, owner, document) VALUES (?, ?, ?)',
+                   (project['id'], OWNER, json.dumps(project)))
+        head = saved['head']
+        db.execute('INSERT INTO joint_plan_heads VALUES (?, ?, ?, ?)',
+                   (OWNER, project['id'], head['version_id'], head['applied_binding_sha256']))
+        db.execute('INSERT INTO production_runs VALUES (?, ?, ?, ?, ?, ?)',
+                   (run['id'], OWNER, project['id'], run['request_key'], saved['request_hash'], json.dumps(run)))
+    env.project = env.store.project(OWNER, project['id'])
+    replay = env.runs.start(OWNER, project['id'], saved['request'], run['request_key'])
+    assert replay['id'] == run['id'] and replay['status'] == 'queued'
+    return replay
+
+
 def begin(env,key='scene-space-production-test'):
     project=env.store.project(OWNER,env.project['id'])
     return env.runs.start(OWNER,project['id'],dict(expected_revision=project['revision'],

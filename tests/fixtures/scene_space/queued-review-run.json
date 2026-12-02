@@ -1,0 +1,332 @@
+{
+  "admission_commit": "bdfc0bc4ffcfcdcf89ad4c742b88aa6090204fd3",
+  "bound_configuration_sha256": "a282c2d4936fcdaecb9e5d94d64ab976bcb0a9293c9f22985c46c14b9ca14b99",
+  "configuration": {
+    "audio_modes": [
+      "silent"
+    ],
+    "author_profile": "video.picture-learning-author.v1",
+    "author_revision": "1",
+    "available": true,
+    "budget": {
+      "model": {
+        "limit_calls": 16,
+        "limit_tokens": 1000000,
+        "used_calls": 0,
+        "used_tokens": 0
+      },
+      "render": {
+        "limit_seconds": 3600,
+        "max_cached_pixels": 16777216,
+        "max_temporary_bytes": 134217728,
+        "used_seconds": 0
+      },
+      "revisions": {
+        "limit": 4,
+        "used": 0
+      }
+    },
+    "fps": 24,
+    "max_pre_export_repairs": 1,
+    "max_preview_clip_frames": 48,
+    "max_preview_frames": 3,
+    "max_seconds": 300,
+    "model_job_reserve_calls": 8,
+    "model_job_reserve_tokens": 262144,
+    "plan_repair_revision": 1,
+    "pre_export_gate_revision": 2,
+    "preview_min_score": 80,
+    "render_capability": {
+      "admitted": true,
+      "authoring_constraints": {},
+      "engines": [
+        "canvas"
+      ],
+      "host_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "runtime_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "renderer_mode": "scene-space",
+    "review_profile": "video.picture-learning-review.v1",
+    "review_revision": "1",
+    "schema": "video.scene-space-production-configuration.v1",
+    "visual_gate_scope": "actual_static_and_clip_samples_not_continuous_playback_or_user_acceptance"
+  },
+  "evaluation_skill_binding": {
+    "catalog_sha256": "2a0ce8a6959dd1ce8d96e3956c29e351e875f4a1bc57a0751ec58132d2be4b85",
+    "content_version": "e07aae489a406c26dd8d6d84ba8253e59f22bfc8",
+    "file_manifest": [
+      {
+        "bytes": 585,
+        "path": "SKILL.md",
+        "sha256": "647a33da6850030411fbd7a12f9bc3237d4be62fed5cbe20c68c6d3e75252a4a"
+      },
+      {
+        "bytes": 556,
+        "path": "references/guidance.md",
+        "sha256": "78d9bc3d765e11dbad3288bf87191cfb29c7bd3ab9392064c1c4277cbb6be4b7"
+      }
+    ],
+    "files": {
+      "SKILL.md": "---\nname: picture-learning-review\ndescription: Compare supplied reference, output and baseline still images using the original picture-learning review guidance.\n---\n\nUse this guidance for the existing still-image learning comparison. Read [the preserved review guidance](references/guidance.md).\n\nThis is an original-content export. The service still uses its existing bundled evaluator; runtime integration is pending. The framework supplies evidence and enforces its existing result contract.\n\nSee [provenance](provenance.json) for exact source snapshots, selected spans and hashes.\n",
+      "references/guidance.md": "In review mode, directly compare supplied reference, output and optional baseline images. Give concrete reasons for quality and regressions. Separate observed facts, hypotheses and unverified scope.\n\nScore is an independent model opinion, not technical acceptance or developer approval.\n\nRecommend stopping when further work has no clear useful direction;\n\nWhen a baseline image is supplied, directly compare it with the output against the reference and criteria\n\nDo not infer improvement from scores alone.\n\nNever prefer a baseline that was not supplied.\n"
+    },
+    "framework_recipe_sha256": "fa76c92c52d84db409413facb45058418147bf8f7a1c865436ddaf8a6edad3ab",
+    "package_sha256": "ae41976581c88873b3a9349912d2dce1026bf121ac6524384899463c84781677",
+    "provenance_sha256": "8e69e0a7cd4f782f9b1b8bdb3c19fd82d84433b3ec6bc6ce3e7e7d9fa539f82b",
+    "schema": "video.evaluation-skill-binding.v1",
+    "sha256": "234dcc26808c416fa2151f62640adb6c7946358f746fade1c9845a1059a86553",
+    "skill_id": "picture-learning-review",
+    "source_commit": "e07aae489a406c26dd8d6d84ba8253e59f22bfc8",
+    "source_repository": "https://github.com/zmhhaha/panghu_skills"
+  },
+  "head": {
+    "applied_binding_sha256": "51e4525d0eeb2cb64f3dd30108714c0058ec0af3bb4e1c1a68e0a87537e1892e",
+    "version_id": "adopted-plan-1"
+  },
+  "project": {
+    "id": "06750180-302f-421f-bded-b6a24e159d44",
+    "joint_plan": {
+      "version_id": "adopted-plan-1",
+      "visual_style": "连续水杯"
+    },
+    "production_mode": "motion",
+    "revision": 4,
+    "scenes": [
+      {
+        "duration_seconds": 8,
+        "format": "html",
+        "head_version_id": null,
+        "id": "62c27542-f2c8-461b-b87c-b7fede95e28e",
+        "leading_seconds": 0.25,
+        "narration": "第0段  原文。",
+        "production_mode": "motion",
+        "title": "片段0",
+        "trailing_seconds": 0.5,
+        "versions": [],
+        "visual_description": "随粒子运动观察密度变化"
+      },
+      {
+        "duration_seconds": 8,
+        "format": "html",
+        "head_version_id": null,
+        "id": "b2d33146-f7a0-4541-b095-805bca4f6b0a",
+        "leading_seconds": 0.25,
+        "narration": "第1段  原文。",
+        "production_mode": "motion",
+        "title": "片段1",
+        "trailing_seconds": 0.5,
+        "versions": [],
+        "visual_description": "随粒子运动观察密度变化"
+      }
+    ],
+    "script": "先观察整体，再观察粒子。",
+    "style": "同一水杯",
+    "title": "粒子如何扩散",
+    "updated_at": 1796177688.0887249
+  },
+  "request": {
+    "audio_mode": "silent",
+    "expected_revision": 4,
+    "joint_plan_version_id": "adopted-plan-1"
+  },
+  "request_hash": "1990f0ba99d0412e89caa8530eb05980e80988114a78c7e8155a29f0fa02b030",
+  "run": {
+    "audio_mode": "silent",
+    "binding_sha256": "6c947493772c567fa9e2c7e3b3bfaa369b0de9f957bf6f5879e94d3b91613615",
+    "blocked_reason": null,
+    "cancel_requested": false,
+    "continuity_schema": "video.film-context.v1",
+    "created_at": 1796177688.114885,
+    "draft_render_id": null,
+    "draft_render_source": "scene-space",
+    "draining": false,
+    "error": null,
+    "film": {
+      "content_binding_sha256": "6c947493772c567fa9e2c7e3b3bfaa369b0de9f957bf6f5879e94d3b91613615",
+      "joint_plan_version_id": "adopted-plan-1",
+      "project_id": "06750180-302f-421f-bded-b6a24e159d44",
+      "scenes": [
+        {
+          "audio_seconds": 0,
+          "audio_sha256": null,
+          "audio_version_id": null,
+          "clock_source": "silent",
+          "end_seconds": 8.0,
+          "leading_silence_seconds": 0,
+          "narration": "",
+          "scene_id": "62c27542-f2c8-461b-b87c-b7fede95e28e",
+          "start_seconds": 0.0,
+          "title": "片段0",
+          "trailing_silence_seconds": 8.0,
+          "visual_intent": "随粒子运动观察密度变化"
+        },
+        {
+          "audio_seconds": 0,
+          "audio_sha256": null,
+          "audio_version_id": null,
+          "clock_source": "silent",
+          "end_seconds": 16.0,
+          "leading_silence_seconds": 0,
+          "narration": "",
+          "scene_id": "b2d33146-f7a0-4541-b095-805bca4f6b0a",
+          "start_seconds": 8.0,
+          "title": "片段1",
+          "trailing_silence_seconds": 8.0,
+          "visual_intent": "随粒子运动观察密度变化"
+        }
+      ],
+      "schema": "video.hyperframes-film-clock.v1",
+      "script": "先观察整体，再观察粒子。",
+      "style": "连续水杯",
+      "title": "粒子如何扩散",
+      "total_seconds": 16.0,
+      "understanding_goal": "粒子如何扩散"
+    },
+    "film_sha256": "03aad4e0e4f698710ba6d53059ace7ee8b204c3d6758afb7126dd187eb0a1c3f",
+    "finished_at": null,
+    "frozen": {
+      "joint_plan": {
+        "version_id": "adopted-plan-1",
+        "visual_style": "连续水杯"
+      },
+      "provider": {
+        "model": "kokoro-rk3588",
+        "voice": "zm_yunjian"
+      },
+      "scenes": [
+        {
+          "audio_input": {
+            "narration": "第0段  原文。",
+            "settings": {
+              "model": "kokoro-rk3588",
+              "pronunciation": {},
+              "speed": 1.0,
+              "voice": "zm_yunjian"
+            },
+            "spoken_text": "第0段  原文。"
+          },
+          "duration_seconds": 8,
+          "format": "html",
+          "id": "62c27542-f2c8-461b-b87c-b7fede95e28e",
+          "joint_plan": null,
+          "leading_seconds": 0.25,
+          "semantic_binding": "f4f4fd10101e19e1da383ed4368daba0be32a545adb0d12d4a60d30b6b467a4f",
+          "title": "片段0",
+          "trailing_seconds": 0.5,
+          "visual_intent": "随粒子运动观察密度变化"
+        },
+        {
+          "audio_input": {
+            "narration": "第1段  原文。",
+            "settings": {
+              "model": "kokoro-rk3588",
+              "pronunciation": {},
+              "speed": 1.0,
+              "voice": "zm_yunjian"
+            },
+            "spoken_text": "第1段  原文。"
+          },
+          "duration_seconds": 8,
+          "format": "html",
+          "id": "b2d33146-f7a0-4541-b095-805bca4f6b0a",
+          "joint_plan": null,
+          "leading_seconds": 0.25,
+          "semantic_binding": "8803e9c3794e45a12330ed5dd1c55254a5292876b07e6a33e28d66b4e10a258b",
+          "title": "片段1",
+          "trailing_seconds": 0.5,
+          "visual_intent": "随粒子运动观察密度变化"
+        }
+      ],
+      "script": "先观察整体，再观察粒子。",
+      "style": "同一水杯",
+      "title": "粒子如何扩散"
+    },
+    "id": "ce8814f3-4b54-4a72-b41d-1d2251f7069a",
+    "intents": {},
+    "items": [
+      {
+        "audio_operation_id": null,
+        "audio_seconds": 0,
+        "audio_sha256": null,
+        "audio_status": "not_requested",
+        "audio_version_id": null,
+        "error": null,
+        "module_engine": null,
+        "module_operation_id": null,
+        "module_package_sha256": null,
+        "module_sha256": null,
+        "module_status": "queued",
+        "module_version_id": null,
+        "motion_operation_id": null,
+        "motion_version_id": null,
+        "scene_id": "62c27542-f2c8-461b-b87c-b7fede95e28e",
+        "status": "queued",
+        "title": "片段0"
+      },
+      {
+        "audio_operation_id": null,
+        "audio_seconds": 0,
+        "audio_sha256": null,
+        "audio_status": "not_requested",
+        "audio_version_id": null,
+        "error": null,
+        "module_engine": null,
+        "module_operation_id": null,
+        "module_package_sha256": null,
+        "module_sha256": null,
+        "module_status": "queued",
+        "module_version_id": null,
+        "motion_operation_id": null,
+        "motion_version_id": null,
+        "scene_id": "b2d33146-f7a0-4541-b095-805bca4f6b0a",
+        "status": "queued",
+        "title": "片段1"
+      }
+    ],
+    "joint_plan_version_id": "adopted-plan-1",
+    "module_targets": [
+      {
+        "module_id": "film-ce8814f34b544a72b41d-scene-000",
+        "namespace": "fce8814f34b544a72b41d_scene_000",
+        "transition_target": null
+      },
+      {
+        "module_id": "film-ce8814f34b544a72b41d-scene-001",
+        "namespace": "fce8814f34b544a72b41d_scene_001",
+        "transition_target": {
+          "module_id": "film-ce8814f34b544a72b41d-transition-001",
+          "namespace": "fce8814f34b544a72b41d_transition_001"
+        }
+      }
+    ],
+    "owner": "local-developer",
+    "phase": "module",
+    "project_id": "06750180-302f-421f-bded-b6a24e159d44",
+    "renderer_mode": "scene-space",
+    "request_key": "frozen-historical-review",
+    "scene_space": {
+      "error": null,
+      "plan_sha256": null,
+      "render_id": null,
+      "source_sha256": null,
+      "status": "pending",
+      "stop_proven": true
+    },
+    "sequence_lineage": {
+      "origin_run_id": "ce8814f3-4b54-4a72-b41d-1d2251f7069a",
+      "parent": null
+    },
+    "sequence_lineage_sha256": "831589d5a3e1b3591115967c6cebc825a1929d991dc11bdc9f1c748cdd6c54ce",
+    "sequence_registration": {
+      "error": null,
+      "parent_source": null,
+      "schema": "video.production-run-sequence-registration.v1",
+      "sequence_id": null,
+      "source": null,
+      "status": "awaiting_draft"
+    },
+    "status": "queued",
+    "voice": null
+  },
+  "unbound_configuration_sha256": "de5b9f5c6e27b4f887e31be31d7bb82561a99f838d519de9b939c41e6c9232e4"
+}
