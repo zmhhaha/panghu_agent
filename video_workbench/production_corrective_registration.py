@@ -33,7 +33,7 @@ FILES = RESULT_FILES | {'completed.json'}
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 OVERLAY_FIELDS = ('scene_index entry module_id original_entry_sha256 derived_entry_sha256 '
     'original_module_sha256 derived_module_sha256 derived_snapshot_sha256')
-MAX_SOURCE_OVERLAYS = 2
+MAX_SOURCE_OVERLAYS = 3
 
 
 def _sha(value):

@@ -273,15 +273,19 @@ def test_http_exposes_readonly_preflight_and_strict_same_run_request(continuatio
 
 
 @pytest.fixture
-def corrective_registration(env, tmp_path, monkeypatch):
+def corrective_registration(env, tmp_path, monkeypatch, request):
     from agent_service.contracts import canonical_bytes
     from video_workbench import production_corrective_registration as operator
     from video_workbench.production_sequence_store import ProductionSequenceStore
-    from test_production_film_runs import audio_phase, begin, finish_module
+    from test_production_film_runs import audio_phase, begin, current_plan_fixture, finish_module
+    from test_production_runs import seed
 
+    scene_count = getattr(request, 'param', 2)
+    if scene_count != len(env.project['scenes']):
+        env.project = current_plan_fixture(env.store, env.joint, seed(env.store, env.joint, count=scene_count))
     env.runs.sequence_store = env.sequences = ProductionSequenceStore(tmp_path / 'corrective-sequences.db')
     run = begin(env, 'corrective-registration-source')
-    audio_phase(env)
+    audio_phase(env, seconds=range(1, scene_count + 1))
     for _ in env.project['scenes']:
         finish_module(env, children(env, 'film_module_operations')[-1]['id'])
         env.runs.tick()
@@ -556,7 +560,8 @@ def test_corrective_overlay_registers_formal_source_with_original_authored_packa
             instruction='Correct the existing shot.'))
 
 
-def test_corrective_adjacent_overlays_register_in_order_and_freeze_both_proofs(
+@pytest.mark.parametrize('corrective_registration', [2, 3], indirect=True)
+def test_corrective_adjacent_overlays_register_in_order_and_freeze_all_proofs(
         corrective_registration, tmp_path, monkeypatch):
     from agent_service.contracts import canonical_bytes
     from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
@@ -577,9 +582,12 @@ def test_corrective_adjacent_overlays_register_in_order_and_freeze_both_proofs(
         edits.append((index, entry, candidate))
         paths.append(path)
         expected_modules.add(module['module_id'])
-    assert len(edits) == len(expected_modules) == 2
+    assert len(edits) == len(expected_modules) == len(source['items'])
     derived, proofs = case.operator.build_overlays(original, edits)
-    assert len(proofs) == 2
+    assert len(proofs) == len(edits)
+    if len(edits) == 3:
+        with pytest.raises(ServiceError, match=case.operator.INVALID):
+            case.operator.build_overlays(original, [*edits, edits[-1]])
     assert {module_id for module_id, checksum in derived['module_sha256'].items()
             if checksum != original['module_sha256'][module_id]} == expected_modules
     assert derived['recording_sha256'] == original['recording_sha256']
