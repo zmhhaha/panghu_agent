@@ -40,6 +40,8 @@ def prepared_after_deadline(env, monkeypatch):
         if sha == child['configuration']['bundle_manifest_sha256'])
     binding = dict(profile=role.PROFILE, profile_revision='1', bundle_name='animation-film-module',
         bundle_revision=revision)
+    if role is mixed:
+        binding['bundle_name'] = 'video-animation-film-module-v2'
     binding['sha256'] = digest(binding)
     attempt = dict(attempt_id=delivered['evidence']['attempt_id'], fence=1)
     native = dict(job_id=child['job_id'], business_ref='video-film-module:' + operation_id,
@@ -145,3 +147,20 @@ def test_fresh_collector_accepts_on_time_native_result_and_preserves_cancellatio
 
     result = env.creation.complete_module(child['id'], delivered, read_completion=read_completion)
     assert result['status'] == 'completed' and bool(result['version_id']) is not cancel_requested
+
+
+@pytest.mark.parametrize(('role', 'document_version', 'bundle_name'), [
+    (historical, 'v1', 'animation-film-module'),
+    (mixed, 'v2', 'video-animation-film-module-v2'),
+])
+def test_completion_evidence_requires_role_specific_bundle_name(env, monkeypatch, role, document_version, bundle_name):
+    _, child, _, native, _ = prepared_after_deadline(env, monkeypatch)
+    child['document']['schema'] = 'video.animation-film-module-input.' + document_version
+    child['configuration']['bundle_manifest_sha256'] = role.BUNDLE_MANIFEST_SHA256
+    binding = dict(profile=role.PROFILE, profile_revision='1', bundle_name=bundle_name,
+        bundle_revision=role.BUNDLE_REVISION)
+    native['pins'] = dict(profile=role.PROFILE, profile_revision='1', execution_binding=dict(binding, sha256=digest(binding)))
+    assert module_completion_evidence(child, native) is not None
+    binding['bundle_name'] = 'animation-film-module' if role is mixed else 'video-animation-film-module-v2'
+    native['pins']['execution_binding'] = dict(binding, sha256=digest(binding))
+    assert module_completion_evidence(child, native) is None

@@ -51,6 +51,7 @@ def module_completion_evidence(op, job):
     from agent_service.profiles import video_animation_film_module_mixed as mixed
 
     role = mixed if op['document'].get('schema') == 'video.animation-film-module-input.v2' else historical
+    bundle_name = role.PROFILE.replace('.', '-') if role is mixed else 'animation-film-module'
     if not (job.get('job_id') == op['job_id'] and job.get('business_ref') == 'video-film-module:' + op['id']
             and job.get('state') == 'completed' and stopped_module_job(job, role.PROFILE)
             and job.get('not_started') is False and job.get('publication_authorized') is False
@@ -65,7 +66,7 @@ def module_completion_evidence(op, job):
     binding = job['pins'].get('execution_binding')
     if not (type(binding) is dict and binding.get('profile') == role.PROFILE
             and binding.get('profile_revision') == job['pins']['profile_revision']
-            and binding.get('bundle_name') == 'animation-film-module'
+            and binding.get('bundle_name') == bundle_name
             and type(binding.get('bundle_revision')) is str
             and binding['bundle_revision'] in role.HISTORICAL_BUNDLES
             and role.HISTORICAL_BUNDLES[binding['bundle_revision']][1] == op['configuration']['bundle_manifest_sha256']):
