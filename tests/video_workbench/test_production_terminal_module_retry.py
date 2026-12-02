@@ -16,12 +16,12 @@ from test_production_module_preparation_resume import journal, snapshot
 from test_production_runs import seed, wav
 
 
-def job_for(child):
+def job_for(child, *, profile='video.animation-film-module.v1',
+            bundle_name='animation-film-module', bundle_revision='animation-film-module-v4'):
     attempt = dict(attempt_id=str(uuid4()), fence=42)
     proof = dict(stop_proven=True, **attempt, request_sha256='a' * 64, result_sha256='b' * 64,
         resource_ids=['synthetic-stopped-native-worker'], observed_at=time.time())
-    binding = dict(profile='video.animation-film-module.v1', profile_revision='1',
-        bundle_name='animation-film-module', bundle_revision='animation-film-module-v4')
+    binding = dict(profile=profile, profile_revision='1', bundle_name=bundle_name, bundle_revision=bundle_revision)
     binding['sha256'] = digest(binding)
     usage = dict(authoritative=True, all_attempts=True, job_id=child['job_id'], **attempt,
         state='failed', stop_proven=True, completeness='complete', attempt_count=1, request_count=1,
@@ -33,8 +33,8 @@ def job_for(child):
     return dict(job_id=child['job_id'], business_ref='video-film-module:' + child['id'], state='failed',
         error_code='worker_output_invalid', publication_authorized=False, not_started=False,
         artifact_manifest_sha256=None, checkpoint_ref=None, stop_proven=True, attempt=attempt,
-        stop_proof=proof, pins=dict(profile='video.animation-film-module.v1', profile_revision='1',
-            execution_binding=binding), usage_evidence=usage)
+        stop_proof=proof, pins=dict(profile=profile, profile_revision='1', execution_binding=binding),
+        usage_evidence=usage)
 
 
 def failed(env, monkeypatch):
@@ -141,11 +141,28 @@ def test_get_preflight_then_same_run_retry_retains_five_recordings_and_two_modul
     assert len(children(env, 'film_module_operations')) == 6 and state['calls'] == calls
 
 
+@pytest.mark.parametrize('bundle_name, eligible', [
+    ('video-animation-film-module-v2', True), ('animation-film-module', False),
+])
+def test_native_mixed_retry_uses_the_mixed_profile_bundle_identity(bundle_name, eligible):
+    from agent_service.profiles import video_animation_film_module_mixed as role
+
+    child = dict(id=str(uuid4()), job_id=str(uuid4()), document={'schema': role.INPUT_SCHEMA},
+        configuration={'bundle_manifest_sha256': role.BUNDLE_MANIFEST_SHA256})
+    job = job_for(child, profile=role.PROFILE, bundle_name=bundle_name, bundle_revision=role.BUNDLE_REVISION)
+    if eligible:
+        assert native_evidence(child, job, {'items': []})['native_job'] == job
+    else:
+        with pytest.raises(ServiceError, match='terminal_module_retry_unverified'):
+            native_evidence(child, job, {'items': []})
+
+
 @pytest.mark.parametrize('change', ['job_id', 'business_ref', 'profile', 'state', 'error', 'stop', 'fence',
     'request', 'result', 'usage', 'artifact', 'manifest', 'checkpoint', 'publication', 'bundle', 'binding', 'unknown_usage'])
 def test_native_proof_rejects_without_any_store_or_mutation(change):
     from agent_service.profiles.video_animation_film_module import BUNDLE_MANIFEST_SHA256
-    old = dict(id=str(uuid4()), job_id=str(uuid4()), configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256})
+    old = dict(id=str(uuid4()), job_id=str(uuid4()), document={'schema': 'video.animation-film-module-input.v1'},
+        configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256})
     state = dict(job=job_for(old), artifacts={'items': []})
     job = state['job']
     if change == 'job_id': job['job_id'] = str(uuid4())
