@@ -67,12 +67,13 @@ class ProductionShotPreviews:
             item = run['items'][index]
             versions = [r['module_version_id'] for r in run['items'][:index]] + [version_id]
             scene = run['film']['scenes'][index]
+            frozen_scene = run['frozen']['scenes'][index]
+            objective = frozen_scene.get('communication_objective') or scene.get('communication_objective') or {}
             row = dict(id=identity, owner=run['owner'], run_id=run['id'], project_id=run['project_id'],
                        index=index, scene_id=item['scene_id'], version_id=version_id, versions=versions,
                        original_film_sha256=run['film_sha256'], status='queued',
                        baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
-                       narration=scene['narration'], visual_relation=scene.get('communication_objective', {})
-                           .get('visual_relation', scene['visual_intent']))
+                       narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
             db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,NULL)',
                        (identity, row['owner'], row['run_id'], json.dumps(row, ensure_ascii=False)))
             return row
