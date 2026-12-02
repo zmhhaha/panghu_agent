@@ -147,3 +147,43 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
         caller_permission_update_required=True, route_enabled=False, pool_enabled=False,
         acceptance_created=False, uid_reserved=False, production_task_exercised=False,
         model_requests=0, secrets_created=False)
+
+
+def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expected_binding_revision,
+                                        worker_image, resource_manifests, runtime_revision=None,
+                                        model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
+    """Prepare an isolated disabled planner replacement for one named active binding."""
+    profile = 'video.joint-plan.v3'
+    previous = registry(current)
+    selector = (expected_binding_id, expected_binding_revision)
+    original = next((row for row in current['routes']
+                     if (row['profile'], row['profile_revision']) == (profile, '1')), None)
+    require(original is not None and original['enabled']
+            and (original['binding_id'], original['binding_revision']) == selector,
+            'joint_plan_upgrade_active_binding_mismatch')
+    old_binding = previous.binding(*selector)
+    planner = role(profile)
+    require(old_binding.bundle.revision in planner.HISTORICAL_BUNDLES
+            and old_binding.bundle.revision != planner.BUNDLE_REVISION, 'joint_plan_upgrade_source_bundle_invalid')
+    pools = [pool for pool in current['kubernetes_workers'] if pool['enabled']
+             and (pool.get('binding_id'), pool.get('binding_revision')) == selector]
+    require(len(pools) == 1, 'joint_plan_upgrade_active_pool_required')
+
+    # The ordinary preparer refuses to replace routes. Scope its input to this
+    # one candidate, retaining every immutable binding and other public record.
+    staged = deepcopy(current)
+    index = staged['routes'].index(original)
+    staged['routes'].pop(index)
+    candidate, hosts, report = prepare_mixed_rendering_catalog(
+        staged, profile=profile, worker_image=worker_image, resource_manifests=resource_manifests,
+        source_pool_id=pools[0]['pool_id'], runtime_revision=runtime_revision, model_proxy_url=model_proxy_url)
+    replacement = candidate['routes'].pop()
+    require(replacement['profile'] == profile and not replacement['enabled']
+            and replacement['binding_revision'] != expected_binding_revision, 'joint_plan_upgrade_new_binding_required')
+    candidate['routes'].insert(index, replacement)
+    registry(candidate)
+    caller_ready = any(row['caller'] == 'video-workbench' and profile in row['profiles'] for row in current['callers'])
+    return candidate, hosts, dict(report, before_sha256=digest(current), after_sha256=digest(candidate),
+        replaced_routes=[dict(index=index, before=deepcopy(original), after=deepcopy(replacement))],
+        existing_routes_preserved=len(current['routes']) - 1,
+        caller_permission_update_required=not caller_ready, old_pools_and_uids_preserved=True)

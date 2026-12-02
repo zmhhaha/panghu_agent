@@ -71,11 +71,15 @@ class RecordingWorker:
     """Only captures the accepted envelope; it never launches an engine."""
     def __init__(self):
         self.envelopes = []
+        self.renewals = []
 
     def start(self, envelope):
         self.envelopes.append(envelope)
         return dict(attempt_id=envelope.attempt_id, request_sha256=envelope.request_sha256,
                     state='running')
+
+    def renew(self, envelope, expires_at):
+        self.renewals.append((envelope.execution_binding, expires_at))
 
 
 def test_saved_binding_survives_registry_route_change_and_control_restart(tmp_path):
@@ -118,6 +122,7 @@ def test_saved_binding_survives_registry_route_change_and_control_restart(tmp_pa
             envelope = worker.envelopes[0]
             assert running['job_id'] == accepted['job_id']
             assert envelope.execution_binding == first.execution_binding
+            assert worker.renewals == [(first.execution_binding, running['lease_expires_at'])]
             assert first.matches(envelope) and not second.matches(envelope)
             # Public allocation validation rebuilds identity from persisted
             # state; it must agree with the dispatcher, including the binding.

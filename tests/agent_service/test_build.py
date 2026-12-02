@@ -53,6 +53,8 @@ def animation_profile_bundles():
         video_resource_plan_mixed as mixed_resource)
     return (
         (mixed_joint.BUNDLE_ROOT, mixed_joint.BUNDLE_FILES, mixed_joint.verified_bundle),
+        (mixed_joint.bundle_root('video-joint-plan-v3'), mixed_joint.BUNDLE_FILES,
+         lambda: mixed_joint.verified_bundle('video-joint-plan-v3')),
         (mixed_film.BUNDLE_ROOT, mixed_film.BUNDLE_FILES, mixed_film.verified_bundle),
         (mixed_film.BUNDLE_ROOT.parent / 'animation-film-module-v5', mixed_film.BUNDLE_FILES,
          lambda: mixed_film.verified_bundle('animation-film-module-v5')),
