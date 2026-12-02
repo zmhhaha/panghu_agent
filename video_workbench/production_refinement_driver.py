@@ -16,8 +16,9 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
-from .animation_observation import load_bundle, validate_model_frame_receipt
+from .animation_observation import FORMAL_OVERVIEW_SAMPLE_COUNT, load_bundle, validate_model_frame_receipt
 from .film_render_adapter import validate_film_render_result
+from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
 from .production_refinement_service import time_range_intersects
@@ -142,8 +143,8 @@ class ProductionRefinementDriver:
             duration = context['film']['total_seconds']
             # Uniform bounded evidence over the entire duration. This is
             # explicitly an overview; it cannot verify unsampled transitions.
-            fps = min(3, 23 / duration)
-            require(fps >= .25, 'production_refinement_review_duration_budget', 422)
+            require(0 < duration <= MAX_SECONDS, 'production_refinement_review_duration_budget', 422)
+            fps = min(3, FORMAL_OVERVIEW_SAMPLE_COUNT / duration)
             goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
             if context.get('review_goal_revision') == 'subtitle-checks-v1':

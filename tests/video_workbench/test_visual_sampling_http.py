@@ -14,6 +14,8 @@ import pytest
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
+from video_workbench import animation_observation
+from video_workbench.production_refinement_driver import ProductionRefinementDriver
 from video_workbench.visual_sampling import VisualSamplingService
 from video_workbench.visual_sampling_http import (
     FormalSamplingTransport, VisualSamplingClient, SCHEMA, CHUNK_BYTES, route_private)
@@ -222,6 +224,45 @@ def test_formal_transfer_uses_original_decoder_and_exports_original_bundle(env,m
     ffmpeg=[x for x in calls if '-show_entries' not in x]
     assert len(ffmpeg)==3
     assert all(x[x.index('-q:v')+1]=='4' and x[x.index('-vf')+1]=="scale='min(960,iw)':-2" for x in ffmpeg)
+
+
+@pytest.mark.parametrize('duration', [92, 150, 300])
+def test_formal_overview_samples_the_whole_film_on_a_bounded_grid(env, monkeypatch, duration):
+    calls = fake_decoder(monkeypatch, duration=duration)
+    raw = b'controlled-original-mp4'
+    checksum = hashlib.sha256(raw).hexdigest()
+    reviewer = SimpleNamespace(profile=visual.REVIEW_PACKED_PROFILE)
+    film = SimpleNamespace(video=lambda owner, version_id: raw)
+    driver = ProductionRefinementDriver(None, film, reviewer, env.root / 'review', sampling_client=env.client)
+    context = dict(owner=OWNER, project_id='project', film_sha256='a' * 64, snapshot_sha256='b' * 64,
+        source=dict(run_id='source-run', version_id='render', sha256=checksum),
+        film=dict(total_seconds=duration, understanding_goal='Explain the long scene sequence.', scenes=[]),
+        review_profile=reviewer.profile, review_deadline_at=env.deadline)
+    task = {'id': 'formal-long-overview'}
+    key = 'formal-overview'
+    sample_id = driver._sampling_id(key, context, task)
+    with pytest.raises(ServiceError, match='production_refinement_sampling_pending'):
+        driver._bundle(key, context, task)
+    assert env.client.get(OWNER, sample_id)['state'] == 'queued'
+    env.service.advance(OWNER, sample_id)
+    assert env.client.get(OWNER, sample_id)['state'] == 'completed'
+    document, files = driver._bundle(key, context, task)
+    times = [row['time_seconds'] for row in document['observation']['frames']]
+    assert document['observation']['windows'] == [dict(start_seconds=0, end_seconds=duration)]
+    assert not document['observation']['audio_available']
+    assert len(times) == 23 and times[0] == 0 and .95 * duration < times[-1] < duration
+    assert times == [round(index * duration / 23, 6) for index in range(23)]
+    assert files[visual.REVIEW_INPUT_NAME] == canonical_bytes(document)
+    assert len([args for args in calls if '-show_entries' not in args]) == len(times)
+
+
+def test_ordinary_media_decoder_still_rejects_below_the_existing_sampling_floor(env, monkeypatch):
+    fake_decoder(monkeypatch, duration=150)
+    media = env.root / 'ordinary.mp4'
+    media.write_bytes(b'ordinary-synthetic-media')
+    with pytest.raises(ServiceError, match='animation_observation_invalid'):
+        animation_observation.prepare_sampled_media(media, env.root / 'ordinary-evidence',
+            clip_id='ordinary-observation', goal='Read the supplied motion.', sample_fps=23 / 150)
 
 
 def test_manifest_clock_and_role_cannot_be_changed_on_read(env,monkeypatch):
