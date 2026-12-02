@@ -459,8 +459,19 @@ function jsonSection(doc, title, value, open = false, key = null) {
   if (key) stateKey(section, key);
   section.append(el(doc, 'summary', '', title), el(doc, 'pre', 'video-json', JSON.stringify(value, null, 2))); return section;
 }
-function reviewPanel(doc, review, key = null) {
+function reviewPanel(doc, review, key = null, admission = null) {
   const panel = el(doc, 'section', 'panel'); panel.append(el(doc, 'h3', '', '独立比较与剩余问题'));
+  if (Number.isInteger(admission?.minimum_score)) {
+    const notices = {
+      eligible: '已达 WikiSkill 入库线，可纳入下一次发布。',
+      below_threshold: '待优化 · WikiSkill 入库线为 ' + admission.minimum_score + ' 分。',
+      unreviewed: '完成评审后可检查 WikiSkill 入库资格。',
+      invalid_review: '当前评分缺少可核对的评审记录，入库资格待确认。',
+    };
+    if (Object.hasOwn(notices, admission.status)) {
+      panel.append(el(doc, 'p', 'small muted', notices[admission.status]));
+    }
+  }
   if (!review) { panel.append(el(doc, 'p', 'muted', '尚无评审结果。视频存在不代表效果已达标。')); return panel; }
   const summary = text(review.summary) || text(review.verdict) || text(review.conclusion);
   if (summary) panel.append(el(doc, 'p', '', summary));
@@ -788,7 +799,7 @@ export function renderVideoDetail(doc, project, {root, selection = null, onSelec
       () => onAdopt(candidate.id), {disabled: locked || candidate.id === project.adopted_candidate_id}));
     fragment.append(actions);
   }
-  const evidence = el(doc, 'div', 'video-evidence-grid'); evidence.append(reviewPanel(doc, candidate?.review ?? candidate?.assessment, sectionKey('review')));
+  const evidence = el(doc, 'div', 'video-evidence-grid'); evidence.append(reviewPanel(doc, candidate?.review ?? candidate?.assessment, sectionKey('review'), candidate?.wikiskill_admission));
   const scope = el(doc, 'section', 'panel'); scope.append(el(doc, 'h3', '', '本次验证范围'));
   const transfer = candidates.filter(row => (row.role ?? row.work_kind) === 'transfer');
   const transferRequested = current?.mode === 'transfer' || current?.work_kind === 'transfer' || ['planning', 'running', 'reviewed'].includes(current?.transfer_status);
@@ -821,7 +832,7 @@ export function renderVideoDetail(doc, project, {root, selection = null, onSelec
       for (const [kind, label] of [['source', '下载小样源码'], ['receipt', '下载小样渲染回执']]) {
         const link = externalArtifactLink(doc, label, candidateArtifact(attempt, kind, project.id), root, true); if (link) section.append(link);
       }
-      section.append(reviewPanel(doc, attempt.review, viewKey(project.id, experiment.id, attempt.id, 'internal-review'))); return section;
+      section.append(reviewPanel(doc, attempt.review, viewKey(project.id, experiment.id, attempt.id, 'internal-review'), attempt.wikiskill_admission)); return section;
     });
     if (attempts) { stateKey(attempts, viewKey(project.id, experiment.id, 'internal-attempts')); content.append(attempts); }
     if (onInspect) {

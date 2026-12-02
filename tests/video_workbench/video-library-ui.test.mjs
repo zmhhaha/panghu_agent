@@ -486,6 +486,18 @@ test('comparison uses actual video players and aligns reference original time wi
 const displayedProject = extra => project({candidates:[{id:'work',work_kind:'reproduction',media_url:'/api/video-lab/projects/video-one/artifacts/media'}],...extra});
 const detailsNamed = (host, name) => host.querySelectorAll('details').find(x=>x.querySelector('summary')?.textContent.startsWith(name));
 
+test('the selected video shows its verified WikiSkill eligibility', () => {
+  const p = displayedProject({candidates: [
+    {id:'earlier', review:{score:84}, wikiskill_admission:{score:84, minimum_score:85, status:'below_threshold'}},
+    {id:'later', review:{score:85}, wikiskill_admission:{score:85, minimum_score:85, status:'eligible'}},
+  ]});
+  const earlier = renderVideoDetail(doc,p,{root,selection:'earlier'});
+  assert.match(earlier.textContent,/待优化 · WikiSkill 入库线为 85 分/);
+  assert.doesNotMatch(earlier.textContent,/已达 WikiSkill 入库线/);
+  const later = renderVideoDetail(doc,p,{root,selection:'later'});
+  assert.match(later.textContent,/已达 WikiSkill 入库线，可纳入下一次发布/);
+});
+
 test('internal video studies remain history evidence with playable media and source links', () => {
   const p=project({candidates:[{id:'work',work_kind:'reproduction',media_url:'/api/video-lab/projects/video-one/artifacts/work'}],
     experiments:[{id:'exp',state:'running',frozen:{...fields},learning_progress:{phase:'probe_render',probes:[{id:'wave',goal:'wave shape',status:'authored'}],components:[]},
