@@ -161,6 +161,8 @@ class FilmCreationStore:
                 selection='draft_only', content_state='current' if current else 'stale')
             if op.get('result'):
                 result.update({key: value for key, value in op['result'].items() if key != 'path'})
+            if 'corrective_receipt_sha256' in op:
+                result['corrective_receipt_sha256'] = op['corrective_receipt_sha256']
             if op.get('git_registered') is True:
                 result['formal_registration'] = 'registered'
                 result['git_edit'] = {key: deepcopy(value) for key, value in op['git_edit'].items()

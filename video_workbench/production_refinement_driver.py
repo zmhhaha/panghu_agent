@@ -71,7 +71,8 @@ class ProductionRefinementDriver:
             'production_refinement_source_not_completed', 409)
         snapshot = self.film.render_snapshot(operation['id'])
         checked = validate_film_render_result(operation['result'], snapshot,
-            runtime_fingerprint=snapshot['runtime_fingerprint'])
+            runtime_fingerprint=snapshot['runtime_fingerprint'],
+            operator_receipt_sha256=operation.get('corrective_receipt_sha256'))
         raw = self.film.video(owner, operation['id'])
         require(hashlib.sha256(raw).hexdigest() == source['sha256'] == checked['sha256']
             and len(raw) == checked['bytes'], 'production_refinement_source_changed', 409)

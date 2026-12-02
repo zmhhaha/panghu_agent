@@ -226,7 +226,8 @@ class ProductionRunStore:
             and snapshot['module_sha256'] == expected_modules,
             'production_run_sequence_snapshot_mismatch', 409)
         checked = validate_film_render_result(child['result'], snapshot,
-            runtime_fingerprint=snapshot['runtime_fingerprint'])
+            runtime_fingerprint=snapshot['runtime_fingerprint'],
+            operator_receipt_sha256=child.get('corrective_receipt_sha256'))
         raw = self._film_service().video(run['owner'], child['id'])
         require(type(raw) is bytes and len(raw) == checked['bytes']
             and hashlib.sha256(raw).hexdigest() == checked['sha256'],

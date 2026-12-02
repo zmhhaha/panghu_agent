@@ -183,7 +183,8 @@ def _prefix(runs,db,run,count,source_configuration=None,*,creation=None):
 
 def _no_orphans(db,run):
     from .production_export_retry import receipt as export_receipt, verify_previous_render
-    exported = export_receipt(run)
+    from .production_corrective_registration import lineage as corrective_registration
+    exported = export_receipt(run) or corrective_registration(run)
     known={intent['key']:None for intent in run['intents'].values() if intent['phase']=='module'}
     for retry in run.get('module_retries',[]):
         if retry.get('schema')==SCHEMA:

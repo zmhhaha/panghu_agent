@@ -29,7 +29,7 @@ def _require(value):
         raise ServiceError('film_render_response_invalid', 502)
 
 
-def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint):
+def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint, operator_receipt_sha256=None):
     """Validate authenticated executor evidence against the verified input.
 
     Fixed receipt hashes identify executor-owned export records; they confer no
@@ -68,9 +68,18 @@ def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint):
         and (export.get('frame_window') == frame_window if frame_window is not None else 'frame_window' not in export)
         and export.get('clock') == dict(fps=24, frame_count=count,
             sample_rate=48000, sample_count=count * 2000))
-    for name in ('export_receipt_sha256', 'capture_sha256', 'audio_mix_sha256',
-                 'job_result_sha256', 'job_binding', 'admission_sha256'):
+    for name in ('export_receipt_sha256', 'capture_sha256', 'audio_mix_sha256', 'job_result_sha256'):
         _require(type(export.get(name)) is str and _SHA.fullmatch(export[name]))
+    if operator_receipt_sha256 is None:
+        _require('corrective_registration' not in export)
+        for name in ('job_binding', 'admission_sha256'):
+            _require(type(export.get(name)) is str and _SHA.fullmatch(export[name]))
+    else:
+        recovery = export.get('corrective_registration')
+        _require(type(recovery) is dict and set(recovery) == {'receipt_sha256', 'execution_sha256'}
+            and recovery['receipt_sha256'] == operator_receipt_sha256
+            and all(type(value) is str and _SHA.fullmatch(value) for value in recovery.values())
+            and not {'job_binding', 'admission_sha256'} & set(export))
     return deepcopy(metadata)
 
 
