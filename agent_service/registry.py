@@ -326,6 +326,14 @@ def _identity(contract, bundle, environment, binding):
         model_policy_sha256=digest(x.model_policy.model_dump(mode='json')))
 
 
+def _bound_task_validator(contract, pins):
+    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+    if pins.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME:
+        from .profiles.video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
+        return VideoAnimationFilmModuleMixedProfile(pins.bundle_revision, revision_vision=True).validate_task
+    return contract.task_validator
+
+
 def binding_fingerprint(contract, bundle, environment, binding):
     """Offline candidate identity to bind an operator's acceptance report to."""
     return digest(_identity(contract, bundle, environment, binding))
@@ -403,7 +411,7 @@ class DeploymentRegistry:
             policies.append(ProfilePolicy(contract.name, contract.revision, binding.engine,
                 environment.runtime_revision, environment.image_digest,
                 enabled=route.enabled, max_timeout_seconds=contract.max_timeout_seconds,
-                task_validator=contract.task_validator,
+                task_validator=_bound_task_validator(contract, pins),
                 supports_inputs=implementation(contract.name, contract.revision).supports_inputs,
                 execution_binding=pins, task_schema=contract.task_schema,
                 output_schema=contract.output_schema, **contract.limits()))
@@ -428,7 +436,7 @@ class DeploymentRegistry:
         active = self._profiles.policy(c.name, c.revision)
         return ProfilePolicy(c.name, c.revision, binding.engine, e.runtime_revision, e.image_digest,
             enabled=bool(active and active.execution_binding == pins and active.enabled),
-            max_timeout_seconds=c.max_timeout_seconds, task_validator=c.task_validator,
+            max_timeout_seconds=c.max_timeout_seconds, task_validator=_bound_task_validator(c, pins),
             supports_inputs=implementation(c.name, c.revision).supports_inputs, execution_binding=pins,
             task_schema=c.task_schema, output_schema=c.output_schema, **c.limits())
 

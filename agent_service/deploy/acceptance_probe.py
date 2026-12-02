@@ -236,8 +236,8 @@ class ProbeAuthority:
         self.request_table, self.receipt_key = requests, secrets.token_bytes(32)
         task, files = (fixture(config.profile.name) if scenario is None else
                        (scenario.document['task'], scenario.files))
-        from agent_service.profiles import implementation
-        implementation(config.profile.name, config.profile.revision).validate_task(task)
+        from agent_service.profiles import implementation_for_binding
+        implementation_for_binding(self.policy).validate_task(task)
         refs = []
         for name, raw in sorted(files.items()):
             item = self.store.put_input('candidate-probe', 'administrator', name, raw)

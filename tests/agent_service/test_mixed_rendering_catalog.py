@@ -159,3 +159,8 @@ def test_vision_upgrade_keeps_v7_prompt_bundle_and_previous_environment():
     assert registry(staged).binding_policy(*selector).pins() == registry(live).binding_policy(*selector).pins()
     task = {'input_sha256': '1' * 64}
     assert implementation_for_binding(candidate).build_prompt(task) == implementation_for_binding(old_policy).build_prompt(task)
+    revision_task = dict(task, revision_evidence_sha256='2' * 64)
+    assert candidate.task_validator(revision_task) is None
+    from agent_service.contracts import ServiceError
+    with pytest.raises(ServiceError):
+        old_policy.task_validator(revision_task)

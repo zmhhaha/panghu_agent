@@ -22,7 +22,7 @@ from uuid import UUID, uuid5
 from agent_service.artifacts import read_output, relative_path, unique_paths
 from agent_service.checkpoints import checkpoint_manifest, compatible_checkpoint, PPT_STAGE_EDGES
 from agent_service.contracts import ExecutionEnvelope, InlineFile, ServiceError, WorkerResult, canonical_bytes, digest
-from agent_service.profiles import implementation
+from agent_service.profiles import implementation_for_binding
 from agent_service.store import Store
 
 
@@ -199,7 +199,7 @@ def load_scenario(path, source_dir, parent_dir, policy):
         and value['profile'] == policy.name and type(value['timeout_seconds']) is int
         and 1 <= value['timeout_seconds'] <= policy.max_timeout_seconds)
     _uuid(value['scenario_id'])
-    implementation(policy.name, policy.revision).validate_task(value['task'])
+    implementation_for_binding(policy).validate_task(value['task'])
     require(type(value['inputs']) is list and len(value['inputs']) <= policy.max_input_files)
     files, total = {}, 0
     for row in value['inputs']:
@@ -353,7 +353,7 @@ def load_scenario(path, source_dir, parent_dir, policy):
         # Validate the exact root-owned, explicitly projected JSON/frame files.
         # No temporary workspace, renamed inputs, or implicit source is created.
         require(export is None, 'candidate_animation_role_business_export_not_supported')
-        implementation(policy.name, policy.revision).validate_inputs(None, task, input_root=source_dir)
+        implementation_for_binding(policy).validate_inputs(None, task, input_root=source_dir)
     elif policy.name == 'video.motion-plan.v1':
         require(set(files) == {'motion-input.json'}, 'candidate_motion_input_required')
         from agent_service.profiles.video import decode_video_json
