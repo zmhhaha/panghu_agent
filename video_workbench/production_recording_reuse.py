@@ -12,7 +12,8 @@ from agent_service.contracts import ServiceError, digest
 
 SCHEMA='video.production-module-preparation-resume.v1'
 ERROR='production_run_module_preparation_resume_invalid'
-PREPARATION_ERRORS=frozenset({'film_appearance_reference_instruction_too_large'})
+FIRST_MODULE_PREFLIGHT_ERROR = 'skill_production_preflight_unavailable'
+PREPARATION_ERRORS = frozenset({'film_appearance_reference_instruction_too_large', FIRST_MODULE_PREFLIGHT_ERROR})
 
 
 def require(value,code=ERROR):
@@ -33,6 +34,15 @@ def configuration_edge(before,after):
         'production_run_module_preparation_configuration_changed')
 
 
+def preparation_configuration(before, after, prefix_count):
+    if prefix_count:
+        configuration_edge(before, after)
+        return
+    require(type(before) is dict and before == after
+            and before.get('sha256') == digest({key: value for key, value in before.items() if key != 'sha256'}),
+            'production_run_module_preparation_configuration_changed')
+
+
 def recovery_receipt(run):
     receipts=[r for r in run.get('module_retries',[]) if r.get('schema')==SCHEMA]
     require(len(receipts)<=1)
@@ -44,7 +54,8 @@ def recovery_receipt(run):
         and receipt['binding_sha256']==run['binding_sha256']
         and receipt['library_binding']==run.get('library_binding'))
     count=receipt.get('prefix_count')
-    require(type(count) is int and 0<count<len(run['items'])
+    require(type(count) is int and 0 <= count < len(run['items'])
+        and (count == 0) == (receipt.get('previous_error') == FIRST_MODULE_PREFLIGHT_ERROR)
         and len(receipt.get('prefix',[]))==count and len(receipt.get('recordings',[]))==len(run['items'])
         and receipt.get('previous_operation_id') is None and receipt.get('previous_job_id') is None
         and receipt.get('failed_before_local_admission') is True and receipt.get('stop_proof_claimed') is False
@@ -53,7 +64,7 @@ def recovery_receipt(run):
         and receipt['previous_intent'].get('phase')=='module'
         and receipt['previous_intent'].get('index')==count
         and receipt['previous_request_sha256']==receipt['previous_intent'].get('request_sha256'))
-    configuration_edge(receipt['source_configuration'],receipt['target_configuration'])
+    preparation_configuration(receipt['source_configuration'], receipt['target_configuration'], count)
     require(run['film_creation_configuration']['configuration_sha256']==receipt['target_configuration']['sha256'])
     return receipt
 
@@ -308,7 +319,8 @@ def inspect_preparation(runs,db,run,project):
     require(run['module_targets']==runs._module_targets(run['id'],len(run['items'])))
     resource_plan_sha256=_recording_plan(run)
     index=next((i for i,item in enumerate(run['items']) if not item.get('module_version_id')),None)
-    require(type(index) is int and 0<index<len(run['items']))
+    require(type(index) is int and 0 <= index < len(run['items'])
+            and (index == 0) == (run['error'] == FIRST_MODULE_PREFLIGHT_ERROR))
     intent=run['intents'].get('module:'+str(index))
     require(type(intent) is dict and intent.get('phase')=='module' and intent.get('index')==index
         and not intent.get('active') and type(intent.get('request')) is dict
@@ -322,12 +334,16 @@ def inspect_preparation(runs,db,run,project):
         'production_run_module_preparation_admission_exists')
     _no_orphans(db,run)
     recordings=_recordings(runs,db,run)
-    first=db.execute('SELECT document FROM film_module_operations WHERE owner=? AND idem=?',
-        (run['owner'],run['intents']['module:0']['key'])).fetchone()
-    require(first is not None);source=json.loads(first[0])['configuration']
-    require(source['sha256']==run['film_creation_configuration']['configuration_sha256'])
     target=deepcopy(runs._film_service().configuration)
-    configuration_edge(source,target)
+    source = target
+    if index > 0:
+        first=db.execute('SELECT document FROM film_module_operations WHERE owner=? AND idem=?',
+            (run['owner'],run['intents']['module:0']['key'])).fetchone()
+        require(first is not None)
+        source=json.loads(first[0])['configuration']
+    require(type(source) is dict and source.get('sha256')==run['film_creation_configuration']['configuration_sha256'],
+        'production_run_module_preparation_configuration_changed')
+    preparation_configuration(source, target, index)
     _verify_same_configuration_recording_ledger(runs, run, resource_plan_sha256, source, target)
     entries=_prefix(runs,db,run,index,source)
     previous_request=runs._film_module_request(run,index,intent['request']['expected_revision'])
@@ -375,6 +391,7 @@ def resume_preparation(runs,db,run,project,expected_revision,idem):
         target_configuration=material['target_configuration'],previous_intent=material['intent'],
         resource_plan_sha256=material['resource_plan_sha256'],
         previous_request_sha256=material['intent']['request_sha256'],replacement_intent_key=key,
+        previous_error=run['error'],previous_finished_at=run['finished_at'],
         failed_before_local_admission=True,previous_operation_id=None,previous_job_id=None,
         stop_proof_claimed=False,work_budget=dict(new_recordings=0,reused_recordings=len(run['items']),
             reused_scene_modules=index,new_scene_modules=len(run['items'])-index,whole_film_renders=1))

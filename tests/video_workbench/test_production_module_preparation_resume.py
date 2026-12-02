@@ -52,6 +52,75 @@ def retry(env,source,key='explicit-preparation-resume'):
     return env.runs.retry_module(OWNER,source['id'],revision,key)
 
 
+def fail_first_module_preflight(env, monkeypatch):
+    run = begin(env)
+
+    def unavailable(*args, **kwargs):
+        raise ServiceError('skill_production_preflight_unavailable', 503)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.facade, 'start_module', unavailable)
+        audio_phase(env)
+    env.runs.tick()
+    source = journal(env, run['id'])
+    assert source['status'] == 'failed' and source['phase'] == 'module'
+    assert source['error'] == 'skill_production_preflight_unavailable'
+    assert source['draining'] is False and not children(env, 'film_module_operations')
+    return source
+
+
+def test_first_module_preflight_retry_reuses_all_recordings_on_same_run(env, monkeypatch):
+    source = fail_first_module_preflight(env, monkeypatch)
+    before = snapshot(env)
+    report = env.runs.module_retry_preflight(OWNER, source['id'])
+    assert report['eligible'] is True and report['prefix_count'] == 0 and len(report['recordings']) == 2
+    assert report['source_configuration_sha256'] == report['target_configuration_sha256']
+    assert snapshot(env) == before
+
+    queued = retry(env, source)
+    assert queued['id'] == source['id'] and queued['status'] == 'queued'
+    receipt = queued['module_retries'][0]
+    assert receipt['source_run_sha256'] == digest(source)
+    assert receipt['previous_error'] == source['error'] and receipt['previous_finished_at'] == source['finished_at']
+    assert receipt['previous_intent'] == source['intents']['module:0']
+    assert receipt['source_configuration'] == receipt['target_configuration']
+    assert receipt['work_budget'] == dict(new_recordings=0, reused_recordings=2, reused_scene_modules=0,
+        new_scene_modules=2, whole_film_renders=1)
+    assert retry(env, source) == queued
+
+    env.runs = ProductionRunStore(env.store, env.joint, env.motion, env.production, film_creation=env.facade)
+    env.runs.tick()
+    child, = children(env, 'film_module_operations')
+    assert child['request_key'] == receipt['replacement_intent_key']
+    assert child['request_sha256'] == receipt['previous_request_sha256']
+    after = snapshot(env)
+    assert after['audio_operations'] == before['audio_operations']
+    assert after['audio_versions'] == before['audio_versions']
+
+
+@pytest.mark.parametrize('change', ['configuration', 'operation', 'unrelated_error'])
+def test_first_module_preflight_retry_requires_exact_untouched_admission(env, monkeypatch, change):
+    source = fail_first_module_preflight(env, monkeypatch)
+    if change == 'configuration':
+        env.creation.configuration['image'] = 'registry.invalid/new:latest@sha256:' + 'c' * 64
+        env.creation.configuration['sha256'] = digest({
+            key: value for key, value in env.creation.configuration.items() if key != 'sha256'})
+    elif change == 'operation':
+        intent = source['intents']['module:0']
+        request = env.runs._film_module_request(source, 0, intent['request']['expected_revision'])
+        env.facade.start_module(OWNER, source['project_id'], source['items'][0]['scene_id'], request, intent['key'])
+    else:
+        with env.store.transaction() as db:
+            source['error'] = 'film_appearance_reference_instruction_too_large'
+            env.runs._write(db, source)
+
+    before = snapshot(env)
+    assert env.runs.module_retry_preflight(OWNER, source['id'])['eligible'] is False
+    with pytest.raises(ServiceError):
+        retry(env, source)
+    assert snapshot(env) == before
+
+
 def test_readonly_preflight_and_resume_preserve_five_wavs_and_two_modules_then_author_three(env,monkeypatch):
     source=failed_preparation(env,monkeypatch);before=snapshot(env)
     from video_workbench.production_recording_reuse import inspect_preparation
