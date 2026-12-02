@@ -192,10 +192,10 @@ class ProductionClipReview:
 
     @staticmethod
     def _comparison(clip, baseline):
-        baseline_frames = {round(frame['time_seconds'], 6): frame for frame in baseline['frames']}
+        baseline_frames = {round(frame['absolute_seconds'], 6): frame for frame in baseline['frames']}
         aligned = []
         for frame in clip['frames']:
-            other = baseline_frames.get(round(frame['time_seconds'], 6))
+            other = baseline_frames.get(round(frame['absolute_seconds'], 6))
             if other is not None:
                 aligned.append(dict(time_seconds=frame['time_seconds'], clip=frame, baseline=other))
         return dict(scope='aligned_sampled_frames_and_independent_findings', baseline=baseline, aligned_frames=aligned)

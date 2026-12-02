@@ -5,7 +5,7 @@ import { createProductionSelectionPanel } from './production-selection.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
-const PHASE = { audio: '制作全片配音', resources: '按方案准备动画与声音资源', motion: '按实际录音制作动画', module: '编排完整视频画面', draft: '渲染整片草稿', completed: '草稿待审阅' };
+const PHASE = { audio: '制作全片配音', resources: '按方案准备动画与声音资源', motion: '按实际录音制作动画', module: '编排完整视频画面', shot_preview: '预览与评审重点镜头', draft: '渲染整片草稿', completed: '草稿待审阅' };
 Object.assign(PHASE,{scene_space_author:'规划并绘制完整场景',scene_space_preview:'制作取景预演',
   scene_space_clip_preview:'制作短片预演',scene_space_repair:'修正本次预演画面',
   scene_space_review:'核对预演画面',scene_space_planned:'准备场景漫游',scene_space_rendering:'渲染完整漫游'});
@@ -350,6 +350,23 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       const motion = animationReady(run, item) ? run.renderer_mode==='scene-space' ? '共用场景已准备' : '动画候选已生成'
         : stopped ? '动画尚未完成' : operation ? '正在制作动画' : '动画待制作';
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
+      if (item.shot_preview) {
+        const preview = item.shot_preview;
+        const links = [[preview.preview_id, '初版镜头预览', preview.preview_media_ready],
+          [preview.revised_preview_id, '修订镜头预览', preview.revised_media_ready]];
+        if (preview.selected_version_id) {
+          node.append(text('span', preview.selected_version_id === preview.original_version_id
+            ? '后续镜头沿用初版外观' : '后续镜头沿用修订版外观'));
+        }
+        for (const [previewId, label, ready] of links) {
+          if (!previewId || !ready) continue;
+          const link = text('a', label);
+          link.href = `/api/v1/production-runs/${encodeURIComponent(run.id)}/shot-previews/${encodeURIComponent(previewId)}/video`;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          node.append(link);
+        }
+      }
       if (item.error) node.append(text('p', productionRunErrorLabel(item.error), 'batch-item-error'));
       return node;
     });

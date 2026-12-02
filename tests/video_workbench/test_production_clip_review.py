@@ -96,7 +96,7 @@ def test_baseline_is_separately_bound_and_compares_aligned_samples(env, monkeypa
     peer = ReviewPeer()
     adapter = ProductionClipReview(env.client, peer)
     raw, baseline = b'new', b'baseline'
-    intent = freeze(adapter, env, metadata(raw), metadata(baseline, 'render-baseline', offset=21))
+    intent = freeze(adapter, env, metadata(raw), metadata(baseline, 'render-baseline'))
     with pytest.raises(ServiceError, match='production_clip_review_media_changed'):
         adapter.advance(intent, raw, baseline_media=b'wrong')
     progress = adapter.advance(intent, raw, baseline_media=baseline)
@@ -110,4 +110,4 @@ def test_baseline_is_separately_bound_and_compares_aligned_samples(env, monkeypa
     assert comparison['baseline']['source']['version_id'] == 'render-baseline'
     assert outcome['clip']['review_id'] != comparison['baseline']['review_id']
     assert comparison['aligned_frames'][0]['clip']['absolute_seconds'] == 6
-    assert comparison['aligned_frames'][0]['baseline']['absolute_seconds'] == 21
+    assert comparison['aligned_frames'][0]['baseline']['absolute_seconds'] == 6

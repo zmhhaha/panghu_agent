@@ -28,7 +28,8 @@ CHILD_TERMINAL = frozenset({'completed', 'failed', 'needs_input', 'cancelled', '
 TABLES = {'audio': 'audio_operations', 'motion': 'motion_operations', 'draft': 'video_renders'}
 PUBLIC_ITEM = ('scene_id', 'title', 'audio_operation_id', 'audio_version_id', 'audio_sha256',
                'audio_seconds', 'motion_operation_id', 'motion_version_id', 'status', 'error',
-               'module_operation_id', 'module_version_id', 'module_status', 'module_sha256', 'module_engine')
+               'module_operation_id', 'module_version_id', 'module_status', 'module_sha256', 'module_engine',
+               'shot_preview')
 FILM_RENDERER = 'hyperframes-film'
 SILENT_FILM_CLOCK = 'video.hyperframes-film-clock.v1'
 RESOURCE_PLAN_SECONDS = 7200
@@ -51,6 +52,7 @@ class ProductionRunStore:
         self.sequence_store = sequence_store
         self.scene_space_adapter = scene_space_adapter
         self.workspace = workspace
+        self.shot_previews = None
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
             resource_stage = ProductionResourceStage(store, film_creation)
@@ -1038,6 +1040,9 @@ class ProductionRunStore:
                     sequence_registration=self._registration(parent_sequence['sequence_id'] if parent_sequence else None,
                         parent_sequence['source'] if parent_sequence else None))
                 self._require_sequence_admission(run)
+            if (self.shot_previews is not None and self.shot_previews.available and self._uses_film(run)
+                    and 'module_reuse' not in run):
+                run['shot_preview_indices'] = self.shot_previews.select(run)
             raw = packed(run)
             require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
             # Reserve the full-film copy before paying for recordings. Child
@@ -1910,6 +1915,10 @@ class ProductionRunStore:
     def _sync(self, run, intent, child):
         phase, index = intent['phase'], intent.get('index')
         item = run['items'][index] if index is not None else None
+        if (phase == 'module' and item.get('shot_preview', {}).get('selected_version_id')
+                and child.get('version_id') == item['shot_preview'].get('original_version_id')):
+            intent['active'] = False
+            return
         if phase == 'draft':
             run['draft_render_id'] = child['id']
         else:
@@ -2048,6 +2057,8 @@ class ProductionRunStore:
 
     def _stop(self, run):
         pending = False
+        if self.shot_previews is not None:
+            pending = self.shot_previews.cancel(run)
         if self._uses_scene_space(run):
             pending = not self._scene_space_service().cancel(run)
         if 'resource_plan_registration' in run:
@@ -2277,6 +2288,11 @@ class ProductionRunStore:
                 if 'prepared_resource_references' not in run:
                     run['prepared_resource_references'] = self.resource_stage.module_references(run, resources)
             run['phase'] = 'module'
+            if admit and self.shot_previews is not None and self.shot_previews.advance(self, run, project):
+                run['phase'] = 'shot_preview'
+                run['status'] = 'running'
+                self._save(run)
+                return
             if all(item['module_version_id'] for item in run['items']):
                 run['phase'] = 'draft'
         else:

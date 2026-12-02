@@ -940,6 +940,17 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     refinement_workflow = ProductionRefinementWorkflow(store, production_sequence_store, refinement_service,
         enabled=bool(refinement_enabled and refinement_service is not None),
         activation_path=Path(store.path).with_name('production-refinement-activation.json'))
+    shot_previews = None
+    if film_creation is not None and film_creation.git_preview_available and method_client is not None:
+        from .evaluation_skill_delivery import configured_repository
+        from .film_review_client import FilmReviewGateway
+        from .production_clip_review import ProductionClipReview
+        from .production_shot_previews import ProductionShotPreviews
+        from .visual_sampling_http import VisualSamplingClient
+        shot_review = ProductionClipReview(VisualSamplingClient(method_client), FilmReviewGateway(method_client),
+            evaluation_skills=configured_repository(evaluation_skills))
+        shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
+        production_run_store.shot_previews = shot_previews
 
     @asynccontextmanager
     async def lifespan(app):
@@ -953,11 +964,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             batch_workflow.start()
             if film_creation is not None:
                 film_creation.start()
+            if shot_previews is not None:
+                shot_previews.start()
             production_run_workflow.start()
             if production_workspace is not None:
                 production_workspace.start()
             refinement_workflow.start()
         yield
+        if shot_previews is not None:
+            shot_previews.stop()
         refinement_workflow.stop()
         if production_workspace is not None:
             production_workspace.stop()
@@ -1026,6 +1041,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if value is None or not re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', value):
             raise ServiceError('idempotency_key_required', 422)
         return value
+
+    @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
+    def shot_preview_video(request: Request, run_id: str, preview_id: str, owner=Depends(identity)):
+        if shot_previews is None:
+            raise ServiceError('production_shot_preview_not_found', 404)
+        _, raw = shot_previews.get(owner, run_id, preview_id, media=True)
+        return media_response(raw, request, 'video/mp4', f'shot-preview-{preview_id}.mp4')
 
     learning_owner = os.environ.get('VIDEO_LEARNING_OWNER')
     if learning_owner:
