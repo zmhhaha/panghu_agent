@@ -48,15 +48,25 @@ def _video_review_provenance(db, owner, run, candidate):
 
     observation = candidate.get('observation') or {}
     candidate_frame_hashes = {frame.get('sha256') for frame in observation.get('frames', [])}
-    reviewed_frame_hashes = {frame['sha256'] for frame in document['observation']['frames']
-        if frame.get('purpose') == 'output'}
+    frames = document['observation']['frames']
+    output_frames = [frame for frame in frames if frame.get('purpose') == 'output']
+    reviewed_frame_hashes = {frame['sha256'] for frame in output_frames}
     media_sha256 = candidate.get('media_sha256')
     if not (media_sha256 and candidate.get('artifacts', {}).get('media', {}).get('sha256') == media_sha256
             and reviewed_frame_hashes and reviewed_frame_hashes <= candidate_frame_hashes):
         return None
+    # Keep a real comparison anchor from the accepted review, with its original clocks.
+    output = output_frames[len(output_frames) // 2]
+    anchor_keys = ('frame_id', 'sha256', 'actual_pts', 'clip_time')
+    comparison = {'output': {key: output[key] for key in anchor_keys if key in output}}
+    reference_frames = [frame for frame in frames if frame.get('purpose') == 'reference'
+        and type(frame.get('clip_time')) in (int, float)]
+    if reference_frames and type(output.get('clip_time')) in (int, float):
+        reference = min(reference_frames, key=lambda frame: abs(frame['clip_time'] - output['clip_time']))
+        comparison['nearest_reference'] = {key: reference[key] for key in anchor_keys if key in reference}
     return dict(review_operation_id=identity,
         review_input_sha256=input_sha256, review_result_sha256=digest(result),
-        reviewed_output_frame_sha256s=sorted(reviewed_frame_hashes))
+        reviewed_output_frame_sha256s=sorted(reviewed_frame_hashes), comparison_anchor=comparison)
 
 
 def video_work_admission_status(db, owner, run, candidate):
@@ -75,8 +85,10 @@ def video_work_admission_status(db, owner, run, candidate):
 def _iter_admitted_video_records(db, owner):
     # The admitted work carries its score, review evidence and lesson context.
     # Raw project/analysis and operation records can contain other candidates.
-    for row in db.execute('SELECT document FROM video_experiments WHERE owner=? ORDER BY id', (owner,)):
-        run = json.loads(row['document'])
+    for row in db.execute('SELECT e.document AS experiment, json_extract(p.document, \'$.title\') AS title '
+            'FROM video_experiments e JOIN video_projects p ON p.owner=e.owner AND p.id=e.project_id '
+            'WHERE e.owner=? ORDER BY e.id', (owner,)):
+        run = json.loads(row['experiment'])
         frozen = run['frozen']
         for candidate in run['candidates']:
             score = _video_review_score(candidate)
@@ -90,7 +102,7 @@ def _iter_admitted_video_records(db, owner):
             content = dict(candidate, project_id=run['project_id'], experiment_id=run['id'],
                 verification_scope='sampled_frames_only', continuous_motion_verified=False,
                 audio_verified=False, model_opinion_is_developer_acceptance=False,
-                wikiskill_admission=admission)
+                wikiskill_admission=admission, case_title=row['title'], case_goal=frozen.get('goal'))
             yield _record('video-work:' + candidate['id'], ADMITTED_VIDEO_WORK_KIND, content)
             description = describe_rendering_method(candidate,
                 goal=frozen.get('goal'), criteria=frozen.get('criteria', []),

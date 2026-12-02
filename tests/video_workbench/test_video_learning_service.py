@@ -366,7 +366,7 @@ def test_wikiskill_capture_excludes_subthreshold_works_without_changing_learning
     lower = finish(service, project)
     lower_work = lower['candidates'][0]
     reviewer.review_score = 95
-    qualifying_project, _ = start(service, real_mp4)
+    qualifying_project, _ = start(service, real_mp4, title='太阳照亮地球球面', goal='用球面阴阳区展示日光位置。')
     higher = finish(service, qualifying_project)
     higher_work = higher['candidates'][0]
 
@@ -398,30 +398,37 @@ def test_wikiskill_capture_excludes_subthreshold_works_without_changing_learning
 
     original_collect = gateway.collect
     admitted_ids = {row['record_id'] for row in records}
-    omitted_id = sorted(admitted_ids)[0]
     all_ids = admitted_ids | {other['record_id']}
-    omit_admitted_work = True
 
     def collect(job_id, checksum, document):
         patch = original_collect(job_id, checksum, document)
-        indexed_ids = all_ids - {omitted_id} if omit_admitted_work else all_ids
         for item in patch['index']:
-            item['source_record_ids'] = sorted(indexed_ids)
-        patch['exclusions'] = ([dict(record_id=omitted_id, reason='Generic fixture exclusion')]
-            if omit_admitted_work else [])
+            item['source_record_ids'] = [other['record_id']]
+        patch['exclusions'] = [dict(record_id=identity, reason='Generic fixture exclusion')
+            for identity in sorted(admitted_ids)]
         return patch
 
     gateway.collect = collect
-    rejected = finish_publication(work, pending)
-    assert rejected['state'] == 'failed'
-    assert rejected['error']['code'] == 'animation_wikiskill_admitted_video_evidence_required'
-    assert store.active('publisher') == old
-    omit_admitted_work = False
-    assert finish_publication(work, start_publication(work))['state'] == 'published'
+    assert finish_publication(work, pending)['state'] == 'published'
     active = store.active('publisher')
     assert active['sequence'] == old['sequence'] + 1
-    assert set(active['index'][0]['source_record_ids']) == all_ids
+    assert {identity for row in active['index'] for identity in row['source_record_ids']} == all_ids
+    catalogue, = (item for item in active['packages'] if item['skill_id'].startswith('video-learning-cases-'))
+    assert '太阳照亮地球球面' in catalogue['files']['SKILL.md']
+    assert higher_work['id'] in catalogue['files']['references/cases-01.md']
+    assert lower_work['id'] not in catalogue['files']['references/cases-01.md']
+    assert active['exclusions'] == []
     assert store.get_release('publisher', old['id']) == old
+
+    from agent_service.animation_skills_contract import SkillCatalogTools, freeze_library_skill_catalog
+    catalog = freeze_library_skill_catalog(active, recipient_owner='creator', consumer_id='fixture',
+        task_sha256='0' * 64, allowed_engines=['canvas', 'three'])
+    tools = SkillCatalogTools(catalog, {package['sha256']: package for package in active['packages']})
+    found, = tools.search('太阳 球面 地球 天体')['skills']
+    assert found['package_sha256'] == catalogue['sha256']
+    root = tools.read(found['package_sha256'])['text']
+    assert '[太阳照亮地球球面](references/cases-01.md)' in root
+    assert higher_work['id'] in tools.read(found['package_sha256'], 'references/cases-01.md')['text']
 
     original = service.store.read('operations', 'developer', higher_work['review_operation_id'])
     changed = deepcopy(original)

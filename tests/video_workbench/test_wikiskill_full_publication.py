@@ -31,7 +31,7 @@ def forbidden(*args, **kwargs):
     pytest.fail('Explicit full publication must not enter the incremental path')
 
 
-def test_full_compiler_feedback_identifies_admitted_cases_excluded_from_index(tmp_path):
+def test_full_author_defers_case_index_to_the_publisher(tmp_path):
     from agent_service import animation_wikiskill_contract as contract
     from agent_service.compilation_large_preflight import check
 
@@ -52,14 +52,12 @@ def test_full_compiler_feedback_identifies_admitted_cases_excluded_from_index(tm
     output = tmp_path / 'output.json'
     output.write_bytes(canonical_bytes(result))
     report = check(tmp_path, digest(document))
-    assert report['valid'] is False
-    assert report['errors'][0]['code'] == contract.REQUIRED_VIDEO_EVIDENCE_ERROR
-    assert report['errors'][0]['required_record_ids'] == ['video-work:qualifying']
-
-    result['index'][0]['source_record_ranges'] = [[0, 2]]
-    result['exclusions'] = []
-    output.write_bytes(canonical_bytes(result))
-    assert check(tmp_path, digest(document))['valid'] is True
+    assert report['valid'] is True
+    from agent_service.compilation_large_preflight import validate_compilation_output
+    authored = validate_compilation_output(result, document, files)
+    with pytest.raises(ServiceError, match=contract.REQUIRED_VIDEO_EVIDENCE_ERROR):
+        contract.validate_result(authored, digest(document), document, compilation_revision='4',
+            require_admitted_video_evidence=True)
 
 
 def test_unchanged_empty_note_full_queues_and_uploads_complete_original_archive(existing_library, monkeypatch):

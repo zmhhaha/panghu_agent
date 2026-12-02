@@ -124,6 +124,12 @@ class VideoAnimationWikiSkillV4Profile(VideoAnimationWikiSkillProfile):
         if self.profile_revision in {'4', '5'}:
             bundle = large_bundle(self.profile_revision).verified_bundle()
             return (bundle['compile-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
+                + '\nThe publication service builds a searchable video-case catalogue from the admitted '
+                'video work and rendering-method records. Keep normal source coverage and cite those cases '
+                'where they support a concrete authored lesson. Group other cases in exclusions with '
+                'the reason "Indexed individually by the publication service." Use your authored prose '
+                'for transferable methods. The reserved video-learning-cases Skill identifiers are '
+                'managed by the publication service, so do not assign them to authored Skills or use them as parents.'
                 + '\nFixed task input_sha256: ' + task['input_sha256'] + '. Write only output.json.')
         bundle = verified_bundle()
         return (bundle['compile-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']

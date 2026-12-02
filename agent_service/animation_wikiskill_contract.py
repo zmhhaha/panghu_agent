@@ -317,7 +317,8 @@ def normalize_agent_result(value):
     return result
 
 
-def validate_result(value, input_sha256, input_document=None, *, compilation_revision='1'):
+def validate_result(value, input_sha256, input_document=None, *, compilation_revision='1',
+                    require_admitted_video_evidence=False):
     require(input_document is not None, 'animation_wikiskill_input_required')
     context = validate_input(input_document, compilation_revision=compilation_revision)
     require(type(value) is dict and set(value) == {'schema', 'input_sha256', 'snapshot_sha256',
@@ -352,13 +353,9 @@ def validate_result(value, input_sha256, input_document=None, *, compilation_rev
             'animation_wikiskill_evidence_not_supplied')
         used.update(sources)
         parents[row['skill_id']] = parent
-    missing_video = [row['record_id'] for row in context['records']
-        if row['kind'] in REQUIRED_VIDEO_EVIDENCE and row['record_id'] not in used]
-    if missing_video:
-        error = ServiceError(REQUIRED_VIDEO_EVIDENCE_ERROR, 422)
-        error.missing_video_evidence = missing_video[:20]
-        error.evidence_list_truncated = len(missing_video) > len(error.missing_video_evidence)
-        raise error
+    if require_admitted_video_evidence:
+        require(all(row['record_id'] in used for row in context['records']
+            if row['kind'] in REQUIRED_VIDEO_EVIDENCE), REQUIRED_VIDEO_EVIDENCE_ERROR)
     roots = [key for key, parent in parents.items() if parent is None]
     require(len(roots) == 1 and by_id[roots[0]]['kind'] == 'foundation',
             'animation_wikiskill_root_required')

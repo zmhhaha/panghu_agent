@@ -361,6 +361,9 @@ class AnimationWikiSkillStore:
             return [self._present(json.loads(row['document'])) for row in rows]
 
     def publish(self, owner, job_id, token, result):
+        from .wikiskill_video_catalog import attach_cases
+        from agent_service.animation_wikiskill_contract import REQUIRED_VIDEO_EVIDENCE
+
         operation = self.operation(owner, job_id, token)
         revision = stored_compiler_revision(operation)
         merge_receipt = None
@@ -378,14 +381,22 @@ class AnimationWikiSkillStore:
                 full_input = snapshot_input(source, note=operation['input_document']['note'])
                 result = merge_incremental_patch(result, operation['incremental_plan'], base, old, source,
                     input_document=full_input, compilation_revision='4')
+                result = validate_result(attach_cases(result, source), digest(full_input), full_input,
+                    compilation_revision='4', require_admitted_video_evidence=True)
                 merge_receipt = dict(schema='video.animation-wikiskill-merge-receipt.v1',
                     patch_sha256=patch_hash, base_release_sha256=base['sha256'],
                     source_snapshot_sha256=source.header['sha256'],
                     source_input_sha256=digest(full_input), merged_result_sha256=digest(result),
                     scope='host_validated_authored_patch_merge_no_new_media_validation')
         else:
-            result = validate_result(result, operation['input_sha256'], operation['input_document'],
-                                     compilation_revision=compilation_data_revision(revision))
+            input_document = operation['input_document']
+            data_revision = compilation_data_revision(revision)
+            result = validate_result(result, operation['input_sha256'], input_document,
+                                     compilation_revision=data_revision)
+            if any(row['kind'] in REQUIRED_VIDEO_EVIDENCE for row in input_document['records']):
+                with self.snapshot(owner, operation['snapshot_id'], compilation_revision=data_revision) as source:
+                    result = validate_result(attach_cases(result, source), operation['input_sha256'], input_document,
+                        compilation_revision=data_revision, require_admitted_video_evidence=True)
         with self._transaction() as db:
             row, value = self._job(db, owner, job_id)
             require(row['lease_token'] == token and value['state'] == 'running'
