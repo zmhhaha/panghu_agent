@@ -31,6 +31,37 @@ def forbidden(*args, **kwargs):
     pytest.fail('Explicit full publication must not enter the incremental path')
 
 
+def test_full_compiler_feedback_identifies_admitted_cases_excluded_from_index(tmp_path):
+    from agent_service import animation_wikiskill_contract as contract
+    from agent_service.compilation_large_preflight import check
+
+    source = [dict(record_id='video-work:qualifying', kind=contract.ADMITTED_VIDEO_WORK_KIND, content={'score': 85}),
+        dict(record_id='picture-work:source', kind='picture_work', content={'score': 65})]
+    snapshot = contract.make_snapshot('publisher', source, captured_at=1000., compilation_revision='4')
+    document = contract.build_input(snapshot, compilation_revision='4')
+    files = contract.input_files(snapshot, document, compilation_revision='4')
+    for name, raw in files.items():
+        path = tmp_path / 'inputs' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    result = result_for(document)
+    result['schema'] = COMPACT_RESULT_SCHEMA
+    result['index'][0].pop('source_record_ids')
+    result['index'][0]['source_record_ranges'] = [[0, 1]]
+    result['exclusions'] = [dict(record_ranges=[[1, 2]], reason='Generic fixture exclusion')]
+    output = tmp_path / 'output.json'
+    output.write_bytes(canonical_bytes(result))
+    report = check(tmp_path, digest(document))
+    assert report['valid'] is False
+    assert report['errors'][0]['code'] == contract.REQUIRED_VIDEO_EVIDENCE_ERROR
+    assert report['errors'][0]['required_record_ids'] == ['video-work:qualifying']
+
+    result['index'][0]['source_record_ranges'] = [[0, 2]]
+    result['exclusions'] = []
+    output.write_bytes(canonical_bytes(result))
+    assert check(tmp_path, digest(document))['valid'] is True
+
+
 def test_unchanged_empty_note_full_queues_and_uploads_complete_original_archive(existing_library, monkeypatch):
     work, source, old = existing_library
     store, gateway, coordinator, captures = work

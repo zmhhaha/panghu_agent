@@ -1,10 +1,103 @@
-"""Stream learning facts for publication without a whole-library list."""
-from copy import deepcopy
+"""Stream eligible learning facts for publication without a whole-library list."""
 import json
 
-from agent_service.contracts import digest
+from agent_service.animation_wikiskill_contract import ADMITTED_VIDEO_WORK_KIND, ADMITTED_VIDEO_METHOD_KIND
+from agent_service.contracts import ServiceError, digest
 from .picture_learning_store import owner_id
 from .rendering_method_description import describe_rendering_method
+
+
+VIDEO_MINIMUM_SCORE = 85
+
+
+def _record(identity, category, content):
+    return dict(record_id=identity, kind=category, content=content, sha256=digest(content))
+
+
+def _video_review_score(candidate):
+    review = candidate.get('review')
+    score = review.get('score') if isinstance(review, dict) else None
+    return score if type(score) in (int, float) and 0 <= score <= 100 else None
+
+
+def _video_review_provenance(db, owner, run, candidate):
+    identity = candidate.get('review_operation_id')
+    if candidate.get('status') != 'reviewed' or not identity:
+        return None
+    row = db.execute('SELECT document FROM video_operations WHERE owner=? AND experiment_id=? AND id=?',
+        (owner, run['id'], identity)).fetchone()
+    if row is None:
+        return None
+    operation = json.loads(row['document'])
+    result, document = operation.get('result'), operation.get('input')
+    if not (operation.get('status') == 'completed' and operation.get('stage') == 'review'
+            and operation.get('owner') == owner and operation.get('id') == identity
+            and operation.get('experiment_id') == run['id'] and type(result) is dict
+            and result.get('review') == candidate.get('review') and type(document) is dict
+            and document.get('mode') == 'review' and document.get('experiment_id') == run['id']):
+        return None
+
+    from agent_service.profiles import video_picture_review_v2, video_reference_learning
+    protocol = (video_picture_review_v2 if run['frozen'].get('classified_review') is not None
+                else video_reference_learning)
+    input_sha256 = operation.get('input_sha256')
+    try:
+        protocol.validate_result(result, input_sha256, document)
+    except ServiceError:
+        return None
+
+    observation = candidate.get('observation') or {}
+    candidate_frame_hashes = {frame.get('sha256') for frame in observation.get('frames', [])}
+    reviewed_frame_hashes = {frame['sha256'] for frame in document['observation']['frames']
+        if frame.get('purpose') == 'output'}
+    media_sha256 = candidate.get('media_sha256')
+    if not (media_sha256 and candidate.get('artifacts', {}).get('media', {}).get('sha256') == media_sha256
+            and reviewed_frame_hashes and reviewed_frame_hashes <= candidate_frame_hashes):
+        return None
+    return dict(review_operation_id=identity,
+        review_input_sha256=input_sha256, review_result_sha256=digest(result),
+        reviewed_output_frame_sha256s=sorted(reviewed_frame_hashes))
+
+
+def video_work_admission_status(db, owner, run, candidate):
+    score = _video_review_score(candidate)
+    if candidate.get('review') is None:
+        status = 'unreviewed'
+    elif score is None or _video_review_provenance(db, owner, run, candidate) is None:
+        status = 'invalid_review'
+    elif score < VIDEO_MINIMUM_SCORE:
+        status = 'below_threshold'
+    else:
+        status = 'eligible'
+    return dict(status=status, score=score, minimum_score=VIDEO_MINIMUM_SCORE)
+
+
+def _iter_admitted_video_records(db, owner):
+    # The admitted work carries its score, review evidence and lesson context.
+    # Raw project/analysis and operation records can contain other candidates.
+    for row in db.execute('SELECT document FROM video_experiments WHERE owner=? ORDER BY id', (owner,)):
+        run = json.loads(row['document'])
+        frozen = run['frozen']
+        for candidate in run['candidates']:
+            score = _video_review_score(candidate)
+            if score is None or score < VIDEO_MINIMUM_SCORE:
+                continue
+            provenance = _video_review_provenance(db, owner, run, candidate)
+            if provenance is None:
+                continue
+            admission = dict(schema='video.wikiskill-video-review-admission.v1', score=score,
+                minimum_score=VIDEO_MINIMUM_SCORE, **provenance)
+            content = dict(candidate, project_id=run['project_id'], experiment_id=run['id'],
+                verification_scope='sampled_frames_only', continuous_motion_verified=False,
+                audio_verified=False, model_opinion_is_developer_acceptance=False,
+                wikiskill_admission=admission)
+            yield _record('video-work:' + candidate['id'], ADMITTED_VIDEO_WORK_KIND, content)
+            description = describe_rendering_method(candidate,
+                goal=frozen.get('goal'), criteria=frozen.get('criteria', []),
+                evidence_scope='sampled_frames_only')
+            if description is not None:
+                description['wikiskill_admission'] = admission
+                yield _record('video-rendering-method:' + candidate['id'], ADMITTED_VIDEO_METHOD_KIND, description)
 
 
 def iter_learning_records(store, owner, kind):
@@ -12,44 +105,36 @@ def iter_learning_records(store, owner, kind):
     if kind not in {'picture', 'video'}:
         raise ValueError('Unsupported learning fact family')
 
-    def record(identity, category, content):
-        return dict(record_id=identity, kind=category, content=content, sha256=digest(content))
-
-    prefix = 'picture' if kind == 'picture' else 'video_learning'
     with store.db() as db:
         db.execute('BEGIN')
-        for row in db.execute('SELECT document FROM ' + kind + '_projects WHERE owner=? ORDER BY id', (owner,)):
+        if kind == 'video':
+            yield from _iter_admitted_video_records(db, owner)
+            return
+        for row in db.execute('SELECT document FROM picture_projects WHERE owner=? ORDER BY id', (owner,)):
             project = json.loads(row['document'])
             content = dict(project, verification_scope='static_only',
-                artistic_acceptance='developer_adoption_is_not_global_validation') if kind == 'picture' else project
-            yield record(kind + '-project:' + project['id'], prefix + '_project', content)
-        for row in db.execute('SELECT document FROM ' + kind + '_experiments WHERE owner=? ORDER BY id', (owner,)):
+                artistic_acceptance='developer_adoption_is_not_global_validation')
+            yield _record('picture-project:' + project['id'], 'picture_project', content)
+        for row in db.execute('SELECT document FROM picture_experiments WHERE owner=? ORDER BY id', (owner,)):
             run = json.loads(row['document'])
             content = {key: value for key, value in run.items() if key not in {'candidates', 'operation_ids'}}
-            if kind == 'picture':
-                content.update(verification_scope='static_only', motion_verified=False, audio_verified=False)
-            yield record(kind + '-experiment:' + run['id'], prefix + '_experiment', content)
+            content.update(verification_scope='static_only', motion_verified=False, audio_verified=False)
+            yield _record('picture-experiment:' + run['id'], 'picture_experiment', content)
             for candidate in run['candidates']:
                 content = dict(candidate, project_id=run['project_id'], experiment_id=run['id'],
-                    verification_scope='static_only' if kind == 'picture' else 'sampled_frames_only',
-                    audio_verified=False, model_opinion_is_developer_acceptance=False)
-                content['motion_verified' if kind == 'picture' else 'continuous_motion_verified'] = False
-                yield record(kind + '-work:' + candidate['id'], prefix + '_work', content)
+                    verification_scope='static_only', motion_verified=False, audio_verified=False,
+                    model_opinion_is_developer_acceptance=False)
+                yield _record('picture-work:' + candidate['id'], 'picture_work', content)
                 description = describe_rendering_method(candidate,
                     goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
                     evidence_scope=content['verification_scope'])
                 if description is not None:
-                    yield record(kind + '-rendering-method:' + candidate['id'],
-                        prefix + '_rendering_method', description)
-        for row in db.execute('SELECT document FROM ' + kind + '_operations WHERE owner=? ORDER BY id', (owner,)):
+                    yield _record('picture-rendering-method:' + candidate['id'], 'picture_rendering_method', description)
+        for row in db.execute('SELECT document FROM picture_operations WHERE owner=? ORDER BY id', (owner,)):
             operation = json.loads(row['document'])
-            identity = kind + '-operation:' + operation['id']
-            yield record(identity, prefix + '_operation',
+            identity = 'picture-operation:' + operation['id']
+            yield _record(identity, 'picture_operation',
                 {key: value for key, value in operation.items() if key not in {'input', 'result'}})
-            yield record(identity + ':input', prefix + '_operation_input', operation['input'])
+            yield _record(identity + ':input', 'picture_operation_input', operation['input'])
             if operation.get('result') is not None:
-                yield record(identity + ':result', prefix + '_operation_result', operation['result'])
-        if kind == 'video':
-            for row in db.execute('SELECT document FROM video_analyses WHERE owner=? ORDER BY id', (owner,)):
-                analysis = json.loads(row['document'])
-                yield record('video-analysis:' + analysis['id'], 'video_learning_analysis', analysis)
+                yield _record(identity + ':result', 'picture_operation_result', operation['result'])

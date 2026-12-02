@@ -8,7 +8,6 @@ from __future__ import annotations
 import base64
 from copy import deepcopy
 import hashlib
-import json
 from pathlib import Path
 import time
 
@@ -517,6 +516,18 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
         result = super().get(owner, project_id)
         result.update(schema='video.reference-learning-project.v1', verification_scope='sampled_frames_only',
             continuous_motion_verified=False, audio_verified=False)
+        if result['candidates']:
+            from .wikiskill_capture import video_work_admission_status
+            admission = {}
+            with self.store.db() as db:
+                db.execute('BEGIN')
+                for run in result['experiments']:
+                    for candidate in run['candidates']:
+                        status = video_work_admission_status(db, owner, run, candidate)
+                        admission[candidate['id']] = status
+                        candidate['wikiskill_admission'] = status
+            for candidate in result['candidates']:
+                candidate['wikiskill_admission'] = admission[candidate['id']]
         return result
 
     def catalogue(self, owner):
@@ -598,42 +609,5 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
         return result
 
     def capture_wikiskill_records(self, owner):
-        owner_id(owner)
-        records = []
-        def add(identity, kind, content):
-            records.append(dict(record_id=identity, kind=kind, content=content, sha256=digest(content)))
-        with self.store.db() as db:
-            db.execute('BEGIN')
-            for row in db.execute('SELECT document FROM video_projects WHERE owner=? ORDER BY id', (owner,)):
-                project = json.loads(row['document'])
-                add('video-project:' + project['id'], 'video_learning_project', project)
-            for row in db.execute('SELECT document FROM video_experiments WHERE owner=? ORDER BY id', (owner,)):
-                run = json.loads(row['document'])
-                add('video-experiment:' + run['id'], 'video_learning_experiment',
-                    {key: deepcopy(value) for key, value in run.items() if key not in {'candidates', 'operation_ids'}})
-                for candidate in run['candidates']:
-                    add('video-work:' + candidate['id'], 'video_learning_work', dict(candidate,
-                        project_id=run['project_id'], experiment_id=run['id'],
-                        verification_scope='sampled_frames_only', continuous_motion_verified=False,
-                        audio_verified=False, model_opinion_is_developer_acceptance=False))
-                    from .rendering_method_description import describe_rendering_method
-                    description = describe_rendering_method(candidate,
-                        goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
-                        evidence_scope='sampled_frames_only')
-                    if description is not None:
-                        add('video-rendering-method:' + candidate['id'], 'video_learning_rendering_method', description)
-            for row in db.execute('SELECT document FROM video_operations WHERE owner=? ORDER BY id', (owner,)):
-                op = json.loads(row['document'])
-                identity = 'video-operation:' + op['id']
-                dispatch = op.get('render_dispatch')
-                if dispatch is not None:
-                    dispatch.pop('receipt', None)
-                add(identity, 'video_learning_operation', {key: value for key, value in op.items()
-                    if key not in {'input', 'result'}})
-                add(identity + ':input', 'video_learning_operation_input', op['input'])
-                if op.get('result') is not None:
-                    add(identity + ':result', 'video_learning_operation_result', op['result'])
-            for row in db.execute('SELECT document FROM video_analyses WHERE owner=? ORDER BY id', (owner,)):
-                analysis = json.loads(row['document'])
-                add('video-analysis:' + analysis['id'], 'video_learning_analysis', analysis)
-        return sorted(records, key=lambda row: row['record_id'])
+        from .wikiskill_capture import iter_learning_records
+        return sorted(iter_learning_records(self.store, owner, 'video'), key=lambda row: row['record_id'])

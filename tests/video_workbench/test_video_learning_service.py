@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from agent_service.contracts import ServiceError, canonical_bytes
+from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_reference_learning as protocol
 from video_workbench.video_learning_service import VideoLearningService
 from video_workbench.video_learning_media import VideoLearningMedia
@@ -30,6 +30,8 @@ def real_mp4(tmp_path_factory):
 
 
 class Gateway(PictureGateway):
+    review_score = 85
+
     def upload(self, document, files):
         protocol.validate_input(document)
         assert files[protocol.INPUT_NAME] == canonical_bytes(document)
@@ -53,7 +55,7 @@ class Gateway(PictureGateway):
             result.update(source=source(), method=dict(technique='Individually timed trajectories',
                 evidence_scope='sampled_frames_only', limitations=['Continuity not directly observed']))
         else:
-            result['review'] = dict(score=85, summary='Compared measured reference and output frames.',
+            result['review'] = dict(score=self.review_score, summary='Compared measured reference and output frames.',
                 issues=[], stop_recommended=True, motion='unverified', audio='unverified')
             if document['work_kind'] == 'reproduction' or document['mode'] == 'transfer_plan':
                 result['transfer_task'] = dict(goal='Change object count and spatial organization.',
@@ -328,21 +330,110 @@ def test_stop_preserves_intent_and_source_only_cannot_be_adopted(system, real_mp
 
 
 def test_manual_capture_keeps_unverified_motion_audio_and_never_publishes(system, real_mp4):
+    from agent_service.animation_wikiskill_contract import ADMITTED_VIDEO_METHOD_KIND, ADMITTED_VIDEO_WORK_KIND
+
     service, author, reviewer, renderer = system
     project, _ = start(service, real_mp4)
-    finish(service, project)
+    finished = finish(service, project)
     calls = len(author.submissions) + len(reviewer.submissions)
     records = service.capture_wikiskill_records('developer')
-    works = [row['content'] for row in records if row['kind'] == 'video_learning_work']
+    works = [row['content'] for row in records if row['kind'] == ADMITTED_VIDEO_WORK_KIND]
     assert len(works) == 1 and all(row['audio_verified'] is False for row in works)
-    descriptions = [row['content'] for row in records if row['kind'] == 'video_learning_rendering_method']
+    descriptions = [row['content'] for row in records if row['kind'] == ADMITTED_VIDEO_METHOD_KIND]
     assert len(descriptions) == len(works)
+    admission = works[0]['wikiskill_admission']
+    operation = service.store.read('operations', 'developer', finished['candidates'][0]['review_operation_id'])
+    assert admission['score'] == admission['minimum_score'] == 85
+    assert admission['review_operation_id'] == operation['id']
+    assert admission['review_input_sha256'] == operation['input_sha256']
+    assert admission['review_result_sha256'] == digest(operation['result'])
+    assert descriptions[0]['wikiskill_admission'] == admission
+    status = dict(status='eligible', score=85, minimum_score=85)
+    assert finished['candidates'][0]['wikiskill_admission'] == status
+    assert finished['experiments'][0]['candidates'][0]['wikiskill_admission'] == status
     from video_workbench.wikiskill_capture import iter_learning_records
     streamed = {row['record_id']: row for row in iter_learning_records(service.store, 'developer', 'video')}
-    assert all(streamed[row['record_id']] == row for row in records if row['kind'] == 'video_learning_rendering_method')
+    assert all(streamed[row['record_id']] == row for row in records if row['kind'] == ADMITTED_VIDEO_METHOD_KIND)
     assert all(row['continuous_motion_verified'] is False for row in works)
     assert calls == len(author.submissions) + len(reviewer.submissions)
     assert service.get('developer', project['id'])['published'] is False
+
+
+def test_wikiskill_capture_excludes_subthreshold_works_without_changing_learning(system, real_mp4, tmp_path):
+    service, _, reviewer, _ = system
+    reviewer.review_score = 84.99
+    project, _ = start(service, real_mp4)
+    lower = finish(service, project)
+    lower_work = lower['candidates'][0]
+    reviewer.review_score = 95
+    qualifying_project, _ = start(service, real_mp4)
+    higher = finish(service, qualifying_project)
+    higher_work = higher['candidates'][0]
+
+    records = service.capture_wikiskill_records('developer')
+    assert {row['record_id'] for row in records} == {
+        'video-work:' + higher_work['id'], 'video-rendering-method:' + higher_work['id'],
+    }
+    assert lower_work['review']['score'] == 84.99
+    assert lower_work['wikiskill_admission'] == dict(status='below_threshold', score=84.99, minimum_score=85)
+    assert service.get('developer', lower['id']) == lower
+
+    from test_animation_wikiskill import finish as finish_publication
+    from test_wikiskill_incremental_publication import setup as setup_publication, start as start_publication
+
+    low_record_id = 'video-work:' + lower_work['id']
+    other = dict(record_id='picture-work:reference', kind='picture_work', content={'score': 65})
+    historical = dict(record_id=low_record_id, kind='video_learning_work', content=lower_work)
+    work, sources = setup_publication(tmp_path, [other, historical])
+    store, gateway, _, _ = work
+    assert finish_publication(work, start_publication(work))['state'] == 'published'
+    old = store.active('publisher')
+
+    sources[:] = [other, *records]
+    pending = start_publication(work)
+    assert pending['compilation_mode'] == 'incremental'
+    plan = store.operation('publisher', pending['id'])['incremental_plan']
+    assert {row['record_id'] for row in plan['removed']} == {low_record_id}
+    assert plan['affected_package_ids'] == [row['skill_id'] for row in old['index']]
+
+    original_collect = gateway.collect
+    admitted_ids = {row['record_id'] for row in records}
+    omitted_id = sorted(admitted_ids)[0]
+    all_ids = admitted_ids | {other['record_id']}
+    omit_admitted_work = True
+
+    def collect(job_id, checksum, document):
+        patch = original_collect(job_id, checksum, document)
+        indexed_ids = all_ids - {omitted_id} if omit_admitted_work else all_ids
+        for item in patch['index']:
+            item['source_record_ids'] = sorted(indexed_ids)
+        patch['exclusions'] = ([dict(record_id=omitted_id, reason='Generic fixture exclusion')]
+            if omit_admitted_work else [])
+        return patch
+
+    gateway.collect = collect
+    rejected = finish_publication(work, pending)
+    assert rejected['state'] == 'failed'
+    assert rejected['error']['code'] == 'animation_wikiskill_admitted_video_evidence_required'
+    assert store.active('publisher') == old
+    omit_admitted_work = False
+    assert finish_publication(work, start_publication(work))['state'] == 'published'
+    active = store.active('publisher')
+    assert active['sequence'] == old['sequence'] + 1
+    assert set(active['index'][0]['source_record_ids']) == all_ids
+    assert store.get_release('publisher', old['id']) == old
+
+    original = service.store.read('operations', 'developer', higher_work['review_operation_id'])
+    changed = deepcopy(original)
+    changed['result']['review']['score'] = 94
+    service.store.put('operations', changed)
+    assert service.capture_wikiskill_records('developer') == []
+    assert service.get('developer', higher['id'])['candidates'][0]['wikiskill_admission']['status'] == 'invalid_review'
+
+    changed = deepcopy(original)
+    changed['input_sha256'] = '0' * 64
+    service.store.put('operations', changed)
+    assert service.capture_wikiskill_records('developer') == []
 
 
 def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(system, real_mp4):

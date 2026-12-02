@@ -75,6 +75,7 @@ def validate_compilation_output(output, document, files):
 def check(workspace, input_sha256):
     C.checksum(input_sha256)
     raw = None
+    truncated = False
     try:
         document, files = load_compilation_input(workspace, dict(input_sha256=input_sha256))
         target = Path(workspace) / 'output.json'
@@ -86,9 +87,13 @@ def check(workspace, input_sha256):
         errors = []
     except ServiceError as error:
         errors = [dict(path='$', code=error.code)]
+        if error.code == C.REQUIRED_VIDEO_EVIDENCE_ERROR:
+            errors[0].update(path='$.index', required_record_ids=error.missing_video_evidence,
+                guidance='Cite every admitted video work and technique in the source ranges of a published Skill.')
+            truncated = error.evidence_list_truncated
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
         errors = [dict(path='$', code='compilation_output_or_context_invalid')]
-    return dict(valid=not errors, errors=errors, errors_truncated=False, input_sha256=input_sha256,
+    return dict(valid=not errors, errors=errors, errors_truncated=truncated, input_sha256=input_sha256,
         checked_output_sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
         read_only=True, scope='Structural feedback only; complete archive custody and stopped host validation remain required. No visual, factual, audio or publication approval.')
 

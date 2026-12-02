@@ -205,7 +205,8 @@ def test_stream_capture_is_byte_identical_to_existing_fact_capture():
     for table in ('projects', 'experiments', 'operations'):
         db.execute('CREATE TABLE picture_' + table + '(owner TEXT, id TEXT, document TEXT)')
     project = dict(id='project', title='Original')
-    run = dict(id='experiment', project_id='project', candidates=[dict(id='candidate')], operation_ids=['operation'])
+    run = dict(id='experiment', project_id='project', candidates=[dict(id='candidate')],
+        operation_ids=['operation'], frozen=dict(goal='Original goal', criteria=[]))
     operation = dict(id='operation', input=dict(original='source'), result=dict(value='result'))
     for table, item in (('projects', project), ('experiments', run), ('operations', operation)):
         db.execute('INSERT INTO picture_' + table + ' VALUES (?,?,?)', ('owner', item['id'], json.dumps(item)))

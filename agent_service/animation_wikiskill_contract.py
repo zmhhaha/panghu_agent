@@ -41,6 +41,10 @@ LARGE_INPUT_TOTAL_MAX_BYTES = LARGE_SNAPSHOT_MAX_BYTES + LARGE_INPUT_MAX_BYTES
 LARGE_MAX_RECORDS = 65535
 EVIDENCE_SCOPE = 'frozen_records_only_no_new_media_validation'
 COMPILATION_LIMITATION = 'No new video, motion or audio validation was performed by this compilation.'
+ADMITTED_VIDEO_WORK_KIND = 'video_learning_admitted_work'
+ADMITTED_VIDEO_METHOD_KIND = 'video_learning_admitted_rendering_method'
+REQUIRED_VIDEO_EVIDENCE = frozenset({ADMITTED_VIDEO_WORK_KIND, ADMITTED_VIDEO_METHOD_KIND})
+REQUIRED_VIDEO_EVIDENCE_ERROR = 'animation_wikiskill_admitted_video_evidence_required'
 _SHA = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -348,6 +352,13 @@ def validate_result(value, input_sha256, input_document=None, *, compilation_rev
             'animation_wikiskill_evidence_not_supplied')
         used.update(sources)
         parents[row['skill_id']] = parent
+    missing_video = [row['record_id'] for row in context['records']
+        if row['kind'] in REQUIRED_VIDEO_EVIDENCE and row['record_id'] not in used]
+    if missing_video:
+        error = ServiceError(REQUIRED_VIDEO_EVIDENCE_ERROR, 422)
+        error.missing_video_evidence = missing_video[:20]
+        error.evidence_list_truncated = len(missing_video) > len(error.missing_video_evidence)
+        raise error
     roots = [key for key, parent in parents.items() if parent is None]
     require(len(roots) == 1 and by_id[roots[0]]['kind'] == 'foundation',
             'animation_wikiskill_root_required')
