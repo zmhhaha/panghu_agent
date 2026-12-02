@@ -2065,7 +2065,7 @@ class ProductionRunStore:
             self._ensure_resource_plan(run)
             resources = self.resource_stage.cancel(run)
             self._resource_progress(run, resources)
-            pending = not resources['stop_proven']
+            pending = pending or not resources['stop_proven']
         for intent in run['intents'].values():
             child = self._lookup(run, intent)
             if child is None:

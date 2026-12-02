@@ -216,13 +216,7 @@ class ProductionShotPreviews:
         return pending
 
     def _cancel_event(self, preview_id):
-        class Cancellation:
-            def __init__(self, workflow, event):
-                self.workflow = workflow
-                self.event = event
-            def is_set(self):
-                return self.workflow.stopping.is_set() or self.event.is_set()
-        return Cancellation(self, self._cancellations.setdefault(preview_id, threading.Event()))
+        return self._cancellations.setdefault(preview_id, threading.Event())
 
     def _snapshot(self, row, run, project):
         creation = self.film.creation
