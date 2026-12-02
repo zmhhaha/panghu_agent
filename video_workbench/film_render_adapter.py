@@ -106,6 +106,10 @@ class RemoteFilmRenderer(RemoteMotionRenderer):
         path = '/v1/renders/' + operation_id
         response = self._request('GET', path, owner_hash)
         if response is None:
+            if cancel_event is not None and cancel_event.is_set():
+                error = ServiceError('media_render_cancelled', 409)
+                error.stop_proven = True
+                raise error
             response = self._request('PUT', path, owner_hash, json={'snapshot': snapshot})
         started, cancelling = time.monotonic(), False
         while True:

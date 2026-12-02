@@ -3,11 +3,14 @@ from copy import deepcopy
 import hashlib
 import json
 import threading
+import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from agent_service.contracts import ServiceError, digest
+from video_workbench.film_creation_workflow import FilmCreationWorkflow
 from video_workbench.film_render_adapter import RemoteFilmRenderer
 from test_hyperframes_film_snapshot import snapshot_fixture
 
@@ -128,15 +131,43 @@ def test_completed_legacy_or_rebound_receipts_cannot_be_downloaded(tmp_path, cha
     assert not any(request.url.path.endswith('/video') for request in peer.calls)
 
 
-def test_cancel_binds_existing_identity_and_waits_for_terminal_cancellation(tmp_path):
-    renderer, peer, snapshot, release = client_fixture()
-    peer.state = 'running'
-    event = threading.Event(); event.set()
-    with pytest.raises(ServiceError, match='media_render_cancelled'):
-        render(renderer, snapshot, release, tmp_path, cancel_event=event)
-    assert [request.method for request in peer.calls] == ['GET', 'PUT', 'POST']
-    assert peer.calls[-1].url.path == '/v1/renders/whole-film/cancel'
-    assert not (tmp_path / 'video.mp4').exists()
+@pytest.mark.parametrize('existing', [False, True])
+def test_git_preview_cancel_reconciles_only_the_original_render(tmp_path, existing):
+    renderer, peer, snapshot, _ = client_fixture()
+    peer.exists, peer.state = existing, 'running'
+    creation = SimpleNamespace(store=SimpleNamespace(path=tmp_path / 'workbench.sqlite'))
+    workflow = FilmCreationWorkflow(creation, None, None, renderer)
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(ServiceError, match='media_render_cancelled') as stopped:
+        workflow.render_git_preview(snapshot, owner='owner', operation_id='whole-film',
+            deadline_at=time.time() + 60, stopping=threading.Event(), cancel_event=cancel)
+
+    assert stopped.value.stop_proven is True
+    expected = [('GET', '/v1/renders/whole-film')]
+    if existing:
+        expected.append(('POST', '/v1/renders/whole-film/cancel'))
+    assert [(request.method, request.url.path) for request in peer.calls] == expected
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_git_preview_shutdown_preserves_the_original_render(tmp_path, existing):
+    renderer, peer, snapshot, _ = client_fixture()
+    peer.exists, peer.state = existing, 'running'
+    creation = SimpleNamespace(store=SimpleNamespace(path=tmp_path / 'workbench.sqlite'))
+    workflow = FilmCreationWorkflow(creation, None, None, renderer)
+    stopping = threading.Event()
+    stopping.set()
+
+    with pytest.raises(ServiceError, match='film_creation_restart_pending') as interrupted:
+        workflow.render_git_preview(snapshot, owner='owner', operation_id='whole-film',
+            deadline_at=time.time() + 60, stopping=stopping)
+
+    assert not getattr(interrupted.value, 'stop_proven', False)
+    assert [(request.method, request.url.path) for request in peer.calls] == [('GET', '/v1/renders/whole-film')]
+    assert not list(tmp_path.iterdir())
 
 
 def test_wrong_stream_digest_removes_the_partial_video(tmp_path):

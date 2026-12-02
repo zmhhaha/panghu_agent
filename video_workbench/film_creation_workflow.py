@@ -160,8 +160,11 @@ class FilmCreationWorkflow:
         if admitted is not True and not (type(admitted) is dict and admitted.get('available') is True):
             raise ServiceError('production_workspace_preview_not_admitted', 503)
 
-    def render_git_preview(self, snapshot, *, owner, operation_id, deadline_at, stopping):
-        cancel = _RenderCancellation(lambda: time.time() >= deadline_at, stopping)
+    def render_git_preview(self, snapshot, *, owner, operation_id, deadline_at, stopping, cancel_event=None):
+        def cancelled():
+            return (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline_at
+
+        cancel = _RenderCancellation(cancelled, stopping)
         with tempfile.TemporaryDirectory(prefix='git-preview-', dir=Path(self.creation.store.path).parent) as directory:
             result = self.renderer.render(snapshot, directory, expected_snapshot_sha256=snapshot['sha256'],
                 runtime_fingerprint=snapshot['runtime_fingerprint'], trusted_host_sha256=snapshot['trusted_host_sha256'],
