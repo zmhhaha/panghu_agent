@@ -2,7 +2,7 @@
 from urllib.parse import unquote
 
 from .animation_creation_http import CreationTransportError, _require
-from .film_review_proxy import identity
+from .film_review_proxy import identity, validate_binding
 
 
 PREFIX = '/api/film-reviews'
@@ -24,8 +24,11 @@ def route_private(handler, owner, method, path, body=None):
         return True
     if method == 'POST' and len(pieces) == 3 and pieces[0] == 'operations':
         operation = identity(unquote(pieces[1]))
-        _require(pieces[2] in {'lookup', 'result', 'cancel'}, 'film_review_not_found', 404)
-        handler._send(getattr(service, pieces[2])(owner, operation, body))
+        action = pieces[2]
+        _require(action in {'lookup', 'status', 'result', 'cancel'}, 'film_review_not_found', 404)
+        value = (service.get(owner, operation, validate_binding(body)) if action == 'status'
+            else getattr(service, action)(owner, operation, body))
+        handler._send(value)
         if pieces[2] == 'cancel' and handler.server.film_review_pump:
             handler.server.film_review_pump.notify()
         return True

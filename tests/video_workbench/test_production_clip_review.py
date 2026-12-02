@@ -17,6 +17,8 @@ class ReviewPeer:
         self.jobs = {}
         self.ambiguous = False
         self.submissions = 0
+        self.cancellations = []
+        self.current = {}
 
     def for_context(self, owner, project_id, source, *, source_sha256):
         return self
@@ -25,6 +27,15 @@ class ReviewPeer:
         if identity not in self.jobs:
             raise ServiceError('film_review_not_found', 404)
         return dict(job_id=identity, state='completed', stop_proven=True)
+
+    def status(self, identity):
+        if identity not in self.current:
+            raise ServiceError('film_review_not_found', 404)
+        return self.current[identity]
+
+    def cancel_operation(self, identity):
+        self.cancellations.append(identity)
+        return self.status(identity)
 
     def prepare_submission(self, identity, document, deadline, files, *, evaluation_skill_binding):
         visual.validate_review_input(document)
@@ -111,3 +122,37 @@ def test_baseline_is_separately_bound_and_compares_aligned_samples(env, monkeypa
     assert outcome['clip']['review_id'] != comparison['baseline']['review_id']
     assert comparison['aligned_frames'][0]['clip']['absolute_seconds'] == 6
     assert comparison['aligned_frames'][0]['baseline']['absolute_seconds'] == 6
+
+
+def test_cancel_discovers_original_children_without_sampling_or_admitting(env):
+    peer = ReviewPeer()
+    adapter = ProductionClipReview(env.client, peer)
+    raw, baseline = b'clip', b'baseline'
+    intent = freeze(adapter, env, metadata(raw), metadata(baseline, 'render-baseline'))
+    progress = adapter.advance(intent, raw, baseline_media=baseline)
+    review_id = progress['review_id']
+    peer.current[review_id] = dict(state='cancelling', stop_proven=False)
+    first = adapter.cancel(intent)
+    assert first['state'] == 'cancelling' and not first['stop_proven']
+    assert [child['state'] for child in first['children']] == ['cancelled', 'cancelling', 'absent', 'absent']
+    assert peer.cancellations == [review_id] and peer.submissions == 0
+    peer.current[review_id] = dict(state='cancelled', stop_proven=True)
+    reopened = ProductionClipReview(env.client, peer)
+    second = reopened.cancel(intent)
+    assert second['state'] == 'cancelled' and second['stop_proven']
+    assert peer.cancellations == [review_id] and peer.submissions == 0
+
+
+def test_cancel_uncertain_service_state_cannot_prove_stop(env, monkeypatch):
+    peer = ReviewPeer()
+    adapter = ProductionClipReview(env.client, peer)
+    intent = freeze(adapter, env, metadata(b'clip'))
+
+    def unreachable(identity):
+        raise ServiceError('film_review_transport_unavailable', 503)
+
+    monkeypatch.setattr(peer, 'status', unreachable)
+    output = adapter.cancel(intent)
+    assert output['state'] == 'cancelling' and not output['stop_proven']
+    assert output['children'][1]['error'] == 'film_review_transport_unavailable'
+    assert peer.cancellations == [] and peer.submissions == 0

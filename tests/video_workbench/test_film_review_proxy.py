@@ -286,6 +286,10 @@ def test_private_transport_reuses_existing_service_token_and_rejects_arbitrary_j
         assert peer.calls == []
         assert http(server, 'POST', prefix + '/operations', request)[0] == 202
         path = prefix + '/operations/' + request['operation_id']
+        assert http(server, 'POST', path + '/status', binding(request), owner='other-owner')[0] == 404
+        assert http(server, 'POST', path + '/status', {})[0] == 422
+        status, snapshot = http(server, 'POST', path + '/status', binding(request))
+        assert status == 200 and snapshot['state'] == 'queued' and not snapshot['stop_proven']
         assert http(server, 'POST', path + '/lookup', binding(request), owner='other-owner')[0] == 404
         assert peer.calls == []
         assert http(server, 'POST', prefix + '/operations/' + JOB + '/lookup', binding(request))[0] == 404

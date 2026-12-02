@@ -103,6 +103,13 @@ class _BoundFilmReviewGateway:
             'film_review_response_invalid', 502)
         return result
 
+    def status(self, operation_id):
+        """Observe the stored facade state without admitting queued work."""
+        result = self._request('POST', '/operations/' + self._operation(operation_id) + '/status', deepcopy(self.binding))
+        require(type(result) is dict and result.get('job_id') == operation_id,
+            'film_review_response_invalid', 502)
+        return result
+
     def poll(self, job_id):
         return self.lookup(job_id)
 

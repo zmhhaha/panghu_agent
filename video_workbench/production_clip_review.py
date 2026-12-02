@@ -74,6 +74,10 @@ class ProductionClipReview:
     def _identity(intent, label):
         return digest([intent['owner'], intent['operation_id'], label])[:48]
 
+    def _bound_review(self, intent, clip):
+        source = {key: clip[key] for key in ('run_id', 'version_id', 'sha256')}
+        return self.reviewer.for_context(intent['owner'], intent['project_id'], source, source_sha256=clip['source_sha256'])
+
     def advance(self, intent, clip_media, *, baseline_media=None, submit=False):
         """Resume under the original IDs. A coordinator owns the persisted submission grant."""
         self._check_intent(intent)
@@ -121,7 +125,7 @@ class ProductionClipReview:
         files = {name.removeprefix('inputs/'): content for name, content in exported.items() if name.startswith('inputs/')}
         require(files.get(visual.REVIEW_INPUT_NAME) == canonical_bytes(document),
             'production_clip_review_sample_changed', 409)
-        reviewer = self.reviewer.for_context(owner, intent['project_id'], source, source_sha256=clip['source_sha256'])
+        reviewer = self._bound_review(intent, clip)
         try:
             job = reviewer.lookup(review_id)
         except ServiceError as error:
@@ -153,6 +157,44 @@ class ProductionClipReview:
             evaluation_skill_sha256=intent['evaluation_skill_binding']['sha256'], summary=result['summary'],
             issues=findings, frames=list(frames.values()), limitations=result['limitations'],
             evidence_scope=result['evidence_scope'], audio_reviewed=False, continuous_playback_reviewed=False)
+
+    def cancel(self, intent):
+        """Reconcile cancellation after the coordinator closes its submission gate."""
+        self._check_intent(intent)
+        owner = intent['owner']
+        children = []
+        for label in ('clip', 'baseline'):
+            clip = intent[label]
+            if clip is None:
+                continue
+            key = self._identity(intent, label)
+            sampling_id, review_id = 'clip-sample-' + key, 'clip-review-' + key
+            review = self._bound_review(intent, clip)
+            children.extend((
+                self._cancel_existing(label, 'sampling', sampling_id,
+                    lambda: self.sampler.get(owner, sampling_id), lambda: self.sampler.cancel(owner, sampling_id)),
+                self._cancel_existing(label, 'review', review_id,
+                    lambda: review.status(review_id), lambda: review.cancel_operation(review_id)),
+            ))
+        stopped = all(child['stop_proven'] for child in children)
+        return dict(state='cancelled' if stopped else 'cancelling', stop_proven=stopped, children=children)
+
+    @staticmethod
+    def _cancel_existing(target, stage, operation_id, status, cancel):
+        child = dict(target=target, stage=stage, operation_id=operation_id)
+        try:
+            current = status()
+        except ServiceError as error:
+            if error.status == 404:
+                return dict(child, state='absent', stop_proven=True)
+            return dict(child, state='unknown', stop_proven=False, error=error.code)
+        if current.get('stop_proven') is not True:
+            try:
+                current = cancel()
+            except ServiceError as error:
+                return dict(child, state='unknown', stop_proven=False, error=error.code)
+        return dict(child, state=current['state'], stop_proven=current.get('stop_proven') is True,
+            error=current.get('error'))
 
     def author_frames(self, intent, outcome, *, count=4, frame_ids=None):
         """Reopen exact approved clip evidence for the author input, with bytes separately."""
