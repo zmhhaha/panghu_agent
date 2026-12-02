@@ -33,6 +33,7 @@ FILES = RESULT_FILES | {'completed.json'}
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 OVERLAY_FIELDS = ('scene_index entry module_id original_entry_sha256 derived_entry_sha256 '
     'original_module_sha256 derived_module_sha256 derived_snapshot_sha256')
+MAX_SOURCE_OVERLAYS = 2
 
 
 def _sha(value):
@@ -47,6 +48,17 @@ def _shape(value, fields):
     return type(value) is dict and set(value) == set(fields.split())
 
 
+def _overlay_proofs(receipt):
+    if 'overlay' in receipt:
+        require('overlays' not in receipt, INVALID)
+        return [receipt['overlay']]
+    if 'overlays' in receipt:
+        proofs = receipt['overlays']
+        require(type(proofs) is list and 1 < len(proofs) <= MAX_SOURCE_OVERLAYS, INVALID)
+        return proofs
+    return []
+
+
 def read_receipt(path, expected_sha256):
     path = Path(path)
     _directory(path.parent)
@@ -58,6 +70,8 @@ def read_receipt(path, expected_sha256):
         fields = 'schema source runtime job pods artifacts'
         if type(value) is dict and 'overlay' in value:
             fields += ' overlay'
+        if type(value) is dict and 'overlays' in value:
+            fields += ' overlays'
         require(_shape(value, fields) and value['schema'] == SCHEMA
             and raw == canonical_bytes(value), INVALID)
         source, runtime, files = value['source'], value['runtime'], value['artifacts']
@@ -77,16 +91,22 @@ def read_receipt(path, expected_sha256):
             and all(_shape(row, 'bytes sha256') and _sha(row['sha256'])
                 and type(row['bytes']) is int and 0 < row['bytes'] <= MAX_MEDIA_BYTES
                 for row in files.values()), INVALID)
-        if 'overlay' in value:
-            overlay = value['overlay']
+        proofs = _overlay_proofs(value)
+        previous_index = -1
+        snapshot_sha256 = source['snapshot_sha256']
+        for overlay in proofs:
             require(_shape(overlay, OVERLAY_FIELDS)
-                and type(overlay['scene_index']) is int and overlay['scene_index'] >= 0
+                and type(overlay['scene_index']) is int and overlay['scene_index'] > previous_index
                 and type(overlay['entry']) is str and overlay['entry'].startswith('project/modules/')
                 and type(overlay['module_id']) is str and len(overlay['module_id']) <= 128
                 and all(_sha(overlay[key]) for key in overlay if key.endswith('_sha256'))
                 and overlay['original_entry_sha256'] != overlay['derived_entry_sha256']
                 and overlay['original_module_sha256'] != overlay['derived_module_sha256']
-                and source['snapshot_sha256'] != overlay['derived_snapshot_sha256'], INVALID)
+                and snapshot_sha256 != overlay['derived_snapshot_sha256'], INVALID)
+            previous_index = overlay['scene_index']
+            snapshot_sha256 = overlay['derived_snapshot_sha256']
+        require(len({proof['module_id'] for proof in proofs}) == len(proofs)
+            and len({proof['entry'] for proof in proofs}) == len(proofs), INVALID)
         return value
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise ServiceError(INVALID, 409) from None
@@ -236,16 +256,30 @@ def build_overlay(snapshot, scene_index, entry, candidate_bytes):
     return patched, proof
 
 
-def registered_overlay(operation, snapshot):
+def build_overlays(snapshot, edits):
+    """Apply the sealed allowlist in increasing scene order."""
+    require(0 < len(edits) <= MAX_SOURCE_OVERLAYS, INVALID)
+    proofs = []
+    previous_index = -1
+    for scene_index, entry, candidate_bytes in edits:
+        require(type(scene_index) is int and scene_index > previous_index, INVALID)
+        snapshot, proof = build_overlay(snapshot, scene_index, entry, candidate_bytes)
+        proofs.append(proof)
+        previous_index = scene_index
+    return snapshot, proofs
+
+
+def registered_overlays(operation, snapshot):
     receipt = operation.get('corrective_receipt')
     if receipt is None:
-        return None
+        return []
     require(digest(receipt) == operation.get('corrective_receipt_sha256'), INVALID)
-    overlay = receipt.get('overlay')
-    if overlay is not None:
-        require(snapshot['sha256'] == overlay['derived_snapshot_sha256']
-            and snapshot['module_sha256'].get(overlay['module_id']) == overlay['derived_module_sha256'], INVALID)
-    return overlay
+    proofs = _overlay_proofs(receipt)
+    if proofs:
+        require(snapshot['sha256'] == proofs[-1]['derived_snapshot_sha256']
+            and all(snapshot['module_sha256'].get(proof['module_id']) == proof['derived_module_sha256']
+                for proof in proofs), INVALID)
+    return proofs
 
 
 def _original(runs, db, run, project, source):
@@ -291,14 +325,18 @@ def register(runs, artifact_dir, receipt_path, receipt_sha256, *, overlay_source
 
     if value is None:
         snapshot = original_snapshot
-        overlay = receipt.get('overlay')
-        require((overlay is None) == (overlay_source is None), INVALID)
-        if overlay is not None:
-            path = Path(overlay_source)
-            _directory(path.parent)
-            snapshot, proof = build_overlay(original_snapshot, overlay['scene_index'], overlay['entry'],
-                _ordinary(path, MAX_SOURCE_FILE_BYTES))
-            require(proof == overlay, INVALID)
+        proofs = _overlay_proofs(receipt)
+        paths = overlay_source if type(overlay_source) is list else (
+            [overlay_source] if overlay_source is not None else [])
+        require(len(proofs) == len(paths), INVALID)
+        if proofs:
+            edits = []
+            for proof, source_path in zip(proofs, paths, strict=True):
+                path = Path(source_path)
+                _directory(path.parent)
+                edits.append((proof['scene_index'], proof['entry'], _ordinary(path, MAX_SOURCE_FILE_BYTES)))
+            snapshot, verified_proofs = build_overlays(original_snapshot, edits)
+            require(verified_proofs == proofs, INVALID)
         result, data = verify_bundle(artifact_dir, snapshot, receipt, receipt_sha256)
         result = validate_film_render_result(result, snapshot,
             runtime_fingerprint=snapshot['runtime_fingerprint'], operator_receipt_sha256=receipt_sha256)
@@ -342,7 +380,7 @@ def _append(runs, db, run, old, snapshot, result, data, receipt, receipt_sha256)
         snapshot_sha256=snapshot['sha256'],
         stop_proven=True, submit_attempted=False, cancel_requested=False, result=result,
         corrective_receipt_sha256=receipt_sha256, corrective_receipt=receipt)
-    if 'overlay' in receipt:
+    if _overlay_proofs(receipt):
         operation.pop('assembly_manifest', None)
     fingerprint = digest(dict(project_id=run['project_id'], request=operation['request']))
     db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?,?,?,?,?)',
@@ -370,7 +408,7 @@ def main():
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--receipt-sha256', required=True)
-    parser.add_argument('--overlay-source', type=Path)
+    parser.add_argument('--overlay-source', type=Path, action='append')
     args = parser.parse_args()
 
     from .app import create_app
@@ -381,7 +419,7 @@ def main():
         app = create_app(db_path=authority_db, background=False)
         result = register(app.state.production_run_store, args.artifacts.absolute(),
             args.receipt.absolute(), args.receipt_sha256,
-            overlay_source=args.overlay_source.absolute() if args.overlay_source else None)
+            overlay_source=[path.absolute() for path in args.overlay_source or []])
     except ServiceError as error:
         parser.exit(1, error.code + '\n')
     print(json.dumps({k: result[k] for k in ('id', 'status', 'draft_render_id', 'sequence_registration')

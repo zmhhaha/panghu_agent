@@ -70,8 +70,8 @@ class ProductionRefinementDriver:
             and operation['request']['production_run_id'] == source['run_id'],
             'production_refinement_source_not_completed', 409)
         snapshot = self.film.render_snapshot(operation['id'])
-        from .production_corrective_registration import registered_overlay
-        overlay = registered_overlay(operation, snapshot)
+        from .production_corrective_registration import registered_overlays
+        overlays = registered_overlays(operation, snapshot)
         checked = validate_film_render_result(operation['result'], snapshot,
             runtime_fingerprint=snapshot['runtime_fingerprint'],
             operator_receipt_sha256=operation.get('corrective_receipt_sha256'))
@@ -120,8 +120,10 @@ class ProductionRefinementDriver:
             render_timeout_seconds=request['timeout_seconds'])
         if goals:
             result['shot_objectives'] = goals
-        if overlay is not None:
-            result['corrective_overlay'] = deepcopy(overlay)
+        if len(overlays) == 1:
+            result['corrective_overlay'] = deepcopy(overlays[0])
+        if len(overlays) > 1:
+            result['corrective_overlays'] = deepcopy(overlays)
         result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
@@ -317,7 +319,7 @@ class ProductionRefinementDriver:
         text exactly and reserve 4,000 characters for later observed issues and
         limitations. This check does not execute a reviewer or create a child.
         """
-        require('corrective_overlay' not in context,
+        require(not any(key in context for key in ('corrective_overlay', 'corrective_overlays')),
             'production_refinement_corrected_source_requires_git_revision', 409)
         state = dict(kind=request['kind'], request=request,
                      review=selected or dict(issues=[], limitations=[]))

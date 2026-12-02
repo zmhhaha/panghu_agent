@@ -221,10 +221,9 @@ class ProductionRunStore:
             compiled, _ = compile_keyword_modules(modules, boundaries, run['film'], run['word_keywords'])
             expected_modules = {module['module_id']: module_identity(module) for module in compiled}
         if child.get('corrective_receipt_sha256'):
-            from .production_corrective_registration import registered_overlay
+            from .production_corrective_registration import registered_overlays
             operation = self._film_service().operation('render', child['id'], run['owner'])
-            overlay = registered_overlay(operation, snapshot)
-            if overlay is not None:
+            for overlay in registered_overlays(operation, snapshot):
                 module = overlay['module_id']
                 require(run['module_targets'][overlay['scene_index']]['module_id'] == module
                     and expected_modules.get(module) == overlay['original_module_sha256'],

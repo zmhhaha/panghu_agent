@@ -554,3 +554,76 @@ def test_corrective_overlay_registers_formal_source_with_original_authored_packa
     with pytest.raises(ServiceError, match='production_refinement_corrected_source_requires_git_revision'):
         ProductionRefinementDriver.validate_request(context, dict(kind='requirements',
             instruction='Correct the existing shot.'))
+
+
+def test_corrective_adjacent_overlays_register_in_order_and_freeze_both_proofs(
+        corrective_registration, tmp_path, monkeypatch):
+    from agent_service.contracts import canonical_bytes
+    from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
+    from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
+    from video_workbench.production_refinement_driver import ProductionRefinementDriver
+
+    case = corrective_registration
+    env, source, original = case.env, case.source, case.snapshot
+    runtime = {key: original[key] for key in ('runtime_fingerprint', 'trusted_host_sha256', 'image')}
+    files = decode_film_execution_snapshot(original, expected_snapshot_sha256=original['sha256'], **runtime)
+    edits, paths, expected_modules = [], [], set()
+    for index, item in enumerate(source['items']):
+        module = env.creation.module_package(OWNER, item['module_version_id'])['result']['module']
+        entry = 'project/' + module['entry']
+        candidate = files[entry] + f'\n// Test overlay for adjacent scene {index}.\n'.encode()
+        path = tmp_path / f'corrective-entry-{index}.mjs'
+        path.write_bytes(candidate)
+        edits.append((index, entry, candidate))
+        paths.append(path)
+        expected_modules.add(module['module_id'])
+    assert len(edits) == len(expected_modules) == 2
+    derived, proofs = case.operator.build_overlays(original, edits)
+    assert len(proofs) == 2
+    assert {module_id for module_id, checksum in derived['module_sha256'].items()
+            if checksum != original['module_sha256'][module_id]} == expected_modules
+    assert derived['recording_sha256'] == original['recording_sha256']
+
+    receipt = dict(case.receipt, overlays=proofs)
+    case.receipt_path.write_bytes(canonical_bytes(receipt))
+    receipt_sha256 = hashlib.sha256(case.receipt_path.read_bytes()).hexdigest()
+    artifact_dir = case.receipt_path.parent
+    metadata = SyntheticNarratedRenderer().render(derived, artifact_dir, operation_id='adjacent-overlays-fixture')
+    raw = Path(metadata.pop('path')).read_bytes()
+    export = metadata['film_export']
+    del export['admission_sha256'], export['job_binding']
+    export['corrective_registration'] = dict(receipt_sha256=receipt_sha256, execution_sha256='d' * 64)
+    verified = []
+
+    def verify_artifacts(path, actual_snapshot, observation, checksum):
+        assert Path(path) == artifact_dir and actual_snapshot == derived
+        assert observation == receipt and checksum == receipt_sha256
+        verified.append(checksum)
+        return deepcopy(metadata), raw
+
+    monkeypatch.setattr(case.operator, 'verify_bundle', verify_artifacts)
+    before = snapshot(env)
+    with pytest.raises(ServiceError, match=case.operator.INVALID):
+        case.operator.register(env.runs, artifact_dir, case.receipt_path, receipt_sha256,
+                               overlay_source=paths[::-1])
+    assert snapshot(env) == before and verified == []
+
+    completed = case.operator.register(env.runs, artifact_dir, case.receipt_path, receipt_sha256,
+                                       overlay_source=paths)
+    assert completed['id'] == source['id'] and completed['status'] == 'completed'
+    registered = completed['sequence_registration']
+    assert registered['status'] == 'registered', registered
+    render_id = completed['draft_render_id']
+    media_source = dict(run_id=source['id'], version_id=render_id, sha256=hashlib.sha256(raw).hexdigest())
+    assert registered['source'] == media_source and verified == [receipt_sha256]
+    assert env.creation.render_snapshot(render_id) == derived
+    after = snapshot(env)
+    assert after['film_render_operations'][0] == before['film_render_operations'][0]
+    for table in ('projects', 'audio_operations', 'audio_versions', 'film_module_operations', 'film_module_versions'):
+        assert after[table] == before[table]
+
+    context = ProductionRefinementDriver(env.store, env.workflow,
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE, preflight=lambda deadline: {'ready': True}),
+        tmp_path / 'adjacent-overlay-refinement-evidence').freeze(OWNER, source['project_id'], media_source)
+    assert context['source'] == media_source and context['snapshot_sha256'] == derived['sha256']
+    assert context['corrective_overlays'] == proofs
