@@ -19,7 +19,7 @@ LEGACY_V3_HOSTS = {
     'hyperframes_film_root.mjs': '3bc525b91ca884beab5f6fde94bfd6a556f79677f85ea0403dc7ddfb805be837',
 }
 ARCHIVE_DIRECTORY = 'legacy/film-host-archives'
-ARCHIVE_MANIFEST_SHA256 = 'cdabf9e40fdd606f2a082e60382aad33cdc73c1e866a1e0cf53f63ff9b5af760'
+ARCHIVE_MANIFEST_SHA256 = '566aa484b918ef854f8c81f05f0491db4a3c9e2a0e69805ca2fbb5631c87c204'
 # Exact previous ordinary/independent-preview release. An archive is only a
 # byte source for a separately admitted release; it grants no author or engine.
 ARCHIVED_V4_HOSTS = {
@@ -29,6 +29,11 @@ ARCHIVED_V4_HOSTS = {
     'hyperframes_film_realm.mjs': '0fa99b63055ace95e2a725f25acac76178839e9f3d602a61c9486aae9265c61d',
     'hyperframes_film_realm_guard.mjs': 'ccf7dfea98a56cb0d22b58d0745d3e5f08917e31edc491862ed021ae68d8155e',
     'hyperframes_film_root.mjs': 'e0f497dc2a74d021925c21caf02eb2f5b8464689a7791eb249f83d7df318e7a0',
+}
+ARCHIVED_MIXED_V5_HOSTS = {
+    **ARCHIVED_V4_HOSTS,
+    'hyperframes_film.mjs': '3dec6089910612dd68e1ca4e2d36ae76c121b99000391647176d45cff0d0e4d6',
+    'hyperframes_film_root.mjs': '7e2c11e4980c8b994099010439734e1580ee8e2a527219ac9fb1bb7224fd580a',
 }
 
 
@@ -43,7 +48,8 @@ def _archive_files(set_name, hosts):
     if hashlib.sha256(raw).hexdigest() != ARCHIVE_MANIFEST_SHA256:
         raise ValueError('Film host archive manifest changed')
     manifest = json.loads(raw)
-    expected_sets = {'canonical-v3': LEGACY_V3_HOSTS, 'deployed-v4': ARCHIVED_V4_HOSTS}
+    expected_sets = {'canonical-v3': LEGACY_V3_HOSTS, 'deployed-v4': ARCHIVED_V4_HOSTS,
+                     'deployed-mixed-v5': ARCHIVED_MIXED_V5_HOSTS}
     if (manifest.get('schema') != 'video.film-image-host-archive.v1'
             or set(manifest['sets']) != set(expected_sets)):
         raise ValueError('Film host archive inventory changed')
@@ -97,4 +103,9 @@ def read_image_host_files(hosts, capabilities):
     if (hosts == LEGACY_V3_HOSTS and capabilities.get('schema') == 'video.animation-runtime-capabilities.v3'
             and not capabilities.get('spatial_libraries')):
         return _archive_files('canonical-v3', hosts)
+    if (hosts == ARCHIVED_MIXED_V5_HOSTS
+            and capabilities.get('schema') == 'video.animation-runtime-capabilities.v5'
+            and type(capabilities.get('runtime_identity')) is dict
+            and capabilities['runtime_identity'].get('host_sha256') == digest(hosts)):
+        return _archive_files('deployed-mixed-v5', hosts)
     raise ValueError('Film production hosts do not match the image')

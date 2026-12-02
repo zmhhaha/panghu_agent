@@ -154,6 +154,22 @@ def test_v4_archive_is_independent_of_new_linux_current_host_line_endings(deploy
     assert hashes(deployed_image_hosts) != hosts.ARCHIVED_V4_HOSTS
 
 
+def test_mixed_v5_archive_selects_the_admitted_hosts_after_a_clean_rebuild(deployed_image_hosts):
+    for name in hosts.HOST_NAMES:
+        path = deployed_image_hosts / name
+        path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n'))
+    pinned = deepcopy(hosts.ARCHIVED_MIXED_V5_HOSTS)
+    caps = dict(schema='video.animation-runtime-capabilities.v5',
+        runtime_identity=dict(host_sha256=digest(pinned)))
+    selected = hosts.read_image_host_files(pinned, caps)
+    assert {name: hashlib.sha256(raw).hexdigest() for name, raw in selected.items()} == pinned
+    assert selected['hyperframes_film_root.mjs'] != (deployed_image_hosts / 'hyperframes_film_root.mjs').read_bytes()
+    with pytest.raises(ValueError):
+        hosts.read_image_host_files(pinned, dict(caps, schema='video.animation-runtime-capabilities.v4'))
+    with pytest.raises(ValueError):
+        hosts.read_image_host_files(pinned, dict(caps, runtime_identity=dict(host_sha256='a' * 64)))
+
+
 @pytest.mark.parametrize('mutation', ['wrong_schema', 'wrong_identity', 'missing_identity', 'new_composition'])
 def test_v4_archive_cannot_broaden_the_current_author_capabilities(deployed_image_hosts, mutation):
     caps = old_v4_capabilities()
