@@ -42,6 +42,10 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
         return (gateway.prepare_submission(operation_id, document, deadline_at, input_ref) if gateway
             else super().prepare_submission(operation_id, document, deadline_at, input_ref))
 
-    def collect(self, job_id, input_sha256, document):
-        gateway = self._historical(document)
-        return gateway.collect(job_id, input_sha256, document) if gateway else super().collect(job_id, input_sha256, document)
+    def collect(self, job_id, input_sha256, document, *, expected_manifest_sha256=None):
+        gateway = self._historical(document) or super()
+        return gateway.collect(job_id, input_sha256, document, expected_manifest_sha256=expected_manifest_sha256)
+
+    def validate_input_receipt(self, document, input_ref):
+        gateway = self._historical(document) or self
+        gateway._refs(document, input_ref)

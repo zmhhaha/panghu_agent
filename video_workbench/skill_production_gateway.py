@@ -166,13 +166,15 @@ class SkillProductionAgentGateway(MotionAgentGateway):
     def submit(self, operation_id, document, deadline_at, input_ref=None):
         return self.prepare_submission(operation_id, document, deadline_at, input_ref)()
 
-    def collect(self, job_id, input_sha256, document):
+    def collect(self, job_id, input_sha256, document, *, expected_manifest_sha256=None):
         """Verify custody of both host artifacts before trusting any read claim."""
         _require(_sha(input_sha256) and digest(self.validate_input(document)) == input_sha256,
                  'invalid_skill_production_input_ref', 422)
         delivery = self._delivery(document)
         job = self.poll(job_id)
         _require(job.get('state') == 'completed', 'skill_production_result_not_ready', 409)
+        _require(expected_manifest_sha256 is None or job.get('artifact_manifest_sha256') == expected_manifest_sha256,
+                 'skill_production_artifact_digest_mismatch')
         attempt, proof, pins = job.get('attempt'), job.get('stop_proof'), job.get('pins')
         _require(type(attempt) is dict and _uuid(attempt.get('attempt_id'))
                  and type(attempt.get('fence')) is int and attempt['fence'] >= 1

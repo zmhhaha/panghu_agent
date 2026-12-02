@@ -153,6 +153,8 @@ class ProductionRunStore:
             result['resource_deadline_resumes'] = deepcopy(run['resource_deadline_resumes'])
         if 'module_retries' in run:
             result['module_retries'] = deepcopy(run['module_retries'])
+        if 'module_completion_recoveries' in run:
+            result['module_completion_recoveries'] = deepcopy(run['module_completion_recoveries'])
         if 'word_keywords' in run:
             result['word_keywords'] = deepcopy(run['word_keywords'])
         return result
@@ -1678,6 +1680,12 @@ class ProductionRunStore:
         with self.store.lock, self.store.transaction() as db:
             candidate = self._read(db, run_id, owner)
             terminal = candidate.get('error') == 'agent_failed' and candidate.get('phase') == 'module'
+            from .production_module_completion import is_late_collection
+            recover = is_late_collection(candidate) or any(r['request_id'] == idem
+                for r in candidate.get('module_completion_recoveries', []))
+        if recover:
+            from .production_module_completion import resume
+            return resume(self, owner, run_id, expected_revision, idem)
         if terminal:
             from .production_terminal_module_retry import resume
             return resume(self, owner, run_id, expected_revision, idem)
@@ -1766,6 +1774,11 @@ class ProductionRunStore:
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             run=self._read(db,run_id,owner)
+            from .production_module_completion import is_late_collection
+            if is_late_collection(run):
+                db.rollback()
+                from .production_module_completion import preflight
+                return preflight(self, owner, run_id)
             terminal = run.get('error') == 'agent_failed' and run.get('phase') == 'module'
             if terminal:
                 db.rollback()
@@ -1980,7 +1993,6 @@ class ProductionRunStore:
 
     def _sync_module(self, run, intent, child):
         from .creative_film_module_contract import validate_module_package, predecessor_from_package
-        from .hyperframes_film_project import module_identity
         index = intent['index']
         item = run['items'][index]
         version_id = child.get('version_id')
@@ -1991,9 +2003,15 @@ class ProductionRunStore:
                 'production_run_module_package_changed', 409)
             return
         package = validate_module_package(self._film_service().module_package(run['owner'], version_id))
+        predecessor = None if index == 0 else predecessor_from_package(self._frozen_module_package(run, index - 1))
+        self._bind_module_result(run, index, child, package, predecessor)
+
+    @staticmethod
+    def _bind_module_result(run, index, child, package, predecessor):
+        from .hyperframes_film_project import module_identity
+        item = run['items'][index]
         document, module = package['input_document'], package['result']['module']
         context = document['film_context']
-        predecessor = None if index == 0 else predecessor_from_package(self._frozen_module_package(run, index - 1))
         require(context['film'] == run['film'] and context['film_sha256'] == run['film_sha256']
             and context['current_scene_index'] == index and context['predecessor'] == predecessor
             and document['target'] == run['module_targets'][index]
@@ -2002,7 +2020,7 @@ class ProductionRunStore:
             and child.get('input_sha256') == package['input_sha256'],
             'production_run_module_binding_mismatch', 409)
         checksum = digest(package)
-        item.update(module_version_id=version_id, module_sha256=module_identity(module),
+        item.update(module_version_id=child['version_id'], module_sha256=module_identity(module),
             module_package_sha256=checksum, module_input_sha256=package['input_sha256'],
             module_engine=module['engine'], module_status='completed',
             status='completed', error=None)

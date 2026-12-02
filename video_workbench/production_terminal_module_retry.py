@@ -105,11 +105,13 @@ def verify_failed_child(db, run, receipt, child):
     require(evidence == native_evidence(child, evidence['native_job'], evidence['artifacts']))
 
 
-def inspect(runs, db, run, project):
+def inspect(runs, db, run, project, *, late_collection=False):
     from .production_module_reuse import _child
     from .production_recording_reuse import _recordings, _prefix, _no_orphans, _recording_plan, verify_before_admission
+    error = 'film_module_after_deadline' if late_collection else 'agent_failed'
+    child_status = 'timed_out' if late_collection else 'failed'
     require(run.get('status') == 'failed' and run.get('phase') == 'module'
-        and run.get('error') == 'agent_failed' and runs._uses_film(run)
+        and run.get('error') == error and runs._uses_film(run)
         and run.get('audio_mode', 'narration') == 'narration'
         and not any(run.get(k) for k in ('draining', 'blocked_reason', 'cancel_requested', 'draft_render_id'))
         and not any(k in run for k in ('module_reuse', 'source_runtime_admission_receipt', 'resource_authoring'))
@@ -131,11 +133,11 @@ def inspect(runs, db, run, project):
         and all(not later.get('module_operation_id') and not later.get('module_version_id')
             for later in run['items'][index + 1:]))
     from .production_recording_reuse import SCHEMA as PREPARATION
-    require(not any(r.get('schema') != PREPARATION and r.get('scene_id') == item['scene_id']
+    require(late_collection or not any(r.get('schema') != PREPARATION and r.get('scene_id') == item['scene_id']
         for r in run.get('module_retries', [])), 'production_run_module_retry_exhausted')
     child = _child(db, run, intent)
-    require(child['id'] == item.get('module_operation_id') and child.get('status') == 'failed'
-        and child.get('error') == 'agent_failed' and child.get('submit_attempted') is True
+    require(child['id'] == item.get('module_operation_id') and child.get('status') == child_status
+        and child.get('error') == error and child.get('submit_attempted') is True
         and child.get('job_id') and not child.get('cancel_requested') and child.get('version_id') is None
         and child.get('result') is None and child.get('finished_at') is not None
         and db.execute('SELECT 1 FROM film_module_versions WHERE operation_id=?', (child['id'],)).fetchone() is None)

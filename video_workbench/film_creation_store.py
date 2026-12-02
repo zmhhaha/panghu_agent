@@ -1009,8 +1009,7 @@ class FilmCreationStore:
     def cancel_render(self, owner, operation_id):
         return self._cancel(owner, operation_id, 'render')
 
-    def complete_module(self, operation_id, delivered):
-        op = self.operation('module', operation_id)
+    def module_result_package(self, op, delivered):
         spatial_offer = self._check_spatial_binding(op)
         package = collect_module_result(op['document'], **delivered)
         if spatial_offer is not None and 'choices' in spatial_offer:
@@ -1034,23 +1033,53 @@ class FilmCreationStore:
                 *(row['path'] for row in descriptor['manifest']['frames'])}
             require(required <= set(package['result']['module']['assets']),
                 'film_resource_not_declared_by_module', 409)
-        with self.store.transaction() as db:
-            op = self._read(db, 'module', operation_id)
-            if op['status'] in TERMINAL:
-                return self.public(op)
-            if op['cancel_requested'] or time.time() >= op['deadline_at']:
-                op.update(status='completed' if op['cancel_requested'] else 'timed_out',
-                    error='cancel_arrived_after_completion' if op['cancel_requested'] else 'film_module_after_deadline')
-            else:
-                version = dict(id=str(uuid4()), operation_id=op['id'], owner=op['owner'],
-                    project_id=op['project_id'], scene_id=op['scene_id'], film_sha256=op['film_sha256'],
-                    package_sha256=digest(package), created_at=time.time())
-                db.execute('INSERT INTO film_module_versions VALUES(?,?,?,?,?,?,?)',
-                    (version['id'], op['owner'], op['project_id'], op['scene_id'], op['id'], packed(version), packed(package)))
-                op.update(status='completed', version_id=version['id'], error=None)
-            op.update(stop_proven=True, finished_at=time.time())
-            self._write(db, op)
-            return self.public(op)
+        return package
+
+    @staticmethod
+    def register_module_result(db, op, package, *, completion=None):
+        now = time.time()
+        version = dict(id=str(uuid4()), operation_id=op['id'], owner=op['owner'],
+            project_id=op['project_id'], scene_id=op['scene_id'], film_sha256=op['film_sha256'],
+            package_sha256=digest(package), created_at=now)
+        db.execute('INSERT INTO film_module_versions VALUES(?,?,?,?,?,?,?)',
+            (version['id'], op['owner'], op['project_id'], op['scene_id'], op['id'], packed(version), packed(package)))
+        op.update(status='completed', version_id=version['id'], error=None, stop_proven=True, finished_at=now)
+        if completion is not None:
+            op['native_completion'] = completion
+        FilmCreationStore._write(db, op)
+        return version
+
+    def complete_module(self, operation_id, delivered, *, read_completion=None):
+        op = self.operation('module', operation_id)
+        package = self.module_result_package(op, delivered)
+        completion = None
+        while True:
+            with self.store.transaction() as db:
+                op = self._read(db, 'module', operation_id)
+                if op['status'] in TERMINAL:
+                    return self.public(op)
+                expired = time.time() >= op['deadline_at']
+                if op['cancel_requested'] or (expired and read_completion is None and completion is None):
+                    op.update(status='completed' if op['cancel_requested'] else 'timed_out',
+                        error='cancel_arrived_after_completion' if op['cancel_requested'] else 'film_module_after_deadline',
+                        stop_proven=True, finished_at=time.time())
+                    self._write(db, op)
+                    return self.public(op)
+                if not expired or completion is not None:
+                    if expired:
+                        from .production_module_completion import verify_completion
+                        verify_completion(op, completion)
+                    self.register_module_result(db, op, package, completion=completion if expired else None)
+                    return self.public(op)
+            # A terminal event is needed only when collection misses the deadline.
+            # Keep the transaction closed while reading that event from Agent.
+            try:
+                completion = read_completion()
+            except ServiceError:
+                # Preserve the specific timeout for explicit recovery if custody
+                # evidence is unavailable or fails verification during this pass.
+                completion = None
+            read_completion = None
 
     def render_snapshot(self, operation_id):
         with self.store.transaction() as db:

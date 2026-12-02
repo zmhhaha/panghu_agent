@@ -44,6 +44,39 @@ def stopped_module_job(job, profile=HISTORICAL_PROFILE):
     return True
 
 
+def module_completion_evidence(op, job):
+    """Bind an authenticated Agent completion to this film operation's deadline."""
+    from agent_service.contracts import digest
+    from agent_service.profiles import video_animation_film_module as historical
+    from agent_service.profiles import video_animation_film_module_mixed as mixed
+
+    role = mixed if op['document'].get('schema') == 'video.animation-film-module-input.v2' else historical
+    if not (job.get('job_id') == op['job_id'] and job.get('business_ref') == 'video-film-module:' + op['id']
+            and job.get('state') == 'completed' and stopped_module_job(job, role.PROFILE)
+            and job.get('not_started') is False and job.get('publication_authorized') is False
+            and job.get('error_code') is None and job.get('checkpoint_ref') is None
+            and type(job.get('event_cursor')) is int and job['event_cursor'] > 0
+            and type(job.get('artifact_manifest_sha256')) is str and _SHA.fullmatch(job['artifact_manifest_sha256'])
+            and all(type(job.get(key)) in (int, float) and math.isfinite(job[key])
+                    for key in ('created_at', 'deadline_at'))
+            and op['created_at'] <= job['created_at'] <= job['stop_proof']['observed_at']
+                < job['deadline_at'] <= op['deadline_at']):
+        return None
+    binding = job['pins'].get('execution_binding')
+    if not (type(binding) is dict and binding.get('profile') == role.PROFILE
+            and binding.get('profile_revision') == job['pins']['profile_revision']
+            and binding.get('bundle_name') == 'animation-film-module'
+            and type(binding.get('bundle_revision')) is str
+            and binding['bundle_revision'] in role.HISTORICAL_BUNDLES
+            and role.HISTORICAL_BUNDLES[binding['bundle_revision']][1] == op['configuration']['bundle_manifest_sha256']):
+        return None
+    if binding.get('sha256') != digest({key: value for key, value in binding.items() if key != 'sha256'}):
+        return None
+    return {key: job.get(key) for key in ('job_id', 'business_ref', 'state', 'created_at', 'deadline_at',
+        'artifact_manifest_sha256', 'attempt', 'stop_proof', 'pins', 'event_cursor', 'stop_proven',
+        'not_started', 'publication_authorized', 'error_code', 'checkpoint_ref')}
+
+
 class _RenderCancellation:
     def __init__(self, check, stopping):
         self.check, self.stopping = check, stopping
@@ -167,6 +200,31 @@ class FilmCreationWorkflow:
         self.gateway._refs(child['document'], child['input_ref'])
         artifacts = self.gateway._remote(self.gateway.client.artifacts, child['job_id'])
         return native_evidence(child, job, artifacts)
+
+    def recover_module_completion(self, owner, operation_id):
+        """Read the original stopped Agent result via its immutable admission key."""
+        from .production_module_completion import ERROR
+        from .film_creation_store import require
+
+        child = self.creation.operation('module', operation_id, owner)
+        require(child['status'] == 'timed_out' and child['error'] == 'film_module_after_deadline'
+            and child['stop_proven'] is True and not child['cancel_requested'] and self.gateway is not None,
+            ERROR, 409)
+        completion = self._verified_module_completion(child, self.gateway.lookup(operation_id))
+        self.gateway.validate_input_receipt(child['document'], child['input_ref'])
+        delivered = self.gateway.collect(child['job_id'], child['input_sha256'], child['document'],
+            expected_manifest_sha256=completion['native']['artifact_manifest_sha256'])
+        return dict(completion, package=self.creation.module_result_package(child, delivered))
+
+    def _verified_module_completion(self, op, job):
+        from .production_module_completion import ERROR, verify_event
+        from .film_creation_store import require
+
+        evidence = module_completion_evidence(op, job)
+        require(evidence is not None, ERROR, 409)
+        page = self.gateway._remote(self.gateway.client.events, op['job_id'],
+            after=evidence['event_cursor'] - 1, limit=1)
+        return dict(native=evidence, event=verify_event(evidence, page))
 
     def source_runtime_policy(self):
         return self.creation.source_runtime_policy()
@@ -366,7 +424,8 @@ class FilmCreationWorkflow:
             self.creation.update_operation('module', op['id'], stop_proven=True)
             if state == 'completed':
                 delivered = self.gateway.collect(op['job_id'], op['input_sha256'], op['document'])
-                self.creation.complete_module(op['id'], delivered)
+                self.creation.complete_module(op['id'], delivered,
+                    read_completion=lambda: self._verified_module_completion(op, job))
             else:
                 self.creation.update_operation('module', op['id'],
                     status='failed' if state == 'quarantined' else state,
