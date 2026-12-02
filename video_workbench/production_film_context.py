@@ -6,7 +6,7 @@ manual media heads and review flags cannot change the frozen content identity.
 from copy import deepcopy
 
 from .audio_store import narration_document
-from .explanation_store import visual_generation_description
+from .explanation_store import scene_visual_binding, visual_generation_description
 
 
 def shot_objective(scene):
@@ -27,6 +27,21 @@ def frozen_shot_objectives(film, project=None):
     return result
 
 
+def _film_visual_intent(scene):
+    description = visual_generation_description(scene, enforce_limit=True)
+    plan = scene.get('joint_plan') or {}
+    references = plan.get('skill_references')
+    if not references or plan.get('visual_binding_sha256') != scene_visual_binding(scene):
+        return description
+    heading = '\n\nFrozen WikiSkill reference pointers from planning\n'
+    for row in references:
+        pointer = f"- {row['package_sha256']} {row['path']}\n"
+        if len(description) + len(heading) + len(pointer) <= 10000:
+            description += heading + pointer
+            heading = ''
+    return description
+
+
 def freeze_production_inputs(store, project, *, film_aware=False):
     from .motion_store import semantic_binding
     provider = store._project_speech_provider(project)
@@ -40,7 +55,7 @@ def freeze_production_inputs(store, project, *, film_aware=False):
             for scene in project['scenes']])
     if film_aware:
         for item, scene in zip(frozen['scenes'], project['scenes']):
-            item['visual_intent'] = visual_generation_description(scene, enforce_limit=True)
+            item['visual_intent'] = _film_visual_intent(scene)
             objective = shot_objective(item)
             if objective is not None:
                 item['communication_objective'] = deepcopy(objective)

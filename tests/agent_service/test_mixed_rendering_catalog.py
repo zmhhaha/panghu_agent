@@ -75,19 +75,23 @@ def test_new_task_contract_cannot_reuse_an_old_output_schema_or_profile_revision
     with pytest.raises(ValueError): implementation(handler.name, '2')
 
 
-def test_staging_joint_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_pool(monkeypatch):
-    from agent_service.deploy.mixed_rendering_catalog import prepare_joint_plan_upgrade_candidate
+@pytest.mark.parametrize(('profile', 'archived'), [
+    ('video.joint-plan.v3', 'video-joint-plan-v3'),
+    ('video.animation-film-module.v2', 'animation-film-module-v6'),
+])
+def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_pool(monkeypatch, profile, archived):
+    from agent_service.deploy.mixed_rendering_catalog import (
+        prepare_joint_plan_upgrade_candidate, prepare_mixed_rendering_upgrade_candidate,
+    )
     from agent_service.deploy.video_catalog import VideoCatalogError
 
-    profile = 'video.joint-plan.v3'
-    planner = role(profile)
-    archived = 'video-joint-plan-v3'
+    module = role(profile)
     with monkeypatch.context() as patch:
-        verify = planner.verified_bundle
-        patch.setattr(planner, 'BUNDLE_REVISION', archived)
-        patch.setattr(planner, 'BUNDLE_ROOT', planner.BUNDLE_ROOT.parent / archived)
-        patch.setattr(planner, 'BUNDLE_MANIFEST_SHA256', planner.HISTORICAL_BUNDLES[archived][1])
-        patch.setattr(planner, 'verified_bundle', lambda: verify(archived))
+        verify = module.verified_bundle
+        patch.setattr(module, 'BUNDLE_REVISION', archived)
+        patch.setattr(module, 'BUNDLE_ROOT', module.BUNDLE_ROOT.parent / archived)
+        patch.setattr(module, 'BUNDLE_MANIFEST_SHA256', module.HISTORICAL_BUNDLES[archived][1])
+        patch.setattr(module, 'verified_bundle', lambda: verify(archived))
         manifests, _ = measure_mixed_rendering_bundle(profile)
         live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
             resource_manifests=manifests, source_pool_id='existing-pool')
@@ -104,10 +108,14 @@ def test_staging_joint_upgrade_from_real_previous_bundle_keeps_old_pins_and_acti
     args = dict(worker_image=IMAGE, resource_manifests=measure_mixed_rendering_bundle(profile)[0])
     with pytest.raises(VideoCatalogError, match='existing_catalog_identity_conflict'):
         prepare_mixed_rendering_catalog(live, profile=profile, source_pool_id=pool['pool_id'], **args)
+    if profile == 'video.joint-plan.v3':
+        stage = prepare_joint_plan_upgrade_candidate
+    else:
+        from functools import partial
+        stage = partial(prepare_mixed_rendering_upgrade_candidate, profile=profile)
     with pytest.raises(VideoCatalogError, match='active_binding_mismatch'):
-        prepare_joint_plan_upgrade_candidate(live, expected_binding_id=selector[0],
-                                            expected_binding_revision='stale', **args)
-    staged, hosts, report = prepare_joint_plan_upgrade_candidate(
+        stage(live, expected_binding_id=selector[0], expected_binding_revision='stale', **args)
+    staged, hosts, report = stage(
         live, expected_binding_id=selector[0], expected_binding_revision=selector[1], **args)
     assert live == before and staged['callers'] == live['callers']
     for key in ('task_contracts', 'capability_bundles', 'tool_environments', 'execution_bindings', 'kubernetes_workers'):
@@ -119,4 +127,4 @@ def test_staging_joint_upgrade_from_real_previous_bundle_keeps_old_pins_and_acti
     assert staged['kubernetes_workers'][-1]['uid_start'] is None
     host, candidate_policy, candidate_binding = candidate_config(hosts[profile])
     assert not candidate_policy.enabled and candidate_binding.acceptance is None
-    assert candidate_policy.execution_binding.bundle_revision == planner.BUNDLE_REVISION
+    assert candidate_policy.execution_binding.bundle_revision == module.BUNDLE_REVISION

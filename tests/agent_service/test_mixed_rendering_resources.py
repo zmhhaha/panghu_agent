@@ -18,8 +18,9 @@ from test_animation_review_catalog import IMAGE, public_config
 
 
 @pytest.mark.parametrize(('role', 'revision'), [
-    (film, 'animation-film-module-v5'), (film, 'animation-film-module-v6'),
+    (film, 'animation-film-module-v5'), (film, 'animation-film-module-v6'), (film, 'animation-film-module-v7'),
     (planner, 'video-joint-plan-v3'), (planner, 'video-joint-plan-v4'), (planner, 'video-joint-plan-v5'),
+    (planner, 'video-joint-plan-v6'),
 ])
 def test_registered_role_resource_measurement_uses_recorded_bundle_revision(monkeypatch, tmp_path, role, revision):
     source_root = role.BUNDLE_ROOT.parent
@@ -81,17 +82,19 @@ def test_registered_role_resource_measurement_uses_recorded_bundle_revision(monk
     assert set(skills) == {root / name for name in names if name.endswith('/SKILL.md')}
     assert set(skill_hashes) == {hashlib.sha256(path.read_bytes()).hexdigest() for path in skills}
 
-    if role is planner:
-        task = {'input_sha256': 'a' * 64}
-        worker_profile = implementation_for_binding(policy)
-        runtime = DomainExecutionProfile(policy, revision)
-        wire = dict(schema_version='1', task_id='planner', runtime_revision=policy.runtime_revision,
-            skill_bundle_revision=revision, timeout_seconds=60, execution_deadline_at='2030-01-02T00:00:00Z', task=task)
-        prompt = worker_profile.build_prompt(task)
-        assert worker_profile.bundle_revision == revision
-        assert runtime.build_prompt(wire) == prompt
-        if revision == 'video-joint-plan-v3':
-            assert hashlib.sha256(prompt.encode()).hexdigest() == '1b9bec811fc7ae7f8183c001634b5409f4c029b0f1f032f95a443d4d86733ad1'
-        else:
-            assert prompt == planner.VideoJointPlanMixedProfile(revision).build_prompt(task)
-            assert role.HISTORICAL_BUNDLES[revision][0] in prompt
+    task = {'input_sha256': 'a' * 64}
+    worker_profile = implementation_for_binding(policy)
+    runtime = DomainExecutionProfile(policy, revision)
+    wire = dict(schema_version='1', task_id='candidate', runtime_revision=policy.runtime_revision,
+        skill_bundle_revision=revision, timeout_seconds=60, execution_deadline_at='2030-01-02T00:00:00Z', task=task)
+    prompt = worker_profile.build_prompt(task)
+    assert worker_profile.bundle_revision == revision
+    assert runtime.build_prompt(wire) == prompt
+    assert role.HISTORICAL_BUNDLES[revision][0] in prompt
+    expected = {
+        'video-joint-plan-v3': '1b9bec811fc7ae7f8183c001634b5409f4c029b0f1f032f95a443d4d86733ad1',
+        'video-joint-plan-v5': '3e8e8f125b4e3f4f8eab81ca91058282e4b408cbcec4946367bcf424e56404f9',
+        'animation-film-module-v6': '8a878b63e24114a170ee43eaf5cc3d7392f28578f87c7d0e03f158a638b40d0a',
+    }
+    if revision in expected:
+        assert hashlib.sha256(prompt.encode()).hexdigest() == expected[revision]

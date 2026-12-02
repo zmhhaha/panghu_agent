@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from agent_service.artifacts import frozen_manifest
+from agent_service.animation_skills_contract import build_skill_package
 from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_joint_plan_contract import planning_method_task
@@ -17,6 +18,7 @@ from video_workbench.joint_plan_gateway import JointPlanAgentGateway
 from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.joint_plan_workflow import JointPlanWorkflow
 from video_workbench.production_resource_stage import ManimPlanProducer, production_plan
+from video_workbench.production_film_context import freeze_production_inputs
 from video_workbench.store import Store
 from test_animation_wikiskill_production import adapter, release
 from test_joint_plan_api import proposal, Gateway
@@ -111,6 +113,59 @@ def test_planning_start_pins_before_execution_and_adoption_carries_the_same_rele
     next_request = dict(request, expected_revision=adopted['revision'])
     newer = joint.start(OWNER, project['id'], next_request, 'new-full-creative-root')
     assert newer['library_binding']['release_id'] == state['active']['id']
+
+
+def test_only_observed_published_references_pass_to_the_targeted_shot(tmp_path):
+    original = release()
+    first, second = original['packages'][:2]
+    for index, package in enumerate((first, second)):
+        original['packages'][index] = build_skill_package(
+            skill_id=package['skill_id'], version=package['version'], kind=package['kind'],
+            runtime_requirements=package['runtime_requirements'],
+            files={**package['files'], 'references/visible-cue.md': 'A source-bound visual mechanism.'},
+        )
+    first, second = original['packages'][:2]
+    original['sha256'] = digest({key: value for key, value in original.items() if key != 'sha256'})
+    service = adapter(tmp_path / 'library', dict(active=original, recent={}), [])
+    store = Store(tmp_path / 'business.db')
+    joint = JointPlanStore(store, skill_adapter=service, rendering_foundation=True)
+    project = seed(store, joint)
+    public = joint.start(OWNER, project['id'], dict(expected_revision=project['revision'],
+        brief=dict(audience='', goal='', tone='precise')), 'case-handoff')
+    document = joint.prepare(public['id'], service)['document']
+    delivery = service.get_bundle(OWNER, 'video-joint-plan:' + public['id'], document['skill_catalog']['sha256'])
+    observer = SkillToolObserver(delivery['catalog'], delivery['packages'], input_sha256=digest(document))
+    for index, package in enumerate((first, second)):
+        for path in ('SKILL.md', 'references/visible-cue.md'):
+            params = dict(package_sha256=package['sha256'], path=path)
+            call = f'{index}-{path}'
+            observer.observe(dict(type='tool_execution_start', toolName='skill_read', toolCallId=call, args=params))
+            observer.observe(dict(type='tool_execution_end', toolName='skill_read', toolCallId=call,
+                isError=False, result=observer.tools.tool_result('skill_read', params)))
+    evidence = observer.finish(str(uuid4()))
+    output = proposal(document, digest(document))
+    second_narration = document['scenes'][1]['narration']
+    output['scenes'].append(dict(deepcopy(output['scenes'][0]), segment_id='segment-1',
+        narration=second_narration, source_quotes=[second_narration], communication_objective=dict(
+            understanding='理解第二个关系', narration_excerpt=second_narration, visual_relation='看见新的遮挡关系')))
+    output.update(skill_tool_evidence_sha256=evidence['sha256'], skill_decisions=[
+        dict(package_sha256=first['sha256'], action='adapt', reason='Track the task card.', segment_ids=['segment-0']),
+        dict(package_sha256=second['sha256'], action='reject', reason='Wrong visual relationship.', segment_ids=[]),
+    ])
+    completed = joint.complete(public['id'], dict(result=output, evidence=evidence, skill_delivery=delivery))
+    current = store.project(OWNER, project['id'])
+    adopted = joint.adopt(OWNER, project['id'], dict(expected_revision=current['revision'],
+        version_id=completed['version_id'], expected_head_version_id='adopted-plan-1'))
+    frozen = freeze_production_inputs(store, adopted, film_aware=True)
+    first_intent, second_intent = (row['visual_intent'] for row in frozen['scenes'])
+    assert first['sha256'] + ' references/visible-cue.md' in first_intent
+    assert second['sha256'] not in first_intent
+    assert 'references/visible-cue.md' not in second_intent
+    assert 'A source-bound visual mechanism.' not in first_intent
+    edited = deepcopy(adopted)
+    edited['scenes'][0]['visual_description'] = 'A newly edited scene.'
+    frozen_edit = freeze_production_inputs(store, edited, film_aware=True)
+    assert frozen_edit['scenes'][0]['visual_intent'] == 'A newly edited scene.'
 
 
 def test_starting_planner_accepts_cancel_without_resubmitting_the_job(tmp_path):

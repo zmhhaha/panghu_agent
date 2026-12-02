@@ -8,6 +8,11 @@ def implementation_for_binding(policy):
         if policy.execution_binding is None:
             raise ValueError('Missing joint planner execution binding')
         return VideoJointPlanMixedProfile(policy.execution_binding.bundle_revision)
+    if policy.name == 'video.animation-film-module.v2' and policy.revision == '1':
+        from .video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
+        if policy.execution_binding is None:
+            raise ValueError('Missing film module execution binding')
+        return VideoAnimationFilmModuleMixedProfile(policy.execution_binding.bundle_revision)
     return implementation(policy.name, policy.revision)
 
 

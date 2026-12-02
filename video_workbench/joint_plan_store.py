@@ -51,6 +51,25 @@ def _size(value):
     return len(_json(value).encode('utf-8'))
 
 
+def _read_skill_references(version, segment_id):
+    """Find exact published files read by the planner for suggested shot use."""
+    binding = version.get('library_binding') or {}
+    if not binding.get('use_wikiskill', True) or not binding.get('release_id'):
+        return []
+    package_ids = {row['package_sha256'] for row in version['result'].get('skill_decisions', [])
+                   if row['action'] in {'apply', 'adapt'} and segment_id in row['segment_ids']}
+    evidence = version.get('skill_tool_evidence') or {}
+    references = {}
+    for event in evidence.get('events', []):
+        if event['tool_name'] != 'skill_read':
+            continue
+        receipt = event['receipt']
+        package, path = receipt['package_sha256'], receipt['path']
+        if package in package_ids and path.startswith('references/'):
+            references[(package, path)] = dict(package_sha256=package, path=path)
+    return list(references.values())[:4]
+
+
 class JointPlanStore:
     def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False):
         self.store = store
@@ -758,6 +777,9 @@ class JointPlanStore:
                         scene['joint_plan']['rendering_choices'] = deepcopy(proposed['rendering_choices'])
                     if 'communication_objective' in proposed:
                         scene['joint_plan']['communication_objective'] = deepcopy(proposed['communication_objective'])
+                    references = _read_skill_references(version, proposed['segment_id'])
+                    if references:
+                        scene['joint_plan']['skill_references'] = references
                     visual_generation_description(scene, enforce_limit=True)
                     scenes.append(scene)
                 project['scenes'] = scenes

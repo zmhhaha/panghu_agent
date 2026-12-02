@@ -86,11 +86,13 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
-    if (profile == 'video.animation-film-module.v2' and profile_revision == '1'
-            and bundle_revision in {'animation-film-module-v5', 'animation-film-module-v6'}):
-        from agent_service.profiles import implementation
-        implementation(profile, profile_revision).validate_task(task)
-        return True
+    if profile == 'video.animation-film-module.v2' and profile_revision == '1' and type(bundle_revision) is str:
+        from agent_service.profiles.video_animation_film_module_mixed import (
+            HISTORICAL_BUNDLES, VideoAnimationFilmModuleMixedProfile,
+        )
+        if bundle_revision in HISTORICAL_BUNDLES:
+            VideoAnimationFilmModuleMixedProfile(bundle_revision).validate_task(task)
+            return True
     from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
     from agent_service.profiles.evaluation_skill_task import FIELD
     if profile not in REVIEW_SKILLS or type(task) is not dict or FIELD not in task:

@@ -128,22 +128,24 @@ def test_v5_five_files_and_prompt_remain_exact_historical_bytes():
     assert hashlib.sha256(prompt.encode()).hexdigest() == V5_PROMPT_SHA256
 
 
-def test_default_v6_and_clean_builder_keep_both_v5_and_v6_pins():
-    assert P.BUNDLE_REVISION == 'animation-film-module-v6'
-    assert P.INSTRUCTION_REVISION == 'animation-film-module-instructions-6'
+def test_default_v7_and_clean_builder_keep_previous_pins():
+    assert P.BUNDLE_REVISION == 'animation-film-module-v7'
+    assert P.INSTRUCTION_REVISION == 'animation-film-module-instructions-7'
     assert P.BUNDLE_ROOT.name == P.BUNDLE_REVISION
     entries = {revision: (pin, files) for revision, pin, files in ANIMATION_RUNTIME_BUNDLES}
-    for revision in ('animation-film-module-v5', 'animation-film-module-v6'):
+    for revision in P.HISTORICAL_BUNDLES:
         root = P.BUNDLE_ROOT.parent / revision
         content = P.verified_bundle(revision)
         pin = hashlib.sha256((root / 'manifest.json').read_bytes()).hexdigest()
         assert entries[revision] == (pin, P.BUNDLE_FILES)
         assert set(content) == P.BUNDLE_FILES
     assert entries['animation-film-module-v5'][0] == V5_FILES['manifest.json']
-    assert entries['animation-film-module-v6'][0] == P.BUNDLE_MANIFEST_SHA256
+    assert entries[P.BUNDLE_REVISION][0] == P.BUNDLE_MANIFEST_SHA256
+    prompt = P.build_prompt_for_bundle({'input_sha256': 'a' * 64}, 'animation-film-module-v6')
+    assert hashlib.sha256(prompt.encode()).hexdigest() == '8a878b63e24114a170ee43eaf5cc3d7392f28578f87c7d0e03f158a638b40d0a'
 
 
-@pytest.mark.parametrize('bundle', ['animation-film-module-v5', 'animation-film-module-v6'])
+@pytest.mark.parametrize('bundle', P.HISTORICAL_BUNDLES)
 def test_only_exact_film_v2_revision_one_known_bundle_uses_bounded_gate(bundle):
     assert _bounded_review_candidate(P.PROFILE, deepcopy(TASK), profile_revision='1', bundle_revision=bundle) is True
 
@@ -153,7 +155,7 @@ def test_only_exact_film_v2_revision_one_known_bundle_uses_bounded_gate(bundle):
     ('video.animation-film-module.v2', None, 'animation-film-module-v6'),
     ('video.animation-film-module.v2', 1, 'animation-film-module-v6'),
     ('video.animation-film-module.v2', '1', 'animation-film-module-v4'),
-    ('video.animation-film-module.v2', '1', 'animation-film-module-v7'),
+    ('video.animation-film-module.v2', '1', 'animation-film-module-v8'),
     ('video.animation-film-module.v2', '1', 'animation-film-module-v6-private'),
     ('video.animation-film-module.v2', '1', None),
     ('video.animation-film-module.v1', '1', 'animation-film-module-v6'),
@@ -162,7 +164,7 @@ def test_other_binding_identities_do_not_enter_film_v6_bounded_gate(profile, rev
     assert _bounded_review_candidate(profile, deepcopy(TASK), profile_revision=revision, bundle_revision=bundle) is False
 
 
-@pytest.mark.parametrize('bundle', ['animation-film-module-v5', 'animation-film-module-v6'])
+@pytest.mark.parametrize('bundle', P.HISTORICAL_BUNDLES)
 @pytest.mark.parametrize('task', [None, {}, {'input_sha256': 'invalid'}, {'input_sha256': 'A' * 64},
     {'input_sha256': 'a' * 64, 'approved': True}])
 def test_known_film_bundle_still_validates_exact_task_before_bounded_gate(bundle, task):
@@ -187,7 +189,7 @@ def test_v6_authority_persists_one_bounded_job_before_any_provider_or_native_exe
     _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=P.PROFILE,
         worker_image=IMAGE, resource_manifests=manifests, source_pool_id='existing-pool')
     config = HostConfig.model_validate(hosts[P.PROFILE])
-    assert host_policy(config).execution_binding.bundle_revision == 'animation-film-module-v6'
+    assert host_policy(config).execution_binding.bundle_revision == P.BUNDLE_REVISION
     context = scene_context()
     task = {'input_sha256': digest(context)}
     files = {P.INPUT_NAME: canonical_bytes(context)}

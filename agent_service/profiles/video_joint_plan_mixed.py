@@ -21,16 +21,18 @@ PROFILE = 'video.joint-plan.v3'
 INPUT_NAME = 'joint-plan-input.json'
 INPUT_ROLE = 'joint_plan_input'
 RESULT_NAME = 'joint-plan-result.json'
-INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-3'
-BUNDLE_REVISION = 'video-joint-plan-v5'
+INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-4'
+BUNDLE_REVISION = 'video-joint-plan-v6'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = 'ae4eb104bddbe07fd81f1064990c102723fc81c8b749806beb069c4675674add'
+BUNDLE_MANIFEST_SHA256 = '64add4abd7efa91e1dd9a75f7c4ff8649135a6fbc7d4977f00c077bf6e463cec'
 HISTORICAL_BUNDLES = {
     'video-joint-plan-v3': ('joint-plan-mixed-instructions-1',
         'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f'),
     'video-joint-plan-v4': ('joint-plan-mixed-instructions-2',
         '1b81516b71a24d835c546e113f37ad5c5abf0c864631ce12bca93b2a1fa6aca8'),
+    'video-joint-plan-v5': ('joint-plan-mixed-instructions-3',
+        'ae4eb104bddbe07fd81f1064990c102723fc81c8b749806beb069c4675674add'),
     BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256),
 }
 
@@ -130,7 +132,7 @@ class VideoJointPlanMixedProfile:
             'When the catalogue has one foundation package, open its SKILL.md by its provided hash. '
             'With several packages, use the catalogue or one engine-neutral search by visible effect. '
             'Read one or two relevant attachments from the root index, then write the plan. Do not expand or read the entire package directory. '
-            if self.bundle_revision == 'video-joint-plan-v5' else
+            if self.bundle_revision in {'video-joint-plan-v5', BUNDLE_REVISION} else
             'When skill_catalog is present, use skill_search and skill_read for useful exact versions; do not expand or read the entire package directory. ')
         return (bundle['joint-plan-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
             + '\nJoint planner. Instruction revision: ' + HISTORICAL_BUNDLES[self.bundle_revision][0]

@@ -21,10 +21,10 @@ class DomainExecutionProfile(ExecutionProfile):
 
     def __init__(self, policy, bundle_revision, *, extensions=()):
         self.policy, self.bundle_revision = policy, bundle_revision
-        if policy.name == 'video.joint-plan.v3':
+        if policy.name in {'video.joint-plan.v3', 'video.animation-film-module.v2'}:
             self.impl = implementation_for_binding(policy)
             if self.impl.bundle_revision != bundle_revision:
-                raise ProfileError('invalid_native_request', 'Joint planner bundle differs from its execution binding')
+                raise ProfileError('invalid_native_request', 'Profile bundle differs from its execution binding')
         else:
             self.impl = implementation(policy.name, policy.revision)
         # Pi 0.99.2 applies --tools to registered extension tools as well as

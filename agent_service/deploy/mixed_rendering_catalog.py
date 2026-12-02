@@ -152,8 +152,18 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
 def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expected_binding_revision,
                                         worker_image, resource_manifests, runtime_revision=None,
                                         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
-    """Prepare an isolated disabled planner replacement for one named active binding."""
-    profile = 'video.joint-plan.v3'
+    return prepare_mixed_rendering_upgrade_candidate(
+        current, profile='video.joint-plan.v3', expected_binding_id=expected_binding_id,
+        expected_binding_revision=expected_binding_revision, worker_image=worker_image,
+        resource_manifests=resource_manifests, runtime_revision=runtime_revision, model_proxy_url=model_proxy_url)
+
+
+def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_binding_id,
+        expected_binding_revision, worker_image, resource_manifests, runtime_revision=None,
+        model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
+    """Prepare a disabled replacement for one active planner or author binding."""
+    require(profile in {'video.joint-plan.v3', 'video.animation-film-module.v2'}, 'mixed_rendering_profile_invalid')
+    role_module = role(profile)
     previous = registry(current)
     selector = (expected_binding_id, expected_binding_revision)
     original = next((row for row in current['routes']
@@ -162,9 +172,8 @@ def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expect
             and (original['binding_id'], original['binding_revision']) == selector,
             'joint_plan_upgrade_active_binding_mismatch')
     old_binding = previous.binding(*selector)
-    planner = role(profile)
-    require(old_binding.bundle.revision in planner.HISTORICAL_BUNDLES
-            and old_binding.bundle.revision != planner.BUNDLE_REVISION, 'joint_plan_upgrade_source_bundle_invalid')
+    require(old_binding.bundle.revision in role_module.HISTORICAL_BUNDLES
+            and old_binding.bundle.revision != role_module.BUNDLE_REVISION, 'joint_plan_upgrade_source_bundle_invalid')
     pools = [pool for pool in current['kubernetes_workers'] if pool['enabled']
              and (pool.get('binding_id'), pool.get('binding_revision')) == selector]
     require(len(pools) == 1, 'joint_plan_upgrade_active_pool_required')
@@ -182,7 +191,7 @@ def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expect
             and replacement['binding_revision'] != expected_binding_revision, 'joint_plan_upgrade_new_binding_required')
     candidate['routes'].insert(index, replacement)
     registry(candidate)
-    caller_ready = any(row['caller'] == 'video-workbench' and profile in row['profiles'] for row in current['callers'])
+    caller_ready = any(profile in row['profiles'] for row in current['callers'])
     return candidate, hosts, dict(report, before_sha256=digest(current), after_sha256=digest(candidate),
         replaced_routes=[dict(index=index, before=deepcopy(original), after=deepcopy(replacement))],
         existing_routes_preserved=len(current['routes']) - 1,
