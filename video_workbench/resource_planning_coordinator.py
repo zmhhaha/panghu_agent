@@ -24,8 +24,10 @@ def validate_result(result, checksum, document):
 
 
 def stage_profile(stage):
-    return ('video.resource-plan.v2' if (stage.get('document') or {}).get('schema_version')
-        == 'video-resource-plan-input.v2' else PROFILE)
+    document = stage.get('document')
+    if document is None:
+        return stage.get('profile', PROFILE)
+    return 'video.resource-plan.v2' if document.get('schema_version') == 'video-resource-plan-input.v2' else PROFILE
 
 
 def stopped(job, profile=PROFILE):
@@ -49,13 +51,19 @@ class ResourcePlanningCoordinator:
         require(gateway is not None and callable(producer_catalog), 'resource_planning_configuration_invalid')
         self.store, self.gateway, self.producer_catalog = joint_store, gateway, producer_catalog
 
-    def recover(self, owner, project_id, operation_id, request, idem):
-        """Read authentic prior custody before appending a bounded resource-only retry."""
-        source = self.store.resource_recovery_source(owner, project_id, operation_id, request, idem)
-        if 'replay' in source:
-            return source['replay']
-        job = self.gateway.poll(source['source']['resource_planning']['job_id'])
-        return self.store.recover_resources(owner, project_id, operation_id, request, idem, job)
+    def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None):
+        """Read authentic prior custody before appending one resource-only child."""
+        recovery = self.store.resource_recovery_source(owner, project_id, operation_id, request, idem)
+        if 'replay' in recovery:
+            return recovery['replay']
+        source = recovery['source']
+        if request.get('recovery_mode') == 'blocked_rendering_admission':
+            require(planner_gateway is not None, 'joint_plan_planner_unavailable', 503)
+            job = planner_gateway.poll(source['job_id'])
+        else:
+            job = self.gateway.poll(source['resource_planning']['job_id'])
+        return self.store.recover_resources(owner, project_id, operation_id, request, idem, job,
+                                            capabilities=recovery.get('capabilities'))
 
     def _update(self, operation_id, changes, *, terminal=None, result=None):
         with self.store.store.transaction() as db:

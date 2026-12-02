@@ -264,14 +264,20 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       addText(content, '旁白', scene.narration);
       reviewObjective(content, project, version, scene, editable);
       addText(content, '用什么画面讲清楚', scene.visual_description);
-      const choices = scene.rendering_choices;
+      const proposedChoices = scene.rendering_choices;
+      const admittedChoices = version.rendering_admission?.scene_choices;
+      const choices = admittedChoices?.[scene.segment_id]
+        ?? (version.rendering_admission?.compatible === false ? null : proposedChoices);
       if (choices?.preferred_engine) {
         addText(content, '首选主引擎', engineLabel(choices.preferred_engine));
-        const alternatives = (choices.options ?? []).map(option => option.engine)
-          .filter(engine => engine !== choices.preferred_engine);
+        const engines = (choices.options ?? []).map(option => option.engine);
+        const alternatives = engines.filter(engine => engine !== choices.preferred_engine);
         if (alternatives.length) addText(content, '可切换的主引擎', alternatives.map(engineLabel).join('、'));
+        const unavailable = (proposedChoices?.options ?? []).map(option => option.engine)
+          .filter(engine => !engines.includes(engine));
+        if (unavailable.length) addText(content, '当前无法制作的候选引擎', unavailable.map(engineLabel).join('、'));
       }
-      addText(content, choices?.preferred_engine ? '表现技法与选型依据' : '表达方式', scene.expression);
+      addText(content, proposedChoices?.preferred_engine ? '表现技法与选型依据' : '表达方式', scene.expression);
       addList(content, '关键点', scene.key_points);
       addList(content, '画面如何展开', scene.visual_steps, true);
       if (scene.delivery_note) addText(content, '讲述建议', scene.delivery_note);
@@ -374,17 +380,19 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const admission=selected?.rendering_admission, intent=selected?.result?.rendering_intent;
     const incompatible=admission?.compatible===false;
     const renderAdmission=$('joint-plan-rendering-admission');
-    renderAdmission.hidden=!admission||!intent;
+    renderAdmission.hidden=!admission||(!intent&&!incompatible);
     const rendererDisabled=blocked||!fresh||submitting||unresolved||!context.configured;
     const rendererKey=JSON.stringify([project.id,context.epoch,selected?.id,admission,intent?.engine,engines,rendererDisabled]);
     if (rendererKey!==admissionKey) {
       admissionKey=rendererKey;
       renderAdmission.replaceChildren();
     }
-    if (admission && intent && !renderAdmission.children.length) {
+    if (admission && (intent || incompatible) && !renderAdmission.children.length) {
       renderAdmission.dataset.blocked=String(incompatible);
-      const engine=engineLabel(intent.engine);
-      renderAdmission.append(text('strong',incompatible ? `${engine} 无法执行当前方案` : `${engine} 可执行当前方案`));
+      const engine=intent ? engineLabel(intent.engine) : null;
+      const decision=engine ? (incompatible ? `${engine} 无法执行当前方案` : `${engine} 可执行当前方案`)
+        : '有镜头缺少可用的主引擎';
+      renderAdmission.append(text('strong',decision));
       const missing=featureLabels(admission.missing_features);
       if (missing) renderAdmission.append(text('p',`缺少${missing}。`,'field-note'));
       if (incompatible) {
@@ -409,7 +417,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (confirmationKey !== binding) { confirmationKey = binding; $('confirm-joint-plan-adoption').checked = false; }
     const adopted = selected?.id === data?.head_version_id;
     const eligible = context.configured && fresh && selected?.adoptable === true && !selected.stale && !adopted && !incompatible;
-    review(project, selected, JSON.stringify([project.id, project.revision, selected?.id,
+    review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;

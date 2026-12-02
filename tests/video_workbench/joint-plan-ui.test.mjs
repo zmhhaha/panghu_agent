@@ -105,6 +105,20 @@ test('auto planning shows each shot preference and alternatives without pinning 
   assert.equal(Object.hasOwn(createJointPlanRequest(project(), jointPlanDraft()).body, 'rendering_engine'), false);
 });
 
+test('a frozen proposal displays only the admitted engine as usable', async () => {
+  const h = harness(), selected = h.state.data.versions[0];
+  const [first] = selected.result.scenes;
+  first.rendering_choices = { preferred_engine: 'canvas', options: [{engine: 'canvas'}, {engine: 'three'}] };
+  selected.rendering_admission = { compatible: true, scene_choices: {
+    [first.segment_id]: { preferred_engine: 'three', options: [{engine: 'three'}] },
+  } };
+  await h.load();
+  const review = h.$('joint-plan-review').textContent;
+  assert.match(review, /首选主引擎\nThree\.js\n当前无法制作的候选引擎\nCanvas/);
+  assert.doesNotMatch(review, /可切换的主引擎/);
+  assert.equal(first.rendering_choices.preferred_engine, 'canvas');
+});
+
 test('advanced release selection is made once at planning and never publishes or starts media', async () => {
   const h = harness();
   h.state.data.versions[0].library_binding = { release_id: 'release-1', release_sequence: 1 };

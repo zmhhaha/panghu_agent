@@ -3,12 +3,10 @@
 New plans use per-shot choices. Schema dispatch only reads frozen historical
 work; it never silently falls back when a current contract is invalid.
 """
-from copy import deepcopy
-
-from agent_service.contracts import digest
+from agent_service.contracts import ServiceError, digest
 from agent_service.mixed_rendering_contract import (
     CHOICES_SCHEMA, OFFER_SCHEMA, choice_engines, make_rendering_offer,
-    validate_rendering_choices, validate_rendering_offer,
+    validate_rendering_choices,
 )
 from agent_service.spatial_rendering_contract import resolve_quality
 
@@ -67,9 +65,34 @@ def default_choices(engines):
 
 def rendering_offer(choices, capabilities, *, frozen=False):
     from .spatial_rendering_route import film_features
-    choices = validate_rendering_choices(choices, allowed_engines=capabilities['allowed_engines'])
-    qualities = {option['engine']: resolve_quality(option,
-        film_features(capabilities, option['engine'], frozen=frozen)) for option in choices['options']}
+    return resolve_rendering_offer(choices, {
+        engine: film_features(capabilities, engine, frozen=frozen) for engine in capabilities['allowed_engines']
+    })
+
+
+def resolve_rendering_offer(choices, engine_features):
+    """Project the authored alternatives onto the capabilities of this film host."""
+    choices = validate_rendering_choices(choices)
+    eligible, qualities, unavailable = [], {}, {}
+    for option in choices['options']:
+        engine = option['engine']
+        if engine not in engine_features:
+            unavailable[engine] = ServiceError('spatial_rendering_engine_unavailable', 409)
+            continue
+        try:
+            qualities[engine] = resolve_quality(option, engine_features[engine])
+        except ServiceError as error:
+            if error.code not in {'spatial_rendering_required_features_unavailable',
+                                  'spatial_rendering_optional_downgrade_forbidden'}:
+                raise
+            unavailable[engine] = error
+            continue
+        eligible.append(option)
+    preferred = choices['preferred_engine']
+    if not eligible:
+        raise unavailable[preferred]
+    choices['options'] = eligible
+    choices['preferred_engine'] = preferred if preferred in qualities else eligible[0]['engine']
     return make_rendering_offer(choices, qualities)
 
 
@@ -81,8 +104,8 @@ def admit_scene_choices(project, configuration, capabilities):
         if choices is None:
             return None
         offer = rendering_offer(choices, capabilities)
-        rows.append(dict(scene_id=scene['id'], choices=deepcopy(choices),
-            choices_sha256=digest(choices), qualities=offer['qualities']))
+        rows.append(dict(scene_id=scene['id'], choices=offer['choices'],
+            choices_sha256=offer['choices_sha256'], qualities=offer['qualities']))
     body = dict(schema='video.per-shot-rendering-route.v1', route='hyperframes-film',
         configuration_sha256=configuration['configuration_sha256'], scenes=rows,
         evidence_scope='host_frozen_choices_not_pixel_or_artistic_proof', visual_acceptance=False)

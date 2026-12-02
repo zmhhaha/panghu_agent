@@ -8,6 +8,7 @@ from agent_service.mixed_rendering_contract import make_rendering_offer, validat
 from video_workbench.animation_runtime_capabilities import validate_runtime_capabilities
 from video_workbench.film_composition_library import descriptor, enable_in_capabilities, attach_composition_library
 from video_workbench.film_creation_store import FilmCreationStore
+from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.mixed_rendering import (
     admit_scene_choices, default_choices, rendering_offer, validate_core_task,
 )
@@ -50,12 +51,45 @@ def test_preference_is_not_a_singleton_and_components_do_not_expand_primary_opti
     assert FilmCreationStore._spatial_offer({}, caps)['choices'] == default_choices(caps['allowed_engines'])
 
 
-def test_all_frozen_options_must_satisfy_their_own_actual_feature_boundary():
-    caps = runtime_capabilities(['html-svg', 'three'])
-    choices = default_choices(['html-svg', 'three'])
+@pytest.mark.parametrize('preferred_engine', ['three', 'canvas'])
+def test_unsupported_canvas_option_does_not_block_frozen_three_plan(preferred_engine):
+    caps = runtime_capabilities(['canvas', 'three'])
+    choices = default_choices(['three', 'canvas'])
+    choices['preferred_engine'] = preferred_engine
+    three, canvas = choices['options']
+    three['required_features'].extend(['form', 'perspective_camera', 'viewpoint_change'])
+    canvas.update(space_mode='layered', camera_mode='static')
+    canvas['required_features'].extend(['form', 'lighting', 'texture'])
+    original = deepcopy(choices)
+    version = dict(result=dict(schema_version='video-joint-plan-result.v2',
+        scenes=[dict(segment_id='earth', rendering_choices=choices)]))
+    routes = dict(routes=[
+        dict(engine='three', route='hyperframes-film',
+            features=['form', 'scale', 'coverage', 'perspective_camera', 'viewpoint_change']),
+        dict(engine='canvas', route='hyperframes-film', features=['scale', 'coverage']),
+        dict(engine='canvas', route='scene-space', features=['form', 'scale', 'coverage', 'lighting', 'texture']),
+    ])
+    admission = JointPlanStore._rendering_admission(version, routes)
+    project = dict(scenes=[dict(id='earth', joint_plan=dict(rendering_choices=choices))])
+    route = admit_scene_choices(project, dict(configuration_sha256='c' * 64), caps)
+    frozen = route['scenes'][0]
+    assert admission['compatible'] and admission['compatible_engines'] == ['three']
+    assert admission['scene_choices']['earth'] == frozen['choices']
+    assert frozen['choices'] == dict(original, preferred_engine='three', options=[original['options'][0]])
+    assert frozen['choices_sha256'] == digest(frozen['choices'])
+    assert FilmCreationStore._spatial_offer(dict(rendering_choices=frozen['choices'],
+        rendering_qualities=frozen['qualities']), caps)['choices'] == frozen['choices']
+    assert choices == original
+
+
+def test_no_option_can_proceed_when_its_required_features_are_unavailable():
+    caps = runtime_capabilities(['html-svg', 'canvas'])
+    choices = default_choices(['html-svg', 'canvas'])
     choices['options'][0]['required_features'].append('perspective_camera')
-    with pytest.raises(ServiceError, match='spatial_rendering_required_features_unavailable'):
+    choices['options'][1]['required_features'].append('lighting')
+    with pytest.raises(ServiceError, match='spatial_rendering_required_features_unavailable') as rejected:
         rendering_offer(choices, caps)
+    assert rejected.value.details == {'missing_features': ['perspective_camera']}
 
 
 def test_current_helper_is_frozen_as_an_asset_without_admitting_new_engines_or_clocks():

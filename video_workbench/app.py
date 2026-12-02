@@ -336,8 +336,9 @@ class JointPlanResourceRecovery(Revision):
     expected_head_version_id: str | None = Field(max_length=100)
     expected_joint_input_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     expected_joint_result_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
-    expected_resource_input_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
-    expected_producer_catalog_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    expected_resource_input_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    expected_producer_catalog_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    recovery_mode: Literal['blocked_rendering_admission'] | None = None
     timeout_seconds: int = Field(ge=1, le=600, strict=True)
     execution_deadline_at: float = Field(gt=0, allow_inf_nan=False)
 
@@ -1475,10 +1476,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def recover_joint_plan_resources(project_id: str, operation_id: str, body: JointPlanResourceRecovery,
                                      owner=Depends(mutation),
                                      idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
-        joint_plan_workflow.require_gateway()
+        planner_gateway = joint_plan_workflow.require_gateway()
         if resource_planner is None:
             raise ServiceError('resource_planning_unavailable', 503)
-        return resource_planner.recover(owner, project_id, operation_id, body.model_dump(), idempotency(idempotency_key))
+        return resource_planner.recover(owner, project_id, operation_id, body.model_dump(exclude_unset=True),
+                                        idempotency(idempotency_key), planner_gateway=planner_gateway)
 
     @app.post('/api/joint-plan-operations/{operation_id}/cancel')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/cancel')

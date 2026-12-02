@@ -13,7 +13,7 @@ from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.joint_plan_workflow import JointPlanWorkflow
 from video_workbench.resource_planning_coordinator import ResourcePlanningCoordinator
 from video_workbench.store import Store
-from test_resource_planning import JointGateway, planning_result, producers
+from test_resource_planning import JointGateway, ResourceGateway, planning_result, producers
 
 
 OWNER='owner'
@@ -231,3 +231,75 @@ def test_http_recovery_has_shared_auth_csrf_owner_and_strict_body(tmp_path):
         assert response.status_code==202 and response.json()['kind']=='joint-plan-resource-recovery'
         assert response.json()['job_id']==source['job_id'] and joint.submissions==resource.submissions==1
         assert client.post(url,json=request,headers={'Idempotency-Key':'http-recovery'}).json()==response.json()
+
+
+def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admission(tmp_path):
+    business = Store(tmp_path / 'blocked.sqlite3')
+    project = business.create_project(OWNER, dict(title='Requests',
+        script='A request waits in a queue before execution.', style='Clear'))
+    routes = dict(available_engines=['three'], routes=[dict(engine='three', route='hyperframes-film',
+        audio_modes=['narration', 'silent'], features=[])], scene_space_enabled=False)
+    store = JointPlanStore(business, rendering_foundation=True)
+    store.rendering_capabilities = lambda owner, project_id: deepcopy(routes)
+    joint = JointGateway()
+    resource = ResourceGateway()
+    resource.with_node = False
+    coordinator = ResourcePlanningCoordinator(store, resource, producer_catalog=lambda owner: producers())
+    workflow = JointPlanWorkflow(store, joint, enabled=True, resource_planner=coordinator)
+    original = store.start(OWNER, project['id'], dict(expected_revision=project['revision'],
+        brief=dict(audience='', goal='', tone='precise')), 'blocked-original')
+    workflow.tick()
+    source = store.operation(original['id'])
+    version = store.version(OWNER, source['version_id'])
+    assert source['status'] == 'completed' and 'resource_planning' not in source
+    assert not version['adoptable'] and version['resource_planning']['status'] == 'blocked'
+    request = dict(expected_revision=business.project(OWNER, project['id'])['revision'],
+        source_version_id=version['id'], expected_head_version_id=None,
+        expected_joint_input_sha256=source['input_sha256'], expected_joint_result_sha256=digest(version['result']),
+        recovery_mode='blocked_rendering_admission', timeout_seconds=120, execution_deadline_at=time.time() + 180)
+    before = saved_rows(store, source['id'], version['id'])
+    attempt_id = str(uuid4())
+    proof = dict(job_id=source['job_id'], state='completed', business_ref='video-joint-plan:' + source['id'],
+        pins=dict(profile='video.joint-plan.v3', profile_revision='1'),
+        attempt=dict(attempt_id=attempt_id, fence=1), stop_proven=True,
+        stop_proof=dict(stop_proven=True, attempt_id=attempt_id, fence=1,
+            request_sha256='a' * 64, result_sha256='b' * 64,
+            resource_ids=['test-authentic-native-planner'], observed_at=time.time()))
+    polls = []
+
+    def read_planner(job_id):
+        polls.append(job_id)
+        return deepcopy(proof)
+
+    joint.poll = read_planner
+    def recover(body, key='blocked-recovery'):
+        return coordinator.recover(OWNER, project['id'], source['id'], body, key, planner_gateway=joint)
+
+    with pytest.raises(ServiceError, match='rendering_still_blocked'):
+        recover(request)
+    assert polls == [] and resource.submissions == 0
+    routes['routes'][0]['features'] = ['coverage', 'scale']
+    store._rendering_capabilities_cache.clear()
+    with pytest.raises(ServiceError, match='hash_conflict'):
+        recover(dict(request, expected_joint_result_sha256='0' * 64))
+    assert polls == []
+    proof['stop_proven'] = False
+    with pytest.raises(ServiceError, match='stop_unproven'):
+        recover(request)
+    proof['stop_proven'] = True
+    child = recover(request)
+    assert recover(request)['id'] == child['id']
+    assert polls == [source['job_id'], source['job_id']]
+    with pytest.raises(ServiceError, match='already_exists'):
+        recover(request, 'blocked-second')
+    candidate = store.version(OWNER, child['version_id'])
+    assert candidate['result'] == version['result'] and not candidate['adoptable']
+    assert candidate['resource_recovery']['mode'] == 'blocked_rendering_admission'
+    assert candidate['resource_recovery']['source_planner_stop']['job_id'] == source['job_id']
+    workflow.tick()
+    finished = store.version(OWNER, child['version_id'])
+    assert finished['adoptable'] and finished['resource_plan']['nodes'] == [], finished.get('resource_planning')
+    assert resource.document['joint_result'] == version['result']
+    assert resource.document['joint_input'] == source['document']
+    assert saved_rows(store, source['id'], version['id']) == before
+    assert joint.submissions == resource.submissions == 1

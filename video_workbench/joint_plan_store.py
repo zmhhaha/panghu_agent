@@ -196,19 +196,21 @@ class JointPlanStore:
     @staticmethod
     def _rendering_admission(version, capabilities):
         if version['result'].get('schema_version') == 'video-joint-plan-result.v2' and capabilities is not None:
-            from .mixed_rendering import validate_rendering_choices
-            from agent_service.spatial_rendering_contract import resolve_quality
+            from .mixed_rendering import resolve_rendering_offer
+            engine_features = {route['engine']: route['features'] for route in capabilities['routes']
+                               if route['route'] == 'hyperframes-film'}
+            scene_choices, compatible_engines = {}, set()
             for scene in version['result']['scenes']:
-                choices = validate_rendering_choices(scene['rendering_choices'])
-                for option in choices['options']:
-                    matches = [row for row in capabilities['routes'] if row['route'] == 'hyperframes-film' and row['engine'] == option['engine']]
-                    if not matches:
-                        return dict(compatible=False, error='spatial_rendering_engine_unavailable', missing_features=[], compatible_engines=[])
-                    try:
-                        resolve_quality(option, matches[0]['features'])
-                    except ServiceError as error:
-                        return dict(compatible=False, error=error.code, missing_features=getattr(error, 'details', {}).get('missing_features', []), compatible_engines=[])
-            return dict(compatible=True, error=None, missing_features=[], compatible_engines=capabilities['available_engines'])
+                try:
+                    offer = resolve_rendering_offer(scene['rendering_choices'], engine_features)
+                except ServiceError as error:
+                    return dict(compatible=False, error=error.code,
+                        missing_features=getattr(error, 'details', {}).get('missing_features', []),
+                        compatible_engines=[])
+                scene_choices[scene['segment_id']] = offer['choices']
+                compatible_engines.update(offer['qualities'])
+            return dict(compatible=True, error=None, missing_features=[],
+                compatible_engines=sorted(compatible_engines), scene_choices=scene_choices)
         intent = version['result'].get('rendering_intent')
         if intent is not None and capabilities is not None:
             resources = version.get('resource_plan')
@@ -381,9 +383,13 @@ class JointPlanStore:
     def _resource_recovery_fingerprint(project_id, operation_id, request, idem):
         fields = {'expected_revision', 'source_version_id', 'expected_head_version_id',
             'expected_joint_input_sha256', 'expected_joint_result_sha256',
-            'expected_resource_input_sha256', 'expected_producer_catalog_sha256',
             'timeout_seconds', 'execution_deadline_at'}
-        _require(type(request) is dict and set(request) == fields
+        _require(type(request) is dict)
+        if request.get('recovery_mode') == 'blocked_rendering_admission':
+            fields.add('recovery_mode')
+        else:
+            fields.update({'expected_resource_input_sha256', 'expected_producer_catalog_sha256'})
+        _require(set(request) == fields
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and _uuid(request['source_version_id'])
             and (request['expected_head_version_id'] is None or _uuid(request['expected_head_version_id']))
@@ -406,7 +412,7 @@ class JointPlanStore:
             return self._public(json.loads(row['document']))
         return None
 
-    def _resource_recovery_source(self, db, owner, project_id, operation_id, request):
+    def _resource_recovery_source(self, db, owner, project_id, operation_id, request, *, capabilities=None):
         from .mixed_rendering import resource_contract
         def validate_input(document):
             return resource_contract(document).validate_input(document)
@@ -429,24 +435,39 @@ class JointPlanStore:
         _require(latest is not None and latest['id'] == version['id']
             and not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
         stage = source.get('resource_planning')
-        _require(source['status'] == 'failed' and not source.get('cancel_requested')
-            and type(stage) is dict and stage.get('status') == 'failed' and stage.get('stop_proven') is True
-            and _uuid(stage.get('job_id')) and _uuid(source.get('job_id'))
-            and 'resource_plan' not in version, 'joint_plan_resource_recovery_source_not_stopped', 409)
-        document = validate_input(stage.get('document'))
-        _require(document['joint_input'] == source['document'] and document['joint_result'] == version['result']
-            and source['input_sha256'] == version['input_sha256'] == document['joint_input_sha256']
-            and stage['input_sha256'] == digest(document)
-            and stage['joint_input_sha256'] == document['joint_input_sha256']
-            and stage['joint_result_sha256'] == document['joint_result_sha256']
-            and stage['producer_catalog_sha256'] == document['producer_catalog_sha256']
-            and version['resource_planning']['operation_id'] == stage['operation_id'],
-            'joint_plan_resource_recovery_input_changed', 409)
         _require(request['expected_joint_input_sha256'] == source['input_sha256']
-            and request['expected_joint_result_sha256'] == digest(version['result'])
-            and request['expected_resource_input_sha256'] == stage['input_sha256']
-            and request['expected_producer_catalog_sha256'] == stage['producer_catalog_sha256'],
+            and request['expected_joint_result_sha256'] == digest(version['result']),
             'joint_plan_resource_recovery_hash_conflict', 409)
+        if request.get('recovery_mode') == 'blocked_rendering_admission':
+            _require(source['status'] == 'completed' and not source.get('cancel_requested') and stage is None
+                and source['document'].get('schema_version') == 'video-joint-plan-input.v2'
+                and _uuid(source.get('job_id')) and 'resource_plan' not in version
+                and version.get('resource_planning', {}).get('status') == 'blocked'
+                and version['resource_planning'].get('error') in {
+                    'spatial_rendering_engine_unavailable', 'spatial_rendering_required_features_unavailable'},
+                'joint_plan_resource_recovery_source_not_blocked', 409)
+            _require(source['input_sha256'] == version['input_sha256'] == digest(source['document']),
+                'joint_plan_resource_recovery_input_changed', 409)
+            admission = self._rendering_admission(version, capabilities)
+            _require(admission is not None and admission['compatible'],
+                'joint_plan_resource_recovery_rendering_still_blocked', 409)
+        else:
+            _require(source['status'] == 'failed' and not source.get('cancel_requested')
+                and type(stage) is dict and stage.get('status') == 'failed' and stage.get('stop_proven') is True
+                and _uuid(stage.get('job_id')) and _uuid(source.get('job_id'))
+                and 'resource_plan' not in version, 'joint_plan_resource_recovery_source_not_stopped', 409)
+            document = validate_input(stage.get('document'))
+            _require(document['joint_input'] == source['document'] and document['joint_result'] == version['result']
+                and source['input_sha256'] == version['input_sha256'] == document['joint_input_sha256']
+                and stage['input_sha256'] == digest(document)
+                and stage['joint_input_sha256'] == document['joint_input_sha256']
+                and stage['joint_result_sha256'] == document['joint_result_sha256']
+                and stage['producer_catalog_sha256'] == document['producer_catalog_sha256']
+                and version['resource_planning']['operation_id'] == stage['operation_id'],
+                'joint_plan_resource_recovery_input_changed', 409)
+            _require(request['expected_resource_input_sha256'] == stage['input_sha256']
+                and request['expected_producer_catalog_sha256'] == stage['producer_catalog_sha256'],
+                'joint_plan_resource_recovery_hash_conflict', 409)
         _require(request['execution_deadline_at'] > time.time(), 'joint_plan_resource_recovery_deadline_expired', 409)
         active = [json.loads(row['document']) for row in db.execute('SELECT document FROM joint_plan_operations WHERE owner=?', (owner,))]
         active = [op for op in active if op['status'] in ACTIVE]
@@ -464,10 +485,17 @@ class JointPlanStore:
             replay = self._resource_recovery_replay(db, owner, project_id, operation_id, fingerprint, idem)
             if replay is not None:
                 return dict(replay=replay)
-            source, _, _ = self._resource_recovery_source(db, owner, project_id, operation_id, request)
-            return dict(source=source)
+        capabilities = (self._rendering_capabilities(owner, project_id)
+                        if request.get('recovery_mode') == 'blocked_rendering_admission' else None)
+        with self.store.transaction() as db:
+            replay = self._resource_recovery_replay(db, owner, project_id, operation_id, fingerprint, idem)
+            if replay is not None:
+                return dict(replay=replay)
+            source, _, _ = self._resource_recovery_source(
+                db, owner, project_id, operation_id, request, capabilities=capabilities)
+            return dict(source=source, capabilities=capabilities)
 
-    def recover_resources(self, owner, project_id, operation_id, request, idem, source_job):
+    def recover_resources(self, owner, project_id, operation_id, request, idem, source_job, *, capabilities=None):
         """Append one recovery child/version; the failed source is never rewritten."""
         from .resource_planning_coordinator import stopped, stage_profile
         fingerprint = self._resource_recovery_fingerprint(project_id, operation_id, request, idem)
@@ -475,33 +503,48 @@ class JointPlanStore:
             replay = self._resource_recovery_replay(db, owner, project_id, operation_id, fingerprint, idem)
             if replay is not None:
                 return replay
-            source, version, stage = self._resource_recovery_source(db, owner, project_id, operation_id, request)
-            _require(type(source_job) is dict and source_job.get('job_id') == stage['job_id']
-                and source_job.get('state') in {'completed', 'failed', 'needs_input', 'timed_out', 'quarantined'}
-                and stopped(source_job, stage_profile(source['resource_planning'])), 'joint_plan_resource_recovery_stop_unproven', 409)
-            observed = {key: deepcopy(source_job[key]) for key in ('job_id', 'state', 'pins', 'attempt', 'stop_proof', 'stop_proven')}
+            source, version, stage = self._resource_recovery_source(
+                db, owner, project_id, operation_id, request, capabilities=capabilities)
+            _require(type(source_job) is dict, 'joint_plan_resource_recovery_stop_unproven', 409)
             now = time.time()
             lineage = dict(schema='video.joint-plan-resource-recovery.v1', source_operation_id=operation_id,
-                source_version_id=version['id'], source_operation_sha256=digest(source), source_version_sha256=digest(version),
-                source_planner_job_id=source['job_id'], source_resource_operation_id=stage['operation_id'],
-                source_resource_job_id=stage['job_id'], source_resource_stop=observed,
-                source_resource_stop_sha256=digest(observed), source_deadline_at=source['deadline_at'],
-                joint_input_sha256=source['input_sha256'], joint_result_sha256=digest(version['result']),
-                resource_input_sha256=stage['input_sha256'], producer_catalog_sha256=stage['producer_catalog_sha256'],
-                extra_resource_job_budget=1, maximum_recoveries=1)
+                source_version_id=version['id'], source_operation_sha256=digest(source),
+                source_version_sha256=digest(version), source_planner_job_id=source['job_id'],
+                source_deadline_at=source['deadline_at'], joint_input_sha256=source['input_sha256'],
+                joint_result_sha256=digest(version['result']), extra_resource_job_budget=1, maximum_recoveries=1)
+            proof_fields = ('job_id', 'state', 'pins', 'attempt', 'stop_proof', 'stop_proven')
+            if stage is None:
+                _require(source_job.get('job_id') == source['job_id']
+                    and source_job.get('business_ref') == 'video-joint-plan:' + operation_id
+                    and source_job.get('state') == 'completed' and stopped(source_job, 'video.joint-plan.v3'),
+                    'joint_plan_resource_recovery_stop_unproven', 409)
+                observed = {key: deepcopy(source_job[key]) for key in proof_fields}
+                lineage.update(mode='blocked_rendering_admission', source_planner_stop=observed,
+                               source_planner_stop_sha256=digest(observed))
+                profile = 'video.resource-plan.v2'
+                new_stage = dict(document=None, input_ref=None, profile=profile)
+            else:
+                _require(source_job.get('job_id') == stage['job_id']
+                    and source_job.get('state') in {'completed', 'failed', 'needs_input', 'timed_out', 'quarantined'}
+                    and stopped(source_job, stage_profile(stage)), 'joint_plan_resource_recovery_stop_unproven', 409)
+                observed = {key: deepcopy(source_job[key]) for key in proof_fields}
+                lineage.update(source_resource_operation_id=stage['operation_id'], source_resource_job_id=stage['job_id'],
+                    source_resource_stop=observed, source_resource_stop_sha256=digest(observed),
+                    resource_input_sha256=stage['input_sha256'], producer_catalog_sha256=stage['producer_catalog_sha256'])
+                new_stage = {key: deepcopy(stage[key]) for key in ('document', 'input_sha256', 'input_ref',
+                    'joint_input_sha256', 'joint_result_sha256', 'producer_catalog_sha256')}
+                profile = stage_profile(new_stage)
             new_op = deepcopy(source)
             new_op.update(id=str(uuid4()), kind='joint-plan-resource-recovery', status='running', error=None,
                 created_at=now, deadline_at=min(now + request['timeout_seconds'], request['execution_deadline_at']),
                 version_id=str(uuid4()), cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
                 phase='resource-plan', resource_recovery=lineage)
-            new_stage = {key: deepcopy(stage[key]) for key in ('document', 'input_sha256', 'input_ref',
-                'joint_input_sha256', 'joint_result_sha256', 'producer_catalog_sha256')}
             new_stage.update(operation_id=str(uuid4()), status='pending', job_id=None, submit_attempted=False,
                 stop_proven=True, cancel_attempts=0, next_cancel_at=0, error=None)
             new_op['resource_planning'] = new_stage
             new_version = deepcopy(version)
             new_version.update(id=new_op['version_id'], operation_id=new_op['id'], created_at=now, resource_recovery=lineage,
-                resource_planning=dict(status='pending', profile=stage_profile(new_stage), origin='agent_resource_planner',
+                resource_planning=dict(status='pending', profile=profile, origin='agent_resource_planner',
                     operation_id=new_stage['operation_id']))
             self._capacity(db, project_id, extra_bytes=_size(new_op) + _size(new_version), active_delta=1,
                 reserve_bytes=new_op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
