@@ -58,6 +58,7 @@ class JointPlanStore:
         _require(type(rendering_foundation) is bool)
         self.rendering_foundation = rendering_foundation
         self.rendering_capabilities = None
+        self.resource_producer_catalog = None
         self._rendering_capabilities_cache = OrderedDict()
         self._rendering_capabilities_lock = Lock()
         self.allowed_engines = (['html-svg'] if runtime_capabilities is None else
@@ -240,6 +241,22 @@ class JointPlanStore:
             self._version_status(version, self._binding(project), head, capabilities)
             return version
 
+    def _manim_planning_note(self, owner, engines):
+        if self.resource_producer_catalog is None:
+            return ''
+        from agent_service.profiles.video_resource_plan_mixed_contract import catalogue
+        try:
+            producers = catalogue(self.resource_producer_catalog(owner))
+        except ServiceError:
+            return ''
+        for row in producers:
+            if (row['id'] == 'manim' and row['kind'] == 'animation'
+                    and {'manim', 'transparent-png-sequence', 'local-frame-clock'} <= set(row['capabilities'])):
+                return ('Manim can supply a short pre-rendered transparent PNG layer for a shot using '
+                        + ', '.join(engines) + '. Describe the intended visual if useful. '
+                        'The resource planner decides availability, duration and placement.')
+        return ''
+
     def start(self, owner, project_id, request, idem, *, timeout=600):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction', 'preserve_script',
@@ -282,6 +299,9 @@ class JointPlanStore:
             joined = '\n\n'.join(filter(None, (instruction, note)))
             if len(joined) <= 2000:
                 instruction = joined
+                layer_note = self._manim_planning_note(owner, engines)
+                if layer_note and len(instruction) + 1 + len(layer_note) <= 2000:
+                    instruction += '\n' + layer_note
         library_binding = None
         if callable(getattr(self.skill_adapter, 'pin', None)):
             # The creative batch starts here. A request replay never refreshes

@@ -66,6 +66,38 @@ def test_new_plan_requires_scene_choices_while_frozen_historical_contract_remain
         validate_joint_plan_result(historical,digest(document),document)
 
 
+@pytest.mark.parametrize('availability', ['admitted', 'absent', 'unavailable'])
+def test_planner_learns_only_current_manim_layer_and_keeps_primary_engines(env, availability):
+    client, app, _, project = env
+    from test_resource_planning import producers
+    store = app.state.joint_plan_store
+    offered = []
+    def current_catalog(owner):
+        offered.append(owner)
+        if availability == 'unavailable':
+            raise ServiceError('film_resource_not_admitted', 503)
+        return producers() if availability == 'admitted' else []
+    store.resource_producer_catalog = current_catalog
+    engines = ['canvas', 'html-svg', 'three']
+    store.rendering_capabilities = lambda owner, project_id: dict(
+        available_engines=engines, routes=[dict(engine=e, route='hyperframes-film',
+        audio_modes=['silent'], features=['coverage']) for e in engines])
+    endpoint = f"/api/projects/{project['id']}/joint-plan"
+    body = dict(expected_revision=project['revision'], instruction='Use a clear silhouette.')
+    key = {'Idempotency-Key': 'resource-note-test'}
+    response = client.post(endpoint, json=body, headers=key)
+    assert response.status_code == 202
+    operation = store.operation(response.json()['id'])
+    assert operation['document']['allowed_engines'] == engines
+    note = operation['document']['instruction']
+    assert ('Manim' in note) == (availability == 'admitted')
+    if availability == 'admitted':
+        assert 'transparent PNG layer' in note and 'resource planner decides' in note
+    assert client.get(endpoint).json()['instruction'] == body['instruction']
+    assert client.post(endpoint, json=body, headers=key).json()['id'] == operation['id']
+    assert offered == ['local-developer']
+
+
 def test_incompatible_scene_choice_blocks_adoption_and_allows_regeneration(env):
     client, app, gateway, project = env
     plans = app.state.joint_plan_store

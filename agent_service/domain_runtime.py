@@ -11,7 +11,7 @@ import tempfile
 
 from .contracts import ServiceError, canonical_bytes, digest
 from .mounts import ReadOnlyInputs
-from .profiles import implementation
+from .profiles import implementation, implementation_for_binding
 from .runtime.profiles import CommonExecution, ExecutionProfile, ProfileError
 
 
@@ -21,7 +21,12 @@ class DomainExecutionProfile(ExecutionProfile):
 
     def __init__(self, policy, bundle_revision, *, extensions=()):
         self.policy, self.bundle_revision = policy, bundle_revision
-        self.impl = implementation(policy.name, policy.revision)
+        if policy.name == 'video.joint-plan.v3':
+            self.impl = implementation_for_binding(policy)
+            if self.impl.bundle_revision != bundle_revision:
+                raise ProfileError('invalid_native_request', 'Joint planner bundle differs from its execution binding')
+        else:
+            self.impl = implementation(policy.name, policy.revision)
         # Pi 0.99.2 applies --tools to registered extension tools as well as
         # builtins. Select precisely the domain contract's supported tools;
         # merely loading the academic extension does not activate its tools.

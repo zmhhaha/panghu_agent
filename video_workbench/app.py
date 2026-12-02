@@ -796,6 +796,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         resource_planner = ResourcePlanningCoordinator(joint_plan_store, resource_planning_gateway,
             producer_catalog=resource_producer_catalog or (
                 lambda owner: admitted_resource_producers(film_creation, owner)))
+        joint_plan_store.resource_producer_catalog = resource_planner.producer_catalog
     joint_plan_workflow = JointPlanWorkflow(joint_plan_store, joint_plan_gateway, enabled=joint_gate,
         method_adapter=skill_adapter if callable(getattr(skill_adapter, 'pin', None)) else method_adapter,
         resource_planner=resource_planner)

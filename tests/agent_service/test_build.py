@@ -563,7 +563,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
             'agent_service/resources/video-resource-plan-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
-        'agent_service/resources/video-joint-plan-v3/' + name
+        'agent_service/resources/' + revision + '/' + name
+        for revision in ('video-joint-plan-v3', 'video-joint-plan-v4')
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
         'agent_service/resources/video-resource-plan-v2/' + name
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {

@@ -2,6 +2,15 @@
 from .base import ProfileImplementation, ProfileLimits
 
 
+def implementation_for_binding(policy):
+    if policy.name == 'video.joint-plan.v3' and policy.revision == '1':
+        from .video_joint_plan_mixed import VideoJointPlanMixedProfile
+        if policy.execution_binding is None:
+            raise ValueError('Missing joint planner execution binding')
+        return VideoJointPlanMixedProfile(policy.execution_binding.bundle_revision)
+    return implementation(policy.name, policy.revision)
+
+
 def implementation(name, revision='1'):
     if name in {'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'}:
         if revision != '1':

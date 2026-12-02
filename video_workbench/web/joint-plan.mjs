@@ -264,7 +264,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       addText(content, '旁白', scene.narration);
       reviewObjective(content, project, version, scene, editable);
       addText(content, '用什么画面讲清楚', scene.visual_description);
-      addText(content, '表达方式', scene.expression);
+      const choices = scene.rendering_choices;
+      if (choices?.preferred_engine) {
+        addText(content, '首选主引擎', engineLabel(choices.preferred_engine));
+        const alternatives = (choices.options ?? []).map(option => option.engine)
+          .filter(engine => engine !== choices.preferred_engine);
+        if (alternatives.length) addText(content, '可切换的主引擎', alternatives.map(engineLabel).join('、'));
+      }
+      addText(content, choices?.preferred_engine ? '表现技法与选型依据' : '表达方式', scene.expression);
       addList(content, '关键点', scene.key_points);
       addList(content, '画面如何展开', scene.visual_steps, true);
       if (scene.delivery_note) addText(content, '讲述建议', scene.delivery_note);
@@ -288,7 +295,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const noEngines = Boolean(capabilities && !engines.length);
     const engineSelect=$('joint-plan-rendering-engine');
     $('joint-plan-rendering-options').hidden = !capabilities;
-    const engineOptions = [text('option','自动匹配'),...engines.map(engine=>{
+    const engineOptions = [text('option','按镜头自动选择'),...engines.map(engine=>{
       const option=text('option',engineLabel(engine));option.value=engine;return option;
     })];
     engineOptions[0].value='';
@@ -304,7 +311,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : !engines.length ? '当前暂无可用渲染引擎。'
       : compatibleRoutes.length ? compatibleRoutes.map(route=>
         `${route.route==='scene-space' ? '场景漫游' : '整片动画'}支持${featureLabels(route.features)}`).join('。')+'。'
-      : `可用引擎包括 ${engines.map(engineLabel).join('、')}。`;
+      : `策划按镜头选择 ${engines.map(engineLabel).join('、')}，并可在同一镜头组合所需技法。`;
     for (const field of ['audience', 'goal', 'tone', 'instruction']) {
       const input = $(`joint-plan-${field}`);
       if (input.value !== draft[field]) input.value = draft[field];

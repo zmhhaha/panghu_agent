@@ -91,6 +91,20 @@ test('a mismatched rendering plan cannot be adopted and choosing an available al
   assert.equal(chosen.result.rendering_intent.engine,'html-svg');
 });
 
+test('auto planning shows each shot preference and alternatives without pinning a project engine', async () => {
+  const h = harness();
+  const [first, second] = h.state.data.versions[0].result.scenes;
+  first.rendering_choices = { preferred_engine: 'three', options: [{engine: 'three'}, {engine: 'canvas'}] };
+  first.expression = '用立体几何表现遮挡，Canvas 补充表面纹理';
+  second.rendering_choices = { preferred_engine: 'html-svg', options: [{engine: 'html-svg'}] };
+  await h.load();
+  const review = h.$('joint-plan-review').textContent;
+  assert.match(review, /首选主引擎\nThree\.js\n可切换的主引擎\nCanvas\n表现技法与选型依据\n用立体几何表现遮挡/);
+  assert.match(review, /首选主引擎\nHTML \/ SVG/);
+  assert.equal(review.match(/可切换的主引擎/g)?.length, 1);
+  assert.equal(Object.hasOwn(createJointPlanRequest(project(), jointPlanDraft()).body, 'rendering_engine'), false);
+});
+
 test('advanced release selection is made once at planning and never publishes or starts media', async () => {
   const h = harness();
   h.state.data.versions[0].library_binding = { release_id: 'release-1', release_sequence: 1 };

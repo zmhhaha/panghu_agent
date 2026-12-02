@@ -21,11 +21,16 @@ PROFILE = 'video.joint-plan.v3'
 INPUT_NAME = 'joint-plan-input.json'
 INPUT_ROLE = 'joint_plan_input'
 RESULT_NAME = 'joint-plan-result.json'
-INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-1'
-BUNDLE_REVISION = 'video-joint-plan-v3'
+INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-2'
+BUNDLE_REVISION = 'video-joint-plan-v4'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = 'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f'
+BUNDLE_MANIFEST_SHA256 = '1b81516b71a24d835c546e113f37ad5c5abf0c864631ce12bca93b2a1fa6aca8'
+HISTORICAL_BUNDLES = {
+    'video-joint-plan-v3': ('joint-plan-mixed-instructions-1',
+        'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f'),
+    BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256),
+}
 
 
 def validate_planner_task(task):
@@ -41,11 +46,17 @@ def planner_task(document, input_sha256):
     return task
 
 
-def verified_bundle():
-    raw = _read(BUNDLE_ROOT, 'manifest.json', 65536)
-    require(hashlib.sha256(raw).hexdigest() == BUNDLE_MANIFEST_SHA256, 'joint_plan_bundle_integrity')
+def bundle_root(bundle_revision):
+    require(type(bundle_revision) is str and bundle_revision in HISTORICAL_BUNDLES, 'joint_plan_bundle_integrity')
+    return BUNDLE_ROOT.parent / bundle_revision
+
+
+def verified_bundle(bundle_revision=BUNDLE_REVISION):
+    root = bundle_root(bundle_revision)
+    raw = _read(root, 'manifest.json', 65536)
+    require(hashlib.sha256(raw).hexdigest() == HISTORICAL_BUNDLES[bundle_revision][1], 'joint_plan_bundle_integrity')
     manifest = decode_video_json(raw)
-    require(type(manifest) is dict and manifest.get('bundle_revision') == BUNDLE_REVISION
+    require(type(manifest) is dict and manifest.get('bundle_revision') == bundle_revision
         and manifest.get('automatic_updates') is False and manifest.get('upstream_content_vendored') is False
         and manifest.get('license') == 'MIT', 'joint_plan_bundle_integrity')
     rows = manifest.get('local_files')
@@ -54,7 +65,7 @@ def verified_bundle():
         and {row['path'] for row in rows} == BUNDLE_FILES, 'joint_plan_bundle_integrity')
     result = {}
     for row in rows:
-        content = _read(BUNDLE_ROOT, row['path'], 128 * 1024)
+        content = _read(root, row['path'], 128 * 1024)
         require(hashlib.sha256(content).hexdigest() == row['sha256'], 'joint_plan_bundle_integrity')
         result[row['path']] = content.decode('utf-8')
     return result
@@ -70,6 +81,10 @@ class VideoJointPlanMixedProfile:
     limits = ProfileLimits(max_input_bytes=INPUT_MAX_BYTES, max_input_total_bytes=INPUT_MAX_BYTES + MAX_BUNDLE_BYTES,
         max_input_files=1 + MAX_BUNDLE_FILES, max_artifact_bytes=OUTPUT_MAX_BYTES + MAX_TOOL_EVIDENCE_BYTES,
         max_artifact_file_bytes=max(OUTPUT_MAX_BYTES, MAX_TOOL_EVIDENCE_BYTES), max_artifact_files=2)
+
+    def __init__(self, bundle_revision=BUNDLE_REVISION):
+        require(type(bundle_revision) is str and bundle_revision in HISTORICAL_BUNDLES, 'joint_plan_bundle_integrity')
+        self.bundle_revision = bundle_revision
 
     def validate_task(self, task):
         validate_planner_task(task)
@@ -108,9 +123,9 @@ class VideoJointPlanMixedProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
-        bundle = verified_bundle()
+        bundle = verified_bundle(self.bundle_revision)
         return (bundle['joint-plan-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
-            + '\nJoint planner. Instruction revision: ' + INSTRUCTION_REVISION
+            + '\nJoint planner. Instruction revision: ' + HISTORICAL_BUNDLES[self.bundle_revision][0]
             + '. Call read_inputs once. Read immutable ' + INPUT_NAME + ', SHA-256 '
             + task['input_sha256'] + '. Write only the result JSON to output.json. '
             'When skill_catalog is present, use skill_search and skill_read for useful exact versions; '
@@ -137,7 +152,7 @@ class VideoJointPlanMixedProfile:
                 'joint_plan_profile_binding_mismatch')
         context = self._input(workspace, envelope.task)
         require(context.get('skill_catalog') is None, 'joint_plan_host_evidence_required')
-        verified_bundle()
+        verified_bundle(self.bundle_revision)
         require(not envelope.checkpoint_inputs and envelope.checkpoint_ref is None
             and len(envelope.inputs) == 1 and envelope.inputs[0].name == INPUT_NAME
             and envelope.inputs[0].sha256 == envelope.task['input_sha256'],
@@ -155,7 +170,7 @@ class VideoJointPlanMixedProfile:
             and proof.all_writers_stopped is True and bool(proof.resource_ids), 'writers_not_stopped')
         require(envelope.profile == PROFILE and envelope.profile_revision == '1',
                 'joint_plan_profile_binding_mismatch')
-        verified_bundle()
+        verified_bundle(self.bundle_revision)
         snapshot, packages = load_skill_bundle(Path(workspace) / 'inputs')
         expected = {row.name: row.content() for row in bundle_files(snapshot, packages)}
         expected[INPUT_NAME] = canonical_bytes(context)

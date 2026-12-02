@@ -306,8 +306,8 @@ class WorkerHost:
         if envelope.lease_expires_at > envelope.deadline_at + 45 or envelope.lease_expires_at > self.clock() + 300:
             raise ServiceError('invalid_lease', 422)
         self.policy.task_validator(envelope.task)
-        from .profiles import implementation
-        profile = implementation(envelope.profile, envelope.profile_revision)
+        from .profiles import implementation_for_binding
+        profile = implementation_for_binding(self.policy)
         if (profile.task_schema != envelope.task_schema or profile.output_schema != envelope.output_schema):
             raise ServiceError('execution_schema_mismatch', 422)
         profile.validate_task(envelope.task)
@@ -502,8 +502,8 @@ class WorkerHost:
         watchdog = threading.Thread(target=watch, daemon=True)
         watchdog.start()
         try:
-            from .profiles import implementation
-            profile = implementation(envelope.profile, envelope.profile_revision)
+            from .profiles import implementation_for_binding
+            profile = implementation_for_binding(self.policy)
             staged_input = staged_checkpoint = None
             if envelope.inputs:
                 staged_input = stage_inputs(self.control_dir / 'input-sources',
