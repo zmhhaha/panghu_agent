@@ -70,6 +70,8 @@ class ProductionRefinementDriver:
             and operation['request']['production_run_id'] == source['run_id'],
             'production_refinement_source_not_completed', 409)
         snapshot = self.film.render_snapshot(operation['id'])
+        from .production_corrective_registration import registered_overlay
+        overlay = registered_overlay(operation, snapshot)
         checked = validate_film_render_result(operation['result'], snapshot,
             runtime_fingerprint=snapshot['runtime_fingerprint'],
             operator_receipt_sha256=operation.get('corrective_receipt_sha256'))
@@ -118,6 +120,8 @@ class ProductionRefinementDriver:
             render_timeout_seconds=request['timeout_seconds'])
         if goals:
             result['shot_objectives'] = goals
+        if overlay is not None:
+            result['corrective_overlay'] = deepcopy(overlay)
         result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
@@ -313,6 +317,8 @@ class ProductionRefinementDriver:
         text exactly and reserve 4,000 characters for later observed issues and
         limitations. This check does not execute a reviewer or create a child.
         """
+        require('corrective_overlay' not in context,
+            'production_refinement_corrected_source_requires_git_revision', 409)
         state = dict(kind=request['kind'], request=request,
                      review=selected or dict(issues=[], limitations=[]))
         limit = 16000 if selected is not None else MAX_USER_CHANGE_PAYLOAD

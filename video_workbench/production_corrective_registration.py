@@ -21,6 +21,8 @@ from .hyperframes_film_execution import (
     _directory, _ordinary, _result_json_limit, verify_completed_film_output,
 )
 from .hyperframes_film_k8s import verify_film_media
+from .hyperframes_film_project import MAX_SOURCE_FILE_BYTES
+from .production_git_preview_render import _snapshot_inputs, overlay_git_source
 from .production_export_retry import inspect, require, verify_previous_render
 from .production_run_store import packed
 
@@ -29,6 +31,8 @@ INVALID = 'production_corrective_registration_invalid'
 CHANGED = 'production_corrective_registration_source_changed'
 FILES = RESULT_FILES | {'completed.json'}
 SHA = re.compile(r'[0-9a-f]{64}\Z')
+OVERLAY_FIELDS = ('scene_index entry module_id original_entry_sha256 derived_entry_sha256 '
+    'original_module_sha256 derived_module_sha256 derived_snapshot_sha256')
 
 
 def _sha(value):
@@ -51,7 +55,10 @@ def read_receipt(path, expected_sha256):
         expected_sha256), INVALID)
     try:
         value = json.loads(raw)
-        require(_shape(value, 'schema source runtime job pods artifacts') and value['schema'] == SCHEMA
+        fields = 'schema source runtime job pods artifacts'
+        if type(value) is dict and 'overlay' in value:
+            fields += ' overlay'
+        require(_shape(value, fields) and value['schema'] == SCHEMA
             and raw == canonical_bytes(value), INVALID)
         source, runtime, files = value['source'], value['runtime'], value['artifacts']
         require(_shape(source, 'owner project_id run_id expected_revision run_sha256 render_id '
@@ -70,6 +77,16 @@ def read_receipt(path, expected_sha256):
             and all(_shape(row, 'bytes sha256') and _sha(row['sha256'])
                 and type(row['bytes']) is int and 0 < row['bytes'] <= MAX_MEDIA_BYTES
                 for row in files.values()), INVALID)
+        if 'overlay' in value:
+            overlay = value['overlay']
+            require(_shape(overlay, OVERLAY_FIELDS)
+                and type(overlay['scene_index']) is int and overlay['scene_index'] >= 0
+                and type(overlay['entry']) is str and overlay['entry'].startswith('project/modules/')
+                and type(overlay['module_id']) is str and len(overlay['module_id']) <= 128
+                and all(_sha(overlay[key]) for key in overlay if key.endswith('_sha256'))
+                and overlay['original_entry_sha256'] != overlay['derived_entry_sha256']
+                and overlay['original_module_sha256'] != overlay['derived_module_sha256']
+                and source['snapshot_sha256'] != overlay['derived_snapshot_sha256'], INVALID)
         return value
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise ServiceError(INVALID, 409) from None
@@ -91,7 +108,8 @@ def _capture_times(termination, job_meta, deadline):
 def _execution(receipt, snapshot):
     """Validate the authenticated API evidence captured and sealed by the operator."""
     try:
-        source, runtime = receipt['source'], receipt['runtime']
+        runtime = receipt['runtime']
+        snapshot_sha256 = snapshot['sha256']
         job, pods = receipt['job'], receipt['pods']
         job_meta, spec, status = job['metadata'], job['spec'], job['status']
         template = spec['template']['spec']
@@ -133,17 +151,17 @@ def _execution(receipt, snapshot):
             and len(command) == 4 and command[:3] == ['python3', '-u', '-c']
             and hashlib.sha256(command[3].encode()).hexdigest() == runtime['entrypoint_sha256']
             and runtime['original_browser_sha256'] in command[3]
-            and args == ['--expected-snapshot-sha256', source['snapshot_sha256'], '--image', job_image]
-            and job_meta['annotations'][LABEL + 'snapshot-sha256'] == source['snapshot_sha256']
+            and args == ['--expected-snapshot-sha256', snapshot_sha256, '--image', job_image]
+            and job_meta['annotations'][LABEL + 'snapshot-sha256'] == snapshot_sha256
             and mounts['/input']['readOnly'] is True
-            and mounts['/input']['subPath'] == INPUT_PREFIX + '/' + source['snapshot_sha256']
+            and mounts['/input']['subPath'] == INPUT_PREFIX + '/' + snapshot_sha256
             and mounts['/input']['name'] == mounts['/output']['name']
             and mounts['/output']['subPath'].startswith('hyperframes-films/diagnostics/')
             and mounts['/output'].get('readOnly', False) is False, INVALID)
         started, finished = _capture_times(termination, job_meta, timeout)
         return dict(job_uid=job_meta['uid'], pod_uid=pod_meta['uid'], started=started, finished=finished,
             namespace=job_meta['namespace'], job_name=job_meta['name'], pod_name=pod_meta['name'],
-            output_subpath=mounts['/output']['subPath'], runtime=runtime)
+            output_subpath=mounts['/output']['subPath'], runtime=runtime, active_deadline_seconds=timeout)
     except (ValueError, AttributeError, KeyError, TypeError):
         raise ServiceError(INVALID, 409) from None
 
@@ -197,6 +215,39 @@ def lineage(run):
     return value
 
 
+def build_overlay(snapshot, scene_index, entry, candidate_bytes):
+    """Freeze one corrected module entry through the ordinary Git overlay compiler."""
+    files = _snapshot_inputs(snapshot)
+    patched = overlay_git_source(snapshot, files, scene_index, entry, candidate_bytes,
+        snapshot['project_revision'])
+    module = json.loads(files['project/manifest.json'])['scenes'][scene_index]['module_id']
+    original_modules, derived_modules = snapshot['module_sha256'], patched['module_sha256']
+    untouched = ('image', 'runtime_fingerprint', 'trusted_host_sha256', 'film_sha256', 'clock',
+        'width', 'height', 'project_revision', 'project_id', 'production_run_id', 'timeout_seconds',
+        'recording_sha256')
+    require(all(snapshot[key] == patched[key] for key in untouched)
+        and derived_modules == dict(original_modules, **{module: derived_modules[module]})
+        and derived_modules[module] != original_modules[module], INVALID)
+    proof = dict(scene_index=scene_index, entry=entry, module_id=module,
+        original_entry_sha256=hashlib.sha256(files[entry]).hexdigest(),
+        derived_entry_sha256=hashlib.sha256(candidate_bytes).hexdigest(),
+        original_module_sha256=original_modules[module], derived_module_sha256=derived_modules[module],
+        derived_snapshot_sha256=patched['sha256'])
+    return patched, proof
+
+
+def registered_overlay(operation, snapshot):
+    receipt = operation.get('corrective_receipt')
+    if receipt is None:
+        return None
+    require(digest(receipt) == operation.get('corrective_receipt_sha256'), INVALID)
+    overlay = receipt.get('overlay')
+    if overlay is not None:
+        require(snapshot['sha256'] == overlay['derived_snapshot_sha256']
+            and snapshot['module_sha256'].get(overlay['module_id']) == overlay['derived_module_sha256'], INVALID)
+    return overlay
+
+
 def _original(runs, db, run, project, source):
     require(run['project_id'] == source['project_id'] and digest(run) == source['run_sha256']
         and project['revision'] == source['expected_revision']
@@ -221,11 +272,12 @@ def _existing(db, run, value, receipt, receipt_sha256):
         and operation['corrective_receipt_sha256'] == receipt_sha256
         and operation['corrective_receipt'] == receipt and digest(operation['corrective_receipt']) == receipt_sha256
         and operation['result']['sha256'] == receipt['artifacts']['video.mp4']['sha256']
-        and operation['snapshot_sha256'] == json.loads(row[1])['sha256'] == value['previous_snapshot_sha256']
+        and operation['snapshot_sha256'] == json.loads(row[1])['sha256']
+            == value.get('registered_snapshot_sha256', value['previous_snapshot_sha256'])
         and row[2] == receipt['artifacts']['video.mp4']['bytes'], INVALID)
 
 
-def register(runs, artifact_dir, receipt_path, receipt_sha256):
+def register(runs, artifact_dir, receipt_path, receipt_sha256, *, overlay_source=None):
     receipt = read_receipt(receipt_path, receipt_sha256)
     source = receipt['source']
     with runs.store.transaction() as db:
@@ -233,11 +285,20 @@ def register(runs, artifact_dir, receipt_path, receipt_sha256):
         project = runs.store._project(db, run['owner'], run['project_id'])
         value = lineage(run)
         if value is None:
-            _, snapshot = _original(runs, db, run, project, source)
+            _, original_snapshot = _original(runs, db, run, project, source)
         else:
             _existing(db, run, value, receipt, receipt_sha256)
 
     if value is None:
+        snapshot = original_snapshot
+        overlay = receipt.get('overlay')
+        require((overlay is None) == (overlay_source is None), INVALID)
+        if overlay is not None:
+            path = Path(overlay_source)
+            _directory(path.parent)
+            snapshot, proof = build_overlay(original_snapshot, overlay['scene_index'], overlay['entry'],
+                _ordinary(path, MAX_SOURCE_FILE_BYTES))
+            require(proof == overlay, INVALID)
         result, data = verify_bundle(artifact_dir, snapshot, receipt, receipt_sha256)
         result = validate_film_render_result(result, snapshot,
             runtime_fingerprint=snapshot['runtime_fingerprint'], operator_receipt_sha256=receipt_sha256)
@@ -250,7 +311,7 @@ def register(runs, artifact_dir, receipt_path, receipt_sha256):
             value = lineage(run)
             if value is None:
                 old, checked = _original(runs, db, run, project, source)
-                require(checked == snapshot, CHANGED)
+                require(checked == original_snapshot, CHANGED)
                 for row in db.execute('SELECT document FROM production_runs WHERE project_id=? AND id<>?',
                         (run['project_id'], run['id'])):
                     require(not runs._unfinished(json.loads(row[0])), 'production_run_in_progress')
@@ -274,19 +335,23 @@ def _append(runs, db, run, old, snapshot, result, data, receipt, receipt_sha256)
     operation_id = str(uuid4())
     key = 'production-run:' + run['id'] + ':draft:corrective:' + operation_id
     operation = {field: deepcopy(old[field]) for field in ('owner', 'project_id', 'kind', 'request_sha256',
-        'request', 'duration_seconds', 'film_sha256', 'snapshot_sha256', 'assembly_manifest',
+        'request', 'duration_seconds', 'film_sha256', 'assembly_manifest',
         'configuration_sha256', 'configuration') if field in old}
     operation.update(id=operation_id, request_key=key, status='completed', error=None,
         created_at=now, finished_at=now, deadline_at=now + old['request']['timeout_seconds'],
+        snapshot_sha256=snapshot['sha256'],
         stop_proven=True, submit_attempted=False, cancel_requested=False, result=result,
         corrective_receipt_sha256=receipt_sha256, corrective_receipt=receipt)
+    if 'overlay' in receipt:
+        operation.pop('assembly_manifest', None)
     fingerprint = digest(dict(project_id=run['project_id'], request=operation['request']))
     db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?,?,?,?,?)',
         (operation_id, run['owner'], run['project_id'], key, fingerprint, packed(operation), packed(snapshot), data))
     previous_intent = deepcopy(run['intents']['draft'])
     value = dict(schema=SCHEMA, previous_intent=previous_intent,
         previous_operation_id=old['id'], previous_operation_sha256=digest(old),
-        previous_snapshot_sha256=snapshot['sha256'], source_configuration=deepcopy(old['configuration']),
+        previous_snapshot_sha256=old['snapshot_sha256'], registered_snapshot_sha256=snapshot['sha256'],
+        source_configuration=deepcopy(old['configuration']),
         registered_operation_id=operation_id, registered_intent_key=key, receipt_sha256=receipt_sha256)
     value['sha256'] = digest(value)
     run['corrective_registration'] = value
@@ -305,6 +370,7 @@ def main():
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--receipt-sha256', required=True)
+    parser.add_argument('--overlay-source', type=Path)
     args = parser.parse_args()
 
     from .app import create_app
@@ -314,7 +380,8 @@ def main():
         os.environ['VIDEO_TTS_VOICE_DISCOVERY'] = 'false'
         app = create_app(db_path=authority_db, background=False)
         result = register(app.state.production_run_store, args.artifacts.absolute(),
-            args.receipt.absolute(), args.receipt_sha256)
+            args.receipt.absolute(), args.receipt_sha256,
+            overlay_source=args.overlay_source.absolute() if args.overlay_source else None)
     except ServiceError as error:
         parser.exit(1, error.code + '\n')
     print(json.dumps({k: result[k] for k in ('id', 'status', 'draft_render_id', 'sequence_registration')
