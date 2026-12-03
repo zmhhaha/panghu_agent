@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .animation_creation_http import CreationTransportError
+from .animation_observation import FORMAL_OVERVIEW_MIN_SAMPLE_FPS, LEGACY_MIN_SAMPLE_FPS
 
 PREFIX = '/api/visual-sampling'
 SCHEMA = 'video.visual-sampling-transfer.v1'
@@ -104,7 +105,7 @@ def _registration(value):
         require(set(policy) == {'strategy', 'clip_id', 'goal', 'source_sha256', 'sample_fps',
             'frame_limit', 'review_profile'} and policy['source_sha256'] == source['film_sha256'])
         require(type(policy['sample_fps']) in (int, float) and math.isfinite(policy['sample_fps'])
-            and .25 <= policy['sample_fps'] <= 12 and type(policy['frame_limit']) is int
+            and FORMAL_OVERVIEW_MIN_SAMPLE_FPS <= policy['sample_fps'] <= 12 and type(policy['frame_limit']) is int
             and 2 <= policy['frame_limit'] <= 24)
     else:
         rows = value['files']
@@ -295,6 +296,8 @@ class FormalSamplingTransport:
                 provenance_scope='client_retained_source_identity_and_verified_transfer_not_independent_native_capture')
             if request['kind'] == 'formal-media':
                 kwargs = {key: value for key, value in policy.items() if key != 'strategy'}
+                if policy['sample_fps'] < LEGACY_MIN_SAMPLE_FPS:
+                    kwargs['formal_overview'] = True
                 return dict(source=source, media_path=path, legacy_bundle=kwargs)
             frames = []
             with path.open('rb') as stream:

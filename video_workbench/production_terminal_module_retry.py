@@ -30,7 +30,7 @@ def native_evidence(child, job, artifacts):
     from agent_service.profiles import video_animation_film_module as historical_role
     from agent_service.profiles import video_animation_film_module_mixed as mixed_role
     role = mixed_role if child['document'].get('schema') == 'video.animation-film-module-input.v2' else historical_role
-    HISTORICAL_BUNDLES = role.HISTORICAL_BUNDLES
+    bundle_name = role.PROFILE.replace('.', '-') if role is mixed_role else 'animation-film-module'
     require(type(job) is dict and stopped_module_job(job, role.PROFILE)
         and job.get('job_id') == child.get('job_id')
         and job.get('business_ref') == 'video-film-module:' + child['id']
@@ -41,9 +41,10 @@ def native_evidence(child, job, artifacts):
     binding = job['pins'].get('execution_binding')
     require(type(binding) is dict and binding.get('profile') == job['pins']['profile']
         and binding.get('profile_revision') == job['pins']['profile_revision']
-        and binding.get('bundle_name') == 'animation-film-module'
-        and binding.get('bundle_revision') in HISTORICAL_BUNDLES
-        and HISTORICAL_BUNDLES[binding['bundle_revision']][1] == child['configuration'].get('bundle_manifest_sha256')
+        and binding.get('bundle_name') == bundle_name
+        and type(binding.get('bundle_revision')) is str
+        and binding['bundle_revision'] in role.HISTORICAL_BUNDLES
+        and role.HISTORICAL_BUNDLES[binding['bundle_revision']][1] == child['configuration'].get('bundle_manifest_sha256')
         and binding.get('sha256') == digest({k: v for k, v in binding.items() if k != 'sha256'}))
     usage = job.get('usage_evidence')
     require(type(usage) is dict and usage.get('authoritative') is True

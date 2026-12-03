@@ -52,8 +52,9 @@ class ProductionRefinementWorkflow:
             # for an automatic rewrite or another render of the valid prefix.
             from .production_recording_reuse import recovery_receipt
             from .production_export_retry import receipt as export_receipt
+            from .production_corrective_registration import lineage as corrective_registration
             try:
-                if recovery_receipt(run) is not None or export_receipt(run) is not None:
+                if recovery_receipt(run) or export_receipt(run) or corrective_registration(run):
                     continue
             except (ServiceError, KeyError, TypeError, ValueError):
                 # Invalid custody cannot silently become permission for new

@@ -220,13 +220,23 @@ class ProductionRunStore:
                         modules.append(incoming['transition_module'])
             compiled, _ = compile_keyword_modules(modules, boundaries, run['film'], run['word_keywords'])
             expected_modules = {module['module_id']: module_identity(module) for module in compiled}
+        if child.get('corrective_receipt_sha256'):
+            from .production_corrective_registration import registered_overlays
+            operation = self._film_service().operation('render', child['id'], run['owner'])
+            for overlay in registered_overlays(operation, snapshot):
+                module = overlay['module_id']
+                require(run['module_targets'][overlay['scene_index']]['module_id'] == module
+                    and expected_modules.get(module) == overlay['original_module_sha256'],
+                    'production_run_sequence_snapshot_mismatch', 409)
+                expected_modules[module] = overlay['derived_module_sha256']
         require(snapshot['sha256'] == run['render_snapshot_sha256']
             and snapshot['project_id'] == run['project_id'] and snapshot['production_run_id'] == run['id']
             and snapshot['film_sha256'] == run['film_sha256']
             and snapshot['module_sha256'] == expected_modules,
             'production_run_sequence_snapshot_mismatch', 409)
         checked = validate_film_render_result(child['result'], snapshot,
-            runtime_fingerprint=snapshot['runtime_fingerprint'])
+            runtime_fingerprint=snapshot['runtime_fingerprint'],
+            operator_receipt_sha256=child.get('corrective_receipt_sha256'))
         raw = self._film_service().video(run['owner'], child['id'])
         require(type(raw) is bytes and len(raw) == checked['bytes']
             and hashlib.sha256(raw).hexdigest() == checked['sha256'],

@@ -16,8 +16,9 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
-from .animation_observation import load_bundle, validate_model_frame_receipt
+from .animation_observation import FORMAL_OVERVIEW_SAMPLE_COUNT, load_bundle, validate_model_frame_receipt
 from .film_render_adapter import validate_film_render_result
+from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
 from .production_refinement_service import time_range_intersects
@@ -69,8 +70,11 @@ class ProductionRefinementDriver:
             and operation['request']['production_run_id'] == source['run_id'],
             'production_refinement_source_not_completed', 409)
         snapshot = self.film.render_snapshot(operation['id'])
+        from .production_corrective_registration import registered_overlays
+        overlays = registered_overlays(operation, snapshot)
         checked = validate_film_render_result(operation['result'], snapshot,
-            runtime_fingerprint=snapshot['runtime_fingerprint'])
+            runtime_fingerprint=snapshot['runtime_fingerprint'],
+            operator_receipt_sha256=operation.get('corrective_receipt_sha256'))
         raw = self.film.video(owner, operation['id'])
         require(hashlib.sha256(raw).hexdigest() == source['sha256'] == checked['sha256']
             and len(raw) == checked['bytes'], 'production_refinement_source_changed', 409)
@@ -116,6 +120,10 @@ class ProductionRefinementDriver:
             render_timeout_seconds=request['timeout_seconds'])
         if goals:
             result['shot_objectives'] = goals
+        if len(overlays) == 1:
+            result['corrective_overlay'] = deepcopy(overlays[0])
+        if len(overlays) > 1:
+            result['corrective_overlays'] = deepcopy(overlays)
         result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
@@ -142,8 +150,8 @@ class ProductionRefinementDriver:
             duration = context['film']['total_seconds']
             # Uniform bounded evidence over the entire duration. This is
             # explicitly an overview; it cannot verify unsampled transitions.
-            fps = min(3, 23 / duration)
-            require(fps >= .25, 'production_refinement_review_duration_budget', 422)
+            require(0 < duration <= MAX_SECONDS, 'production_refinement_review_duration_budget', 422)
+            fps = min(3, FORMAL_OVERVIEW_SAMPLE_COUNT / duration)
             goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
             if context.get('review_goal_revision') == 'subtitle-checks-v1':
@@ -311,6 +319,8 @@ class ProductionRefinementDriver:
         text exactly and reserve 4,000 characters for later observed issues and
         limitations. This check does not execute a reviewer or create a child.
         """
+        require(not any(key in context for key in ('corrective_overlay', 'corrective_overlays')),
+            'production_refinement_corrected_source_requires_git_revision', 409)
         state = dict(kind=request['kind'], request=request,
                      review=selected or dict(issues=[], limitations=[]))
         limit = 16000 if selected is not None else MAX_USER_CHANGE_PAYLOAD

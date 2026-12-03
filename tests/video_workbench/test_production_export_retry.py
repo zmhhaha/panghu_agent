@@ -270,3 +270,368 @@ def test_http_exposes_readonly_preflight_and_strict_same_run_request(continuatio
         assert client.post(path,json=env.request,headers={'Idempotency-Key':'http-explicit-export'}).json()==response.json()
         assert client.get(prefix+'/production-runs/not-owned/retry-export').status_code==404
     assert len(children(env,'film_render_operations'))==1 and env.export_renderer.calls==[]
+
+
+@pytest.fixture
+def corrective_registration(env, tmp_path, monkeypatch, request):
+    from agent_service.contracts import canonical_bytes
+    from video_workbench import production_corrective_registration as operator
+    from video_workbench.production_sequence_store import ProductionSequenceStore
+    from test_production_film_runs import audio_phase, begin, current_plan_fixture, finish_module
+    from test_production_runs import seed
+
+    scene_count = getattr(request, 'param', 2)
+    if scene_count != len(env.project['scenes']):
+        env.project = current_plan_fixture(env.store, env.joint, seed(env.store, env.joint, count=scene_count))
+    env.runs.sequence_store = env.sequences = ProductionSequenceStore(tmp_path / 'corrective-sequences.db')
+    run = begin(env, 'corrective-registration-source')
+    audio_phase(env, seconds=range(1, scene_count + 1))
+    for _ in env.project['scenes']:
+        finish_module(env, children(env, 'film_module_operations')[-1]['id'])
+        env.runs.tick()
+    draft_id = journal(env, run['id'])['draft_render_id']
+    with env.store.transaction() as db:
+        failed_render = env.creation._read(db, 'render', draft_id)
+        failed_render.update(status='timed_out', error='media_render_timeout', stop_proven=True,
+                             submit_attempted=True, finished_at=failed_render['deadline_at'] + 1)
+        env.creation._write(db, failed_render)
+    env.runs.tick()
+    source = journal(env, run['id'])
+    assert source['status'] == 'failed' and source['phase'] == 'draft'
+    env.workflow = env.facade
+    env.export_renderer = SyntheticNarratedRenderer()
+    old = env.creation.operation('render', source['draft_render_id'])
+    frozen_snapshot = env.creation.render_snapshot(old['id'])
+    project = env.store.project(OWNER, source['project_id'])
+    artifacts = tmp_path / 'corrective-artifacts'
+    artifacts.mkdir()
+    candidate = SyntheticNarratedRenderer().render(frozen_snapshot, artifacts, operation_id='corrective-fixture')
+    raw = Path(candidate.pop('path')).read_bytes()
+    identities = {name: dict(bytes=1, sha256=digest(name)) for name in operator.FILES}
+    identities['video.mp4'] = dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    receipt = dict(schema='video.production-corrective-registration.v1',
+        source=dict(owner=OWNER, project_id=project['id'], run_id=source['id'],
+            expected_revision=project['revision'], run_sha256=digest(source), render_id=old['id'],
+            render_sha256=digest(old), snapshot_sha256=frozen_snapshot['sha256'], film_sha256=source['film_sha256']),
+        runtime=dict(image=old['configuration']['image'], original_browser_sha256='a' * 64,
+            applied_browser_sha256='b' * 64, entrypoint_sha256='c' * 64),
+        job=dict(metadata=dict(uid='synthetic-corrective-job')), pods=dict(items=[]), artifacts=identities)
+    receipt_path = artifacts / 'operator-receipt.json'
+    receipt_path.write_bytes(canonical_bytes(receipt))
+    receipt_sha256 = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    export = candidate['film_export']
+    del export['admission_sha256'], export['job_binding']
+    export['corrective_registration'] = dict(receipt_sha256=receipt_sha256, execution_sha256='d' * 64)
+    calls = []
+
+    def verify_artifacts(path, snapshot, observation, checksum):
+        assert Path(path) == artifacts and snapshot == frozen_snapshot
+        assert observation == receipt and checksum == receipt_sha256
+        calls.append(checksum)
+        return deepcopy(candidate), raw
+
+    monkeypatch.setattr(operator, 'verify_bundle', verify_artifacts)
+
+    def register(runs=None):
+        return operator.register(runs or env.runs, artifacts, receipt_path, receipt_sha256)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Corrective registration cannot start a worker, new generation, or speech.')
+
+    monkeypatch.setattr(env.workflow, 'start_render', unexpected)
+    monkeypatch.setattr(env.workflow, 'start_module', unexpected)
+    monkeypatch.setattr(env.store, 'start_audio', unexpected)
+    return SimpleNamespace(env=env, source=source, original=old, snapshot=frozen_snapshot,
+        operator=operator, register=register, receipt=receipt, receipt_sha256=receipt_sha256,
+        receipt_path=receipt_path, calls=calls, raw=raw)
+
+
+def test_corrective_registration_preserves_failed_custody_and_allows_refinement_replay(
+        corrective_registration, tmp_path, monkeypatch):
+    from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
+    from video_workbench.film_render_adapter import validate_film_render_result
+    from video_workbench.production_refinement_driver import ProductionRefinementDriver
+
+    case = corrective_registration
+    env, source = case.env, case.source
+    before = snapshot(env)
+    completed = case.register()
+    assert completed['id'] == source['id'] and completed['status'] == 'completed'
+    render_id = completed['draft_render_id']
+    assert render_id != case.original['id']
+    registration = completed['sequence_registration']
+    review_source = dict(run_id=source['id'], version_id=render_id, sha256=hashlib.sha256(case.raw).hexdigest())
+    assert registration['status'] == 'registered' and registration['source'] == review_source
+    assert env.workflow.video(OWNER, render_id) == case.raw
+    assert env.creation.render_snapshot(render_id) == case.snapshot
+    assert case.register(restarted(env)) == completed
+    assert case.calls == [case.receipt_sha256]
+
+    after = snapshot(env)
+    assert after['film_render_operations'][0] == before['film_render_operations'][0]
+    assert len(after['film_render_operations']) == 2 and len(after['production_runs']) == 1
+    for table in ('projects', 'audio_operations', 'audio_versions', 'film_module_operations', 'film_module_versions'):
+        assert after[table] == before[table]
+    current = journal(env, source['id'])
+    assert current['items'] == source['items'] and current['film'] == source['film']
+    assert current['corrective_registration']
+    operation = env.creation.operation('render', render_id)
+    assert operation['corrective_receipt_sha256'] == case.receipt_sha256
+    with pytest.raises(ServiceError, match='film_render_response_invalid'):
+        validate_film_render_result(operation['result'], case.snapshot,
+            runtime_fingerprint=case.snapshot['runtime_fingerprint'])
+
+    # The registered source must be usable by the existing explicit refinement path.
+    monkeypatch.setattr(env.workflow, 'readiness',
+        lambda: {'configuration_sha256': case.original['configuration_sha256']})
+    context = ProductionRefinementDriver(env.store, env.workflow,
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE, preflight=lambda deadline: {'ready': True}),
+        tmp_path / 'refinement-evidence').freeze(OWNER, source['project_id'], review_source)
+    assert context['source'] == review_source and context['snapshot_sha256'] == case.snapshot['sha256']
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Registration does not grant automatic refinement.')
+
+    flow = ProductionRefinementWorkflow(env.store, env.sequences, SimpleNamespace(tick=lambda: None, start=unexpected),
+                                        enabled=True, clock=lambda: 0)
+    flow.tick()
+    assert env.export_renderer.calls == []
+
+
+@pytest.mark.parametrize('change', ['revision_before_verification', 'original_changed_during_verification'])
+def test_corrective_registration_rechecks_source_before_insert(corrective_registration, monkeypatch, change):
+    case = corrective_registration
+    env, source = case.env, case.source
+    before = snapshot(env)
+    if change == 'revision_before_verification':
+        with env.store.transaction() as db:
+            project = env.store._project(db, OWNER, source['project_id'])
+            env.store._save(db, project)
+    else:
+        verify_artifacts = case.operator.verify_bundle
+
+        def competing_edit(*args):
+            verified = verify_artifacts(*args)
+            with env.store.transaction() as db:
+                original = env.creation._read(db, 'render', case.original['id'])
+                original['error'] = 'competing_change_after_verification'
+                env.creation._write(db, original)
+            return verified
+
+        monkeypatch.setattr(case.operator, 'verify_bundle', competing_edit)
+
+    with pytest.raises(ServiceError):
+        case.register()
+    after = snapshot(env)
+    assert after['production_runs'] == before['production_runs']
+    assert len(after['film_render_operations']) == len(before['film_render_operations']) == 1
+    assert len(case.calls) == (1 if change == 'original_changed_during_verification' else 0)
+    assert env.export_renderer.calls == []
+
+
+def test_corrective_registration_rejects_unpinned_receipt_before_artifact_verification(corrective_registration):
+    case = corrective_registration
+    case.receipt_path.write_bytes(case.receipt_path.read_bytes() + b'\n')
+    before = snapshot(case.env)
+    with pytest.raises(ServiceError):
+        case.register()
+    assert snapshot(case.env) == before
+    assert case.calls == []
+
+
+def test_corrective_registration_requires_stopped_job_and_matching_pod_identity():
+    from datetime import datetime, timedelta, timezone
+    from video_workbench import production_corrective_registration as operator
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    created, started, finished = (now - timedelta(seconds=offset) for offset in (30, 25, 10))
+    snapshot_sha256 = 'a' * 64
+    image = 'registry.internal/renderer:latest@sha256:' + 'b' * 64
+    browser_sha256 = 'c' * 64
+    entrypoint = f'expected_browser_sha256 = "{browser_sha256}"'
+    job_uid = '35e8cb4a-3a99-4d43-8a87-9d268976a71e'
+    pod_uid = 'ff3ccf53-cc61-44b5-9474-46a70fed2657'
+    namespace, job_name, pod_name = 'renderers', 'rain-final', 'rain-final-fixture'
+    output_subpath = 'hyperframes-films/diagnostics/rain-final'
+    container = dict(name='renderer', image=image, command=['python3', '-u', '-c', entrypoint],
+        args=['--expected-snapshot-sha256', snapshot_sha256, '--image', image],
+        volumeMounts=[dict(name='render-data', mountPath='/input', readOnly=True,
+                          subPath=operator.INPUT_PREFIX + '/' + snapshot_sha256),
+                      dict(name='render-data', mountPath='/output', subPath=output_subpath)])
+    workload = dict(restartPolicy='Never', containers=[container])
+    job = dict(apiVersion='batch/v1', kind='Job',
+        metadata=dict(uid=job_uid, namespace=namespace, name=job_name, creationTimestamp=created.isoformat(),
+            annotations={operator.LABEL + 'snapshot-sha256': snapshot_sha256}),
+        spec=dict(activeDeadlineSeconds=60, backoffLimit=0, template=dict(spec=workload)),
+        status=dict(succeeded=1, conditions=[dict(type='Complete', status='True')]))
+    stopped = dict(exitCode=0, reason='Completed', startedAt=started.isoformat(), finishedAt=finished.isoformat())
+    pod = dict(kind='Pod',
+        metadata=dict(uid=pod_uid, namespace=namespace, name=pod_name,
+            ownerReferences=[dict(controller=True, uid=job_uid, name=job_name, kind='Job')]),
+        spec=deepcopy(workload),
+        status=dict(phase='Succeeded', containerStatuses=[dict(name='renderer', ready=False, restartCount=0,
+            state=dict(terminated=stopped), imageID=image)]))
+    runtime = dict(image=image, original_browser_sha256=browser_sha256, applied_browser_sha256='d' * 64,
+                   entrypoint_sha256=hashlib.sha256(entrypoint.encode()).hexdigest())
+    receipt = dict(source=dict(snapshot_sha256=snapshot_sha256), runtime=runtime,
+                   job=job, pods=dict(kind='PodList', items=[pod]))
+    frozen = dict(sha256=snapshot_sha256, image=image, timeout_seconds=60)
+
+    proof = operator._execution(receipt, frozen)
+    assert proof == dict(job_uid=job_uid, pod_uid=pod_uid, namespace=namespace,
+        job_name=job_name, pod_name=pod_name, started=started.timestamp(), finished=finished.timestamp(),
+        output_subpath=output_subpath, active_deadline_seconds=60, runtime=runtime)
+
+    active_job, running_pod, wrong_owner, wrong_image = (deepcopy(receipt) for _ in range(4))
+    active_job['job']['status']['active'] = 1
+    running_pod['pods']['items'][0]['status']['phase'] = 'Running'
+    wrong_owner['pods']['items'][0]['metadata']['ownerReferences'][0]['uid'] = pod_uid
+    wrong_image['pods']['items'][0]['status']['containerStatuses'][0]['imageID'] = (
+        'registry.internal/renderer@sha256:' + 'e' * 64)
+    for invalid in (active_job, running_pod, wrong_owner, wrong_image):
+        with pytest.raises(ServiceError, match=operator.INVALID):
+            operator._execution(invalid, frozen)
+
+
+def test_corrective_overlay_registers_formal_source_with_original_authored_packages(
+        corrective_registration, tmp_path, monkeypatch):
+    from agent_service.contracts import canonical_bytes
+    from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
+    from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
+    from video_workbench.production_refinement_driver import ProductionRefinementDriver
+
+    case = corrective_registration
+    env, source, original = case.env, case.source, case.snapshot
+    runtime = {key: original[key] for key in ('runtime_fingerprint', 'trusted_host_sha256', 'image')}
+    files = decode_film_execution_snapshot(original, expected_snapshot_sha256=original['sha256'], **runtime)
+    scene_index = 1
+    authored = env.creation.module_package(OWNER, source['items'][scene_index]['module_version_id'])
+    entry = 'project/' + authored['result']['module']['entry']
+    source_bytes = files[entry] + b'\n// Fixture-only corrective render overlay.\n'
+    derived, proof = case.operator.build_overlay(original, scene_index, entry, source_bytes)
+    overlay_path = tmp_path / 'corrective-entry.mjs'
+    overlay_path.write_bytes(source_bytes)
+    receipt = dict(case.receipt, overlay=proof)
+    case.receipt_path.write_bytes(canonical_bytes(receipt))
+    receipt_sha256 = hashlib.sha256(case.receipt_path.read_bytes()).hexdigest()
+
+    before = snapshot(env)
+    artifact_dir = case.receipt_path.parent
+    metadata = SyntheticNarratedRenderer().render(derived, artifact_dir, operation_id='corrective-overlay-fixture')
+    raw = Path(metadata.pop('path')).read_bytes()
+    export = metadata['film_export']
+    del export['admission_sha256'], export['job_binding']
+    export['corrective_registration'] = dict(receipt_sha256=receipt_sha256, execution_sha256='d' * 64)
+
+    def verify_artifacts(path, snapshot, observation, checksum):
+        assert Path(path) == artifact_dir and snapshot == derived
+        assert observation == receipt and checksum == receipt_sha256
+        return deepcopy(metadata), raw
+
+    monkeypatch.setattr(case.operator, 'verify_bundle', verify_artifacts)
+    completed = case.operator.register(env.runs, artifact_dir, case.receipt_path, receipt_sha256,
+                                       overlay_source=overlay_path)
+    render_id = completed['draft_render_id']
+    review_source = dict(run_id=source['id'], version_id=render_id, sha256=hashlib.sha256(raw).hexdigest())
+    assert completed['id'] == source['id'] and completed['status'] == 'completed'
+    assert completed['sequence_registration']['status'] == 'registered', completed['sequence_registration']
+    assert completed['sequence_registration']['source'] == review_source
+    assert env.workflow.video(OWNER, render_id) == raw
+    assert env.creation.render_snapshot(render_id) == derived
+    assert derived['sha256'] != original['sha256']
+    assert derived['recording_sha256'] == original['recording_sha256']
+    assert {module_id for module_id, checksum in derived['module_sha256'].items()
+            if checksum != original['module_sha256'][module_id]} == {authored['result']['module']['module_id']}
+    assert env.creation.module_package(OWNER, source['items'][scene_index]['module_version_id']) == authored
+    assert journal(env, source['id'])['items'] == source['items']
+    after = snapshot(env)
+    assert after['film_render_operations'][0] == before['film_render_operations'][0]
+    for table in ('projects', 'audio_operations', 'audio_versions', 'film_module_operations', 'film_module_versions'):
+        assert after[table] == before[table]
+
+    context = ProductionRefinementDriver(env.store, env.workflow,
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE, preflight=lambda deadline: {'ready': True}),
+        tmp_path / 'overlay-refinement-evidence').freeze(OWNER, source['project_id'], review_source)
+    assert context['snapshot_sha256'] == derived['sha256'] and context['source'] == review_source
+    assert context['module_version_ids'] == [item['module_version_id'] for item in source['items']]
+    assert context['corrective_overlay'] == proof
+    with pytest.raises(ServiceError, match='production_refinement_corrected_source_requires_git_revision'):
+        ProductionRefinementDriver.validate_request(context, dict(kind='requirements',
+            instruction='Correct the existing shot.'))
+
+
+@pytest.mark.parametrize('corrective_registration', [2, 3], indirect=True)
+def test_corrective_adjacent_overlays_register_in_order_and_freeze_all_proofs(
+        corrective_registration, tmp_path, monkeypatch):
+    from agent_service.contracts import canonical_bytes
+    from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
+    from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
+    from video_workbench.production_refinement_driver import ProductionRefinementDriver
+
+    case = corrective_registration
+    env, source, original = case.env, case.source, case.snapshot
+    runtime = {key: original[key] for key in ('runtime_fingerprint', 'trusted_host_sha256', 'image')}
+    files = decode_film_execution_snapshot(original, expected_snapshot_sha256=original['sha256'], **runtime)
+    edits, paths, expected_modules = [], [], set()
+    for index, item in enumerate(source['items']):
+        module = env.creation.module_package(OWNER, item['module_version_id'])['result']['module']
+        entry = 'project/' + module['entry']
+        candidate = files[entry] + f'\n// Test overlay for adjacent scene {index}.\n'.encode()
+        path = tmp_path / f'corrective-entry-{index}.mjs'
+        path.write_bytes(candidate)
+        edits.append((index, entry, candidate))
+        paths.append(path)
+        expected_modules.add(module['module_id'])
+    assert len(edits) == len(expected_modules) == len(source['items'])
+    derived, proofs = case.operator.build_overlays(original, edits)
+    assert len(proofs) == len(edits)
+    if len(edits) == 3:
+        with pytest.raises(ServiceError, match=case.operator.INVALID):
+            case.operator.build_overlays(original, [*edits, edits[-1]])
+    assert {module_id for module_id, checksum in derived['module_sha256'].items()
+            if checksum != original['module_sha256'][module_id]} == expected_modules
+    assert derived['recording_sha256'] == original['recording_sha256']
+
+    receipt = dict(case.receipt, overlays=proofs)
+    case.receipt_path.write_bytes(canonical_bytes(receipt))
+    receipt_sha256 = hashlib.sha256(case.receipt_path.read_bytes()).hexdigest()
+    artifact_dir = case.receipt_path.parent
+    metadata = SyntheticNarratedRenderer().render(derived, artifact_dir, operation_id='adjacent-overlays-fixture')
+    raw = Path(metadata.pop('path')).read_bytes()
+    export = metadata['film_export']
+    del export['admission_sha256'], export['job_binding']
+    export['corrective_registration'] = dict(receipt_sha256=receipt_sha256, execution_sha256='d' * 64)
+    verified = []
+
+    def verify_artifacts(path, actual_snapshot, observation, checksum):
+        assert Path(path) == artifact_dir and actual_snapshot == derived
+        assert observation == receipt and checksum == receipt_sha256
+        verified.append(checksum)
+        return deepcopy(metadata), raw
+
+    monkeypatch.setattr(case.operator, 'verify_bundle', verify_artifacts)
+    before = snapshot(env)
+    with pytest.raises(ServiceError, match=case.operator.INVALID):
+        case.operator.register(env.runs, artifact_dir, case.receipt_path, receipt_sha256,
+                               overlay_source=paths[::-1])
+    assert snapshot(env) == before and verified == []
+
+    completed = case.operator.register(env.runs, artifact_dir, case.receipt_path, receipt_sha256,
+                                       overlay_source=paths)
+    assert completed['id'] == source['id'] and completed['status'] == 'completed'
+    registered = completed['sequence_registration']
+    assert registered['status'] == 'registered', registered
+    render_id = completed['draft_render_id']
+    media_source = dict(run_id=source['id'], version_id=render_id, sha256=hashlib.sha256(raw).hexdigest())
+    assert registered['source'] == media_source and verified == [receipt_sha256]
+    assert env.creation.render_snapshot(render_id) == derived
+    after = snapshot(env)
+    assert after['film_render_operations'][0] == before['film_render_operations'][0]
+    for table in ('projects', 'audio_operations', 'audio_versions', 'film_module_operations', 'film_module_versions'):
+        assert after[table] == before[table]
+
+    context = ProductionRefinementDriver(env.store, env.workflow,
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE, preflight=lambda deadline: {'ready': True}),
+        tmp_path / 'adjacent-overlay-refinement-evidence').freeze(OWNER, source['project_id'], media_source)
+    assert context['source'] == media_source and context['snapshot_sha256'] == derived['sha256']
+    assert context['corrective_overlays'] == proofs

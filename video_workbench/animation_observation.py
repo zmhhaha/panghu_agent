@@ -21,6 +21,7 @@ from agent_service.profiles.video_animation_review import (
     OBSERVE_PROFILE, REVIEW_PROFILE, REVIEW_SEQUENCE_PROFILE, REVIEW_BATCH_PROFILE, REVIEW_PACKED_PROFILE, OBSERVE_INPUT_NAME, REVIEW_INPUT_NAME,
     OBSERVE_INPUT_SCHEMA, REVIEW_INPUT_SCHEMA, MAX_FRAMES, MAX_IMAGE_BYTES,
     validate_observation_input, validate_review_input)
+from .hyperframes_film_limits import MAX_SECONDS
 
 
 MAX_MEDIA_BYTES = 512 * 1024 * 1024
@@ -28,6 +29,9 @@ MAX_MEDIA_BYTES = 512 * 1024 * 1024
 MAX_FRAME_TOTAL_BYTES = 3 * 1024 * 1024
 TEMPORAL_PLAN_SCHEMA = 'video.animation-temporal-sampling.v1'
 TEMPORAL_PLAN_NAME = 'sampling-plan.json'
+LEGACY_MIN_SAMPLE_FPS = .25
+FORMAL_OVERVIEW_SAMPLE_COUNT = 23
+FORMAL_OVERVIEW_MIN_SAMPLE_FPS = FORMAL_OVERVIEW_SAMPLE_COUNT / MAX_SECONDS
 
 
 def require(value, code='animation_observation_invalid', status=422):
@@ -159,7 +163,7 @@ def prepare_temporal_media(media_path, directory, *, clip_id, goal, sampling_lay
 def prepare_sampled_media(media_path, directory, *, clip_id, goal, source_sha256=None,
                           windows=None, sample_fps=3, frame_limit=MAX_FRAMES,
                           ffmpeg='ffmpeg', ffprobe='ffprobe', review_profile=REVIEW_PROFILE,
-                          check=None):
+                          check=None, formal_overview=False):
     """Decode local media into a new immutable input bundle, without model I/O.
 
     Times label the sampling grid. Decoder frame selection can differ from an
@@ -169,12 +173,12 @@ def prepare_sampled_media(media_path, directory, *, clip_id, goal, source_sha256
     return _prepare_media(media_path, directory, clip_id=clip_id, goal=goal,
         source_sha256=source_sha256, windows=windows, sample_fps=sample_fps,
         frame_limit=frame_limit, ffmpeg=ffmpeg, ffprobe=ffprobe, review_profile=review_profile,
-        check=check)
+        check=check, formal_overview=formal_overview)
 
 
 def _prepare_media(media_path, directory, *, clip_id, goal, source_sha256, windows,
                    sample_fps, frame_limit, ffmpeg, ffprobe, sampling_layers=None,
-                   review_profile=REVIEW_PROFILE, check=None):
+                   review_profile=REVIEW_PROFILE, check=None, formal_overview=False):
     require(check is None or callable(check), 'animation_observation_check_invalid')
     check = check or (lambda: None)
     check()
@@ -184,8 +188,9 @@ def _prepare_media(media_path, directory, *, clip_id, goal, source_sha256, windo
     root = Path(directory).absolute()
     require(not root.exists() and not any(p.is_symlink() for p in (root, *root.parents)),
             'animation_observation_no_overwrite', 409)
+    minimum_fps = FORMAL_OVERVIEW_MIN_SAMPLE_FPS if formal_overview else LEGACY_MIN_SAMPLE_FPS
     require(type(sample_fps) in (int, float) and math.isfinite(sample_fps)
-            and .25 <= sample_fps <= 12 and type(frame_limit) is int
+            and minimum_fps <= sample_fps <= 12 and type(frame_limit) is int
             and 2 <= frame_limit <= MAX_FRAMES)
     try:
         metadata = json.loads(_run([ffprobe, '-v', 'error', '-select_streams', 'v:0',
