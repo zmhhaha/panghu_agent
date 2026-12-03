@@ -1,0 +1,371 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+from fastapi import FastAPI, Header
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+import pytest
+
+from agent_service.contracts import ServiceError, digest
+from video_workbench.narrative_learning_http import register_narrative_learning_routes
+from video_workbench.narrative_learning_service import NarrativeLearningService, TASK_SECONDS
+
+
+URLS = [f'https://www.bilibili.com/video/BV1abc12345{suffix}/?p=1' for suffix in 'ABCDEF']
+
+
+class Engine:
+    def __init__(self):
+        self.analyzed = []
+        self.selections = []
+        self.comparisons = []
+
+    def analyze(self, owner, domain, url, *, deadline_at, progress):
+        self.analyzed.append((owner, domain, url))
+        progress('analysis')
+        topic_index = URLS.index(url)
+        topic = ('山脉', '山脉', '候鸟', '珊瑚', '月亮', '气象')[topic_index]
+        transcript = [{'id': 'speech-1', 'text': topic, 'start_seconds': 0, 'end_seconds': 2},
+                      {'id': 'speech-2', 'text': '未被引用的第二段', 'start_seconds': 2, 'end_seconds': 3}]
+        return dict(source=dict(url=url, source_id=url, duration_seconds=10, title=topic), topic=topic,
+                    transcript=transcript,
+                    sections=[dict(title='开场', summary='让观众先预测', start_seconds=0, end_seconds=8)],
+                    shots=[dict(id='shot-1', start_seconds=0, end_seconds=3, description='全景')]
+                    if domain == 'storyboard' else [],
+                    candidates=[dict(title='先预测再揭晓', technique='让观众先作判断', applicability='科普开场',
+                                     evidence=[dict(start_seconds=2, end_seconds=6, label='先出现问题', evidence_id='speech-1')])])
+
+    def select_target(self, owner, domain, source, candidate, targets, *, deadline_at, progress):
+        self.selections.append([row['study']['topic'] for row in targets])
+        match = next((row for row in targets if row['study']['topic'] != '候鸟'), None)
+        return dict(target_id=match['id'], reason='原稿适合在开头设置问题') if match else None
+
+    def validate_case(self, owner, domain, source, candidate, target, *, deadline_at, progress):
+        self.comparisons.append((domain, target['topic']))
+        if domain == 'script':
+            original = dict(title='原稿', text=target['transcript'][0]['text'])
+            revised = dict(title='改稿', text='先猜猜。' + original['text'])
+        else:
+            original = dict(title='草稿 A', shots=[dict(start_seconds=0, end_seconds=3, description='细节')])
+            revised = dict(title='草稿 B', shots=[dict(start_seconds=0, end_seconds=3, description='全景')])
+        return dict(goal='科普开场的观众判断', original=original, revised=revised,
+                    changes=[dict(location='1', summary='先提出问题')], review=dict(summary='增加参与机会'))
+
+
+@pytest.fixture
+def service(tmp_path):
+    return NarrativeLearningService(tmp_path / 'learning.sqlite3', Engine())
+
+
+def learn(service, domain, index, *, owner='alice'):
+    row = service.submit_source(owner, domain, f'learn-{index}', URLS[index])
+    assert service.advance()
+    return service.get_source(owner, domain, row['id'])
+
+
+@pytest.mark.parametrize('edited, segment, impact, stale', [
+    ('source', 'speech-1', 'meaning', True),
+    ('target', 'speech-1', 'meaning', True),
+    ('target', 'speech-2', 'meaning', False),
+    ('source', 'speech-1', 'wording', False),
+    ('target', 'speech-1', 'wording', False),
+])
+def test_only_material_changes_to_cited_transcript_invalidate_ready_comparisons(service, edited, segment, impact, stale):
+    source = learn(service, 'script', 0)
+    target = learn(service, 'script', 3)
+    start = dict(source_id=source['id'], candidate_id=source['candidates'][0]['id'],
+                 target_source_id=target['id'])
+    validation = service.begin_validation('alice', 'script', 'generate', **start)
+    assert service.advance()
+    assert service.get_validation('alice', 'script', validation['id'])['state'] == 'ready'
+    edited_source = source if edited == 'source' else target
+    service.correct_transcript('alice', 'script', 'correction', edited_source['id'], 1,
+                               segment, '校正后的句段', impact=impact)
+    if stale:
+        failed = service.get_validation('alice', 'script', validation['id'])
+        assert failed['error'] == 'narrative_learning_transcript_changed' and failed['state'] == 'failed'
+        with pytest.raises(ServiceError, match='narrative_learning_validation_not_ready'):
+            service.review_validation('alice', 'script', 'publish-old', validation['id'], 'approve')
+        assert not service.list_skills('alice', 'script')
+        retried = service.begin_validation('alice', 'script', 'regenerate', **start)
+        assert retried['id'] != validation['id']
+        assert service.advance()
+        validation = service.get_validation('alice', 'script', retried['id'])
+        if edited == 'target':
+            assert validation['original']['text'] == '校正后的句段'
+    published = service.review_validation('alice', 'script', 'publish', validation['id'], 'approve')
+    assert published['state'] == 'published'
+
+
+@pytest.mark.parametrize('segment, impact, stale', [
+    ('speech-1', 'meaning', True),
+    ('speech-2', 'meaning', False),
+    ('speech-1', 'wording', False),
+])
+def test_target_correction_while_comparison_runs_uses_draft_citations(service, monkeypatch, segment, impact, stale):
+    source = learn(service, 'script', 0)
+    target = learn(service, 'script', 3)
+    validation = service.begin_validation('alice', 'script', 'generate', source['id'],
+                                          source['candidates'][0]['id'], target_source_id=target['id'])
+    base_validate = service.engine.validate_case
+
+    def validate(*args, **kwargs):
+        draft = base_validate(*args, **kwargs)
+        draft['original']['paragraph_ids'] = ['speech-1']
+        assert service.get_validation('alice', 'script', validation['id'])['state'] == 'running'
+        service.correct_transcript('alice', 'script', 'overlapping-correction', target['id'], 1,
+                                   segment, '校正后的句段', impact=impact)
+        return draft
+
+    monkeypatch.setattr(service.engine, 'validate_case', validate)
+    assert service.advance()
+    result = service.get_validation('alice', 'script', validation['id'])
+    assert (result['state'], result['error']) == (
+        ('failed', 'narrative_learning_transcript_changed') if stale else ('ready', None))
+
+
+def test_script_cases_share_an_approved_use_and_new_goals_require_separate_review(service, monkeypatch):
+    source = learn(service, 'script', 0)
+    target = learn(service, 'script', 3)
+    root_validation = service.begin_validation('alice', 'script', 'first-use', source['id'],
+                                               source['candidates'][0]['id'])
+    assert service.advance()
+    assert service.get_validation('alice', 'script', root_validation['id'])['target_source_url'] == target['source_url']
+    root = service.review_validation('alice', 'script', 'first-review', root_validation['id'], 'approve')['skill_id']
+    other = learn(service, 'script', 4)
+    candidate = other['candidates'][0]
+    link = service.link_skill_case('alice', 'script', 'same-case', root, other['id'], candidate['id'])
+    assert service.link_skill_case('alice', 'script', 'same-case', root, other['id'], candidate['id']) == link
+    assert service.link_skill_case('alice', 'script', 'again-case', root, other['id'], candidate['id']) == link
+    assert service.list_skills('alice', 'script')[0]['cases'] == [link]
+    assert (link['source_url'], link['evidence'], link['applicability']) == (
+        other['source_url'], candidate['evidence'], candidate['applicability'])
+    with pytest.raises(ServiceError):
+        service.link_skill_case('bob', 'script', 'foreign', root, other['id'], candidate['id'])
+
+    base_validate = service.engine.validate_case
+    def validate(*args, **kwargs):
+        output = base_validate(*args, **kwargs)
+        output['goal'] = args[3]['goal']
+        return output
+
+    monkeypatch.setattr(service.engine, 'validate_case', validate)
+    expansion = service.begin_validation('alice', 'script', 'new-use', other['id'], candidate['id'],
+                                         group_skill_id=root, new_use_goal='制造悬念')
+    assert service.advance()
+    ready = service.get_validation('alice', 'script', expansion['id'])
+    assert ready['state'] == 'ready' and ready['goal'] == '制造悬念'
+    assert ready['group_skill_id'] == root and not service.search_skills('alice', 'script', '制造悬念')
+    result = service.review_validation('alice', 'script', 'new-review', expansion['id'], 'approve')
+    new_skill, = service.search_skills('alice', 'script', '制造悬念')
+    assert new_skill['id'] == result['skill_id'] and new_skill['group_skill_id'] == root
+    entries = {row['id']: row for row in service.list_skills('alice', 'script')}
+    assert entries[root]['related_uses'] == [dict(id=new_skill['id'], goal='制造悬念', status='active')]
+    assert entries[root]['goal'] == '科普开场的观众判断'
+
+
+def test_script_waits_for_matching_topic_and_approval_survives_restart(service):
+    first = learn(service, 'script', 0)
+    candidate, = first['candidates']
+    assert first['chapters'][0]['candidate_ids'] == [candidate['id']]
+    assert first['source_url'] == URLS[0]
+    assert 'candidates' not in service.list_sources('alice', 'script')[0]
+    start = dict(source_id=first['id'], candidate_id=candidate['id'])
+    check = service.begin_validation('alice', 'script', 'validate', **start)
+    assert check['state'] == 'waiting'
+    assert service.advance()
+    assert not service.advance()
+    assert service.engine.selections == []
+    learn(service, 'script', 1)
+    assert service.advance()
+    assert service.engine.selections == []
+    learn(service, 'script', 2)
+    assert service.advance()
+    assert service.engine.selections == [['候鸟']]
+    assert not service.advance()
+
+    matched = learn(service, 'script', 3)
+    assert service.advance()
+    result = service.get_validation('alice', 'script', check['id'])
+    assert result['target_source_id'] == matched['id'] and result['state'] == 'ready'
+    assert result['original']['text'] == '珊瑚' and result['revision']['text'] == '先猜猜。珊瑚'
+    assert result['evaluation'] is None and result['feedback'] == []
+    assert service.search_skills('alice', 'script', '科普开场') == []
+    assert service.begin_validation('alice', 'script', 'validate-again', **start)['id'] == check['id']
+    passed = service.review_validation('alice', 'script', 'review', check['id'], 'approve', reason='适合科普开场')
+    assert passed['state'] == 'published'
+
+    reopened = NarrativeLearningService(service.path)
+    assert reopened.review_validation('alice', 'script', 'review', check['id'], 'approve',
+                                      reason='适合科普开场')['skill_id'] == passed['skill_id']
+    skill, = reopened.search_skills('alice', 'script', '想要改进科普开场')
+    assert skill['skill_scope'] == 'video-script-writing'
+    assert skill['source_url'] == URLS[0]
+    assert skill['sha256'] == digest({key: value for key, value in skill.items() if key != 'sha256'})
+    assert reopened.search_skills('alice', 'script', '不相关戏剧人物') == []
+    assert reopened.list_skills('alice', 'storyboard') == []
+    assert reopened.list_skills('bob', 'script') == []
+
+
+def test_storyboard_uses_another_learned_script_and_keeps_approval_separate(service):
+    first = learn(service, 'storyboard', 0)
+    target = learn(service, 'script', 3)
+    assert first['shots'][0]['description'] == '全景'
+    proof = dict(source_id=first['id'], candidate_id=first['candidates'][0]['id'])
+    check = service.begin_validation('alice', 'storyboard', 'first', **proof)
+    assert service.advance()
+    check = service.get_validation('alice', 'storyboard', check['id'])
+    assert check['target_source_id'] == target['id']
+    assert check['original']['shots'][0]['description'] == '细节'
+    assert check['revision']['shots'][0]['description'] == '全景'
+    service.review_validation('alice', 'storyboard', 'reject', check['id'], 'reject')
+    assert service.list_skills('alice', 'storyboard') == []
+    check2 = service.begin_validation('alice', 'storyboard', 'second', **proof)
+    assert check2['id'] != check['id']
+    assert service.advance()
+    service.review_validation('alice', 'storyboard', 'approve', check2['id'], 'approve')
+    skill, = service.list_skills('alice', 'storyboard')
+    assert skill['skill_scope'] == 'video-storyboard-editing'
+    assert service.list_skills('alice', 'script') == []
+
+
+def test_duplicate_submission_active_claim_and_approval_are_atomic(service):
+    with ThreadPoolExecutor(4) as pool:
+        ids = set(pool.map(lambda i: service.submit_source('alice', 'script', f'retry-{i}', URLS[0])['id'], range(12)))
+    assert len(ids) == 1
+    assert service.advance()
+    first = service.get_source('alice', 'script', ids.pop())
+    learn(service, 'script', 3)
+    start = dict(source_id=first['id'], candidate_id=first['candidates'][0]['id'])
+    with ThreadPoolExecutor(4) as pool:
+        ids = set(pool.map(lambda i: service.begin_validation('alice', 'script', f'val-{i}', **start)['id'], range(12)))
+    assert len(ids) == 1
+    validation_id = ids.pop()
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(lambda _: service.advance(), range(4))).count(True) == 1
+    assert service.engine.comparisons == [('script', '珊瑚')]
+    with ThreadPoolExecutor(4) as pool:
+        published = list(pool.map(lambda _: service.review_validation('alice', 'script', 'decision', validation_id,
+                                                                      'approve')['skill_id'], range(12)))
+    assert len(set(published)) == len(service.list_skills('alice', 'script')) == 1
+    with pytest.raises(ServiceError, match='request_conflict'):
+        service.review_validation('alice', 'script', 'decision', validation_id, 'reject')
+
+
+def test_expired_claim_cannot_promote_stale_worker_result(tmp_path):
+    class SlowEngine(Engine):
+        started = Event()
+        release = Event()
+
+        def analyze(self, *args, **kwargs):
+            self.started.set()
+            assert self.release.wait(10)
+            return super().analyze(*args, **kwargs)
+
+    now = [100]
+    engine = SlowEngine()
+    service = NarrativeLearningService(tmp_path / 'timed.sqlite3', engine, clock=lambda: now[0])
+    row = service.submit_source('alice', 'script', 'request', URLS[0])
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(service.advance)
+        assert engine.started.wait(5)
+        now[0] += TASK_SECONDS + 1
+        assert not service.advance()
+        engine.release.set()
+        assert task.result(timeout=5)
+    expired = service.get_source('alice', 'script', row['id'])
+    assert expired['state'] == 'failed' and expired['error'] == 'narrative_learning_timed_out'
+    assert 'candidates' not in expired
+    assert service.submit_source('alice', 'script', 'request', URLS[0])['id'] == row['id']
+    assert service.submit_source('alice', 'script', 'retry-expired', URLS[0])['id'] != row['id']
+
+
+def test_http_filters_identity_and_refuses_client_created_publication(service):
+    app = FastAPI()
+
+    def identity(owner: str = Header(alias='Test-Owner')):
+        return owner
+
+    @app.exception_handler(ServiceError)
+    def error_handler(_request, exc):
+        return JSONResponse({'error': exc.code}, status_code=exc.status)
+
+    register_narrative_learning_routes(app, learning=service, identity=identity, mutation=identity)
+    client = TestClient(app, headers={'Test-Owner': 'alice'})
+    prefix = '/api/v1/learning-libraries/script'
+    bad_url = client.post(prefix + '/sources', json={'request_id': 'src', 'url': 'https://example.com/movie.mp4'})
+    assert bad_url.status_code == 422
+    created = client.post(prefix + '/sources', json={'request_id': 'src', 'url': URLS[0]})
+    assert created.status_code == 202
+    assert service.advance()
+    first = created.json()['id']
+    read = client.get(prefix + '/sources/' + first)
+    assert read.status_code == 200
+    assert client.get(prefix.replace('/api/v1/', '/api/') + '/sources/' + first).json() == read.json()
+    assert client.get(prefix + '/sources/' + first, headers={'Test-Owner': 'bob'}).status_code == 404
+    candidate, = read.json()['candidates']
+    validation = client.post(prefix + '/validations', json={'request_id': 'val', 'source_id': first,
+                                                            'candidate_id': candidate['id']})
+    route = f"{prefix}/validations/{validation.json()['id']}/review"
+    assert client.post(route, json={'request_id': 'r', 'decision': 'approve', 'skill': {'fake': True}}).status_code == 422
+    assert client.post(route, json={'request_id': 'r', 'decision': 'approve'}).status_code == 409
+    assert client.get(prefix + '/skills').json() == {'skills': []}
+
+
+def test_transcript_meaning_change_pauses_only_linked_retrieval_and_can_be_restored(service):
+    first = learn(service, 'script', 0)
+    learn(service, 'script', 3)
+    check = service.begin_validation('alice', 'script', 'validate', first['id'], first['candidates'][0]['id'])
+    assert service.advance()
+    service.review_validation('alice', 'script', 'review', check['id'], 'approve')
+    before, = service.search_skills('alice', 'script', '科普开场')
+    source_id, skill_id = first['id'], before['id']
+    assert first['transcript']['revision'] == 1
+    typo = service.correct_transcript('alice', 'script', 'typo', source_id, 1, 'speech-1', '山脉。', impact='wording')
+    assert typo['affected_skill_ids'] == [] and typo['transcript']['revision'] == 2
+    unlinked = service.correct_transcript('alice', 'script', 'unlinked', source_id, 2, 'speech-2', '第二段补充事实')
+    assert unlinked['affected_skill_ids'] == [] and service.search_skills('alice', 'script', '科普开场') == [before]
+    changed = service.correct_transcript('alice', 'script', 'change', source_id, 3, 'speech-1', '开头已公布答案')
+    assert changed['affected_skill_ids'] == [skill_id]
+    assert changed['transcript']['revision'] == 4
+    assert not service.search_skills('alice', 'script', '科普开场')
+    paused, = service.list_skills('alice', 'script')
+    assert paused['status'] == 'paused' and paused['pause']['previous_text'] == '山脉。'
+    assert service.get_transcript('alice', 'script', source_id, revision=1)['segments'][0]['text'] == '山脉'
+    assert service.correct_transcript('alice', 'script', 'change', source_id, 3, 'speech-1', '开头已公布答案') == changed
+    with pytest.raises(ServiceError, match='revision_changed'):
+        service.review_skill_evidence('alice', 'script', 'wrong', skill_id, 'restore', 2)
+    still_paused = service.review_skill_evidence('alice', 'script', 'pause', skill_id, 'keep_paused', 4)
+    assert still_paused['status'] == 'paused'
+    restored = service.review_skill_evidence('alice', 'script', 'restore', skill_id, 'restore', 4, reason='依据已复核')
+    assert restored['status'] == 'active'
+    after, = service.search_skills('alice', 'script', '科普开场')
+    assert after['previous_sha256'] == before['sha256']
+    assert after['sha256'] == digest({key: value for key, value in after.items() if key != 'sha256'})
+
+
+def test_calibrated_comment_disagreement_is_independent_from_publication(service):
+    class CalibratedEngine(Engine):
+        review_calibrated = True
+
+        def validate_case(self, *args, **kwargs):
+            result = super().validate_case(*args, **kwargs)
+            result['review'] = dict(summary='审阅', score=83,
+                                    items=[dict(location='speech-1', comment='提前揭晓', kind='tradeoff')])
+            return result
+
+    service.engine = CalibratedEngine()
+    first = learn(service, 'script', 0)
+    learn(service, 'script', 3)
+    check = service.begin_validation('alice', 'script', 'validate', first['id'], first['candidates'][0]['id'])
+    assert service.advance()
+    ready = service.get_validation('alice', 'script', check['id'])
+    review = ready['evaluation']
+    assert 'score' not in review and len(review['items']) == 1
+    item, = review['items']
+    response = service.record_feedback('alice', 'script', 'feedback', check['id'], item['id'], reason='此处只是线索')
+    assert service.record_feedback('alice', 'script', 'feedback', check['id'], item['id'], reason='此处只是线索') == response
+    assert service.get_validation('alice', 'script', check['id'])['state'] == 'ready'
+    assert not service.list_skills('alice', 'script')
+    service.review_validation('alice', 'script', 'approve', check['id'], 'approve')
+    assert service.get_validation('alice', 'script', check['id'])['feedback'] == [response]

@@ -16,6 +16,7 @@ COPY video_workbench/requirements.txt /app/requirements.txt
 ARG PYPI_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" -r /app/requirements.txt \
     && python -m pip check \
+    && python -c "from sherpa_onnx import OfflineRecognizer; assert callable(OfflineRecognizer.from_zipformer_ctc)" \
     && groupadd --gid 10001 workbench \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin workbench \
     && mkdir /data \

@@ -34,8 +34,11 @@ def planning_method_task(document):
 def validate_joint_plan_input(document):
     fields = {'schema_version', 'project', 'scenes', 'brief', 'instruction',
               'preserve_script', 'method_delivery', 'allowed_engines'}
-    optional = {'skill_catalog', 'require_communication_objectives'}
+    optional = {'skill_catalog', 'require_communication_objectives', 'narrative_wikiskills'}
     _require(type(document) is dict and fields <= set(document) <= fields | optional)
+    if 'narrative_wikiskills' in document:
+        from ..narrative_skill_contract import validate_narrative_skills
+        validate_narrative_skills(document['narrative_wikiskills'], ('script', 'storyboard'))
     _require('require_communication_objectives' not in document
              or document['require_communication_objectives'] is True)
     _require(document['schema_version'] == 'video-joint-plan-input.v2')

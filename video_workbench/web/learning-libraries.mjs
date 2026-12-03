@@ -1,0 +1,868 @@
+import {createIntentKeys} from './model.mjs';
+
+const libraries = {
+  script: {path: '/dev/scripts/', title: '剧本学习库', intro: '沿原片梳理整片叙事，从章节中选择写法，在异题材稿件上验证。'},
+  storyboard: {path: '/dev/storyboards/', title: '分镜编排与剪辑库', intro: '回看原片的镜头顺序和切点，用两版可播放的分镜草稿验证所学技法。'},
+};
+const tabs = {sources: '学习记录', validations: '验证记录', skills: '已发布 WikiSkill'};
+const states = {
+  queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成',
+  waiting: '等待合适的验证稿', ready: '待人工验收', published: '已发布',
+  rejected: '未通过验收', approved: '已通过验收', active: '可供正式写作引用', paused: '暂停引用 · 待复核',
+};
+const stages = {
+  source: '解析原片', resolving: '解析原片', transcript: '转写', transcribing: '转写',
+  analyze: '整理学习结果', analyzing: '整理学习结果', analysis: '整理学习结果', learning: '学习原片',
+  select: '选验证稿', selecting: '选验证稿', selection: '选验证稿', matching: '选验证稿',
+  drafting: '生成对照', validating: '生成对照', validation: '生成对照',
+  rewriting: '生成改稿', reviewing: '文字评审', rendering: '准备草稿',
+};
+const rows = value => Array.isArray(value) ? value : [];
+const label = object => object?.title || object?.name || object?.topic || object?.url || '未命名记录';
+const segmentText = section => section?.description || section?.summary || section?.text || '';
+const isActive = row => ['queued', 'running', 'waiting'].includes(row?.state);
+
+export function timestampLink(value, seconds) {
+  try {
+    const url = new URL(value);
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      if (url.hostname === 'www.bilibili.com' || url.hostname === 'bilibili.com') {
+        url.searchParams.set('t', String(Math.floor(seconds)));
+      } else {
+        url.hash = 't=' + seconds;
+      }
+    }
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+export function timeLabel(seconds) {
+  const value = Math.max(0, Math.floor(seconds));
+  return [Math.floor(value / 60), value % 60].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+function mediaUrl(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    return url.origin === window.location.origin ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function shotSequence(shots) {
+  return rows(shots).flatMap(shot => {
+    const start = shot.start_seconds;
+    const end = shot.end_seconds;
+    return Number.isFinite(start) && Number.isFinite(end) && end > start
+      ? [{...shot, duration: end - start}] : [];
+  });
+}
+
+class ApiError extends Error {
+  constructor(status, result) {
+    const detail = result?.detail;
+    const code = detail?.code || (typeof result?.error === 'string' ? result.error : result?.error?.code);
+    const summary = detail?.message || result?.message || result?.error?.message;
+    super(summary || (
+      status === 401 || status === 403 ? '请重新登录工作台。'
+        : status === 404 ? '这条记录暂不可用。'
+          : status === 409 ? '记录状态已变化，请刷新后核对。'
+            : status === 422 ? '请检查链接和填写的内容。'
+              : '服务暂时未能完成请求。'
+    ));
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function mount(doc) {
+  const entry = Object.entries(libraries).find(([, item]) => window.location.pathname.startsWith(item.path));
+  if (!entry) return;
+  const [library, config] = entry;
+  const root = '/api/v1/learning-libraries/' + library;
+  const get = id => doc.getElementById(id);
+  const detail = get('learning-detail');
+  const form = get('learning-add-source');
+  const urlInput = get('learning-url');
+  const app = get('learning-app');
+  const current = {view: 'sources', id: null, detail: null, list: [], csrf: null, busy: false};
+  const intents = createIntentKeys();
+  const disposers = new Set();
+  let revision = 0;
+  let refreshTimer;
+  let retry;
+
+  function element(tag, text, className) {
+    const node = doc.createElement(tag);
+    if (text) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function button(text, action, style = 'secondary') {
+    const node = element('button', text, 'button ' + style);
+    node.type = 'button';
+    node.addEventListener('click', action);
+    return node;
+  }
+
+  function updateAvailability(available) {
+    form.querySelector('button').disabled = !available || !current.csrf;
+    urlInput.disabled = !available;
+    get('learning-availability').hidden = available;
+  }
+
+  async function request(path, body) {
+    const headers = {Accept: 'application/json'};
+    if (body) {
+      if (!current.csrf) throw new ApiError(401, {});
+      const requestId = intents.get('POST', path, body);
+      Object.assign(headers, {'Content-Type': 'application/json', 'X-CSRF-Token': current.csrf, 'Idempotency-Key': requestId});
+      const response = await fetch(path, {method: 'POST', credentials: 'same-origin', headers,
+        body: JSON.stringify({...body, request_id: requestId})});
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) throw new ApiError(response.status, value);
+      intents.complete('POST', path, body);
+      return value;
+    }
+    const response = await fetch(path, {credentials: 'same-origin', headers, cache: 'no-store'});
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new ApiError(response.status, result);
+    return result;
+  }
+
+  function notification(message, error, action) {
+    get('learning-status').hidden = Boolean(error || !message);
+    if (!error) get('learning-status').textContent = message || '';
+    get('learning-error').hidden = !error;
+    get('learning-error-text').textContent = error?.message || '';
+    get('learning-login').hidden = ![401, 403].includes(error?.status);
+    get('learning-retry').hidden = !action;
+    retry = action;
+  }
+
+  function renderList() {
+    const list = get('learning-list');
+    const items = current.list.map(item => {
+      const node = button('', () => choose(current.view, item.id));
+      node.className = '';
+      node.setAttribute('aria-pressed', String(item.id === current.id));
+      node.append(element('strong', label(item) === '未命名记录' && current.view === 'validations'
+        ? item.candidate_title || '写法验证' : label(item)));
+      const status = item.state || item.status;
+      if (status) node.append(element('small', states[status] || '状态待核对'));
+      return node;
+    });
+    list.replaceChildren(...(items.length ? items : [
+      element('p', current.view === 'sources' ? '提交一个视频链接后，学习进度会显示在这里。'
+        : current.view === 'validations' ? '选择一条候选技法后，验证会显示在这里。' : '通过逐条验收并发布的技法会显示在这里。', 'learning-muted'),
+    ]));
+  }
+
+  function clearDetail() {
+    for (const dispose of disposers) dispose();
+    disposers.clear();
+    detail.replaceChildren();
+  }
+
+  function panelHeading(title, row) {
+    const heading = element('header', null, 'learning-view-heading');
+    heading.append(element('h2', title));
+    if (row.state) {
+      const stage = stages[row.stage];
+      heading.append(element('span', [states[row.state] || '状态待核对',
+        stage && isActive(row) ? stage : ''].filter(Boolean).join(' · '), 'learning-meta'));
+    }
+    detail.append(heading);
+  }
+
+  function originalLink(url, seconds, caption) {
+    const target = timestampLink(url, seconds);
+    if (!target) return null;
+    const anchor = element('a', caption, 'learning-content-link');
+    anchor.href = target;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    return anchor;
+  }
+
+  function evidenceList(evidence, fallbackUrl) {
+    const list = element('ul', null, 'learning-ordered');
+    for (const item of rows(evidence)) {
+      const row = element('li');
+      if (Number.isFinite(item.start_seconds)) {
+        const text = timeLabel(item.start_seconds) + (Number.isFinite(item.end_seconds) ? ' – ' + timeLabel(item.end_seconds) : '');
+        const link = originalLink(item.source_url || item.url || fallbackUrl, item.start_seconds, text);
+        row.append(link || element('span', text), doc.createTextNode(' '));
+      }
+      row.append(element('span', segmentText(item)));
+      list.append(row);
+    }
+    return list;
+  }
+
+  function tutorialLinks(item, url) {
+    const links = element('div', null, 'learning-candidate-links');
+    for (const [caption, samples] of [['讲解', item.explanation_ranges], ['示范画面', item.demonstration_ranges]]) {
+      for (const sample of rows(samples)) {
+        const time = sample.evidence_time ?? sample.start_seconds;
+        const anchor = originalLink(url, time, caption + ' ' + timeLabel(time));
+        if (anchor) links.append(anchor);
+      }
+    }
+    if (item.demonstration_status === 'none_indicated') links.append(element('small', '转写未指向演示'));
+    if (item.demonstration_status === 'unverified') links.append(element('small', '示范待核对'));
+    return links;
+  }
+
+  function candidateAction(source, candidate, title = false) {
+    const action = library === 'script' ? '验证写法' : '验证技法';
+    return button(title ? action + ' · ' + candidate.title : action, () => mutate(
+      () => request(root + '/validations', {source_id: source.id, candidate_id: candidate.id}),
+      result => choose('validations', result.id),
+    ));
+  }
+
+  function connectCandidate(source, candidate) {
+    const panel = element('details', null, 'learning-explanation');
+    panel.append(element('summary', '关联已收录写法'));
+    panel.addEventListener('toggle', async () => {
+      if (!panel.open || panel.children.length > 1) return;
+      const loading = element('p', '正在读取已收录写法…', 'learning-muted');
+      panel.append(loading);
+      try {
+        const response = await request(root + '/skills');
+        const choices = rows(response.skills).filter(skill => skill.source_id !== source.id && skill.status !== 'paused');
+        if (!choices.length) {
+          loading.textContent = '已有收录的其他写法后，可以将本案例关联到相同用途。';
+          return;
+        }
+        const label = element('label', '选择同一写法的已获批用途');
+        const select = element('select');
+        for (const skill of choices) {
+          const option = element('option', skill.title + ' · ' + skill.goal);
+          option.value = skill.id;
+          select.append(option);
+        }
+        label.append(select);
+        const goalLabel = element('label', '建议的新表达目标');
+        const goal = element('input');
+        goal.maxLength = 1200;
+        goalLabel.append(goal);
+        const propose = button('验证新增用途', () => {
+          const newUseGoal = goal.value.trim();
+          if (!newUseGoal) { goal.focus(); return; }
+          mutate(() => request(root + '/validations', {
+            source_id: source.id, candidate_id: candidate.id, group_skill_id: select.value, new_use_goal: newUseGoal,
+          }), result => choose('validations', result.id));
+        });
+        const attach = button('添加为相同用途的案例', () => mutate(
+          () => request(root + '/skills/' + encodeURIComponent(select.value) + '/cases', {
+            source_id: source.id, candidate_id: candidate.id,
+          }),
+          () => choose('skills', select.value),
+        ));
+        panel.append(label, attach, goalLabel, propose);
+        loading.remove();
+      } catch {
+        loading.textContent = '暂时无法读取已收录写法。';
+      }
+    });
+    return panel;
+  }
+
+  function renderSource(source) {
+    panelHeading(label(source), source);
+    const sourceUrl = source.source_url || source.url;
+    const link = originalLink(sourceUrl, null, '查看原片');
+    if (link) detail.append(link);
+    if (source.error) detail.append(element('p', source.error.message || source.error.code || source.error));
+    const candidates = rows(source.candidates);
+    const structure = rows(source.chapters ?? source.sections);
+    if (source.state !== 'completed' && !structure.length && !candidates.length) {
+      if (isActive(source)) detail.append(element('p', '学习完成后可查看原片时间点和候选。', 'learning-muted'));
+      return;
+    }
+    if (structure.length) {
+      const section = element('section');
+      section.append(element('h3', library === 'script' ? '整片叙事结构' : '片段编排'));
+      const list = element('ol', null, 'learning-ordered');
+      for (const [index, chapter] of structure.entries()) {
+        const item = element('li', null, 'learning-card');
+        item.append(element('h3', chapter.title || (library === 'script' ? '章节 ' : '镜头 ') + (index + 1)));
+        const timestamp = Number.isFinite(chapter.start_seconds)
+          && originalLink(sourceUrl, chapter.start_seconds, '回看 ' + timeLabel(chapter.start_seconds));
+        if (timestamp) item.append(timestamp);
+        if (segmentText(chapter)) item.append(element('p', segmentText(chapter)));
+        const tutorial = tutorialLinks(chapter, sourceUrl);
+        if (tutorial.hasChildNodes()) item.append(tutorial);
+        const related = candidates.filter(candidate => rows(chapter.candidate_ids).includes(candidate.id));
+        if (related.length) {
+          const links = element('div', null, 'learning-candidate-links');
+          for (const candidate of related) links.append(candidateAction(source, candidate, true));
+          item.append(links);
+        }
+        list.append(item);
+      }
+      section.append(list);
+      detail.append(section);
+    }
+    if (library === 'storyboard' && rows(source.shots).length) {
+      const cuts = element('details', null, 'learning-explanation');
+      cuts.append(element('summary', '镜头顺序与切点'), evidenceList(source.shots, sourceUrl));
+      detail.append(cuts);
+    }
+    const section = element('section');
+    section.append(element('h3', '候选' + (library === 'script' ? '写法' : '技法')));
+    const list = element('ul', null, 'learning-candidate-list');
+    for (const candidate of candidates) {
+      const item = element('li', null, 'learning-card');
+      item.id = 'learning-candidate-' + candidate.id;
+      item.append(element('h3', label(candidate)));
+      if (candidate.technique) item.append(element('p', candidate.technique));
+      if (candidate.applicability) item.append(element('p', candidate.applicability, 'learning-muted'));
+      if (candidate.limitations) item.append(element('p', candidate.limitations, 'learning-muted'));
+      if (rows(candidate.evidence).length) item.append(evidenceList(candidate.evidence, sourceUrl));
+      const tutorial = tutorialLinks(candidate, sourceUrl);
+      if (tutorial.hasChildNodes()) item.append(tutorial);
+      item.append(candidateAction(source, candidate));
+      if (library === 'script') item.append(connectCandidate(source, candidate));
+      list.append(item);
+    }
+    section.append(candidates.length ? list : element('p', '这次学习暂未形成候选。', 'learning-muted'));
+    detail.append(section);
+    if (library === 'script' && rows(source.transcript?.segments).length) detail.append(transcriptPanel(source, sourceUrl));
+  }
+
+  function transcriptPanel(source, sourceUrl) {
+    const panel = element('details', null, 'learning-explanation');
+    panel.append(element('summary', '查看或校正转写'));
+    const form = element('form', null, 'learning-transcript-form');
+    const segmentLabel = element('label', '选择原片句段');
+    const segmentPicker = element('select');
+    const segments = rows(source.transcript.segments);
+    for (const [index, segment] of segments.entries()) {
+      const option = element('option', timeLabel(segment.start_seconds) + ' · ' + (index + 1)
+        + (segment.needs_review ? ' · 待核对' : '') + ' · ' + segment.text.slice(0, 48));
+      option.value = segment.id;
+      segmentPicker.append(option);
+    }
+    segmentLabel.append(segmentPicker);
+    const anchor = originalLink(sourceUrl, segments[0].start_seconds, '回看此句');
+    const editLabel = element('label', '修正后的原话');
+    const edit = element('textarea');
+    edit.value = segments[0].text;
+    edit.required = true;
+    edit.rows = 3;
+    editLabel.append(edit);
+    const impactLabel = element('label', '校正影响');
+    const impact = element('select');
+    for (const [value, text] of [['meaning', '叙事依据可能发生变化'], ['wording', '仅校正字词，叙事依据成立']]) {
+      const option = element('option', text);
+      option.value = value;
+      impact.append(option);
+    }
+    impactLabel.append(impact);
+    segmentPicker.addEventListener('change', () => {
+      const segment = segments.find(item => item.id === segmentPicker.value);
+      edit.value = segment.text;
+      if (anchor) anchor.href = timestampLink(sourceUrl, segment.start_seconds);
+    });
+    form.append(segmentLabel);
+    if (anchor) form.append(anchor);
+    form.append(editLabel, impactLabel);
+    const save = element('button', '保存校正', 'button primary');
+    save.type = 'submit';
+    form.append(save);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const text = edit.value.trim();
+      if (!text) return;
+      mutate(() => request(root + '/sources/' + encodeURIComponent(source.id) + '/transcript', {
+        segment_id: segmentPicker.value, text, impact: impact.value, expected_revision: source.transcript.revision,
+      }), async result => {
+        const affected = rows(result.affected_skill_ids).length;
+        notification(affected ? '转写已更新，相关写法已暂停引用并待复核。' : '转写已更新。');
+        await choose('sources', source.id);
+      });
+    });
+    panel.append(form);
+    return panel;
+  }
+
+  function animatic(parent, shots, versionLabel) {
+    const playing = element('div', null, 'learning-animatic');
+    const screen = element('div', null, 'learning-animatic-frame');
+    const caption = element('span');
+    const timing = element('span', '', 'learning-meta');
+    const track = element('progress');
+    const control = element('div', null, 'learning-controls');
+    const roster = shotSequence(shots);
+    const duration = roster.reduce((sum, shot) => sum + shot.duration, 0);
+    track.max = duration;
+    track.setAttribute('aria-label', versionLabel + '播放进度');
+    let time = 0;
+    let startedAt = null;
+    let frame = 0;
+    let index = -1;
+    function render() {
+      let end = 0;
+      const newIndex = roster.findIndex(shot => time < (end += shot.duration));
+      const found = newIndex < 0 ? roster.length - 1 : newIndex;
+      if (found !== index) {
+        index = found;
+        const currentShot = roster[found];
+        caption.textContent = segmentText(currentShot);
+        const source = currentShot.preview_image;
+        const image = typeof source === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(source)
+          ? element('img') : null;
+        if (image) {
+          image.alt = currentShot.title || '';
+          image.src = source;
+        }
+        screen.replaceChildren(...(image ? [image, caption] : [caption]));
+      }
+      timing.textContent = timeLabel(time) + ' / ' + timeLabel(duration);
+      track.value = time;
+    }
+    function pause() {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      startedAt = null;
+      play.textContent = time >= duration ? '重播' : '播放';
+    }
+    function advance(now) {
+      if (startedAt === null) startedAt = now - time * 1000;
+      time = Math.min(duration, (now - startedAt) / 1000);
+      render();
+      if (time < duration) frame = requestAnimationFrame(advance);
+      else pause();
+    }
+    const play = button('播放', () => {
+      if (frame) return pause();
+      if (time >= duration) time = 0;
+      play.textContent = '暂停';
+      frame = requestAnimationFrame(advance);
+    });
+    play.setAttribute('aria-label', '播放或暂停 ' + versionLabel);
+    control.append(play, timing);
+    playing.append(screen, track, control);
+    parent.append(playing);
+    disposers.add(pause);
+    render();
+  }
+
+  function renderVersion(comparison, record, title) {
+    const section = element('section', null, 'learning-card');
+    section.append(element('h3', title));
+    const url = mediaUrl(record?.media_url);
+    if (url) {
+      const video = element('video');
+      video.controls = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = url;
+      video.setAttribute('aria-label', title + '播放');
+      section.append(video);
+    } else if (shotSequence(record?.shots).length) {
+      animatic(section, record.shots, title);
+    } else {
+      const text = record?.text || (typeof record === 'string' ? record : '');
+      const paragraphs = rows(record?.paragraphs);
+      if (paragraphs.length) {
+        const originals = element('ol');
+        for (const paragraph of paragraphs) {
+          const item = element('li', typeof paragraph === 'string' ? paragraph : paragraph.text, 'learning-whitespace');
+          if (paragraph.id) item.id = 'learning-paragraph-' + paragraph.id;
+          originals.append(item);
+        }
+        section.append(originals);
+      } else {
+        section.append(element('p', text || '本版对照尚不可用。', 'learning-whitespace'));
+      }
+    }
+    comparison.append(section);
+  }
+
+  function renderPassages(row, revised) {
+    const matrix = element('section');
+    matrix.append(element('h3', '按叙事顺序对照'));
+    const original = rows(row.original?.passages);
+    const revision = rows(revised?.passages);
+    const length = Math.max(original.length, revision.length);
+    for (let index = 0; index < length; index += 1) {
+      const left = original[index];
+      const right = revision[index];
+      const segment = element('article', null, 'learning-card');
+      segment.append(element('h3', left?.title || right?.title || '段落 ' + (index + 1)));
+      const timestamp = left?.start_seconds ?? right?.start_seconds;
+      const link = Number.isFinite(timestamp) && originalLink(row.target_source_url, timestamp,
+        '回看验证稿 ' + timeLabel(timestamp));
+      if (link) segment.append(link);
+      const comparison = element('div', null, 'learning-comparison');
+      renderVersion(comparison, left, '原稿');
+      renderVersion(comparison, right, '改稿');
+      segment.append(comparison);
+      matrix.append(segment);
+    }
+    detail.append(matrix);
+  }
+
+  function renderObservation(container, value, heading) {
+    if (!value) return;
+    if (heading) container.append(element('h3', heading));
+    if (typeof value === 'string') container.append(element('p', value, 'learning-whitespace'));
+    else if (Array.isArray(value)) {
+      const list = element('ul');
+      for (const entry of value) {
+        const row = element('li');
+        renderObservation(row, entry);
+        if (row.hasChildNodes()) list.append(row);
+      }
+      if (list.hasChildNodes()) container.append(list);
+    } else if (typeof value === 'object') {
+      const labels = {summary: '结论', observations: '观察', benefits: '收益', tradeoffs: '代价', issues: '仍有问题',
+        original: '原稿', revision: '改稿', revised: '改稿', reason: '理由', paragraph: '段落',
+        evidence: '证据', original_excerpt: '原稿句段', revised_excerpt: '改稿句段', comments: '评语',
+        improvements: '改善', fidelity: '事实与约束', location: '对应位置'};
+      for (const key of Object.keys(value)) if (key in labels) {
+        const row = element('div');
+        row.append(element('strong', labels[key]));
+        renderObservation(row, value[key]);
+        if (row.children.length > 1) container.append(row);
+      }
+    }
+  }
+
+  function approvalForm(row) {
+    const review = element('section', null, 'learning-review');
+    review.append(element('h3', '人工验收'));
+    const note = element('label', '验收理由（选填）');
+    const reason = element('textarea');
+    reason.rows = 2;
+    reason.maxLength = 2000;
+    note.append(reason);
+    const controls = element('div', null, 'learning-controls');
+    for (const [decision, label] of [['approve', '通过并发布'], ['reject', '不通过']]) {
+      controls.append(button(label, () => mutate(
+        () => request(root + '/validations/' + encodeURIComponent(row.id) + '/review',
+          {decision, ...(reason.value.trim() ? {reason: reason.value.trim()} : {})}),
+        result => choose('validations', result.id || row.id),
+      ), decision === 'approve' ? 'primary' : 'secondary'));
+    }
+    review.append(note, controls);
+    return review;
+  }
+
+  function alternateSource(row) {
+    const panel = element('details', null, 'learning-explanation');
+    panel.append(element('summary', '更换验证稿'));
+    panel.addEventListener('toggle', async () => {
+      if (!panel.open || panel.children.length > 1) return;
+      const note = element('p', '正在读取可选稿件…', 'learning-muted');
+      panel.append(note);
+      try {
+        const response = await request('/api/v1/learning-libraries/script/sources');
+        const options = rows(response.sources).filter(item => item.state === 'completed'
+          && item.id !== row.source_id && item.id !== row.target_source_id);
+        if (!options.length) {
+          note.textContent = '学完其他剧本后，可以在这里更换验证稿。';
+          return;
+        }
+        const field = element('label', '选择已学习剧本');
+        const select = element('select');
+        for (const option of options) {
+          const item = element('option', label(option));
+          item.value = option.id;
+          select.append(item);
+        }
+        field.append(select);
+        panel.append(field, button('使用此稿验证', () => mutate(
+          () => request(root + '/validations', {
+            source_id: row.source_id, candidate_id: row.candidate_id, target_source_id: select.value,
+            ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
+          }),
+          result => choose('validations', result.id),
+        )));
+        note.remove();
+      } catch {
+        note.textContent = '暂时无法读取可选稿件。';
+      }
+    });
+    return panel;
+  }
+
+  function renderValidation(row) {
+    panelHeading(row.title || row.candidate_title || '验证对照', row);
+    if (row.goal) detail.append(element('p', row.goal, 'learning-whitespace'));
+    if (row.state === 'waiting') detail.append(element('p', '新学的异题材稿符合条件后，会自动生成一次对照。', 'learning-muted'));
+    const stale = row.error === 'narrative_learning_transcript_changed';
+    if (stale) {
+      detail.append(element('p', '原片或验证稿的转写依据有实质变化，请重新生成对照。'));
+      detail.append(button('重新生成对照', () => mutate(
+        () => request(root + '/validations', {
+          source_id: row.source_id, candidate_id: row.candidate_id,
+          ...(row.target_source_id ? {target_source_id: row.target_source_id} : {}),
+          ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
+        }),
+        result => choose('validations', result.id),
+      ), 'primary'));
+    } else if (row.error) {
+      detail.append(element('p', row.error.message || row.error.code || row.error));
+    }
+    const revised = row.revision ?? row.revised;
+    if (row.original || revised) {
+      if (library === 'script' && (rows(row.original?.passages).length || rows(revised?.passages).length)) {
+        renderPassages(row, revised);
+      } else {
+        const comparison = element('div', null, 'learning-comparison');
+        renderVersion(comparison, row.original, library === 'script' ? '原稿' : 'A');
+        renderVersion(comparison, revised, library === 'script' ? '改稿' : 'B');
+        detail.append(comparison);
+      }
+      const explanation = element('details', null, 'learning-explanation');
+      explanation.open = library === 'script';
+      explanation.append(element('summary', library === 'script' ? '选稿理由与评审' : '编排说明'));
+      if (library === 'storyboard' && revised) explanation.append(element('p', 'B 版是应用所选技法的草稿。'));
+      renderObservation(explanation, row.selection_reason, row.selection_reason ? '选稿理由' : null);
+      renderObservation(explanation, row.changes, row.changes ? '改动' : null);
+      renderObservation(explanation, row.evaluation, row.evaluation ? '评审' : null);
+      if (library === 'script' && rows(row.evaluation?.items).length) {
+        explanation.append(commentFeedback(row));
+      }
+      detail.append(explanation);
+    }
+    if (row.state === 'ready') detail.append(approvalForm(row));
+    if (library === 'script' && ['ready', 'waiting', 'rejected', 'failed'].includes(row.state)) detail.append(alternateSource(row));
+    if (row.state === 'published') detail.append(element('p', '已发布到本库的 WikiSkill。', 'learning-muted'));
+  }
+
+  function commentFeedback(row) {
+    const section = element('section');
+    section.append(element('h3', '逐条评语'));
+    const list = element('ul', null, 'learning-ordered');
+    for (const comment of row.evaluation.items) {
+      const item = element('li', null, 'learning-card');
+      if (comment.location) item.append(element('p', comment.location, 'learning-meta'));
+      item.append(element('p', comment.comment));
+      const recorded = rows(row.feedback).find(feedback => feedback.item_id === comment.id);
+      if (recorded) {
+        item.append(element('p', '已记录分歧' + (recorded.reason ? ' · ' + recorded.reason : ''), 'learning-muted'));
+      } else {
+        const form = element('details');
+        form.append(element('summary', '对这条评语标记分歧'));
+        const label = element('label', '理由（选填）');
+        const reason = element('textarea');
+        reason.rows = 2;
+        reason.maxLength = 2000;
+        label.append(reason);
+        form.append(label, button('保存分歧', () => mutate(
+          () => request(root + '/validations/' + encodeURIComponent(row.id) + '/feedback', {
+            item_id: comment.id, ...(reason.value.trim() ? {reason: reason.value.trim()} : {}),
+          }),
+          () => choose('validations', row.id),
+        )));
+        item.append(form);
+      }
+      list.append(item);
+    }
+    section.append(list);
+    return section;
+  }
+
+  function renderSkill(skill) {
+    panelHeading(label(skill), {...skill, state: skill.status});
+    if (skill.status === 'active') {
+      const download = element('a', '下载 SKILL.md', 'learning-content-link');
+      download.href = root + '/skills/' + encodeURIComponent(skill.id) + '/SKILL.md';
+      download.download = 'SKILL.md';
+      detail.append(download);
+    }
+    for (const content of [skill.technique, skill.applicability, skill.goal, skill.summary]) {
+      if (typeof content === 'string') detail.append(element('p', content, 'learning-whitespace'));
+    }
+    if (rows(skill.evidence).length) detail.append(evidenceList(skill.evidence, skill.source_url ?? skill.url));
+    if (rows(skill.cases).length) {
+      const cases = element('section');
+      cases.append(element('h3', '同一用途的原片案例'));
+      for (const item of skill.cases) {
+        const group = element('article', null, 'learning-card');
+        group.append(element('h3', item.source_title || item.title));
+        if (item.applicability) group.append(element('p', item.applicability));
+        group.append(evidenceList(item.evidence, item.source_url));
+        cases.append(group);
+      }
+      detail.append(cases);
+    }
+    if (rows(skill.related_uses).length) {
+      const related = element('section');
+      related.append(element('h3', '同一写法的其他获批用途'));
+      for (const use of skill.related_uses) related.append(button(use.goal, () => choose('skills', use.id)));
+      detail.append(related);
+    }
+    if (skill.status === 'paused' && skill.pause) {
+      const pause = skill.pause;
+      const review = element('section', null, 'learning-review');
+      review.append(element('h3', '复核原片依据'));
+      for (const [heading, text] of [['修正后的原话', pause.current_text],
+        ['原转写', pause.previous_text], ['收录理由', skill.approval?.reason || skill.selection_reason]]) {
+        if (text) review.append(element('strong', heading), element('p', text, 'learning-whitespace'));
+      }
+      const timestamp = pause.start_seconds ?? rows(skill.evidence)[0]?.start_seconds;
+      const link = originalLink(skill.source_url, timestamp, '回看片段');
+      if (link) review.append(link);
+      const note = element('label', '复核理由（选填）');
+      const reason = element('textarea');
+      reason.rows = 2;
+      reason.maxLength = 2000;
+      note.append(reason);
+      review.append(note);
+      const controls = element('div', null, 'learning-controls');
+      for (const [decision, label] of [['restore', '恢复正式引用'], ['keep_paused', '继续暂停引用']]) {
+        controls.append(button(label, () => mutate(
+          () => request(root + '/skills/' + encodeURIComponent(skill.id) + '/recheck', {
+            decision, expected_transcript_revision: pause.transcript_revision,
+            ...(reason.value.trim() ? {reason: reason.value.trim()} : {}),
+          }),
+          () => choose('skills', skill.id),
+        ), decision === 'restore' ? 'primary' : 'secondary'));
+      }
+      review.append(controls);
+      detail.append(review);
+    }
+  }
+
+  function renderDetail() {
+    clearDetail();
+    detail.setAttribute('aria-busy', 'false');
+    if (!current.detail) {
+      detail.append(element('p', '选择左侧的记录查看详情。', 'learning-muted'));
+      return;
+    }
+    const render = {sources: renderSource, validations: renderValidation, skills: renderSkill};
+    render[current.view](current.detail);
+  }
+
+  function scheduleRefresh() {
+    clearTimeout(refreshTimer);
+    if (current.list.some(isActive) || isActive(current.detail)) refreshTimer = setTimeout(() => refresh(true), 3500);
+  }
+
+  async function refresh(poll = false) {
+    clearTimeout(refreshTimer);
+    if (current.busy) return scheduleRefresh();
+    const call = ++revision;
+    const {view, id} = current;
+    try {
+      const list = await request(root + '/' + view);
+      if (call !== revision) return;
+      if (view === 'sources' && typeof list.learning_available === 'boolean') {
+        updateAvailability(list.learning_available);
+      }
+      const selection = id || (view === 'sources' ? null : rows(list[view])[0]?.id);
+      const found = rows(list[view]).find(row => row.id === selection);
+      const stable = poll && current.detail && selection === current.id && !isActive(current.detail);
+      let next = stable ? current.detail : found;
+      if (selection && view !== 'skills' && !stable) next = await request(root + '/' + view + '/' + encodeURIComponent(selection));
+      if (call !== revision) return;
+      current.list = rows(list[view]);
+      current.id = selection;
+      const same = poll && JSON.stringify(next) === JSON.stringify(current.detail);
+      current.detail = next;
+      if (!poll || !same) renderDetail();
+      renderList();
+      scheduleRefresh();
+    } catch (error) {
+      if (call !== revision) return;
+      detail.setAttribute('aria-busy', 'false');
+      notification(null, error, () => refresh());
+      if (poll && ![401, 403].includes(error.status)) scheduleRefresh();
+    }
+  }
+
+  function choose(view, id = null) {
+    current.view = view;
+    current.id = id;
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', view);
+    if (id) url.searchParams.set('id', id);
+    else url.searchParams.delete('id');
+    window.history.replaceState(null, '', url);
+    current.detail = null;
+    detail.setAttribute('aria-busy', 'true');
+    clearDetail();
+    const title = get('learning-list-title');
+    title.textContent = tabs[view];
+    for (const toggle of app.querySelectorAll('[data-view]')) toggle.setAttribute('aria-pressed', String(toggle.dataset.view === view));
+    return refresh();
+  }
+
+  async function mutate(send, done) {
+    if (current.busy) return;
+    current.busy = true;
+    revision += 1;
+    clearTimeout(refreshTimer);
+    notification();
+    try {
+      const result = await send();
+      current.busy = false;
+      await done(result);
+    } catch (error) {
+      notification(null, error, () => mutate(send, done));
+    } finally {
+      current.busy = false;
+      scheduleRefresh();
+    }
+  }
+
+  async function initialize() {
+    try {
+      const session = await request('/api/v1/session');
+      current.csrf = session.csrf_token;
+      get('learning-session').textContent = session.user_id || '已登录';
+      updateAvailability(session.narrative_learning_available !== false);
+      const params = new URLSearchParams(window.location.search);
+      const view = params.get('view');
+      const id = params.get('id');
+      if (view && Object.hasOwn(tabs, view)) {
+        await choose(view, /^[a-f0-9]{32}$/.test(id || '') ? id : null);
+      } else {
+        await refresh();
+      }
+    } catch (error) {
+      get('learning-session').textContent = '连接失败';
+      detail.setAttribute('aria-busy', 'false');
+      notification(null, error, initialize);
+    }
+  }
+
+  doc.title = config.title + ' · 帧序';
+  get('learning-title').textContent = config.title;
+  get('learning-intro').textContent = config.intro;
+  doc.querySelector('.learning-navigation a[href="' + config.path + '"]')?.setAttribute('aria-current', 'page');
+  for (const toggle of app.querySelectorAll('[data-view]')) toggle.addEventListener('click', () => choose(toggle.dataset.view));
+  get('learning-refresh').addEventListener('click', () => { notification(); refresh(); });
+  get('learning-retry').addEventListener('click', () => retry?.());
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const url = urlInput.value.trim();
+    if (!timestampLink(url, null)) return notification(null, new Error('请填写有效的视频播放页链接。'));
+    mutate(() => request(root + '/sources', {url}), async result => {
+      urlInput.value = '';
+      notification('学习请求已提交。');
+      await choose('sources', result.id);
+    });
+  });
+  window.addEventListener('pagehide', () => {
+    clearTimeout(refreshTimer);
+    for (const dispose of disposers) dispose();
+  });
+  initialize();
+}
+
+if (typeof document !== 'undefined') mount(document);

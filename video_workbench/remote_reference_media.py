@@ -519,7 +519,7 @@ class RemoteReferenceMedia:
         _require(type(document) is dict, 'remote_reference_source_metadata_invalid', 502)
         return document
 
-    def _bilibili(self, source_url, budget):
+    def _bilibili(self, source_url, budget, *, include_tracks=False):
         parsed = urlsplit(source_url)
         identity = _BILI_PATH.fullmatch(parsed.path)['identity']
         query = {'bvid': identity} if identity.startswith('BV') else {'aid': identity[2:]}
@@ -591,7 +591,10 @@ class RemoteReferenceMedia:
         descriptor['quality']['unsupported_format_count'] = len(raw_formats) - len(formats)
         if descriptor['quality']['unsupported_format_count']:
             descriptor['quality']['limitation'] += ' Some source formats use unsupported transports; only HTTPS/443 media is admitted.'
-        return descriptor, media_url, {'Referer': canonical}, data.get('desc')
+        channels = {'Referer': canonical}
+        if include_tracks:
+            return descriptor, media_url, channels, cid, dash.get('audio', [])
+        return descriptor, media_url, channels, data.get('desc')
 
     @staticmethod
     def _descriptor(source_url, *, provider, source_id, title, duration, selected, available, has_audio):

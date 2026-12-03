@@ -60,7 +60,12 @@ def _strings(value, low, high, maximum, *, prose=False):
 
 
 def validate_explanation_input(document):
-    _fields(document, {'schema_version', 'project', 'brief', 'scenes', 'instruction'})
+    fields = {'schema_version', 'project', 'brief', 'scenes', 'instruction'}
+    if type(document) is dict and 'narrative_wikiskills' in document:
+        from ..narrative_skill_contract import validate_narrative_skills
+        validate_narrative_skills(document['narrative_wikiskills'], ('script',))
+        fields.add('narrative_wikiskills')
+    _fields(document, fields)
     _require(document['schema_version'] == 'video-explanation-input.v1')
     project, brief = document['project'], document['brief']
     _fields(project, {'title', 'script', 'style', 'voice'})

@@ -657,7 +657,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                skill_gateway=None, skill_adapter=None, skill_production=True, film_creation=None,
                resource_planning_gateway=None, resource_producer_catalog=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
-               rendering_foundation_enabled=None, evaluation_skills=None):
+               rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -701,7 +701,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if settings:
             owned_client = AgentClient(settings.base_url, settings.token)
             gateway = VideoAgentGateway(owned_client, settings.revision)
-    store = Store(db_path or os.environ.get('VIDEO_WORKBENCH_DB', '.runtime/video-workbench/workbench.db'))
+    store = Store(db_path or os.environ.get('VIDEO_WORKBENCH_DB', '.runtime/video-workbench/workbench.db'),
+                  narrative_publisher=os.environ.get('VIDEO_NARRATIVE_PUBLISHER_OWNER')
+                  or os.environ.get('VIDEO_METHOD_LAB_PUBLISHER_OWNER'))
+    if narrative_learning is None:
+        from .narrative_runtime import build_narrative_library
+        narrative_learning = build_narrative_library(store.path)
+    store.narrative_library = narrative_learning
     if speech_client is None:
         speech_settings = SpeechSettings.from_env()
         if speech_settings:
@@ -956,6 +962,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @asynccontextmanager
     async def lifespan(app):
         if background:
+            narrative_learning.start()
             workflow.start()
             explanation_workflow.start()
             joint_plan_workflow.start()
@@ -972,6 +979,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 production_workspace.start()
             refinement_workflow.start()
         yield
+        narrative_learning.close()
         if shot_previews is not None:
             shot_previews.stop()
         refinement_workflow.stop()
@@ -1012,6 +1020,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     app = FastAPI(title='动态视频工作台', lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.store, app.state.workflow = store, workflow
+    app.state.narrative_learning = narrative_learning
     app.state.audio_workflow, app.state.production = audio_workflow, production
     app.state.explanation_store, app.state.explanation_workflow = explanation_store, explanation_workflow
     app.state.joint_plan_store, app.state.joint_plan_workflow = joint_plan_store, joint_plan_workflow
@@ -1042,6 +1051,24 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if value is None or not re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', value):
             raise ServiceError('idempotency_key_required', 422)
         return value
+
+    # These URLs are developer workspaces under the same authenticated site as the animation lab.
+    developers = {s.strip() for s in os.environ.get('VIDEO_NARRATIVE_DEVELOPERS',
+                  os.environ.get('VIDEO_LEARNING_OWNER', '')).split(',') if s.strip()}
+
+    def library_identity(owner=Depends(identity)):
+        if not local_mode and owner not in developers:
+            raise ServiceError('learning_library_developer_required', 403)
+        return owner
+
+    def library_mutation(owner=Depends(mutation), developer=Depends(library_identity)):
+        return owner
+
+    from .learning_library_pages import register_learning_library_pages
+    from .narrative_learning_http import register_narrative_learning_routes
+    register_learning_library_pages(app, library_identity)
+    register_narrative_learning_routes(app, learning=narrative_learning,
+                                       identity=library_identity, mutation=library_mutation)
 
     @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
     def shot_preview_video(request: Request, run_id: str, preview_id: str, owner=Depends(identity)):
@@ -1146,9 +1173,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             return JSONResponse({'status': 'not_ready'}, status_code=503)
         return {'status': 'ready'}
 
+    @app.get('/api/v1/session', include_in_schema=False)
     @app.get('/api/session')
     def session(request: Request, response: Response, authenticated=Depends(principal)):
         return dict(user_id=authenticated.subject, csrf_token=issue_csrf(request, response, local_mode=local_mode),
+                    narrative_learning_available=narrative_learning.engine is not None,
                     agent_configured=gateway is not None,
                     speech_configured=speech_client is not None,
                     speech_model=speech_client.settings.model if speech_client else None,

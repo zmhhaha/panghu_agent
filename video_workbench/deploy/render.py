@@ -139,6 +139,11 @@ class Settings:
     motion_runtime_config_map: str = 'video-motion-runtime'
     process_enabled: bool = False
     process_profile_revision: str = '1'
+    narrative_enabled: bool = False
+    narrative_model: str | None = None
+    narrative_token_secret: str = 'video-narrative-llm-token'
+    narrative_asr_claim: str = 'video-narrative-asr'
+    narrative_source_dns: str = 'alidns'
 
 
 def render(settings: Settings) -> dict:
@@ -289,6 +294,52 @@ def render(settings: Settings) -> dict:
         ],
     })
     items = [obj('v1', 'Namespace', namespace, target_namespace=None), pvc, deployment, service, policy]
+    if type(settings.narrative_enabled) is not bool:
+        raise ValueError('Narrative feature switch must be a boolean')
+    if settings.narrative_enabled:
+        model = settings.narrative_model
+        if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9_./:@-]{1,200}', model):
+            raise ValueError('An explicit narrative model alias is required')
+        if settings.narrative_source_dns not in {'system', 'alidns', 'cloudflare', 'google'}:
+            raise ValueError('Invalid narrative source DNS provider')
+        narrative_secret = _dns_name(settings.narrative_token_secret, 'narrative caller Secret')
+        narrative_claim = _dns_name(settings.narrative_asr_claim, 'narrative ASR claim')
+        template = deployment['spec']['template']
+        template['metadata']['labels']['llm-client'] = 'true'
+        container = template['spec']['containers'][0]
+        container['env'].extend([
+            {'name': 'VIDEO_NARRATIVE_LEARNING_ENABLED', 'value': '1'},
+            {'name': 'VIDEO_NARRATIVE_SOURCE_DNS', 'value': settings.narrative_source_dns},
+            {'name': 'NARRATIVE_ASR_MODEL_DIR', 'value': '/opt/video-narrative-asr'},
+            {'name': 'LLM_BASE_URL', 'value': 'http://llm-service.llm.svc.cluster.local'},
+            {'name': 'LLM_MODEL', 'value': model},
+            {'name': 'LLM_SERVICE_TOKEN_FILE', 'value': '/run/secrets/video-narrative-llm/token'},
+        ])
+        container['resources']['requests'].update(cpu='250m', memory='256Mi')
+        container['resources']['limits'].update(cpu='2', memory='1536Mi')
+        container['volumeMounts'].extend([
+            {'name': 'narrative-asr', 'mountPath': '/opt/video-narrative-asr', 'readOnly': True},
+            {'name': 'narrative-llm-token', 'mountPath': '/run/secrets/video-narrative-llm', 'readOnly': True},
+        ])
+        template['spec']['volumes'].extend([
+            {'name': 'narrative-asr', 'persistentVolumeClaim': {'claimName': narrative_claim, 'readOnly': True}},
+            {'name': 'narrative-llm-token', 'secret': {'secretName': narrative_secret, 'defaultMode': 0o440,
+                'items': [{'key': 'LLM_SERVICE_TOKEN', 'path': 'token'}]}},
+        ])
+        public_ipv4 = {'cidr': '0.0.0.0/0', 'except': [
+            '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+            '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
+            '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4',
+        ]}
+        items.append(obj('networking.k8s.io/v1', 'NetworkPolicy', NAME + '-narrative-egress', {
+            'podSelector': {'matchLabels': SELECTOR | {'llm-client': 'true'}},
+            'policyTypes': ['Egress'],
+            'egress': [
+                {'to': [peer('llm', {'app': 'llm-service'})], 'ports': [{'protocol': 'TCP', 'port': 8000}]},
+                {'to': [{'ipBlock': public_ipv4}, {'ipBlock': {'cidr': '2000::/3', 'except': ['2001:db8::/32']}}],
+                 'ports': [{'protocol': 'TCP', 'port': 443}]},
+            ],
+        }))
     if any(type(value) is not bool for value in
            (settings.speech_enabled, settings.render_enabled, settings.speech_voice_discovery)):
         raise ValueError('Media feature switches must be booleans')
@@ -440,6 +491,11 @@ def main(argv=None):
     parser.add_argument('--motion-runtime-config-map', default='video-motion-runtime')
     parser.add_argument('--process-enabled', action='store_true')
     parser.add_argument('--process-profile-revision', default='1')
+    parser.add_argument('--narrative-enabled', action='store_true')
+    parser.add_argument('--narrative-model', help='Explicit llm-service alias with Responses text and image support')
+    parser.add_argument('--narrative-token-secret', default='video-narrative-llm-token')
+    parser.add_argument('--narrative-asr-claim', default='video-narrative-asr')
+    parser.add_argument('--narrative-source-dns', choices=('system', 'alidns', 'cloudflare', 'google'), default='alidns')
     parser.add_argument('--output', type=Path, help='Write JSON (also valid Kubernetes YAML); default: stdout')
     args = parser.parse_args(argv)
     try:

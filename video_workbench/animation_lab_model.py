@@ -82,7 +82,8 @@ class VisualModel:
                 else:
                     raise ModelError('visual_model_content_invalid')
             inputs.append(dict(role=row['role'], content=converted))
-        payload = dict(model=self.model, input=inputs, store=False, max_output_tokens=6000)
+        output_limit = 2048 if self.model.endswith('-guarded') else 6000
+        payload = dict(model=self.model, input=inputs, store=False, max_output_tokens=output_limit)
         systems = [row['content'] for row in messages if row['role'] == 'system']
         system_sha256 = (hashlib.sha256(systems[0].encode('utf-8')).hexdigest()
             if len(systems) == 1 and type(systems[0]) is str else None)

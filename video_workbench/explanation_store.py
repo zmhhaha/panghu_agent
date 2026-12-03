@@ -222,6 +222,7 @@ class ExplanationStore:
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'explanation_candidate_limit', 409)
             document = dict(schema_version='video-explanation-input.v1', **self._content(project),
                             brief=request['brief'], instruction=request.get('instruction', ''))
+            self.store.add_narrative_references(document, owner, ('script',))
             document = validate_explanation_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='explanation-plan',

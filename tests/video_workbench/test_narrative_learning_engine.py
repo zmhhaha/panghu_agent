@@ -1,0 +1,237 @@
+import base64
+from copy import deepcopy
+import hashlib
+import json
+
+import pytest
+
+from agent_service.contracts import ServiceError
+from video_workbench.narrative_learning_engine import NarrativeLearningEngine
+from video_workbench.narrative_learning_media import BilibiliNarrativeSource
+
+
+PUBLIC_URL = 'https://www.bilibili.com/video/BV1XnW26mEaq/?p=1'
+
+
+class Responses:
+    def __init__(self, payloads):
+        self.payloads = iter(payloads)
+        self.messages = []
+
+    def review(self, messages):
+        self.messages.append(messages)
+        return json.dumps(next(self.payloads)), {}
+
+
+class Source:
+    def __init__(self, result):
+        self.result = result
+
+    def acquire(self, domain, url, *, deadline_at=None):
+        assert url == PUBLIC_URL
+        return deepcopy(self.result)
+
+
+def _speech():
+    return [
+        dict(id='speech-1', start_seconds=0, end_seconds=1, text='先提出问题'),
+        dict(id='speech-2', start_seconds=1, end_seconds=2, text='再解释一个条件'),
+    ]
+
+
+def _source():
+    return dict(url=PUBLIC_URL, title='科普口播', duration_seconds=2)
+
+
+def _sha(image):
+    return hashlib.sha256(base64.b64decode(image)).hexdigest()
+
+
+def _storyboard():
+    return [
+        dict(id='shot-1', start_seconds=0, end_seconds=1, evidence_time=0, frame_sha256=_sha('/9j/'),
+             preview_image='data:image/jpeg;base64,/9j/'),
+        dict(id='shot-2', start_seconds=1, end_seconds=2, evidence_time=1, frame_sha256=_sha('/9j/AA=='),
+             preview_image='data:image/jpeg;base64,/9j/AA=='),
+    ]
+
+
+def _analysis(prefix):
+    return dict(topic='日食成因', summary='先抛出问题', sections=[
+        dict(title='引入', summary='提问', first_id=prefix + '-1', last_id=prefix + '-1'),
+        dict(title='解释', summary='给答案', first_id=prefix + '-2', last_id=prefix + '-2'),
+    ], candidates=[dict(title='从问题起笔', technique='让观众预测，再解释原因', applicability='有可推理线索的科普',
+                         evidence_ids=[prefix + '-1', prefix + '-2'])])
+
+
+def test_script_evidence_is_derived_from_source_and_matches_chapters():
+    source = Source(dict(source=_source(), transcript=_speech(), shots=[], transcript_kind='platform_captions'))
+    engine = NarrativeLearningEngine(source, Responses([_analysis('speech')]))
+    study = engine.analyze('owner', 'script', PUBLIC_URL)
+    evidence = study['candidates'][0]['evidence'][1]
+    assert evidence == dict(start_seconds=1, end_seconds=2, label='再解释一个条件', evidence_id='speech-2')
+    assert study['sections'][1]['candidate_ids'] == ['candidate-1']
+    assert study['coverage']['transcript_kind'] == 'platform_captions'
+
+
+def test_storyboard_grounding_sends_both_actual_frames():
+    source = Source(dict(source=_source(), transcript=[], shots=_storyboard()))
+    messages = Responses([dict(shots=[dict(id='shot-1', description='月亮'),
+                                     dict(id='shot-2', description='地球')]), _analysis('shot')])
+    engine = NarrativeLearningEngine(source, messages)
+    study = engine.analyze('owner', 'storyboard', PUBLIC_URL)
+    actual = [part['image_url']['url'] for part in messages.messages[0][1]['content'] if part['type'] == 'image_url']
+    assert actual == [row['preview_image'] for row in _storyboard()]
+    assert study['candidates'][0]['evidence'][-1]['start_seconds'] == 1
+
+
+def test_reject_model_hallucinated_evidence():
+    answer = _analysis('speech')
+    answer['candidates'][0]['evidence_ids'] = ['speech-3']
+    source = Source(dict(source=_source(), transcript=_speech(), shots=[]))
+    engine = NarrativeLearningEngine(source, Responses([answer]))
+    with pytest.raises(ServiceError, match='narrative_model_evidence_invalid'):
+        engine.analyze('owner', 'script', PUBLIC_URL)
+
+
+def test_build_storyboard_ab_from_learned_script():
+    source = dict(source=_source(), topic='日食', shots=[], transcript=_speech())
+    target = dict(source={'url': 'another', 'title': '潮汐'}, topic='潮汐', shots=[], transcript=_speech())
+    candidate = dict(title='从问题起笔')
+    model = Responses([
+        dict(goal='明确解释', selection_reason='新科普选题', first_id='speech-1', last_id='speech-2'),
+        dict(suitable=True, factor='order', goal='哪版更容易先看到浅色区域？', selection_reason='画面各有不同明暗',
+             evidence_ids=['baseline-1', 'baseline-2'], shots=[
+                 dict(id='baseline-1', description='深色背景'), dict(id='baseline-2', description='浅色背景')]),
+        dict(factor='order', shots=[dict(source_shot_id='baseline-2'), dict(source_shot_id='baseline-1')],
+             changes=[dict(location='baseline-1', summary='改变揭示时点')]),
+    ])
+    class Stills:
+        def illustrate_storyboard(self, source, shots, *, deadline_at):
+            for shot, observed in zip(shots, _storyboard(), strict=True):
+                shot.update(preview_image=observed['preview_image'], frame_sha256=observed['frame_sha256'])
+
+    result = NarrativeLearningEngine(Stills(), model).validate_case('owner', 'storyboard', source, candidate, target)
+    assert result['original']['evidence_scope'] == 'drafted_from_target_transcript'
+    assert result['original']['shots'][1]['end_seconds'] == 2
+    assert result['revised']['shots'][0]['source_shot_id'] == 'baseline-2'
+    assert result['revised']['shots'][0]['preview_image'] == result['original']['shots'][1]['preview_image']
+    assert result['goal'] == '哪版更容易先看到浅色区域？'
+    assert result['selection_reason'] == '画面各有不同明暗'
+    assert result['original']['shots'][0]['description'] == '深色背景'
+    assert result['review'] is None
+    assert len(model.messages) == 3
+
+
+def test_script_validation_displays_actual_excerpt_and_authored_revision():
+    target = dict(source={'url': 'another', 'title': '潮汐'}, topic='潮汐', shots=[], transcript=_speech())
+    model = Responses([
+        dict(goal='明确解释', selection_reason='异题材', first_id='speech-1', last_id='speech-2'),
+        dict(paragraphs=['把问题交给观众。', '再给出条件。'],
+             changes=[dict(location='speech-1', summary='把问题放在第一句')]),
+        dict(summary='对照', items=[dict(location='speech-2', kind='fidelity', comment='关键条件保留')]),
+    ])
+    result = NarrativeLearningEngine(None, model, review_calibrated=True).validate_case(
+        'owner', 'script', dict(topic='日食'), dict(title='从问题起笔'), target)
+    assert result['original']['text'] == '先提出问题\n\n再解释一个条件'
+    assert result['revised']['text'] == '把问题交给观众。\n\n再给出条件。'
+    assert result['review']['items'][0]['location'] == 'speech-2'
+
+
+def test_script_can_validate_distant_setup_and_payoff_as_one_use():
+    speech = [dict(id=f'line-{i}', start_seconds=i, end_seconds=i+1, text=f'原文 {i}') for i in range(80)]
+    target = dict(source={'title':'潮汐'}, topic='潮汐', transcript=speech)
+    model = Responses([
+        dict(goal='整片铺垫', selection_reason='开场与结尾有照应', passages=[
+            dict(first_id='line-0', last_id='line-1'), dict(first_id='line-78', last_id='line-79')]),
+        dict(passages=[dict(first_id='line-0', text='先看水位刻度。'), dict(first_id='line-78', text='回到开头的刻度。')],
+             changes=[dict(location='line-78', summary='结尾回扣水位变化')]),
+    ])
+    result = NarrativeLearningEngine(None, model).validate_case(
+        'owner', 'script', dict(topic='日食'), dict(title='伏笔', goal='前后呼应'), target)
+    assert result['goal'] == '前后呼应'
+    assert [p['start_seconds'] for p in result['original']['passages']] == [0, 78]
+    assert [p['end_seconds'] for p in result['revised']['passages']] == [2, 80]
+    assert '原文 45' not in result['original']['text']
+
+
+def test_caption_rows_use_original_cue_times_and_protect_track_origin():
+    class Bilibili:
+        max_fetch_bytes = 1024 * 1024
+
+        def _bilibili(self, url, budget, *, include_tracks):
+            assert include_tracks
+            return dict(source_url=url, source_id='bilibili:BV1XnW26mEaq:p1', title='标题',
+                        duration_seconds=2, source_snapshot_sha256='a' * 64), 'video', {}, 1, []
+
+        def _json(self, url, budget):
+            if 'api.bilibili.com' in url:
+                return dict(data=dict(subtitle=dict(subtitles=[
+                    dict(lan='zh-CN', subtitle_url='https://invalid.test/ignore'),
+                    dict(lan='ai-zh', subtitle_url='//i0.hdslb.com/metadata.caption'),
+                ])))
+            assert url == 'https://i0.hdslb.com/metadata.caption'
+            return dict(body=[{'from': .2, 'to': 1.3, 'content': '实际字幕'}])
+
+    result = BilibiliNarrativeSource(Bilibili()).acquire('script', PUBLIC_URL)
+    assert result['source']['request_url'] == PUBLIC_URL
+    assert result['transcript_kind'] == 'platform_auto_captions'
+    assert result['transcript'][0]['start_seconds'] == .2
+    assert result['transcript'][0]['text'] == '实际字幕'
+
+
+def test_tutorial_distinguishes_explanation_demonstration_and_uncertainty():
+    answer = _analysis('speech')
+    answer['tutorial'] = True
+    answer['sections'][0].update(explanation_ids=['speech-1'], demonstration_request_ids=['speech-1'])
+    answer['sections'][1].update(explanation_ids=['speech-2'], demonstration_request_ids=[])
+
+    class Tutorial(Source):
+        def observe_tutorial(self, source, cues, *, deadline_at=None):
+            assert [row['id'] for row in cues] == ['speech-1']
+            return [dict(id='frame-1', speech_ids=['speech-1'], frame_sha256='c' * 64,
+                         evidence_time=.45, preview_image='data:image/jpeg;base64,/9j/')]
+
+    engine = NarrativeLearningEngine(Tutorial(dict(source=_source(), transcript=_speech(), shots=[])),
+        Responses([answer, dict(demonstrations=[
+            dict(frame_id='frame-1', speech_id='speech-1', description='操作结果出现在屏幕中')])]))
+    study = engine.analyze('owner', 'script', PUBLIC_URL)
+    first, second = study['sections']
+    assert first['explanation_ranges'] == [dict(start_seconds=0, end_seconds=1, evidence_id='speech-1')]
+    assert first['demonstration_status'] == 'sampled_evidence'
+    assert first['demonstration_ranges'][0]['evidence_time'] == .45
+    assert second['demonstration_status'] == 'none_indicated'
+    assert study['coverage']['supplemental_vision_frames'] == 1
+
+
+
+def test_storyboard_declines_if_the_actual_images_do_not_show_the_technique():
+    target = dict(source={'url': 'another', 'title': '潮汐'}, topic='潮汐', shots=_storyboard(), transcript=[])
+    model = Responses([
+        dict(goal='显示新标注和数据', selection_reason='计划增加标注', first_id='shot-1', last_id='shot-2'),
+        dict(suitable=False, reason='两张图都没有规模数字'),
+    ])
+    engine = NarrativeLearningEngine(None, model)
+    with pytest.raises(ServiceError, match='narrative_validation_technique_not_visible') as error:
+        engine.validate_case('owner', 'storyboard', dict(topic='日食'), dict(title='展示规模数字'), target)
+    assert error.value.selection_reason == '两张图都没有规模数字'
+    assert len(model.messages) == 2
+    assert sum(part['type'] == 'image_url' for part in model.messages[-1][1]['content']) == 2
+
+
+def test_storyboard_rejects_altered_image_before_visual_model_call():
+    shots = _storyboard()
+    shots[1]['frame_sha256'] = shots[0]['frame_sha256']
+    model = Responses([])
+    with pytest.raises(ServiceError, match='narrative_validation_frame_unverified'):
+        NarrativeLearningEngine(None, model)._ground_storyboard({}, shots, None)
+    assert not model.messages
+
+
+
+def test_storyboard_samples_two_independent_moments_inside_one_asr_cue():
+    transcript = [dict(id='speech-1', start_seconds=20, end_seconds=36, text='一段解说')]
+    baseline = NarrativeLearningEngine._storyboard_from_script(transcript)
+    assert [item['evidence_time'] for item in baseline] == [24, 32]
+    assert [item['end_seconds'] for item in baseline] == [8, 16]
+    assert [item['evidence_ids'] for item in baseline] == [['speech-1'], ['speech-1']]

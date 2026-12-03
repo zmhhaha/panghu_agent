@@ -24,7 +24,9 @@ def uid():
 
 
 class Store(ProjectLifecycleMixin, AudioStoreMixin):
-    def __init__(self, path):
+    def __init__(self, path, *, narrative_library=None, narrative_publisher=None):
+        self.narrative_library = narrative_library
+        self.narrative_publisher = narrative_publisher
         self.path = str(Path(path).resolve())
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -42,6 +44,10 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
             ''')
             self._init_audio_schema(db)
             self._init_project_lifecycle_schema(db)
+
+    def add_narrative_references(self, document, owner, domains):
+        from .narrative_production import attach_narrative_skills
+        attach_narrative_skills(document, self.narrative_library, self.narrative_publisher or owner, domains)
 
     @contextmanager
     def transaction(self):
@@ -201,6 +207,7 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
                     document['style'] = ('当前制作模式：随旁白逐步展开的动态图解，1280×720、24fps；关键点融入画面，'
                         '不附加字幕。分镜画面说明应描述对象、关系和展开顺序，不要求静态SVG、1080p或底部字幕区域。\n'
                         + project['style'])[:4000]
+                self.add_narrative_references(document, owner, ('storyboard',))
             else:
                 scene = self._scene(project, scene_id)
                 base_id = request.get('base_version_id')

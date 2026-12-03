@@ -34,6 +34,8 @@ python -m video_workbench.deploy.render \
 
 工作台 Service 为 `ClusterIP`，端口 `8089`。上例对应的登录代理 upstream 为 `http://video-workbench.video-workbench.svc.cluster.local:8089`，代理需要保留原 Host、移除客户端提交的 `X-Forwarded-User` 并写入已验证的稳定用户标识。必须先确认这个代理的实际命名空间和 Pod 标签，再生成网络策略。
 
+剧本和分镜学习库的模型、ASR 资产及网络配置见[学习库部署说明](narrative-learning.md)。
+
 ## 凭据和网络
 
 浏览器继续经 OAuth2 Proxy 登录。工作台以稳定 subject 查找原有项目，浏览器写操作要求 HTTPS 同源 Origin、会话接口返回的 CSRF 令牌以及配套的安全 Cookie。机器调用向公网工作台的 `/api/` 接口发送 `Authorization: Bearer <token>`。工作台按凭据对应的 `service:<name>` 身份读写该机器账号拥有的项目。

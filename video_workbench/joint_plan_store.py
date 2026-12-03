@@ -358,6 +358,8 @@ class JointPlanStore:
                             brief=request['brief'], instruction=instruction,
                             preserve_script=request.get('preserve_script', False), method_delivery=None,
                             allowed_engines=engines, require_communication_objectives=True)
+            if use_wikiskill:
+                self.store.add_narrative_references(document, owner, ('script', 'storyboard'))
             document = validate_joint_plan_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
@@ -694,6 +696,8 @@ class JointPlanStore:
                     input_binding_sha256=op['input_binding_sha256'], result=result)
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
+                if 'narrative_wikiskills' in op['document']:
+                    version['offered_narrative_wikiskills'] = op['document']['narrative_wikiskills']
                 if delivered is not None:
                     version['skill_tool_evidence'] = delivered['evidence']
                 admission = self._rendering_admission(version, op.get('rendering_capabilities'))

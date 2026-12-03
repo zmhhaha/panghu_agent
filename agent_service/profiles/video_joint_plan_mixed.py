@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from .base import ProfileLimits
+from ..narrative_skill_contract import GUIDANCE as NARRATIVE_GUIDANCE
 from .video import _read, decode_video_json
 from .video_joint_plan_mixed_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, OBJECTIVE_PROMPT, validate_joint_plan_input, validate_joint_plan_result,
@@ -152,7 +153,7 @@ class VideoJointPlanMixedProfile:
             'and timeline effects in visual_description, expression or visual_steps. A technique name '
             'is not a feature enum or a new spatial mode. This schema guidance does not grant any '
             'runtime capability or prove visible quality.'
-            + '\n' + OBJECTIVE_PROMPT)
+            + '\n' + OBJECTIVE_PROMPT + '\n' + NARRATIVE_GUIDANCE)
 
     def collect_output(self, workspace, envelope, proof):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id

@@ -25,6 +25,33 @@ def resource(document, kind, namespace='video-workbench'):
                 and item['metadata'].get('namespace') == namespace)
 
 
+def test_narrative_deployment_projects_asr_and_model_with_scoped_egress(settings):
+    document = render(replace(settings, narrative_enabled=True, narrative_model='custom-guarded'))
+    template = resource(document, 'Deployment')['spec']['template']
+    assert template['metadata']['labels']['llm-client'] == 'true'
+    container, = template['spec']['containers']
+    env = {row['name']: row['value'] for row in container['env']}
+    assert env['VIDEO_NARRATIVE_LEARNING_ENABLED'] == '1'
+    assert env['VIDEO_NARRATIVE_SOURCE_DNS'] == 'alidns'
+    assert env['LLM_BASE_URL'] == 'http://llm-service.llm.svc.cluster.local'
+    assert env['LLM_SERVICE_TOKEN_FILE'] == '/run/secrets/video-narrative-llm/token'
+    volumes = {row['name']: row for row in template['spec']['volumes']}
+    assert volumes['narrative-asr']['persistentVolumeClaim'] == {'claimName': 'video-narrative-asr', 'readOnly': True}
+    assert volumes['narrative-llm-token']['secret']['items'] == [{'key': 'LLM_SERVICE_TOKEN', 'path': 'token'}]
+    egress, = [row['spec'] for row in document['items'] if row['metadata']['name'] == 'video-workbench-narrative-egress']
+    assert egress['policyTypes'] == ['Egress']
+    assert egress['podSelector']['matchLabels'] == {'app.kubernetes.io/name': 'video-workbench', 'llm-client': 'true'}
+    model, media = egress['egress']
+    assert model['to'] == [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'llm'}},
+                           'podSelector': {'matchLabels': {'app': 'llm-service'}}}]
+    assert model['ports'] == [{'protocol': 'TCP', 'port': 8000}]
+    assert media['ports'] == [{'protocol': 'TCP', 'port': 443}]
+    assert '198.18.0.0/15' in media['to'][0]['ipBlock']['except']
+    assert all(row['metadata']['name'] != 'video-workbench-narrative-egress' for row in render(settings)['items'])
+    with pytest.raises(ValueError, match='model alias'):
+        render(replace(settings, narrative_enabled=True))
+
+
 def test_explanation_deployment_is_explicit_and_shares_existing_agent_boundary(settings):
     original = resource(render(settings), 'Deployment')['spec']['template']['spec']
     changed = resource(render(replace(settings, explanation_enabled=True,

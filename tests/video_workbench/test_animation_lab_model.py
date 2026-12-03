@@ -24,13 +24,21 @@ def response_document(**overrides):
     return dict(value, **overrides)
 
 
-def invoke(handler, *, messages=MESSAGES):
-    model = VisualModel('https://llm.invalid/v1', TOKEN, 'llm-trusted',
+def invoke(handler, *, messages=MESSAGES, alias='llm-trusted'):
+    model = VisualModel('https://llm.invalid/v1', TOKEN, alias,
         transport=httpx.MockTransport(handler))
     try:
         return model.review(messages)
     finally:
         model.close()
+
+
+def test_guarded_visual_caller_fits_gateway_output_budget():
+    def handler(request):
+        assert json.loads(request.content)['max_output_tokens'] <= 2048
+        return httpx.Response(200, json=response_document())
+
+    invoke(handler, alias='custom-guarded')
 
 
 def test_responses_preserves_real_image_payload_and_selected_receipt_only():
