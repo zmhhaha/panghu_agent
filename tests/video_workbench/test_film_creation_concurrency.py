@@ -3,8 +3,10 @@
 These tests prove scheduling and durable cancellation/restart behavior. They do
 not render browser frames, execute an Agent, or establish visual admission.
 """
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
+import sqlite3
 import threading
 
 from agent_service.contracts import ServiceError
@@ -74,6 +76,39 @@ class BlockingRenderer:
 
 def queue_render(env, modules, key):
     return env.workflow.start_render(OWNER, env.project['id'], render_request(env, modules), key)
+
+
+def test_render_worker_resumes_after_sqlite_begin_immediate_is_busy(env, monkeypatch):
+    renderer = BlockingRenderer(env.creation)
+    env.workflow.renderer = renderer
+    render = queue_render(env, completed_modules(env), 'render-lock-contention')
+    database = env.creation.store.path
+    busy_seen = threading.Event()
+    active_operations = env.creation.active_operations
+
+    def active_operations_with_contention():
+        if threading.current_thread().name == 'video-film-render-reconcile' and not busy_seen.is_set():
+            with closing(sqlite3.connect(database, timeout=0)) as contender:
+                try:
+                    contender.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as error:
+                    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    busy_seen.set()
+                    raise
+        return active_operations()
+
+    monkeypatch.setattr(env.creation, 'active_operations', active_operations_with_contention)
+    try:
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            env.workflow.start()
+            assert busy_seen.wait(5)
+            writer.rollback()
+        assert renderer.wait_for_calls(1, timeout=6), 'The render worker exited after a transient write lock'
+        assert renderer.calls[0][1]['operation_id'] == render['id']
+    finally:
+        env.workflow.stop()
+        renderer.release_all()
 
 
 def test_blocked_render_does_not_starve_another_module_cancellation(env):

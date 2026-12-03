@@ -7,6 +7,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -294,7 +295,13 @@ class FilmCreationWorkflow:
 
     def _run(self, kind):
         while not self.stopping.is_set():
-            self._tick_kind(kind)
+            try:
+                self._tick_kind(kind)
+            except sqlite3.OperationalError as error:
+                primary_code = getattr(error, 'sqlite_errorcode', 0) & 0xFF
+                if primary_code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                LOG.warning('Film %s reconciliation will retry after SQLite contention: %s', kind, error)
             self.stopping.wait(2)
 
     def tick(self):
