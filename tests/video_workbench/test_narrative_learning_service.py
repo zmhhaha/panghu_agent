@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import sqlite3
 from threading import Event
 
 from fastapi import FastAPI, Header
@@ -61,6 +62,113 @@ def learn(service, domain, index, *, owner='alice'):
     row = service.submit_source(owner, domain, f'learn-{index}', URLS[index])
     assert service.advance()
     return service.get_source(owner, domain, row['id'])
+
+
+@pytest.mark.parametrize('domain', ['script', 'storyboard'])
+def test_automatic_completion_publishes_timed_evidence_without_comparison(tmp_path, domain):
+    path = tmp_path / 'automatic.db'
+    engine = Engine()
+    service = NarrativeLearningService(path, engine, publication_mode='automatic')
+    source = learn(service, domain, 0)
+    candidate, = source['candidates']
+    skill, = service.search_skills('alice', domain, '适合科普开场')
+    assert skill['id'] == candidate['published_skill_id']
+    assert skill['publication_mode'] == 'automatic'
+    assert skill['evidence'] == candidate['evidence']
+    assert len(skill['source_study_sha256']) == 64
+    assert not {'validation_id', 'comparison_sha256', 'approval', 'target_source_id'} & skill.keys()
+    assert service.list_validations('alice', domain) == []
+    assert service.list_skills('bob', domain) == []
+    assert engine.selections == engine.comparisons == []
+    reopened = NarrativeLearningService(path, publication_mode='automatic')
+    assert reopened.search_skills('alice', domain, '适合科普开场') == [skill]
+
+
+def test_automatic_wikiskill_backfill_preserves_reviewed_links_and_skips_rejected_and_old_evidence(tmp_path):
+    path = tmp_path / 'legacy.db'
+    legacy = NarrativeLearningService(path, Engine())
+    approved_source = learn(legacy, 'script', 0)
+    rejected_source = learn(legacy, 'script', 2)
+    target = learn(legacy, 'script', 3)
+    stale_source = learn(legacy, 'script', 4)
+    for key, source, decision in [('approved', approved_source, 'approve'), ('rejected', rejected_source, 'reject')]:
+        comparison = legacy.begin_validation('alice', 'script', key, source['id'],
+                                             source['candidates'][0]['id'], target_source_id=target['id'])
+        assert legacy.advance()
+        result = legacy.review_validation('alice', 'script', key, comparison['id'], decision)
+        if decision == 'approve':
+            reviewed_id = result['skill_id']
+    legacy.link_skill_case('alice', 'script', 'existing-case', reviewed_id,
+                           target['id'], target['candidates'][0]['id'])
+    legacy.correct_transcript('alice', 'script', 'existing-correction', stale_source['id'], 1,
+                              'speech-1', '变更过的证据', impact='meaning')
+    legacy.correct_transcript('alice', 'script', 'review-pause', approved_source['id'], 1,
+                              'speech-1', '待审阅的更改', impact='meaning')
+    # Simulate the deployed schema before validation_id was made nullable.
+    db = sqlite3.connect(path)
+    try:
+        db.executescript('''
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE old_skills (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
+                validation_id TEXT NOT NULL UNIQUE REFERENCES narrative_validations(id),
+                created_at REAL NOT NULL, document TEXT NOT NULL
+            );
+            INSERT INTO old_skills SELECT * FROM narrative_skills;
+            DROP TABLE narrative_skills;
+            ALTER TABLE old_skills RENAME TO narrative_skills;
+        ''')
+    finally:
+        db.close()
+
+    service = NarrativeLearningService(path, publication_mode='automatic')
+    skills = {skill['source_id']: skill for skill in service.list_skills('alice', 'script')}
+    assert set(skills) == {approved_source['id'], target['id']}
+    assert skills[target['id']]['publication_mode'] == 'automatic'
+    reviewed = skills[approved_source['id']]
+    assert reviewed['id'] == reviewed_id and reviewed['publication_mode'] == 'reviewed'
+    assert reviewed['status'] == 'paused'
+    assert reviewed['cases'][0]['source_id'] == target['id']
+    with service._db() as db:
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+def test_storyboard_reanalysis_supersedes_automatic_production_results_but_keeps_markdown(tmp_path):
+    engine = Engine()
+    service = NarrativeLearningService(tmp_path / 'storyboard.db', engine, publication_mode='automatic')
+    previous = learn(service, 'storyboard', 0)
+    previous_id = previous['candidates'][0]['published_skill_id']
+    queued = service.submit_source('alice', 'storyboard', 'redo-storyboard', URLS[0], reanalyze=True)
+    assert [skill['id'] for skill in service.search_skills('alice', 'storyboard', '科普开场')] == [previous_id]
+    assert service.advance()
+    current = service.get_source('alice', 'storyboard', queued['id'])
+    current_id = current['candidates'][0]['published_skill_id']
+    assert current_id != previous_id
+    assert [skill['id'] for skill in service.search_skills('alice', 'storyboard', '科普开场')] == [current_id]
+    assert '先预测再揭晓' in service.published_markdown('alice', 'storyboard', previous_id)
+
+
+def test_automatic_wikiskill_optional_review_can_pause_and_later_approve_same_skill(tmp_path):
+    service = NarrativeLearningService(tmp_path / 'review.db', Engine(), publication_mode='automatic')
+    source = learn(service, 'script', 0)
+    target = learn(service, 'script', 3)
+    candidate, = source['candidates']
+    skill_id = candidate['published_skill_id']
+    args = source['id'], candidate['id']
+    validation = service.begin_validation('alice', 'script', 'first', *args, target_source_id=target['id'])
+    assert service.advance()
+    assert service.get_validation('alice', 'script', validation['id'])['published_skill_id'] == skill_id
+    service.review_validation('alice', 'script', 'reject', validation['id'], 'reject', reason='原文遗漏条件')
+    skill = next(item for item in service.list_skills('alice', 'script') if item['id'] == skill_id)
+    assert skill['status'] == 'paused' and skill['pause']['validation_id'] == validation['id']
+    assert all(item['id'] != skill_id for item in service.search_skills('alice', 'script', '科普开场'))
+
+    validation = service.begin_validation('alice', 'script', 'second', *args, target_source_id=target['id'])
+    assert service.advance()
+    result = service.review_validation('alice', 'script', 'approve', validation['id'], 'approve')
+    assert result['skill_id'] == skill_id
+    skill = next(item for item in service.list_skills('alice', 'script') if item['id'] == skill_id)
+    assert skill['status'] == 'active' and skill['publication_mode'] == 'reviewed'
 
 
 def test_storyboard_reanalysis_keeps_original_links_and_promotes_only_success(tmp_path, monkeypatch):

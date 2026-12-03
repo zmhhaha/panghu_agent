@@ -11,13 +11,15 @@ from video_workbench.narrative_learning_service import NarrativeLearningService
 
 
 @pytest.mark.parametrize('mode', ['structured', 'style'])
-def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize('publication_mode', ['automatic', 'reviewed'])
+def test_published_sibling_libraries_feed_the_formal_project_by_revision(
+        tmp_path, monkeypatch, mode, publication_mode):
     editor, producer = 'example/publisher', 'example/producer'
     monkeypatch.setenv('SERVICE_AUTH_ISSUER', 'https://issuer.test')
     monkeypatch.setenv('VIDEO_NARRATIVE_DEVELOPERS', editor)
     monkeypatch.setenv('VIDEO_NARRATIVE_PUBLISHER_OWNER', editor)
     monkeypatch.setenv('VIDEO_NARRATIVE_AGENT_INPUT_MODE', mode)
-    library = NarrativeLearningService(tmp_path / 'learning.db', Engine())
+    library = NarrativeLearningService(tmp_path / 'learning.db', Engine(), publication_mode=publication_mode)
     app = create_app(db_path=tmp_path / 'workbench.db', narrative_learning=library, background=False,
                      joint_plan_enabled=True, joint_plan_gateway=Gateway(), trusted_hosts={'testserver'})
     routes = {domain: '/api/learning-libraries/' + domain for domain in ('script', 'storyboard')}
@@ -41,7 +43,9 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
             assert f'已登录 · {editor}' in page.text
             assert '<meta name="learning-available" content="true">' in page.text
             token = re.search(r'<meta name="learning-csrf-token" content="([\w-]+)">', page.text).group(1)
-            assert client.get(routes[domain] + '/sources').json()['sources'] == []
+            listing = client.get(routes[domain] + '/sources').json()
+            assert listing['sources'] == []
+            assert listing['publication_mode'] == publication_mode
             client.headers['X-CSRF-Token'] = token
         assert client.get('/assets/animation-method-gallery.css').content == GALLERY_CSS.read_bytes()
         body = dict(request_id='source', url=URLS[0])
@@ -49,25 +53,40 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
         assert client.post(routes['script'] + '/sources', json=body).status_code == 403
         client.headers['X-CSRF-Token'] = token
         detail = {}
-        for domain, index in [('script', 3), ('script', 0), ('storyboard', 0)]:
+        sources = [('script', 0), ('storyboard', 0)]
+        if publication_mode == 'reviewed':
+            sources.insert(0, ('script', 3))
+        for domain, index in sources:
             path = routes[domain] + '/sources'
             added = client.post(path, json=dict(request_id=f'source-{index}', url=URLS[index]))
             assert added.status_code == 202 and library.advance()
             detail[domain] = client.get(path + '/' + added.json()['id']).json()
-        validation, published, files = {}, {}, {}
+        published, files = {}, {}
         for domain, row in detail.items():
-            path = routes[domain] + '/validations'
-            result = client.post(path, json=dict(request_id='validate', source_id=row['id'],
-                                                 candidate_id=row['candidates'][0]['id']))
-            assert result.status_code == 202 and library.advance()
-            validation[domain] = f"{path}/{result.json()['id']}"
-            assert client.get(validation[domain]).json()['state'] == 'ready'
-            assert client.get(routes[domain] + '/skills').json()['skills'] == []
-            published[domain] = client.post(validation[domain] + '/review',
-                json=dict(request_id='human', decision='approve')).json()['skill_id']
+            if publication_mode == 'automatic':
+                skills = client.get(routes[domain] + '/skills').json()['skills']
+                skill, = skills
+                assert skill['source_id'] == row['id']
+                assert skill['publication_mode'] == 'automatic'
+                assert row['candidates'][0]['published_skill_id'] == skill['id']
+                published[domain] = skill['id']
+            else:
+                path = routes[domain] + '/validations'
+                result = client.post(path, json=dict(request_id='validate', source_id=row['id'],
+                                                     candidate_id=row['candidates'][0]['id']))
+                assert result.status_code == 202 and library.advance()
+                validation = f"{path}/{result.json()['id']}"
+                assert client.get(validation).json()['state'] == 'ready'
+                assert client.get(routes[domain] + '/skills').json()['skills'] == []
+                published[domain] = client.post(validation + '/review',
+                    json=dict(request_id='human', decision='approve')).json()['skill_id']
             file = client.get(f"{routes[domain]}/skills/{published[domain]}/SKILL.md")
             assert file.status_code == 200 and 'SKILL.md' in file.headers['content-disposition']
+            if publication_mode == 'automatic':
+                assert '学习后自动收录' in file.text and '获批用途' not in file.text
             files[domain] = file.text
+        if publication_mode == 'automatic':
+            assert library.engine.comparisons == []
 
         login(producer)
         def plan(key, style='画风清晰', **options):

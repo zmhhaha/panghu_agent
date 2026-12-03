@@ -5,11 +5,17 @@ from video_workbench.animation_lab_model import ModelError
 from video_workbench.narrative_learning_engine import NarrativeLearningEngine
 
 
-def test_disabled_keeps_catalogue_available_without_model_settings(tmp_path, monkeypatch):
+@pytest.mark.parametrize('publication_mode', [None, 'automatic'])
+def test_disabled_keeps_catalogue_available_without_model_settings(tmp_path, monkeypatch, publication_mode):
     monkeypatch.delenv('VIDEO_NARRATIVE_LEARNING_ENABLED', raising=False)
+    if publication_mode is None:
+        monkeypatch.delenv('VIDEO_NARRATIVE_PUBLICATION_MODE', raising=False)
+    else:
+        monkeypatch.setenv('VIDEO_NARRATIVE_PUBLICATION_MODE', publication_mode)
     monkeypatch.setenv('LLM_SERVICE_TOKEN_FILE', str(tmp_path / 'unavailable-token'))
     service = narrative_runtime.build_narrative_library(tmp_path / 'workbench.db')
     assert service.engine is None
+    assert service.publication_mode == (publication_mode or 'reviewed')
     assert service.list_skills('owner', 'script') == []
 
 

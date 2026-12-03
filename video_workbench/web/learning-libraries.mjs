@@ -3,11 +3,13 @@ import {createIntentKeys} from './model.mjs';
 const states = {
   queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成',
   waiting: '等待合适的验证稿', ready: '待人工验收', published: '已发布',
-  rejected: '未通过验收', approved: '已通过验收', active: '可供正式写作引用', paused: '暂停引用 · 待复核',
+  rejected: '未通过验收', approved: '已通过验收', active: '可供正式制作引用',
+  paused: '暂停引用', superseded: '已有新版分镜分析',
 };
 const badgeStyles = {
   completed: 'completed', failed: 'failed', waiting: 'review', ready: 'review',
-  published: 'published', active: 'published', approved: 'published', rejected: 'failed', paused: 'stopped',
+  published: 'published', active: 'published', approved: 'published', rejected: 'failed',
+  paused: 'stopped', superseded: 'stopped',
 };
 const stages = {
   source: '解析原片', resolving: '解析原片', transcript: '转写', transcribing: '转写',
@@ -142,6 +144,17 @@ export function learningLoginPath(location) {
   return '/oauth2/start?' + new URLSearchParams({rd: returnPath});
 }
 
+export function publishedCandidatePath(library, candidate) {
+  const id = candidate.published_skill_id;
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) return null;
+  const path = library === 'script' ? '/dev/scripts/' : '/dev/storyboards/';
+  return path + '?view=skills&id=' + id;
+}
+
+export function skillPublicationLabel(skill) {
+  return skill.publication_mode === 'automatic' ? '学习完成后自动收录' : '人工验收后收录';
+}
+
 export async function readLearningResponse(response) {
   // The JSON API has no redirects. A manual redirect lets us recover even
   // when the identity provider lives on another origin.
@@ -201,6 +214,11 @@ function mount(doc) {
     form.querySelector('button').disabled = !available || !current.csrf;
     urlInput.disabled = !available;
     get('learning-availability').hidden = available;
+  }
+
+  function updatePublicationMode(mode) {
+    const notice = get('learning-publication-mode');
+    if (notice) notice.hidden = mode !== 'automatic';
   }
 
   async function request(path, body) {
@@ -271,7 +289,7 @@ function mount(doc) {
     get('learning-count').textContent = incomplete.length ? `${activeCount} 条学习记录` : `${activeCount} 条`;
     list.replaceChildren(...(items.length ? items : [
       element('p', current.view === 'sources' ? '提交一个视频链接后，学习进度会显示在这里。'
-        : current.view === 'validations' ? '选择一条候选技法后，验证会显示在这里。' : '通过逐条验收并发布的技法会显示在这里。', 'learning-muted'),
+        : current.view === 'validations' ? '在学习记录中选择一条技法，即可生成对照。' : '已收录的技法会显示在这里。', 'learning-muted'),
     ]));
   }
 
@@ -338,11 +356,19 @@ function mount(doc) {
   }
 
   function candidateAction(source, candidate, title = false) {
-    const action = library === 'script' ? '验证写法' : '验证技法';
+    const action = library === 'script' ? '生成改稿对照' : '生成剪辑对照';
     return button(title ? action + ' · ' + candidate.title : action, () => mutate(
       () => request(root + '/validations', {source_id: source.id, candidate_id: candidate.id}),
       result => choose('validations', result.id),
     ));
+  }
+
+  function candidateSkillLink(candidate, text = '查看已收录的 WikiSkill') {
+    const path = publishedCandidatePath(library, candidate);
+    if (!path) return null;
+    const link = element('a', text, 'button secondary');
+    link.href = path;
+    return link;
   }
 
   function connectCandidate(source, candidate) {
@@ -359,7 +385,7 @@ function mount(doc) {
           loading.textContent = '已有收录的其他写法后，可以将本案例关联到相同用途。';
           return;
         }
-        const label = element('label', '选择同一写法的已获批用途');
+        const label = element('label', '选择同一写法的已收录用途');
         const select = element('select');
         for (const skill of choices) {
           const option = element('option', skill.title + ' · ' + skill.goal);
@@ -456,7 +482,9 @@ function mount(doc) {
         const related = candidates.filter(candidate => rows(chapter.candidate_ids).includes(candidate.id));
         if (related.length) {
           const links = element('div', null, 'learning-candidate-links');
-          for (const candidate of related) links.append(candidateAction(source, candidate, true));
+          for (const candidate of related) {
+            links.append(candidateSkillLink(candidate, '查看 WikiSkill · ' + label(candidate)) || candidateAction(source, candidate, true));
+          }
           item.append(links);
         }
         list.append(item);
@@ -478,7 +506,7 @@ function mount(doc) {
       detail.append(samples);
     }
     const section = element('section');
-    section.append(element('h3', '候选' + (library === 'script' ? '写法' : '技法')));
+    section.append(element('h3', library === 'script' ? '学到的写法' : '学到的技法'));
     const list = element('ul', null, 'learning-candidate-list');
     for (const candidate of candidates) {
       const item = element('li', null, 'learning-card');
@@ -494,11 +522,15 @@ function mount(doc) {
       }
       const tutorial = tutorialLinks(candidate, sourceUrl);
       if (tutorial.hasChildNodes()) item.append(tutorial);
-      item.append(candidateAction(source, candidate));
+      const controls = element('div', null, 'learning-controls');
+      const skillLink = candidateSkillLink(candidate);
+      if (skillLink) controls.append(skillLink);
+      controls.append(candidateAction(source, candidate));
+      item.append(controls);
       if (library === 'script') item.append(connectCandidate(source, candidate));
       list.append(item);
     }
-    section.append(candidates.length ? list : element('p', '这次学习暂未形成候选。', 'learning-muted'));
+    section.append(candidates.length ? list : element('p', '这次学习暂未提炼出可复用的技法。', 'learning-muted'));
     detail.append(section);
     if (evidenceMode === 'transcript') detail.append(transcriptPanel(source, sourceUrl));
   }
@@ -718,7 +750,9 @@ function mount(doc) {
     reason.maxLength = 2000;
     note.append(reason);
     const controls = element('div', null, 'learning-controls');
-    for (const [decision, label] of [['approve', '通过并发布'], ['reject', '不通过']]) {
+    const decisions = row.published_skill_id ? [['approve', '通过并收录对照'], ['reject', '不通过并暂停引用']]
+      : [['approve', '通过并发布'], ['reject', '不通过']];
+    for (const [decision, label] of decisions) {
       controls.append(button(label, () => mutate(
         () => request(root + '/validations/' + encodeURIComponent(row.id) + '/review',
           {decision, ...(reason.value.trim() ? {reason: reason.value.trim()} : {})}),
@@ -769,6 +803,8 @@ function mount(doc) {
 
   function renderValidation(row) {
     panelHeading(row.title || row.candidate_title || '验证对照', row);
+    const skillLink = candidateSkillLink({published_skill_id: row.skill_id || row.published_skill_id});
+    if (skillLink) detail.append(skillLink);
     if (row.goal) detail.append(element('p', row.goal, 'learning-whitespace'));
     if (row.state === 'waiting') detail.append(element('p', '新学的异题材稿符合条件后，会自动生成一次对照。', 'learning-muted'));
     const errorCode = row.error?.code || row.error;
@@ -817,7 +853,7 @@ function mount(doc) {
     }
     if (row.state === 'ready') detail.append(approvalForm(row));
     if (library === 'script' && ['ready', 'waiting', 'rejected', 'failed'].includes(row.state)) detail.append(alternateSource(row));
-    if (row.state === 'published') detail.append(element('p', '已发布到本库的 WikiSkill。', 'learning-muted'));
+    if (row.state === 'published' && !skillLink) detail.append(element('p', '已发布到本库的 WikiSkill。', 'learning-muted'));
   }
 
   function commentFeedback(row) {
@@ -855,11 +891,15 @@ function mount(doc) {
 
   function renderSkill(skill) {
     panelHeading(label(skill), {...skill, state: skill.status});
-    if (skill.status === 'active') {
+    detail.append(element('p', skillPublicationLabel(skill), 'learning-meta'));
+    if (['active', 'superseded'].includes(skill.status)) {
       const download = element('a', '下载 SKILL.md', 'learning-content-link');
       download.href = root + '/skills/' + encodeURIComponent(skill.id) + '/SKILL.md';
       download.download = 'SKILL.md';
       detail.append(download);
+    }
+    if (skill.status === 'superseded') {
+      detail.append(element('p', '正式制作会从新版原片分析中选用技法。', 'learning-muted'));
     }
     for (const content of [skill.technique, skill.applicability, skill.goal, skill.summary]) {
       if (typeof content === 'string') detail.append(element('p', content, 'learning-whitespace'));
@@ -882,12 +922,20 @@ function mount(doc) {
     }
     if (rows(skill.related_uses).length) {
       const related = element('section');
-      related.append(element('h3', '同一写法的其他获批用途'));
+      related.append(element('h3', '同一写法的其他收录用途'));
       for (const use of skill.related_uses) related.append(button(use.goal, () => choose('skills', use.id)));
       detail.append(related);
     }
-    if (skill.status === 'paused' && skill.pause) {
-      const pause = skill.pause;
+    const pause = skill.pause;
+    if (skill.status === 'paused' && pause?.validation_decision === 'reject') {
+      const review = element('section', null, 'panel learning-review');
+      review.append(element('h3', '对照验收未通过'));
+      if (pause.reason) review.append(element('p', pause.reason, 'learning-whitespace'));
+      if (pause.validation_id) {
+        review.append(button('查看验收记录', () => choose('validations', pause.validation_id)));
+      }
+      detail.append(review);
+    } else if (skill.status === 'paused' && Number.isInteger(pause?.transcript_revision)) {
       const review = element('section', null, 'panel learning-review');
       review.append(element('h3', '复核原片依据'));
       for (const [heading, text] of [['修正后的原话', pause.current_text],
@@ -946,6 +994,7 @@ function mount(doc) {
       if (view === 'sources' && typeof list.learning_available === 'boolean') {
         updateAvailability(list.learning_available);
       }
+      if (view === 'sources') updatePublicationMode(list.publication_mode);
       const selection = id || (view === 'sources' ? null : rows(list[view])[0]?.id);
       const found = rows(list[view]).find(row => row.id === selection);
       const stable = poll && current.detail && selection === current.id && !isActive(current.detail);

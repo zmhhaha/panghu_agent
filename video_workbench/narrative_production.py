@@ -1,4 +1,4 @@
-"""Freeze only owner-approved, goal-matched learning into a planning input."""
+"""Freeze goal-matched narrative WikiSkills into a planning input."""
 import hashlib
 import json
 
@@ -11,10 +11,13 @@ def skill_markdown(skill):
     """Produce the same human-readable file for download and for the planner."""
     name = f"{skill['library']}-{skill['id']}"
     description = json.dumps(skill['applicability'][:900], ensure_ascii=False)
-    lines = ['---', f'name: {name}', f'description: {description}', '---', '',
-             '# ' + skill['title'], '', '## 获批用途', '', skill['goal'], '',
-             '## 应用方法', '', skill['technique'], '', '## 适用条件', '', skill['applicability'],
-             '', '## 原片依据', '', skill['source_url'], '']
+    lines = ['---', f'name: {name}', f'description: {description}', '---', '', '# ' + skill['title'], '']
+    if skill.get('publication_mode') == 'automatic':
+        lines.extend(['## 收录方式', '', '学习后自动收录', '', '## 适用目标'])
+    else:
+        lines.append('## 获批用途')
+    lines.extend(['', skill['goal'], '', '## 应用方法', '', skill['technique'], '',
+                  '## 适用条件', '', skill['applicability'], '', '## 原片依据', '', skill['source_url'], ''])
     for item in skill['evidence']:
         if 'evidence_time' in item:
             at = f"{item['evidence_time']:g} 秒的画面"
@@ -45,7 +48,7 @@ def attach_narrative_skills(document, library, owner, domains, *, input_mode='st
             if input_mode == 'style':
                 # Legacy planners accept style on all three production routes.
                 # Send whole publications and preserve the complete user-authored prefix.
-                addition = '\n\n以下为人工验收的 WikiSkill 参考资料，按本次表达目标选用。\n' + markdown
+                addition = '\n\n以下为已收录的 WikiSkill 参考资料，按本次表达目标选用。\n' + markdown
                 size = len(canonical_bytes(addition)) - 2
                 if len(project['style']) + len(addition) <= 4000 and size <= remaining:
                     project['style'] += addition

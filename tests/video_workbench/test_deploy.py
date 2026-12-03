@@ -25,13 +25,16 @@ def resource(document, kind, namespace='video-workbench'):
                 and item['metadata'].get('namespace') == namespace)
 
 
-def test_narrative_deployment_projects_asr_and_model_with_scoped_egress(settings):
-    document = render(replace(settings, narrative_enabled=True, narrative_model='custom-guarded'))
+@pytest.mark.parametrize('publication_mode', [None, 'automatic', 'reviewed'])
+def test_narrative_deployment_projects_asr_and_model_with_scoped_egress(settings, publication_mode):
+    document = render(replace(settings, narrative_enabled=True, narrative_model='custom-guarded',
+                              narrative_publication_mode=publication_mode))
     template = resource(document, 'Deployment')['spec']['template']
     assert template['metadata']['labels']['llm-client'] == 'true'
     container, = template['spec']['containers']
     env = {row['name']: row['value'] for row in container['env']}
     assert env['VIDEO_NARRATIVE_LEARNING_ENABLED'] == '1'
+    assert env.get('VIDEO_NARRATIVE_PUBLICATION_MODE') == publication_mode
     assert env['VIDEO_NARRATIVE_SOURCE_DNS'] == 'alidns'
     assert env['LLM_BASE_URL'] == 'http://llm-service.llm.svc.cluster.local'
     assert env['LLM_SERVICE_TOKEN_FILE'] == '/run/secrets/video-narrative-llm/token'

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {learningLoginPath, readLearningResponse, scriptEvidenceMode, shotSequence, sourceIssue, storyboardEvidence,
-  timeLabel, timestampLink, visualEvidenceTime}
+import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
+  skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
 
 test('original video timestamps retain the Bilibili part', () => {
@@ -96,7 +96,21 @@ for (const [library, path, title] of [
     assert.equal(start.pathname, '/oauth2/start');
     assert.equal(start.searchParams.get('rd'), original.pathname + original.search + original.hash);
   });
+  test(library + ' candidates link to the published WikiSkill when it is available', () => {
+    const id = '0123456789abcdef0123456789abcdef';
+    const link = new URL(publishedCandidatePath(library, {published_skill_id: id}), 'https://video.test');
+    assert.equal(link.pathname, path);
+    assert.equal(link.searchParams.get('view'), 'skills');
+    assert.equal(link.searchParams.get('id'), id);
+    assert.equal(publishedCandidatePath(library, {}), null);
+    assert.equal(publishedCandidatePath(library, {published_skill_id: '../../'}), null);
+  });
 }
+
+test('WikiSkill details distinguish direct collection from historical review', () => {
+  assert.equal(skillPublicationLabel({publication_mode: 'automatic'}), '学习完成后自动收录');
+  assert.equal(skillPublicationLabel({}), '人工验收后收录');
+});
 
 test('a protected API distinguishes expired sessions from denied users and stale CSRF cookies', async () => {
   await assert.rejects(readLearningResponse(Response.json({}, {status: 401})), {status: 401});

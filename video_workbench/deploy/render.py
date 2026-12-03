@@ -144,6 +144,7 @@ class Settings:
     narrative_token_secret: str = 'video-narrative-llm-token'
     narrative_asr_claim: str = 'video-narrative-asr'
     narrative_source_dns: str = 'alidns'
+    narrative_publication_mode: str | None = None
 
 
 def render(settings: Settings) -> dict:
@@ -296,6 +297,11 @@ def render(settings: Settings) -> dict:
     items = [obj('v1', 'Namespace', namespace, target_namespace=None), pvc, deployment, service, policy]
     if type(settings.narrative_enabled) is not bool:
         raise ValueError('Narrative feature switch must be a boolean')
+    if settings.narrative_publication_mode is not None:
+        if settings.narrative_publication_mode not in ('automatic', 'reviewed'):
+            raise ValueError('Invalid narrative publication mode')
+        deployment['spec']['template']['spec']['containers'][0]['env'].append(
+            {'name': 'VIDEO_NARRATIVE_PUBLICATION_MODE', 'value': settings.narrative_publication_mode})
     if settings.narrative_enabled:
         model = settings.narrative_model
         if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9_./:@-]{1,200}', model):
@@ -496,6 +502,7 @@ def main(argv=None):
     parser.add_argument('--narrative-token-secret', default='video-narrative-llm-token')
     parser.add_argument('--narrative-asr-claim', default='video-narrative-asr')
     parser.add_argument('--narrative-source-dns', choices=('system', 'alidns', 'cloudflare', 'google'), default='alidns')
+    parser.add_argument('--narrative-publication-mode', choices=('automatic', 'reviewed'))
     parser.add_argument('--output', type=Path, help='Write JSON (also valid Kubernetes YAML); default: stdout')
     args = parser.parse_args(argv)
     try:

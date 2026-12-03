@@ -186,7 +186,10 @@ class NarrativeLearningService:
     an explicit timeout instead of being silently started again.
     """
 
-    def __init__(self, path, engine=None, *, clock=time.time):
+    def __init__(self, path, engine=None, *, clock=time.time, publication_mode='reviewed'):
+        if publication_mode not in {'automatic', 'reviewed'}:
+            raise ValueError('narrative_learning_publication_mode_invalid')
+        self.publication_mode = publication_mode
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.engine = engine
@@ -222,7 +225,7 @@ class NarrativeLearningService:
                 );
                 CREATE TABLE IF NOT EXISTS narrative_skills (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
-                    validation_id TEXT NOT NULL UNIQUE REFERENCES narrative_validations(id),
+                    validation_id TEXT UNIQUE REFERENCES narrative_validations(id),
                     created_at REAL NOT NULL, document TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS narrative_transcripts (
@@ -257,11 +260,41 @@ class NarrativeLearningService:
                 CREATE INDEX IF NOT EXISTS narrative_skill_catalogue
                     ON narrative_skills(owner, domain, created_at);
             ''')
+        self._migrate_skill_table()
         with self._db(write=True) as db:
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS narrative_skill_source ON narrative_skills(
+                    owner, domain, json_extract(document,'$.source_id')
+                )
+            """)
             index = db.execute("SELECT sql FROM sqlite_master WHERE name='narrative_live_source'").fetchone()
             if index and "state != 'failed'" in index['sql']:
                 db.execute('DROP INDEX narrative_live_source')
             db.execute(_SOURCE_ATTEMPT_INDEX)
+            if self.publication_mode == 'automatic':
+                self._backfill_skills(db)
+
+    def _migrate_skill_table(self):
+        # Keep child tables pointing to narrative_skills while its required validation becomes optional.
+        with self._db() as db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('BEGIN IMMEDIATE')
+            columns = db.execute('PRAGMA table_info(narrative_skills)').fetchall()
+            if next(column for column in columns if column['name'] == 'validation_id')['notnull']:
+                db.execute('''
+                    CREATE TABLE narrative_skills_new (
+                        id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
+                        validation_id TEXT UNIQUE REFERENCES narrative_validations(id),
+                        created_at REAL NOT NULL, document TEXT NOT NULL
+                    )
+                ''')
+                db.execute('INSERT INTO narrative_skills_new SELECT * FROM narrative_skills')
+                db.execute('DROP TABLE narrative_skills')
+                db.execute('ALTER TABLE narrative_skills_new RENAME TO narrative_skills')
+                db.execute('CREATE INDEX narrative_skill_catalogue ON narrative_skills(owner, domain, created_at)')
+                if db.execute('PRAGMA foreign_key_check').fetchone():
+                    raise sqlite3.IntegrityError('narrative_learning_skill_migration_invalid')
+            db.commit()
 
     @contextmanager
     def _db(self, *, write=False):
@@ -370,9 +403,25 @@ class NarrativeLearningService:
         _require(row is not None, 'narrative_learning_record_not_found', 404)
         return row
 
-    def _source_detail(self, db, row):
-        transcript = self._transcript(db, row, allow_visual=True) if row['study'] and row['domain'] == 'script' else None
-        return self._source_public(row, details=True, transcript=transcript)
+    def _source_detail(self, db, row, *, transcript=None):
+        if transcript is None and row['study'] and row['domain'] == 'script':
+            transcript = self._transcript(db, row, allow_visual=True)
+        source = self._source_public(row, details=True, transcript=transcript)
+        if source.get('candidates'):
+            skills = {skill['candidate_id']: skill['id'] for skill in self._source_skills(db, row)}
+            for candidate in source['candidates']:
+                if candidate['id'] in skills:
+                    candidate['published_skill_id'] = skills[candidate['id']]
+        return source
+
+    @staticmethod
+    def _source_skills(db, source):
+        return db.execute("""
+            SELECT id, validation_id, json_extract(document,'$.candidate_id') AS candidate_id,
+                   json_extract(document,'$.group_skill_id') AS group_skill_id
+            FROM narrative_skills WHERE owner=? AND domain=? AND json_extract(document,'$.source_id')=?
+            ORDER BY group_skill_id IS NULL, validation_id IS NOT NULL, created_at
+        """, (source['owner'], source['domain'], source['id'])).fetchall()
 
     @staticmethod
     def _transcript(db, source, revision=None, *, allow_visual=False):
@@ -446,19 +495,22 @@ class NarrativeLearningService:
         candidates = {candidate['id'] for candidate in study['candidates']
                       if self._cites_segment(candidate, segment, segment_ids)}
         affected = []
-        rows = db.execute('SELECT id,candidate_id,skill_id,state FROM narrative_validations WHERE source_id=?',
-                          (source['id'],)).fetchall()
-        for row in rows:
-            if row['candidate_id'] not in candidates:
+        for skill in self._source_skills(db, source):
+            if skill['candidate_id'] not in candidates:
                 continue
-            if row['skill_id']:
-                pause = dict(status='paused', source_id=source['id'], segment_id=segment['id'],
-                             transcript_revision=revision, previous_text=segment['text'], current_text=revised,
-                             changed_at=now)
-                db.execute('INSERT INTO narrative_skill_reviews(skill_id,document) VALUES (?,?)',
-                           (row['skill_id'], _pack(pause)))
-                affected.append(row['skill_id'])
-            elif row['state'] in {'running', 'ready'}:
+            previous = self._last_skill_review(db, skill['id'])
+            if previous and previous.get('validation_decision') == 'reject':
+                continue
+            pause = dict(status='paused', source_id=source['id'], segment_id=segment['id'],
+                         transcript_revision=revision, previous_text=segment['text'], current_text=revised,
+                         changed_at=now)
+            db.execute('INSERT INTO narrative_skill_reviews(skill_id,document) VALUES (?,?)',
+                       (skill['id'], _pack(pause)))
+            affected.append(skill['id'])
+        rows = db.execute("SELECT id,candidate_id FROM narrative_validations WHERE source_id=? "
+                          "AND state IN ('running','ready')", (source['id'],)).fetchall()
+        for row in rows:
+            if row['candidate_id'] in candidates:
                 self._fail_stale_comparison(db, row['id'], now)
         target_rows = db.execute("SELECT id,comparison FROM narrative_validations WHERE target_source_id=? "
                                  "AND state='ready'", (source['id'],)).fetchall()
@@ -495,7 +547,7 @@ class NarrativeLearningService:
                 db.execute('UPDATE narrative_sources SET updated_at=? WHERE id=?', (now, source_id))
                 self._bind(db, owner, domain, operation, request_id, payload, str(revision))
                 source = self._row(db, 'sources', owner, domain, source_id)
-            return self._source_public(source, details=True, transcript=transcript) | {
+            return self._source_detail(db, source, transcript=transcript) | {
                 'affected_skill_ids': transcript['affected_skill_ids']}
 
     def submit_source(self, owner, domain, request_id, url, *, reanalyze=False):
@@ -559,6 +611,11 @@ class NarrativeLearningService:
                                (validation_id,)).fetchone()
             if usage:
                 result.update(group_skill_id=usage['group_skill_id'], new_use_goal=usage['goal'])
+            else:
+                skill = next((skill for skill in self._source_skills(db, source)
+                              if skill['candidate_id'] == row['candidate_id'] and not skill['group_skill_id']), None)
+                if skill:
+                    result['published_skill_id'] = skill['id']
             return result
 
     def record_feedback(self, owner, domain, request_id, validation_id, item_id, *, reason=''):
@@ -655,7 +712,11 @@ class NarrativeLearningService:
                 _require(row['state'] == 'ready' and row['comparison'], 'narrative_learning_validation_not_ready', 409)
                 now = self.clock()
                 approval = dict(payload, decided_at=now)
-                skill_id = self._publish(db, row, approval) if decision == 'approve' else None
+                skill_id = None
+                if decision == 'approve':
+                    skill_id = self._publish(db, row, approval)
+                else:
+                    self._pause_rejected_candidate(db, row, approval)
                 state = 'published' if skill_id else 'rejected'
                 db.execute('UPDATE narrative_validations SET state=?,stage=?,decision=?,skill_id=?,updated_at=? WHERE id=?',
                            (state, state, _pack(approval), skill_id, now, validation_id))
@@ -692,6 +753,72 @@ class NarrativeLearningService:
             study.update(transcript=transcript['segments'], transcript_revision=transcript['revision'])
         return study
 
+    def _backfill_skills(self, db):
+        sources = db.execute("""
+            WITH latest AS (
+                SELECT rowid AS source_rowid, row_number() OVER (
+                    PARTITION BY owner, domain, coalesce(json_extract(study,'$.source.url'),url)
+                    ORDER BY completed_sequence DESC, rowid DESC
+                ) AS rank
+                FROM narrative_sources WHERE state='completed' AND study IS NOT NULL
+            )
+            SELECT s.* FROM latest JOIN narrative_sources s ON s.rowid=latest.source_rowid
+            WHERE latest.rank=1
+        """)
+        for source in sources:
+            self._publish_study(db, source, self._effective_study(db, source))
+
+    def _publish_study(self, db, source, study):
+        if not study['candidates']:
+            return
+        excluded = {skill['candidate_id'] for skill in self._source_skills(db, source)}
+        excluded.update(row['candidate_id'] for row in db.execute(
+            "SELECT v.candidate_id FROM narrative_validations v WHERE v.owner=? AND v.domain=? AND v.source_id=? "
+            "AND v.state='rejected' AND json_extract(v.decision,'$.decision')='reject' "
+            "AND NOT EXISTS (SELECT 1 FROM narrative_usage_proposals u WHERE u.validation_id=v.id)",
+            (source['owner'], source['domain'], source['id'])))
+        changes = {row['segment_id'] for row in db.execute(
+            "SELECT json_extract(document,'$.segment_id') AS segment_id FROM narrative_transcripts "
+            "WHERE source_id=? AND json_extract(document,'$.impact')='meaning'", (source['id'],))}
+        if changes:
+            segments = study.get('transcript', [])
+            segment_ids = {segment['id'] for segment in segments}
+            excluded.update(candidate['id'] for candidate in study['candidates'] if any(
+                self._cites_segment(candidate, segment, segment_ids) for segment in segments
+                if segment['id'] in changes))
+        candidates = [candidate for candidate in study['candidates'] if candidate['id'] not in excluded]
+        if not candidates:
+            return
+        source_sha256 = digest(study)
+        now = self.clock()
+        for candidate in candidates:
+            skill_id = uuid4().hex
+            document = self._skill_document(skill_id, source, study, candidate, candidate.get('goal') or candidate['title'])
+            document.update(publication_mode='automatic', published_at=now, source_study_sha256=source_sha256)
+            document['sha256'] = digest(document)
+            db.execute('INSERT INTO narrative_skills VALUES (?,?,?,NULL,?,?)',
+                       (skill_id, source['owner'], source['domain'], now, _pack(document)))
+
+    @staticmethod
+    def _skill_document(skill_id, source, study, candidate, goal):
+        domain = source['domain']
+        scope = 'video-script-writing' if domain == 'script' else 'video-storyboard-editing'
+        return dict(candidate, id=skill_id, library=domain, schema='video.narrative-wikiskill.v1',
+                    skill_scope=scope, goal=goal, source_id=source['id'], source_url=study['source']['url'],
+                    source_title=study['source']['title'], candidate_id=candidate['id'])
+
+    def _pause_rejected_candidate(self, db, row, decision):
+        if db.execute('SELECT 1 FROM narrative_usage_proposals WHERE validation_id=?', (row['id'],)).fetchone():
+            return
+        source = self._row(db, 'sources', row['owner'], row['domain'], row['source_id'])
+        automatic = next((skill for skill in self._source_skills(db, source)
+                          if skill['candidate_id'] == row['candidate_id'] and skill['validation_id'] is None), None)
+        if automatic:
+            pause = dict(status='paused', source_id=row['source_id'], validation_id=row['id'],
+                         validation_decision='reject', reason=decision['reason'], changed_at=decision['decided_at'])
+            db.execute('INSERT INTO narrative_skill_reviews(skill_id,document) VALUES (?,?)',
+                       (automatic['id'], _pack(pause)))
+
     def _publish(self, db, row, approval):
         source = self._row(db, 'sources', row['owner'], row['domain'], row['source_id'])
         target = db.execute("SELECT * FROM narrative_sources WHERE id=? AND owner=? AND state='completed'",
@@ -704,22 +831,29 @@ class NarrativeLearningService:
         _require(not self._target_evidence_changed(db, target, comparison['original'],
                                                    binding.get('target_transcript_revision')),
                  'narrative_learning_transcript_changed', 409)
-        skill_id = uuid4().hex
-        scope = 'video-script-writing' if row['domain'] == 'script' else 'video-storyboard-editing'
-        document = dict(candidate, id=skill_id, library=row['domain'], schema='video.narrative-wikiskill.v1',
-                        skill_scope=scope, goal=comparison['goal'], source_id=row['source_id'],
-                        source_url=study['source']['url'], source_title=study['source']['title'], candidate_id=candidate['id'],
-                        validation_id=row['id'], target_source_id=target['id'], selection_reason=row['selection_reason'],
-                        comparison_sha256=digest(comparison), approval=approval, **binding)
-        document['sha256'] = digest(document)
         proposal = db.execute('SELECT group_skill_id FROM narrative_usage_proposals WHERE validation_id=?',
                               (row['id'],)).fetchone()
+        automatic = None if proposal else next((skill for skill in self._source_skills(db, source)
+                                                if skill['candidate_id'] == candidate['id']
+                                                and skill['validation_id'] is None), None)
+        skill_id = automatic['id'] if automatic else uuid4().hex
+        document = self._skill_document(skill_id, source, study, candidate, comparison['goal'])
+        document.update(validation_id=row['id'], target_source_id=target['id'], selection_reason=row['selection_reason'],
+                        comparison_sha256=digest(comparison), approval=approval, **binding)
         if proposal:
-            document.pop('sha256')
             document['group_skill_id'] = proposal['group_skill_id']
-            document['sha256'] = digest(document)
-        db.execute('INSERT INTO narrative_skills VALUES (?,?,?,?,?,?)',
-                   (skill_id, row['owner'], row['domain'], row['id'], approval['decided_at'], _pack(document)))
+        document['sha256'] = digest(document)
+        if automatic:
+            db.execute('UPDATE narrative_skills SET validation_id=?, document=? WHERE id=?',
+                       (row['id'], _pack(document), skill_id))
+            previous = self._last_skill_review(db, skill_id)
+            if previous and previous.get('validation_decision') == 'reject':
+                db.execute("INSERT INTO narrative_skill_reviews(skill_id,document) VALUES (?,?)",
+                           (skill_id, _pack(dict(status='active', validation_id=row['id'],
+                                                 validation_decision='approve', reviewed_at=approval['decided_at']))))
+        else:
+            db.execute('INSERT INTO narrative_skills VALUES (?,?,?,?,?,?)',
+                       (skill_id, row['owner'], row['domain'], row['id'], approval['decided_at'], _pack(document)))
         return skill_id
 
     @staticmethod
@@ -743,7 +877,8 @@ class NarrativeLearningService:
                 review = json.loads(receipt['document'])
             else:
                 last = self._last_skill_review(db, skill_id)
-                _require(last and last['status'] == 'paused', 'narrative_learning_skill_not_paused', 409)
+                _require(last and last['status'] == 'paused' and last.get('transcript_revision') is not None,
+                         'narrative_learning_skill_not_paused', 409)
                 source = self._row(db, 'sources', owner, domain, last['source_id'])
                 transcript = self._transcript(db, source)
                 _require(type(expected_transcript_revision) is int and expected_transcript_revision == last['transcript_revision'],
@@ -757,21 +892,36 @@ class NarrativeLearningService:
             return self._skill_public(json.loads(skill['document']), review)
 
     @staticmethod
-    def _skill_public(document, review):
+    def _skill_public(document, review, *, superseded=False):
         status = review['status'] if review else 'active'
-        return dict(document, status=status, pause=review if status == 'paused' else None,
+        return dict(document, publication_mode=document.get('publication_mode', 'reviewed'),
+                    status='superseded' if superseded else status, pause=review if status == 'paused' else None,
                     evidence_recheck=review if review and status == 'active' else None)
 
     def _skill_rows(self, owner, domain):
         self._scope(owner, domain)
         with self._db() as db:
             db.execute('BEGIN')
-            rows = db.execute('SELECT id,document FROM narrative_skills WHERE owner=? AND domain=? ORDER BY created_at DESC',
-                              (owner, domain)).fetchall()
-            return [(json.loads(row['document']), self._last_skill_review(db, row['id'])) for row in rows]
+            superseded = '0'
+            if domain == 'storyboard':
+                superseded = """
+                    validation_id IS NULL AND EXISTS (
+                        SELECT 1 FROM narrative_sources old JOIN narrative_sources newer
+                          ON newer.owner=old.owner AND newer.domain=old.domain AND newer.state='completed'
+                          AND newer.completed_sequence>old.completed_sequence
+                          AND coalesce(json_extract(newer.study,'$.source.url'),newer.url)
+                              =coalesce(json_extract(old.study,'$.source.url'),old.url)
+                        WHERE old.id=json_extract(narrative_skills.document,'$.source_id')
+                    )
+                """
+            rows = db.execute(f'SELECT id,document,({superseded}) AS superseded FROM narrative_skills '
+                              'WHERE owner=? AND domain=? ORDER BY created_at DESC', (owner, domain)).fetchall()
+            return [(json.loads(row['document']), self._last_skill_review(db, row['id']), row['superseded'])
+                    for row in rows]
 
     def list_skills(self, owner, domain):
-        entries = [self._skill_public(doc, review) for doc, review in self._skill_rows(owner, domain)]
+        entries = [self._skill_public(doc, review, superseded=superseded)
+                   for doc, review, superseded in self._skill_rows(owner, domain)]
         if domain != 'script':
             return entries
         with self._db() as db:
@@ -820,12 +970,12 @@ class NarrativeLearningService:
             return json.loads(db.execute('SELECT document FROM narrative_skill_cases WHERE id=?', (entity,)).fetchone()['document'])
 
     def search_skills(self, owner, domain, goal, *, limit=5):
-        """Read the approved library scoped to the formal production owner and goal."""
+        """Read published techniques scoped to the formal production owner and goal."""
         terms = _search_terms(_text(goal, 4000))
         _require(type(limit) is int and 1 <= limit <= 20, 'narrative_learning_search_limit')
         ranked = []
-        for skill, review in self._skill_rows(owner, domain):
-            if review and review['status'] == 'paused':
+        for skill, review, superseded in self._skill_rows(owner, domain):
+            if superseded or (review and review['status'] == 'paused'):
                 continue
             exact = _topic_key(skill['goal']) in _topic_key(goal)
             fit = _search_terms(' '.join(skill[key] for key in ('title', 'applicability', 'goal')))
@@ -900,6 +1050,9 @@ class NarrativeLearningService:
                 db.execute('UPDATE narrative_sources SET study=?,completed_sequence='
                            '(SELECT coalesce(max(completed_sequence),0)+1 FROM narrative_sources) WHERE id=?',
                            (packed, row['id']))
+                if self.publication_mode == 'automatic':
+                    source = self._row(db, 'sources', row['owner'], row['domain'], row['id'])
+                    self._publish_study(db, source, self._effective_study(db, source))
 
     def _validate(self, row):
         owner, domain = row['owner'], row['domain']

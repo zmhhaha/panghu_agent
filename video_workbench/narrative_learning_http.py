@@ -75,7 +75,10 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
 
     @router.get('/sources')
     def list_sources(library: str, owner=Depends(identity)):
-        return {'sources': service().list_sources(owner, library), 'learning_available': learning.engine is not None}
+        current = service()
+        return {'sources': current.list_sources(owner, library),
+                'learning_available': current.engine is not None,
+                'publication_mode': current.publication_mode}
 
     @router.post('/sources', status_code=202)
     def submit_source(library: str, body: SubmitSource, owner=Depends(mutation)):

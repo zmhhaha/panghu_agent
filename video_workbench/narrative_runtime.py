@@ -36,8 +36,11 @@ def build_narrative_library(workbench_db):
     enabled = os.environ.get('VIDEO_NARRATIVE_LEARNING_ENABLED', '0')
     if enabled not in {'0', '1'}:
         raise ValueError('narrative_learning_enabled_invalid')
+    publication_mode = os.environ.get('VIDEO_NARRATIVE_PUBLICATION_MODE', 'reviewed')
+    if publication_mode not in {'automatic', 'reviewed'}:
+        raise ValueError('narrative_publication_mode_invalid')
     if enabled == '0':
-        return NarrativeLearningService(library_db)
+        return NarrativeLearningService(library_db, publication_mode=publication_mode)
 
     from .animation_lab_model import ModelError
     from .narrative_learning_engine import NarrativeLearningEngine
@@ -58,7 +61,7 @@ def build_narrative_library(workbench_db):
     except ModelError as error:
         raise ValueError(f'narrative_model_configuration_invalid: {error}') from None
     try:
-        return NarrativeLearningService(library_db, engine)
+        return NarrativeLearningService(library_db, engine, publication_mode=publication_mode)
     except BaseException:
         engine.close()
         raise
