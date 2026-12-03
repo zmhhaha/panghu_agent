@@ -20,26 +20,38 @@ def skill_markdown(skill):
     return '\n'.join(lines) + '\n'
 
 
-def attach_narrative_skills(document, library, owner, domains):
+def attach_narrative_skills(document, library, owner, domains, *, input_mode='structured'):
     if library is None:
-        return
+        return []
     project = document.get('project', document)
     brief = document.get('brief', {})
     goal = '\n'.join(str(part) for part in (
         brief.get('goal'), document.get('instruction'), project.get('title'),
         project.get('style'), project.get('script')) if part)[:4000]
     if not goal.strip():
-        return
+        return []
     rows = []
-    remaining = INPUT_MAX_BYTES - len(canonical_bytes(dict(document, narrative_wikiskills=[])))
+    baseline = document if input_mode == 'style' else dict(document, narrative_wikiskills=[])
+    remaining = INPUT_MAX_BYTES - len(canonical_bytes(baseline))
     for domain in domains:
         for skill in library.search_skills(owner, domain, goal, limit=3):
             markdown = skill_markdown(skill)
             row = {key: skill[key] for key in FIELDS}
             row.update(skill_md=markdown, skill_md_sha256=hashlib.sha256(markdown.encode()).hexdigest())
+            if input_mode == 'style':
+                # Legacy planners accept style on all three production routes.
+                # Send whole publications and preserve the complete user-authored prefix.
+                addition = '\n\n以下为人工验收的 WikiSkill 参考资料，按本次表达目标选用。\n' + markdown
+                size = len(canonical_bytes(addition)) - 2
+                if len(project['style']) + len(addition) <= 4000 and size <= remaining:
+                    project['style'] += addition
+                    rows.append(row)
+                    remaining -= size
+                continue
             size = len(canonical_bytes(row)) + int(bool(rows))
             if size <= remaining:
                 rows.append(row)
                 remaining -= size
-    if rows:
+    if rows and input_mode == 'structured':
         document['narrative_wikiskills'] = rows
+    return rows

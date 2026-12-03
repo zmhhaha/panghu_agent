@@ -358,8 +358,7 @@ class JointPlanStore:
                             brief=request['brief'], instruction=instruction,
                             preserve_script=request.get('preserve_script', False), method_delivery=None,
                             allowed_engines=engines, require_communication_objectives=True)
-            if use_wikiskill:
-                self.store.add_narrative_references(document, owner, ('script', 'storyboard'))
+            offered = self.store.add_narrative_references(document, owner, ('script', 'storyboard')) if use_wikiskill else []
             document = validate_joint_plan_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
@@ -368,6 +367,8 @@ class JointPlanStore:
                 method_prepared=False,
                 cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
                 deadline_at=now + timeout, created_at=now, version_id=None)
+            if offered and 'narrative_wikiskills' not in document:
+                op['offered_narrative_wikiskills'] = offered
             if capabilities is not None:
                 op['user_instruction'] = request.get('instruction', '')
                 op['rendering_capabilities'] = capabilities
@@ -696,8 +697,9 @@ class JointPlanStore:
                     input_binding_sha256=op['input_binding_sha256'], result=result)
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
-                if 'narrative_wikiskills' in op['document']:
-                    version['offered_narrative_wikiskills'] = op['document']['narrative_wikiskills']
+                offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')
+                if offered:
+                    version['offered_narrative_wikiskills'] = offered
                 if delivered is not None:
                     version['skill_tool_evidence'] = delivered['evidence']
                 admission = self._rendering_admission(version, op.get('rendering_capabilities'))

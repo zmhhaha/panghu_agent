@@ -20,6 +20,8 @@
 
 ## 转写资产
 
+正式制作的 `VIDEO_NARRATIVE_AGENT_INPUT_MODE` 默认为 `structured`，适用于支持 `narrative_wikiskills` 字段的 Worker。现有集群的分镜、解说及联合策划 Worker 使用 `style` 模式。工作台在原风格文本末尾附加完整获批的 `SKILL.md`，仅选择能放进该路由 4000 字符风格预算的条目。操作记录保存实际发送的条目及摘要，后续重放沿用提交时的文档。
+
 有公开字幕时优先读取字幕。无可用公开字幕时，使用工作台镜像中固定版本的 `sherpa-onnx` 按音频窗口转写。ARM64 工作台基于 CPython 3.13，构建时从 `PYPI_INDEX_URL` 安装 `sherpa-onnx==2.0.3`、其同版本的原生核心和 `numpy==2.2.6`，再检查 Zipformer CTC 调用入口。模型沿用字词对齐试验使用的 `sherpa-onnx-zipformer-ctc-small-zh-int8-2025-07-16`，包含 `model.int8.onnx`、`tokens.txt` 和 `bbpe.model`。应用每次启用时核对文件长度和 SHA-256，项目的 `alignment_zipformer.py` 记录了预期值。
 
 将这三个文件放到专用模型 PVC 根目录，确保工作台 UID 10001 可读后以只读方式挂载。可在带运行库的环境预检目录。

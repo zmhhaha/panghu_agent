@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+import pytest
 
 from test_joint_plan_api import Gateway, start
 from test_narrative_learning_service import Engine, URLS
@@ -7,11 +8,13 @@ from video_workbench.learning_library_pages import GALLERY_CSS
 from video_workbench.narrative_learning_service import NarrativeLearningService
 
 
-def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['structured', 'style'])
+def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_path, monkeypatch, mode):
     editor, producer = 'example/publisher', 'example/producer'
     monkeypatch.setenv('SERVICE_AUTH_ISSUER', 'https://issuer.test')
     monkeypatch.setenv('VIDEO_NARRATIVE_DEVELOPERS', editor)
     monkeypatch.setenv('VIDEO_NARRATIVE_PUBLISHER_OWNER', editor)
+    monkeypatch.setenv('VIDEO_NARRATIVE_AGENT_INPUT_MODE', mode)
     library = NarrativeLearningService(tmp_path / 'learning.db', Engine())
     app = create_app(db_path=tmp_path / 'workbench.db', narrative_learning=library, background=False,
                      joint_plan_enabled=True, joint_plan_gateway=Gateway(), trusted_hosts={'testserver'})
@@ -58,8 +61,8 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
             files[domain] = file.text
 
         login(producer)
-        def plan(key, **options):
-            project = client.post('/api/projects', json=dict(title='科普开场', script='先判断。再揭晓。')).json()
+        def plan(key, style='画风清晰', **options):
+            project = client.post('/api/projects', json=dict(title='科普开场', script='先判断。再揭晓。', style=style)).json()
             response = start(client, project, key=key, **options)
             assert response.status_code == 202, response.text
             app.state.joint_plan_workflow.tick()
@@ -68,13 +71,23 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
             return project, stored
 
         historical, first = plan('plan-both-libraries')
-        snapshots = first['document']['narrative_wikiskills']
+        def sent(op):
+            return op['document'].get('narrative_wikiskills', op.get('offered_narrative_wikiskills', []))
+
+        snapshots = sent(first)
         assert {s['library']: s['id'] for s in snapshots} == published
         assert {s['library']: s['skill_md'] for s in snapshots} == files
+        if mode == 'style':
+            assert 'narrative_wikiskills' not in first['document']
+            style = first['document']['project']['style']
+            assert style.startswith('画风清晰\n\n') and all(text in style for text in files.values())
+            long_style = '字' * 3950
+            _, full = plan('existing-long-style', style=long_style)
+            assert full['document']['project']['style'] == long_style and not sent(full)
         version, = client.get(f"/api/projects/{historical['id']}/joint-plan").json()['versions']
         assert version['offered_narrative_wikiskills'] == snapshots
         _, disabled = plan('plan-no-libraries', use_wikiskill=False)
-        assert 'narrative_wikiskills' not in disabled['document']
+        assert not sent(disabled) and disabled['document']['project']['style'] == '画风清晰'
         login(editor)
         correction = client.post(routes['script'] + '/sources/' + detail['script']['id'] + '/transcript',
             json=dict(request_id='edit', expected_revision=1, segment_id='speech-1', text='答案已经揭晓'))
@@ -82,7 +95,7 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
         assert client.get(f"{routes['script']}/skills/{published['script']}/SKILL.md").status_code == 409
         login(producer)
         _, after = plan('after-pause')
-        assert [s['id'] for s in after['document']['narrative_wikiskills']] == [published['storyboard']]
+        assert [s['id'] for s in sent(after)] == [published['storyboard']]
         replay = start(client, historical, key='plan-both-libraries')
         assert replay.json()['id'] == first['id']
-        assert app.state.joint_plan_store.operation(first['id'])['document']['narrative_wikiskills'] == snapshots
+        assert sent(app.state.joint_plan_store.operation(first['id'])) == snapshots

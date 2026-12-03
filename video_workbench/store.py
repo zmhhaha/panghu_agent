@@ -24,7 +24,10 @@ def uid():
 
 
 class Store(ProjectLifecycleMixin, AudioStoreMixin):
-    def __init__(self, path, *, narrative_library=None, narrative_publisher=None):
+    def __init__(self, path, *, narrative_library=None, narrative_publisher=None, narrative_input_mode='structured'):
+        if narrative_input_mode not in {'structured', 'style'}:
+            raise ValueError('narrative_agent_input_mode_invalid')
+        self.narrative_input_mode = narrative_input_mode
         self.narrative_library = narrative_library
         self.narrative_publisher = narrative_publisher
         self.path = str(Path(path).resolve())
@@ -47,7 +50,8 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
 
     def add_narrative_references(self, document, owner, domains):
         from .narrative_production import attach_narrative_skills
-        attach_narrative_skills(document, self.narrative_library, self.narrative_publisher or owner, domains)
+        return attach_narrative_skills(document, self.narrative_library, self.narrative_publisher or owner, domains,
+                                       input_mode=self.narrative_input_mode)
 
     @contextmanager
     def transaction(self):
@@ -198,6 +202,7 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
             self._revision(project, request['expected_revision'])
             self._busy(db, project_id, scene_id)
             base = None
+            offered = []
             if kind == 'storyboard':
                 if project['scenes']:
                     raise ServiceError('storyboard_requires_empty_project', 409)
@@ -207,7 +212,7 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
                     document['style'] = ('当前制作模式：随旁白逐步展开的动态图解，1280×720、24fps；关键点融入画面，'
                         '不附加字幕。分镜画面说明应描述对象、关系和展开顺序，不要求静态SVG、1080p或底部字幕区域。\n'
                         + project['style'])[:4000]
-                self.add_narrative_references(document, owner, ('storyboard',))
+                offered = self.add_narrative_references(document, owner, ('storyboard',))
             else:
                 scene = self._scene(project, scene_id)
                 base_id = request.get('base_version_id')
@@ -230,6 +235,8 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
                       document=document, input_sha256=digest(document), status='queued', error=None,
                       job_id=None, input_ref=None, submit_attempted=False, cancel_requested=False,
                       deadline_at=now + timeout, created_at=now, base_version_id=request.get('base_version_id'))
+            if offered and 'narrative_wikiskills' not in document:
+                op['offered_narrative_wikiskills'] = offered
             db.execute('INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?)',
                        (op['id'], owner, project_id, idem, fingerprint, json.dumps(op)))
             self._save(db, project)

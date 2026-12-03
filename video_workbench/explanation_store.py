@@ -222,7 +222,7 @@ class ExplanationStore:
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'explanation_candidate_limit', 409)
             document = dict(schema_version='video-explanation-input.v1', **self._content(project),
                             brief=request['brief'], instruction=request.get('instruction', ''))
-            self.store.add_narrative_references(document, owner, ('script',))
+            offered = self.store.add_narrative_references(document, owner, ('script',))
             document = validate_explanation_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='explanation-plan',
@@ -230,6 +230,8 @@ class ExplanationStore:
                 status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
                 cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
                 deadline_at=now + timeout, created_at=now, version_id=None)
+            if offered and 'narrative_wikiskills' not in document:
+                op['offered_narrative_wikiskills'] = offered
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1)
             db.execute('INSERT INTO explanation_operations VALUES (?, ?, ?, ?, ?, ?)',
                        (op['id'], owner, project_id, idem, fingerprint, _json(op)))

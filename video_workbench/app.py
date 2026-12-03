@@ -703,7 +703,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             gateway = VideoAgentGateway(owned_client, settings.revision)
     store = Store(db_path or os.environ.get('VIDEO_WORKBENCH_DB', '.runtime/video-workbench/workbench.db'),
                   narrative_publisher=os.environ.get('VIDEO_NARRATIVE_PUBLISHER_OWNER')
-                  or os.environ.get('VIDEO_METHOD_LAB_PUBLISHER_OWNER'))
+                  or os.environ.get('VIDEO_METHOD_LAB_PUBLISHER_OWNER'),
+                  narrative_input_mode=os.environ.get('VIDEO_NARRATIVE_AGENT_INPUT_MODE', 'structured'))
     if narrative_learning is None:
         from .narrative_runtime import build_narrative_library
         narrative_learning = build_narrative_library(store.path)
