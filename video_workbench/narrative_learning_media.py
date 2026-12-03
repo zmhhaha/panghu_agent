@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import io
 import math
 import os
 from pathlib import Path
@@ -20,8 +21,15 @@ from .remote_reference_media import _Budget, _RangeProxy, _url, normalize_source
 MAX_SECONDS = 3600
 MAX_SHOTS = 180
 MAX_SCRIPT_FRAMES = 16
+MAX_CUT_PEAKS = MAX_SHOTS * 4
+MAX_CUT_IMAGE_BYTES = 2 * 1024 * 1024
+MIN_SCENE_SCORE = .20
+STRONG_SCENE_SCORE = .30
+CUT_PEAK_WINDOW = .12
 ASR_WINDOW_SECONDS = 15
 _PTS = re.compile(r'\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:\s*([-\d.e+]+)')
+_SCENE_SCORES = re.compile(
+    r'frame:\d+\s+pts:-?\d+\s+pts_time:([-\d.e+]+)\s+lavfi\.scene_score=([\d.]+)')
 
 
 def source_check(condition, code, status=422):
@@ -61,6 +69,72 @@ def _audio_track_url(audio):
     return None
 
 
+def _sample_schedule(duration, fps):
+    count = min(MAX_SCRIPT_FRAMES, math.ceil(duration / 2))
+    # Leave enough room to decode a frame after seeking near the end.
+    tail = duration - min(duration / 3, max(.5, 2 / (fps or 1)))
+    return count, tail / max(1, count - 1)
+
+
+def _frame_evidence(identity, seconds, raw):
+    return dict(id=identity, evidence_time=seconds, frame_sha256=hashlib.sha256(raw).hexdigest(),
+                preview_image='data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii'))
+
+
+def _sample_windows(frames, duration):
+    source_check(bool(frames), 'narrative_visual_evidence_unavailable', 409)
+    # The time windows organize the sampled frames. The timestamp is the observation.
+    boundaries = [0.0] + [(left['evidence_time'] + right['evidence_time']) / 2
+                          for left, right in zip(frames, frames[1:])] + [duration]
+    for index, frame in enumerate(frames):
+        frame.update(start_seconds=boundaries[index], end_seconds=boundaries[index + 1])
+    return frames
+
+
+def _cut_peaks(rows):
+    """Keep the opening frame and the strongest peak of each brief transition."""
+    selected = [rows[0]]
+    peak = None
+    previous_time = None
+    for frame in rows[1:]:
+        moment, score, _ = frame
+        if peak is None or moment - previous_time > CUT_PEAK_WINDOW:
+            if peak is not None:
+                selected.append(peak)
+            peak = frame
+        elif score > peak[1]:
+            peak = frame
+        previous_time = moment
+    if peak is not None:
+        selected.append(peak)
+    return selected
+
+
+def _limit_cut_peaks(rows):
+    if len(rows) <= MAX_SHOTS:
+        return rows
+    strong = [row for row in rows[1:] if row[1] >= STRONG_SCENE_SCORE]
+    source_check(len(strong) < MAX_SHOTS, 'narrative_shot_limit', 413)
+    weak = [row for row in rows[1:] if row[1] < STRONG_SCENE_SCORE]
+    weak.sort(key=lambda row: (-row[1], row[0]))
+    selected = [rows[0], *strong, *weak[:MAX_SHOTS - len(strong) - 1]]
+    return sorted(selected, key=lambda row: row[0])
+
+
+def _compact_cut_image(raw, maximum):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as image:
+        image = image.convert('RGB')
+        for quality in (70, 50, 30, 15):
+            output = io.BytesIO()
+            image.save(output, format='JPEG', quality=quality)
+            raw = output.getvalue()
+            if len(raw) <= maximum:
+                return raw
+    raise ServiceError('remote_reference_frame_too_large', 413)
+
+
 class BilibiliNarrativeSource:
     def __init__(self, media, recognizer=None):
         self.media = media
@@ -76,7 +150,7 @@ class BilibiliNarrativeSource:
         source = dict(url=descriptor['source_url'], request_url=url, title=descriptor['title'], duration_seconds=duration,
                       source_id=descriptor['source_id'], source_snapshot_sha256=descriptor['source_snapshot_sha256'])
         transcript, transcript_kind = [], None
-        shots = []
+        shots, visual_samples = [], []
         if domain == 'script':
             try:
                 transcript, transcript_kind = self._transcript(descriptor, cid, audio, headers, budget)
@@ -87,10 +161,11 @@ class BilibiliNarrativeSource:
                 transcript_kind = None
                 shots = self._script_frames(descriptor, video_url, headers, budget)
         elif domain == 'storyboard':
-            shots = self._shots(video_url, headers, budget, duration)
+            shots, visual_samples = self._storyboard_frames(descriptor, video_url, headers, budget)
         if shots:
             source['duration_seconds'] = shots[-1]['end_seconds']
-        return dict(source=source, transcript=transcript, shots=shots, transcript_kind=transcript_kind)
+        return dict(source=source, transcript=transcript, shots=shots, transcript_kind=transcript_kind,
+                    visual_samples=visual_samples)
 
     def _sample_source(self, source, times, deadline_at):
         descriptor = self.media.describe(source['url'], deadline_at=deadline_at)
@@ -191,54 +266,85 @@ class BilibiliNarrativeSource:
             source_check(video['width'] == descriptor['width'] and video['height'] == descriptor['height'],
                          'remote_reference_quality_changed', 409)
             source = dict(descriptor, duration_seconds=duration)
-            count = min(MAX_SCRIPT_FRAMES, math.ceil(duration / 2))
-            # Seek close to the end but leave room for the next presentation frame.
-            tail = duration - min(duration / 3, max(.5, 2 / (video['fps'] or 1)))
+            count, step = _sample_schedule(duration, video['fps'])
             for index in range(count):
-                requested = tail * index / max(1, count - 1)
+                requested = step * index
                 target = Path(directory) / f'frame-{index:02d}.png'
                 actual, _, _ = self.media._decode(proxy, budget, target, requested, source, None, 'overview')
                 if frames and actual == frames[-1]['evidence_time']:
                     continue
                 raw, _, _ = self.media._image(target.read_bytes(), 'overview')
-                frames.append(dict(id=f'visual-{len(frames) + 1}', evidence_time=actual,
-                    frame_sha256=hashlib.sha256(raw).hexdigest(),
-                    preview_image='data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')))
-        source_check(bool(frames), 'narrative_visual_evidence_unavailable', 409)
-        # These windows partition the timeline for chapter reconstruction. The
-        # measured evidence is the single frame time, not a continuous recording.
-        boundaries = [0.0] + [(left['evidence_time'] + right['evidence_time']) / 2
-                              for left, right in zip(frames, frames[1:])] + [duration]
-        for index, frame in enumerate(frames):
-            frame.update(start_seconds=boundaries[index], end_seconds=boundaries[index + 1])
-        return frames
+                frames.append(_frame_evidence(f'visual-{len(frames) + 1}', actual, raw))
+        return _sample_windows(frames, duration)
 
-    def _shots(self, media_url, headers, budget, duration):
+    def _storyboard_frames(self, descriptor, video_url, headers, budget):
         with tempfile.TemporaryDirectory(prefix='narrative-cuts-', dir=self.media.root) as directory:
             folder = Path(directory)
-            with _RangeProxy(self.media.transport, media_url, budget, headers) as proxy:
+            with _RangeProxy(self.media.transport, video_url, budget, headers) as proxy:
                 probe = self.media._probe(proxy, budget)
-                source_check(abs(probe['duration'] - duration) <= 2, 'narrative_video_incomplete', 409)
+                duration = probe['duration']
+                source_check(abs(duration - descriptor['duration_seconds']) <= 2, 'narrative_video_incomplete', 409)
+                source_check(0 < duration <= MAX_SECONDS, 'narrative_source_duration_unsupported', 413)
+                video = probe['selected']
+                source_check(video['width'] == descriptor['width'] and video['height'] == descriptor['height'],
+                             'remote_reference_quality_changed', 409)
+                count, step = _sample_schedule(duration, video['fps'])
+                # Scan both branches from a single decode and retain a bounded set of images.
+                filters = (
+                    '[0:v:0]split=2[cut_source][sample_source];'
+                    '[cut_source]scale=320:-2,'
+                    f"select='lt(selected_n,{MAX_CUT_PEAKS + 1})*(eq(n,0)+gt(scene,{MIN_SCENE_SCORE}))',"
+                    'metadata=mode=print:key=lavfi.scene_score:file=-:direct=1[cuts];'
+                    f"[sample_source]select='lt(selected_n,{count})*(eq(n,0)+gte(t,selected_n*{step:.9f}))',"
+                    "scale='min(640,iw)':'min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    'showinfo[samples]'
+                )
+                output_options = ['-an', '-sn', '-dn', '-fps_mode', 'passthrough', '-q:v', '5', '-threads:v', '1']
                 output = self.media._run([self.media.ffmpeg, '-nostdin', '-v', 'info', '-threads', '1',
-                    '-filter_threads', '1', '-protocol_whitelist', 'http,tcp', '-format_whitelist', 'mov,matroska,webm',
+                    '-filter_complex_threads', '1', '-protocol_whitelist', 'http,tcp',
+                    '-format_whitelist', 'mov,matroska,webm',
                     '-rw_timeout', '20000000', *self.media._demuxer_options(proxy), '-i', proxy.url,
-                    '-map', '0:v:0', '-an', '-sn', '-dn',
-                    '-vf', r"scale=320:-2,select=eq(n\,0)+gt(scene\,0.30),showinfo",
-                    '-fps_mode', 'passthrough', '-q:v', '5', '-threads:v', '1', '-frames:v', str(MAX_SHOTS + 1),
-                    str(folder / 'shot-%03d.jpg')], budget, proxy)
-            images = sorted(folder.glob('shot-*.jpg'))
-            times = [float(match) for match in _PTS.findall(output.stderr.decode('utf-8', errors='replace'))]
-            source_check(len(images) == len(times) and bool(images), 'narrative_cut_evidence_unavailable', 409)
-            source_check(len(images) <= MAX_SHOTS, 'narrative_shot_limit', 413)
-            shots = []
-            for index, (start, end, image) in enumerate(zip(times, times[1:] + [probe['duration']], images), 1):
-                raw = image.read_bytes()
-                source_check(raw.startswith(b'\xff\xd8\xff') and len(raw) <= 125 * 1024
-                             and 0 <= start < end, 'narrative_cut_evidence_invalid', 409)
-                shots.append(dict(id=f'shot-{index}', start_seconds=start, end_seconds=end,
-                    evidence_time=start, frame_sha256=hashlib.sha256(raw).hexdigest(),
-                    preview_image='data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')))
-            return shots
+                    '-filter_complex', filters,
+                    '-map', '[cuts]', *output_options, str(folder / 'cut-%03d.jpg'),
+                    '-map', '[samples]', *output_options, str(folder / 'sample-%03d.jpg')], budget, proxy)
+            shots = self._selected_cuts(folder, output.stdout, duration)
+            samples = []
+            longest_shot = max(shot['end_seconds'] - shot['start_seconds'] for shot in shots)
+            if len(shots) <= 3 or longest_shot > max(45, duration / 4):
+                frames = sorted(folder.glob('sample-*.jpg'))
+                times = [float(match) for match in _PTS.findall(output.stderr.decode('utf-8', errors='replace'))]
+                source_check(len(frames) == len(times) and 0 < len(frames) <= count
+                             and 0 <= times[0] <= times[-1] < duration
+                             and all(left < right for left, right in zip(times, times[1:])),
+                             'narrative_visual_evidence_unavailable', 409)
+                for index, (time, path) in enumerate(zip(times, frames, strict=True), 1):
+                    raw, _, _ = self.media._image(path.read_bytes(), 'overview')
+                    samples.append(_frame_evidence(f'sample-{index}', time, raw))
+                samples = _sample_windows(samples, duration)
+            return shots, samples
+
+    @staticmethod
+    def _selected_cuts(folder, metadata, duration):
+        peaks = [(float(time), float(score)) for time, score in
+                 _SCENE_SCORES.findall(metadata.decode('utf-8', errors='replace'))]
+        images = sorted(folder.glob('cut-*.jpg'))
+        source_check(len(images) == len(peaks) and bool(images), 'narrative_cut_evidence_unavailable', 409)
+        source_check(len(peaks) <= MAX_CUT_PEAKS, 'narrative_shot_limit', 413)
+        cut_rows = _limit_cut_peaks(_cut_peaks([(time, score, image) for (time, score), image in
+                                               zip(peaks, images, strict=True)]))
+        shot_ends = [time for time, _, _ in cut_rows[1:]] + [duration]
+        max_frame_bytes = min(125 * 1024, MAX_CUT_IMAGE_BYTES // len(cut_rows))
+        shots = []
+        for index, ((start, score, image), end) in enumerate(zip(cut_rows, shot_ends, strict=True), 1):
+            raw = image.read_bytes()
+            source_check(raw.startswith(b'\xff\xd8\xff') and 0 <= start < end, 'narrative_cut_evidence_invalid', 409)
+            if len(raw) > max_frame_bytes:
+                raw = _compact_cut_image(raw, max_frame_bytes)
+            shot = dict(_frame_evidence(f'shot-{index}', start, raw), start_seconds=start, end_seconds=end)
+            if index > 1:
+                shot.update(cut_score=score, cut_confidence='strong' if score >= STRONG_SCENE_SCORE else 'weak')
+            shots.append(shot)
+        return shots
 
 
 def _validate_transcript(lines, duration):

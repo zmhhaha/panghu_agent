@@ -63,6 +63,69 @@ def learn(service, domain, index, *, owner='alice'):
     return service.get_source(owner, domain, row['id'])
 
 
+def test_storyboard_reanalysis_keeps_original_links_and_promotes_only_success(tmp_path, monkeypatch):
+    path = tmp_path / 'legacy.sqlite3'
+    engine = Engine()
+    legacy = NarrativeLearningService(path, engine)
+    previous = learn(legacy, 'storyboard', 0)
+    with legacy._db(write=True) as db:
+        db.execute('DROP INDEX narrative_live_source')
+        db.execute("""CREATE UNIQUE INDEX narrative_live_source
+            ON narrative_sources(owner, domain, url) WHERE state != 'failed'""")
+    service = NarrativeLearningService(path, engine)
+    assert service.get_source('alice', 'storyboard', previous['id'])['can_reanalyze']
+    attempt = service.submit_source('alice', 'storyboard', 'redo-1', URLS[0], reanalyze=True)
+    assert attempt['id'] != previous['id']
+    assert service.submit_source('alice', 'storyboard', 'redo-parallel', URLS[0], reanalyze=True)['id'] == attempt['id']
+    assert service.list_sources('alice', 'storyboard')[0]['id'] == attempt['id']
+
+    analyze = engine.analyze
+    def interrupted(*args, **kwargs):
+        raise ServiceError('narrative_model_call_failed', 502)
+
+    monkeypatch.setattr(engine, 'analyze', interrupted)
+    assert service.advance()
+    assert service.get_source('alice', 'storyboard', attempt['id'])['state'] == 'failed'
+    assert service.list_sources('alice', 'storyboard')[0]['id'] == previous['id']
+
+    def improved(*args, **kwargs):
+        study = analyze(*args, **kwargs)
+        study.update(transcript=[], coverage=dict(frame_scope='cut_start_frames_and_visual_samples',
+                                                  storyboard_analysis_version=2))
+        study['visual_evidence'] = [
+            dict(id='sample-1', start_seconds=0, end_seconds=10, evidence_time=3.05,
+                 description='从座位平面图引入问题', frame_sha256='a' * 64,
+                 preview_image='data:image/jpeg;base64,/9j/'),
+        ]
+        study['candidates'][0]['evidence'] = [
+            dict(evidence_id='sample-1', start_seconds=0, end_seconds=10, label='平面图用于设置问题'),
+        ]
+        return study
+
+    monkeypatch.setattr(engine, 'analyze', improved)
+    queued = service.submit_source('alice', 'storyboard', 'redo-2', URLS[0], reanalyze=True)
+    assert service.advance()
+    current = service.get_source('alice', 'storyboard', queued['id'])
+    assert current['state'] == 'completed' and not current['can_reanalyze']
+    assert 'preview_image' not in current['visual_evidence'][0]
+    assert current['candidates'][0]['evidence_kind'] == 'storyboard_visual_sample'
+    assert current['candidates'][0]['evidence'][0]['evidence_time'] == 3.05
+    assert service.get_source('alice', 'storyboard', previous['id'])['candidates'] == previous['candidates']
+    assert [item['id'] for item in service.list_sources('alice', 'storyboard')] == [current['id']]
+    assert service.submit_source('alice', 'storyboard', 'redo-3', URLS[0], reanalyze=True)['id'] == current['id']
+    assert service.submit_source('alice', 'storyboard', 'redo-1', URLS[0], reanalyze=True)['id'] == attempt['id']
+    with pytest.raises(ServiceError, match='narrative_learning_request_conflict'):
+        service.submit_source('alice', 'storyboard', 'redo-1', URLS[0])
+    with pytest.raises(ServiceError, match='narrative_learning_reanalysis_not_supported'):
+        service.submit_source('alice', 'script', 'redo-script', URLS[0], reanalyze=True)
+
+    monkeypatch.setattr(engine, 'analyze', interrupted)
+    script = service.submit_source('alice', 'script', 'original-script', URLS[0])
+    assert service.advance()
+    assert [item['id'] for item in service.list_sources('alice', 'script')] == [script['id']]
+    assert service.get_source('alice', 'script', script['id'])['storyboard_source_id'] == current['id']
+
+
 def test_relearning_without_speech_preserves_visual_evidence_and_manual_approval(service, monkeypatch):
     analyze = service.engine.analyze
 

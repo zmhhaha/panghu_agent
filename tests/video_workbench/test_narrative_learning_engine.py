@@ -105,6 +105,83 @@ def test_storyboard_grounding_sends_both_actual_frames():
     actual = [part['image_url']['url'] for part in messages.messages[0][1]['content'] if part['type'] == 'image_url']
     assert actual == [row['preview_image'] for row in _storyboard()]
     assert study['candidates'][0]['evidence'][-1]['start_seconds'] == 1
+    assert study['coverage']['storyboard_analysis_version'] == 2
+
+
+def _board_samples():
+    return [
+        dict(row, id=f'sample-{index + 1}', evidence_time=index + .25)
+        for index, row in enumerate(_storyboard())
+    ]
+
+
+def test_sparse_storyboard_uses_observations_without_creating_new_cuts():
+    shots = [dict(_storyboard()[0], end_seconds=2)]
+    samples = _board_samples()
+    source = Source(dict(source=_source(), transcript=[], shots=shots, visual_samples=samples))
+    model = Responses([
+        dict(frames=[dict(id='sample-1', description='先看完整机舱', onscreen_text='登机顺序'),
+                     dict(id='sample-2', description='固定机舱的一角逐层点亮', onscreen_text='')]),
+        dict(shots=[dict(id='shot-1', description='机舱总览')]),
+        _analysis('sample'),
+    ])
+    study = NarrativeLearningEngine(source, model).analyze('owner', 'storyboard', PUBLIC_URL)
+    assert study['coverage']['frame_scope'] == 'cut_start_frames_and_visual_samples'
+    assert study['coverage']['storyboard_analysis_version'] == 2
+    assert study['coverage']['supplemental_vision_frames'] == 2
+    assert [row['id'] for row in study['shots']] == ['shot-1']
+    assert study['visual_evidence'][0]['onscreen_text'] == '登机顺序'
+    assert study['visual_evidence'][0]['preview_image'] == samples[0]['preview_image']
+    candidate, = study['candidates']
+    assert candidate['evidence_kind'] == 'storyboard_visual_sample'
+    assert [row['evidence_time'] for row in candidate['evidence']] == [.25, 1.25]
+    assert candidate['evidence'][0]['frame_sha256'] == samples[0]['frame_sha256']
+    sent = json.loads(model.messages[-1][1]['content'][0]['text'])
+    assert sent['detected_cuts'] == []
+    assert all('preview_image' not in row for row in sent['evidence'])
+
+
+def test_identical_samples_do_not_support_a_visual_change_candidate():
+    shots = [dict(_storyboard()[0], end_seconds=2)]
+    samples = _board_samples()
+    samples[1].update(preview_image=samples[0]['preview_image'], frame_sha256=samples[0]['frame_sha256'])
+    source = Source(dict(source=_source(), transcript=[], shots=shots, visual_samples=samples))
+    model = Responses([
+        dict(frames=[dict(id='sample-1', description='同一画面'), dict(id='sample-2', description='同一画面')]),
+        dict(shots=[dict(id='shot-1', description='固定画面')]),
+        _analysis('sample'),
+    ])
+    study = NarrativeLearningEngine(source, model).analyze('owner', 'storyboard', PUBLIC_URL)
+    assert study['candidates'] == []
+    assert len(study['chapters']) == 2
+
+
+@pytest.mark.parametrize('measured_shots', [False, True])
+def test_storyboard_validation_uses_samples_when_detected_shots_are_insufficient(measured_shots):
+    shots = _storyboard() if measured_shots else [dict(_storyboard()[0], end_seconds=2)]
+    samples = _board_samples()
+    first, last = ('shot-1', 'shot-2') if measured_shots else ('sample-1', 'sample-2')
+    target = dict(source={'url': 'another', 'title': '异题材'}, topic='潮汐', shots=shots, transcript=[],
+                  visual_evidence=samples, coverage={'frame_scope': 'cut_start_frames_and_visual_samples'})
+    model = Responses([
+        dict(goal='明确解释', selection_reason='异题材可对照', first_id=first, last_id=last),
+        dict(suitable=True, factor='order', goal='哪版更清楚？', selection_reason='画面各有不同明暗',
+             evidence_ids=[first, last], shots=[
+                 dict(id=first, description='深色背景'), dict(id=last, description='浅色背景')]),
+        dict(factor='order', shots=[dict(source_shot_id=last), dict(source_shot_id=first)],
+             changes=[dict(location=first, summary='改变揭示时点')]),
+    ])
+    result = NarrativeLearningEngine(None, model).validate_case(
+        'owner', 'storyboard', dict(topic='日食'), dict(title='从总览推进局部'), target)
+    assert [row['id'] for row in result['original']['shots']] == [first, last]
+    assert result['revised']['shots'][0]['source_shot_id'] == last
+    planned = json.loads(model.messages[0][1]['content'][0]['text'])
+    if measured_shots:
+        assert 'evidence_scope' not in result['original']
+        assert 'visual_evidence' not in planned['target']
+    else:
+        assert result['original']['evidence_scope'] == result['revised']['evidence_scope'] == 'sampled_target_visual_sequence'
+        assert all('preview_image' not in row for row in planned['target']['visual_evidence'])
 
 
 def test_reject_model_hallucinated_evidence():

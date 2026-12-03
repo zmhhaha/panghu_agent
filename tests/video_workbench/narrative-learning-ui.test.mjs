@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {learningLoginPath, readLearningResponse, scriptEvidenceMode, shotSequence, sourceIssue, timeLabel, timestampLink,
-  visualEvidenceTime}
+import {learningLoginPath, readLearningResponse, scriptEvidenceMode, shotSequence, sourceIssue, storyboardEvidence,
+  timeLabel, timestampLink, visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
 
 test('original video timestamps retain the Bilibili part', () => {
@@ -44,6 +44,29 @@ test('visual script studies link to the observed frame and do not expose transcr
   assert.equal(scriptEvidenceMode({}), null);
   assert.equal(visualEvidenceTime({start_seconds: 6, evidence_time: 7.75}), 7.75);
   assert.equal(visualEvidenceTime({start_seconds: 6}), 6);
+});
+
+test('storyboard samples retain observed times and leave the hard cut count intact', () => {
+  const firstFrame = {start_seconds: 0, end_seconds: 17};
+  const samples = [
+    {start_seconds: 0, evidence_time: 1.5},
+    {start_seconds: 5, evidence_time: 7.75},
+  ];
+  const source = {
+    coverage: {frame_scope: 'cut_start_frames_and_visual_samples'},
+    shots: [firstFrame],
+    visual_evidence: samples,
+  };
+  const evidence = storyboardEvidence(source);
+  assert.equal(evidence.sampled, true);
+  assert.equal(evidence.cutCandidates, 0);
+  assert.deepEqual(evidence.shots, [firstFrame]);
+  assert.deepEqual(evidence.samples.map(visualEvidenceTime), [1.5, 7.75]);
+
+  const legacy = storyboardEvidence({shots: [firstFrame, {start_seconds: 17, end_seconds: 40}]});
+  assert.equal(legacy.sampled, false);
+  assert.equal(legacy.cutCandidates, 1);
+  assert.deepEqual(legacy.samples, []);
 });
 
 test('the workbench links directly to both learning libraries', () => {

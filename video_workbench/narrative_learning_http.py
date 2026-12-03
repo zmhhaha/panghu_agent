@@ -15,6 +15,7 @@ class LibraryRequest(BaseModel):
 class SubmitSource(LibraryRequest):
     request_id: str = Field(min_length=1, max_length=96)
     url: str = Field(min_length=1, max_length=4096)
+    reanalyze: bool = Field(default=False, strict=True)
 
 
 class BeginValidation(LibraryRequest):
@@ -78,7 +79,7 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
 
     @router.post('/sources', status_code=202)
     def submit_source(library: str, body: SubmitSource, owner=Depends(mutation)):
-        return service().submit_source(owner, library, body.request_id, body.url)
+        return service().submit_source(owner, library, body.request_id, body.url, reanalyze=body.reanalyze)
 
     @router.get('/sources/{source_id}')
     def get_source(library: str, source_id: str, owner=Depends(identity)):

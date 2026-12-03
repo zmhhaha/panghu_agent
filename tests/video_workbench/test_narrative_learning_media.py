@@ -8,7 +8,7 @@ import pytest
 
 from agent_service.contracts import ServiceError
 from test_remote_reference_media import Transport
-from video_workbench.narrative_learning_media import BilibiliNarrativeSource
+from video_workbench.narrative_learning_media import BilibiliNarrativeSource, _cut_peaks, _limit_cut_peaks
 from video_workbench.remote_reference_media import RemoteReferenceMedia
 
 
@@ -78,3 +78,61 @@ def test_visual_fallback_does_not_hide_transport_failures(tmp_path, monkeypatch)
     monkeypatch.setattr(adapter, '_json', unavailable)
     with pytest.raises(ServiceError, match='remote_reference_fetch_failed'):
         BilibiliNarrativeSource(adapter).acquire('script', URL)
+
+
+def test_storyboard_merges_adjacent_transition_peaks_and_keeps_opening_frame():
+    peaks = [(0, 0, 'opening'), (1.0, .31, 'first'), (1.067, .37, 'peak'),
+             (1.100, .21, 'tail'), (1.29, .23, 'weak'), (2.0, .5, 'strong')]
+    assert _cut_peaks(peaks) == [peaks[index] for index in (0, 2, 4, 5)]
+
+
+def test_weak_transitions_fill_unused_capacity_without_replacing_strong_cuts(monkeypatch):
+    monkeypatch.setattr('video_workbench.narrative_learning_media.MAX_SHOTS', 4)
+    peaks = [(0, 0, 'opening'), (1.0, .22, 'weakest'), (2.0, .32, 'strong'),
+             (3.0, .24, 'weak'), (4.0, .26, 'strongest-weak')]
+    assert _limit_cut_peaks(peaks) == [peaks[index] for index in (0, 2, 3, 4)]
+    dense = [peaks[0], *[(moment, .4, str(moment)) for moment in range(1, 5)]]
+    with pytest.raises(ServiceError, match='narrative_shot_limit'):
+        _limit_cut_peaks(dense)
+
+
+@pytest.mark.parametrize('weak_cut', [False, True])
+def test_storyboard_keeps_cut_evidence_distinct_from_full_source_samples(tmp_path, monkeypatch, source_media, weak_cut):
+    if weak_cut:
+        video = tmp_path / 'weak-cut.mp4'
+        ffmpeg = ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                  "nullsrc=size=320x180:rate=24:duration=10,geq=lum='if(lt(T,4),64,86)':cb=128:cr=128",
+                  '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                  '-threads', '1', str(video)]
+        subprocess.run(ffmpeg, capture_output=True, timeout=20, check=True)
+        source_media = video.read_bytes()
+    adapter = RemoteReferenceMedia(tmp_path / 'acquired', transport=Transport(source_media))
+    _bilibili(adapter, monkeypatch, audio=[])
+    scans = []
+    run = adapter._run
+
+    def track(command, *args):
+        if '-filter_complex' in command:
+            scans.append(command)
+        return run(command, *args)
+
+    monkeypatch.setattr(adapter, '_run', track)
+    result = BilibiliNarrativeSource(adapter).acquire('storyboard', URL)
+    assert len(scans) == 1
+    shots = result['shots']
+    assert len(shots) == 1 + weak_cut
+    assert shots[0]['start_seconds'] == 0 and 'cut_score' not in shots[0]
+    if weak_cut:
+        assert shots[0]['end_seconds'] == shots[1]['evidence_time'] == 4
+        assert .20 < shots[1]['cut_score'] < .30 and shots[1]['cut_confidence'] == 'weak'
+    assert shots[-1]['end_seconds'] == result['source']['duration_seconds'] == 10
+    samples = result['visual_samples']
+    assert [sample['id'] for sample in samples] == [f'sample-{index}' for index in range(1, 6)]
+    assert samples[0]['start_seconds'] == samples[0]['evidence_time'] == 0
+    assert 9 <= samples[-1]['evidence_time'] < samples[-1]['end_seconds'] == 10
+    for left, right in zip(samples, samples[1:]):
+        assert left['end_seconds'] == right['start_seconds']
+    for sample in samples:
+        assert 'cut_score' not in sample
+        raw = base64.b64decode(sample['preview_image'].split(',', 1)[1], validate=True)
+        assert raw.startswith(b'\xff\xd8\xff') and sha256(raw).hexdigest() == sample['frame_sha256']

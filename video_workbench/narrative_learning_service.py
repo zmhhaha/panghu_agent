@@ -21,14 +21,24 @@ REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 TASK_SECONDS = 60 * 60
 LOGGER = logging.getLogger(__name__)
 
+_STORYBOARD_ANALYSIS_VERSION = 2
+_SOURCE_ATTEMPT_INDEX = """
+    CREATE UNIQUE INDEX IF NOT EXISTS narrative_live_source
+        ON narrative_sources(owner, domain, url)
+        WHERE state IN ('queued', 'running') OR (domain='script' AND state='completed')
+"""
+
 _SOURCE_WITH_STORYBOARD = """
     SELECT source.*, storyboard.id AS storyboard_source_id,
            json_extract(storyboard.study, '$.source.title') AS storyboard_title
     FROM narrative_sources AS source
     LEFT JOIN narrative_sources AS storyboard
       ON source.domain='script' AND source.state='failed'
-     AND storyboard.owner=source.owner AND storyboard.domain='storyboard'
-     AND storyboard.url=source.url AND storyboard.state='completed'
+     AND storyboard.id=(
+        SELECT id FROM narrative_sources
+        WHERE owner=source.owner AND domain='storyboard' AND url=source.url AND state='completed'
+        ORDER BY completed_sequence DESC LIMIT 1
+     )
 """
 
 
@@ -70,10 +80,18 @@ def _uses_visual_samples(study):
     return (study.get('coverage') or {}).get('frame_scope') == 'script_visual_samples'
 
 
-def _checked_visual_evidence(study, duration):
+def _has_storyboard_samples(study):
+    return (study.get('coverage') or {}).get('frame_scope') == 'cut_start_frames_and_visual_samples'
+
+
+def _current_storyboard_analysis(study):
+    return (study.get('coverage') or {}).get('storyboard_analysis_version') == _STORYBOARD_ANALYSIS_VERSION
+
+
+def _checked_visual_evidence(study, duration, *, storyboard=False):
     samples = study.get('visual_evidence')
     _require(isinstance(samples, list) and 1 <= len(samples) <= 80
-             and not study.get('transcript') and not study.get('shots'),
+             and not study.get('transcript') and (storyboard or not study.get('shots')),
              'narrative_learning_visual_evidence_invalid')
     evidence = {}
     previous_end = 0
@@ -90,12 +108,17 @@ def _checked_visual_evidence(study, duration):
                                   description=_text(sample.get('description'), 1800))
         if sample.get('onscreen_text'):
             evidence[identity]['onscreen_text'] = _text(sample['onscreen_text'], 1000)
+        if storyboard:
+            preview = sample.get('preview_image')
+            _require(isinstance(preview, str) and len(preview) <= 176000
+                     and preview.startswith('data:image/jpeg;base64,'), 'narrative_learning_visual_evidence_invalid')
+            evidence[identity]['preview_image'] = preview
         previous_end = span['end_seconds']
     _require(math.isclose(previous_end, duration, abs_tol=.001), 'narrative_learning_visual_evidence_invalid')
     return evidence
 
 
-def _checked_study(study, url):
+def _checked_study(study, url, domain):
     source = study.get('source') or {}
     _require(source.get('request_url', source.get('url')) == url, 'narrative_learning_source_mismatch')
     _require(normalize_source_url(source.get('url')) == source['url']
@@ -106,7 +129,10 @@ def _checked_study(study, url):
     title = _text(source.get('title'), 400)
     topic = _text(study.get('topic'), 240)
     _require(_topic_key(topic), 'narrative_learning_topic_invalid')
-    visual = _checked_visual_evidence(study, duration) if _uses_visual_samples(study) else {}
+    script_samples = domain == 'script' and _uses_visual_samples(study)
+    storyboard_samples = domain == 'storyboard' and _has_storyboard_samples(study)
+    visual = _checked_visual_evidence(study, duration, storyboard=storyboard_samples) if (
+        script_samples or storyboard_samples) else {}
     candidates = []
     for value in study.get('candidates', []):
         evidence = []
@@ -128,7 +154,7 @@ def _checked_study(study, url):
             if isinstance(value.get(key), str):
                 candidate[key] = _text(value[key], 3000)
         if visual:
-            candidate['evidence_kind'] = 'visual_sample'
+            candidate['evidence_kind'] = 'storyboard_visual_sample' if storyboard_samples else 'visual_sample'
         candidates.append(candidate)
     _require(len(candidates) <= 40, 'narrative_learning_candidates_limit')
     chapters = []
@@ -177,8 +203,6 @@ class NarrativeLearningService:
                     state TEXT NOT NULL, stage TEXT NOT NULL, error TEXT, created_at REAL NOT NULL,
                     updated_at REAL NOT NULL, deadline_at REAL, completed_sequence INTEGER, study TEXT
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS narrative_live_source
-                    ON narrative_sources(owner, domain, url) WHERE state != 'failed';
                 CREATE TABLE IF NOT EXISTS narrative_validations (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
                     source_id TEXT NOT NULL REFERENCES narrative_sources(id), candidate_id TEXT NOT NULL,
@@ -233,6 +257,11 @@ class NarrativeLearningService:
                 CREATE INDEX IF NOT EXISTS narrative_skill_catalogue
                     ON narrative_skills(owner, domain, created_at);
             ''')
+        with self._db(write=True) as db:
+            index = db.execute("SELECT sql FROM sqlite_master WHERE name='narrative_live_source'").fetchone()
+            if index and "state != 'failed'" in index['sql']:
+                db.execute('DROP INDEX narrative_live_source')
+            db.execute(_SOURCE_ATTEMPT_INDEX)
 
     @contextmanager
     def _db(self, *, write=False):
@@ -287,12 +316,16 @@ class NarrativeLearningService:
             if details:
                 public.update({key: study[key] for key in ('chapters', 'candidates')}, coverage=study.get('coverage'),
                               summary=study.get('summary'),
-                              shots=[{key: shot[key] for key in ('id', 'start_seconds', 'end_seconds', 'description')
+                              shots=[{key: shot[key] for key in ('id', 'start_seconds', 'end_seconds', 'description',
+                                                               'cut_confidence', 'cut_score')
                                       if key in shot} for shot in study.get('shots', [])])
                 if transcript is not None:
                     public['transcript'] = transcript
-                if _uses_visual_samples(study):
-                    public['visual_evidence'] = study['visual_evidence']
+                if _uses_visual_samples(study) or _has_storyboard_samples(study):
+                    public['visual_evidence'] = [{key: value for key, value in sample.items()
+                                                  if key != 'preview_image'} for sample in study['visual_evidence']]
+            if row['domain'] == 'storyboard' and row['state'] == 'completed':
+                public['can_reanalyze'] = not _current_storyboard_analysis(study)
         return public
 
     @staticmethod
@@ -311,7 +344,9 @@ class NarrativeLearningService:
             rows = db.execute("""
                 WITH ranked_sources AS (
                     SELECT rowid AS source_rowid, row_number() OVER (
-                        PARTITION BY url ORDER BY state='failed', created_at DESC, rowid DESC
+                        PARTITION BY url ORDER BY CASE state
+                            WHEN 'queued' THEN 0 WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END,
+                            created_at DESC, rowid DESC
                     ) AS attempt_rank
                     FROM narrative_sources WHERE owner=? AND domain=?
                 )
@@ -463,16 +498,24 @@ class NarrativeLearningService:
             return self._source_public(source, details=True, transcript=transcript) | {
                 'affected_skill_ids': transcript['affected_skill_ids']}
 
-    def submit_source(self, owner, domain, request_id, url):
+    def submit_source(self, owner, domain, request_id, url, *, reanalyze=False):
         self._scope(owner, domain)
         url = normalize_source_url(url)
         _require(urlsplit(url).hostname == 'www.bilibili.com', 'narrative_learning_provider_unsupported')
         payload = {'url': url}
+        if reanalyze:
+            _require(domain == 'storyboard', 'narrative_learning_reanalysis_not_supported')
+            payload['reanalyze'] = True
         with self._db(write=True) as db:
             entity = self._request(db, owner, domain, 'source', request_id, payload)
             if entity is None:
-                found = db.execute("SELECT id FROM narrative_sources WHERE owner=? AND domain=? AND url=? AND state!='failed'",
-                                   (owner, domain, url)).fetchone()
+                found = db.execute("""SELECT id, state, study FROM narrative_sources
+                    WHERE owner=? AND domain=? AND url=? AND state IN ('queued', 'running', 'completed')
+                    ORDER BY state='completed', completed_sequence DESC, rowid DESC LIMIT 1
+                """, (owner, domain, url)).fetchone()
+                if (reanalyze and found and found['state'] == 'completed'
+                        and not _current_storyboard_analysis(json.loads(found['study']))):
+                    found = None
                 entity = found['id'] if found else uuid4().hex
                 if found is None:
                     _require(self.engine is not None, 'narrative_learning_unavailable', 503)
@@ -627,12 +670,17 @@ class NarrativeLearningService:
 
     def _targets(self, db, source, study, *, only_id=None, after_sequence=0):
         topic = _topic_key(study['topic'])
+        seen = set()
         for row in db.execute('SELECT * FROM narrative_sources WHERE owner=? AND domain IN (?,?) '
                               "AND state='completed' AND url != ? AND completed_sequence>? "
                               'AND (? IS NULL OR id=?) ORDER BY completed_sequence DESC',
                               (source['owner'], *self._target_domains(source['domain']), source['url'],
                                after_sequence, only_id, only_id)):
             target_study = self._effective_study(db, row)
+            key = (row['domain'], target_study['source']['url'])
+            if key in seen:
+                continue
+            seen.add(key)
             if (not _uses_visual_samples(target_study) and target_study['source']['url'] != study['source']['url']
                     and _topic_key(target_study['topic']) != topic):
                 yield dict(id=row['id'], domain=row['domain'], study=target_study)
@@ -845,7 +893,7 @@ class NarrativeLearningService:
     def _learn(self, row):
         study = _checked_study(self.engine.analyze(row['owner'], row['domain'], row['url'],
                              deadline_at=row['deadline_at'], progress=lambda stage: self._progress('sources', row, stage)),
-                             row['url'])
+                             row['url'], row['domain'])
         packed = _pack(study)
         with self._db(write=True) as db:
             if self._finish(db, 'sources', row, state='completed', stage='completed'):

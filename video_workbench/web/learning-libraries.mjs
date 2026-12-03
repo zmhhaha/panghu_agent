@@ -61,6 +61,17 @@ export function visualEvidenceTime(item) {
   return Number.isFinite(item.evidence_time) ? item.evidence_time : item.start_seconds;
 }
 
+export function storyboardEvidence(source) {
+  const shots = rows(source.shots);
+  const sampled = source.coverage?.frame_scope === 'cut_start_frames_and_visual_samples';
+  return {
+    shots,
+    samples: sampled ? rows(source.visual_evidence) : [],
+    cutCandidates: Math.max(0, shots.length - 1),
+    sampled,
+  };
+}
+
 export function timestampLink(value, seconds) {
   try {
     const url = new URL(value);
@@ -301,6 +312,9 @@ function mount(doc) {
         row.append(link || element('span', text), doc.createTextNode(' '));
       }
       row.append(element('span', segmentText(item)));
+      if (item.cut_confidence === 'weak') {
+        row.append(doc.createTextNode(' '), element('small', '待核对切点', 'learning-meta'));
+      }
       if (visual && item.onscreen_text) {
         row.append(element('p', '画内文字 · ' + item.onscreen_text, 'learning-meta'));
       }
@@ -384,17 +398,30 @@ function mount(doc) {
     const sourceUrl = source.source_url || source.url;
     const evidenceMode = library === 'script' ? scriptEvidenceMode(source) : null;
     const visual = evidenceMode === 'visual';
+    const storyboard = library === 'storyboard' ? storyboardEvidence(source) : null;
     const link = originalLink(sourceUrl, null, '查看原片');
-    if (link) detail.append(link);
+    if (source.state === 'completed' && storyboard && source.can_reanalyze === true
+        && !form.querySelector('button').disabled && timestampLink(source.url, null)) {
+      const controls = element('div', null, 'learning-controls');
+      if (link) controls.append(link);
+      controls.append(button('重新分析', () => submitLearningSource({url: source.url, reanalyze: true})));
+      detail.append(controls);
+    } else if (link) {
+      detail.append(link);
+    }
     if (visual) {
       detail.append(element('p', '画面叙事分析根据抽样画面中的动作、画内文字和情节推进整理。可按时间点回看核对。', 'learning-muted'));
+    }
+    if (storyboard?.sampled) {
+      detail.append(element('p', '按抽样时间点回看构图、图层、渐变和画面节奏。', 'learning-muted'));
     }
     if (source.state === 'failed') {
       const issue = sourceIssue(source.error);
       detail.append(element('p', issue.message));
       const controls = element('div', null, 'learning-controls');
       if (issue.retry && !form.querySelector('button').disabled && timestampLink(sourceUrl, null)) {
-        controls.append(button('重新学习', () => submitLearningSource(sourceUrl)));
+        const payload = storyboard ? {url: source.url, reanalyze: true} : {url: sourceUrl};
+        controls.append(button(storyboard ? '重新分析' : '重新学习', () => submitLearningSource(payload)));
       }
       if (library === 'script' && /^[a-f0-9]{32}$/.test(source.storyboard_source_id || '')) {
         const related = element('a', '查看这部原片的分镜学习', 'button secondary');
@@ -411,13 +438,17 @@ function mount(doc) {
     }
     if (structure.length) {
       const section = element('section');
-      section.append(element('h3', library === 'script' ? '整片叙事结构' : '片段编排'));
+      const heading = library === 'script' ? '整片叙事结构' : storyboard.sampled ? '画面编排与节奏' : '片段编排';
+      section.append(element('h3', heading));
       const list = element('ol', null, 'learning-ordered');
+      const chapterKind = library === 'script' ? '章节' : storyboard.sampled ? '段落' : '镜头';
       for (const [index, chapter] of structure.entries()) {
         const item = element('li', null, 'learning-card');
-        item.append(element('h3', chapter.title || (library === 'script' ? '章节 ' : '镜头 ') + (index + 1)));
-        const timestamp = Number.isFinite(chapter.start_seconds)
-          && originalLink(sourceUrl, chapter.start_seconds, '回看 ' + timeLabel(chapter.start_seconds));
+        item.append(element('h3', chapter.title || `${chapterKind} ${index + 1}`));
+        const sample = storyboard?.samples.find(frame => frame.start_seconds >= chapter.start_seconds
+          && frame.start_seconds < chapter.end_seconds);
+        const start = sample ? visualEvidenceTime(sample) : chapter.start_seconds;
+        const timestamp = Number.isFinite(start) && originalLink(sourceUrl, start, '回看 ' + timeLabel(start));
         if (timestamp) item.append(timestamp);
         if (segmentText(chapter)) item.append(element('p', segmentText(chapter)));
         const tutorial = tutorialLinks(chapter, sourceUrl);
@@ -433,14 +464,17 @@ function mount(doc) {
       section.append(list);
       detail.append(section);
     }
-    if (library === 'storyboard' && rows(source.shots).length) {
+    if (storyboard?.shots.length) {
       const cuts = element('details', null, 'technical-details learning-explanation');
-      cuts.append(element('summary', '镜头顺序与切点'), evidenceList(source.shots, sourceUrl));
+      const summary = `检测到的切点 · ${storyboard.cutCandidates} 处`;
+      cuts.append(element('summary', summary), evidenceList(storyboard.shots, sourceUrl));
       detail.append(cuts);
     }
-    if (visual && rows(source.visual_evidence).length) {
+    const observed = visual ? rows(source.visual_evidence) : storyboard?.samples;
+    if (observed?.length) {
       const samples = element('details', null, 'technical-details learning-explanation');
-      samples.append(element('summary', '回看抽样画面'), evidenceList(source.visual_evidence, sourceUrl, visual));
+      const summary = storyboard ? `回看画面变化 · ${observed.length} 个时间点` : '回看抽样画面';
+      samples.append(element('summary', summary), evidenceList(observed, sourceUrl, true));
       detail.append(samples);
     }
     const section = element('section');
@@ -453,7 +487,11 @@ function mount(doc) {
       if (candidate.technique) item.append(element('p', candidate.technique));
       if (candidate.applicability) item.append(element('p', candidate.applicability, 'learning-muted'));
       if (candidate.limitations) item.append(element('p', candidate.limitations, 'learning-muted'));
-      if (rows(candidate.evidence).length) item.append(evidenceList(candidate.evidence, sourceUrl, visual));
+      const isSampledCandidate = candidate.evidence_kind === 'storyboard_visual_sample';
+      if (isSampledCandidate) item.append(element('p', '依据 · 画面采样', 'learning-meta'));
+      if (rows(candidate.evidence).length) {
+        item.append(evidenceList(candidate.evidence, sourceUrl, visual || isSampledCandidate));
+      }
       const tutorial = tutorialLinks(candidate, sourceUrl);
       if (tutorial.hasChildNodes()) item.append(tutorial);
       item.append(candidateAction(source, candidate));
@@ -752,6 +790,9 @@ function mount(doc) {
     }
     const revised = row.revision ?? row.revised;
     if (row.original || revised) {
+      if ([row.original, revised].some(version => version?.evidence_scope === 'sampled_target_visual_sequence')) {
+        detail.append(element('p', 'A/B 版使用目标原片的抽样画面进行编排对照。', 'learning-muted'));
+      }
       if (library === 'script' && (rows(row.original?.passages).length || rows(revised?.passages).length)) {
         renderPassages(row, revised);
       } else {
@@ -823,7 +864,10 @@ function mount(doc) {
     for (const content of [skill.technique, skill.applicability, skill.goal, skill.summary]) {
       if (typeof content === 'string') detail.append(element('p', content, 'learning-whitespace'));
     }
-    if (rows(skill.evidence).length) detail.append(evidenceList(skill.evidence, skill.source_url ?? skill.url));
+    if (rows(skill.evidence).length) {
+      const sampled = skill.evidence_kind === 'storyboard_visual_sample' || skill.evidence_kind === 'visual_sample';
+      detail.append(evidenceList(skill.evidence, skill.source_url ?? skill.url, sampled));
+    }
     if (rows(skill.cases).length) {
       const cases = element('section');
       cases.append(element('h3', '同一用途的原片案例'));
@@ -993,10 +1037,12 @@ function mount(doc) {
     notification();
     action?.();
   });
-  function submitLearningSource(url, afterSubmit) {
-    return mutate(() => request(root + '/sources', {url}), async result => {
+  function submitLearningSource(payload, afterSubmit) {
+    return mutate(() => request(root + '/sources', payload), async result => {
       afterSubmit?.();
-      notification('学习请求已提交。');
+      const message = result.state === 'completed' ? '已打开已有学习结果。'
+        : payload.reanalyze ? '重新分析已提交。' : '学习请求已提交。';
+      notification(message);
       await choose('sources', result.id);
     });
   }
@@ -1004,7 +1050,7 @@ function mount(doc) {
     event.preventDefault();
     const url = urlInput.value.trim();
     if (!timestampLink(url, null)) return notification(null, new Error('请填写有效的视频播放页链接。'));
-    submitLearningSource(url, () => { urlInput.value = ''; });
+    submitLearningSource({url}, () => { urlInput.value = ''; });
   });
   window.addEventListener('pagehide', () => {
     clearTimeout(refreshTimer);
