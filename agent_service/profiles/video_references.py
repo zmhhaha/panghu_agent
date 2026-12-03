@@ -76,6 +76,11 @@ def reference_urls(*texts):
     return result
 
 
+def strip_reference_urls(text):
+    """Omit source links from guidance without treating them as project references."""
+    return _URL.sub(lambda match: match.group()[len(_url_text(match.group())):], text)
+
+
 def _preserve_markers(description, inputs, maximum):
     markers = list(dict.fromkeys(match.group() for text in inputs
         if reference_urls(text) for match in _MARKER.finditer(text)))

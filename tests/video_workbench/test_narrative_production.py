@@ -1,3 +1,4 @@
+import hashlib
 import re
 
 from fastapi.testclient import TestClient
@@ -5,6 +6,7 @@ import pytest
 
 from test_joint_plan_api import Gateway, start
 from test_narrative_learning_service import Engine, URLS
+from agent_service.profiles.video_references import reference_urls
 from video_workbench.app import create_app
 from video_workbench.learning_library_pages import GALLERY_CSS
 from video_workbench.narrative_learning_service import NarrativeLearningService
@@ -82,6 +84,7 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(
                     json=dict(request_id='human', decision='approve')).json()['skill_id']
             file = client.get(f"{routes[domain]}/skills/{published[domain]}/SKILL.md")
             assert file.status_code == 200 and 'SKILL.md' in file.headers['content-disposition']
+            assert URLS[0] in file.text
             if publication_mode == 'automatic':
                 assert '学习后自动收录' in file.text and '获批用途' not in file.text
             files[domain] = file.text
@@ -104,14 +107,21 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(
 
         snapshots = sent(first)
         assert {s['library']: s['id'] for s in snapshots} == published
-        assert {s['library']: s['skill_md'] for s in snapshots} == files
         if mode == 'style':
             assert 'narrative_wikiskills' not in first['document']
             style = first['document']['project']['style']
-            assert style.startswith('画风清晰\n\n') and all(text in style for text in files.values())
+            assert style.startswith('画风清晰\n\n')
+            assert not reference_urls(style)
+            for snapshot in snapshots:
+                excerpt = snapshot['skill_md']
+                assert excerpt in style
+                assert snapshot['skill_md_sha256'] == hashlib.sha256(excerpt.encode()).hexdigest()
+                assert excerpt == files[snapshot['library']].replace(URLS[0], '山脉')
             long_style = '字' * 3950
             _, full = plan('existing-long-style', style=long_style)
             assert full['document']['project']['style'] == long_style and not sent(full)
+        else:
+            assert {s['library']: s['skill_md'] for s in snapshots} == files
         version, = client.get(f"/api/projects/{historical['id']}/joint-plan").json()['versions']
         assert version['offered_narrative_wikiskills'] == snapshots
         _, disabled = plan('plan-no-libraries', use_wikiskill=False)
