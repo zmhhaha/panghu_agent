@@ -1,9 +1,10 @@
-"""Bounded Bilibili captions, speech recognition, and measured cut acquisition."""
+"""Bounded Bilibili captions, speech recognition, and visual evidence acquisition."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ from .remote_reference_media import _Budget, _RangeProxy, _url, normalize_source
 
 MAX_SECONDS = 3600
 MAX_SHOTS = 180
+MAX_SCRIPT_FRAMES = 16
 ASR_WINDOW_SECONDS = 15
 _PTS = re.compile(r'\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:\s*([-\d.e+]+)')
 
@@ -74,10 +76,18 @@ class BilibiliNarrativeSource:
         source = dict(url=descriptor['source_url'], request_url=url, title=descriptor['title'], duration_seconds=duration,
                       source_id=descriptor['source_id'], source_snapshot_sha256=descriptor['source_snapshot_sha256'])
         transcript, transcript_kind = [], None
+        shots = []
         if domain == 'script':
-            transcript, transcript_kind = self._transcript(descriptor, cid, audio, headers, budget)
-            source_check(bool(transcript), 'narrative_source_no_speech')
-        shots = self._shots(video_url, headers, budget, duration) if domain == 'storyboard' else []
+            try:
+                transcript, transcript_kind = self._transcript(descriptor, cid, audio, headers, budget)
+            except ServiceError as error:
+                if error.code not in {'narrative_source_no_audio', 'narrative_source_no_speech'}:
+                    raise
+            if not transcript:
+                transcript_kind = None
+                shots = self._script_frames(descriptor, video_url, headers, budget)
+        elif domain == 'storyboard':
+            shots = self._shots(video_url, headers, budget, duration)
         if shots:
             source['duration_seconds'] = shots[-1]['end_seconds']
         return dict(source=source, transcript=transcript, shots=shots, transcript_kind=transcript_kind)
@@ -169,6 +179,40 @@ class BilibiliNarrativeSource:
             lines = self.recognizer.transcribe(wav_path, deadline_at=budget.deadline_at)
         return _validate_transcript(lines, duration), 'automatic_speech_recognition'
 
+    def _script_frames(self, descriptor, video_url, headers, budget):
+        frames = []
+        with (tempfile.TemporaryDirectory(prefix='narrative-visual-', dir=self.media.root) as directory,
+              _RangeProxy(self.media.transport, video_url, budget, headers) as proxy):
+            probe = self.media._probe(proxy, budget)
+            duration = probe['duration']
+            source_check(abs(duration - descriptor['duration_seconds']) <= 2, 'narrative_video_incomplete', 409)
+            source_check(0 < duration <= MAX_SECONDS, 'narrative_source_duration_unsupported', 413)
+            video = probe['selected']
+            source_check(video['width'] == descriptor['width'] and video['height'] == descriptor['height'],
+                         'remote_reference_quality_changed', 409)
+            source = dict(descriptor, duration_seconds=duration)
+            count = min(MAX_SCRIPT_FRAMES, math.ceil(duration / 2))
+            # Seek close to the end but leave room for the next presentation frame.
+            tail = duration - min(duration / 3, max(.5, 2 / (video['fps'] or 1)))
+            for index in range(count):
+                requested = tail * index / max(1, count - 1)
+                target = Path(directory) / f'frame-{index:02d}.png'
+                actual, _, _ = self.media._decode(proxy, budget, target, requested, source, None, 'overview')
+                if frames and actual == frames[-1]['evidence_time']:
+                    continue
+                raw, _, _ = self.media._image(target.read_bytes(), 'overview')
+                frames.append(dict(id=f'visual-{len(frames) + 1}', evidence_time=actual,
+                    frame_sha256=hashlib.sha256(raw).hexdigest(),
+                    preview_image='data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')))
+        source_check(bool(frames), 'narrative_visual_evidence_unavailable', 409)
+        # These windows partition the timeline for chapter reconstruction. The
+        # measured evidence is the single frame time, not a continuous recording.
+        boundaries = [0.0] + [(left['evidence_time'] + right['evidence_time']) / 2
+                              for left, right in zip(frames, frames[1:])] + [duration]
+        for index, frame in enumerate(frames):
+            frame.update(start_seconds=boundaries[index], end_seconds=boundaries[index + 1])
+        return frames
+
     def _shots(self, media_url, headers, budget, duration):
         with tempfile.TemporaryDirectory(prefix='narrative-cuts-', dir=self.media.root) as directory:
             folder = Path(directory)
@@ -256,7 +300,7 @@ class ZipformerNarrativeASR:
                 stream.accept_waveform(16000, np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768)
                 recognizer.decode_stream(stream)
                 text = stream.result.text.replace('<unk>', '［听不清］').strip()
-                if text:
+                if text.replace('［听不清］', '').strip():
                     # The seek window is measured in PCM samples and remains
                     # valid even when the recognizer omits token time spans.
                     rows.append(dict(start_seconds=offset, end_seconds=offset + len(pcm) / 32000,

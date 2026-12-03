@@ -63,6 +63,56 @@ def learn(service, domain, index, *, owner='alice'):
     return service.get_source(owner, domain, row['id'])
 
 
+def test_relearning_without_speech_preserves_visual_evidence_and_manual_approval(service, monkeypatch):
+    analyze = service.engine.analyze
+
+    def analyze_silent(owner, domain, url, **kwargs):
+        if url != URLS[0]:
+            return analyze(owner, domain, url, **kwargs)
+        study = analyze(owner, domain, url, **kwargs)
+        study.update(transcript=[], coverage={'frame_scope': 'script_visual_samples'}, visual_evidence=[
+            dict(id='visual-1', start_seconds=0, end_seconds=10, evidence_time=4.25,
+                 frame_sha256='a' * 64, description='角色举起号码牌', onscreen_text='第七号'),
+        ])
+        study['candidates'][0]['evidence'] = [
+            dict(evidence_id='visual-1', start_seconds=0, end_seconds=10, label='角色举起号码牌'),
+        ]
+        return study
+
+    def no_speech(*args, **kwargs):
+        raise ServiceError('narrative_source_no_speech', 422)
+
+    monkeypatch.setattr(service.engine, 'analyze', no_speech)
+    old = service.submit_source('alice', 'script', 'first-attempt', URLS[0])
+    assert service.advance()
+    monkeypatch.setattr(service.engine, 'analyze', analyze_silent)
+    source = learn(service, 'script', 0)
+    assert source['state'] == 'completed' and 'transcript' not in source
+    assert [row['id'] for row in service.list_sources('alice', 'script')] == [source['id']]
+    assert service.get_source('alice', 'script', old['id'])['error'] == 'narrative_source_no_speech'
+    assert source['coverage']['frame_scope'] == 'script_visual_samples'
+    assert source['visual_evidence'][0]['onscreen_text'] == '第七号'
+    with pytest.raises(ServiceError, match='narrative_learning_transcript_not_available'):
+        service.get_transcript('alice', 'script', source['id'])
+    candidate, = source['candidates']
+    assert candidate['evidence_kind'] == 'visual_sample'
+    assert candidate['evidence'][0]['evidence_time'] == 4.25
+    assert candidate['evidence'][0]['frame_sha256'] == 'a' * 64
+
+    target = learn(service, 'script', 3)
+    with pytest.raises(ServiceError, match='narrative_learning_target_not_found'):
+        service.begin_validation('alice', 'script', 'visual-target', target['id'], target['candidates'][0]['id'],
+                                 target_source_id=source['id'])
+    comparison = service.begin_validation('alice', 'script', 'test-method', source['id'], candidate['id'],
+                                          target_source_id=target['id'])
+    assert service.advance()
+    assert service.get_validation('alice', 'script', comparison['id'])['state'] == 'ready'
+    assert not service.list_skills('alice', 'script')
+    approved = service.review_validation('alice', 'script', 'approve-method', comparison['id'], 'approve')
+    assert approved['state'] == 'published'
+    assert '4.25 秒的画面' in service.published_markdown('alice', 'script', approved['skill_id'])
+
+
 @pytest.mark.parametrize('edited, segment, impact, stale', [
     ('source', 'speech-1', 'meaning', True),
     ('target', 'speech-1', 'meaning', True),

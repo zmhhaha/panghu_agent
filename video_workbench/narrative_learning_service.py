@@ -66,6 +66,35 @@ def _range(row, duration):
     return dict(start_seconds=start, end_seconds=end)
 
 
+def _uses_visual_samples(study):
+    return (study.get('coverage') or {}).get('frame_scope') == 'script_visual_samples'
+
+
+def _checked_visual_evidence(study, duration):
+    samples = study.get('visual_evidence')
+    _require(isinstance(samples, list) and 1 <= len(samples) <= 80
+             and not study.get('transcript') and not study.get('shots'),
+             'narrative_learning_visual_evidence_invalid')
+    evidence = {}
+    previous_end = 0
+    for sample in samples:
+        _require(isinstance(sample, dict), 'narrative_learning_visual_evidence_invalid')
+        span = _range(sample, duration)
+        identity = _text(sample.get('id'), 160)
+        moment, frame_hash = sample.get('evidence_time'), sample.get('frame_sha256')
+        _require(identity not in evidence and math.isclose(span['start_seconds'], previous_end, abs_tol=.001)
+                 and type(moment) in (int, float) and span['start_seconds'] <= moment <= span['end_seconds']
+                 and isinstance(frame_hash, str) and re.fullmatch(r'[0-9a-f]{64}', frame_hash) is not None,
+                 'narrative_learning_visual_evidence_invalid')
+        evidence[identity] = dict(span, id=identity, evidence_time=moment, frame_sha256=frame_hash,
+                                  description=_text(sample.get('description'), 1800))
+        if sample.get('onscreen_text'):
+            evidence[identity]['onscreen_text'] = _text(sample['onscreen_text'], 1000)
+        previous_end = span['end_seconds']
+    _require(math.isclose(previous_end, duration, abs_tol=.001), 'narrative_learning_visual_evidence_invalid')
+    return evidence
+
+
 def _checked_study(study, url):
     source = study.get('source') or {}
     _require(source.get('request_url', source.get('url')) == url, 'narrative_learning_source_mismatch')
@@ -77,6 +106,7 @@ def _checked_study(study, url):
     title = _text(source.get('title'), 400)
     topic = _text(study.get('topic'), 240)
     _require(_topic_key(topic), 'narrative_learning_topic_invalid')
+    visual = _checked_visual_evidence(study, duration) if _uses_visual_samples(study) else {}
     candidates = []
     for value in study.get('candidates', []):
         evidence = []
@@ -84,6 +114,11 @@ def _checked_study(study, url):
             frame = dict(_range(item, duration), description=_text(item.get('description', item.get('label')), 1800))
             if item.get('evidence_id') is not None:
                 frame['evidence_id'] = _text(item['evidence_id'], 160)
+            if visual:
+                sample = visual.get(frame.get('evidence_id'))
+                _require(sample and all(frame[key] == sample[key] for key in ('start_seconds', 'end_seconds')),
+                         'narrative_learning_visual_evidence_invalid')
+                frame.update(evidence_time=sample['evidence_time'], frame_sha256=sample['frame_sha256'])
             evidence.append(frame)
         _require(0 < len(evidence) <= 24, 'narrative_learning_candidate_evidence_missing')
         candidate = dict(id=uuid4().hex, title=_text(value.get('title'), 200),
@@ -92,6 +127,8 @@ def _checked_study(study, url):
         for key in ('evidence_kind', 'goal', 'limitations'):
             if isinstance(value.get(key), str):
                 candidate[key] = _text(value[key], 3000)
+        if visual:
+            candidate['evidence_kind'] = 'visual_sample'
         candidates.append(candidate)
     _require(len(candidates) <= 40, 'narrative_learning_candidates_limit')
     chapters = []
@@ -108,8 +145,11 @@ def _checked_study(study, url):
             if field in section:
                 chapter[field] = section[field]
         chapters.append(chapter)
-    return dict(study, source=dict(source, title=title), topic=topic, candidates=candidates,
-                chapters=sorted(chapters, key=lambda row: row['start_seconds']))
+    checked = dict(study, source=dict(source, title=title), topic=topic, candidates=candidates,
+                   chapters=sorted(chapters, key=lambda row: row['start_seconds']))
+    if visual:
+        checked['visual_evidence'] = list(visual.values())
+    return checked
 
 
 class NarrativeLearningService:
@@ -251,6 +291,8 @@ class NarrativeLearningService:
                                       if key in shot} for shot in study.get('shots', [])])
                 if transcript is not None:
                     public['transcript'] = transcript
+                if _uses_visual_samples(study):
+                    public['visual_evidence'] = study['visual_evidence']
         return public
 
     @staticmethod
@@ -294,19 +336,24 @@ class NarrativeLearningService:
         return row
 
     def _source_detail(self, db, row):
-        transcript = self._transcript(db, row) if row['study'] and row['domain'] == 'script' else None
+        transcript = self._transcript(db, row, allow_visual=True) if row['study'] and row['domain'] == 'script' else None
         return self._source_public(row, details=True, transcript=transcript)
 
     @staticmethod
-    def _transcript(db, source, revision=None):
+    def _transcript(db, source, revision=None, *, allow_visual=False):
         _require(source['state'] == 'completed' and source['study'], 'narrative_learning_source_not_completed', 409)
+        study = json.loads(source['study'])
+        if _uses_visual_samples(study):
+            if allow_visual:
+                return None
+            raise ServiceError('narrative_learning_transcript_not_available', 404)
         entry = db.execute('SELECT document FROM narrative_transcripts WHERE source_id=? '
                            'AND (? IS NULL OR revision=?) ORDER BY revision DESC LIMIT 1',
                            (source['id'], revision, revision)).fetchone()
         if entry:
             return json.loads(entry['document'])
         _require(revision in (None, 1), 'narrative_learning_transcript_revision_not_found', 404)
-        return dict(revision=1, segments=json.loads(source['study']).get('transcript', []), affected_skill_ids=[])
+        return dict(revision=1, segments=study.get('transcript', []), affected_skill_ids=[])
 
     def get_transcript(self, owner, domain, source_id, *, revision=None):
         self._scope(owner, domain)
@@ -586,12 +633,13 @@ class NarrativeLearningService:
                               (source['owner'], *self._target_domains(source['domain']), source['url'],
                                after_sequence, only_id, only_id)):
             target_study = self._effective_study(db, row)
-            if target_study['source']['url'] != study['source']['url'] and _topic_key(target_study['topic']) != topic:
+            if (not _uses_visual_samples(target_study) and target_study['source']['url'] != study['source']['url']
+                    and _topic_key(target_study['topic']) != topic):
                 yield dict(id=row['id'], domain=row['domain'], study=target_study)
 
     def _effective_study(self, db, row):
         study = json.loads(row['study'])
-        if row['domain'] == 'script':
+        if row['domain'] == 'script' and not _uses_visual_samples(study):
             transcript = self._transcript(db, row)
             study.update(transcript=transcript['segments'], transcript_revision=transcript['revision'])
         return study

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {learningLoginPath, readLearningResponse, shotSequence, sourceIssue, timeLabel, timestampLink}
+import {learningLoginPath, readLearningResponse, scriptEvidenceMode, shotSequence, sourceIssue, timeLabel, timestampLink,
+  visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
 
 test('original video timestamps retain the Bilibili part', () => {
@@ -26,12 +27,23 @@ test('animatic preserves each shot duration while playing the supplied order', (
   assert.deepEqual(shotSequence(shots).map(({id, duration}) => [id, duration]), [['later', 1.25], ['earlier', 3]]);
 });
 
-test('source failures distinguish missing evidence from a retryable analysis error', () => {
-  assert.match(sourceIssue('narrative_source_no_speech').message, /平台字幕或语音转写/);
-  assert.equal(sourceIssue('narrative_source_no_speech').retry, undefined);
+test('historical speech and audio failures can retry with the visual fallback', () => {
+  assert.match(sourceIssue('narrative_source_no_speech').message, /从画面分析叙事/);
+  assert.equal(sourceIssue('narrative_source_no_speech').retry, true);
+  assert.match(sourceIssue('narrative_source_no_audio').message, /从画面分析叙事/);
   assert.equal(sourceIssue('narrative_source_no_audio').retry, true);
   assert.equal(sourceIssue({code: 'narrative_model_items_invalid'}).retry, true);
   assert.equal(sourceIssue('narrative_shot_limit').retry, undefined);
+});
+
+test('visual script studies link to the observed frame and do not expose transcript editing', () => {
+  const transcript = {segments: [{text: '一段台词'}]};
+  const source = {coverage: {frame_scope: 'script_visual_samples'}, transcript};
+  assert.equal(scriptEvidenceMode(source), 'visual');
+  assert.equal(scriptEvidenceMode({transcript}), 'transcript');
+  assert.equal(scriptEvidenceMode({}), null);
+  assert.equal(visualEvidenceTime({start_seconds: 6, evidence_time: 7.75}), 7.75);
+  assert.equal(visualEvidenceTime({start_seconds: 6}), 6);
 });
 
 test('the workbench links directly to both learning libraries', () => {

@@ -16,7 +16,11 @@ def skill_markdown(skill):
              '## 应用方法', '', skill['technique'], '', '## 适用条件', '', skill['applicability'],
              '', '## 原片依据', '', skill['source_url'], '']
     for item in skill['evidence']:
-        lines.append(f"- {item['start_seconds']:g}–{item['end_seconds']:g} 秒　{item['description'][:300]}")
+        if 'evidence_time' in item:
+            at = f"{item['evidence_time']:g} 秒的画面"
+        else:
+            at = f"{item['start_seconds']:g}–{item['end_seconds']:g} 秒"
+        lines.append(f"- {at}　{item['description'][:300]}")
     return '\n'.join(lines) + '\n'
 
 
