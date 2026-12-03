@@ -27,7 +27,10 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
         for url in ('/dev/scripts/', '/dev/storyboards/', routes['script'] + '/skills'):
             assert client.get(url).status_code == 403
         login(editor)
-        assert all(client.get(url).status_code == 200 for url in ('/dev/scripts/', '/dev/storyboards/'))
+        for domain, url in [('script', '/dev/scripts/'), ('storyboard', '/dev/storyboards/')]:
+            page = client.get(url)
+            assert page.status_code == 200
+            assert f'data-library="{domain}"' in page.text
         assert client.get('/assets/animation-method-gallery.css').content == GALLERY_CSS.read_bytes()
         body = dict(request_id='source', url=URLS[0])
         del client.headers['X-CSRF-Token']

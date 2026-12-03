@@ -4,21 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>学习库 · Video Service</title>
+  <title>分镜与剪辑学习库 · Video Service</title>
   <link rel="stylesheet" href="/assets/animation-method-gallery.css">
   <link rel="stylesheet" href="/assets/learning-libraries.css">
   <script type="module" src="/assets/learning-libraries.mjs"></script>
 </head>
 <body class="learning-page">
   <header class="topbar">
-    <a class="brand" href="/dev/scripts/" aria-label="创作学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>创作学习库</strong></span></a>
-    <nav class="workspace-nav" aria-label="开发者工作台">
-      <a href="/dev/animations/">动画效果</a>
-      <a href="/dev/scripts/">剧本学习</a>
-      <a href="/dev/storyboards/">分镜与剪辑</a>
+    <a class="brand" href="/dev/storyboards/" aria-label="分镜与剪辑学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>分镜与剪辑学习库</strong></span></a>
+    <nav class="workspace-nav" aria-label="分镜与剪辑学习库导航">
+      <a href="/dev/storyboards/?view=sources" data-view="sources" aria-current="page">原片分镜</a>
+      <a href="/dev/storyboards/?view=validations" data-view="validations">剪辑 A/B 对照</a>
+      <a href="/dev/storyboards/?view=skills" data-view="skills">分镜 WikiSkill</a>
     </nav>
   </header>
-  <main class="workspace" id="learning-app">
+  <main class="workspace" id="learning-app" data-library="storyboard">
     <div class="workspace-actionbar">
       <div class="library-sync">
         <p id="learning-session" class="small muted" role="status">正在连接…</p>
@@ -26,7 +26,7 @@
       </div>
       <form id="learning-add-source">
         <div class="learning-submit-row">
-          <label for="learning-url">视频播放页链接<input type="url" id="learning-url" name="url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off"></label>
+          <label for="learning-url">分镜参考视频链接<input type="url" id="learning-url" name="url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off"></label>
           <button type="submit" class="button primary" disabled>开始学习</button>
         </div>
       </form>
@@ -40,20 +40,15 @@
     <section aria-labelledby="learning-title">
       <div class="page-heading">
         <div>
-          <h1 id="learning-title">学习库</h1>
-          <p id="learning-intro" class="muted"></p>
+          <h1 id="learning-title">分镜与剪辑学习库</h1>
+          <p class="muted">按时间点回看原片的镜头与切点，用同组素材比较两版剪辑。</p>
         </div>
       </div>
       <p id="learning-availability" class="message small" role="status" hidden>当前可浏览学习记录和验收对照。生成新记录需要连接模型服务。</p>
-      <nav class="gallery-scope learning-tabs" aria-label="记录类型">
-        <button class="button secondary" type="button" data-view="sources" aria-pressed="true">学习记录</button>
-        <button class="button secondary" type="button" data-view="validations" aria-pressed="false">验证记录</button>
-        <button class="button secondary" type="button" data-view="skills" aria-pressed="false">已发布 WikiSkill</button>
-      </nav>
       <div class="learning-columns">
         <aside class="panel learning-records" aria-labelledby="learning-list-title">
           <div class="panel-heading">
-            <h2 id="learning-list-title">学习记录</h2>
+            <h2 id="learning-list-title">原片分镜</h2>
             <span class="count" id="learning-count"></span>
           </div>
           <div class="learning-list" id="learning-list" aria-live="polite"></div>

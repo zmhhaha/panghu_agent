@@ -24,7 +24,6 @@
   width: min(33vw, 400px);
   min-width: 0;
 }
-.learning-page .learning-tabs { flex-wrap: wrap; }
 .learning-page .learning-columns {
   display: grid;
   grid-template-columns: minmax(230px, 285px) minmax(0, 1fr);
@@ -137,5 +136,4 @@
   .learning-navigation { grid-row: 2; grid-column: 1 / -1; }
   .learning-navigation a { padding: 6px 8px; font-size: 12px; }
   .learning-page #learning-add-source { flex-basis: 100%; }
-  .learning-page .learning-tabs .button { font-size: 13px; }
 }

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>剧本学习库 · Video Service</title>
+  <link rel="stylesheet" href="/assets/animation-method-gallery.css">
+  <link rel="stylesheet" href="/assets/learning-libraries.css">
+  <script type="module" src="/assets/learning-libraries.mjs"></script>
+</head>
+<body class="learning-page">
+  <header class="topbar">
+    <a class="brand" href="/dev/scripts/" aria-label="剧本学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>剧本学习库</strong></span></a>
+    <nav class="workspace-nav" aria-label="剧本学习库导航">
+      <a href="/dev/scripts/?view=sources" data-view="sources" aria-current="page">原片剧本</a>
+      <a href="/dev/scripts/?view=validations" data-view="validations">改稿对照</a>
+      <a href="/dev/scripts/?view=skills" data-view="skills">剧本 WikiSkill</a>
+    </nav>
+  </header>
+  <main class="workspace" id="learning-app" data-library="script">
+    <div class="workspace-actionbar">
+      <div class="library-sync">
+        <p id="learning-session" class="small muted" role="status">正在连接…</p>
+        <button id="learning-refresh" class="button secondary" type="button">手动刷新</button>
+      </div>
+      <form id="learning-add-source">
+        <div class="learning-submit-row">
+          <label for="learning-url">剧本参考视频链接<input type="url" id="learning-url" name="url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off"></label>
+          <button type="submit" class="button primary" disabled>开始学习</button>
+        </div>
+      </form>
+    </div>
+    <div class="message" id="learning-status" role="status" aria-live="polite" hidden></div>
+    <div class="message error" id="learning-error" role="alert" hidden>
+      <span id="learning-error-text"></span>
+      <button id="learning-retry" class="button secondary" type="button" hidden>重试</button>
+      <a id="learning-login" class="button secondary" href="/oauth2/start" hidden>重新登录</a>
+    </div>
+    <section aria-labelledby="learning-title">
+      <div class="page-heading">
+        <div>
+          <h1 id="learning-title">剧本学习库</h1>
+          <p class="muted">按章节回看原片，选择一条写法，在另一篇剧本里对照原稿和改稿。</p>
+        </div>
+      </div>
+      <p id="learning-availability" class="message small" role="status" hidden>当前可浏览学习记录和验收对照。生成新记录需要连接模型服务。</p>
+      <div class="learning-columns">
+        <aside class="panel learning-records" aria-labelledby="learning-list-title">
+          <div class="panel-heading">
+            <h2 id="learning-list-title">原片剧本</h2>
+            <span class="count" id="learning-count"></span>
+          </div>
+          <div class="learning-list" id="learning-list" aria-live="polite"></div>
+        </aside>
+        <section class="panel learning-detail" id="learning-detail" aria-label="记录详情" aria-busy="true"></section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

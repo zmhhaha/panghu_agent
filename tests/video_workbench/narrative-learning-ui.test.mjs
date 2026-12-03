@@ -25,10 +25,25 @@ test('animatic preserves each shot duration while playing the supplied order', (
   assert.deepEqual(shotSequence(shots).map(({id, duration}) => [id, duration]), [['later', 1.25], ['earlier', 3]]);
 });
 
-test('the workbench links to the same two independent entry paths as library navigation', () => {
-  for (const name of ['index.html', 'learning-libraries.html']) {
-    const html = readFileSync(new URL('../../video_workbench/web/' + name, import.meta.url), 'utf8');
-    assert.match(html, /href="\/dev\/scripts\//);
-    assert.match(html, /href="\/dev\/storyboards\//);
-  }
+test('the workbench links directly to both learning libraries', () => {
+  const html = readFileSync(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
+  assert.match(html, /href="\/dev\/scripts\/"/);
+  assert.match(html, /href="\/dev\/storyboards\/"/);
 });
+
+for (const [library, path, title] of [
+  ['script', '/dev/scripts/', '剧本学习库'],
+  ['storyboard', '/dev/storyboards/', '分镜与剪辑学习库'],
+]) {
+  test(library + ' has its own page title, headline and brand navigation', () => {
+    const html = readFileSync(new URL('../../video_workbench/web/' + library + '-learning.html', import.meta.url), 'utf8');
+    assert.ok(html.match(/<title>([^<]+)<\/title>/)?.[1].includes(title));
+    assert.equal(html.match(/<h1\b[^>]*>([^<]+)<\/h1>/)?.[1], title);
+    const header = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/)?.[1] || '';
+    assert.ok(header.includes(title));
+    const links = Array.from(header.matchAll(/href="([^"]+)"/g), ([, href]) => new URL(href, 'https://example.test' + path));
+    assert.ok(links.every(url => url.pathname === path));
+    assert.deepEqual(links.map(url => url.searchParams.get('view')).filter(Boolean).sort(),
+      ['skills', 'sources', 'validations']);
+  });
+}

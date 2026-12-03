@@ -3,10 +3,10 @@
 from pathlib import Path
 
 from fastapi import Depends
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
 
 
-PAGE = Path(__file__).with_name('web') / 'learning-libraries.html'
+WEB = Path(__file__).with_name('web')
 GALLERY_CSS = Path(__file__).with_name('animation_lab_web') / 'method-gallery.css'
 
 
@@ -16,6 +16,9 @@ def register_learning_library_pages(app, identity):
         return FileResponse(GALLERY_CSS, media_type='text/css')
 
     @app.get('/dev/scripts/', include_in_schema=False)
+    def script_learning_page(owner=Depends(identity)):
+        return FileResponse(WEB / 'script-learning.html', media_type='text/html')
+
     @app.get('/dev/storyboards/', include_in_schema=False)
-    def learning_library_page(owner=Depends(identity)):
-        return HTMLResponse(PAGE.read_text(encoding='utf-8'))
+    def storyboard_learning_page(owner=Depends(identity)):
+        return FileResponse(WEB / 'storyboard-learning.html', media_type='text/html')

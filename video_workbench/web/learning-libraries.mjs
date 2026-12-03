@@ -1,10 +1,5 @@
 import {createIntentKeys} from './model.mjs';
 
-const libraries = {
-  script: {path: '/dev/scripts/', title: '剧本学习库', intro: '沿原片梳理整片叙事，从章节中选择写法，在异题材稿件上验证。'},
-  storyboard: {path: '/dev/storyboards/', title: '分镜编排与剪辑库', intro: '回看原片的镜头顺序和切点，用两版可播放的分镜草稿验证所学技法。'},
-};
-const tabs = {sources: '学习记录', validations: '验证记录', skills: '已发布 WikiSkill'};
 const states = {
   queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成',
   waiting: '等待合适的验证稿', ready: '待人工验收', published: '已发布',
@@ -85,15 +80,15 @@ class ApiError extends Error {
 }
 
 function mount(doc) {
-  const entry = Object.entries(libraries).find(([, item]) => window.location.pathname.startsWith(item.path));
-  if (!entry) return;
-  const [library, config] = entry;
+  const library = doc.getElementById('learning-app')?.dataset.library;
+  if (!['script', 'storyboard'].includes(library)) return;
   const root = '/api/v1/learning-libraries/' + library;
   const get = id => doc.getElementById(id);
   const detail = get('learning-detail');
   const form = get('learning-add-source');
   const urlInput = get('learning-url');
-  const app = get('learning-app');
+  const sections = Array.from(doc.querySelectorAll('.workspace-nav [data-view]'));
+  const tabs = Object.fromEntries(sections.map(link => [link.dataset.view, link.textContent]));
   const current = {view: 'sources', id: null, detail: null, list: [], csrf: null, busy: false};
   const intents = createIntentKeys();
   const disposers = new Set();
@@ -817,7 +812,10 @@ function mount(doc) {
     clearDetail();
     const title = get('learning-list-title');
     title.textContent = tabs[view];
-    for (const toggle of app.querySelectorAll('[data-view]')) toggle.setAttribute('aria-pressed', String(toggle.dataset.view === view));
+    for (const link of sections) {
+      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
     return refresh();
   }
 
@@ -860,11 +858,6 @@ function mount(doc) {
     }
   }
 
-  doc.title = config.title + ' · Video Service';
-  get('learning-title').textContent = config.title;
-  get('learning-intro').textContent = config.intro;
-  doc.querySelector('.workspace-nav a[href="' + config.path + '"]')?.setAttribute('aria-current', 'page');
-  for (const toggle of app.querySelectorAll('[data-view]')) toggle.addEventListener('click', () => choose(toggle.dataset.view));
   get('learning-refresh').addEventListener('click', () => { notification(); refresh(); });
   get('learning-retry').addEventListener('click', () => retry?.());
   form.addEventListener('submit', event => {
