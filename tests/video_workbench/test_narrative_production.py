@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 from test_joint_plan_api import Gateway, start
 from test_narrative_learning_service import Engine, URLS
 from video_workbench.app import create_app
+from video_workbench.learning_library_pages import GALLERY_CSS
 from video_workbench.narrative_learning_service import NarrativeLearningService
 
 
@@ -27,6 +28,7 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
             assert client.get(url).status_code == 403
         login(editor)
         assert all(client.get(url).status_code == 200 for url in ('/dev/scripts/', '/dev/storyboards/'))
+        assert client.get('/assets/animation-method-gallery.css').content == GALLERY_CSS.read_bytes()
         body = dict(request_id='source', url=URLS[0])
         del client.headers['X-CSRF-Token']
         assert client.post(routes['script'] + '/sources', json=body).status_code == 403

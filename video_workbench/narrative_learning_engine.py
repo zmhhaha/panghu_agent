@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-from binascii import Error as Base64Error
 from dataclasses import dataclass
 import hashlib
 import json
@@ -439,7 +438,7 @@ class NarrativeLearningEngine:
             try:
                 prefix, encoded = shot.get('preview_image', '').split(',', 1)
                 raw = base64.b64decode(encoded, validate=True)
-            except (AttributeError, ValueError, Base64Error):
+            except (AttributeError, ValueError):
                 raw = b''
                 prefix = ''
             checksum = hashlib.sha256(raw).hexdigest()

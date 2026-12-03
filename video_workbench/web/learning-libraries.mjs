@@ -10,6 +10,10 @@ const states = {
   waiting: '等待合适的验证稿', ready: '待人工验收', published: '已发布',
   rejected: '未通过验收', approved: '已通过验收', active: '可供正式写作引用', paused: '暂停引用 · 待复核',
 };
+const badgeStyles = {
+  completed: 'completed', failed: 'failed', waiting: 'review', ready: 'review',
+  published: 'published', active: 'published', approved: 'published', rejected: 'failed', paused: 'stopped',
+};
 const stages = {
   source: '解析原片', resolving: '解析原片', transcript: '转写', transcribing: '转写',
   analyze: '整理学习结果', analyzing: '整理学习结果', analysis: '整理学习结果', learning: '学习原片',
@@ -111,6 +115,11 @@ function mount(doc) {
     return node;
   }
 
+  function statusBadge(status, stage) {
+    const text = [states[status] || '状态待核对', stage].filter(Boolean).join(' · ');
+    return element('span', text, ['badge', badgeStyles[status]].filter(Boolean).join(' '));
+  }
+
   function updateAvailability(available) {
     form.querySelector('button').disabled = !available || !current.csrf;
     urlInput.disabled = !available;
@@ -150,14 +159,15 @@ function mount(doc) {
     const list = get('learning-list');
     const items = current.list.map(item => {
       const node = button('', () => choose(current.view, item.id));
-      node.className = '';
+      node.className = 'learning-record';
       node.setAttribute('aria-pressed', String(item.id === current.id));
       node.append(element('strong', label(item) === '未命名记录' && current.view === 'validations'
         ? item.candidate_title || '写法验证' : label(item)));
       const status = item.state || item.status;
-      if (status) node.append(element('small', states[status] || '状态待核对'));
+      if (status) node.append(statusBadge(status));
       return node;
     });
+    get('learning-count').textContent = `${items.length} 条`;
     list.replaceChildren(...(items.length ? items : [
       element('p', current.view === 'sources' ? '提交一个视频链接后，学习进度会显示在这里。'
         : current.view === 'validations' ? '选择一条候选技法后，验证会显示在这里。' : '通过逐条验收并发布的技法会显示在这里。', 'learning-muted'),
@@ -171,12 +181,10 @@ function mount(doc) {
   }
 
   function panelHeading(title, row) {
-    const heading = element('header', null, 'learning-view-heading');
+    const heading = element('header', null, 'panel-heading learning-view-heading');
     heading.append(element('h2', title));
     if (row.state) {
-      const stage = stages[row.stage];
-      heading.append(element('span', [states[row.state] || '状态待核对',
-        stage && isActive(row) ? stage : ''].filter(Boolean).join(' · '), 'learning-meta'));
+      heading.append(statusBadge(row.state, isActive(row) ? stages[row.stage] : null));
     }
     detail.append(heading);
   }
@@ -229,7 +237,7 @@ function mount(doc) {
   }
 
   function connectCandidate(source, candidate) {
-    const panel = element('details', null, 'learning-explanation');
+    const panel = element('details', null, 'technical-details learning-explanation');
     panel.append(element('summary', '关联已收录写法'));
     panel.addEventListener('toggle', async () => {
       if (!panel.open || panel.children.length > 1) return;
@@ -313,7 +321,7 @@ function mount(doc) {
       detail.append(section);
     }
     if (library === 'storyboard' && rows(source.shots).length) {
-      const cuts = element('details', null, 'learning-explanation');
+      const cuts = element('details', null, 'technical-details learning-explanation');
       cuts.append(element('summary', '镜头顺序与切点'), evidenceList(source.shots, sourceUrl));
       detail.append(cuts);
     }
@@ -340,7 +348,7 @@ function mount(doc) {
   }
 
   function transcriptPanel(source, sourceUrl) {
-    const panel = element('details', null, 'learning-explanation');
+    const panel = element('details', null, 'technical-details learning-explanation');
     panel.append(element('summary', '查看或校正转写'));
     const form = element('form', null, 'learning-transcript-form');
     const segmentLabel = element('label', '选择原片句段');
@@ -397,7 +405,7 @@ function mount(doc) {
 
   function animatic(parent, shots, versionLabel) {
     const playing = element('div', null, 'learning-animatic');
-    const screen = element('div', null, 'learning-animatic-frame');
+    const screen = element('div', null, 'media-stage learning-animatic-frame');
     const caption = element('span');
     const timing = element('span', '', 'learning-meta');
     const track = element('progress');
@@ -458,8 +466,10 @@ function mount(doc) {
   }
 
   function renderVersion(comparison, record, title) {
-    const section = element('section', null, 'learning-card');
-    section.append(element('h3', title));
+    const section = element('section', null, 'comparison-card');
+    const heading = element('header');
+    heading.append(element('strong', title));
+    section.append(heading);
     const url = mediaUrl(record?.media_url);
     if (url) {
       const video = element('video');
@@ -468,12 +478,15 @@ function mount(doc) {
       video.preload = 'metadata';
       video.src = url;
       video.setAttribute('aria-label', title + '播放');
-      section.append(video);
+      const stage = element('div', null, 'media-stage');
+      stage.append(video);
+      section.append(stage);
     } else if (shotSequence(record?.shots).length) {
       animatic(section, record.shots, title);
     } else {
       const text = record?.text || (typeof record === 'string' ? record : '');
       const paragraphs = rows(record?.paragraphs);
+      const content = element('div', null, 'learning-version-text');
       if (paragraphs.length) {
         const originals = element('ol');
         for (const paragraph of paragraphs) {
@@ -481,10 +494,11 @@ function mount(doc) {
           if (paragraph.id) item.id = 'learning-paragraph-' + paragraph.id;
           originals.append(item);
         }
-        section.append(originals);
+        content.append(originals);
       } else {
-        section.append(element('p', text || '本版对照尚不可用。', 'learning-whitespace'));
+        content.append(element('p', text || '本版对照尚不可用。', 'learning-whitespace'));
       }
+      section.append(content);
     }
     comparison.append(section);
   }
@@ -504,7 +518,7 @@ function mount(doc) {
       const link = Number.isFinite(timestamp) && originalLink(row.target_source_url, timestamp,
         '回看验证稿 ' + timeLabel(timestamp));
       if (link) segment.append(link);
-      const comparison = element('div', null, 'learning-comparison');
+      const comparison = element('div', null, 'comparison-grid learning-comparison');
       renderVersion(comparison, left, '原稿');
       renderVersion(comparison, right, '改稿');
       segment.append(comparison);
@@ -540,7 +554,7 @@ function mount(doc) {
   }
 
   function approvalForm(row) {
-    const review = element('section', null, 'learning-review');
+    const review = element('section', null, 'panel learning-review');
     review.append(element('h3', '人工验收'));
     const note = element('label', '验收理由（选填）');
     const reason = element('textarea');
@@ -560,7 +574,7 @@ function mount(doc) {
   }
 
   function alternateSource(row) {
-    const panel = element('details', null, 'learning-explanation');
+    const panel = element('details', null, 'technical-details learning-explanation');
     panel.append(element('summary', '更换验证稿'));
     panel.addEventListener('toggle', async () => {
       if (!panel.open || panel.children.length > 1) return;
@@ -601,7 +615,8 @@ function mount(doc) {
     panelHeading(row.title || row.candidate_title || '验证对照', row);
     if (row.goal) detail.append(element('p', row.goal, 'learning-whitespace'));
     if (row.state === 'waiting') detail.append(element('p', '新学的异题材稿符合条件后，会自动生成一次对照。', 'learning-muted'));
-    const stale = row.error === 'narrative_learning_transcript_changed';
+    const errorCode = row.error?.code || row.error;
+    const stale = errorCode === 'narrative_learning_transcript_changed';
     if (stale) {
       detail.append(element('p', '原片或验证稿的转写依据有实质变化，请重新生成对照。'));
       detail.append(button('重新生成对照', () => mutate(
@@ -613,19 +628,21 @@ function mount(doc) {
         result => choose('validations', result.id),
       ), 'primary'));
     } else if (row.error) {
-      detail.append(element('p', row.error.message || row.error.code || row.error));
+      const text = errorCode === 'narrative_validation_technique_not_visible'
+        ? '现有画面不足以验证这项技法' : row.error.message || errorCode;
+      detail.append(element('p', text, 'message error'));
     }
     const revised = row.revision ?? row.revised;
     if (row.original || revised) {
       if (library === 'script' && (rows(row.original?.passages).length || rows(revised?.passages).length)) {
         renderPassages(row, revised);
       } else {
-        const comparison = element('div', null, 'learning-comparison');
+        const comparison = element('div', null, 'comparison-grid learning-comparison');
         renderVersion(comparison, row.original, library === 'script' ? '原稿' : 'A');
         renderVersion(comparison, revised, library === 'script' ? '改稿' : 'B');
         detail.append(comparison);
       }
-      const explanation = element('details', null, 'learning-explanation');
+      const explanation = element('details', null, 'technical-details learning-explanation');
       explanation.open = library === 'script';
       explanation.append(element('summary', library === 'script' ? '选稿理由与评审' : '编排说明'));
       if (library === 'storyboard' && revised) explanation.append(element('p', 'B 版是应用所选技法的草稿。'));
@@ -636,6 +653,8 @@ function mount(doc) {
         explanation.append(commentFeedback(row));
       }
       detail.append(explanation);
+    } else if (row.selection_reason) {
+      renderObservation(detail, row.selection_reason, library === 'script' ? '选稿理由' : '核对结果');
     }
     if (row.state === 'ready') detail.append(approvalForm(row));
     if (library === 'script' && ['ready', 'waiting', 'rejected', 'failed'].includes(row.state)) detail.append(alternateSource(row));
@@ -707,7 +726,7 @@ function mount(doc) {
     }
     if (skill.status === 'paused' && skill.pause) {
       const pause = skill.pause;
-      const review = element('section', null, 'learning-review');
+      const review = element('section', null, 'panel learning-review');
       review.append(element('h3', '复核原片依据'));
       for (const [heading, text] of [['修正后的原话', pause.current_text],
         ['原转写', pause.previous_text], ['收录理由', skill.approval?.reason || skill.selection_reason]]) {
@@ -741,7 +760,7 @@ function mount(doc) {
     clearDetail();
     detail.setAttribute('aria-busy', 'false');
     if (!current.detail) {
-      detail.append(element('p', '选择左侧的记录查看详情。', 'learning-muted'));
+      detail.append(element('p', current.list.length ? '选择一条记录查看详情。' : '暂无记录可查看。', 'learning-muted'));
       return;
     }
     const render = {sources: renderSource, validations: renderValidation, skills: renderSkill};
@@ -824,7 +843,7 @@ function mount(doc) {
     try {
       const session = await request('/api/v1/session');
       current.csrf = session.csrf_token;
-      get('learning-session').textContent = session.user_id || '已登录';
+      get('learning-session').textContent = session.user_id ? '已登录 · ' + session.user_id : '已登录';
       updateAvailability(session.narrative_learning_available !== false);
       const params = new URLSearchParams(window.location.search);
       const view = params.get('view');
@@ -841,10 +860,10 @@ function mount(doc) {
     }
   }
 
-  doc.title = config.title + ' · 帧序';
+  doc.title = config.title + ' · Video Service';
   get('learning-title').textContent = config.title;
   get('learning-intro').textContent = config.intro;
-  doc.querySelector('.learning-navigation a[href="' + config.path + '"]')?.setAttribute('aria-current', 'page');
+  doc.querySelector('.workspace-nav a[href="' + config.path + '"]')?.setAttribute('aria-current', 'page');
   for (const toggle of app.querySelectorAll('[data-view]')) toggle.addEventListener('click', () => choose(toggle.dataset.view));
   get('learning-refresh').addEventListener('click', () => { notification(); refresh(); });
   get('learning-retry').addEventListener('click', () => retry?.());
