@@ -146,6 +146,12 @@ export function createKnowledgeClient({fetch: request = globalThis.fetch, root =
       return value;
     },
     release: id => idRead('/releases/', id), job: id => idRead('/jobs/', id),
+    targets: (releaseId, filters) => {
+      requireValue(identifier(releaseId), '记录 ID 不正确');
+      const params = new URLSearchParams(filters);
+      params.set('release_id', releaseId);
+      return send('/targets?' + params);
+    },
     request: id => idRead('/requests/', id, true), activationRequest: id => idRead('/activation-requests/', id, true),
     publish: (raw, owner) => { validBody(raw, 'publish'); return send('/jobs', raw, owner); },
     activate: (raw, owner) => { validBody(raw, 'activate'); return send('/active', raw, owner); },
@@ -269,6 +275,12 @@ export class KnowledgeController {
   }
   search(query) { this.state.query = String(query); this._selectFirstFile(); this.emit(); }
   selectFile(key) { if (!this.files.some(file => file.key === key)) return false; this.state.selectedFileKey = key; this.emit(); return true; }
+
+  targetEvidence(match, release = this.state.release) {
+    if (!release || release !== this.state.release) return null;
+    const pkg = release.packages.find(item => item.skill_id === match.skill_id && item.sha256 === match.package_sha256);
+    return pkg && safePath(match.path) && Object.hasOwn(pkg.files, match.path) ? fileKey(pkg.skill_id, match.path) : null;
+  }
   async publish(mode = 'incremental') { return this._start('publish', undefined, mode); }
   async activate() {
     const release = this.state.catalogue?.releases.find(row => row.id === this.state.selectedReleaseId);
@@ -396,7 +408,17 @@ export function renderKnowledgeMarkdown(document, target, source) {
       target.append(make('pre', block.join('\n'), frontmatter ? 'frontmatter' : undefined)); continue;
     }
     const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    if (heading) { flush(); target.append(make('h' + Math.min(heading[1].length, 4), heading[2])); continue; }
+    if (heading) {
+      flush();
+      const title = make('h' + Math.min(heading[1].length, 4), heading[2]);
+      const caseId = heading[1] === '##' && /^- Case `([a-f0-9]{32})` · /.exec(lines[i + 2] ?? '')?.[1];
+      if (caseId) {
+        title.id = 'wikiskill-case-' + caseId;
+        title.tabIndex = -1;
+      }
+      target.append(title);
+      continue;
+    }
     const item = /^\s*(?:[-*+]\s+|\d+\.\s+)(.+)$/.exec(line);
     if (item) { if (paragraph.length) flush(); if (!list) { list = document.createElement('ul'); target.append(list); } list.append(make('li', item[1])); continue; }
     if (!line.trim()) { flush(); continue; }
@@ -405,12 +427,29 @@ export function renderKnowledgeMarkdown(document, target, source) {
   flush();
 }
 
-export function mountKnowledgePage(document, controller) {
+export function mountKnowledgePage(document, controller, targetTools) {
   const get = id => document.getElementById(id);
   const el = (tag, content, className) => { const node = document.createElement(tag);
     if (content !== undefined) node.textContent = String(content); if (className) node.className = className; return node; };
   const button = (label, action, className = 'secondary') => { const node = el('button', label, 'button ' + className);
     node.type = 'button'; node.addEventListener('click', action); return node; };
+  let mode = 'files';
+  const targets = targetTools?.mountTargetBrowser(get('knowledge-target-browser'), {
+    read: (filters, release) => controller.client.targets(release.id, targetTools.targetQuery(filters)),
+    engines: true,
+    canOpenEvidence: (match, release) => Boolean(controller.targetEvidence(match, release)),
+    openEvidence: (match, release) => {
+      const file = controller.targetEvidence(match, release);
+      if (!file) return;
+      mode = 'files';
+      controller.search('');
+      controller.selectFile(file);
+      const detail = get('knowledge-detail');
+      const anchor = /^[a-f0-9]{32}$/.test(match.id) && document.getElementById('wikiskill-case-' + match.id);
+      detail.tabIndex = -1;
+      (anchor || detail).focus();
+    },
+  });
   function render(state) {
     const catalogue = state.catalogue, release = state.release, files = controller.files;
     get('knowledge-sync-status').textContent = state.catalogueBusy ? '正在读取知识库…' : catalogue
@@ -468,6 +507,17 @@ export function mountKnowledgePage(document, controller) {
     }
     if (!files.length) tree.append(el('p', release ? '本版没有匹配的知识文件。' : '发布成功后在这里显示分层方法与参考文件。', 'muted small'));
     const detail = get('knowledge-detail'); detail.replaceChildren();
+    if (targets) {
+      get('knowledge-browse-options').hidden = !release;
+      const viewingTargets = Boolean(release && mode === 'targets');
+      get('knowledge-mode-targets').setAttribute('aria-pressed', String(viewingTargets));
+      get('knowledge-mode-files').setAttribute('aria-pressed', String(!viewingTargets));
+      search.parentNode.hidden = viewingTargets;
+      tree.hidden = viewingTargets;
+      get('knowledge-search-status').hidden = viewingTargets;
+      detail.hidden = viewingTargets;
+      targets.setScope(viewingTargets ? release : null);
+    }
     const selected = files.find(file => file.key === state.selectedFileKey);
     if (state.releaseBusy) detail.append(el('h2', '正在读取所选整库版本…'), el('p', '完成核验后再展示本版内容。', 'muted'));
     else if (selected) {
@@ -494,6 +544,10 @@ export function mountKnowledgePage(document, controller) {
   get('knowledge-release').addEventListener('change', () => controller.selectRelease(get('knowledge-release').value));
   get('knowledge-activate').addEventListener('click', () => controller.activate());
   get('knowledge-search').addEventListener('input', () => controller.search(get('knowledge-search').value));
+  if (targets) {
+    get('knowledge-mode-targets').addEventListener('click', () => { mode = 'targets'; render(controller.state); });
+    get('knowledge-mode-files').addEventListener('click', () => { mode = 'files'; render(controller.state); });
+  }
   get('knowledge-pending-check').addEventListener('click', () => controller.checkPending());
   get('knowledge-pending-retry').addEventListener('click', () => controller.retryPending());
   document.defaultView?.addEventListener('pagehide', () => controller.stop());
@@ -501,5 +555,6 @@ export function mountKnowledgePage(document, controller) {
 }
 
 if (typeof document !== 'undefined' && document.getElementById('knowledge-app')) {
-  mountKnowledgePage(document, new KnowledgeController({client: createKnowledgeClient()}));
+  const targetTools = await import('/assets/wikiskill-targets.mjs').catch(() => null);
+  mountKnowledgePage(document, new KnowledgeController({client: createKnowledgeClient()}), targetTools);
 }

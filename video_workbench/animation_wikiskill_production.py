@@ -116,6 +116,12 @@ class LibrarySkillProductionAdapter(SkillProductionAdapter):
         _require(record['binding'] == binding, 'production_skill_frozen_input_changed', 409)
         return record
 
+    def append_planning_target_hints(self, owner, binding, document, user_instruction):
+        if binding['release_id'] is None:
+            return False
+        from .wikiskill_animation_targets import append_planning_target_hints
+        return append_planning_target_hints(document, self._batch(owner, binding)['release'], user_instruction)
+
     def pin_import(self, owner, binding):
         """Recover an authenticated internal batch by exact release, never active."""
         _identity(owner, 200)

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {KnowledgeHTTPError, KnowledgeController, createKnowledgeClient, knowledgeFiles,
   mountKnowledgePage, renderKnowledgeMarkdown} from '../../video_workbench/animation_lab_web/knowledge.mjs';
+import * as targetTools from '../../video_workbench/web/wikiskill-targets.mjs';
 
 const root = new URL('https://video-service.panghuer.top/dev/animations/');
 const requestId = '00000000-0000-4000-8000-000000000001';
@@ -60,7 +61,7 @@ test('knowledge preserves the gallery shell and separates explicit publication f
   assert.match(html, /id="knowledge-activate"/);
   assert.doesNotMatch(html, /<form\b|<textarea\b|knowledge-lookup|knowledge-experiences|knowledge-publication-dialog/);
   assert.equal((html.match(/rel="stylesheet"/g) ?? []).length, 1);
-  const styles = source => source.replace(/\/\*[\s\S]*?\*\//g, '');
+  const styles = source => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/@import[^;]+;/g, '');
   const rules = (css, selector) => [...styles(css).matchAll(new RegExp('(?:^|(?<=[{}]))\\s*'
     + selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^{}]*)\\}', 'g'))].map(match => match[1]);
   for (const selector of [':root', 'body', '.topbar', '.brand', '.brand-icon', '.button', '.workspace', '.workspace-nav', '.workspace-nav a',
@@ -303,19 +304,29 @@ test('an invalid saved full mode blocks both new publication modes and exact rep
 });
 
 class Element {
-  constructor(tag) { this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this.textContent = ''; this.classList = {toggle() {}}; }
+  constructor(tag) { this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.dataset = {}; this.value = ''; this.textContent = ''; this.parentNode = {}; this.classList = {toggle() {}}; }
   set innerHTML(_) { throw new Error('Model content must never be interpreted as HTML'); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(name, action) { this.listeners[name] = action; }
   setAttribute(name, value) { this.attributes[name] = value; }
   all() { return [this, ...this.children.flatMap(node => node.all())]; }
+  querySelectorAll(selector) { return selector === '[data-compare]' ? this.all().filter(node => node.dataset.compare) : []; }
+  focus() { this.focused = true; }
 }
-async function mounted(overrides = {}, options = {}) {
-  const elements = new Map(); const document = {createElement: tag => new Element(tag), getElementById: id => {
-    if (!elements.has(id)) elements.set(id, new Element('div')); return elements.get(id);
-  }};
-  const h = harness(overrides, options); mountKnowledgePage(document, h.controller);
+async function mounted(overrides = {}, options = {}, tools) {
+  const elements = new Map(); const document = {createElement: tag => new Element(tag)};
+  document.getElementById = id => {
+    const existing = [...elements.values()].flatMap(node => node.all()).find(node => node.id === id);
+    if (existing) return existing;
+    if (!elements.has(id)) {
+      const node = new Element('div');
+      node.ownerDocument = document;
+      elements.set(id, node);
+    }
+    return elements.get(id);
+  };
+  const h = harness(overrides, options); mountKnowledgePage(document, h.controller, tools);
   await new Promise(resolve => setImmediate(resolve)); return {...h, document};
 }
 
@@ -328,6 +339,47 @@ test('the published reader displays full reference content and safe Markdown, wi
   assert.ok(detail.all().some(node => node.textContent.includes(malicious)));
   assert.equal(detail.all().some(node => ['form', 'input', 'textarea', 'script', 'img'].includes(node.tagName)), false);
   assert.equal(postCalls(h).length, 0); assert.equal(h.document.getElementById('knowledge-files').all().some(node => node.attributes['aria-current'] === 'page'), true);
+});
+
+test('targets compare the selected frozen release, ignore earlier reads and return to the supporting case', async () => {
+  const old = deferred();
+  const first = release(1), second = release(2);
+  const reference = 'references/observations.md';
+  const caseId = 'a'.repeat(32);
+  second.packages[0].files[reference] = '# 依据\n\n## 同源路径\n\n- Case `' + caseId + '` · canvas · 90/100';
+  const row = {id: caseId, title: '同源路径', technique: '用固定参照呈现来源', engine: 'canvas',
+    evidence_summary: '已复核对应抽帧', target_ids: ['shared-origin'], skill_id: 'draw-base', path: reference, package_sha256: sha('c')};
+  const h = await mounted({catalogue: async () => catalogue([second, first], {
+    active_release_id: first.id, active_release_sha256: first.sha256}),
+    release: async id => id === first.id ? first : second,
+    targets: async id => id === first.id ? old.promise : {
+      targets: [{id: 'shared-origin', label: '同源不同路'}],
+      matches: [row, {...row, id: 'another', title: '双栏对照', evidence_summary: null, package_sha256: sha('d')}],
+    }}, {}, targetTools);
+  const get = h.document.getElementById;
+  assert.equal(h.calls.filter(call => call.name === 'targets').length, 0);
+  get('knowledge-mode-targets').listeners.click();
+  assert.equal(await h.controller.selectRelease(second.id), true);
+  old.resolve({targets: [], matches: [{id: 'old', title: '过期候选'}]});
+  await new Promise(resolve => setImmediate(resolve));
+  const panel = get('knowledge-target-browser');
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.all().some(node => node.textContent === '过期候选'), false);
+  const picks = panel.all().filter(node => node.dataset.compare);
+  picks[0].listeners.click();
+  panel.all().find(node => node.dataset.compare === 'another').listeners.click();
+  assert.ok(panel.all().some(node => node.tagName === 'caption' && node.textContent === '技法对照'));
+  assert.ok(panel.all().some(node => node.tagName === 'td' && node.textContent === '资料未记录'));
+  assert.equal(panel.all().some(node => node.tagName === 'th' && node.textContent === '适用条件'), false);
+  const links = panel.all().filter(node => node.textContent === '打开证据');
+  assert.equal(links.length, 1);
+  h.controller.search('会遮住原文的条件');
+  links[0].listeners.click();
+  assert.equal(panel.hidden, true);
+  assert.equal(h.controller.state.query, '');
+  assert.equal(h.controller.state.selectedFileKey, JSON.stringify(['draw-base', reference]));
+  assert.equal(get('wikiskill-case-' + caseId).focused, true);
+  assert.equal(postCalls(h).length, 0);
 });
 
 test('empty and failed published states do not display working Wiki or fabricate knowledge', async () => {

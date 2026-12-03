@@ -360,6 +360,11 @@ class JointPlanStore:
                             allowed_engines=engines, require_communication_objectives=True)
             offered = self.store.add_narrative_references(document, owner, ('script', 'storyboard')) if use_wikiskill else []
             document = validate_joint_plan_input(document)
+            target_hints = getattr(self.skill_adapter, 'append_planning_target_hints', None)
+            has_target_hints = (library_binding is not None and callable(target_hints)
+                and target_hints(owner, library_binding, document, request.get('instruction', '')))
+            if has_target_hints:
+                document = validate_joint_plan_input(document)
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
                 document=document, input_sha256=digest(document), input_binding_sha256=self._binding(project),
@@ -369,8 +374,9 @@ class JointPlanStore:
                 deadline_at=now + timeout, created_at=now, version_id=None)
             if offered and 'narrative_wikiskills' not in document:
                 op['offered_narrative_wikiskills'] = offered
-            if capabilities is not None:
+            if has_target_hints or capabilities is not None:
                 op['user_instruction'] = request.get('instruction', '')
+            if capabilities is not None:
                 op['rendering_capabilities'] = capabilities
             if library_binding is not None:
                 op['library_binding'] = library_binding

@@ -44,6 +44,7 @@
 | 同一效果从零重做、知识加载与技术重试 | [设计与实施拆分](fresh-rebuild-and-skill-loading-design.md)、[实现验证](fresh-rebuild-validation-20261117.md) | 效果归属与创作继承分开；知识开关、冻结恢复及候选人工采用 |
 | 外部 Agent 使用效果库 | [结构化 JSON API](animation-lab-agent-api.md) | 请求、凭据边界、幂等、轮询、反馈及下载；无需模拟填写网页 |
 | 理解知识库 | [整库 WikiSkill 发布](animation-knowledge-workbench.md) | 手动快照、自动编译、同产物浏览、最近五版与正式批次冻结 |
+| 选用与回写 WikiSkill | [按表达目标组织与制作采用](wikiskill-production-decisions.md) | 目标查询、做法对照、逐位置采用及验证 |
 | 将学习案例提炼为可选创作知识 | [案例质量与 WikiSkill 提炼及 seq5 验收](learning-case-quality.md) | 已发布三例具体画法与短附件，核验来源和精确读取；创作自由，正式片入口暂缓，中文常用词与新作品效果仍有待办 |
 | 扩容与增量编译 | [600 MiB 与增量发布](wikiskill-incremental-capacity.md) | 磁盘归档、有效差异、未改原文复用、基线 CAS 与真实验证边界 |
 | 理解协作创作 | [通用协作与创作指导](general-creative-collaboration.md)、[视频职责协作](collaborative-effect-authoring.md) | 与绘制技术无关的调度核心，以及视频适配、预算、质量证据 |

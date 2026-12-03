@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .remote_reference_media import normalize_source_url
+from .wikiskill_targets import target_catalogue, target_ids
 
 
 LIBRARIES = frozenset({'script', 'storyboard'})
@@ -969,25 +970,113 @@ class NarrativeLearningService:
                 self._bind(db, owner, domain, operation, request_id, payload, entity)
             return json.loads(db.execute('SELECT document FROM narrative_skill_cases WHERE id=?', (entity,)).fetchone()['document'])
 
-    def search_skills(self, owner, domain, goal, *, limit=5):
-        """Read published techniques scoped to the formal production owner and goal."""
-        terms = _search_terms(_text(goal, 4000))
-        _require(type(limit) is int and 1 <= limit <= 20, 'narrative_learning_search_limit')
+    @staticmethod
+    def _skill_target_relations(domain, skill):
+        relations = {}
+        for field in ('goal', 'applicability', 'title', 'technique'):
+            for identity in target_ids(domain, skill[field]):
+                relations.setdefault(identity, dict(target_id=identity, field=field, excerpt=skill[field]))
+        return relations
+
+    def _matching_skills(self, owner, domain, query, *, primary_goal=None, target=None):
+        terms, query_key = _search_terms(query), _topic_key(query)
+        intent = query if primary_goal is None else primary_goal
+        intent_terms, intent_key = _search_terms(intent), _topic_key(intent)
+        requested = set(target_ids(domain, intent))
+        if target is not None:
+            requested.intersection_update({target})
         ranked = []
         for skill, review, superseded in self._skill_rows(owner, domain):
             if superseded or (review and review['status'] == 'paused'):
                 continue
-            exact = _topic_key(skill['goal']) in _topic_key(goal)
+            relations = self._skill_target_relations(domain, skill)
+            if target is not None and target not in relations:
+                continue
+            shared_targets = requested.intersection(relations)
+            skill_goal = _topic_key(skill['goal'])
             fit = _search_terms(' '.join(skill[key] for key in ('title', 'applicability', 'goal')))
-            match = len(terms & fit)
-            if match or exact:
-                if review:
-                    skill = dict(skill, evidence_recheck=review, previous_sha256=skill['sha256'])
-                    del skill['sha256']
-                    skill['sha256'] = digest(skill)
-                ranked.append(((exact, match), skill))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        return [skill for _, skill in ranked[:limit]]
+            exact = bool(skill_goal and skill_goal in query_key)
+            lexical_match = len(terms & fit)
+            if query and not (shared_targets or exact or lexical_match):
+                continue
+            rank = (
+                len(shared_targets),
+                sum(relations[identity]['field'] in {'goal', 'applicability'} for identity in shared_targets),
+                bool(skill_goal and skill_goal in intent_key),
+                len(intent_terms & fit),
+                exact,
+                lexical_match,
+            )
+            ranked.append((rank, skill, review, relations))
+        ranked.sort(key=lambda entry: entry[0], reverse=True)
+        return ranked
+
+    def search_skills(self, owner, domain, goal, *, limit=5, primary_goal=None, target=None):
+        """Read published techniques scoped to the formal production owner and goal."""
+        goal = _text(goal, 4000)
+        if primary_goal is not None:
+            primary_goal = _text(primary_goal, 4000, empty=True)
+        _require(type(limit) is int and 1 <= limit <= 20, 'narrative_learning_search_limit')
+        result = []
+        matches = self._matching_skills(owner, domain, goal, primary_goal=primary_goal, target=target)
+        for _, skill, review, _ in matches[:limit]:
+            if review:
+                skill = dict(skill, evidence_recheck=review, previous_sha256=skill['sha256'])
+                del skill['sha256']
+                skill['sha256'] = digest(skill)
+            result.append(skill)
+        return result
+
+    def skill_targets(self, owner, domain, *, q='', target=None):
+        """Expose a read-only decision index over the published skill versions."""
+        self._scope(owner, domain)
+        q = _text(q, 4000, empty=True)
+        catalogue = target_catalogue(domain)
+        _require(target is None or any(row['id'] == target for row in catalogue),
+                 'narrative_learning_target_invalid')
+        page = '/dev/scripts/' if domain == 'script' else '/dev/storyboards/'
+        matches = []
+        for _, skill, _, relations in self._matching_skills(owner, domain, q, target=target):
+            evidence = skill['evidence']
+            coverage = {
+                'visual_sample': ('原片画面抽样', '画面抽样支持所见表达顺序。旁白和精确切点待验证。'),
+                'storyboard_visual_sample': ('原片画面抽样', '画面抽样支持所见顺序和构图。连续节奏和精确切点待验证。'),
+            }.get(skill.get('evidence_kind'))
+            if coverage is None:
+                coverage = (
+                    ('原片转写区段', '结论覆盖所引转写。跨题材效果和观众理解待验证。') if domain == 'script' else
+                    ('原片镜头区段', '结论覆盖所引镜头。未观察的剪辑段落和音画关系待验证。')
+                )
+            evidence_kind, evidence_limit = coverage
+            positions = []
+            for item in evidence[:3]:
+                if 'evidence_time' in item:
+                    positions.append(f"{item['evidence_time']:g} 秒")
+                else:
+                    positions.append(f"{item['start_seconds']:g}–{item['end_seconds']:g} 秒")
+            evidence_summary = f"{evidence_kind}共 {len(evidence)} 条，包括{'、'.join(positions)}。"
+            limitations = [skill.get('limitations'), evidence_limit]
+            validation_id = skill.get('validation_id')
+            approved = validation_id and (skill.get('approval') or {}).get('decision') == 'approve'
+            if approved:
+                evidence_summary += '另有已获人工审核批准的换题对照记录。'
+            else:
+                limitations.append('换题验证待完成。')
+            match = {key: skill[key] for key in ('id', 'title', 'goal', 'technique', 'applicability',
+                                                 'source_url', 'source_title')}
+            match.update(
+                version=skill['sha256'], status='active',
+                publication_mode=skill.get('publication_mode', 'reviewed'),
+                publication_label='自动收录' if skill.get('publication_mode') == 'automatic' else '人工复核发布',
+                target_ids=list(relations), target_relations=list(relations.values()),
+                limitation=' '.join(part for part in limitations if part),
+                evidence_summary=evidence_summary, href=f"{page}?view=skills&id={skill['id']}",
+                validation_id=validation_id,
+            )
+            if approved:
+                match['validation_href'] = f"{page}?view=validations&id={validation_id}"
+            matches.append(match)
+        return dict(targets=catalogue, matches=matches)
 
     def published_markdown(self, owner, domain, skill_id):
         from .narrative_production import skill_markdown

@@ -125,6 +125,12 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
     def list_skills(library: str, owner=Depends(identity)):
         return {'skills': service().list_skills(owner, library)}
 
+    @router.get('/skills/targets')
+    def skill_targets(library: str, q: str = Query(default='', max_length=4000),
+                      target: str | None = Query(default=None, min_length=1, max_length=96),
+                      owner=Depends(identity)):
+        return service().skill_targets(owner, library, q=q, target=target)
+
     @router.post('/skills/{skill_id}/cases')
     def link_skill_case(library: str, skill_id: str, body: LinkSkillCase, owner=Depends(mutation)):
         return service().link_skill_case(owner, library, body.request_id, skill_id,

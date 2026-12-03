@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
 import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
   skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visualEvidenceTime}
@@ -89,6 +90,7 @@ for (const [library, path, title] of [
     assert.ok(links.every(url => url.pathname === path));
     assert.deepEqual(links.map(url => url.searchParams.get('view')).filter(Boolean).sort(),
       ['skills', 'sources', 'validations']);
+    assert.match(html, /id="learning-target-browser"[^>]+hidden/);
   });
   test(library + ' login returns to the selected view, record and fragment', () => {
     const original = new URL(path + '?view=sources&id=abc&search=a%26b#chapter-3', 'https://video.test');
@@ -106,6 +108,11 @@ for (const [library, path, title] of [
     assert.equal(publishedCandidatePath(library, {published_skill_id: '../../'}), null);
   });
 }
+
+test('a target search keeps the narrative query separate from animation release and engine parameters', () => {
+  const query = new URLSearchParams(targetQuery({query: ' 铺垫 & 揭晓 ', target: 'reveal-order'}));
+  assert.deepEqual(Object.fromEntries(query), {q: '铺垫 & 揭晓', target: 'reveal-order'});
+});
 
 test('WikiSkill details distinguish direct collection from historical review', () => {
   assert.equal(skillPublicationLabel({publication_mode: 'automatic'}), '学习完成后自动收录');
