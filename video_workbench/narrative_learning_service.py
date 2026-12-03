@@ -21,6 +21,16 @@ REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 TASK_SECONDS = 60 * 60
 LOGGER = logging.getLogger(__name__)
 
+_SOURCE_WITH_STORYBOARD = """
+    SELECT source.*, storyboard.id AS storyboard_source_id,
+           json_extract(storyboard.study, '$.source.title') AS storyboard_title
+    FROM narrative_sources AS source
+    LEFT JOIN narrative_sources AS storyboard
+      ON source.domain='script' AND source.state='failed'
+     AND storyboard.owner=source.owner AND storyboard.domain='storyboard'
+     AND storyboard.url=source.url AND storyboard.state='completed'
+"""
+
 
 def _require(condition, code, status=422):
     if not condition:
@@ -227,6 +237,9 @@ class NarrativeLearningService:
     def _source_public(row, *, details=False, transcript=None):
         public = {key: row[key] for key in ('id', 'url', 'state', 'stage', 'error', 'created_at', 'updated_at')}
         public.update(title=row['url'], topic=None)
+        if 'storyboard_source_id' in row.keys() and row['storyboard_source_id']:
+            public['storyboard_source_id'] = row['storyboard_source_id']
+            public['title'] = row['storyboard_title'] or row['url']
         if row['study']:
             study = json.loads(row['study'])
             public.update(title=study['source']['title'], topic=study['topic'],
@@ -253,15 +266,32 @@ class NarrativeLearningService:
     def list_sources(self, owner, domain):
         self._scope(owner, domain)
         with self._db() as db:
-            rows = db.execute('SELECT * FROM narrative_sources WHERE owner=? AND domain=? ORDER BY created_at DESC',
-                              (owner, domain))
+            rows = db.execute("""
+                WITH ranked_sources AS (
+                    SELECT rowid AS source_rowid, row_number() OVER (
+                        PARTITION BY url ORDER BY state='failed', created_at DESC, rowid DESC
+                    ) AS attempt_rank
+                    FROM narrative_sources WHERE owner=? AND domain=?
+                )
+            """ + _SOURCE_WITH_STORYBOARD + """
+                JOIN ranked_sources ON source.rowid=ranked_sources.source_rowid
+                WHERE ranked_sources.attempt_rank=1
+                ORDER BY source.created_at DESC, source.rowid DESC
+            """, (owner, domain))
             return [self._source_public(row) for row in rows]
 
     def get_source(self, owner, domain, source_id):
         self._scope(owner, domain)
         with self._db() as db:
-            row = self._row(db, 'sources', owner, domain, source_id)
+            row = self._public_source_row(db, owner, domain, source_id)
             return self._source_detail(db, row)
+
+    @staticmethod
+    def _public_source_row(db, owner, domain, source_id):
+        row = db.execute(_SOURCE_WITH_STORYBOARD + ' WHERE source.id=? AND source.owner=? AND source.domain=?',
+                         (source_id, owner, domain)).fetchone()
+        _require(row is not None, 'narrative_learning_record_not_found', 404)
+        return row
 
     def _source_detail(self, db, row):
         transcript = self._transcript(db, row) if row['study'] and row['domain'] == 'script' else None
@@ -403,7 +433,7 @@ class NarrativeLearningService:
                     db.execute('INSERT INTO narrative_sources(id, owner, domain, url, state, stage, created_at, updated_at) '
                                "VALUES (?,?,?,?,'queued','queued',?,?)", (entity, owner, domain, url, now, now))
                 self._bind(db, owner, domain, 'source', request_id, payload, entity)
-            row = self._row(db, 'sources', owner, domain, entity)
+            row = self._public_source_row(db, owner, domain, entity)
             result = self._source_detail(db, row)
         self.wake.set()
         return result

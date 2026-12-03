@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 import httpx
 from agent_service.contracts import digest
 
+_DEFAULT_TIMEOUT_SECONDS = 60
+
 class ModelError(ValueError):
     pass
 
@@ -31,7 +33,7 @@ def _safe(value, maximum=200):
 
 
 class VisualModel:
-    def __init__(self, base_url, token, model, *, timeout=60, transport=None):
+    def __init__(self, base_url, token, model, *, timeout=_DEFAULT_TIMEOUT_SECONDS, transport=None):
         try:
             parsed = urlsplit(base_url)
             valid_port = parsed.port is None or 1 <= parsed.port <= 65535
@@ -52,7 +54,7 @@ class VisualModel:
             headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity'})
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, timeout=_DEFAULT_TIMEOUT_SECONDS):
         token, token_file = os.environ.get('LLM_SERVICE_TOKEN'), os.environ.get('LLM_SERVICE_TOKEN_FILE')
         _require(bool(token) != bool(token_file), 'visual_model_one_credential_required')
         if token_file:
@@ -62,7 +64,7 @@ class VisualModel:
                 token = path.read_text(encoding='utf-8').strip()
             except (OSError, UnicodeError):
                 raise ModelError('visual_model_credential_file_invalid') from None
-        return cls(os.environ.get('LLM_BASE_URL', ''), token, os.environ.get('LLM_MODEL', ''))
+        return cls(os.environ.get('LLM_BASE_URL', ''), token, os.environ.get('LLM_MODEL', ''), timeout=timeout)
 
     def close(self):
         self.client.close()

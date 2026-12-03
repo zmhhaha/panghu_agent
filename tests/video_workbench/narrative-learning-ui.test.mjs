@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {learningLoginPath, readLearningResponse, shotSequence, timeLabel, timestampLink}
+import {learningLoginPath, readLearningResponse, shotSequence, sourceIssue, timeLabel, timestampLink}
   from '../../video_workbench/web/learning-libraries.mjs';
 
 test('original video timestamps retain the Bilibili part', () => {
@@ -24,6 +24,14 @@ test('animatic preserves each shot duration while playing the supplied order', (
     {id: 'missing', start_seconds: null, end_seconds: 3},
   ];
   assert.deepEqual(shotSequence(shots).map(({id, duration}) => [id, duration]), [['later', 1.25], ['earlier', 3]]);
+});
+
+test('source failures distinguish missing evidence from a retryable analysis error', () => {
+  assert.match(sourceIssue('narrative_source_no_speech').message, /平台字幕或语音转写/);
+  assert.equal(sourceIssue('narrative_source_no_speech').retry, undefined);
+  assert.equal(sourceIssue('narrative_source_no_audio').retry, true);
+  assert.equal(sourceIssue({code: 'narrative_model_items_invalid'}).retry, true);
+  assert.equal(sourceIssue('narrative_shot_limit').retry, undefined);
 });
 
 test('the workbench links directly to both learning libraries', () => {

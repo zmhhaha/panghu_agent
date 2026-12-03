@@ -21,6 +21,36 @@ const label = object => object?.title || object?.name || object?.topic || object
 const segmentText = section => section?.description || section?.summary || section?.text || '';
 const isActive = row => ['queued', 'running', 'waiting'].includes(row?.state);
 
+const sourceIssues = {
+  narrative_source_no_speech: {
+    label: '未取得台词', message: '未取得可用的平台字幕或语音转写，暂时无法分析这部原片的剧本。',
+  },
+  narrative_source_no_audio: {
+    label: '未读到音轨', message: '未能读取原片音轨，也没有可用的平台字幕。可以重新尝试读取。',
+    retry: true,
+  },
+  narrative_source_duration_unsupported: {
+    label: '片长超出限制', message: '当前支持学习不超过 60 分钟的单个分 P。',
+  },
+  narrative_shot_limit: {
+    label: '镜头过多', message: '这部原片的检测镜头超过 180 个。可以提交较短的分 P。',
+  },
+  narrative_learning_provider_unsupported: {
+    label: '链接不受支持', message: '请提交 B 站原片的播放页链接。',
+  },
+};
+
+export function sourceIssue(error) {
+  const code = error?.code || error;
+  if (Object.hasOwn(sourceIssues, code)) return sourceIssues[code];
+  if (typeof code === 'string' && (code.startsWith('narrative_model_') || [
+    'narrative_learning_timed_out', 'narrative_learning_deadline', 'remote_reference_deadline_exhausted',
+  ].includes(code))) {
+    return {label: '分析未完成', message: '分析服务未能生成可用结果，可以重新学习。', retry: true};
+  }
+  return {label: '学习未完成', message: error?.message || '未能完成原片学习，请核对原片是否仍可播放。'};
+}
+
 export function timestampLink(value, seconds) {
   try {
     const url = new URL(value);
@@ -192,17 +222,32 @@ function mount(doc) {
 
   function renderList() {
     const list = get('learning-list');
-    const items = current.list.map(item => {
+    function record(item) {
       const node = button('', () => choose(current.view, item.id));
       node.className = 'learning-record';
       node.setAttribute('aria-pressed', String(item.id === current.id));
       node.append(element('strong', label(item) === '未命名记录' && current.view === 'validations'
         ? item.candidate_title || '写法验证' : label(item)));
       const status = item.state || item.status;
-      if (status) node.append(statusBadge(status));
+      if (status) {
+        const badge = statusBadge(status);
+        if (current.view === 'sources' && status === 'failed') badge.textContent = sourceIssue(item.error).label;
+        node.append(badge);
+      }
       return node;
-    });
-    get('learning-count').textContent = `${items.length} 条`;
+    }
+
+    const incomplete = current.view === 'sources' ? current.list.filter(item => item.state === 'failed') : [];
+    const items = (incomplete.length ? current.list.filter(item => item.state !== 'failed') : current.list).map(record);
+    if (incomplete.length) {
+      const group = element('details', null, 'learning-incomplete');
+      group.open = Boolean(list.querySelector('.learning-incomplete')?.open
+        || incomplete.some(item => item.id === current.id));
+      group.append(element('summary', `未完成 · ${incomplete.length} 条`), ...incomplete.map(record));
+      items.push(group);
+    }
+    const activeCount = current.list.length - incomplete.length;
+    get('learning-count').textContent = incomplete.length ? `${activeCount} 条学习记录` : `${activeCount} 条`;
     list.replaceChildren(...(items.length ? items : [
       element('p', current.view === 'sources' ? '提交一个视频链接后，学习进度会显示在这里。'
         : current.view === 'validations' ? '选择一条候选技法后，验证会显示在这里。' : '通过逐条验收并发布的技法会显示在这里。', 'learning-muted'),
@@ -324,7 +369,20 @@ function mount(doc) {
     const sourceUrl = source.source_url || source.url;
     const link = originalLink(sourceUrl, null, '查看原片');
     if (link) detail.append(link);
-    if (source.error) detail.append(element('p', source.error.message || source.error.code || source.error));
+    if (source.state === 'failed') {
+      const issue = sourceIssue(source.error);
+      detail.append(element('p', issue.message));
+      const controls = element('div', null, 'learning-controls');
+      if (issue.retry && !form.querySelector('button').disabled && timestampLink(sourceUrl, null)) {
+        controls.append(button('重新学习', () => submitLearningSource(sourceUrl)));
+      }
+      if (library === 'script' && /^[a-f0-9]{32}$/.test(source.storyboard_source_id || '')) {
+        const related = element('a', '查看这部原片的分镜学习', 'button secondary');
+        related.href = '/dev/storyboards/?view=sources&id=' + source.storyboard_source_id;
+        controls.append(related);
+      }
+      if (controls.hasChildNodes()) detail.append(controls);
+    }
     const candidates = rows(source.candidates);
     const structure = rows(source.chapters ?? source.sections);
     if (source.state !== 'completed' && !structure.length && !candidates.length) {
@@ -910,15 +968,18 @@ function mount(doc) {
     notification();
     action?.();
   });
+  function submitLearningSource(url, afterSubmit) {
+    return mutate(() => request(root + '/sources', {url}), async result => {
+      afterSubmit?.();
+      notification('学习请求已提交。');
+      await choose('sources', result.id);
+    });
+  }
   form.addEventListener('submit', event => {
     event.preventDefault();
     const url = urlInput.value.trim();
     if (!timestampLink(url, null)) return notification(null, new Error('请填写有效的视频播放页链接。'));
-    mutate(() => request(root + '/sources', {url}), async result => {
-      urlInput.value = '';
-      notification('学习请求已提交。');
-      await choose('sources', result.id);
-    });
+    submitLearningSource(url, () => { urlInput.value = ''; });
   });
   window.addEventListener('pagehide', () => {
     clearTimeout(refreshTimer);

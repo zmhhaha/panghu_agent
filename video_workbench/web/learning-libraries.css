@@ -43,6 +43,8 @@
   gap: 10px;
 }
 .learning-page .learning-list { display: grid; gap: 8px; }
+.learning-page .learning-incomplete > summary { padding: 8px 0; color: var(--muted); cursor: pointer; }
+.learning-page .learning-incomplete > .learning-record { margin-top: 8px; }
 .learning-page .learning-record {
   display: grid;
   justify-items: start;

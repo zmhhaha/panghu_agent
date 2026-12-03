@@ -252,6 +252,86 @@ def test_duplicate_submission_active_claim_and_approval_are_atomic(service):
         service.review_validation('alice', 'script', 'decision', validation_id, 'reject')
 
 
+@pytest.mark.parametrize('domain', ['script', 'storyboard'])
+def test_source_catalogue_keeps_only_the_current_attempt_per_url(tmp_path, monkeypatch, domain):
+    engine = Engine()
+    service = NarrativeLearningService(tmp_path / 'learning.sqlite3', engine, clock=lambda: 100)
+    url = URLS[0]
+    equivalent_url = url.replace('www.bilibili.com', 'm.bilibili.com') + '&spm_id_from=sample'
+
+    def fail(*args, **kwargs):
+        raise ServiceError('narrative_source_transient_failure', 503)
+
+    with monkeypatch.context() as failing_engine:
+        failing_engine.setattr(engine, 'analyze', fail)
+        first = service.submit_source('alice', domain, 'first', url)
+        assert service.advance()
+        second = service.submit_source('alice', domain, 'second', equivalent_url)
+        assert service.advance()
+    assert [(row['id'], row['state']) for row in service.list_sources('alice', domain)] == [
+        (second['id'], 'failed'),
+    ]
+
+    retry = service.submit_source('alice', domain, 'retry', equivalent_url)
+    assert [(row['id'], row['state']) for row in service.list_sources('alice', domain)] == [
+        (retry['id'], 'queued'),
+    ]
+
+    analyze = engine.analyze
+
+    def check_running(*args, **kwargs):
+        current, = service.list_sources('alice', domain)
+        assert (current['id'], current['state']) == (retry['id'], 'running')
+        return analyze(*args, **kwargs)
+
+    monkeypatch.setattr(engine, 'analyze', check_running)
+    assert service.advance()
+    assert service.submit_source('alice', domain, 'reuse', url)['id'] == retry['id']
+
+    for request_id, previous in [('first', first), ('second', second)]:
+        assert service.get_source('alice', domain, previous['id'])['state'] == 'failed'
+        assert service.submit_source('alice', domain, request_id, url)['id'] == previous['id']
+
+    other_domain = 'storyboard' if domain == 'script' else 'script'
+    other_owner = service.submit_source('bob', domain, 'other-owner', url)
+    other_library = service.submit_source('alice', other_domain, 'other-library', url)
+    second_part = service.submit_source('alice', domain, 'other-part', url.replace('p=1', 'p=2'))
+    assert [(row['id'], row['state']) for row in service.list_sources('alice', domain)] == [
+        (second_part['id'], 'queued'),
+        (retry['id'], 'completed'),
+    ]
+    assert [row['id'] for row in service.list_sources('bob', domain)] == [other_owner['id']]
+    assert [row['id'] for row in service.list_sources('alice', other_domain)] == [other_library['id']]
+
+
+def test_a_failed_script_references_only_its_owners_completed_storyboard(service, monkeypatch):
+    analyze = service.engine.analyze
+
+    def fail_script(owner, domain, url, **kwargs):
+        if domain == 'script':
+            raise ServiceError('bilibili_transcript_unavailable', 422)
+        return analyze(owner, domain, url, **kwargs)
+
+    monkeypatch.setattr(service.engine, 'analyze', fail_script)
+    failed_script = learn(service, 'script', 0)
+    learn(service, 'storyboard', 0, owner='bob')
+    unlinked = service.list_sources('alice', 'script')[0]
+    assert unlinked['title'] == URLS[0] and 'storyboard_source_id' not in unlinked
+
+    pending = service.submit_source('alice', 'storyboard', 'partner', URLS[0])
+    assert 'storyboard_source_id' not in service.get_source('alice', 'script', failed_script['id'])
+    assert service.advance()
+
+    for source in (service.list_sources('alice', 'script')[0],
+                   service.get_source('alice', 'script', failed_script['id'])):
+        assert source['state'] == 'failed'
+        assert source['title'] == '山脉'
+        assert source['storyboard_source_id'] == pending['id']
+
+    completed = service.get_source('alice', 'storyboard', pending['id'])
+    assert 'storyboard_source_id' not in completed
+
+
 def test_expired_claim_cannot_promote_stale_worker_result(tmp_path):
     class SlowEngine(Engine):
         started = Event()

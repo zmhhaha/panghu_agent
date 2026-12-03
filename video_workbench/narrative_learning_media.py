@@ -42,6 +42,23 @@ def _public_track(url, domains):
     return url if any(host == domain or host.endswith('.' + domain) for domain in domains) else None
 
 
+def _audio_track_url(audio):
+    domains = ('bilivideo.com', 'bilivideo.cn', 'bilivideo.net', 'hdslb.com', 'akamaized.net')
+    tracks = [track for track in audio if isinstance(track, dict)] if isinstance(audio, list) else []
+    for track in tracks:
+        url = _public_track(track.get('baseUrl', track.get('base_url')), domains)
+        if url is not None:
+            return url
+    for track in tracks:
+        backups = track.get('backupUrl', track.get('backup_url'))
+        if isinstance(backups, list):
+            for backup in backups[:7]:
+                url = _public_track(backup, domains)
+                if url is not None:
+                    return url
+    return None
+
+
 class BilibiliNarrativeSource:
     def __init__(self, media, recognizer=None):
         self.media = media
@@ -134,11 +151,7 @@ class BilibiliNarrativeSource:
         transcript, kind = self._captions(descriptor, cid, budget)
         if transcript:
             return transcript, kind
-        fields = audio if isinstance(audio, list) else []
-        domains = ('bilivideo.com', 'bilivideo.cn', 'bilivideo.net', 'hdslb.com', 'akamaized.net')
-        urls = [_public_track(row.get('baseUrl', row.get('base_url')), domains)
-                for row in fields if isinstance(row, dict)]
-        url = next((url for url in urls if url), None)
+        url = _audio_track_url(audio)
         source_check(url is not None, 'narrative_source_no_audio')
         source_check(self.recognizer is not None, 'narrative_transcription_unavailable', 503)
         with tempfile.TemporaryDirectory(prefix='narrative-audio-', dir=self.media.root) as directory:

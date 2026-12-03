@@ -1,11 +1,17 @@
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
+from types import SimpleNamespace
+import wave
 
 import pytest
 
 from agent_service.contracts import ServiceError
+from video_workbench.animation_lab_model import VisualModel
+from video_workbench import narrative_learning_media
 from video_workbench.narrative_learning_engine import NarrativeLearningEngine
 from video_workbench.narrative_learning_media import BilibiliNarrativeSource
 
@@ -72,6 +78,22 @@ def test_script_evidence_is_derived_from_source_and_matches_chapters():
     assert evidence == dict(start_seconds=1, end_seconds=2, label='再解释一个条件', evidence_id='speech-2')
     assert study['sections'][1]['candidate_ids'] == ['candidate-1']
     assert study['coverage']['transcript_kind'] == 'platform_captions'
+
+
+def test_only_narrative_learning_uses_the_longer_model_timeout(monkeypatch):
+    monkeypatch.setenv('LLM_SERVICE_TOKEN', 'local-test-token-0000')
+    monkeypatch.delenv('LLM_SERVICE_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('LLM_BASE_URL', 'https://llm.invalid')
+    monkeypatch.setenv('LLM_MODEL', 'test-model')
+    monkeypatch.delenv('NARRATIVE_ASR_MODEL_DIR', raising=False)
+    engine = NarrativeLearningEngine.from_env(None)
+    model = VisualModel.from_env()
+    try:
+        assert engine.model.client.timeout.read == 120
+        assert model.client.timeout.read == 60
+    finally:
+        engine.close()
+        model.close()
 
 
 def test_storyboard_grounding_sends_both_actual_frames():
@@ -178,6 +200,49 @@ def test_caption_rows_use_original_cue_times_and_protect_track_origin():
     assert result['transcript_kind'] == 'platform_auto_captions'
     assert result['transcript'][0]['start_seconds'] == .2
     assert result['transcript'][0]['text'] == '实际字幕'
+
+
+@pytest.mark.parametrize(('primary', 'backups'), [('baseUrl', 'backupUrl'), ('base_url', 'backup_url')])
+def test_script_uses_safe_audio_backup_when_primary_uses_unsupported_port(tmp_path, monkeypatch, primary, backups):
+    class Bilibili:
+        root = tmp_path
+        max_fetch_bytes = 1024 * 1024
+        transport = object()
+        ffmpeg = 'ffmpeg'
+
+        def _bilibili(self, url, budget, *, include_tracks):
+            audio = [{primary: 'https://cdn.bilivideo.com:8082/primary.m4a', backups: [
+                'https://bilivideo.com.invalid/audio.m4a', 'https://cdn.bilivideo.com:8082/backup.m4a',
+                '//cdn.bilivideo.com/backup.m4a',
+            ]}]
+            descriptor = dict(_source(), source_url=url, source_id='bilibili:BV1XnW26mEaq:p1',
+                              source_snapshot_sha256='a' * 64)
+            return descriptor, 'video', {}, 1, audio
+
+        def _json(self, url, budget):
+            return {}
+
+        def _demuxer_options(self, proxy):
+            return []
+
+        def _run(self, command, budget, proxy):
+            with wave.open(command[-1], 'wb') as output:
+                output.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                output.writeframes(b'\0' * 64000)
+
+    @contextmanager
+    def open_track(transport, url, budget, headers):
+        assert url == 'https://cdn.bilivideo.com/backup.m4a'
+        yield SimpleNamespace(url='http://127.0.0.1:1/media')
+
+    def transcribe(wav_path, *, deadline_at):
+        assert Path(wav_path).is_file()
+        return _speech()
+
+    monkeypatch.setattr(narrative_learning_media, '_RangeProxy', open_track)
+    result = BilibiliNarrativeSource(Bilibili(), SimpleNamespace(transcribe=transcribe)).acquire('script', PUBLIC_URL)
+    assert result['transcript_kind'] == 'automatic_speech_recognition'
+    assert [row['text'] for row in result['transcript']] == ['先提出问题', '再解释一个条件']
 
 
 def test_tutorial_distinguishes_explanation_demonstration_and_uncertainty():

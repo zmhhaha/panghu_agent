@@ -85,7 +85,7 @@ class NarrativeLearningEngine:
     @classmethod
     def from_env(cls, remote_references):
         source = BilibiliNarrativeSource(remote_references, ZipformerNarrativeASR.from_env())
-        return cls(source, VisualModel.from_env(),
+        return cls(source, VisualModel.from_env(timeout=120),
                    review_calibrated=os.environ.get('VIDEO_NARRATIVE_REVIEW_CALIBRATED') == '1')
 
     def close(self):
