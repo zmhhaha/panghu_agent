@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {shotSequence, timeLabel, timestampLink} from '../../video_workbench/web/learning-libraries.mjs';
+import {learningLoginPath, readLearningResponse, shotSequence, timeLabel, timestampLink}
+  from '../../video_workbench/web/learning-libraries.mjs';
 
 test('original video timestamps retain the Bilibili part', () => {
   assert.equal(timestampLink('https://www.bilibili.com/video/BV1example/?p=2', 14.7),
@@ -46,4 +47,33 @@ for (const [library, path, title] of [
     assert.deepEqual(links.map(url => url.searchParams.get('view')).filter(Boolean).sort(),
       ['skills', 'sources', 'validations']);
   });
+  test(library + ' login returns to the selected view, record and fragment', () => {
+    const original = new URL(path + '?view=sources&id=abc&search=a%26b#chapter-3', 'https://video.test');
+    const start = new URL(learningLoginPath(original), original);
+    assert.equal(start.pathname, '/oauth2/start');
+    assert.equal(start.searchParams.get('rd'), original.pathname + original.search + original.hash);
+  });
 }
+
+test('a protected API distinguishes expired sessions from denied users and stale CSRF cookies', async () => {
+  await assert.rejects(readLearningResponse(Response.json({}, {status: 401})), {status: 401});
+  await assert.rejects(readLearningResponse({type: 'opaqueredirect'}), {status: 401});
+  for (const status of [200, 403]) {
+    const response = new Response('<form action="/oauth2/start">', {status, headers: {'content-type': 'text/html'}});
+    await assert.rejects(readLearningResponse(response), {status: 401});
+  }
+  const forbidden = code => Response.json({detail: {code, message: code}}, {status: 403});
+  await assert.rejects(readLearningResponse(forbidden('learning_library_developer_required')), {
+    status: 403, refreshPage: false, message: /权限/,
+  });
+  await assert.rejects(readLearningResponse(forbidden('csrf_rejected')), {status: 403, refreshPage: true});
+});
+
+test('invalid API responses cannot become empty learning data or be mistaken for a login page', async () => {
+  const html = (text, status) => new Response(text, {status, headers: {'content-type': 'text/html'}});
+  await assert.rejects(readLearningResponse(html('<p>maintenance</p>', 200)), /数据格式异常/);
+  await assert.rejects(readLearningResponse(html('<a href="/oauth2/start">', 503)), {status: 503});
+  const truncated = new Response('{"sources":', {headers: {'content-type': 'application/json'}});
+  await assert.rejects(readLearningResponse(truncated), /数据格式异常/);
+  assert.deepEqual(await readLearningResponse(Response.json({sources: []})), {sources: []});
+});

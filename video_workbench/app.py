@@ -118,6 +118,7 @@ MESSAGES = {
     'storyboard_requires_empty_project': '仅支持对尚无镜头的项目进行自动拆镜。',
     'unadopted_scenes': '请先为每个镜头采用一个版本，再导出素材。',
     'authentication_required': '请通过已配置身份认证的入口访问。',
+    'learning_library_developer_required': '当前账号已登录，但没有访问这个学习库的权限。',
     'csrf_rejected': '会话校验失败，请刷新页面后重试。',
     'origin_rejected': '会话来源校验失败，请刷新页面后重试。',
     'speech_not_configured': '尚未配置配音服务，可以先上传 WAV 录音。',
@@ -1067,7 +1068,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     from .learning_library_pages import register_learning_library_pages
     from .narrative_learning_http import register_narrative_learning_routes
-    register_learning_library_pages(app, library_identity)
+    register_learning_library_pages(app, library_identity, local_mode=local_mode)
     register_narrative_learning_routes(app, learning=narrative_learning,
                                        identity=library_identity, mutation=library_mutation)
 

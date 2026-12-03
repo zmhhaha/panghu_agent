@@ -62,21 +62,52 @@ export function shotSequence(shots) {
   });
 }
 
+const errorMessages = {
+  learning_library_developer_required: '当前账号没有访问这个学习库的权限。',
+  csrf_rejected: '页面会话需要更新，请刷新页面后重试。',
+  origin_rejected: '会话来源校验失败，请刷新页面后重试。',
+  page_session_missing: '页面会话需要更新，请刷新页面后重试。',
+  401: '登录已过期，请重新登录后继续。',
+  403: '当前账号没有执行此操作的权限。',
+  404: '这条记录暂不可用。',
+  409: '记录状态已变化，请刷新后核对。',
+  422: '请检查链接和填写的内容。',
+};
+
 class ApiError extends Error {
-  constructor(status, result) {
+  constructor(status, result = {}) {
     const detail = result?.detail;
     const code = detail?.code || (typeof result?.error === 'string' ? result.error : result?.error?.code);
     const summary = detail?.message || result?.message || result?.error?.message;
-    super(summary || (
-      status === 401 || status === 403 ? '请重新登录工作台。'
-        : status === 404 ? '这条记录暂不可用。'
-          : status === 409 ? '记录状态已变化，请刷新后核对。'
-            : status === 422 ? '请检查链接和填写的内容。'
-              : '服务暂时未能完成请求。'
-    ));
+    super(errorMessages[code] || summary || errorMessages[status] || '服务暂时未能完成请求。');
     this.status = status;
     this.code = code;
+    this.refreshPage = ['csrf_rejected', 'origin_rejected', 'page_session_missing'].includes(code);
   }
+}
+
+export function learningLoginPath(location) {
+  const returnPath = location.pathname + location.search + location.hash;
+  return '/oauth2/start?' + new URLSearchParams({rd: returnPath});
+}
+
+export async function readLearningResponse(response) {
+  // The JSON API has no redirects. A manual redirect lets us recover even
+  // when the identity provider lives on another origin.
+  if (response.type === 'opaqueredirect' || response.status === 401) throw new ApiError(401);
+  const contentType = response.headers.get('content-type') || '';
+  let result;
+  if (/\bjson\b/i.test(contentType)) {
+    result = await response.json().catch(() => null);
+  } else if (/\bhtml\b/i.test(contentType) && (response.ok || response.status === 403)) {
+    const html = await response.text();
+    if (/(?:action|href)\s*=\s*["'][^"']*\/oauth2\/(?:start|sign_in)\b/i.test(html)) throw new ApiError(401);
+  }
+  if (!response.ok) throw new ApiError(response.status, result || {});
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    throw new Error('学习库返回的数据格式异常，请重试。');
+  }
+  return result;
 }
 
 function mount(doc) {
@@ -123,20 +154,19 @@ function mount(doc) {
 
   async function request(path, body) {
     const headers = {Accept: 'application/json'};
+    const options = {credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers};
     if (body) {
-      if (!current.csrf) throw new ApiError(401, {});
+      if (!current.csrf) throw new ApiError(403, {error: 'page_session_missing'});
       const requestId = intents.get('POST', path, body);
       Object.assign(headers, {'Content-Type': 'application/json', 'X-CSRF-Token': current.csrf, 'Idempotency-Key': requestId});
-      const response = await fetch(path, {method: 'POST', credentials: 'same-origin', headers,
-        body: JSON.stringify({...body, request_id: requestId})});
-      const value = await response.json().catch(() => ({}));
-      if (!response.ok) throw new ApiError(response.status, value);
-      intents.complete('POST', path, body);
-      return value;
+      options.method = 'POST';
+      options.body = JSON.stringify({...body, request_id: requestId});
     }
-    const response = await fetch(path, {credentials: 'same-origin', headers, cache: 'no-store'});
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new ApiError(response.status, result);
+    const response = await fetch(path, options).catch(() => {
+      throw new Error('未能连接学习库，请检查网络后重试。');
+    });
+    const result = await readLearningResponse(response);
+    if (body) intents.complete('POST', path, body);
     return result;
   }
 
@@ -145,9 +175,19 @@ function mount(doc) {
     if (!error) get('learning-status').textContent = message || '';
     get('learning-error').hidden = !error;
     get('learning-error-text').textContent = error?.message || '';
-    get('learning-login').hidden = ![401, 403].includes(error?.status);
-    get('learning-retry').hidden = !action;
-    retry = action;
+    const login = get('learning-login');
+    login.hidden = error?.status !== 401;
+    if (!login.hidden) login.href = learningLoginPath(window.location);
+    const denied = error?.code === 'learning_library_developer_required';
+    if (!login.hidden || denied || error?.refreshPage) {
+      current.csrf = null;
+      form.querySelector('button').disabled = true;
+      get('learning-session').textContent = denied ? '已登录 · 无学习库权限'
+        : error.refreshPage ? '会话需要刷新' : '登录已过期';
+    }
+    retry = error?.refreshPage ? () => window.location.reload() : (login.hidden && !denied ? action : null);
+    get('learning-retry').hidden = !retry;
+    get('learning-retry').textContent = error?.refreshPage ? '刷新页面' : '重试';
   }
 
   function renderList() {
@@ -764,7 +804,7 @@ function mount(doc) {
 
   function scheduleRefresh() {
     clearTimeout(refreshTimer);
-    if (current.list.some(isActive) || isActive(current.detail)) refreshTimer = setTimeout(() => refresh(true), 3500);
+    if (current.csrf && (current.list.some(isActive) || isActive(current.detail))) refreshTimer = setTimeout(() => refresh(true), 3500);
   }
 
   async function refresh(poll = false) {
@@ -775,6 +815,7 @@ function mount(doc) {
     try {
       const list = await request(root + '/' + view);
       if (call !== revision) return;
+      if (!Array.isArray(list[view])) throw new Error('学习记录列表格式异常，请重试。');
       if (view === 'sources' && typeof list.learning_available === 'boolean') {
         updateAvailability(list.learning_available);
       }
@@ -839,10 +880,11 @@ function mount(doc) {
 
   async function initialize() {
     try {
-      const session = await request('/api/v1/session');
-      current.csrf = session.csrf_token;
-      get('learning-session').textContent = session.user_id ? '已登录 · ' + session.user_id : '已登录';
-      updateAvailability(session.narrative_learning_available !== false);
+      current.csrf = doc.querySelector('meta[name="learning-csrf-token"]')?.content;
+      if (!/^[A-Za-z0-9_-]{43}$/.test(current.csrf || '')) {
+        throw new ApiError(403, {error: 'page_session_missing'});
+      }
+      updateAvailability(doc.querySelector('meta[name="learning-available"]')?.content === 'true');
       const params = new URLSearchParams(window.location.search);
       const view = params.get('view');
       const id = params.get('id');
@@ -858,8 +900,16 @@ function mount(doc) {
     }
   }
 
-  get('learning-refresh').addEventListener('click', () => { notification(); refresh(); });
-  get('learning-retry').addEventListener('click', () => retry?.());
+  get('learning-refresh').addEventListener('click', () => {
+    if (!current.csrf) return window.location.reload();
+    notification();
+    refresh();
+  });
+  get('learning-retry').addEventListener('click', () => {
+    const action = retry;
+    notification();
+    action?.();
+  });
   form.addEventListener('submit', event => {
     event.preventDefault();
     const url = urlInput.value.trim();

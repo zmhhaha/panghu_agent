@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 import pytest
 
@@ -29,16 +31,23 @@ def test_published_sibling_libraries_feed_the_formal_project_by_revision(tmp_pat
         login(producer)
         for url in ('/dev/scripts/', '/dev/storyboards/', routes['script'] + '/skills'):
             assert client.get(url).status_code == 403
-        login(editor)
+        client.headers['X-Forwarded-User'] = editor
+        del client.headers['X-CSRF-Token']
         for domain, url in [('script', '/dev/scripts/'), ('storyboard', '/dev/storyboards/')]:
             page = client.get(url)
             assert page.status_code == 200
             assert f'data-library="{domain}"' in page.text
+            assert 'no-store' in page.headers['cache-control']
+            assert f'已登录 · {editor}' in page.text
+            assert '<meta name="learning-available" content="true">' in page.text
+            token = re.search(r'<meta name="learning-csrf-token" content="([\w-]+)">', page.text).group(1)
+            assert client.get(routes[domain] + '/sources').json()['sources'] == []
+            client.headers['X-CSRF-Token'] = token
         assert client.get('/assets/animation-method-gallery.css').content == GALLERY_CSS.read_bytes()
         body = dict(request_id='source', url=URLS[0])
         del client.headers['X-CSRF-Token']
         assert client.post(routes['script'] + '/sources', json=body).status_code == 403
-        login(editor)
+        client.headers['X-CSRF-Token'] = token
         detail = {}
         for domain, index in [('script', 3), ('script', 0), ('storyboard', 0)]:
             path = routes[domain] + '/sources'
