@@ -1,4 +1,5 @@
 """Stream eligible learning facts for publication without a whole-library list."""
+import hashlib
 import json
 
 from agent_service.animation_wikiskill_contract import ADMITTED_VIDEO_WORK_KIND, ADMITTED_VIDEO_METHOD_KIND
@@ -12,6 +13,47 @@ VIDEO_MINIMUM_SCORE = 85
 
 def _record(identity, category, content):
     return dict(record_id=identity, kind=category, content=content, sha256=digest(content))
+
+
+def _picture_payload_reference(content):
+    raw = content.encode('utf-8')
+    return dict(schema='video.wikiskill.picture-payload-reference.v1',
+                encoding='utf-8', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+
+def _picture_capture_content(value):
+    """Keep picture observations and method facts with verifiable raw payload references."""
+    if isinstance(value, list):
+        return [_picture_capture_content(item) for item in value]
+    if isinstance(value, str) and value.startswith('data:') and ';base64,' in value:
+        return _picture_payload_reference(value)
+    if not isinstance(value, dict):
+        return value
+
+    content = {}
+    for key, item in value.items():
+        if key in {'content_base64', 'image_base64'} and isinstance(item, str):
+            content[key] = _picture_payload_reference(item)
+        elif key == 'files' and 'engine' in value and isinstance(item, dict):
+            content[key] = {path: _picture_payload_reference(source) if isinstance(source, str)
+                            else _picture_capture_content(source) for path, source in item.items()}
+            content['wikiskill_source_object_sha256'] = digest(value)
+        else:
+            content[key] = _picture_capture_content(item)
+        if key == 'knowledge_snapshot' and isinstance(content[key], dict):
+            # The embedded pages came from prior publications. Their page IDs,
+            # revisions and original hashes remain available alongside each receipt.
+            pages = content[key].get('pages')
+            if isinstance(pages, list):
+                for page in pages:
+                    body = page.get('body') if isinstance(page, dict) else None
+                    if isinstance(body, dict) and isinstance(body.get('content'), str):
+                        body['content'] = _picture_payload_reference(body['content'])
+    return content
+
+
+def _picture_record(identity, category, content):
+    return _record(identity, category, _picture_capture_content(content))
 
 
 def _video_review_score(candidate):
@@ -126,27 +168,27 @@ def iter_learning_records(store, owner, kind):
             project = json.loads(row['document'])
             content = dict(project, verification_scope='static_only',
                 artistic_acceptance='developer_adoption_is_not_global_validation')
-            yield _record('picture-project:' + project['id'], 'picture_project', content)
+            yield _picture_record('picture-project:' + project['id'], 'picture_project', content)
         for row in db.execute('SELECT document FROM picture_experiments WHERE owner=? ORDER BY id', (owner,)):
             run = json.loads(row['document'])
             content = {key: value for key, value in run.items() if key not in {'candidates', 'operation_ids'}}
             content.update(verification_scope='static_only', motion_verified=False, audio_verified=False)
-            yield _record('picture-experiment:' + run['id'], 'picture_experiment', content)
+            yield _picture_record('picture-experiment:' + run['id'], 'picture_experiment', content)
             for candidate in run['candidates']:
                 content = dict(candidate, project_id=run['project_id'], experiment_id=run['id'],
                     verification_scope='static_only', motion_verified=False, audio_verified=False,
                     model_opinion_is_developer_acceptance=False)
-                yield _record('picture-work:' + candidate['id'], 'picture_work', content)
+                yield _picture_record('picture-work:' + candidate['id'], 'picture_work', content)
                 description = describe_rendering_method(candidate,
                     goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
                     evidence_scope=content['verification_scope'])
                 if description is not None:
-                    yield _record('picture-rendering-method:' + candidate['id'], 'picture_rendering_method', description)
+                    yield _picture_record('picture-rendering-method:' + candidate['id'], 'picture_rendering_method', description)
         for row in db.execute('SELECT document FROM picture_operations WHERE owner=? ORDER BY id', (owner,)):
             operation = json.loads(row['document'])
             identity = 'picture-operation:' + operation['id']
-            yield _record(identity, 'picture_operation',
+            yield _picture_record(identity, 'picture_operation',
                 {key: value for key, value in operation.items() if key not in {'input', 'result'}})
-            yield _record(identity + ':input', 'picture_operation_input', operation['input'])
+            yield _picture_record(identity + ':input', 'picture_operation_input', operation['input'])
             if operation.get('result') is not None:
-                yield _record(identity + ':result', 'picture_operation_result', operation['result'])
+                yield _picture_record(identity + ':result', 'picture_operation_result', operation['result'])

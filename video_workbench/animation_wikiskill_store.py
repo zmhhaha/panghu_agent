@@ -223,6 +223,7 @@ class AnimationWikiSkillStore:
                 remote_receipt=None, submission_attempted=False,
                 deadline_at=now + timing['publication_seconds'],
                 publication_timing=deepcopy(timing), compiler_revision=revision,
+                freeze_objectives=True,
                 base_release=deepcopy(base), incremental_plan=deepcopy(plan),
                 compilation_mode=compilation_mode, compilation_fallback=deepcopy(compilation_fallback),
                 requested_publication_mode=request.get('mode', 'incremental'),
@@ -361,6 +362,7 @@ class AnimationWikiSkillStore:
             return [self._present(json.loads(row['document'])) for row in rows]
 
     def publish(self, owner, job_id, token, result):
+        from .wikiskill_animation_targets import freeze_animation_objectives
         from .wikiskill_video_catalog import attach_cases
 
         operation = self.operation(owner, job_id, token)
@@ -380,7 +382,10 @@ class AnimationWikiSkillStore:
                 full_input = snapshot_input(source, note=operation['input_document']['note'])
                 result = merge_incremental_patch(result, operation['incremental_plan'], base, old, source,
                     input_document=full_input, compilation_revision='4')
-                result = validate_result(attach_cases(result, source), digest(full_input), full_input,
+                result = attach_cases(result, source)
+                if operation.get('freeze_objectives') is True:
+                    result = freeze_animation_objectives(result)
+                result = validate_result(result, digest(full_input), full_input,
                     compilation_revision='4', require_admitted_video_evidence=True)
                 merge_receipt = dict(schema='video.animation-wikiskill-merge-receipt.v1',
                     patch_sha256=patch_hash, base_release_sha256=base['sha256'],
@@ -410,6 +415,7 @@ class AnimationWikiSkillStore:
             return deepcopy(release)
 
     def _full_result(self, operation, result, revision, *, check_archive=False):
+        from .wikiskill_animation_targets import freeze_animation_objectives
         from .wikiskill_publication import snapshot_input
         from .wikiskill_video_catalog import attach_cases
         from agent_service.animation_wikiskill_contract import REQUIRED_VIDEO_EVIDENCE
@@ -423,8 +429,12 @@ class AnimationWikiSkillStore:
                     require(snapshot_input(source, note=document['note']) == document,
                             'animation_wikiskill_snapshot_changed', 409)
                 if has_cases:
-                    result = validate_result(attach_cases(result, source), checksum, document,
-                        compilation_revision=revision, require_admitted_video_evidence=True)
+                    result = attach_cases(result, source)
+        if operation.get('freeze_objectives') is True:
+            result = freeze_animation_objectives(result)
+        if has_cases or operation.get('freeze_objectives') is True:
+            result = validate_result(result, checksum, document, compilation_revision=revision,
+                require_admitted_video_evidence=True)
         return result
 
     def publish_stopped_full_recovery(self, owner, job_id, operation, result, receipt):

@@ -136,6 +136,9 @@ def test_full_result_passes_existing_checker_and_replaces_library_without_patch_
     assert checked == [pending['input_sha256']]
     assert release['sequence'] == old['sequence'] + 1
     assert [row['skill_id'] for row in release['packages']] == ['full-rebuilt-foundation']
+    published_files = release['packages'][0]['files']
+    assert 'references/animation-objectives.json' in published_files
+    assert '[动画组入口与目标索引](references/animation-group-guide.md)' in published_files['SKILL.md']
     assert canonical_bytes(store.get_release('publisher', old['id'])) == old_bytes
 
 

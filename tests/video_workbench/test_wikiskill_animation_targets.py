@@ -1,12 +1,14 @@
 """Discover archived case bytes and carry an exact read into normal planning."""
 from copy import deepcopy
+import json
 
 import pytest
 
-from agent_service.animation_skills_contract import SkillCatalogTools
+from agent_service.animation_skills_contract import SkillCatalogTools, build_skill_package
 from agent_service.contracts import ServiceError, digest
 from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.store import Store
+from video_workbench import wikiskill_animation_targets as targets
 from video_workbench.wikiskill_animation_targets import animation_target_index, append_planning_target_hints
 from video_workbench.wikiskill_video_catalog import _package
 from test_animation_wikiskill_production import adapter, release
@@ -58,6 +60,40 @@ def test_target_hints_keep_full_user_instruction_when_it_fills_the_planning_inpu
         instruction=instruction, allowed_engines=['canvas'])
     assert append_planning_target_hints(document, release, instruction) is False
     assert document['instruction'] == instruction
+
+
+def rebuild_root(value, files):
+    root = value['packages'][0]
+    result = dict(value, packages=[build_skill_package(skill_id=root['skill_id'], version=root['version'],
+        kind=root['kind'], runtime_requirements=root['runtime_requirements'], files=files), *value['packages'][1:]])
+    result.pop('sha256', None)
+    return dict(result, sha256=digest(result))
+
+
+def test_frozen_objective_index_and_planner_do_not_use_changed_live_classification(monkeypatch):
+    legacy, _ = example_release()
+    candidate = targets.freeze_animation_objectives(legacy)
+    root_files = candidate['packages'][0]['files']
+    value = rebuild_root(candidate, root_files)
+    assert legacy['packages'][0]['files'].keys() < root_files.keys()
+    guide = root_files[targets.GROUP_GUIDE]
+    assert all(heading in guide for heading in ('动画组入口', '理解目标', '表现目标', '技法与案例', '采用与验证'))
+    index = json.loads(root_files[targets.OBJECTIVE_INDEX])
+    assert index['schema'] == 'video.animation-wikiskill-objectives.v1'
+    assert any(row['id'] == 'case-canvas' and row['evidence_scope'] == 'sampled_frames_only' for row in index['entries'])
+    monkeypatch.setattr(targets, 'target_catalogue', lambda _: [])
+    monkeypatch.setattr(targets, '_relations', lambda _: [])
+    response = animation_target_index(value, q='从同一处出发', engine='canvas', target='common-origin-branching')
+    assert [(row['id'], row['path']) for row in response['matches']] == [('case-canvas', 'references/cases-01.md')]
+    assert animation_target_index(legacy, q='从同一处出发')['matches'] == []
+    document = dict(project={'title': '无关题材'}, brief={'goal': '从同一处出发'}, instruction='', allowed_engines=['canvas'])
+    assert append_planning_target_hints(document, value, '')
+    assert 'case-canvas' in document['instruction']
+
+    index['entries'][0]['path'] = 'references/missing.md'
+    corrupt = rebuild_root(value, {**root_files, targets.OBJECTIVE_INDEX: json.dumps(index)})
+    with pytest.raises(ServiceError, match='objective_index_invalid'):
+        animation_target_index(corrupt)
 
 
 @pytest.mark.parametrize('use_wikiskill', [True, False])
