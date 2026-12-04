@@ -1,4 +1,20 @@
 const ENGINE_LABELS = {'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js'};
+const EVIDENCE_LABELS = {
+  automatic_speech_recognition: '自动转写',
+  transcript_intervals: '带时间点的转写',
+  shot_intervals: '镜头时间区间',
+  visual_sample: '原片抽帧',
+  storyboard_visual_sample: '原片抽帧',
+  sampled_frames_only: '成品抽帧',
+  published_skill: '已发布的技法说明',
+  undocumented: '可核对材料待补',
+};
+const SCOPE_LABELS = {
+  original_observation: '原片观察',
+  approved_transfer: '已有获批的迁移对照',
+  sampled_output: '已评审的成品取样帧',
+  not_documented: '制作用途的验证范围待补',
+};
 const RESULT_BATCH_SIZE = 12;
 const COMPARISON_FIELDS = [
   ['表达目标', 'goal'],
@@ -9,13 +25,29 @@ const COMPARISON_FIELDS = [
   ['可调参数', 'adjustable_parameters'],
   ['代价', 'tradeoff'],
   ['限制与反例', 'limitation'],
+  ['验证范围', 'verified_scope'],
+  ['证据类型', 'evidence_kind'],
   ['验证依据', 'evidence_summary'],
   ['发布方式', 'publication_label'],
   ['已使用的引擎', 'engine'],
 ];
 
-const fieldText = (match, key) => key === 'engine' && Object.hasOwn(ENGINE_LABELS, match[key])
-  ? ENGINE_LABELS[match[key]] : match[key]?.trim();
+export function fieldText(match, key) {
+  const scope = match.production_scope;
+  if (key === 'verified_scope') {
+    if (!scope) return '';
+    return Object.hasOwn(SCOPE_LABELS, scope.verified_scope) ? SCOPE_LABELS[scope.verified_scope] : '以条目所列证据为准';
+  }
+  if (key === 'evidence_kind') {
+    if (!scope) return '';
+    return Object.hasOwn(EVIDENCE_LABELS, scope.evidence_kind) ? EVIDENCE_LABELS[scope.evidence_kind] : '以条目所列来源为准';
+  }
+  if (key === 'applicability' && scope?.applicability) return scope.applicability.trim();
+  if (key === 'limitation' && scope?.limitations) return scope.limitations.trim();
+  const value = match[key];
+  if (key === 'engine' && Object.hasOwn(ENGINE_LABELS, value)) return ENGINE_LABELS[value];
+  return typeof value === 'string' ? value.trim() : '';
+}
 
 export function targetQuery({query = '', target = '', engine = '', releaseId = ''} = {}) {
   return new URLSearchParams(Object.entries({q: query.trim(), target, engine, release_id: releaseId})
@@ -23,7 +55,7 @@ export function targetQuery({query = '', target = '', engine = '', releaseId = '
 }
 
 export function comparisonFields(matches) {
-  return COMPARISON_FIELDS.filter(([, key]) => matches.some(match => typeof match[key] === 'string' && match[key].trim()));
+  return COMPARISON_FIELDS.filter(([, key]) => matches.some(match => fieldText(match, key)));
 }
 
 export function mountTargetBrowser(container, {read, openEvidence, canOpenEvidence = () => true, engines = false,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
+import {comparisonFields, fieldText, targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
 import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
   skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visualEvidenceTime}
@@ -113,6 +113,30 @@ for (const [library, path, title] of [
 test('a target search keeps the narrative query separate from animation release and engine parameters', () => {
   const query = new URLSearchParams(targetQuery({query: ' 铺垫 & 揭晓 ', target: 'reveal-order'}));
   assert.deepEqual(Object.fromEntries(query), {q: '铺垫 & 揭晓', target: 'reveal-order'});
+});
+
+test('published production scope is displayed separately from the evidence summary', () => {
+  const match = {
+    applicability: '旧卡条件',
+    limitation: '原始评审摘记',
+    evidence_summary: '0.5 秒处光点可辨认',
+    production_scope: {
+      applicability: '近景里光点和参照线可以同时看清',
+      limitations: '现有证据覆盖成品取样帧',
+      evidence_kind: 'sampled_frames_only',
+      verified_scope: 'sampled_output',
+    },
+  };
+  assert.deepEqual(comparisonFields([match]).map(([label]) => label), [
+    '适用条件', '限制与反例', '验证范围', '证据类型', '验证依据',
+  ]);
+  assert.equal(fieldText(match, 'applicability'), '近景里光点和参照线可以同时看清');
+  assert.equal(fieldText(match, 'limitation'), '现有证据覆盖成品取样帧');
+  assert.equal(fieldText(match, 'verified_scope'), '已评审的成品取样帧');
+  assert.equal(fieldText(match, 'evidence_kind'), '成品抽帧');
+  assert.equal(fieldText(match, 'evidence_summary'), '0.5 秒处光点可辨认');
+  assert.equal(fieldText({applicability: '旧卡条件'}, 'applicability'), '旧卡条件');
+  assert.equal(fieldText({}, 'verified_scope'), '');
 });
 
 test('WikiSkill details distinguish direct collection from historical review', () => {
