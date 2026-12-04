@@ -1,5 +1,6 @@
 """Whole-library release transport crosses both real authenticated HTTP hops."""
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest
@@ -51,6 +52,30 @@ def test_get_catalogue_and_recovery_do_not_create_advance_or_charge_jobs(peers):
     assert coordinator.pending(limit=100) == []
     assert not captures and not gateway.uploads and not gateway.submissions
     assert TOKEN not in str(catalogue)
+
+
+def test_target_endpoint_projects_a_selected_release_with_only_approved_query_fields(peers, monkeypatch):
+    from test_wikiskill_animation_targets import example_release
+    store, gateway, coordinator, captures, _, _, frontend = peers
+    value, package = example_release()
+    calls = []
+
+    def get_release(owner, release_id):
+        calls.append((owner, release_id))
+        assert (owner, release_id) == (USER, value['id'])
+        return value
+
+    monkeypatch.setattr(coordinator, 'get_release', get_release)
+    endpoint = LIBRARY + '/targets'
+    query = urlencode(dict(release_id=value['id'], q='同一起点', engine='canvas'))
+    status, payload, _ = request(frontend, 'GET', endpoint + '?' + query)
+    assert status == 200
+    row, = payload['matches']
+    assert row['id'] == 'case-canvas' and row['package_sha256'] == package['sha256']
+    assert calls == [(USER, value['id'])]
+    assert request(frontend, 'GET', endpoint + '?engine=canvas&engine=three')[0] == 422
+    assert request(frontend, 'GET', endpoint + '?engine=webgl')[0] == 422
+    assert store.active(USER) is None and not captures and not gateway.submissions
 
 
 def test_publish_start_replay_and_request_get_preserve_original_owner_and_input(peers):

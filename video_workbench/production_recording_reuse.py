@@ -34,8 +34,8 @@ def configuration_edge(before,after):
         'production_run_module_preparation_configuration_changed')
 
 
-def preparation_configuration(before, after, prefix_count):
-    if prefix_count:
+def preparation_configuration(before, after, prefix_count, *, prepared_child=False):
+    if prefix_count and not prepared_child:
         configuration_edge(before, after)
         return
     require(type(before) is dict and before == after
@@ -54,17 +54,26 @@ def recovery_receipt(run):
         and receipt['binding_sha256']==run['binding_sha256']
         and receipt['library_binding']==run.get('library_binding'))
     count=receipt.get('prefix_count')
+    prepared_child = receipt.get('failed_before_local_admission') is False
     require(type(count) is int and 0 <= count < len(run['items'])
-        and (count == 0) == (receipt.get('previous_error') == FIRST_MODULE_PREFLIGHT_ERROR)
         and len(receipt.get('prefix',[]))==count and len(receipt.get('recordings',[]))==len(run['items'])
-        and receipt.get('previous_operation_id') is None and receipt.get('previous_job_id') is None
-        and receipt.get('failed_before_local_admission') is True and receipt.get('stop_proof_claimed') is False
+        and receipt.get('previous_job_id') is None
         and receipt.get('work_budget')==dict(new_recordings=0,reused_recordings=len(run['items']),
             reused_scene_modules=count,new_scene_modules=len(run['items'])-count,whole_film_renders=1)
         and receipt['previous_intent'].get('phase')=='module'
         and receipt['previous_intent'].get('index')==count
         and receipt['previous_request_sha256']==receipt['previous_intent'].get('request_sha256'))
-    preparation_configuration(receipt['source_configuration'], receipt['target_configuration'], count)
+    if prepared_child:
+        require(receipt.get('previous_error') == FIRST_MODULE_PREFLIGHT_ERROR
+                and receipt.get('previous_operation_id') and receipt.get('previous_operation_sha256')
+                and receipt.get('stop_proof_claimed') is True)
+    else:
+        require((count == 0) == (receipt.get('previous_error') == FIRST_MODULE_PREFLIGHT_ERROR)
+                and receipt.get('previous_operation_id') is None
+                and receipt.get('failed_before_local_admission') is True
+                and receipt.get('stop_proof_claimed') is False)
+    preparation_configuration(receipt['source_configuration'], receipt['target_configuration'], count,
+                              prepared_child=prepared_child)
     require(run['film_creation_configuration']['configuration_sha256']==receipt['target_configuration']['sha256'])
     return receipt
 
@@ -116,7 +125,7 @@ def _recordings(runs,db,run):
     return result
 
 
-def _module_child(db,run,intent,configuration_sha256):
+def _bound_module_child(db,run,intent,configuration_sha256):
     row=db.execute('SELECT id,owner,project_id,scene_id,idem,request_hash,document FROM film_module_operations WHERE owner=? AND idem=?',
         (run['owner'],intent['key'])).fetchone()
     require(row is not None)
@@ -131,8 +140,47 @@ def _module_child(db,run,intent,configuration_sha256):
         and type(configuration) is dict and configuration.get('sha256')==configuration_sha256
         and digest({k:v for k,v in configuration.items() if k!='sha256'})==configuration_sha256
         and child.get('film_sha256')==run['film_sha256']
-        and child.get('status')=='completed' and child.get('stop_proven') is True
-        and child.get('error') is None and not child.get('cancel_requested') and not intent.get('active'))
+        and child.get('stop_proven') is True
+        and not child.get('cancel_requested') and not intent.get('active'))
+    return child
+
+
+def _module_child(db,run,intent,configuration_sha256):
+    child = _bound_module_child(db, run, intent, configuration_sha256)
+    require(child.get('status') == 'completed' and child.get('error') is None)
+    return child
+
+
+def _prepared_child(runs, db, run, intent, configuration, request):
+    """Verify a stopped local operation that never claimed native submission."""
+    child = _bound_module_child(db, run, intent, configuration['sha256'])
+    index = intent['index']
+    document = child.get('document')
+    input_ref = child.get('input_ref')
+    require(child.get('configuration') == configuration
+            and child.get('request') == request
+            and child.get('predecessor_version_id') == request['predecessor_version_id']
+            and child.get('library_binding') == run.get('library_binding')
+            and child.get('status') == 'failed' and child.get('error') == FIRST_MODULE_PREFLIGHT_ERROR
+            and child.get('submit_attempted') is False and child.get('job_id') is None
+            and child.get('version_id') is None and not child.get('resource_submit_attempted')
+            and not child.get('resource_authoring') and not child.get('revision_evidence')
+            and child['created_at'] <= child['finished_at'] <= child['deadline_at']
+            and type(document) is dict and type(input_ref) is dict
+            and input_ref.get('input_sha256') == child.get('input_sha256')
+            and digest(document) == child.get('input_sha256'))
+    context = document.get('film_context') or {}
+    catalogue = document.get('skill_catalog') or {}
+    require(context.get('film') == run['film'] and context.get('film_sha256') == run['film_sha256']
+            and context.get('current_scene_index') == index
+            and document.get('target') == run['module_targets'][index]
+            and document.get('scene', {}).get('scene_id') == run['items'][index]['scene_id']
+            and document.get('scene', {}).get('audio_sha256') == run['items'][index]['audio_sha256']
+            and catalogue.get('recipient_owner') == run['owner']
+            and catalogue.get('consumer_id') == 'video-film-module:' + child['id']
+            and db.execute('SELECT 1 FROM film_module_versions WHERE operation_id=?', (child['id'],)).fetchone() is None)
+    gateway = runs._film_service()._module_gateway(child)
+    gateway.validate_input_receipt(document, input_ref)
     return child
 
 
@@ -188,8 +236,12 @@ def _no_orphans(db,run):
     known={intent['key']:None for intent in run['intents'].values() if intent['phase']=='module'}
     for retry in run.get('module_retries',[]):
         if retry.get('schema')==SCHEMA:
-            require(db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',
-                (run['owner'],retry['previous_intent']['key'])).fetchone() is None)
+            key = retry['previous_intent']['key']
+            if retry['failed_before_local_admission']:
+                require(db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',
+                    (run['owner'],key)).fetchone() is None)
+            else:
+                known[key] = retry['previous_operation_id']
             continue
         key=retry.get('previous_intent_key');require(type(key) is str)
         row=db.execute('SELECT id,owner,project_id,scene_id,idem,request_hash,document FROM film_module_operations WHERE owner=? AND idem=?',(run['owner'],key)).fetchone()
@@ -320,19 +372,23 @@ def inspect_preparation(runs,db,run,project):
     require(run['module_targets']==runs._module_targets(run['id'],len(run['items'])))
     resource_plan_sha256=_recording_plan(run)
     index=next((i for i,item in enumerate(run['items']) if not item.get('module_version_id')),None)
-    require(type(index) is int and 0 <= index < len(run['items'])
-            and (index == 0) == (run['error'] == FIRST_MODULE_PREFLIGHT_ERROR))
+    require(type(index) is int and 0 <= index < len(run['items']))
+    failed_operation_id = run['items'][index].get('module_operation_id')
+    prepared_child = failed_operation_id is not None and run['error'] == FIRST_MODULE_PREFLIGHT_ERROR
+    require(prepared_child or (index == 0) == (run['error'] == FIRST_MODULE_PREFLIGHT_ERROR))
     intent=run['intents'].get('module:'+str(index))
     require(type(intent) is dict and intent.get('phase')=='module' and intent.get('index')==index
         and not intent.get('active') and type(intent.get('request')) is dict
         and set(intent['request'])=={'expected_revision'}
-        and not any(item.get('module_operation_id') or item.get('module_version_id') for item in run['items'][index:])
+        and (prepared_child or failed_operation_id is None)
+        and not any(item.get('module_operation_id') or item.get('module_version_id') for item in run['items'][index+1:])
         and all(name.startswith('audio:') or name.startswith('module:') for name in run['intents'])
         and not any('module:'+str(i) in run['intents'] for i in range(index+1,len(run['items']))))
     require(not any(r.get('schema')==SCHEMA for r in run.get('module_retries',[])),
         'production_run_module_preparation_resume_exhausted')
-    require(db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',(run['owner'],intent['key'])).fetchone() is None,
-        'production_run_module_preparation_admission_exists')
+    if not prepared_child:
+        require(db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',
+            (run['owner'],intent['key'])).fetchone() is None, 'production_run_module_preparation_admission_exists')
     _no_orphans(db,run)
     recordings=_recordings(runs,db,run)
     target=deepcopy(runs._film_service().configuration)
@@ -344,14 +400,18 @@ def inspect_preparation(runs,db,run,project):
         source=json.loads(first[0])['configuration']
     require(type(source) is dict and source.get('sha256')==run['film_creation_configuration']['configuration_sha256'],
         'production_run_module_preparation_configuration_changed')
-    preparation_configuration(source, target, index)
+    preparation_configuration(source, target, index, prepared_child=prepared_child)
     _verify_same_configuration_recording_ledger(runs, run, resource_plan_sha256, source, target)
     entries=_prefix(runs,db,run,index,source)
     previous_request=runs._film_module_request(run,index,intent['request']['expected_revision'])
     require(digest(previous_request)==intent.get('request_sha256'))
+    failed_child = None
+    if prepared_child:
+        failed_child = _prepared_child(runs, db, run, intent, source, previous_request)
+        require(failed_child['id'] == failed_operation_id)
     return dict(index=index,intent=deepcopy(intent),recordings=recordings,prefix=entries,
         source_configuration=source,target_configuration=target,previous_request=previous_request,
-        resource_plan_sha256=resource_plan_sha256)
+        resource_plan_sha256=resource_plan_sha256,failed_child=failed_child)
 
 
 def verify_before_admission(runs,db,run):
@@ -364,6 +424,10 @@ def verify_before_admission(runs,db,run):
     request=runs._film_module_request(run,receipt['prefix_count'],receipt['previous_intent']['request']['expected_revision'])
     request['configuration_sha256']=receipt['source_configuration']['sha256']
     require(digest(request)==receipt['previous_request_sha256'])
+    if not receipt['failed_before_local_admission']:
+        failed_child = _prepared_child(runs, db, run, receipt['previous_intent'], receipt['source_configuration'], request)
+        require(failed_child['id'] == receipt['previous_operation_id']
+                and digest(failed_child) == receipt['previous_operation_sha256'])
     plan_sha256 = _recording_plan(run)
     require(plan_sha256 == receipt['resource_plan_sha256'])
     _verify_same_configuration_recording_ledger(
@@ -396,6 +460,9 @@ def resume_preparation(runs,db,run,project,expected_revision,idem):
         failed_before_local_admission=True,previous_operation_id=None,previous_job_id=None,
         stop_proof_claimed=False,work_budget=dict(new_recordings=0,reused_recordings=len(run['items']),
             reused_scene_modules=index,new_scene_modules=len(run['items'])-index,whole_film_renders=1))
+    if failed_child := material['failed_child']:
+        receipt.update(failed_before_local_admission=False, previous_operation_id=failed_child['id'],
+                       previous_operation_sha256=digest(failed_child), stop_proof_claimed=True)
     receipt['sha256']=digest(receipt)
     run.setdefault('module_retries',[]).append(receipt)
     run['film_creation_configuration']['configuration_sha256']=material['target_configuration']['sha256']

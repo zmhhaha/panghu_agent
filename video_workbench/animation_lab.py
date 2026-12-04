@@ -819,9 +819,26 @@ class LabHandler(BaseHTTPRequestHandler):
                 return self._json(lab.get_catalog())
             method_pieces = path.strip('/').split('/')
             if method_pieces[:2] == ['api', 'method-lab']:
-                _require(not parsed.query, 'animation_method_query_invalid')
                 client = getattr(lab, 'method_client', None)
                 owner = self.forwarded_user or 'local-developer'
+                if method_pieces == ['api', 'method-lab', 'knowledge', 'library', 'targets']:
+                    _require(client is not None, 'animation_method_service_unavailable', 503)
+                    _require(len(parsed.query) <= 4096, 'animation_wikiskill_target_query_invalid')
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    _require(set(query) <= {'release_id', 'q', 'target', 'engine'}
+                             and all(len(values) == 1 for values in query.values()),
+                             'animation_wikiskill_target_query_invalid')
+                    filters = {key: values[0] for key, values in query.items()}
+                    release_id = filters.pop('release_id', '')
+                    release = (client.wikiskill_release(owner, release_id) if release_id else
+                               client.wikiskill_active(owner))
+                    from agent_service.contracts import ServiceError
+                    from .wikiskill_animation_targets import animation_target_index
+                    try:
+                        return self._wikiskill_json(animation_target_index(release, **filters))
+                    except ServiceError as error:
+                        raise LabError(error.code, error.status) from None
+                _require(not parsed.query, 'animation_method_query_invalid')
                 if method_pieces == ['api', 'method-lab', 'catalog']:
                     value = (client.catalogue(owner) if client else dict(effects=[], commissions=[],
                         availability=dict(enabled=False, reason='制作执行器尚未配置')))

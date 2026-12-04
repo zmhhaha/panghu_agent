@@ -146,7 +146,7 @@ def attach_cases(result, snapshot):
     for position, package in enumerate(value['packages']):
         if package['skill_id'] == root:
             files = dict(package['files'])
-            files['SKILL.md'] = files['SKILL.md'].removesuffix(ROOT_GUIDE) + ROOT_GUIDE
+            files['SKILL.md'] = files['SKILL.md'].replace(ROOT_GUIDE, '') + ROOT_GUIDE
             value['packages'][position] = build_skill_package(skill_id=root, version=package['version'],
                 kind=package['kind'], files=files, runtime_requirements=package['runtime_requirements'])
             break

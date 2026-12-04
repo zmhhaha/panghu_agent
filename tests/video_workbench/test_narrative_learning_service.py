@@ -670,3 +670,78 @@ def test_calibrated_comment_disagreement_is_independent_from_publication(service
     assert not service.list_skills('alice', 'script')
     service.review_validation('alice', 'script', 'approve', check['id'], 'approve')
     assert service.get_validation('alice', 'script', check['id'])['feedback'] == [response]
+
+
+def test_target_index_prioritizes_expression_and_links_evidence(tmp_path):
+    class IndexEngine(Engine):
+        def analyze(self, owner, domain, url, **kwargs):
+            study = super().analyze(owner, domain, url, **kwargs)
+            candidate = study['candidates'][0]
+            if url == URLS[0]:
+                candidate.update(title='固定比较版式之后再标差异', applicability='在共同参照下呈现差异',
+                                 limitations='颜色编码需能被观众区分。')
+            else:
+                candidate.update(title='铁路延误的同屏介绍', applicability='铁路延误案例')
+            return study
+
+    service = NarrativeLearningService(tmp_path / 'target-index.db', IndexEngine(), publication_mode='automatic')
+    first = learn(service, 'script', 0)
+    second = learn(service, 'script', 2)
+    match_id = first['candidates'][0]['published_skill_id']
+    legacy_id = second['candidates'][0]['published_skill_id']
+    before = service.list_skills('alice', 'script')
+    app = FastAPI()
+
+    def identity(owner: str = Header(alias='Test-Owner')):
+        return owner
+
+    @app.exception_handler(ServiceError)
+    def error_handler(_request, exc):
+        return JSONResponse({'error': exc.code}, status_code=exc.status)
+
+    register_narrative_learning_routes(app, learning=service, identity=identity, mutation=identity)
+    client = TestClient(app, headers={'Test-Owner': 'alice'})
+    path = '/api/v1/learning-libraries/script/skills/targets'
+    query = '铁路延误，用同屏对照呈现结果'
+    response = client.get(path, params={'q': query})
+    assert response.status_code == 200
+    first_match, legacy_match = response.json()['matches']
+    assert [first_match['id'], legacy_match['id']] == [match_id, legacy_id]
+    assert first_match['version'] == next(row['sha256'] for row in before if row['id'] == match_id)
+    assert first_match['href'] == f'/dev/scripts/?view=skills&id={match_id}'
+    assert first_match['target_ids'] == ['common-reference-comparison']
+    assert first_match['target_relations'] == [dict(target_id='common-reference-comparison', field='goal',
+                                                    excerpt='固定比较版式之后再标差异')]
+    assert first_match['evidence_summary'] == '原片转写区段共 1 条，包括2–6 秒。'
+    assert '颜色编码需能被观众区分。' in first_match['limitation']
+    assert '换题验证待完成。' in legacy_match['limitation']
+    assert 'validation_href' not in first_match
+    assert legacy_match['target_ids'] == []
+    target = {'target': 'common-reference-comparison'}
+    filtered, = client.get(path, params=target).json()['matches']
+    assert filtered == first_match
+    assert client.get(path, params={**target, 'q': '海底火山'}).json()['matches'] == []
+    assert client.get(path, params={'target': 'surface-material'}).status_code == 422
+    assert client.get(path, params={'q': '字' * 4001}).status_code == 422
+    assert client.get(path, headers={'Test-Owner': 'bob'}).json()['matches'] == []
+    assert service.list_skills('alice', 'script') == before
+
+    service.correct_transcript('alice', 'script', 'alter-evidence', first['id'], 1, 'speech-1',
+                               '改变原句含义', impact='meaning')
+    assert client.get(path, params=target).json()['matches'] == []
+
+
+def test_target_index_reports_approved_comparison_with_a_precise_link(tmp_path):
+    library = NarrativeLearningService(tmp_path / 'reviewed-index.db', Engine())
+    source = learn(library, 'script', 0)
+    target = learn(library, 'script', 3)
+    operation = library.begin_validation('alice', 'script', 'compare', source['id'], source['candidates'][0]['id'],
+                                         target_source_id=target['id'])
+    assert library.advance()
+    approved = library.review_validation('alice', 'script', 'approve', operation['id'], 'approve')
+    match, = library.skill_targets('alice', 'script')['matches']
+    assert match['id'] == approved['skill_id']
+    assert match['publication_mode'] == 'reviewed'
+    assert match['validation_id'] == operation['id']
+    assert match['validation_href'] == f"/dev/scripts/?view=validations&id={operation['id']}"
+    assert '已获人工审核批准的换题对照记录' in match['evidence_summary']

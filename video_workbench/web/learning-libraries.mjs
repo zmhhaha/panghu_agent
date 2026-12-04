@@ -1,4 +1,5 @@
 import {createIntentKeys} from './model.mjs';
+import {mountTargetBrowser, targetQuery} from './wikiskill-targets.mjs';
 
 const states = {
   queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成',
@@ -238,6 +239,20 @@ function mount(doc) {
     if (body) intents.complete('POST', path, body);
     return result;
   }
+
+  const targets = mountTargetBrowser(get('learning-target-browser'), {
+    read: filters => request(root + '/skills/targets?' + targetQuery(filters)),
+    frozenTechniqueUrl: (releaseId, skillId) => root + '/wikiskill/releases/'
+      + encodeURIComponent(releaseId) + '/techniques/' + encodeURIComponent(skillId) + '/SKILL.md',
+    canOpenEvidence: match => /^[a-f0-9]{32}$/.test(match.id),
+    openEvidence: async match => {
+      await choose('skills', match.id);
+      if (current.id === match.id && current.detail) {
+        detail.tabIndex = -1;
+        detail.focus();
+      }
+    },
+  });
 
   function notification(message, error, action) {
     get('learning-status').hidden = Boolean(error || !message);
@@ -1019,6 +1034,7 @@ function mount(doc) {
   function choose(view, id = null) {
     current.view = view;
     current.id = id;
+    targets.setScope(view === 'skills' ? library : null);
     const url = new URL(window.location.href);
     url.searchParams.set('view', view);
     if (id) url.searchParams.set('id', id);
@@ -1080,6 +1096,7 @@ function mount(doc) {
     if (!current.csrf) return window.location.reload();
     notification();
     refresh();
+    targets.refresh();
   });
   get('learning-retry').addEventListener('click', () => {
     const action = retry;
@@ -1102,6 +1119,7 @@ function mount(doc) {
     submitLearningSource({url}, () => { urlInput.value = ''; });
   });
   window.addEventListener('pagehide', () => {
+    targets.setScope(null);
     clearTimeout(refreshTimer);
     for (const dispose of disposers) dispose();
   });

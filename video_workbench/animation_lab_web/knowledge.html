@@ -36,11 +36,16 @@
           <p class="muted small">保留最近 5 个成功发布的整库版本。</p>
           <p id="knowledge-release-meta" class="muted small"></p>
           <button id="knowledge-activate" class="button secondary" type="button" disabled>设为当前线上版本</button>
+          <div id="knowledge-browse-options" class="knowledge-browse-options" role="group" aria-label="知识库浏览方式" hidden>
+            <button id="knowledge-mode-targets" class="button secondary" type="button" aria-pressed="false">表达目标</button>
+            <button id="knowledge-mode-files" class="button secondary" type="button" aria-pressed="true">浏览发布包</button>
+          </div>
           <label class="knowledge-search" for="knowledge-search">搜索所选版本<input id="knowledge-search" type="search" placeholder="方法正文、适用条件、局限或反例" autocomplete="off" disabled></label>
           <p id="knowledge-search-status" class="muted small" role="status"></p>
           <nav id="knowledge-files" class="file-tree" aria-label="所选版本的分层知识文件"></nav>
         </aside>
         <section id="knowledge-detail" class="detail panel" aria-live="polite"><h2>正在读取正式知识库…</h2></section>
+        <section id="knowledge-target-browser" class="detail panel" aria-label="按表达目标检索 WikiSkill" hidden></section>
       </div>
     </main>
     <footer class="page-footer">效果的修改意见仍在效果库提出。知识库不要求填写知识字段，也不会在浏览或刷新时启动生成。</footer>

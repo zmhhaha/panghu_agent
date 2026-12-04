@@ -27,6 +27,12 @@ from . import production_review_geometry
 
 
 MAX_USER_CHANGE_PAYLOAD = 12000
+CONTINUITY_REVIEW_GOAL_REVISION = 'subtitle-and-continuity-checks-v2'
+CONTINUITY_REVIEW_GUIDANCE = (
+    '对照切点前后的有序帧，检查主体、路径、方向、进度和时间是否在同一动作中意外重置。'
+    '回到前面出现的场景时对照原场景的具体地标和构图。若画面另起例子，检查它是否增加了新的解释，'
+    '以及返回主问题时能否沿原参照继续。为可见发现给出具体帧或时间点。切点覆盖不足时记录限制。'
+)
 
 
 class ProductionRefinementDriver:
@@ -124,7 +130,7 @@ class ProductionRefinementDriver:
             result['corrective_overlay'] = deepcopy(overlays[0])
         if len(overlays) > 1:
             result['corrective_overlays'] = deepcopy(overlays)
-        result.update(review_goal_revision='subtitle-checks-v1', subtitles=checked['subtitles'],
+        result.update(review_goal_revision=CONTINUITY_REVIEW_GOAL_REVISION, subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         from agent_service.evaluation_skills import configured_repository, validate_binding
@@ -154,7 +160,10 @@ class ProductionRefinementDriver:
             fps = min(3, FORMAL_OVERVIEW_SAMPLE_COUNT / duration)
             goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
-            if context.get('review_goal_revision') == 'subtitle-checks-v1':
+            review_revision = context.get('review_goal_revision')
+            if review_revision == CONTINUITY_REVIEW_GOAL_REVISION:
+                goal = CONTINUITY_REVIEW_GUIDANCE + goal
+            if review_revision in {'subtitle-checks-v1', CONTINUITY_REVIEW_GOAL_REVISION}:
                 goal = (production_review_geometry.SUBTITLE_REVIEW_GUIDANCE + goal)[:8000]
             if 'verification_findings' in context:
                 goal = self._verification_goal(context['verification_findings'], context.get('verification_scope'))

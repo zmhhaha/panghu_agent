@@ -45,6 +45,8 @@ def test_formal_driver_defers_to_executor_and_reuses_original_completed_bundle(
     assert document['clip_id'] == clip_id
     assert document['source_sha256']==context['film_sha256']
     assert document['media']['sha256']==context['source']['sha256']
+    assert '是否在同一动作中意外重置' in document['goal']
+    assert '对照原场景的具体地标和构图' in document['goal']
     assert document['goal'].endswith(context['film']['understanding_goal'])
     assert document['prompt_revision']=='visual-evidence-r1'
     assert len(document['observation']['frames'])>2

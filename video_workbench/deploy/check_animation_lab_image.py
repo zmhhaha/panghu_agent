@@ -18,6 +18,7 @@ def check_review():
     from video_workbench.config import ProductionMethodSettings
     from video_workbench.visual_sampling import verify_delivery
     from video_workbench.visual_sampling_http import VisualSamplingClient
+    from video_workbench.wikiskill_animation_targets import animation_target_index
 
     # These entry points are lazy in the real CLI, including the Skill's files.
     if not all(callable(f) for f in (prepare_ability_sampling, read_ability_sampling, collect,
@@ -25,6 +26,8 @@ def check_review():
         raise RuntimeError('animation_lab_sampling_entrypoint_missing')
     if not apply_text(SYSTEM_PROMPT, freeze('capability-review'), surface=CAPABILITY_SYSTEM_SURFACE):
         raise RuntimeError('animation_lab_review_prompt_empty')
+    if not animation_target_index(None)['targets']:
+        raise RuntimeError('animation_lab_wikiskill_target_catalogue_empty')
 
 
 def main():

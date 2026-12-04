@@ -6,15 +6,15 @@
   <meta name="color-scheme" content="dark">
   <meta name="learning-csrf-token" content="$csrf_token">
   <meta name="learning-available" content="$learning_available">
-  <title>分镜与剪辑学习库 · Video Service</title>
+  <title>分镜和剪辑学习库 · Video Service</title>
   <link rel="stylesheet" href="/assets/animation-method-gallery.css">
   <link rel="stylesheet" href="/assets/learning-libraries.css">
   <script type="module" src="/assets/learning-libraries.mjs"></script>
 </head>
 <body class="learning-page">
   <header class="topbar">
-    <a class="brand" href="/dev/storyboards/" aria-label="分镜与剪辑学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>分镜与剪辑学习库</strong></span></a>
-    <nav class="workspace-nav" aria-label="分镜与剪辑学习库导航">
+    <a class="brand" href="/dev/storyboards/" aria-label="分镜和剪辑学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>分镜和剪辑学习库</strong></span></a>
+    <nav class="workspace-nav" aria-label="分镜和剪辑学习库导航">
       <a href="/dev/storyboards/?view=sources" data-view="sources" aria-current="page">原片分镜</a>
       <a href="/dev/storyboards/?view=validations" data-view="validations">剪辑 A/B 对照</a>
       <a href="/dev/storyboards/?view=skills" data-view="skills">分镜 WikiSkill</a>
@@ -42,12 +42,13 @@
     <section aria-labelledby="learning-title">
       <div class="page-heading">
         <div>
-          <h1 id="learning-title">分镜与剪辑学习库</h1>
+          <h1 id="learning-title">分镜和剪辑学习库</h1>
           <p class="muted">按时间点回看原片，提炼可用于新视频的分镜与剪辑技法。</p>
           <p id="learning-publication-mode" class="muted" hidden>学习完成后自动收录到 WikiSkill，可在正式制作中引用。</p>
         </div>
       </div>
       <p id="learning-availability" class="message small" role="status" hidden>当前可浏览已有记录和 WikiSkill。生成新记录需要连接模型服务。</p>
+      <section class="panel narrative-target-panel" id="learning-target-browser" aria-label="按表达目标检索分镜 WikiSkill" hidden></section>
       <div class="learning-columns">
         <aside class="panel learning-records" aria-labelledby="learning-list-title">
           <div class="panel-heading">

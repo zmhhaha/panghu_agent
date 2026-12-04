@@ -87,7 +87,10 @@ def test_recovery_reuses_original_failed_job_and_full_archive(tmp_path):
     assert release['input_sha256'] == failed['input_sha256'] and release['job_id'] == failed['id']
     assert receipt['raw_draft_sha256'] == hashlib.sha256(raw).hexdigest()
     assert receipt['package_envelopes_reformatted'] == 1 and receipt['added_scope_notice']
-    assert release['packages'][0]['files'] == draft['packages'][0]['files']
+    files = release['packages'][0]['files']
+    assert files['SKILL.md'].startswith(draft['packages'][0]['files']['SKILL.md'])
+    assert set(files) == set(draft['packages'][0]['files']) | {
+        'references/animation-objectives.json', 'references/animation-group-guide.md'}
     assert release['limitations'] == [*draft['limitations'], C.COMPILATION_LIMITATION]
     assert store.get_release('publisher', prior['id']) == prior
     after = store.operation('publisher', failed['id'])

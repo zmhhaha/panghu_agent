@@ -1,6 +1,7 @@
 /** Whole-video planning from the saved script. Media production is a separate step. */
 import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefresh,
   operationElapsedLabel, mutationErrorLabel, operationServiceErrorLabel, statusLabel } from './model.mjs';
+import { createWikiSkillUsage } from './wikiskill-usage.mjs';
 
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
@@ -120,6 +121,7 @@ export function jointPlanEstimate(version) {
 
 export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess }) {
   const $ = id => document.getElementById(id);
+  const wikiskillUsage = createWikiSkillUsage({ document, request });
   const cache = new Map(), drafts = new Map(), selections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
@@ -368,6 +370,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
     const selected = jointPlanSelection(data, selections.get(project.id)), versions = orderedJointPlanVersions(data);
+    wikiskillUsage.render(project, selected, versions);
     if (selected) selections.set(project.id, selected.id);
     const options = versions.map((version, index) => {
       const option = text('option', `方案 ${index + 1}${version.id === data.head_version_id ? ' · 已采用' : ' · 候选'}${version.stale ? ' · 内容已变化' : ''}`);

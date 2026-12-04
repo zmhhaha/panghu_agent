@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {comparisonFields, fieldText, targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
 import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
   skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visualEvidenceTime}
@@ -69,15 +70,16 @@ test('storyboard samples retain observed times and leave the hard cut count inta
   assert.deepEqual(legacy.samples, []);
 });
 
-test('the workbench links directly to both learning libraries', () => {
+test('the workbench uses the library names on their navigation links', () => {
   const html = readFileSync(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
-  assert.match(html, /href="\/dev\/scripts\/"/);
-  assert.match(html, /href="\/dev\/storyboards\/"/);
+  assert.match(html, /href="\/dev\/scripts\/">剧本学习库<\/a>/);
+  assert.match(html, /href="\/dev\/storyboards\/">分镜和剪辑学习库<\/a>/);
+  assert.match(html, /href="\/dev\/animations\/">动画效果库<\/a>/);
 });
 
 for (const [library, path, title] of [
   ['script', '/dev/scripts/', '剧本学习库'],
-  ['storyboard', '/dev/storyboards/', '分镜与剪辑学习库'],
+  ['storyboard', '/dev/storyboards/', '分镜和剪辑学习库'],
 ]) {
   test(library + ' has its own page title, headline and brand navigation', () => {
     const html = readFileSync(new URL('../../video_workbench/web/' + library + '-learning.html', import.meta.url), 'utf8');
@@ -89,6 +91,7 @@ for (const [library, path, title] of [
     assert.ok(links.every(url => url.pathname === path));
     assert.deepEqual(links.map(url => url.searchParams.get('view')).filter(Boolean).sort(),
       ['skills', 'sources', 'validations']);
+    assert.match(html, /id="learning-target-browser"[^>]+hidden/);
   });
   test(library + ' login returns to the selected view, record and fragment', () => {
     const original = new URL(path + '?view=sources&id=abc&search=a%26b#chapter-3', 'https://video.test');
@@ -106,6 +109,35 @@ for (const [library, path, title] of [
     assert.equal(publishedCandidatePath(library, {published_skill_id: '../../'}), null);
   });
 }
+
+test('a target search keeps the narrative query separate from animation release and engine parameters', () => {
+  const query = new URLSearchParams(targetQuery({query: ' 铺垫 & 揭晓 ', target: 'reveal-order'}));
+  assert.deepEqual(Object.fromEntries(query), {q: '铺垫 & 揭晓', target: 'reveal-order'});
+});
+
+test('published production scope is displayed separately from the evidence summary', () => {
+  const match = {
+    applicability: '旧卡条件',
+    limitation: '原始评审摘记',
+    evidence_summary: '0.5 秒处光点可辨认',
+    production_scope: {
+      applicability: '近景里光点和参照线可以同时看清',
+      limitations: '现有证据覆盖成品取样帧',
+      evidence_kind: 'sampled_frames_only',
+      verified_scope: 'sampled_output',
+    },
+  };
+  assert.deepEqual(comparisonFields([match]).map(([label]) => label), [
+    '适用条件', '限制与反例', '验证范围', '证据类型', '验证依据',
+  ]);
+  assert.equal(fieldText(match, 'applicability'), '近景里光点和参照线可以同时看清');
+  assert.equal(fieldText(match, 'limitation'), '现有证据覆盖成品取样帧');
+  assert.equal(fieldText(match, 'verified_scope'), '已评审的成品取样帧');
+  assert.equal(fieldText(match, 'evidence_kind'), '成品抽帧');
+  assert.equal(fieldText(match, 'evidence_summary'), '0.5 秒处光点可辨认');
+  assert.equal(fieldText({applicability: '旧卡条件'}, 'applicability'), '旧卡条件');
+  assert.equal(fieldText({}, 'verified_scope'), '');
+});
 
 test('WikiSkill details distinguish direct collection from historical review', () => {
   assert.equal(skillPublicationLabel({publication_mode: 'automatic'}), '学习完成后自动收录');

@@ -13,6 +13,7 @@ from threading import Lock
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from .mixed_rendering import (
     validate_joint_plan_input, validate_joint_plan_result, planning_method_task,
 )
@@ -36,6 +37,19 @@ OUTPUT_RESERVE_BYTES = 1024 * 1024 + 16384
 SKILL_OUTPUT_RESERVE_BYTES = OUTPUT_RESERVE_BYTES + 2 * 1024 * 1024
 RENDERING_CAPABILITIES_CACHE_SECONDS = 15
 RENDERING_CAPABILITIES_CACHE_SIZE = 64
+PLANNING_WIKISKILL_GUIDANCE = (
+    'WikiSkill 选用。以用户的明确要求和原稿保留条件为准。核对技法的适用条件、失效边界、代价和案例的证据范围。'
+    '条件满足且有相应证据时采用，需要调整时写明改法和待验证点，关键条件不符时跳过。'
+    '原片观察或抽帧只支持记载的范围。超出该范围的用法需在本片验证。'
+)
+PLANNING_CONTINUITY_GUIDANCE = (
+    '制作参考。实际对象、数量和动作足以说明关系时，'
+    '在主场景内完成推导。独立算例用于说明主场景仍难讲清的关系，或满足用户明确的要求。'
+    '为例子写清它新增的理解，并尽量保留主问题的参照。'
+    '在画面描述或视觉步骤中写明跨镜承接的源段编号、主体、路径、方向和动作进度。'
+    '回到较早的场景时，标出原镜号和可复用的布置、地标与光向。需要改变时间、视角或尺度时，'
+    '写明变化及帮助观众重新定位的线索。'
+)
 
 
 def _require(value, code='invalid_joint_plan_request', status=422):
@@ -360,6 +374,24 @@ class JointPlanStore:
                             allowed_engines=engines, require_communication_objectives=True)
             offered = self.store.add_narrative_references(document, owner, ('script', 'storyboard')) if use_wikiskill else []
             document = validate_joint_plan_input(document)
+            has_wikiskill_guidance = False
+            if use_wikiskill:
+                # Reserve space before adding optional case locators. Those locators
+                # still match the original user instruction passed below.
+                for guidance in (PLANNING_WIKISKILL_GUIDANCE, PLANNING_CONTINUITY_GUIDANCE):
+                    guided_instruction = '\n\n'.join(filter(None, (document['instruction'], guidance)))
+                    guided = dict(document, instruction=guided_instruction)
+                    if len(guided_instruction) <= 2000 and _size(guided) <= INPUT_MAX_BYTES:
+                        document = guided
+                        has_wikiskill_guidance = True
+            target_hints = getattr(self.skill_adapter, 'append_planning_target_hints', None)
+            has_target_hints = False
+            if use_wikiskill and library_binding is not None and callable(target_hints):
+                hinted = dict(document)
+                if (target_hints(owner, library_binding, hinted, request.get('instruction', ''))
+                        and _size(hinted) <= INPUT_MAX_BYTES):
+                    document = validate_joint_plan_input(hinted)
+                    has_target_hints = True
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
                 document=document, input_sha256=digest(document), input_binding_sha256=self._binding(project),
@@ -369,8 +401,9 @@ class JointPlanStore:
                 deadline_at=now + timeout, created_at=now, version_id=None)
             if offered and 'narrative_wikiskills' not in document:
                 op['offered_narrative_wikiskills'] = offered
-            if capabilities is not None:
+            if has_wikiskill_guidance or has_target_hints or capabilities is not None:
                 op['user_instruction'] = request.get('instruction', '')
+            if capabilities is not None:
                 op['rendering_capabilities'] = capabilities
             if library_binding is not None:
                 op['library_binding'] = library_binding

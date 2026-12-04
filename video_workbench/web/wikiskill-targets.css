@@ -1,0 +1,84 @@
+.wikiskill-target-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  align-items: end;
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.wikiskill-target-controls label {
+  min-width: 0;
+  margin: 0;
+}
+
+.wikiskill-target-controls input,
+.wikiskill-target-controls select {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.wikiskill-target-controls button {
+  justify-self: start;
+}
+
+.wikiskill-target-results {
+  display: grid;
+  gap: 12px;
+}
+
+.wikiskill-target-card {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+
+.wikiskill-target-card p {
+  display: grid;
+  grid-template-columns: minmax(86px, 7rem) minmax(0, 1fr);
+  gap: 10px;
+  margin: 8px 0;
+}
+
+.wikiskill-target-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.wikiskill-target-comparison {
+  overflow-x: auto;
+}
+
+.wikiskill-target-comparison table {
+  width: 100%;
+  min-width: 450px;
+  margin-bottom: 16px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.wikiskill-target-comparison caption {
+  text-align: left;
+  font-weight: 700;
+  padding: 10px 0;
+}
+
+.wikiskill-target-comparison :is(th, td) {
+  padding: 10px;
+  text-align: left;
+  vertical-align: top;
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.wikiskill-target-comparison th:first-child {
+  width: 7rem;
+}
+
+.narrative-target-panel {
+  padding: 20px;
+  margin-block-end: 20px;
+}
