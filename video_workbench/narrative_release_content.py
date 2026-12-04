@@ -136,7 +136,8 @@ def build_narrative_content(domain, skills, cards):
             )}
             row.update(target_id=target_id, technique_id=identity, case_id=primary['id'],
                        technique_locator=technique['locator'], case_locator=primary['locator'])
-            for key in ('core_relationship', 'adjustable_parameters', 'cost', 'failure_conditions'):
+            for key in ('core_relationship', 'adjustable_parameters', 'cost', 'failure_conditions',
+                        'production_guidance'):
                 if skill.get(key):
                     row[key] = deepcopy(skill[key])
             comparison.append(row)
@@ -169,6 +170,8 @@ def validate_narrative_content(domain, content, frozen_skills):
         require(case is not None and case_id in technique['case_ids'])
         require(frozen['library'] == domain and technique['version'] == frozen['sha256'])
         require(technique['files']['SKILL.md'] == skill_markdown(frozen))
+        require(all(technique.get(key) == frozen.get(key)
+                    for key in ('production_guidance', 'source_skill_sha256')))
         require(all(case.get(key) == frozen.get(key) for key in (
             'source_id', 'source_title', 'source_url', 'candidate_id', 'evidence', 'source_study_sha256',
         )))

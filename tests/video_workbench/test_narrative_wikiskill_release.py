@@ -52,3 +52,72 @@ def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
         for row in suggestions:
             expected = newer['id'] if row['library'] == 'script' else releases['storyboard']['id']
             assert expected in row['skill_md']
+
+
+
+class ProductionGuidanceEngine(Engine):
+    def analyze(self, owner, domain, url, **kwargs):
+        study = super().analyze(owner, domain, url, **kwargs)
+        candidate = study['candidates'][0]
+        if domain == 'script':
+            candidate.update(title='拿一个最小例子解释公式里的对应关系',
+                             technique='演示一个对象，再给出一般关系。')
+        else:
+            study['candidates'] = [
+                dict(candidate, title='用开场意象重申数字的适用范围',
+                     technique='结尾回用开场的代表性场景，再说明测量口径。'),
+                dict(candidate, title='先简化观察方位，再把角度放回全景',
+                     technique='再回到带有熟悉地标的全景，把核心角度叠到现象。'),
+                dict(candidate, title='让首尾呼应', technique='用末尾的结论呼应开头的问题。'),
+            ]
+        return study
+
+
+def test_release_pairs_cutbacks_with_source_evidence_and_freezes_applicability(tmp_path):
+    owner = 'alice'
+    service = NarrativeLearningService(tmp_path / 'narrative.db', ProductionGuidanceEngine(),
+                                       publication_mode='automatic')
+    for domain in ('script', 'storyboard'):
+        learn(service, domain, 0, owner=owner)
+        original = {skill['id']: skill for skill in service.list_skills(owner, domain)}
+        receipt = service.publish_wikiskill(owner, domain, 'continuity')
+        release = service.get_wikiskill_release(owner, domain, receipt['id'])
+        assert digest({key: value for key, value in release.items() if key != 'sha256'}) == release['sha256']
+        cases = {case['id']: case for case in release['content']['cases']}
+        cards = release['content']['techniques']
+        for card in cards:
+            learned = original[card['id']]
+            case = cases[card['primary_case_id']]
+            assert (case['evidence'], case['source_study_sha256']) == (
+                learned['evidence'], learned['source_study_sha256'],
+            )
+            assert card['applicability'] == learned['applicability']
+        assert {skill['id']: skill for skill in service.list_skills(owner, domain)} == original
+
+        if domain == 'script':
+            goal, target = '用一个最小例子', 'example-to-principle'
+            expected = {'拿一个最小例子解释公式里的对应关系'}
+        else:
+            goal, target = '切回同一个场景', 'carry-attention-across-cuts'
+            expected = {'用开场意象重申数字的适用范围', '先简化观察方位，再把角度放回全景'}
+            cutbacks = next(item for item in release['content']['objectives'] if item['id'] == target)
+            assert '首尾呼应' in cutbacks['aliases']
+            linked = {link['technique_id'] for link in cutbacks['links']}
+            assert {card['title'] for card in cards if card['id'] in linked} == expected
+        for query in (goal, '首尾呼应', '回切') if domain == 'storyboard' else (goal,):
+            matches = service.skill_targets(owner, domain, q=query, target=target,
+                                            release_id=receipt['id'])['matches']
+            assert {card['title'] for card in matches} == expected
+            document = {'project': {'title': '讲解', 'script': '我们来看答案。', 'style': ''},
+                        'brief': {'goal': query}, 'scenes': []}
+            offered = attach_narrative_skills(document, service, owner, (domain,))
+            assert {row['id'] for row in offered} == {card['id'] for card in matches}
+        for row in offered:
+            card = next(item for item in matches if item['id'] == row['id'])
+            guidance = '直接沿主例计算' if domain == 'script' else '引用已选源镜或素材版本'
+            assert guidance in row['skill_md'] and '## 制作选用提示' in row['skill_md']
+            assert guidance in card['production_guidance']
+            assert row['sha256'] == card['version'] != card['source_skill_sha256']
+            assert card['source_skill_sha256'] == original[row['id']]['sha256']
+            assert all(item['production_guidance'] == card['production_guidance'] for item in
+                       release['content']['comparison'] if item['technique_id'] == row['id'])

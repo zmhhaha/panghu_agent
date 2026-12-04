@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .remote_reference_media import normalize_source_url
-from .wikiskill_targets import target_catalogue, target_ids
+from .wikiskill_targets import narrative_production_guidance, target_catalogue, target_ids
 
 
 LIBRARIES = frozenset({'script', 'storyboard'})
@@ -982,7 +982,7 @@ class NarrativeLearningService:
     def _skill_target_relations(domain, skill):
         relations = {}
         for field in ('goal', 'applicability', 'title', 'technique'):
-            for identity in target_ids(domain, skill[field]):
+            for identity in target_ids(domain, skill[field], evidence=True):
                 relations.setdefault(identity, dict(target_id=identity, field=field, excerpt=skill[field]))
         return relations
 
@@ -1034,7 +1034,7 @@ class NarrativeLearningService:
             if old:
                 return self._release_public(self._release_from(db, owner, domain, old), metadata=True)
             previous = self._release_from(db, owner, domain)
-            eligible, excluded, frozen = [], [], []
+            eligible, excluded, frozen, cards = [], [], [], []
             for skill, review, superseded in self._skill_rows_in(db, owner, domain):
                 if superseded or (review and review['status'] == 'paused'):
                     excluded.append(dict(id=skill['id'], version=skill['sha256'],
@@ -1046,11 +1046,16 @@ class NarrativeLearningService:
                                     (skill['id'],))
                 context = dict(coverage=study.get('coverage', {}), shots=study.get('shots', []),
                                cases=[json.loads(item['document']) for item in linked])
+                relations = self._skill_target_relations(domain, skill)
+                guidance = narrative_production_guidance(domain, relations)
+                if guidance:
+                    skill = dict(skill, production_guidance=guidance)
+                    skill['source_skill_sha256'] = skill.pop('sha256')
+                    skill['sha256'] = digest(skill)
                 eligible.append((dict(skill, _release_source=context), review))
                 frozen.append([skill, review])
+                cards.append(self._skill_target_card(domain, skill, relations))
             _require(bool(frozen), 'narrative_wikiskill_no_eligible_skills', 409)
-            cards = [self._skill_target_card(domain, skill, self._skill_target_relations(domain, skill))
-                     for skill, _ in frozen]
             content = build_narrative_content(domain, eligible, cards)
             validate_narrative_content(domain, content, frozen)
             release_id = uuid4().hex
@@ -1176,6 +1181,9 @@ class NarrativeLearningService:
             evidence_summary=evidence_summary, href=f"{page}?view=skills&id={skill['id']}",
             validation_id=validation_id,
         )
+        if skill.get('production_guidance'):
+            match.update(production_guidance=skill['production_guidance'],
+                         source_skill_sha256=skill['source_skill_sha256'])
         if approved:
             match['validation_href'] = f"{page}?view=validations&id={validation_id}"
         return match

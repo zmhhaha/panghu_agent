@@ -4,6 +4,7 @@ const COMPARISON_FIELDS = [
   ['表达目标', 'goal'],
   ['实现方法', 'technique'],
   ['适用条件', 'applicability'],
+  ['制作选用提示', 'production_guidance'],
   ['必须保留的关系', 'core_relationship'],
   ['可调参数', 'adjustable_parameters'],
   ['代价', 'tradeoff'],

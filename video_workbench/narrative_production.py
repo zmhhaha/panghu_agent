@@ -35,7 +35,10 @@ def skill_markdown(skill, *, include_source_url=True):
         lines.append('## 获批用途')
     source = skill['source_url'] if include_source_url else skill['source_title']
     lines.extend(['', skill['goal'], '', '## 应用方法', '', skill['technique'], '',
-                  '## 适用条件', '', skill['applicability'], '', '## 原片依据', '', source, ''])
+                  '## 适用条件', '', skill['applicability'], ''])
+    if skill.get('production_guidance'):
+        lines.extend(['## 制作选用提示', '', skill['production_guidance'], ''])
+    lines.extend(['## 原片依据', '', source, ''])
     for item in skill['evidence']:
         if 'evidence_time' in item:
             at = f"{item['evidence_time']:g} 秒的画面"
