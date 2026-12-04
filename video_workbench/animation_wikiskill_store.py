@@ -354,6 +354,30 @@ class AnimationWikiSkillStore:
             self._save(db, value)
             return self._present(value)
 
+    def resolve_uncreated(self, owner, job_id, token, receipt):
+        from .animation_wikiskill_gateway import uncreated_compiler_job
+        from agent_service.execution_budget import compilation_native_max_seconds
+
+        with self._transaction() as db:
+            row, value = self._job(db, owner, job_id)
+            require(row['lease_token'] == token and value['state'] == 'running',
+                    'animation_wikiskill_lease_lost', 409)
+            revision = stored_compiler_revision(value)
+            require(uncreated_compiler_job(receipt, job_id=value['job_id'], operation_id=value['operation_id'],
+                                           revision=revision), 'animation_wikiskill_uncreated_receipt_invalid', 409)
+            history = value.setdefault('prelaunch_failures', [])
+            history.append(dict(operation_id=value['operation_id'], job_id=value['job_id'], receipt=deepcopy(receipt)))
+            reserve = collection_reserve_seconds(value) or 0
+            admission_time = compilation_native_max_seconds(revision) if revision == '5' else 0
+            if len(history) == 1 and value['input_refs'] and self.clock() + reserve + admission_time < value['deadline_at']:
+                value.update(state='prepared', operation_id=str(uuid4()), job_id=None, remote_state=None,
+                             remote_receipt=None, submission_attempted=False, error=None)
+            else:
+                value.update(state='failed', remote_state='failed', remote_receipt=deepcopy(receipt),
+                             error=dict(code='animation_wikiskill_worker_not_created'))
+            value.update(remote_stop_proven=False, updated_at=self.clock())
+            self._save(db, value)
+
     def pending(self, *, limit=20):
         require(type(limit) is int and 1 <= limit <= 1000)
         with self._transaction() as db:

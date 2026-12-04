@@ -142,6 +142,42 @@ def test_full_result_passes_existing_checker_and_replaces_library_without_patch_
     assert canonical_bytes(store.get_release('publisher', old['id'])) == old_bytes
 
 
+@pytest.mark.parametrize('proof_is_genuine', [False, True])
+def test_prelaunch_failure_retries_once_from_the_same_upload(existing_library, proof_is_genuine):
+    work, _, old = existing_library
+    store, gateway, coordinator, captures = work
+    job = start(work, full_request())
+    coordinator.advance('publisher', job['id'])
+    coordinator.advance('publisher', job['id'])
+    original = store.operation('publisher', job['id'])
+    receipt = gateway.jobs[original['operation_id']]
+    receipt.update(state='failed', error_code='worker_not_created', not_started=True, usage=None,
+        stop_proof={'stop_proven': False, 'not_started': proof_is_genuine}, publication_authorized=False,
+        business_ref='animation-wikiskill:' + original['operation_id'],
+        pins={'profile': 'video.animation-wikiskill-compile.v4', 'profile_revision': '5'},
+        attempt={'attempt_id': str(uuid4()), 'fence': 1})
+    reads, uploads, submits = len(captures), len(gateway.uploads), len(gateway.submissions)
+    outcome = coordinator.advance('publisher', job['id'])
+    assert store.active('publisher') == old
+    if not proof_is_genuine:
+        assert outcome['state'] == 'running' and outcome['error']['code'] == 'animation_wikiskill_writer_stop_unproven'
+        assert len(gateway.submissions) == submits
+        return
+    assert outcome['state'] == 'prepared' and outcome['job_id'] is None
+    assert outcome['prelaunch_failures'][0]['receipt'] == receipt
+    fresh = store.operation('publisher', job['id'])
+    assert fresh['operation_id'] != original['operation_id']
+    assert all(fresh[key] == original[key] for key in ('input_refs', 'input_sha256', 'snapshot_id'))
+    coordinator.advance('publisher', job['id'])
+    assert len(gateway.submissions) == submits + 1
+    assert len(captures) == reads and len(gateway.uploads) == uploads
+    latest = gateway.jobs[fresh['operation_id']]
+    latest.update(receipt, job_id=latest['job_id'], business_ref='animation-wikiskill:' + fresh['operation_id'])
+    outcome = coordinator.advance('publisher', job['id'])
+    assert outcome['state'] == 'failed' and len(outcome['prelaunch_failures']) == 2
+    assert len(gateway.submissions) == submits + 1 and store.active('publisher') == old
+
+
 @pytest.mark.parametrize('completed', [False, True])
 def test_full_replay_survives_restart_without_capture_or_second_submission(existing_library, completed):
     work, _, _ = existing_library

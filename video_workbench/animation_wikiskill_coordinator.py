@@ -11,6 +11,7 @@ import time
 
 from agent_service.animation_wikiskill_contract import make_snapshot, build_input, input_files, require
 from agent_service.contracts import ServiceError
+from .animation_wikiskill_gateway import uncreated_compiler_job
 from .animation_wikiskill_store import (TERMINAL, collection_reserve_seconds,
     stored_compiler_revision, validate_start)
 
@@ -145,6 +146,10 @@ class WikiSkillCoordinator:
                 return self.store.get(owner, job_id)
             if state == 'running':
                 remote = gateway.poll(operation['job_id'])
+                if uncreated_compiler_job(remote, job_id=operation['job_id'], operation_id=operation['operation_id'],
+                                          revision=revision):
+                    self.store.resolve_uncreated(owner, job_id, token, remote)
+                    return self.store.get(owner, job_id)
                 stopped = gateway.stopped(remote)
                 self.store.change(owner, job_id, token, remote_receipt=remote,
                     remote_state=remote['state'], remote_stop_proven=stopped)

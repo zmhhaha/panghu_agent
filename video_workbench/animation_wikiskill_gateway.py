@@ -33,6 +33,21 @@ def stopped_job(job, *, profile, revision='1'):
         and _finite_number(proof.get('observed_at')) and proof['observed_at'] > 0)
 
 
+def uncreated_compiler_job(job, *, job_id, operation_id, revision):
+    """Recognize Agent's fenced Kubernetes prelaunch failure receipt."""
+    attempt, pins = job.get('attempt'), job.get('pins')
+    return (job.get('job_id') == job_id and _uuid(job_id)
+        and job.get('business_ref') == 'animation-wikiskill:' + operation_id
+        and job.get('state') == 'failed' and job.get('error_code') == 'worker_not_created'
+        and job.get('not_started') is True and job.get('stop_proven') is False
+        and job.get('stop_proof') == {'stop_proven': False, 'not_started': True}
+        and job.get('publication_authorized') is False and job.get('artifact_manifest_sha256') is None
+        and job.get('usage') is None and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
+        and type(attempt.get('fence')) is int and attempt['fence'] >= 1
+        and type(pins) is dict and pins.get('profile') == AnimationWikiSkillGateway.profile
+        and pins.get('profile_revision') == revision)
+
+
 class AnimationWikiSkillGateway(_AnimationGateway):
     profile = 'video.animation-wikiskill-compile.v4'
     input_name, result_name = INPUT_NAME, RESULT_NAME
