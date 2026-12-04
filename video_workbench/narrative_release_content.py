@@ -1,8 +1,10 @@
 """Compile immutable narrative release content from published technique records."""
 from copy import deepcopy
 
+from agent_service.contracts import digest
+
 from .narrative_production import skill_markdown
-from .wikiskill_targets import target_catalogue
+from .wikiskill_targets import _key, target_catalogue
 
 
 _ENTRYPOINTS = {
@@ -64,6 +66,17 @@ def _case(domain, source, coverage, limitation):
     return result
 
 
+def _original_goal_relation(domain, goal, objectives):
+    key = _key(goal) or goal.strip()
+    identity = 'published-goal-' + digest({'domain': domain, 'goal': key})
+    objective = objectives.setdefault(
+        identity, dict(id=identity, kind='original_goal', label=goal, aliases=[], links=[]),
+    )
+    if goal not in objective['aliases']:
+        objective['aliases'].append(goal)
+    return dict(target_id=identity, field='goal', excerpt=goal, origin='published_goal')
+
+
 def build_narrative_content(domain, skills, cards):
     """Build a release from eligible publication rows and their frozen target cards."""
     entrypoint = dict(_ENTRYPOINTS[domain])
@@ -94,13 +107,15 @@ def build_narrative_content(domain, skills, cards):
             primary_case_id=primary['id'],
             locator=dict(section='techniques', id=identity, path='SKILL.md'),
         )
+        relations = card.get('target_relations') or [_original_goal_relation(domain, skill['goal'], objectives)]
+        technique['target_ids'] = list(dict.fromkeys(relation['target_id'] for relation in relations))
         technique['target_relations'] = []
         if review:
             technique['evidence_recheck'] = deepcopy(review)
         techniques.append(technique)
         for case_id in case_ids:
             cases[case_id]['technique_ids'].append(identity)
-        for relation in card.get('target_relations', ()):
+        for relation in relations:
             target_id = relation['target_id']
             # The primary source supports the projected target. A related case
             # carries its own evidence and only gains a target through its own technique.

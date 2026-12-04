@@ -1058,7 +1058,9 @@ class NarrativeLearningService:
                            sequence=sequence, created_at=self.clock(), previous_id=previous['id'] if previous else None,
                            design=input_doc['design'], mode='full', technique_count=len(frozen),
                            case_count=len(content['cases']), goal_count=len(content['objectives']),
-                           targets=target_catalogue(domain), content=content, excluded=excluded,
+                           targets=[{key: value for key, value in objective.items() if key != 'links'}
+                                    for objective in content['objectives']],
+                           content=content, excluded=excluded,
                            sources_sha256=digest(frozen), frozen_skills=frozen)
             release['sha256'] = digest(self._release_public(release))
             db.execute('INSERT INTO narrative_wikiskill_releases VALUES (?,?,?,?,?)',

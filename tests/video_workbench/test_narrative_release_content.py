@@ -60,3 +60,35 @@ def test_release_projects_stable_cards_and_preserves_provenance(tmp_path):
         assert comparison['case_locator']['id'] == original['id']
         assert '换题验证待完成' in comparison['limitation']
     assert 'validation_href' not in technique
+
+
+
+def test_unclassified_published_goals_keep_source_supported_objective_links(tmp_path):
+    class SpecificGoalEngine(Engine):
+        def analyze(self, owner, domain, url, **kwargs):
+            study = super().analyze(owner, domain, url, **kwargs)
+            candidate = study['candidates'][0]
+            study['candidates'] = [
+                dict(candidate, title='以相同计量单位说明变化', goal='用毫升讲清降雨量'),
+                dict(candidate, title='先讲记录，再讲读数', goal='用毫升，讲清降雨量！'),
+            ]
+            return study
+
+    library = NarrativeLearningService(tmp_path / 'learning.db', SpecificGoalEngine(), publication_mode='automatic')
+    learn(library, 'script', 0)
+    original_cards = library.skill_targets('alice', 'script')['matches']
+    skills = [(skill, None) for skill in library.list_skills('alice', 'script')]
+    assert not any(card['target_relations'] for card in original_cards)
+
+    content = build_narrative_content('script', skills, original_cards)
+    objective, = (item for item in content['objectives'] if item['links'])
+    assert objective['kind'] == 'original_goal'
+    assert set(objective['aliases']) == {'用毫升讲清降雨量', '用毫升，讲清降雨量！'}
+    assert len(objective['links']) == len(content['comparison']) == 2
+    assert {item['target_id'] for item in content['comparison']} == {objective['id']}
+    assert all(item['target_ids'] == [objective['id']] for item in content['techniques'] + content['cases'])
+    assert {item['excerpt'] for item in objective['links']} == set(objective['aliases'])
+
+    reordered = build_narrative_content('script', reversed(skills), original_cards)
+    reordered_objective, = (item for item in reordered['objectives'] if item['links'])
+    assert reordered_objective['id'] == objective['id']
