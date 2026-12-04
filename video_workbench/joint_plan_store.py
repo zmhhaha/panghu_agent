@@ -374,12 +374,14 @@ class JointPlanStore:
                 and target_hints(owner, library_binding, document, request.get('instruction', '')))
             if has_target_hints:
                 document = validate_joint_plan_input(document)
-            # Keep the guidance out of the lookup that matches user intent to WikiSkills.
-            guided_instruction = '\n\n'.join(filter(None, (document['instruction'], PLANNING_CONTINUITY_GUIDANCE)))
-            guided = dict(document, instruction=guided_instruction)
-            has_continuity_guidance = len(guided_instruction) <= 2000 and _size(guided) <= INPUT_MAX_BYTES
-            if has_continuity_guidance:
-                document = guided
+            has_continuity_guidance = False
+            if use_wikiskill:
+                # Keep the guidance out of the lookup that matches user intent to WikiSkills.
+                guided_instruction = '\n\n'.join(filter(None, (document['instruction'], PLANNING_CONTINUITY_GUIDANCE)))
+                guided = dict(document, instruction=guided_instruction)
+                has_continuity_guidance = len(guided_instruction) <= 2000 and _size(guided) <= INPUT_MAX_BYTES
+                if has_continuity_guidance:
+                    document = guided
             now = time.time()
             op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
                 document=document, input_sha256=digest(document), input_binding_sha256=self._binding(project),
