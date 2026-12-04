@@ -36,6 +36,10 @@ MAX_VISION = 2 * 1024 * 1024
 REMOTE_ACTIVE = frozenset({'queued', 'starting', 'running', 'cancelling'})
 
 
+def _agent_never_started(job):
+    return job.get('not_started') is True and job.get('state') in {'failed', 'cancelled', 'timed_out'}
+
+
 def _safe_error_details(error):
     """Expose only bounded classifier/location fields, never native error text."""
     raw=getattr(error,'details',None)
@@ -783,6 +787,15 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             run['transfer_status'] = 'not_verified'
         return self._save(run)
 
+    def _finish_agent_failure(self, run, operation, job):
+        operation.update(status='failed', error='picture_learning_agent_' + job['state'])
+        self._finish_operation(run, operation)
+        run['error'] = dict(code=operation['error'])
+        cause = job.get('error_code')
+        if type(cause) is str and re.fullmatch(r'[a-z][a-z0-9_]{0,119}', cause):
+            run['error']['cause'] = cause
+        return self._finish(run, 'agent_failed', 'failed')
+
     def _agent(self, run, operation):
         if self._scene_block_diagnostic_model(run, operation):
             return
@@ -860,6 +873,9 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                 return
             operation.update(status='submitted', job_id=job['job_id'])
             self.store.put('operations', operation)
+        if _agent_never_started(job):
+            operation['not_started'] = True
+            return self._finish_agent_failure(run, operation, job)
         self._classified_job_limits(run, operation, job)
         if job['state'] in REMOTE_ACTIVE:
             return
@@ -868,14 +884,7 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             return
         self._scene_model_usage(run, operation, job)
         if job['state'] != 'completed':
-            operation.update(status='failed', error='picture_learning_agent_' + job['state'])
-            self._finish_operation(run, operation)
-            run['error'] = dict(code=operation['error'])
-            cause=job.get('error_code')
-            if type(cause) is str and re.fullmatch(r'[a-z][a-z0-9_]{0,119}',cause):
-                run['error']['cause']=cause
-            self._finish(run, 'agent_failed', 'failed')
-            return
+            return self._finish_agent_failure(run, operation, job)
         try:
             result = gateway.collect(job['job_id'], operation['input_sha256'], document)
             active_protocol.validate_result(result, operation['input_sha256'], document)
@@ -1074,6 +1083,9 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             run['error'] = dict(code='picture_learning_render_failed')
             self._finish(run, 'render_failed', 'failed')
             return
+        self._record_picture_render(run, operation, candidate, result)
+
+    def _record_picture_render(self, run, operation, candidate, result, *, prepare_review=True):
         raw = Path(result['picture_path']).read_bytes()
         require(hashlib.sha256(raw).hexdigest() == result['sha256'],
                 'picture_learning_render_changed', 409)
@@ -1083,11 +1095,16 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
         sha = self.store.blob(raw)
         try:
             retained=self._retain_classified_still(run,operation,candidate,raw)
-            observed_sha,observed_mime,sampling_ref=self._sample_still(run['owner'],operation['id'],
-                raw,'image/png',retained=retained,deadline_at=run['deadline_at'],
-                source=dict(origin='native_renderer_png',render_operation_id=operation['id'],
-                    source_sha256=candidate.get('source_sha256'),
-                    render_evidence_sha256=result.get('evidence_sha256')))
+            sampling_ref = None
+            if prepare_review:
+                observed_sha,observed_mime,sampling_ref=self._sample_still(run['owner'],operation['id'],
+                    raw,'image/png',retained=retained,deadline_at=run['deadline_at'],
+                    source=dict(origin='native_renderer_png',render_operation_id=operation['id'],
+                        source_sha256=candidate.get('source_sha256'),
+                        render_evidence_sha256=result.get('evidence_sha256')))
+            else:
+                # Retain evidence after the run closes without starting observation preparation.
+                observed_sha, observed_mime = retained or self._vision_copy(raw, 'image/png')
         except ServiceError as error:
             self._classified_stopped_capture_failure(run, operation, result, error)
             raise
@@ -1138,13 +1155,19 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                 # Keep an already completed picture even when the next review
                 # cannot start. It remains visibly unreviewed.
                 if result.get('status') == 'rendered':
-                    self._render(run, operation)
+                    if result.get('picture_path') and result.get('technical_passed') is True:
+                        candidate = self._candidate(run)
+                        self._scene_finish_render(run, operation, candidate, result)
+                        self._record_picture_render(run, operation, candidate, result, prepare_review=False)
+                    else:
+                        self._render(run, operation)
                 else:
                     self._scene_finish_render(run, operation, self._candidate(run), result)
                     operation.update(status='failed', result=result)
                     self._finish_operation(run, operation)
             else:
-                gateway = self.author if operation['stage'] == 'author' else self.reviewer
+                gateway = self._classified_gateway(run, operation) or (
+                    self.author if operation['stage'] == 'author' else self.reviewer)
                 try:
                     job = gateway.poll(operation['job_id']) if operation.get('job_id') else gateway.lookup(operation['id'])
                 except ServiceError as error:
@@ -1157,7 +1180,11 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                 if job.get('state') in REMOTE_ACTIVE:
                     gateway.cancel(job['job_id'])
                     return self._save(run)
-                if job.get('stop_proven') is not True:
+                if _agent_never_started(job):
+                    operation.update(job_id=job['job_id'], not_started=True)
+                    if not run['stop_requested']:
+                        return self._finish_agent_failure(run, operation, job)
+                elif job.get('stop_proven') is not True:
                     return self._save(run)
                 if job.get('state') == 'completed':
                     # Read-only collection keeps work already paid for and

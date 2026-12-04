@@ -10,10 +10,13 @@ import io
 import json
 import math
 from pathlib import Path
+import re
+import subprocess
 import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_picture_learning as protocol
+from . import animation_lab_capture as docker
 from .animation_creation_renderer import _read, _write
 from .animation_method_renderer import (MethodAnimationRenderer, execute_method_render,
     ASSET_SHA256, ENGINE_RUNTIME, PROJECT_RUNTIME, HYPERFRAMES_CORE_SHA256, _json, _require, _TABLE)
@@ -189,6 +192,48 @@ class PictureLearningRenderer(MethodAnimationRenderer):
                     cleanup=dict(status='not_created', container_id=None), automatic_retry=False)))
         return self.lookup(operation_id)
 
+    def _reconcile_cleanup(self, row, root, binding, outcome, raw_outcome):
+        """Verify cleanup after a successful render whose original cleanup timed out."""
+        cid = outcome.get('container_id')
+        cleanup = outcome.get('cleanup', {})
+        if (outcome.get('error') != 'animation_method_render_cleanup_unconfirmed'
+                or outcome.get('status') != 'failed'
+                or cleanup.get('status') != 'unconfirmed' or cleanup.get('container_id') != cid
+                or not isinstance(cid, str) or not re.fullmatch(r'[0-9a-f]{64}', cid)
+                or outcome.get('command_exit_code') != 0
+                or outcome.get('container_state') != dict(status='observed', running=False,
+                                                           exit_code=0, oom_killed=False)):
+            return None
+        start_path = root / 'render-start.json'
+        if not start_path.exists():
+            return None
+        start, raw_start = _json(start_path, 65536)
+        token = start.get('owner_token')
+        name = start.get('container_name')
+        expected_plan = dict(directory=str(root), image=binding['image'], repository=self.repository,
+                             image_digest=binding['image_digest'], request_sha256=binding['request_sha256'],
+                             timeout_seconds=binding['timeout_seconds'], deadline_at=binding['deadline_at'])
+        _require(start.get('schema') == 'video.animation-method-render-start.v1'
+            and isinstance(token, str) and re.fullmatch(r'[0-9a-f]{32}', token)
+            and name == 'animation-method-' + binding['request']['identity'][:12] + '-' + token[:12]
+            and all(start.get(key) == outcome.get(key) for key in ('owner_token', 'container_name', 'started_at'))
+            and start.get('plan') == expected_plan,
+            'picture_render_cleanup_binding_changed', 409)
+        confirmation = digest(dict(schema='video.picture-render-cleanup-reconciliation.v1',
+            start_sha256=digest_bytes(raw_start), outcome_sha256=digest_bytes(raw_outcome),
+            container_id=cid, container_name=name, status='confirmed_absent'))
+        if row['proof_sha256'] is not None:
+            stored = json.loads(row['result'])
+            _require(stored.get('cleanup_evidence_sha256') == confirmation,
+                'picture_render_proof_changed', 409)
+            return confirmation
+        try:
+            deadline = time.monotonic() + 8
+            absent = docker._container(cid, deadline) is None and docker._container(name, deadline) is None
+        except (OSError, ValueError, subprocess.TimeoutExpired, ServiceError):
+            return None
+        return confirmation if absent else None
+
     def lookup(self, operation_id):
         from .scene_space_renderer import scene_renderer
         spatial=scene_renderer(self).lookup(operation_id)
@@ -211,15 +256,19 @@ class PictureLearningRenderer(MethodAnimationRenderer):
             and outcome.get('status') in {'rendered', 'failed'}, 'picture_render_outcome_changed', 409)
         cleanup = outcome.get('cleanup', {})
         cid = outcome.get('container_id')
-        proven = (cid is not None and type(cid) is str and len(cid) == 64
-            and cleanup.get('container_id') == cid and cleanup.get('status') == 'removed_and_confirmed_absent'
-            or cid is None and outcome['status'] == 'failed' and cleanup.get('status') == 'not_created')
-        if not proven:
+        proven = cleanup.get('container_id') == cid and (
+            isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid)
+            and cleanup.get('status') in {'confirmed_absent', 'removed_and_confirmed_absent'}
+            or cid is None and outcome['status'] == 'failed'
+            and cleanup.get('status') in {'not_created', 'confirmed_absent'})
+        confirmation = None if proven else self._reconcile_cleanup(row, root, binding, outcome, raw_outcome)
+        if not proven and confirmation is None:
             return dict(status='unknown', technical_passed=False, stop_proven=False)
-        result = dict(status=outcome['status'], technical_passed=False, stop_proven=True,
+        status = 'rendered' if confirmation is not None else outcome['status']
+        result = dict(status=status, technical_passed=False, stop_proven=True,
             evidence_scope='static_only')
         receipt = None
-        if outcome['status'] == 'rendered':
+        if status == 'rendered':
             receipt, _ = _json(root / 'work/render-receipt.json')
             _require(receipt.get('schema') == 'video.picture-learning-render-receipt.v1'
                 and receipt.get('status') == 'rendered' and receipt.get('evidence_scope') == 'static_only'
@@ -307,8 +356,11 @@ class PictureLearningRenderer(MethodAnimationRenderer):
                         'picture_render_failure_receipt_changed', 409)
                     receipt = failure
                     result.update(error=diagnostic['code'], diagnostic=deepcopy(diagnostic))
-        proof = digest(dict(binding_sha256=digest(binding),outcome_sha256=digest_bytes(raw_outcome),
-            receipt_sha256=digest(receipt) if receipt else None))
+        evidence = dict(binding_sha256=digest(binding),outcome_sha256=digest_bytes(raw_outcome),
+            receipt_sha256=digest(receipt) if receipt else None)
+        if confirmation is not None:
+            result['cleanup_evidence_sha256'] = evidence['cleanup_evidence_sha256'] = confirmation
+        proof = digest(evidence)
         result['evidence_sha256'] = proof
         with closing(self._connect(write=True)) as db:
             db.execute('BEGIN IMMEDIATE')
