@@ -117,8 +117,13 @@ def adopt(client, app, project, candidate):
         expected_revision=current['revision'], version_id=candidate['id'], expected_head_version_id=None))
 
 
-@pytest.mark.parametrize('instruction', ['请保留原稿。', '字' * 2000])
-def test_planner_freezes_optional_guidance_after_knowledge_matching(env, monkeypatch, instruction):
+@pytest.mark.parametrize('instruction,scope_fits,continuity_fits', [
+    ('请保留原稿。', True, True),
+    ('字' * 1800, True, False),
+    ('字' * 2000, False, False),
+])
+def test_planner_freezes_optional_guidance_after_knowledge_matching(
+        env, monkeypatch, instruction, scope_fits, continuity_fits):
     client, app, _, project = env
     matched = []
 
@@ -135,11 +140,14 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(env, monkeyp
     assert matched == [instruction]
     assert op['document']['preserve_script'] is True
     frozen = op['document']['instruction']
-    if len(instruction) == 2000:
-        assert frozen == instruction
+    assert frozen.startswith(instruction) and len(frozen) <= 2000
+    assert ('关键条件不符时跳过' in frozen) is scope_fits
+    assert ('标出原镜号和可复用的布置、地标与光向' in frozen) is continuity_fits
+    if scope_fits:
+        assert '核对技法的适用条件、失效边界、代价和案例的证据范围' in frozen
+        assert '需要调整时写明改法和待验证点' in frozen
     else:
-        assert frozen.startswith(instruction)
-        assert '标出原镜号和可复用的布置、地标与光向' in frozen
+        assert frozen == instruction
     assert op['input_sha256'] == digest(op['document'])
     endpoint = f'/api/projects/{project["id"]}/joint-plan'
     assert client.get(endpoint).json()['instruction'] == instruction
