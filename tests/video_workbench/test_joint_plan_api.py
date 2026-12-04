@@ -117,6 +117,38 @@ def adopt(client, app, project, candidate):
         expected_revision=current['revision'], version_id=candidate['id'], expected_head_version_id=None))
 
 
+@pytest.mark.parametrize('instruction', ['请保留原稿。', '字' * 2000])
+def test_planner_freezes_optional_guidance_after_knowledge_matching(env, monkeypatch, instruction):
+    client, app, _, project = env
+    matched = []
+
+    def record_matching(document, owner, domains):
+        matched.append(document['instruction'])
+        return []
+
+    monkeypatch.setattr(app.state.store, 'add_narrative_references', record_matching)
+    response = start(client, project, instruction=instruction, preserve_script=True)
+    assert response.status_code == 202
+    operation_id = response.json()['id']
+    store = app.state.joint_plan_store
+    op = store.operation(operation_id)
+    assert matched == [instruction]
+    assert op['document']['preserve_script'] is True
+    frozen = op['document']['instruction']
+    if len(instruction) == 2000:
+        assert frozen == instruction
+    else:
+        assert frozen.startswith(instruction)
+        assert '标出原镜号和可复用的布置、地标与光向' in frozen
+    assert op['input_sha256'] == digest(op['document'])
+    endpoint = f'/api/projects/{project["id"]}/joint-plan'
+    assert client.get(endpoint).json()['instruction'] == instruction
+    replay = start(client, project, instruction=instruction, preserve_script=True)
+    assert replay.status_code == 202 and replay.json()['id'] == operation_id
+    assert store.operation(operation_id)['document']['instruction'] == frozen
+    assert matched == [instruction]
+
+
 def test_empty_project_can_plan_before_any_storyboard_then_explicitly_adopt(env):
     client, app, gateway, project = env
     assert client.get('/api/session').json()['joint_plan_configured'] is True
