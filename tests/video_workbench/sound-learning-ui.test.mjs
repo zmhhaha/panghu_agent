@@ -1,0 +1,29 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import test from 'node:test';
+import {evidenceTime, mediaSource} from '../../video_workbench/web/sound-learning.mjs';
+
+test('the sound learning page requires the user to select directions', () => {
+  const html = readFileSync(new URL('../../video_workbench/web/sound-learning.html', import.meta.url), 'utf8');
+  const inputs = [...html.matchAll(/<input type="checkbox" name="target" value="([^"]+)"([^>]*)>/g)];
+  assert.deepEqual(inputs.map(([, name]) => name), ['narration', 'music', 'sound_effects']);
+  assert.ok(inputs.every(([, , attributes]) => !/\bchecked\b/.test(attributes)));
+  assert.match(html, /<button[^>]+type="submit" disabled>/);
+  assert.match(html, /<noscript>/);
+  const index = readFileSync(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
+  assert.match(index, /href="\/dev\/sounds\/"/);
+});
+
+test('sound evidence time labels retain subsecond ranges', () => {
+  assert.equal(evidenceTime({start_seconds: 15.2, end_seconds: 15.7}), '00:15.2–00:15.7');
+  assert.equal(evidenceTime({start_seconds: 75, end_seconds: 80}), '01:15–01:20');
+  assert.equal(evidenceTime({start_seconds: null, end_seconds: 6}), '');
+});
+
+test('inline playback accepts only HTTP media from the workbench origin', () => {
+  const origin = 'https://video-service.example';
+  assert.equal(mediaSource('/api/v1/sound-learning/sources/example/evidence/narration.wav', origin)?.origin, origin);
+  assert.equal(mediaSource('https://outside.example/music.ogg', origin), null);
+  assert.equal(mediaSource('https://someone@video-service.example/voice.wav', origin), null);
+  assert.equal(mediaSource('blob:https://video-service.example/dataset', origin), null);
+});

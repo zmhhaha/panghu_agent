@@ -658,7 +658,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                skill_gateway=None, skill_adapter=None, skill_production=True, film_creation=None,
                resource_planning_gateway=None, resource_producer_catalog=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
-               rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None):
+               rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
+               sound_learning=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -710,6 +711,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         from .narrative_runtime import build_narrative_library
         narrative_learning = build_narrative_library(store.path)
     store.narrative_library = narrative_learning
+    if sound_learning is None:
+        from .sound_learning_runtime import build_sound_library
+        sound_learning = build_sound_library(store.path)
     if speech_client is None:
         speech_settings = SpeechSettings.from_env()
         if speech_settings:
@@ -965,6 +969,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     async def lifespan(app):
         if background:
             narrative_learning.start()
+            sound_learning.start()
             workflow.start()
             explanation_workflow.start()
             joint_plan_workflow.start()
@@ -981,6 +986,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 production_workspace.start()
             refinement_workflow.start()
         yield
+        sound_learning.close()
         narrative_learning.close()
         if shot_previews is not None:
             shot_previews.stop()
@@ -1023,6 +1029,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app = FastAPI(title='动态视频工作台', lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.store, app.state.workflow = store, workflow
     app.state.narrative_learning = narrative_learning
+    app.state.sound_learning = sound_learning
     app.state.audio_workflow, app.state.production = audio_workflow, production
     app.state.explanation_store, app.state.explanation_workflow = explanation_store, explanation_workflow
     app.state.joint_plan_store, app.state.joint_plan_workflow = joint_plan_store, joint_plan_workflow
@@ -1068,9 +1075,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     from .learning_library_pages import register_learning_library_pages
     from .narrative_learning_http import register_narrative_learning_routes
+    from .sound_learning_http import register_sound_learning_routes
     register_learning_library_pages(app, library_identity, local_mode=local_mode)
     register_narrative_learning_routes(app, learning=narrative_learning,
                                        identity=library_identity, mutation=library_mutation)
+    register_sound_learning_routes(app, learning=sound_learning,
+                                   identity=library_identity, mutation=library_mutation)
 
     @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
     def shot_preview_video(request: Request, run_id: str, preview_id: str, owner=Depends(identity)):
