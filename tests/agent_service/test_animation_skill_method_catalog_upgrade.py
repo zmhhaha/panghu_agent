@@ -9,6 +9,9 @@ from agent_service.deploy.animation_method_catalog import (
     prepare_animation_method_catalog_upgrade,
 )
 from agent_service.deploy.video_catalog import VideoCatalogError, registry
+from agent_service.animation_method_output_tools import (
+    CHECKED_AUTHOR_ENVIRONMENT_NAME, checked_author_environment_revision,
+)
 from agent_service.profiles import video_animation_skill_method as method
 from test_animation_review_catalog import IMAGE, model, public_config
 
@@ -102,6 +105,29 @@ def test_conflicting_bundle_identity_is_rejected_without_rewriting_history(monke
     with pytest.raises(VideoCatalogError, match='existing_catalog_identity_conflict'):
         upgrade(current)
     assert current == before
+
+
+def test_checked_output_upgrades_only_the_author_and_keeps_its_model(monkeypatch):
+    current = previous_catalog(monkeypatch)
+    before = deepcopy(current)
+    author, reviewer = SKILL_PROFILES
+    old_author = next(row for row in current['routes'] if row['profile'] == author)
+    old_reviewer = next(row for row in current['routes'] if row['profile'] == reviewer)
+    original = registry(current).binding(old_author['binding_id'], old_author['binding_revision'])
+
+    merged, hosts, receipt = upgrade(current, checked_author=True)
+
+    assert current == before
+    assert set(hosts) == {author}
+    assert len(merged['kubernetes_workers']) == len(current['kubernetes_workers']) + 1
+    assert len(receipt['replaced_routes']) == 1 and receipt['replaced_routes'][0]['before'] == old_author
+    assert next(row for row in merged['routes'] if row['profile'] == reviewer) == old_reviewer
+    binding = hosts[author]['execution_catalog']['execution_bindings'][0]
+    environment = hosts[author]['execution_catalog']['tool_environments'][0]
+    assert environment['name'] == CHECKED_AUTHOR_ENVIRONMENT_NAME
+    assert environment['revision'] == checked_author_environment_revision(environment)
+    assert set(environment['tools']) == {'read_inputs', 'write'}
+    assert binding['model_policy'] == original.model_policy.model_dump(mode='json')
 
 
 @pytest.mark.parametrize('changes', [dict(register_caller=True), dict(skills=False), dict(skills=1)])

@@ -760,6 +760,14 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
             extensions += (verified_read_inputs_extension(),)
         except (OSError, ValueError):
             raise ServiceError('candidate_input_reader_integrity_invalid', 422) from None
+    from agent_service.animation_method_output_tools import (
+        CHECKED_AUTHOR_ENVIRONMENT_NAME, verified_author_output_check_extension,
+    )
+    if environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+        try:
+            extensions += (verified_author_output_check_extension(),)
+        except (OSError, ValueError):
+            raise ServiceError('candidate_animation_method_output_checker_integrity_invalid', 422) from None
     from agent_service.learning_source_tools import SOURCE_ENVIRONMENTS, verified_source_check_extension
     profile_class = DomainExecutionProfile
     if environment.name in SOURCE_ENVIRONMENTS:

@@ -5,7 +5,9 @@ Skills or evidence that the current, not-yet-rendered proposal succeeded.
 """
 from copy import deepcopy
 import hashlib
+import json
 from pathlib import Path
+import re
 
 from . import video_animation_method as legacy
 from .base import ProfileLimits
@@ -13,7 +15,7 @@ from .video import _read, decode_video_json
 from .video_animation_experiment import _require, _text, _digest
 from .video_animation_review import _image_header, MAX_IMAGE_BYTES
 from ..animation_skills_contract import build_skill_package, validate_skill_package
-from ..contracts import InlineFile, canonical_bytes, digest
+from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
 from ..engines import StopEvidence
 
 
@@ -33,6 +35,60 @@ BUNDLE_MANIFEST_SHA256 = '3e17c8b9766568021b9fbca2ace6cc31f588c966266e169bf229cd
 METHOD_SCHEMA = 'video.animation-method.v2'
 _METHOD_FIELDS = frozenset({'title', 'problem', 'guidance', 'applicability', 'limitations',
     'criteria', 'runtime_requirements'})
+_METHOD_REQUIRED_FIELDS = _METHOD_FIELDS | {'schema', 'skill_package', 'research_record_ids'}
+_METHOD_ALLOWED_FIELDS = _METHOD_REQUIRED_FIELDS | {'method_id', 'parent_version_id'}
+_PACKAGE_DRAFT_FIELDS = {'skill_id', 'version', 'kind', 'files', 'runtime_requirements'}
+_OUTPUT_FILE = 'output.json'
+
+
+def checked_author_prompt_appendix():
+    """Build the added author guidance for the checked write environment."""
+    example = dict(schema=METHOD_SCHEMA,
+        title='Keep a fixed scale during the comparison',
+        problem='Viewers cannot tell whether size or framing changed.',
+        guidance='Hold both frames at the same scale and reveal the changed contour at the cut.',
+        applicability='Use when two states need a direct visual comparison.',
+        limitations=['Use a different view when the changed contour is occluded.'],
+        criteria=[dict(id='fixed-scale', description='Both states share the same visible scale.')],
+        runtime_requirements=dict(engine='html-svg'), research_record_ids=[],
+        skill_package=dict(skill_id='fixed-scale-comparison', version=1, kind='expression',
+            files={'SKILL.md': '---\nname: fixed-scale-comparison\ndescription: Compare two states at one scale.\n---\n'
+                               'Keep alignment and scale fixed. Choose another view when the contour is occluded.\n'},
+            runtime_requirements=dict(engines=['html-svg'])))
+    return (
+        '\nFor plan or create mode, this is one complete example of a methods[0] object for a new independent Skill. '
+        'Write all shown keys. Adapt their values to the task, copy criterion objects exactly from result.criteria, '
+        'and use an admitted engine. Preserve the lineage rules and any required empty methods array. '
+        'The machine-readable problem, guidance, limitations and research_record_ids belong on the method object. '
+        'Use research_record_ids=[] when no frozen research record is cited. The separate skill_package.files["SKILL.md"] '
+        'contains the reusable instructions. Copy the shape, using the project\'s own description and reference data.\n'
+        + json.dumps(example, indent=2, ensure_ascii=False) + '\n'
+        'The write tool validates output.json. If it returns field paths and errors, keep the existing content, '
+        'correct the reported fields, and write the corrected output.json within the same execution budget. '
+        'Finish once write reports a valid draft. The host performs its own final validation after execution stops.\n')
+
+
+def _validate_proposal_fields(proposals):
+    errors = []
+    for index, proposal in enumerate(proposals):
+        path = f'methods[{index}]'
+        if type(proposal) is not dict:
+            errors.append(dict(path=path, code='expected_object'))
+            continue
+        missing = sorted(_METHOD_REQUIRED_FIELDS - proposal.keys())
+        errors.extend(dict(path=f'{path}.{key}', code='missing') for key in missing)
+        unexpected = proposal.keys() - _METHOD_ALLOWED_FIELDS
+        safe_keys = sorted(key for key in unexpected
+                           if isinstance(key, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', key))
+        errors.extend(dict(path=f'{path}.{key}', code='unexpected') for key in safe_keys[:24])
+        if len(safe_keys) != len(unexpected):
+            errors.append(dict(path=path, code='unexpected_field'))
+        if 'schema' in proposal and proposal['schema'] != METHOD_SCHEMA:
+            errors.append(dict(path=f'{path}.schema', code='wrong_schema'))
+    if errors:
+        error = ServiceError('invalid_animation_experiment_contract', 422)
+        error.details = {'fields': errors[:32]}
+        raise error
 
 
 def _legacy_input(document):
@@ -80,7 +136,7 @@ def validate_input(document):
     return deepcopy(document)
 
 
-def validate_result(document, input_sha256, input_document=None):
+def validate_result(document, input_sha256, input_document=None, *, author_draft=False):
     _require(input_document is not None, 'animation_skill_method_input_required')
     context = validate_input(input_document)
     _require(type(document) is dict and document.get('schema') == RESULT_SCHEMA
@@ -92,15 +148,19 @@ def validate_result(document, input_sha256, input_document=None):
     transfer = context['constraints'].get('method_application', {}).get('role') == 'transfer'
     if context['mode'] == 'review' or transfer:
         _require(proposals == [], 'animation_skill_method_readonly_methods')
+    _validate_proposal_fields(proposals)
     parents = {row.get('version_id'): row for row in context['methods'] if row.get('version_id')}
     research_ids = {row['id'] for row in context['research_records']}
     identities = set()
+    if author_draft:
+        document = deepcopy(document)
+        proposals = document['methods']
     for proposal in proposals:
-        _require(type(proposal) is dict and _METHOD_FIELDS | {'schema', 'skill_package', 'research_record_ids'}
-                 <= set(proposal) <= _METHOD_FIELDS | {'schema', 'skill_package', 'research_record_ids',
-                                                     'method_id', 'parent_version_id'}
-                 and proposal['schema'] == METHOD_SCHEMA)
-        package = validate_skill_package(proposal['skill_package'])
+        package = proposal['skill_package']
+        if author_draft and type(package) is dict and package.keys() == _PACKAGE_DRAFT_FIELDS:
+            package = build_skill_package(**package)
+            proposal['skill_package'] = package
+        package = validate_skill_package(package)
         _require(package['skill_id'] not in identities, 'animation_skill_method_duplicate_identity')
         identities.add(package['skill_id'])
         linked = proposal['research_record_ids']
@@ -138,6 +198,23 @@ def validate_result(document, input_sha256, input_document=None):
     _require(len(canonical_bytes(context)) + len(canonical_bytes(document)) <= 4 * 1024 * 1024 - 65536,
              'animation_skill_method_operation_too_large')
     return deepcopy(document)
+
+
+def check_author_draft(workspace):
+    """Read the exact staged context and check the pending handoff without rewriting it."""
+    workspace = Path(workspace)
+    try:
+        raw = _read(workspace / 'inputs', INPUT_NAME, INPUT_MAX_BYTES)
+        task = {'input_sha256': hashlib.sha256(raw).hexdigest()}
+        context = VideoAnimationSkillMethodProfile()._input(workspace, task)
+        output = decode_video_json(_read(workspace, _OUTPUT_FILE, OUTPUT_MAX_BYTES))
+        validate_result(output, task['input_sha256'], context, author_draft=True)
+    except ServiceError as error:
+        fields = (getattr(error, 'details', None) or {}).get('fields')
+        return {'valid': False, 'errors': fields or [dict(path=_OUTPUT_FILE, code=error.code)]}
+    except (OSError, TypeError, ValueError, RecursionError):
+        return {'valid': False, 'errors': [dict(path=_OUTPUT_FILE, code='invalid_animation_experiment_contract')]}
+    return {'valid': True, 'errors': []}
 
 
 def verified_bundle():
@@ -218,15 +295,6 @@ class VideoAnimationSkillMethodProfile(legacy.VideoAnimationMethodProfile):
                  and len({item.name for item in envelope.inputs}) == len(expected)
                  and {item.name: item.sha256 for item in envelope.inputs} == expected,
                  'animation_skill_method_input_binding_mismatch')
-        output = decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES))
-        # The Agent authors the Skill files; the collector computes metadata
-        # and byte hashes, without inventing rendered or accepted evidence.
-        _require(type(output) is dict and type(output.get('methods')) is list)
-        for method in output['methods']:
-            _require(type(method) is dict and type(method.get('skill_package')) is dict)
-            package = method['skill_package']
-            draft_fields = {'skill_id', 'version', 'kind', 'files', 'runtime_requirements'}
-            if set(package) == draft_fields:
-                method['skill_package'] = build_skill_package(**package)
-        result = validate_result(output, envelope.task['input_sha256'], context)
+        output = decode_video_json(_read(workspace, _OUTPUT_FILE, OUTPUT_MAX_BYTES))
+        result = validate_result(output, envelope.task['input_sha256'], context, author_draft=True)
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result))]

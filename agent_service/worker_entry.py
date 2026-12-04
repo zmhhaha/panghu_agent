@@ -473,6 +473,14 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
                 extensions += (verified_read_inputs_extension(),)
             except (OSError, ValueError):
                 raise WorkerConfigError() from None
+        from .animation_method_output_tools import (
+            CHECKED_AUTHOR_ENVIRONMENT_NAME, verified_author_output_check_extension,
+        )
+        if environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+            try:
+                extensions += (verified_author_output_check_extension(),)
+            except (OSError, ValueError):
+                raise WorkerConfigError() from None
         from .learning_source_tools import SOURCE_ENVIRONMENTS, verified_source_check_extension
         if environment.name in SOURCE_ENVIRONMENTS:
             try:

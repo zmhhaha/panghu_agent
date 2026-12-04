@@ -11,6 +11,8 @@ import json
 import re
 
 from agent_service.catalog import CATALOG_KEYS
+from agent_service.animation_method_output_tools import (CHECKED_AUTHOR_ENVIRONMENT_NAME,
+    checked_author_environment_revision)
 from agent_service.contracts import digest
 from agent_service.deploy.animation_review_catalog import _model, _pool
 from agent_service.deploy.video_catalog import append_row, registry, require
@@ -128,7 +130,7 @@ def prepare_animation_method_catalog(current, *, worker_image, resource_manifest
         source_pool_id, author_model_policy=None, review_model_policy=None,
         caller=None, runtime_revision=None, register_caller=True,
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1',
-        skills=False):
+        skills=False, checked_author=False):
     """Return additive catalog, exact disabled hosts, and preparation receipt.
 
     The source pool supplies confinement only. New models can be explicitly
@@ -137,6 +139,8 @@ def prepare_animation_method_catalog(current, *, worker_image, resource_manifest
     """
     method = _protocol(skills)
     profiles = (method.AUTHOR_PROFILE, method.REVIEW_PROFILE)
+    require(type(checked_author) is bool and (not checked_author or skills),
+            'animation_method_checked_author_requires_skills')
     role_prefix = 'video-animation-skill-method' if skills else 'video-animation-method'
     bundle_name = 'animation-skill-method' if skills else 'animation-method'
     caller_name = 'video-animation-skill-methods' if skills else 'video-animation-methods'
@@ -155,8 +159,11 @@ def prepare_animation_method_catalog(current, *, worker_image, resource_manifest
     require(source_environment is not None, 'animation_method_source_environment_required')
     author_model = _model(source_binding.model_policy if author_model_policy is None else author_model_policy,
                          {'text', 'tool_calls'}, 'animation_method_author_model_policy_required')
-    review_model = _model(source_binding.model_policy if review_model_policy is None else review_model_policy,
-                         {'text', 'tool_calls', 'vision'}, 'animation_method_review_model_policy_required')
+    model_policies = [(method.AUTHOR_PROFILE, author_model)]
+    if not checked_author:
+        review_model = _model(source_binding.model_policy if review_model_policy is None else review_model_policy,
+                             {'text', 'tool_calls', 'vision'}, 'animation_method_review_model_policy_required')
+        model_policies.append((method.REVIEW_PROFILE, review_model))
     caller = deepcopy(caller) if caller is not None else dict(tenant='internal',
         caller=caller_name, profiles=list(profiles), token_ref=caller_name)
     require(type(caller) is dict and set(caller) == {'tenant', 'caller', 'profiles', 'token_ref'}
@@ -168,7 +175,7 @@ def prepare_animation_method_catalog(current, *, worker_image, resource_manifest
         for row in current['callers']), 'dedicated_animation_method_token_required')
 
     merged, hosts, combinations = deepcopy(current), {}, []
-    for profile, model in ((method.AUTHOR_PROFILE, author_model), (method.REVIEW_PROFILE, review_model)):
+    for profile, model in model_policies:
         role = 'author' if profile == method.AUTHOR_PROFILE else 'review'
         handler = implementation(profile)
         contract = TaskContract.model_validate(dict(name=profile, revision='1',
@@ -181,11 +188,12 @@ def prepare_animation_method_catalog(current, *, worker_image, resource_manifest
             license='MIT', required_tools=list(handler.required_tools),
             resources=[dict(name='manifest.json', sha256=method.BUNDLE_MANIFEST_SHA256)]
                 + [dict(name=row['path'], sha256=row['sha256']) for row in rows]))
-        environment_data = dict(name=READ_INPUTS_ENVIRONMENT_NAME,
+        environment_data = dict(name=CHECKED_AUTHOR_ENVIRONMENT_NAME if checked_author else READ_INPUTS_ENVIRONMENT_NAME,
             tools=list(handler.required_tools), capabilities=[handler.output_schema],
             image_digest=worker_image.rsplit('@', 1)[1],
             runtime_revision=runtime_revision or source_environment.runtime_revision)
-        environment_data['revision'] = read_inputs_environment_revision(environment_data)
+        environment_revision = checked_author_environment_revision if checked_author else read_inputs_environment_revision
+        environment_data['revision'] = environment_revision(environment_data)
         environment = ToolEnvironment.model_validate(environment_data)
         binding_data = dict(id=role_prefix + '-' + role + '-pi', revision='v1',
             profile=profile, profile_revision='1', engine='pi', adapter_revision=PI_ADAPTER_REVISION,
@@ -257,10 +265,10 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
         source_pool_id, author_model_policy=None, review_model_policy=None,
         caller=None, runtime_revision=None, register_caller=False,
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1',
-        skills=True):
+        skills=True, checked_author=False):
     """Prepare replacement Skill routes without rewriting historical resources.
 
-    Only the two current v2 routes may be replaced, in their original slots.
+    Replace the selected v2 routes in their original slots.
     Their old bindings, acceptances, pools, host references and UID reservations
     stay exact. New hosts and pools remain disabled and unreserved; admission,
     permanent fresh UID allocation and publication belong to the operator.
@@ -268,11 +276,12 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
     require(skills is True and register_caller is False,
             'animation_method_upgrade_skills_without_caller_registration_required')
     before = deepcopy(current)
-    registry(current)
+    current_registry = registry(current)
+    target_profiles = SKILL_PROFILES[:1] if checked_author else SKILL_PROFILES
     selected = [(index, row) for index, row in enumerate(current['routes'])
-                if row['profile'] in SKILL_PROFILES]
-    require(len(selected) == 2
-        and {row['profile'] for _, row in selected} == set(SKILL_PROFILES)
+                if row['profile'] in target_profiles]
+    require(len(selected) == len(target_profiles)
+        and {row['profile'] for _, row in selected} == set(target_profiles)
         and all(row['profile_revision'] == '1' for _, row in selected),
         'animation_method_upgrade_existing_routes_required')
     matches = [row for row in current['callers']
@@ -294,17 +303,20 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
     # remove their immutable resources or publish the intermediate catalog.
     intermediate = deepcopy(current)
     intermediate['routes'] = [deepcopy(row) for row in current['routes']
-                              if row['profile'] not in SKILL_PROFILES]
+                              if row['profile'] not in target_profiles]
+    if checked_author and author_model_policy is None:
+        original = selected[0][1]
+        author_model_policy = current_registry.binding(original['binding_id'], original['binding_revision']).model_policy
     merged, hosts, preparation = prepare_animation_method_catalog(intermediate,
         worker_image=worker_image, resource_manifests=resource_manifests,
         source_pool_id=source_pool_id, author_model_policy=author_model_policy,
         review_model_policy=review_model_policy,
         caller=dict(selected_caller, profiles=list(SKILL_PROFILES)),
         runtime_revision=runtime_revision, register_caller=False,
-        model_proxy_url=model_proxy_url, skills=True)
+        model_proxy_url=model_proxy_url, skills=True, checked_author=checked_author)
     replacements = {row['profile']: deepcopy(row) for row in merged['routes']
-                    if row['profile'] in SKILL_PROFILES}
-    require(set(replacements) == set(SKILL_PROFILES)
+                    if row['profile'] in target_profiles}
+    require(set(replacements) == set(target_profiles)
         and all((row['binding_id'], row['binding_revision']) !=
                 (replacements[row['profile']]['binding_id'], replacements[row['profile']]['binding_revision'])
                 for _, row in selected), 'animation_method_upgrade_new_bindings_required')
@@ -317,8 +329,8 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
             continue
         require(merged[key][:len(previous)] == previous if key in additive else merged[key] == previous,
                 'animation_method_upgrade_historical_records_changed')
-    require(len(merged['kubernetes_workers']) == len(before['kubernetes_workers']) + 2,
-            'animation_method_upgrade_two_new_pools_required')
+    require(len(merged['kubernetes_workers']) == len(before['kubernetes_workers']) + len(target_profiles),
+            'animation_method_upgrade_new_pools_required')
     registry(merged)
     require(current == before, 'current_catalog_mutated')
     return merged, hosts, dict(preparation,
@@ -327,6 +339,6 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
         derived_preparation_before_sha256=preparation['before_sha256'],
         replaced_routes=[dict(index=index, before=deepcopy(row),
             after=deepcopy(replacements[row['profile']])) for index, row in selected],
-        existing_routes_preserved=len(before['routes']) - 2,
+        existing_routes_preserved=len(before['routes']) - len(target_profiles),
         historical_resources_preserved=True, old_pools_and_uids_preserved=True,
         caller_registered=False, existing_callers_unchanged=True)

@@ -25,6 +25,8 @@ from agent_service.deploy.evaluation_review_task import review_task_matches
 from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
 from agent_service.input_tools import (READ_INPUTS_ENVIRONMENT_NAME,
     READ_INPUTS_EXTENSION_SHA256, read_inputs_environment_revision)
+from agent_service.animation_method_output_tools import (AUTHOR_OUTPUT_CHECK_HASHES,
+    CHECKED_AUTHOR_ENVIRONMENT_NAME, checked_author_environment_revision)
 from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSION
 from agent_service.profiles import video_animation_method as method
 from agent_service.profiles import implementation
@@ -71,10 +73,14 @@ def _bundle(package, registry, binding, policy):
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     name = 'animation-skill-method' if binding.profile.endswith('.v2') else 'animation-method'
+    checked = environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME
+    environment_revision = checked_author_environment_revision if checked else read_inputs_environment_revision
     require(bundle.name == name and bundle.revision == method.BUNDLE_REVISION
         and set(contract.required_tools) == set(bundle.required_tools) == set(environment.tools)
-        == {'read_inputs', 'write'} and environment.name == READ_INPUTS_ENVIRONMENT_NAME
-        and environment.revision == read_inputs_environment_revision(environment.model_dump(mode='json')),
+        == {'read_inputs', 'write'}
+        and (binding.profile == 'video.animation-method-author.v2' if checked
+             else environment.name == READ_INPUTS_ENVIRONMENT_NAME)
+        and environment.revision == environment_revision(environment.model_dump(mode='json')),
         'animation_method_admission_tools_mismatch')
     require(set(required_model_capabilities(handler)) <= set(binding.model_policy.capabilities),
             'animation_method_admission_model_policy_mismatch')
@@ -97,6 +103,10 @@ def _bundle(package, registry, binding, policy):
     require({row.name:row.sha256 for row in bundle.resources} == measured
         and sha(_capture(package, 'read_inputs_extension.mjs', 128 * 1024)) == READ_INPUTS_EXTENSION_SHA256,
         'animation_method_admission_resource_mismatch')
+    if checked:
+        for filename, expected in AUTHOR_OUTPUT_CHECK_HASHES.items():
+            require(sha(_capture(package, filename, 128 * 1024)) == expected,
+                    'animation_method_admission_output_checker_mismatch')
     return measured
 
 

@@ -116,6 +116,50 @@ def test_collector_computes_standard_package_hashes_from_agent_authored_files(tm
         contract.VideoAnimationSkillMethodProfile().collect_output(tmp_path, envelope, proof)
 
 
+@pytest.mark.parametrize('extra_fields', [{"summary": "A summary", "version": 1},
+                                          {"description": "A description", "steps": ["Show the outline"]}])
+def test_checked_author_write_reports_observed_missing_fields_then_accepts_correction(tmp_path, extra_fields):
+    value = context(tmp_path, 'plan')
+    corrected = output(value)
+    method = corrected['methods'][0]
+    method['skill_package'] = {key: item for key, item in method['skill_package'].items()
+                               if key in {'skill_id', 'version', 'kind', 'files', 'runtime_requirements'}}
+    malformed = deepcopy(corrected)
+    missing_fields = {'guidance', 'limitations', 'problem', 'research_record_ids'}
+    for key in missing_fields:
+        del malformed['methods'][0][key]
+    malformed['methods'][0].update(extra_fields)
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    (inputs / contract.INPUT_NAME).write_bytes(canonical_bytes(value))
+    path = tmp_path / 'output.json'
+    raw = canonical_bytes(malformed)
+    path.write_bytes(raw)
+    result = contract.check_author_draft(tmp_path)
+    assert result['valid'] is False
+    assert {(issue['path'], issue['code']) for issue in result['errors']} == (
+        {(f'methods[0].{key}', 'missing') for key in missing_fields}
+        | {(f'methods[0].{key}', 'unexpected') for key in extra_fields})
+    assert path.read_bytes() == raw
+    path.write_bytes(canonical_bytes(corrected))
+    assert contract.check_author_draft(tmp_path) == {'valid': True, 'errors': []}
+    assert json.loads(path.read_bytes()) == corrected
+
+
+def test_checked_author_prompt_example_matches_current_draft_schema(tmp_path):
+    value = context(tmp_path, 'plan')
+    value['criteria'] = []
+    prompt = contract.checked_author_prompt_appendix()
+    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('\n{') + 1:])
+    result = output(value)
+    result['criteria'] = example['criteria']
+    result['methods'] = [example]
+    checked = contract.validate_result(result, digest(value), value, author_draft=True)
+    assert checked['methods'][0]['skill_package'] == build_skill_package(**example['skill_package'])
+    assert 'The write tool validates output.json' in prompt
+    assert example['research_record_ids'] == []
+
+
 def test_wiki_candidates_must_use_actual_frozen_experience_not_invented_success(tmp_path):
     value = context(tmp_path, 'plan')
     result = output(value)

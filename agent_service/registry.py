@@ -16,6 +16,10 @@ from pydantic import Field, field_validator, model_validator
 from .contracts import (MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, ExecutionBindingPins, ProfilePolicy, ProfileRegistry,
                         WireModel, digest, safe_relative_path)
 from .profiles import implementation
+from .animation_method_output_tools import (
+    AUTHOR_OUTPUT_SCHEMA, CHECKED_AUTHOR_ENVIRONMENT_NAME, CHECKED_AUTHOR_PROFILE,
+    checked_author_environment_revision,
+)
 from .learning_source_tools import SOURCE_ENVIRONMENTS, checked_environment_revision
 from .catalog_limits import (CATALOG_READER_MAX_BYTES, CONTRACT_RECORD_LIMIT, HISTORY_RECORD_LIMIT,
                              validate_catalog_budget)
@@ -189,7 +193,11 @@ class ToolEnvironment(_Record):
 
     @model_validator(mode='after')
     def fixed_input_reader(self):
-        if self.name in SOURCE_ENVIRONMENTS:
+        if self.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+            if (set(self.tools) != {'read_inputs', 'write'} or self.capabilities != (AUTHOR_OUTPUT_SCHEMA,)
+                    or self.revision != checked_author_environment_revision(self.model_dump(mode='json'))):
+                raise ValueError('Animation method output checker requires its fixed author tool environment')
+        elif self.name in SOURCE_ENVIRONMENTS:
             if (set(self.tools) != {'read_inputs', 'skill_search', 'skill_read', 'write'}
                     or self.capabilities != (SOURCE_ENVIRONMENTS[self.name],)
                     or self.revision != checked_environment_revision(self.model_dump(mode='json'))):
@@ -304,6 +312,8 @@ def _identity(contract, bundle, environment, binding):
                   ((TaskContract, contract), (CapabilityBundle, bundle),
                    (ToolEnvironment, environment), (ExecutionBinding, binding)))
     from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+    if e.name == CHECKED_AUTHOR_ENVIRONMENT_NAME and (c.name != CHECKED_AUTHOR_PROFILE or x.engine != 'pi'):
+        raise ValueError('Animation method output checker requires the Pi author profile')
     if (e.name == FILM_REVISION_ENVIRONMENT_NAME
             and (c.name != 'video.animation-film-module.v2' or b.revision != 'animation-film-module-v7'
                  or 'vision' not in x.model_policy.capabilities)):
