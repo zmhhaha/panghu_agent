@@ -70,15 +70,16 @@ test('storyboard samples retain observed times and leave the hard cut count inta
   assert.deepEqual(legacy.samples, []);
 });
 
-test('the workbench links directly to both learning libraries', () => {
+test('the workbench uses the library names on their navigation links', () => {
   const html = readFileSync(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
-  assert.match(html, /href="\/dev\/scripts\/"/);
-  assert.match(html, /href="\/dev\/storyboards\/"/);
+  assert.match(html, /href="\/dev\/scripts\/">剧本学习库<\/a>/);
+  assert.match(html, /href="\/dev\/storyboards\/">分镜和剪辑学习库<\/a>/);
+  assert.match(html, /href="\/dev\/animations\/">动画效果库<\/a>/);
 });
 
 for (const [library, path, title] of [
   ['script', '/dev/scripts/', '剧本学习库'],
-  ['storyboard', '/dev/storyboards/', '分镜与剪辑学习库'],
+  ['storyboard', '/dev/storyboards/', '分镜和剪辑学习库'],
 ]) {
   test(library + ' has its own page title, headline and brand navigation', () => {
     const html = readFileSync(new URL('../../video_workbench/web/' + library + '-learning.html', import.meta.url), 'utf8');
