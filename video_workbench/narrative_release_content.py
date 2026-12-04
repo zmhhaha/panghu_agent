@@ -1,5 +1,7 @@
 """Compile immutable narrative release content from published technique records."""
 from copy import deepcopy
+import math
+import re
 
 from agent_service.contracts import ServiceError, digest
 
@@ -29,7 +31,7 @@ _ENTRYPOINTS = {
 _LIBRARY_PAGES = {'script': '/dev/scripts/', 'storyboard': '/dev/storyboards/'}
 
 
-def _evidence_kind(domain, source, coverage):
+def source_evidence_kind(domain, source, coverage):
     if source.get('evidence_kind'):
         return source['evidence_kind']
     evidence = source['evidence']
@@ -40,10 +42,37 @@ def _evidence_kind(domain, source, coverage):
     return coverage.get('transcript_kind') or 'transcript_intervals'
 
 
+def narrative_production_scope(skill, evidence_kind, limitation):
+    approved = skill.get('validation_id') and (skill.get('approval') or {}).get('decision') == 'approve'
+    return dict(applicability=skill['applicability'], limitations=limitation,
+                evidence_kind=evidence_kind,
+                verified_scope='approved_transfer' if approved else 'original_observation')
+
+
+def _valid_source_evidence(evidence):
+    if not isinstance(evidence, list) or not evidence:
+        return False
+    for item in evidence:
+        if not isinstance(item, dict):
+            return False
+        start, end = item.get('start_seconds'), item.get('end_seconds')
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (start, end)):
+            return False
+        description = item.get('description')
+        if not (0 <= start < end and isinstance(description, str) and _key(description)):
+            return False
+        if 'evidence_time' in item or 'frame_sha256' in item:
+            moment, frame_hash = item.get('evidence_time'), item.get('frame_sha256')
+            if not (type(moment) in (int, float) and start <= moment <= end
+                    and isinstance(frame_hash, str) and re.fullmatch(r'[a-f0-9]{64}', frame_hash)):
+                return False
+    return True
+
+
 def _case(domain, source, coverage, limitation):
     source_id, candidate_id = source['source_id'], source['candidate_id']
     identity = f'{source_id}:{candidate_id}'
-    evidence_kind = _evidence_kind(domain, source, coverage)
+    evidence_kind = source_evidence_kind(domain, source, coverage)
     result = dict(
         id=identity,
         source_id=source_id,
@@ -169,13 +198,18 @@ def validate_narrative_content(domain, content, frozen_skills):
         case = cases.get(case_id)
         require(case is not None and case_id in technique['case_ids'])
         require(frozen['library'] == domain and technique['version'] == frozen['sha256'])
-        require(technique['files']['SKILL.md'] == skill_markdown(frozen))
+        scope = frozen.get('production_scope')
+        require(isinstance(scope, dict) and all(isinstance(value, str) and bool(_key(value)) for value in scope.values()))
         require(all(technique.get(key) == frozen.get(key)
-                    for key in ('production_guidance', 'source_skill_sha256')))
+                    for key in ('production_guidance', 'production_scope', 'source_skill_sha256')))
+        require(scope == narrative_production_scope(frozen, case['evidence_kind'], case['limitation']))
+        require(technique['files']['SKILL.md'] == skill_markdown(frozen))
+        require(technique['applicability'] == scope['applicability']
+                and technique['limitation'] == scope['limitations'])
         require(all(case.get(key) == frozen.get(key) for key in (
             'source_id', 'source_title', 'source_url', 'candidate_id', 'evidence', 'source_study_sha256',
         )))
-        require(bool(case['evidence']) and bool(technique['target_ids']))
+        require(bool(technique['target_ids']))
         require(set(technique['case_ids']) <= cases.keys())
         for linked in technique['case_ids']:
             expected_case_techniques[linked].add(identity)
@@ -189,6 +223,7 @@ def validate_narrative_content(domain, content, frozen_skills):
             expected_edges.add((target_id, identity, case_id))
             expected_case_targets[case_id].add(target_id)
     for identity, case in cases.items():
+        require(_valid_source_evidence(case['evidence']))
         require(set(case['technique_ids']) == expected_case_techniques[identity])
         require(set(case['target_ids']) == expected_case_targets[identity])
     objective_edges = {(target_id, link['technique_id'], case_id)
@@ -197,3 +232,6 @@ def validate_narrative_content(domain, content, frozen_skills):
     comparison_edges = {(row['target_id'], row['technique_id'], row['case_id']) for row in content['comparison']}
     require(objective_edges == expected_edges == comparison_edges)
     require(len(comparison_edges) == len(content['comparison']))
+    for row in content['comparison']:
+        scope = techniques[row['technique_id']]['production_scope']
+        require(row['applicability'] == scope['applicability'] and row['limitation'] == scope['limitations'])

@@ -38,6 +38,10 @@ def skill_markdown(skill, *, include_source_url=True):
                   '## 适用条件', '', skill['applicability'], ''])
     if skill.get('production_guidance'):
         lines.extend(['## 制作选用提示', '', skill['production_guidance'], ''])
+    if scope := skill.get('production_scope'):
+        verification = ('已有通过人工审核的换题对照。' if scope['verified_scope'] == 'approved_transfer'
+                        else '目前依据原片观察。')
+        lines.extend(['## 证据范围与限制', '', verification + scope['limitations'], ''])
     lines.extend(['## 原片依据', '', source, ''])
     for item in skill['evidence']:
         if 'evidence_time' in item:

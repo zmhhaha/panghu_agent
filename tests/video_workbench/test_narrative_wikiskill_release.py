@@ -1,9 +1,12 @@
 from fastapi.testclient import TestClient
-from agent_service.contracts import digest
+import pytest
+
+from agent_service.contracts import ServiceError, digest
 from test_narrative_learning_service import Engine, learn
 from video_workbench.app import create_app
 from video_workbench.narrative_learning_service import NarrativeLearningService
 from video_workbench.narrative_production import attach_narrative_skills
+from video_workbench import narrative_release_content
 
 
 def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
@@ -31,6 +34,12 @@ def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
             assert digest({key: value for key, value in release.items() if key != 'sha256'}) == release['sha256']
             card, = release['content']['techniques']
             assert client.get(path + f"/{release['id']}/techniques/{card['id']}/SKILL.md").text == card['files']['SKILL.md']
+            case, = release['content']['cases']
+            assert card['production_scope'] == dict(
+                applicability=card['applicability'], limitations=card['limitation'],
+                evidence_kind=case['evidence_kind'], verified_scope='original_observation',
+            )
+            assert '## 证据范围与限制' in card['files']['SKILL.md']
             targets = client.get(prefix + domain + '/skills/targets').json()
             assert targets['release']['id'] == release['id']
             assert targets['matches'][0]['id'] == card['id']
@@ -52,6 +61,7 @@ def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
         for row in suggestions:
             expected = newer['id'] if row['library'] == 'script' else releases['storyboard']['id']
             assert expected in row['skill_md']
+            assert '目前依据原片观察' in row['skill_md']
 
 
 
@@ -121,3 +131,57 @@ def test_release_pairs_cutbacks_with_source_evidence_and_freezes_applicability(t
             assert card['source_skill_sha256'] == original[row['id']]['sha256']
             assert all(item['production_guidance'] == card['production_guidance'] for item in
                        release['content']['comparison'] if item['technique_id'] == row['id'])
+
+
+def test_release_keeps_previous_snapshot_when_scope_or_evidence_is_lost(tmp_path, monkeypatch):
+    owner, domain = 'alice', 'script'
+    service = NarrativeLearningService(tmp_path / 'narrative.db', Engine(), publication_mode='automatic')
+    learn(service, domain, 0, owner=owner)
+    service.publish_wikiskill(owner, domain, 'first-full')
+    previous = service.get_wikiskill_release(owner, domain)
+    build = narrative_release_content.build_narrative_content
+
+    def missing_comparison_boundary(*args):
+        compiled = build(*args)
+        compiled['comparison'][0]['limitation'] = ''
+        return compiled
+
+    monkeypatch.setattr(narrative_release_content, 'build_narrative_content', missing_comparison_boundary)
+    with pytest.raises(ServiceError, match='narrative_wikiskill_release_content_invalid'):
+        service.publish_wikiskill(owner, domain, 'next-full')
+    assert service.get_wikiskill_release(owner, domain) == previous
+
+    def invalid_case_interval(*args):
+        compiled = build(*args)
+        compiled['cases'][0]['evidence'][0]['end_seconds'] = -1
+        return compiled
+
+    monkeypatch.setattr(narrative_release_content, 'build_narrative_content', invalid_case_interval)
+    with pytest.raises(ServiceError, match='narrative_wikiskill_release_content_invalid'):
+        service.publish_wikiskill(owner, domain, 'next-full')
+    assert service.get_wikiskill_release(owner, domain) == previous
+
+    monkeypatch.setattr(narrative_release_content, 'build_narrative_content', build)
+    assert service.publish_wikiskill(owner, domain, 'next-full')['sequence'] == 2
+
+
+def test_release_marks_approved_transfer_only_after_an_approved_comparison(tmp_path):
+    owner, domain = 'alice', 'script'
+    service = NarrativeLearningService(tmp_path / 'narrative.db', Engine(), publication_mode='automatic')
+    source = learn(service, domain, 0, owner=owner)
+    target = learn(service, domain, 3, owner=owner)
+    validation = service.begin_validation(owner, domain, 'compare', source['id'],
+                                          source['candidates'][0]['id'], target_source_id=target['id'])
+    assert service.advance()
+    service.publish_wikiskill(owner, domain, 'first-full')
+    previous = service.get_wikiskill_release(owner, domain)
+    assert all(card['production_scope']['verified_scope'] == 'original_observation'
+               for card in previous['content']['techniques'])
+
+    approval = service.review_validation(owner, domain, 'review', validation['id'], 'approve')
+    service.publish_wikiskill(owner, domain, 'approved-full')
+    active = service.get_wikiskill_release(owner, domain)
+    reviewed, = [card for card in active['content']['techniques'] if card['id'] == approval['skill_id']]
+    assert reviewed['production_scope']['verified_scope'] == 'approved_transfer'
+    assert '已有通过人工审核的换题对照' in reviewed['files']['SKILL.md']
+    assert service.get_wikiskill_release(owner, domain, previous['id']) == previous

@@ -1024,7 +1024,9 @@ class NarrativeLearningService:
             return {domain: self._frozen_skill_rows_in(db, owner, domain, None) for domain in domains}
 
     def publish_wikiskill(self, owner, domain, request_id):
-        from .narrative_release_content import build_narrative_content, validate_narrative_content
+        from .narrative_release_content import (
+            build_narrative_content, narrative_production_scope, source_evidence_kind, validate_narrative_content,
+        )
 
         self._scope(owner, domain)
         operation = 'wikiskill-full-release'
@@ -1047,14 +1049,21 @@ class NarrativeLearningService:
                 context = dict(coverage=study.get('coverage', {}), shots=study.get('shots', []),
                                cases=[json.loads(item['document']) for item in linked])
                 relations = self._skill_target_relations(domain, skill)
+                card = self._skill_target_card(domain, skill, relations)
+                evidence_kind = source_evidence_kind(domain, skill, context['coverage'] or {})
+                scope = narrative_production_scope(skill, evidence_kind, card['limitation'])
                 guidance = narrative_production_guidance(domain, relations)
+                skill = dict(skill, production_scope=scope)
                 if guidance:
-                    skill = dict(skill, production_guidance=guidance)
-                    skill['source_skill_sha256'] = skill.pop('sha256')
-                    skill['sha256'] = digest(skill)
+                    skill['production_guidance'] = guidance
+                    card['production_guidance'] = guidance
+                skill['source_skill_sha256'] = skill.pop('sha256')
+                skill['sha256'] = digest(skill)
+                card.update(version=skill['sha256'], production_scope=scope,
+                            source_skill_sha256=skill['source_skill_sha256'])
                 eligible.append((dict(skill, _release_source=context), review))
                 frozen.append([skill, review])
-                cards.append(self._skill_target_card(domain, skill, relations))
+                cards.append(card)
             _require(bool(frozen), 'narrative_wikiskill_no_eligible_skills', 409)
             content = build_narrative_content(domain, eligible, cards)
             validate_narrative_content(domain, content, frozen)
@@ -1181,9 +1190,6 @@ class NarrativeLearningService:
             evidence_summary=evidence_summary, href=f"{page}?view=skills&id={skill['id']}",
             validation_id=validation_id,
         )
-        if skill.get('production_guidance'):
-            match.update(production_guidance=skill['production_guidance'],
-                         source_skill_sha256=skill['source_skill_sha256'])
         if approved:
             match['validation_href'] = f"{page}?view=validations&id={validation_id}"
         return match
