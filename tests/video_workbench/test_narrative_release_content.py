@@ -1,9 +1,13 @@
 from copy import deepcopy
 
+import pytest
+
+from agent_service.contracts import ServiceError
+
 from test_narrative_learning_service import Engine, learn
 from video_workbench.narrative_learning_service import NarrativeLearningService
-from video_workbench.narrative_production import skill_markdown
-from video_workbench.narrative_release_content import build_narrative_content
+from video_workbench.narrative_production import attach_narrative_skills, skill_markdown
+from video_workbench.narrative_release_content import build_narrative_content, validate_narrative_content
 
 
 class DecisionEngine(Engine):
@@ -60,6 +64,15 @@ def test_release_projects_stable_cards_and_preserves_provenance(tmp_path):
         assert comparison['case_locator']['id'] == original['id']
         assert '换题验证待完成' in comparison['limitation']
     assert 'validation_href' not in technique
+    validate_narrative_content('script', release, [(skill, None)])
+    altered = deepcopy(release)
+    altered['cases'][0]['evidence'][0]['description'] = 'Changed evidence'
+    with pytest.raises(ServiceError, match='narrative_wikiskill_release_content_invalid'):
+        validate_narrative_content('script', altered, [(skill, None)])
+    altered = deepcopy(release)
+    altered['comparison'].pop()
+    with pytest.raises(ServiceError, match='narrative_wikiskill_release_content_invalid'):
+        validate_narrative_content('script', altered, [(skill, None)])
 
 
 
@@ -92,3 +105,30 @@ def test_unclassified_published_goals_keep_source_supported_objective_links(tmp_
     reordered = build_narrative_content('script', reversed(skills), original_cards)
     reordered_objective, = (item for item in reordered['objectives'] if item['links'])
     assert reordered_objective['id'] == objective['id']
+
+
+
+def test_formal_planning_recognizes_one_frozen_goal_across_clauses(tmp_path):
+    class SpecificGoalEngine(Engine):
+        def analyze(self, owner, domain, url, **kwargs):
+            study = super().analyze(owner, domain, url, **kwargs)
+            candidate = study['candidates'][0]
+            study['candidates'] = [
+                dict(candidate, title='先按照路线顺序连接，再按类别重排'),
+                dict(candidate, title='按路线顺序由远到近介绍空间'),
+            ]
+            return study
+
+    owner, domain = 'alice', 'storyboard'
+    library = NarrativeLearningService(tmp_path / 'learning.db', SpecificGoalEngine(), publication_mode='automatic')
+    learn(library, domain, 0)
+    release = library.publish_wikiskill(owner, domain, 'whole-library')
+    doc = dict(
+        project=dict(title='道路', script='用路标理解道路。', style=''),
+        brief=dict(goal='保持原来的配色。先按照路线顺序连接，再按类别重排。'),
+        scenes=[],
+    )
+    selected, = attach_narrative_skills(doc, library, owner, (domain,), input_mode='style')
+    assert selected['title'] == '先按照路线顺序连接，再按类别重排'
+    assert release['id'] in selected['skill_md']
+    assert '简报第 2–3 句 · 先按照路线顺序连接，再按类别重排' in selected['skill_md']
