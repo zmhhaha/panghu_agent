@@ -14,7 +14,10 @@ from .base import ProfileLimits
 from .video import _read, decode_video_json
 from .video_animation_experiment import _require, _text, _digest
 from .video_animation_review import _image_header, MAX_IMAGE_BYTES
-from ..animation_skills_contract import build_skill_package, validate_skill_package
+from ..animation_skills_contract import (
+    ENGINES, KINDS, PACKAGE_DRAFT_FIELDS, PACKAGE_FIELDS, PACKAGE_SCHEMA,
+    build_skill_package, validate_skill_package,
+)
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
 from ..engines import StopEvidence
 
@@ -37,7 +40,6 @@ _METHOD_FIELDS = frozenset({'title', 'problem', 'guidance', 'applicability', 'li
     'criteria', 'runtime_requirements'})
 _METHOD_REQUIRED_FIELDS = _METHOD_FIELDS | {'schema', 'skill_package', 'research_record_ids'}
 _METHOD_ALLOWED_FIELDS = _METHOD_REQUIRED_FIELDS | {'method_id', 'parent_version_id'}
-_PACKAGE_DRAFT_FIELDS = {'skill_id', 'version', 'kind', 'files', 'runtime_requirements'}
 _OUTPUT_FILE = 'output.json'
 
 
@@ -60,6 +62,8 @@ def checked_author_prompt_appendix():
         'Write all shown keys. Adapt their values to the task, copy criterion objects exactly from result.criteria, '
         'and use an admitted engine. Preserve the lineage rules and any required empty methods array. '
         'The machine-readable problem, guidance, limitations and research_record_ids belong on the method object. '
+        'Write limitations as a JSON array of strings. Use exactly the five keys inside the skill_package example. '
+        'Set kind to expression for a reusable presentation technique, and leave package schema and hashes to the host. '
         'Use research_record_ids=[] when no frozen research record is cited. The separate skill_package.files["SKILL.md"] '
         'contains the reusable instructions. Copy the shape, using the project\'s own description and reference data.\n'
         + json.dumps(example, indent=2, ensure_ascii=False) + '\n'
@@ -68,7 +72,48 @@ def checked_author_prompt_appendix():
         'Finish once write reports a valid draft. The host performs its own final validation after execution stops.\n')
 
 
-def _validate_proposal_fields(proposals):
+def _package_shape_errors(package, path):
+    if type(package) is not dict:
+        return [dict(path=path, code='expected_object')]
+    canonical = {'files_sha256', 'sha256'} <= package.keys()
+    fields = PACKAGE_FIELDS if canonical else PACKAGE_DRAFT_FIELDS
+    errors = [dict(path=f'{path}.{key}', code='missing') for key in sorted(fields - package.keys())]
+    extra = package.keys() - fields
+    safe_keys = sorted(key for key in extra if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', key))
+    errors.extend(dict(path=f'{path}.{key}', code='unexpected') for key in safe_keys[:24])
+    if len(safe_keys) != len(extra):
+        errors.append(dict(path=path, code='unexpected_field'))
+    if canonical and 'schema' in package and package['schema'] != PACKAGE_SCHEMA:
+        errors.append(dict(path=f'{path}.schema', code='wrong_schema'))
+    if 'version' in package and (type(package['version']) is not int or not 1 <= package['version'] <= 1000000):
+        errors.append(dict(path=f'{path}.version', code='expected_version_integer'))
+    if 'kind' in package and (type(package['kind']) is not str or package['kind'] not in KINDS):
+        errors.append(dict(path=f'{path}.kind', code='expected_expression_or_foundation'))
+    if 'files' in package:
+        files = package['files']
+        if type(files) is not dict:
+            errors.append(dict(path=f'{path}.files', code='expected_object'))
+        elif 'SKILL.md' not in files:
+            errors.append(dict(path=f'{path}.files["SKILL.md"]', code='missing'))
+        elif type(files['SKILL.md']) is not str:
+            errors.append(dict(path=f'{path}.files["SKILL.md"]', code='expected_text'))
+    if 'runtime_requirements' in package:
+        runtime = package['runtime_requirements']
+        runtime_path = f'{path}.runtime_requirements'
+        if type(runtime) is not dict:
+            errors.append(dict(path=runtime_path, code='expected_object'))
+        elif 'engines' not in runtime:
+            errors.append(dict(path=f'{runtime_path}.engines', code='missing'))
+        else:
+            engines = runtime['engines']
+            if (type(engines) is not list or not engines or
+                    any(type(engine) is not str or engine not in ENGINES for engine in engines) or
+                    len(set(engines)) != len(engines)):
+                errors.append(dict(path=f'{runtime_path}.engines', code='expected_unique_engine_array'))
+    return errors
+
+
+def _validate_proposal_fields(proposals, *, author_draft):
     errors = []
     for index, proposal in enumerate(proposals):
         path = f'methods[{index}]'
@@ -85,6 +130,14 @@ def _validate_proposal_fields(proposals):
             errors.append(dict(path=path, code='unexpected_field'))
         if 'schema' in proposal and proposal['schema'] != METHOD_SCHEMA:
             errors.append(dict(path=f'{path}.schema', code='wrong_schema'))
+        if author_draft:
+            for field in ('limitations', 'criteria', 'research_record_ids'):
+                if field in proposal and type(proposal[field]) is not list:
+                    errors.append(dict(path=f'{path}.{field}', code='expected_array'))
+            if 'runtime_requirements' in proposal and type(proposal['runtime_requirements']) is not dict:
+                errors.append(dict(path=f'{path}.runtime_requirements', code='expected_object'))
+            if 'skill_package' in proposal:
+                errors.extend(_package_shape_errors(proposal['skill_package'], f'{path}.skill_package'))
     if errors:
         error = ServiceError('invalid_animation_experiment_contract', 422)
         error.details = {'fields': errors[:32]}
@@ -148,7 +201,7 @@ def validate_result(document, input_sha256, input_document=None, *, author_draft
     transfer = context['constraints'].get('method_application', {}).get('role') == 'transfer'
     if context['mode'] == 'review' or transfer:
         _require(proposals == [], 'animation_skill_method_readonly_methods')
-    _validate_proposal_fields(proposals)
+    _validate_proposal_fields(proposals, author_draft=author_draft)
     parents = {row.get('version_id'): row for row in context['methods'] if row.get('version_id')}
     research_ids = {row['id'] for row in context['research_records']}
     identities = set()
@@ -157,7 +210,7 @@ def validate_result(document, input_sha256, input_document=None, *, author_draft
         proposals = document['methods']
     for proposal in proposals:
         package = proposal['skill_package']
-        if author_draft and type(package) is dict and package.keys() == _PACKAGE_DRAFT_FIELDS:
+        if author_draft and type(package) is dict and package.keys() == PACKAGE_DRAFT_FIELDS:
             package = build_skill_package(**package)
             proposal['skill_package'] = package
         package = validate_skill_package(package)

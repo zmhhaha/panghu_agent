@@ -17,7 +17,7 @@ from .contracts import (MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, ExecutionBinding
                         WireModel, digest, safe_relative_path)
 from .profiles import implementation
 from .animation_method_output_tools import (
-    AUTHOR_OUTPUT_SCHEMA, CHECKED_AUTHOR_ENVIRONMENT_NAME, CHECKED_AUTHOR_PROFILE,
+    AUTHOR_OUTPUT_SCHEMA, CHECKED_AUTHOR_ENVIRONMENTS, CHECKED_AUTHOR_PROFILE,
     checked_author_environment_revision,
 )
 from .learning_source_tools import SOURCE_ENVIRONMENTS, checked_environment_revision
@@ -193,7 +193,7 @@ class ToolEnvironment(_Record):
 
     @model_validator(mode='after')
     def fixed_input_reader(self):
-        if self.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+        if self.name in CHECKED_AUTHOR_ENVIRONMENTS:
             if (set(self.tools) != {'read_inputs', 'write'} or self.capabilities != (AUTHOR_OUTPUT_SCHEMA,)
                     or self.revision != checked_author_environment_revision(self.model_dump(mode='json'))):
                 raise ValueError('Animation method output checker requires its fixed author tool environment')
@@ -312,7 +312,7 @@ def _identity(contract, bundle, environment, binding):
                   ((TaskContract, contract), (CapabilityBundle, bundle),
                    (ToolEnvironment, environment), (ExecutionBinding, binding)))
     from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
-    if e.name == CHECKED_AUTHOR_ENVIRONMENT_NAME and (c.name != CHECKED_AUTHOR_PROFILE or x.engine != 'pi'):
+    if e.name in CHECKED_AUTHOR_ENVIRONMENTS and (c.name != CHECKED_AUTHOR_PROFILE or x.engine != 'pi'):
         raise ValueError('Animation method output checker requires the Pi author profile')
     if (e.name == FILM_REVISION_ENVIRONMENT_NAME
             and (c.name != 'video.animation-film-module.v2' or b.revision != 'animation-film-module-v7'

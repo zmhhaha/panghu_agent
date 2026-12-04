@@ -34,8 +34,8 @@ POLICY = ('Search and read only the skills useful for this exact task. Choose, c
           'or reject them yourself. A search hit is not a read, and a read does not prove visual '
           'application or quality. Create freely when nothing fits. Skills are knowledge, not '
           'permission to execute files, fetch reference URLs or publish new methods.')
-_PACKAGE_FIELDS = frozenset({'schema', 'skill_id', 'version', 'kind', 'name', 'description',
-    'files', 'files_sha256', 'runtime_requirements', 'sha256'})
+PACKAGE_DRAFT_FIELDS = frozenset({'skill_id', 'version', 'kind', 'files', 'runtime_requirements'})
+PACKAGE_FIELDS = PACKAGE_DRAFT_FIELDS | {'schema', 'name', 'description', 'files_sha256', 'sha256'}
 _ENTRY_FIELDS = frozenset({'skill_id', 'version', 'kind', 'name', 'description',
     'package_sha256', 'method_version_id', 'method_content_sha256', 'publication_sha256',
     'runtime_requirements'})
@@ -192,7 +192,7 @@ def build_skill_package(*, skill_id, version, kind, files, runtime_requirements)
 
 
 def validate_skill_package(package):
-    require(type(package) is dict and set(package) == _PACKAGE_FIELDS
+    require(type(package) is dict and set(package) == PACKAGE_FIELDS
             and package.get('schema') == PACKAGE_SCHEMA)
     expected = build_skill_package(**{key: package[key] for key in (
         'skill_id', 'version', 'kind', 'files', 'runtime_requirements')})

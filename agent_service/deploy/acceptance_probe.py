@@ -761,9 +761,9 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
         except (OSError, ValueError):
             raise ServiceError('candidate_input_reader_integrity_invalid', 422) from None
     from agent_service.animation_method_output_tools import (
-        CHECKED_AUTHOR_ENVIRONMENT_NAME, verified_author_output_check_extension,
+        CHECKED_AUTHOR_ENVIRONMENTS, verified_author_output_check_extension,
     )
-    if environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+    if environment.name in CHECKED_AUTHOR_ENVIRONMENTS:
         try:
             extensions += (verified_author_output_check_extension(),)
         except (OSError, ValueError):

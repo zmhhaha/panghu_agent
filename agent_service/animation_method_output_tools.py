@@ -7,7 +7,10 @@ from .input_tools import read_inputs_environment_revision
 from .pi_cage import _read
 
 
-CHECKED_AUTHOR_ENVIRONMENT_NAME = 'tools-pi-animation-method-checked-output'
+CHECKED_AUTHOR_ENVIRONMENT_NAME = 'tools-pi-animation-method-checked-output-v2'
+CHECKED_AUTHOR_ENVIRONMENTS = frozenset({
+    'tools-pi-animation-method-checked-output', CHECKED_AUTHOR_ENVIRONMENT_NAME,
+})
 CHECKED_AUTHOR_PROFILE = 'video.animation-method-author.v2'
 AUTHOR_OUTPUT_SCHEMA = 'video-animation-method-author-output.v2'
 _EXTENSION = 'animation_method_output_write_extension.mjs'
@@ -17,7 +20,7 @@ AUTHOR_OUTPUT_CHECK_HASHES = {
 
 
 def checked_author_environment_revision(environment):
-    if environment['name'] != CHECKED_AUTHOR_ENVIRONMENT_NAME:
+    if environment['name'] not in CHECKED_AUTHOR_ENVIRONMENTS:
         raise ValueError('animation_method_checked_output_environment_unknown')
     return 'checked-output-' + digest(dict(base=read_inputs_environment_revision(environment),
         checker=AUTHOR_OUTPUT_CHECK_HASHES))

@@ -172,9 +172,9 @@ class DomainExecutionProfile(ExecutionProfile):
     def build_prompt(self, wire):
         self.validate(wire)
         text = self.impl.build_prompt(wire['task'])
-        from .animation_method_output_tools import CHECKED_AUTHOR_ENVIRONMENT_NAME
+        from .animation_method_output_tools import CHECKED_AUTHOR_ENVIRONMENTS
         if (self.policy.execution_binding is not None
-                and self.policy.execution_binding.tool_environment_name == CHECKED_AUTHOR_ENVIRONMENT_NAME):
+                and self.policy.execution_binding.tool_environment_name in CHECKED_AUTHOR_ENVIRONMENTS):
             from .profiles.video_animation_skill_method import checked_author_prompt_appendix
             text += checked_author_prompt_appendix()
         from .learning_source_tools import SOURCE_ENVIRONMENTS

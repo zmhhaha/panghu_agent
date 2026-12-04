@@ -26,7 +26,7 @@ from agent_service.deploy.candidate_model_budget import verify_evaluation_review
 from agent_service.input_tools import (READ_INPUTS_ENVIRONMENT_NAME,
     READ_INPUTS_EXTENSION_SHA256, read_inputs_environment_revision)
 from agent_service.animation_method_output_tools import (AUTHOR_OUTPUT_CHECK_HASHES,
-    CHECKED_AUTHOR_ENVIRONMENT_NAME, checked_author_environment_revision)
+    CHECKED_AUTHOR_ENVIRONMENTS, checked_author_environment_revision)
 from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSION
 from agent_service.profiles import video_animation_method as method
 from agent_service.profiles import implementation
@@ -73,7 +73,7 @@ def _bundle(package, registry, binding, policy):
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     name = 'animation-skill-method' if binding.profile.endswith('.v2') else 'animation-method'
-    checked = environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME
+    checked = environment.name in CHECKED_AUTHOR_ENVIRONMENTS
     environment_revision = checked_author_environment_revision if checked else read_inputs_environment_revision
     require(bundle.name == name and bundle.revision == method.BUNDLE_REVISION
         and set(contract.required_tools) == set(bundle.required_tools) == set(environment.tools)

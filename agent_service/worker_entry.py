@@ -474,9 +474,9 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
             except (OSError, ValueError):
                 raise WorkerConfigError() from None
         from .animation_method_output_tools import (
-            CHECKED_AUTHOR_ENVIRONMENT_NAME, verified_author_output_check_extension,
+            CHECKED_AUTHOR_ENVIRONMENTS, verified_author_output_check_extension,
         )
-        if environment.name == CHECKED_AUTHOR_ENVIRONMENT_NAME:
+        if environment.name in CHECKED_AUTHOR_ENVIRONMENTS:
             try:
                 extensions += (verified_author_output_check_extension(),)
             except (OSError, ValueError):
