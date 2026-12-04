@@ -48,6 +48,16 @@ def uncreated_compiler_job(job, *, job_id, operation_id, revision):
         and pins.get('profile_revision') == revision)
 
 
+def stopped_runtime_failure(job, *, job_id, operation_id, revision):
+    return (job.get('job_id') == job_id and _uuid(job_id)
+        and job.get('business_ref') == 'animation-wikiskill:' + operation_id
+        and job.get('state') == 'failed' and job.get('error_code') == 'runtime_not_ready'
+        and job.get('publication_authorized') is False and job.get('not_started') is False
+        and job.get('usage') is None and job.get('usage_evidence') is None
+        and job.get('artifact_manifest_sha256') is None
+        and stopped_job(job, profile=AnimationWikiSkillGateway.profile, revision=revision))
+
+
 class AnimationWikiSkillGateway(_AnimationGateway):
     profile = 'video.animation-wikiskill-compile.v4'
     input_name, result_name = INPUT_NAME, RESULT_NAME

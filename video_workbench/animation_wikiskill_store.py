@@ -62,8 +62,14 @@ def collection_reserve_seconds(operation):
         return None
     expected = (FULL_PUBLICATION_TIMING if revision == '5' else
         EXTENDED_PUBLICATION_TIMING if revision in {'3', '4'} else PUBLICATION_TIMING)
+    retry = operation.get('stopped_runtime_retry')
+    started_at = operation['created_at']
+    if retry is not None:
+        require(revision == '5' and retry['previous_deadline_at'] == started_at + expected['publication_seconds']
+                and retry['retried_at'] >= started_at, 'animation_wikiskill_publication_timing_invalid', 409)
+        started_at = retry['retried_at']
     require(operation['publication_timing'] == expected
-        and operation['deadline_at'] == operation['created_at'] + expected['publication_seconds'],
+        and operation['deadline_at'] == started_at + expected['publication_seconds'],
         'animation_wikiskill_publication_timing_invalid', 409)
     return expected['collection_reserve_seconds']
 
@@ -377,6 +383,35 @@ class AnimationWikiSkillStore:
                              error=dict(code='animation_wikiskill_worker_not_created'))
             value.update(remote_stop_proven=False, updated_at=self.clock())
             self._save(db, value)
+
+    def retry_stopped_runtime(self, owner, job_id, native_job_id, receipt):
+        from .animation_wikiskill_gateway import stopped_runtime_failure
+
+        with self._transaction() as db:
+            _, value = self._job(db, owner, job_id)
+            prior = value.get('stopped_runtime_retry')
+            if prior is not None:
+                require(prior['job_id'] == native_job_id, 'animation_wikiskill_runtime_retry_already_used', 409)
+                return self._present(value)
+            require(value['state'] == 'failed' and value['release_id'] is None and value.get('input_refs')
+                    and value['job_id'] == native_job_id and value.get('compilation_mode') == 'full'
+                    and value.get('remote_stop_proven') is True and stored_compiler_revision(value) == '5'
+                    and receipt == value['remote_receipt'] and stopped_runtime_failure(receipt, job_id=native_job_id,
+                        operation_id=value['operation_id'], revision='5'), 'animation_wikiskill_runtime_retry_invalid', 409)
+            pointer = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
+            base = value.get('base_release')
+            require((pointer[0] if pointer else None) == (base['id'] if base else None),
+                    'animation_wikiskill_base_changed', 409)
+            require(db.execute("SELECT 1 FROM wikiskill_jobs WHERE owner=? AND state NOT IN ('published','failed')",
+                (owner,)).fetchone() is None, 'animation_wikiskill_publication_in_progress', 409)
+            now = self.clock()
+            value['stopped_runtime_retry'] = dict(job_id=native_job_id, operation_id=value['operation_id'],
+                receipt=deepcopy(receipt), previous_deadline_at=value['deadline_at'], retried_at=now)
+            value.update(state='prepared', operation_id=str(uuid4()), job_id=None, remote_state=None,
+                remote_receipt=None, remote_stop_proven=False, submission_attempted=False, error=None,
+                deadline_at=now + FULL_PUBLICATION_SECONDS, updated_at=now)
+            self._save(db, value)
+            return self._present(value)
 
     def pending(self, *, limit=20):
         require(type(limit) is int and 1 <= limit <= 1000)
