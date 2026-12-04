@@ -7,7 +7,9 @@ from agent_service.contracts import ServiceError
 from test_narrative_learning_service import Engine, learn
 from video_workbench.narrative_learning_service import NarrativeLearningService
 from video_workbench.narrative_production import attach_narrative_skills, skill_markdown
-from video_workbench.narrative_release_content import build_narrative_content, validate_narrative_content
+from video_workbench.narrative_release_content import (
+    build_narrative_content, narrative_production_scope, validate_narrative_content,
+)
 
 
 class DecisionEngine(Engine):
@@ -28,7 +30,9 @@ def test_release_projects_stable_cards_and_preserves_provenance(tmp_path):
         evidence=[dict(evidence_id='visual-1', evidence_time=3.25, frame_sha256='f' * 64,
                        start_seconds=0, end_seconds=5, description='并排画面')],
     )
-    skill = dict(published, _release_source=dict(
+    scope = narrative_production_scope(published, 'automatic_speech_recognition', card['limitation'])
+    card = dict(card, production_scope=scope)
+    skill = dict(published, production_scope=scope, _release_source=dict(
         coverage=dict(transcript_kind='automatic_speech_recognition', human_verified=False),
         cases=[visual_case],
     ))
