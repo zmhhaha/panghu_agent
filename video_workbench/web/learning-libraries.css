@@ -129,11 +129,50 @@
 .learning-page .learning-transcript-form label { margin: 0; }
 .learning-page .learning-transcript-form .button { justify-self: start; }
 
+.sound-learning-page .sound-learning-form-panel { margin-bottom: 22px; }
+.sound-learning-page #sound-learning-form {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(0, auto) auto;
+  align-items: end;
+  gap: 16px;
+}
+.sound-learning-page #sound-learning-form > label { margin: 0; }
+.sound-learning-page .sound-learning-targets { border: 0; min-width: 0; padding: 0; margin: 0; }
+.sound-learning-page .sound-learning-targets legend { padding: 0; }
+.sound-learning-page .sound-learning-targets p { margin: 3px 0 8px; }
+.sound-learning-page .sound-learning-targets > div { display: flex; flex-wrap: wrap; gap: 7px; }
+.sound-learning-page .sound-learning-targets label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 5px 8px;
+  margin: 0;
+  background: #111927;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.sound-learning-page .sound-learning-targets label:has(input:checked) { border-color: var(--accent); }
+.sound-learning-page .sound-learning-targets input {
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+.sound-learning-page .sound-evidence-media { display: block; max-width: 100%; margin-top: 8px; }
+.sound-learning-page video.sound-evidence-media { max-height: 280px; }
+.sound-learning-page #sound-learning-error .button { margin-left: 8px; }
+
 @media (max-width: 760px) {
   .learning-page #learning-add-source { flex: 1; }
   .learning-page .learning-submit-row label { flex: 1; }
   .learning-page .learning-columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .learning-page .learning-detail { min-height: 180px; }
+  .sound-learning-page #sound-learning-form { grid-template-columns: minmax(0, 1fr); }
+  .sound-learning-page #sound-learning-form > button { justify-self: start; }
 }
 @media (max-width: 580px) {
   .topbar:has(.learning-navigation) { display: grid; grid-template-columns: 1fr auto; height: auto; gap: 7px; padding: 10px 14px; }

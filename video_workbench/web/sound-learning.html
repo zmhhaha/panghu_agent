@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="learning-csrf-token" content="$csrf_token">
+  <meta name="learning-available" content="$learning_available">
+  <title>声音学习库 · Video Service</title>
+  <link rel="stylesheet" href="/assets/animation-method-gallery.css">
+  <link rel="stylesheet" href="/assets/learning-libraries.css">
+  <script type="module" src="/assets/sound-learning.mjs"></script>
+</head>
+<body class="learning-page sound-learning-page">
+  <header class="topbar">
+    <a class="brand" href="/dev/sounds/" aria-label="声音学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>声音学习库</strong></span></a>
+    <nav class="workspace-nav" aria-label="工作台"><a href="/">返回视频工作台</a></nav>
+  </header>
+  <main class="workspace" id="sound-learning-app">
+    <div class="page-heading">
+      <div><h1>声音学习库</h1><p class="muted">提交原片播放页，按所选方向分析并回听对应片段。</p></div>
+    </div>
+    <section class="panel sound-learning-form-panel" aria-label="新建声音学习">
+      <form id="sound-learning-form">
+        <label for="sound-source-url">B 站原片链接
+          <input id="sound-source-url" type="url" name="source_url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off">
+        </label>
+        <fieldset class="sound-learning-targets" aria-describedby="sound-target-instructions">
+          <legend>学习方向</legend>
+          <p class="muted small" id="sound-target-instructions">至少选择一项，可多选。</p>
+          <div>
+            <label><input type="checkbox" name="target" value="narration">旁白与语音</label>
+            <label><input type="checkbox" name="target" value="music">配乐</label>
+            <label><input type="checkbox" name="target" value="sound_effects">音效与画面动作</label>
+          </div>
+        </fieldset>
+        <button class="button primary" type="submit" disabled>开始学习</button>
+      </form>
+      <p class="muted small" id="sound-learning-unavailable" hidden>当前可查看学习记录，新任务暂不可提交。</p>
+      <noscript><p class="muted">请启用 JavaScript 后提交任务或查看学习结果。</p></noscript>
+    </section>
+    <p class="message" id="sound-learning-status" role="status" hidden></p>
+    <div class="message error" id="sound-learning-error" role="alert" hidden>
+      <span id="sound-learning-error-text"></span>
+      <button class="button secondary" id="sound-learning-retry" type="button" hidden>重试</button>
+      <a class="button secondary" id="sound-learning-login" href="/oauth2/start" hidden>重新登录</a>
+    </div>
+    <div class="learning-columns">
+      <aside class="panel learning-records" aria-labelledby="sound-learning-list-title">
+        <div class="panel-heading">
+          <h2 id="sound-learning-list-title">学习记录</h2>
+          <button class="button secondary" id="sound-learning-refresh" type="button">刷新</button>
+        </div>
+        <div class="learning-list" id="sound-learning-list"></div>
+      </aside>
+      <section class="panel learning-detail" id="sound-learning-detail" aria-label="声音学习详情" aria-busy="true"></section>
+    </div>
+  </main>
+</body>
+</html>
