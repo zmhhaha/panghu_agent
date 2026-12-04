@@ -276,6 +276,12 @@ def route_private(handler, owner, method, path, body=None):
             receipt = _wikiskill(service).recover_stopped_full(owner, _identifier(pieces[3], encoded=True), body)
             _send_wikiskill(handler, receipt)
             return True
+        if len(pieces) == 5 and pieces[:3] == ['knowledge', 'library', 'jobs'] and pieces[4] == 'retry-stopped-runtime':
+            value = _wikiskill(service).retry_stopped_runtime(owner, _identifier(pieces[3], encoded=True), body)
+            _send_wikiskill(handler, value, 202)
+            if getattr(handler.server, 'wikiskill_pump', None):
+                handler.server.wikiskill_pump.notify()
+            return True
         if len(pieces) == 3 and pieces[2] == 'trash' and pieces[0] in {'commissions', 'effects'}:
             action = service.trash_commission if pieces[0] == 'commissions' else service.trash_effect
             _send_bounded(handler, action(owner, _identifier(pieces[1], encoded=True), body))

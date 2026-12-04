@@ -9,8 +9,9 @@ from agent_service.execution_budget import compilation_data_revision
 
 import time
 
-from agent_service.animation_wikiskill_contract import make_snapshot, build_input, input_files, require
+from agent_service.animation_wikiskill_contract import make_snapshot, build_input, input_files, require, uuid_identity
 from agent_service.contracts import ServiceError
+from .animation_wikiskill_gateway import uncreated_compiler_job
 from .animation_wikiskill_store import (TERMINAL, collection_reserve_seconds,
     stored_compiler_revision, validate_start)
 
@@ -77,6 +78,19 @@ class WikiSkillCoordinator:
         remote = gateway.poll(operation['job_id'])
         result, receipt = recover_candidate(operation, remote, gateway.stopped, body)
         return self.store.publish_stopped_full_recovery(owner, job_id, operation, result, receipt)
+
+    def retry_stopped_runtime(self, owner, job_id, body):
+        require(type(body) is dict and set(body) == {'native_job_id'})
+        native_job_id = uuid_identity(body['native_job_id'])
+        operation = self.store.operation(owner, job_id)
+        if operation.get('stopped_runtime_retry') is not None:
+            return self.store.retry_stopped_runtime(owner, job_id, native_job_id, None)
+        require(operation['state'] == 'failed' and native_job_id == operation.get('job_id'),
+                'animation_wikiskill_runtime_retry_invalid', 409)
+        gateway = self._gateway_for_revision(stored_compiler_revision(operation))
+        gateway.preflight(self.clock() + 7200)
+        receipt = gateway.poll(native_job_id)
+        return self.store.retry_stopped_runtime(owner, job_id, native_job_id, receipt)
 
     def advance(self, owner, job_id):
         token = self.store.acquire(owner, job_id)
@@ -145,6 +159,10 @@ class WikiSkillCoordinator:
                 return self.store.get(owner, job_id)
             if state == 'running':
                 remote = gateway.poll(operation['job_id'])
+                if uncreated_compiler_job(remote, job_id=operation['job_id'], operation_id=operation['operation_id'],
+                                          revision=revision):
+                    self.store.resolve_uncreated(owner, job_id, token, remote)
+                    return self.store.get(owner, job_id)
                 stopped = gateway.stopped(remote)
                 self.store.change(owner, job_id, token, remote_receipt=remote,
                     remote_state=remote['state'], remote_stop_proven=stopped)
