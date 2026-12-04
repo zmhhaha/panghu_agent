@@ -93,6 +93,69 @@ def test_failed_render_preserves_proven_stop_without_media(renderer,monkeypatch)
     assert 'picture_path' not in result and execute.calls==1
 
 
+def test_timed_out_container_creation_can_confirm_absence_without_an_id(renderer, monkeypatch):
+    execute = SyntheticExecution(fail=True)
+
+    def timed_out_creation(root):
+        outcome = execute(root)
+        outcome.update(container_id=None, cleanup=dict(status='confirmed_absent', container_id=None),
+                       error='TimeoutExpired')
+        (root / 'render-outcome.json').write_bytes(canonical_bytes(outcome))
+
+    monkeypatch.setattr(module, 'execute_method_render', timed_out_creation)
+    result = renderer.render('create-timeout', source(), document())
+    assert result['status'] == 'failed' and result['stop_proven'] and not result['technical_passed']
+    assert 'picture_path' not in result and execute.calls == 1
+
+
+def test_verified_png_is_recovered_once_original_container_is_absent(renderer, monkeypatch):
+    execute = SyntheticExecution()
+    inspections = []
+    token = 'f' * 32
+
+    def timed_out_cleanup(root):
+        outcome = execute(root)
+        plan = json.loads((root / 'render-plan.json').read_bytes())
+        start = dict(schema='video.animation-method-render-start.v1', owner_token=token,
+            container_name='animation-method-' + outcome['request_identity'][:12] + '-' + token[:12],
+            started_at='2026-12-03T00:00:00+00:00', plan=plan)
+        (root / 'render-start.json').write_bytes(canonical_bytes(start))
+        outcome.update(status='failed', error='animation_method_render_cleanup_unconfirmed',
+            cleanup=dict(status='unconfirmed', container_id=outcome['container_id']), command_exit_code=0,
+            container_state=dict(status='observed', running=False, exit_code=0, oom_killed=False),
+            **{key: start[key] for key in ('owner_token', 'container_name', 'started_at')})
+        (root / 'render-outcome.json').write_bytes(canonical_bytes(outcome))
+
+    def temporarily_present(identity, deadline):
+        inspections.append(identity)
+        return None if identity == 'c' * 64 else {'running': False}
+
+    def absent(identity, deadline):
+        inspections.append(identity)
+        return None
+
+    monkeypatch.setattr(module, 'execute_method_render', timed_out_cleanup)
+    monkeypatch.setattr(module.docker, '_container', temporarily_present)
+    result = renderer.render('cleanup-timeout', source(), document())
+    assert result == dict(status='unknown', technical_passed=False, stop_proven=False)
+    assert len(inspections) == 2
+    root = renderer._directory('cleanup-timeout')
+    original = {file: (root / file).read_bytes() for file in
+                ('render-outcome.json', 'render-start.json', 'work/render-receipt.json', 'work/output.png')}
+
+    monkeypatch.setattr(module.docker, '_container', absent)
+    result = renderer.recover('cleanup-timeout')
+    assert result['status'] == 'rendered' and result['technical_passed'] and result['stop_proven']
+    assert result['sha256'] == module.digest_bytes(original['work/output.png'])
+    assert len(result['cleanup_evidence_sha256']) == 64 and len(inspections) == 4
+    assert renderer.recover('cleanup-timeout') == result and execute.calls == 1 and len(inspections) == 4
+    assert {file: (root / file).read_bytes() for file in original} == original
+
+    (root / 'work/output.png').write_bytes(original['work/output.png'] + b'changed')
+    with pytest.raises(ServiceError, match='picture_render_output_changed'):
+        renderer.lookup('cleanup-timeout')
+
+
 def test_bound_stage_failure_is_projected_and_sealed(renderer,monkeypatch):
     execute=SyntheticExecution(fail=True)
     diagnostic=dict(schema=module.FAILURE_SCHEMA,code='picture_screenshot_timeout',phase='screenshot')

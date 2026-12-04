@@ -287,6 +287,51 @@ def test_unknown_admission_reconciles_original_operation_after_restart(system):
     assert len(renderer.calls) == 1
 
 
+@pytest.mark.parametrize('stage, cause, expired, stopped', [
+    ('author', 'deadline_before_launch', False, False),
+    ('author', 'worker_not_created', True, False),
+    ('review', 'deadline_before_launch', True, False),
+    ('author', 'worker_not_created', True, True),
+])
+def test_never_started_agent_job_reconciles_original_experiment(system, stage, cause, expired, stopped):
+    service, author, reviewer, renderer = system
+    gateway = author if stage == 'author' else reviewer
+    gateway.active = True
+    gateway.lose_submit = cause == 'worker_not_created'
+    project, _ = start(service)
+    eid = project['latest_experiment_id']
+    for _ in range(10):
+        service.advance('developer', eid)
+        if gateway.submissions:
+            break
+    operation_id, = gateway.submissions
+    job = gateway.jobs[operation_id]
+    attempt = dict(attempt_id=uuid4().hex, fence=1) if cause == 'worker_not_created' else None
+    job.update(state='timed_out', error_code=cause, attempt=attempt,
+               stop_proven=False, not_started=True,
+               stop_proof=dict(stop_proven=False, not_started=True))
+    if expired:
+        run = service.store.read('experiments', 'developer', eid)
+        service.clock = lambda: run['deadline_at'] + 1
+    if stopped:
+        service.stop('developer', project['id'])
+    detail = service.advance('developer', eid)
+    original, = detail['experiments']
+    operation = service.store.read('operations', 'developer', operation_id)
+    expected = 'cancelled' if stopped else 'failed'
+    assert detail['state'] == operation['status'] == expected
+    assert original['stop_proven'] is True and operation['not_started'] is True
+    assert operation['job_id'] == job['job_id']
+    assert gateway.lookups == ([operation_id] if gateway.lose_submit else [])
+    assert len(renderer.calls) == (1 if stage == 'review' else 0)
+    if stage == 'review':
+        assert detail['candidates'][0]['picture_sha256']
+    if not stopped:
+        assert original['error'] == dict(code='picture_learning_agent_timed_out', cause=cause)
+    retry = service.next_experiment('developer', project['id'], dict(request_id=uuid4().hex, mode='retry'))
+    assert retry['latest_experiment_id'] != eid and gateway.submissions == [operation_id]
+
+
 def test_unknown_render_recovery_never_renders_twice(system):
     service, _, _, renderer = system
     renderer.lose_result = True
@@ -297,6 +342,38 @@ def test_unknown_render_recovery_never_renders_twice(system):
     detail = service.get('developer', project['id'])
     assert len(renderer.calls) == 1 and renderer.recovered
     assert detail['experiments'][0]['stage'] == 'review'
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+def test_stopped_run_retains_verified_picture_without_starting_sampling(system, stopped, monkeypatch):
+    service, _, reviewer, renderer = system
+    renderer.lose_result = True
+    project, _ = start(service)
+    eid = project['latest_experiment_id']
+    for _ in range(3):
+        service.advance('developer', eid)
+    operation_id, = renderer.calls
+    result = renderer.results[operation_id]
+    if stopped:
+        service.stop('developer', project['id'])
+    else:
+        run = service.store.read('experiments', 'developer', eid)
+        service.clock = lambda: run['deadline_at'] + 1
+
+    def unexpected_sampling(*args, **kwargs):
+        pytest.fail('A finishing experiment must not prepare new sampling work')
+
+    monkeypatch.setattr(service, '_sample_still', unexpected_sampling)
+    detail = service.advance('developer', eid)
+    assert detail['state'] == ('cancelled' if stopped else 'completed')
+    assert detail['experiments'][0]['stop_proven'] is True
+    candidate, = detail['candidates']
+    assert candidate['status'] == 'rendered' and candidate['review'] is None
+    assert candidate['picture_sha256'] == result['sha256']
+    path, mime = service.artifact('developer', project['id'], candidate['artifacts']['picture']['id'])
+    assert mime == 'image/png' and path.read_bytes() == service.store.read_blob(result['sha256'])
+    assert renderer.calls == [operation_id] and renderer.recovered == [operation_id]
+    assert reviewer.submissions == []
 
 
 def test_stop_intent_is_checked_at_paid_admission_and_persists(system):
