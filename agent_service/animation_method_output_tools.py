@@ -7,10 +7,11 @@ from .input_tools import read_inputs_environment_revision
 from .pi_cage import _read
 
 
-CHECKED_AUTHOR_ENVIRONMENT_NAME = 'tools-pi-animation-method-checked-output-v3'
+CHECKED_AUTHOR_ENVIRONMENT_NAME = 'tools-pi-animation-method-checked-output-v4'
 CHECKED_AUTHOR_ENVIRONMENTS = frozenset({
     'tools-pi-animation-method-checked-output',
-    'tools-pi-animation-method-checked-output-v2', CHECKED_AUTHOR_ENVIRONMENT_NAME,
+    'tools-pi-animation-method-checked-output-v2',
+    'tools-pi-animation-method-checked-output-v3', CHECKED_AUTHOR_ENVIRONMENT_NAME,
 })
 CHECKED_AUTHOR_PROFILE = 'video.animation-method-author.v2'
 AUTHOR_OUTPUT_SCHEMA = 'video-animation-method-author-output.v2'

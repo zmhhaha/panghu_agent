@@ -62,13 +62,29 @@ def test_checked_author_prompt_preserves_historical_author_instructions():
     assert ToolEnvironment.model_validate(prior).tools == ('read_inputs', 'write')
 
 
-@pytest.fixture
-def staged_author_draft(tmp_path):
-    value = context(tmp_path, 'plan')
+def stage_author_draft(tmp_path, mode):
+    value = context(tmp_path, mode)
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
     (inputs / INPUT_NAME).write_bytes(canonical_bytes(value))
     return output(value), tmp_path / 'output.json'
+
+
+@pytest.fixture
+def staged_author_draft(tmp_path):
+    return stage_author_draft(tmp_path, 'plan')
+
+
+@pytest.fixture
+def staged_creation_draft(tmp_path):
+    result, path = stage_author_draft(tmp_path, 'create')
+    value = json.loads((tmp_path / 'inputs' / INPUT_NAME).read_bytes())
+    size_fields = ('width', 'height', 'fps', 'duration_seconds')
+    result['source'].update({key: value['constraints'][key] for key in size_fields})
+    result['source'].update(entry='scene.html', strategy='Stage the intervention first.',
+                            sound_strategy='Silent demonstration.')
+    result['source']['files'].update({'scene.js': 'const frame = 0;\n', 'scene.css': 'svg { display: block; }\n'})
+    return result, path, value
 
 
 @pytest.mark.parametrize('files_as_list', [False, True], ids=['mixed-package', 'missing-runtime-and-files-list'])
@@ -172,6 +188,38 @@ def test_author_draft_rejects_conflicting_explicit_and_alias_engines(staged_auth
 
     assert check_author_draft(path.parent) == {'valid': False, 'errors': [
         {'path': 'methods[0].runtime_requirements.engines', 'code': 'conflicts_with_engine'}]}
+
+
+def test_creation_draft_normalizes_matching_source_metadata_and_preserves_scene(staged_creation_draft):
+    result, path, value = staged_creation_draft
+    source = result['source']
+    raw = canonical_bytes(result)
+    path.write_bytes(raw)
+
+    assert check_author_draft(path.parent) == {'valid': True, 'errors': []}
+    normalized = validate_result(result, digest(value), value, author_draft=True)
+    rendered_source = normalized['source']
+    assert set(rendered_source) == {'engine', 'strategy', 'files'}
+    assert rendered_source['engine'] == source['engine']
+    assert rendered_source['files'] == source['files']
+    assert rendered_source['strategy']['description'] == source['strategy']
+    assert source['sound_strategy'] in rendered_source['strategy']['tradeoffs']
+    assert normalized['sound_events'] == result['sound_events'] == []
+    assert validate_result(normalized, digest(value), value) == normalized
+    assert canonical_bytes(result) == raw == path.read_bytes()
+
+
+def test_creation_draft_reports_conflicting_frozen_width_and_entry(staged_creation_draft):
+    result, path, value = staged_creation_draft
+    result['source'].update(width=value['constraints']['width'] + 1, entry='index.html')
+    raw = canonical_bytes(result)
+    path.write_bytes(raw)
+
+    report = check_author_draft(path.parent)
+    assert report['valid'] is False
+    assert {(error['path'], error['code']) for error in report['errors']} == {
+        ('source.width', 'conflicts_with_input'), ('source.entry', 'expected_scene_html')}
+    assert path.read_bytes() == raw
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node is required for Pi hook integration')

@@ -112,8 +112,12 @@ def validate_experiment_input(document):
     return deepcopy(document)
 
 
+SOURCE_FIELDS = frozenset({'engine', 'strategy', 'files'})
+SOURCE_STRATEGY_FIELDS = frozenset({'description', 'tradeoffs'})
+
+
 def _validate_source_output(document, input_document=None):
-    _fields(document, {'engine', 'strategy', 'files'})
+    _fields(document, SOURCE_FIELDS)
     _require(type(document['engine']) is str and document['engine'] in ENGINES)
     if input_document is not None:
         if 'allowed_engines' in input_document['constraints']:
@@ -122,7 +126,7 @@ def _validate_source_output(document, input_document=None):
         if document['engine'] == 'three':
             _require('three.module.min.js' in input_document['assets'],
                      'animation_experiment_asset_missing')
-    _fields(document['strategy'], {'description', 'tradeoffs'})
+    _fields(document['strategy'], SOURCE_STRATEGY_FIELDS)
     _text(document['strategy']['description'], 3000)
     _text(document['strategy']['tradeoffs'], 3000, empty=True)
     files = document['files']

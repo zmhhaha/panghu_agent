@@ -12,7 +12,7 @@ import re
 from . import video_animation_method as legacy
 from .base import ProfileLimits
 from .video import _read, decode_video_json
-from .video_animation_experiment import _require, _text, _digest
+from .video_animation_experiment import FILE_NAMES, SOURCE_FIELDS, SOURCE_STRATEGY_FIELDS, _require, _text, _digest
 from .video_animation_review import _image_header, MAX_IMAGE_BYTES
 from ..animation_skills_contract import (
     ENGINES, KINDS, PACKAGE_DRAFT_FIELDS, PACKAGE_FIELDS, PACKAGE_SCHEMA,
@@ -69,6 +69,9 @@ def checked_author_prompt_appendix():
         'Use research_record_ids=[] when no frozen research record is cited. The separate skill_package.files["SKILL.md"] '
         'contains the reusable instructions. Copy the shape, using the project\'s own description and reference data.\n'
         + json.dumps(example, indent=2, ensure_ascii=False) + '\n'
+        'For create mode, source has only engine, strategy, and files. '
+        'Use strategy={"description":"your approach","tradeoffs":""} and files={"scene.html":"your HTML", ...}. '
+        'Read dimensions and frame rate from constraints. Put synthetic sound cues in the result sound_events array.\n'
         'The write tool validates output.json. If it returns field paths and errors, keep the existing content, '
         'correct the reported fields, and write the corrected output.json within the same execution budget. '
         'Finish once write reports a valid draft. The host performs its own final validation after execution stops.\n')
@@ -137,8 +140,58 @@ def _normalize_author_proposal(proposal):
         proposal['runtime_requirements']['engine'] = engines[0]
 
 
-def _validate_proposal_fields(proposals, *, author_draft, allowed_engines):
+def _source_draft_errors(source, constraints):
+    if type(source) is not dict:
+        return [dict(path='source', code='expected_object')]
     errors = []
+    for field in ('width', 'height', 'fps', 'duration_seconds'):
+        if field in source:
+            value = source.pop(field)
+            if type(value) not in (int, float) or value != constraints[field]:
+                errors.append(dict(path=f'source.{field}', code='conflicts_with_input'))
+    if 'entry' in source and source.pop('entry') != 'scene.html':
+        errors.append(dict(path='source.entry', code='expected_scene_html'))
+    strategy = source.get('strategy')
+    if type(strategy) is str:
+        strategy = source['strategy'] = dict(description=strategy, tradeoffs='')
+    if 'sound_strategy' in source:
+        sound = source.pop('sound_strategy')
+        if type(sound) is not str:
+            errors.append(dict(path='source.sound_strategy', code='expected_text'))
+        elif (type(strategy) is dict and type(strategy.get('tradeoffs')) is str and sound.strip()):
+            strategy['tradeoffs'] = '\n'.join(text for text in (strategy['tradeoffs'], sound) if text)
+    errors.extend(dict(path=f'source.{field}', code='missing') for field in sorted(SOURCE_FIELDS - source.keys()))
+    extra = source.keys() - SOURCE_FIELDS
+    for field in sorted(extra)[:12]:
+        path = f'source.{field}' if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', field) else 'source'
+        errors.append(dict(path=path, code='unexpected'))
+    if 'engine' in source and source['engine'] not in constraints['allowed_engines']:
+        errors.append(dict(path='source.engine', code='engine_not_admitted'))
+    if 'strategy' in source:
+        if type(strategy) is not dict:
+            errors.append(dict(path='source.strategy', code='expected_object'))
+        elif strategy.keys() != SOURCE_STRATEGY_FIELDS:
+            errors.append(dict(path='source.strategy', code='expected_description_and_tradeoffs'))
+        else:
+            for field, value in strategy.items():
+                if type(value) is not str or len(value) > 3000 or (field == 'description' and not value.strip()):
+                    errors.append(dict(path=f'source.strategy.{field}', code='expected_text'))
+    if 'files' in source:
+        files = source['files']
+        if type(files) is not dict:
+            errors.append(dict(path='source.files', code='expected_object'))
+        else:
+            if 'scene.html' not in files:
+                errors.append(dict(path='source.files["scene.html"]', code='missing'))
+            if files.keys() - FILE_NAMES:
+                errors.append(dict(path='source.files', code='unexpected_filename'))
+            for field in sorted(files.keys() & FILE_NAMES):
+                if type(files[field]) is not str or not files[field].strip():
+                    errors.append(dict(path=f'source.files["{field}"]', code='expected_nonempty_text'))
+    return errors
+
+
+def _validate_proposal_fields(proposals, *, author_draft, allowed_engines, errors):
     for index, proposal in enumerate(proposals):
         path = f'methods[{index}]'
         if type(proposal) is not dict:
@@ -243,8 +296,10 @@ def validate_result(document, input_sha256, input_document=None, *, author_draft
         proposals = document['methods']
         for proposal in proposals:
             _normalize_author_proposal(proposal)
+    source_errors = (_source_draft_errors(document['source'], context['constraints'])
+                     if author_draft and context['mode'] == 'create' else [])
     _validate_proposal_fields(proposals, author_draft=author_draft,
-                              allowed_engines=context['constraints']['allowed_engines'])
+                              allowed_engines=context['constraints']['allowed_engines'], errors=source_errors)
     parents = {row.get('version_id'): row for row in context['methods'] if row.get('version_id')}
     research_ids = {row['id'] for row in context['research_records']}
     identities = set()
