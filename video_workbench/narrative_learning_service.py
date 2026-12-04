@@ -260,6 +260,11 @@ class NarrativeLearningService:
                     ON narrative_validations(owner, domain, created_at);
                 CREATE INDEX IF NOT EXISTS narrative_skill_catalogue
                     ON narrative_skills(owner, domain, created_at);
+                CREATE TABLE IF NOT EXISTS narrative_wikiskill_releases (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
+                    sequence INTEGER NOT NULL, document TEXT NOT NULL,
+                    UNIQUE(owner, domain, sequence)
+                );
             ''')
         self._migrate_skill_table()
         with self._db(write=True) as db:
@@ -903,9 +908,12 @@ class NarrativeLearningService:
         self._scope(owner, domain)
         with self._db() as db:
             db.execute('BEGIN')
-            superseded = '0'
-            if domain == 'storyboard':
-                superseded = """
+            return self._skill_rows_in(db, owner, domain)
+
+    def _skill_rows_in(self, db, owner, domain):
+        superseded = '0'
+        if domain == 'storyboard':
+            superseded = """
                     validation_id IS NULL AND EXISTS (
                         SELECT 1 FROM narrative_sources old JOIN narrative_sources newer
                           ON newer.owner=old.owner AND newer.domain=old.domain AND newer.state='completed'
@@ -915,10 +923,10 @@ class NarrativeLearningService:
                         WHERE old.id=json_extract(narrative_skills.document,'$.source_id')
                     )
                 """
-            rows = db.execute(f'SELECT id,document,({superseded}) AS superseded FROM narrative_skills '
-                              'WHERE owner=? AND domain=? ORDER BY created_at DESC', (owner, domain)).fetchall()
-            return [(json.loads(row['document']), self._last_skill_review(db, row['id']), row['superseded'])
-                    for row in rows]
+        rows = db.execute(f'SELECT id,document,({superseded}) AS superseded FROM narrative_skills '
+                          'WHERE owner=? AND domain=? ORDER BY created_at DESC, id', (owner, domain)).fetchall()
+        return [(json.loads(row['document']), self._last_skill_review(db, row['id']), row['superseded'])
+                for row in rows]
 
     def list_skills(self, owner, domain):
         entries = [self._skill_public(doc, review, superseded=superseded)
@@ -978,18 +986,116 @@ class NarrativeLearningService:
                 relations.setdefault(identity, dict(target_id=identity, field=field, excerpt=skill[field]))
         return relations
 
-    def _matching_skills(self, owner, domain, query, *, primary_goal=None, target=None):
+    @staticmethod
+    def _release_from(db, owner, domain, release_id=None):
+        if release_id is not None:
+            row = db.execute('SELECT document FROM narrative_wikiskill_releases WHERE owner=? AND domain=? AND id=?',
+                             (owner, domain, release_id)).fetchone()
+            _require(row is not None, 'narrative_wikiskill_release_not_found', 404)
+        else:
+            row = db.execute('SELECT document FROM narrative_wikiskill_releases WHERE owner=? AND domain=? '
+                             'ORDER BY sequence DESC LIMIT 1', (owner, domain)).fetchone()
+        return json.loads(row['document']) if row else None
+
+    @staticmethod
+    def _release_public(release, *, metadata=False):
+        if release is None:
+            return None
+        return {key: value for key, value in release.items()
+                if key != 'frozen_skills' and (not metadata or key not in {'content', 'targets', 'excluded'})}
+
+    def get_wikiskill_release(self, owner, domain, release_id=None):
+        self._scope(owner, domain)
+        with self._db() as db:
+            return self._release_public(self._release_from(db, owner, domain, release_id))
+
+    def list_wikiskill_releases(self, owner, domain):
+        self._scope(owner, domain)
+        with self._db() as db:
+            rows = db.execute('SELECT document FROM narrative_wikiskill_releases WHERE owner=? AND domain=? '
+                              'ORDER BY sequence DESC', (owner, domain))
+            return [self._release_public(json.loads(row['document']), metadata=True) for row in rows]
+
+    def narrative_snapshots(self, owner, domains):
+        for domain in domains:
+            self._scope(owner, domain)
+        with self._db() as db:
+            db.execute('BEGIN')
+            return {domain: self._frozen_skill_rows_in(db, owner, domain, None) for domain in domains}
+
+    def publish_wikiskill(self, owner, domain, request_id):
+        from .narrative_release_content import build_narrative_content
+
+        self._scope(owner, domain)
+        operation = 'wikiskill-full-release'
+        input_doc = {'mode': 'full', 'design': 'production-goals-v1'}
+        with self._db(write=True) as db:
+            old = self._request(db, owner, domain, operation, request_id, input_doc)
+            if old:
+                return self._release_public(self._release_from(db, owner, domain, old), metadata=True)
+            previous = self._release_from(db, owner, domain)
+            eligible, excluded, frozen = [], [], []
+            for skill, review, superseded in self._skill_rows_in(db, owner, domain):
+                if superseded or (review and review['status'] == 'paused'):
+                    excluded.append(dict(id=skill['id'], version=skill['sha256'],
+                                         reason='superseded' if superseded else 'paused'))
+                    continue
+                source = self._row(db, 'sources', owner, domain, skill['source_id'])
+                study = json.loads(source['study'])
+                linked = db.execute('SELECT document FROM narrative_skill_cases WHERE skill_id=? ORDER BY id',
+                                    (skill['id'],))
+                context = dict(coverage=study.get('coverage', {}), shots=study.get('shots', []),
+                               cases=[json.loads(item['document']) for item in linked])
+                eligible.append((dict(skill, _release_source=context), review))
+                frozen.append([skill, review])
+            _require(bool(frozen), 'narrative_wikiskill_no_eligible_skills', 409)
+            cards = [self._skill_target_card(domain, skill, self._skill_target_relations(domain, skill))
+                     for skill, _ in frozen]
+            content = build_narrative_content(domain, eligible, cards)
+            release_id = uuid4().hex
+            sequence = previous['sequence'] + 1 if previous else 1
+            release = dict(schema='video.narrative-wikiskill-release.v1', id=release_id, domain=domain,
+                           sequence=sequence, created_at=self.clock(), previous_id=previous['id'] if previous else None,
+                           design=input_doc['design'], mode='full', technique_count=len(frozen),
+                           case_count=len(content['cases']), goal_count=len(content['objectives']),
+                           targets=target_catalogue(domain), content=content, excluded=excluded,
+                           sources_sha256=digest(frozen), frozen_skills=frozen)
+            release['sha256'] = digest(self._release_public(release))
+            db.execute('INSERT INTO narrative_wikiskill_releases VALUES (?,?,?,?,?)',
+                       (release_id, owner, domain, sequence, _pack(release)))
+            self._bind(db, owner, domain, operation, request_id, input_doc, release_id)
+            return self._release_public(release, metadata=True)
+
+    def _frozen_skill_rows(self, owner, domain, release_id):
+        with self._db() as db:
+            db.execute('BEGIN')
+            return self._frozen_skill_rows_in(db, owner, domain, release_id)
+
+    def _frozen_skill_rows_in(self, db, owner, domain, release_id):
+        release = self._release_from(db, owner, domain, release_id)
+        live = self._skill_rows_in(db, owner, domain)
+        if not release:
+            return None, live
+        # A post-publication evidence pause remains effective for new plans.
+        blocked = {skill['id'] for skill, review, _ in live if review and review['status'] == 'paused'}
+        rows = [(skill, review, False) for skill, review in release['frozen_skills'] if skill['id'] not in blocked]
+        return release, rows
+
+    def _matching_skills(self, owner, domain, query, *, primary_goal=None, target=None, snapshot=None):
         terms, query_key = _search_terms(query), _topic_key(query)
         intent = query if primary_goal is None else primary_goal
         intent_terms, intent_key = _search_terms(intent), _topic_key(intent)
-        requested = set(target_ids(domain, intent))
+        release, rows = snapshot if snapshot is not None else self._frozen_skill_rows(owner, domain, None)
+        requested = set(target_ids(domain, intent, catalogue=release['targets'] if release else None))
         if target is not None:
             requested.intersection_update({target})
         ranked = []
-        for skill, review, superseded in self._skill_rows(owner, domain):
+        frozen_relations = {item['id']: {relation['target_id']: relation for relation in item['target_relations']}
+                            for item in release['content']['techniques']} if release else {}
+        for skill, review, superseded in rows:
             if superseded or (review and review['status'] == 'paused'):
                 continue
-            relations = self._skill_target_relations(domain, skill)
+            relations = frozen_relations[skill['id']] if release else self._skill_target_relations(domain, skill)
             if target is not None and target not in relations:
                 continue
             shared_targets = requested.intersection(relations)
@@ -1011,14 +1117,15 @@ class NarrativeLearningService:
         ranked.sort(key=lambda entry: entry[0], reverse=True)
         return ranked
 
-    def search_skills(self, owner, domain, goal, *, limit=5, primary_goal=None, target=None):
+    def search_skills(self, owner, domain, goal, *, limit=5, primary_goal=None, target=None, snapshot=None):
         """Read published techniques scoped to the formal production owner and goal."""
+        self._scope(owner, domain)
         goal = _text(goal, 4000)
         if primary_goal is not None:
             primary_goal = _text(primary_goal, 4000, empty=True)
         _require(type(limit) is int and 1 <= limit <= 20, 'narrative_learning_search_limit')
         result = []
-        matches = self._matching_skills(owner, domain, goal, primary_goal=primary_goal, target=target)
+        matches = self._matching_skills(owner, domain, goal, primary_goal=primary_goal, target=target, snapshot=snapshot)
         for _, skill, review, _ in matches[:limit]:
             if review:
                 skill = dict(skill, evidence_recheck=review, previous_sha256=skill['sha256'])
@@ -1027,56 +1134,69 @@ class NarrativeLearningService:
             result.append(skill)
         return result
 
-    def skill_targets(self, owner, domain, *, q='', target=None):
-        """Expose a read-only decision index over the published skill versions."""
+    @staticmethod
+    def _skill_target_card(domain, skill, relations):
+        page = '/dev/scripts/' if domain == 'script' else '/dev/storyboards/'
+        evidence = skill['evidence']
+        coverage = {
+            'visual_sample': ('原片画面抽样', '画面抽样支持所见表达顺序。旁白和精确切点待验证。'),
+            'storyboard_visual_sample': ('原片画面抽样', '画面抽样支持所见顺序和构图。连续节奏和精确切点待验证。'),
+        }.get(skill.get('evidence_kind'))
+        if coverage is None:
+            coverage = (
+                ('原片转写区段', '结论覆盖所引转写。跨题材效果和观众理解待验证。') if domain == 'script' else
+                ('原片镜头区段', '结论覆盖所引镜头。未观察的剪辑段落和音画关系待验证。')
+            )
+        evidence_kind, evidence_limit = coverage
+        positions = []
+        for item in evidence[:3]:
+            if 'evidence_time' in item:
+                positions.append(f"{item['evidence_time']:g} 秒")
+            else:
+                positions.append(f"{item['start_seconds']:g}–{item['end_seconds']:g} 秒")
+        evidence_summary = f"{evidence_kind}共 {len(evidence)} 条，包括{'、'.join(positions)}。"
+        limitations = [skill.get('limitations'), evidence_limit]
+        validation_id = skill.get('validation_id')
+        approved = validation_id and (skill.get('approval') or {}).get('decision') == 'approve'
+        if approved:
+            evidence_summary += '另有已获人工审核批准的换题对照记录。'
+        else:
+            limitations.append('换题验证待完成。')
+        match = {key: skill[key] for key in ('id', 'title', 'goal', 'technique', 'applicability',
+                                             'source_url', 'source_title')}
+        match.update(
+            version=skill['sha256'], status='active',
+            publication_mode=skill.get('publication_mode', 'reviewed'),
+            publication_label='自动收录' if skill.get('publication_mode') == 'automatic' else '人工复核发布',
+            target_ids=list(relations), target_relations=list(relations.values()),
+            limitation=' '.join(part for part in limitations if part),
+            evidence_summary=evidence_summary, href=f"{page}?view=skills&id={skill['id']}",
+            validation_id=validation_id,
+        )
+        if approved:
+            match['validation_href'] = f"{page}?view=validations&id={validation_id}"
+        return match
+
+    def skill_targets(self, owner, domain, *, q='', target=None, release_id=None):
         self._scope(owner, domain)
         q = _text(q, 4000, empty=True)
-        catalogue = target_catalogue(domain)
+        snapshot = self._frozen_skill_rows(owner, domain, release_id)
+        release, _ = snapshot
+        catalogue = release['targets'] if release else target_catalogue(domain)
         _require(target is None or any(row['id'] == target for row in catalogue),
                  'narrative_learning_target_invalid')
-        page = '/dev/scripts/' if domain == 'script' else '/dev/storyboards/'
-        matches = []
-        for _, skill, _, relations in self._matching_skills(owner, domain, q, target=target):
-            evidence = skill['evidence']
-            coverage = {
-                'visual_sample': ('原片画面抽样', '画面抽样支持所见表达顺序。旁白和精确切点待验证。'),
-                'storyboard_visual_sample': ('原片画面抽样', '画面抽样支持所见顺序和构图。连续节奏和精确切点待验证。'),
-            }.get(skill.get('evidence_kind'))
-            if coverage is None:
-                coverage = (
-                    ('原片转写区段', '结论覆盖所引转写。跨题材效果和观众理解待验证。') if domain == 'script' else
-                    ('原片镜头区段', '结论覆盖所引镜头。未观察的剪辑段落和音画关系待验证。')
-                )
-            evidence_kind, evidence_limit = coverage
-            positions = []
-            for item in evidence[:3]:
-                if 'evidence_time' in item:
-                    positions.append(f"{item['evidence_time']:g} 秒")
-                else:
-                    positions.append(f"{item['start_seconds']:g}–{item['end_seconds']:g} 秒")
-            evidence_summary = f"{evidence_kind}共 {len(evidence)} 条，包括{'、'.join(positions)}。"
-            limitations = [skill.get('limitations'), evidence_limit]
-            validation_id = skill.get('validation_id')
-            approved = validation_id and (skill.get('approval') or {}).get('decision') == 'approve'
-            if approved:
-                evidence_summary += '另有已获人工审核批准的换题对照记录。'
-            else:
-                limitations.append('换题验证待完成。')
-            match = {key: skill[key] for key in ('id', 'title', 'goal', 'technique', 'applicability',
-                                                 'source_url', 'source_title')}
-            match.update(
-                version=skill['sha256'], status='active',
-                publication_mode=skill.get('publication_mode', 'reviewed'),
-                publication_label='自动收录' if skill.get('publication_mode') == 'automatic' else '人工复核发布',
-                target_ids=list(relations), target_relations=list(relations.values()),
-                limitation=' '.join(part for part in limitations if part),
-                evidence_summary=evidence_summary, href=f"{page}?view=skills&id={skill['id']}",
-                validation_id=validation_id,
-            )
-            if approved:
-                match['validation_href'] = f"{page}?view=validations&id={validation_id}"
-            matches.append(match)
-        return dict(targets=catalogue, matches=matches)
+        ranked = self._matching_skills(owner, domain, q, target=target, snapshot=snapshot)
+        if release:
+            cards = {row['id']: row for row in release['content']['techniques']}
+            matches = [{key: value for key, value in cards[skill['id']].items() if key != 'files'}
+                       for _, skill, _, _ in ranked]
+        else:
+            matches = [self._skill_target_card(domain, skill, relations) for _, skill, _, relations in ranked]
+        result = dict(targets=catalogue, matches=matches)
+        if release:
+            result['release'] = self._release_public(release, metadata=True)
+            result['entrypoint'] = release['content']['entrypoint']
+        return result
 
     def published_markdown(self, owner, domain, skill_id):
         from .narrative_production import skill_markdown

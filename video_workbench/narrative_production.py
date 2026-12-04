@@ -57,15 +57,17 @@ def _decision_texts(document):
             yield f'现有第 {number} 镜的视觉说明', text[:4000]
 
 
-def _recommendations(library, owner, domains, document, intent, context):
+def _recommendations(library, owner, domains, document, intent, context, snapshots):
     decisions = {}
     for location, text in _decision_texts(document):
         for domain in domains:
-            for target in target_ids(domain, text):
+            release, _ = snapshots[domain]
+            for target in target_ids(domain, text, catalogue=release['targets'] if release else None):
                 decisions.setdefault((location, target), {})[domain] = text
     if not decisions:
         for domain in domains:
-            for skill in library.search_skills(owner, domain, context, limit=3, primary_goal=intent):
+            for skill in library.search_skills(owner, domain, context, limit=3, primary_goal=intent,
+                                               snapshot=snapshots[domain]):
                 yield None, skill
         return
 
@@ -73,7 +75,8 @@ def _recommendations(library, owner, domains, document, intent, context):
     for decision, phrases in decisions.items():
         _, target = decision
         by_domain = [
-            library.search_skills(owner, domain, text, limit=3, primary_goal=text, target=target)
+            library.search_skills(owner, domain, text, limit=3, primary_goal=text, target=target,
+                                  snapshot=snapshots[domain])
             for domain, text in phrases.items()
         ]
         groups.append([
@@ -101,8 +104,12 @@ def attach_narrative_skills(document, library, owner, domains, *, input_mode='st
     style_length = len(project['style']) if style_mode else 0
     selected = {}
     per_decision = Counter()
-    labels = {entry['id']: entry['label'] for domain in domains for entry in target_catalogue(domain)}
-    for decision, skill in _recommendations(library, owner, domains, document, instruction, goal):
+    snapshots = library.narrative_snapshots(owner, domains)
+    labels = {}
+    for domain, (release, _) in snapshots.items():
+        for entry in release['targets'] if release else target_catalogue(domain):
+            labels[entry['id']] = entry['label']
+    for decision, skill in _recommendations(library, owner, domains, document, instruction, goal, snapshots):
         previous = selected.get(skill['id'])
         if decision is not None and per_decision[decision] >= MAX_PER_DECISION:
             continue
@@ -111,6 +118,9 @@ def attach_narrative_skills(document, library, owner, domains, *, input_mode='st
 
         if previous is None:
             markdown = skill_markdown(skill, include_source_url=not style_mode)
+            release, _ = snapshots[skill['library']]
+            if release:
+                markdown += f"\n## 本次冻结的 WikiSkill 发布版\n\n{release['id']}\n"
         else:
             if decision is None or previous['sha256'] != skill['sha256']:
                 continue

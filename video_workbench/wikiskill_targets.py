@@ -72,16 +72,21 @@ def target_catalogue(domain):
             if domain in domains]
 
 
+def _keys(rows):
+    return tuple((row['id'], tuple(map(_key, (row['id'], row['label'], *row['aliases']))))
+                 for row in rows)
+
+
 @lru_cache(maxsize=3)
 def _target_keys(domain):
-    return tuple((row['id'], tuple(map(_key, (row['id'], row['label'], *row['aliases']))))
-                 for row in target_catalogue(domain))
+    return _keys(target_catalogue(domain))
 
 
-def target_ids(domain, text):
+def target_ids(domain, text, *, catalogue=None):
     """Return only the targets explicitly supported by a phrase or alias."""
     if not isinstance(text, str):
         return ()
     query = _key(text)
-    return tuple(identifier for identifier, aliases in _target_keys(domain)
+    keys = _target_keys(domain) if catalogue is None else _keys(catalogue)
+    return tuple(identifier for identifier, aliases in keys
                  if any(alias in query for alias in aliases))

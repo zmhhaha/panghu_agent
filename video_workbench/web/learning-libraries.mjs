@@ -242,6 +242,8 @@ function mount(doc) {
 
   const targets = mountTargetBrowser(get('learning-target-browser'), {
     read: filters => request(root + '/skills/targets?' + targetQuery(filters)),
+    frozenTechniqueUrl: (releaseId, skillId) => root + '/wikiskill/releases/'
+      + encodeURIComponent(releaseId) + '/techniques/' + encodeURIComponent(skillId) + '/SKILL.md',
     canOpenEvidence: match => /^[a-f0-9]{32}$/.test(match.id),
     openEvidence: async match => {
       await choose('skills', match.id);

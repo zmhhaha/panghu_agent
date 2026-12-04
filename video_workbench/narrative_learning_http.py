@@ -44,6 +44,11 @@ class SearchSkills(LibraryRequest):
     limit: int = Field(default=5, ge=1, le=20, strict=True)
 
 
+class PublishWikiSkill(LibraryRequest):
+    request_id: str = Field(min_length=1, max_length=96)
+    mode: Literal['full'] = 'full'
+
+
 class CorrectTranscript(LibraryRequest):
     request_id: str = Field(min_length=1, max_length=96)
     expected_revision: int = Field(ge=1, strict=True)
@@ -128,8 +133,33 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
     @router.get('/skills/targets')
     def skill_targets(library: str, q: str = Query(default='', max_length=4000),
                       target: str | None = Query(default=None, min_length=1, max_length=96),
+                      release_id: str | None = Query(default=None, pattern=r'^[0-9a-f]{32}$'),
                       owner=Depends(identity)):
-        return service().skill_targets(owner, library, q=q, target=target)
+        return service().skill_targets(owner, library, q=q, target=target, release_id=release_id)
+
+    @router.get('/wikiskill/releases')
+    def list_wikiskill_releases(library: str, owner=Depends(identity)):
+        return dict(releases=service().list_wikiskill_releases(owner, library))
+
+    @router.post('/wikiskill/releases', status_code=201)
+    def publish_wikiskill(library: str, body: PublishWikiSkill, owner=Depends(mutation)):
+        return service().publish_wikiskill(owner, library, body.request_id)
+
+    @router.get('/wikiskill/releases/active')
+    def active_wikiskill(library: str, owner=Depends(identity)):
+        return dict(release=service().get_wikiskill_release(owner, library))
+
+    @router.get('/wikiskill/releases/{release_id}')
+    def read_wikiskill(library: str, release_id: str, owner=Depends(identity)):
+        return service().get_wikiskill_release(owner, library, release_id)
+
+    @router.get('/wikiskill/releases/{release_id}/techniques/{skill_id}/SKILL.md')
+    def read_wikiskill_technique(library: str, release_id: str, skill_id: str, owner=Depends(identity)):
+        release = service().get_wikiskill_release(owner, library, release_id)
+        technique = next((row for row in release['content']['techniques'] if row['id'] == skill_id), None)
+        if technique is None:
+            raise ServiceError('narrative_learning_record_not_found', 404)
+        return PlainTextResponse(technique['files']['SKILL.md'], media_type='text/markdown')
 
     @router.post('/skills/{skill_id}/cases')
     def link_skill_case(library: str, skill_id: str, body: LinkSkillCase, owner=Depends(mutation)):

@@ -25,7 +25,8 @@ export function comparisonFields(matches) {
   return COMPARISON_FIELDS.filter(([, key]) => matches.some(match => typeof match[key] === 'string' && match[key].trim()));
 }
 
-export function mountTargetBrowser(container, {read, openEvidence, canOpenEvidence = () => true, engines = false}) {
+export function mountTargetBrowser(container, {read, openEvidence, canOpenEvidence = () => true, engines = false,
+  frozenTechniqueUrl = null}) {
   const document = container.ownerDocument;
   const element = (tag, label, className) => {
     const node = document.createElement(tag);
@@ -68,14 +69,16 @@ export function mountTargetBrowser(container, {read, openEvidence, canOpenEviden
   status.setAttribute('role', 'status');
   const deck = element('div', null, 'wikiskill-target-results');
   const comparison = element('section', null, 'wikiskill-target-comparison');
+  const releaseInfo = element('section', null, 'wikiskill-target-release');
   container.replaceChildren(element('h2', '表达目标'),
     element('p', '按想表达的关系或效果检索。选两条做法对照，打开依据核对，再到制作方案登记实际采用。', 'muted small'),
-    form, status, comparison, deck);
+    releaseInfo, form, status, comparison, deck);
 
   let scope = null;
   let revision = 0;
   let matches = [];
   let visibleCount = RESULT_BATCH_SIZE;
+  let activeRelease = null;
   const chosen = new Set();
 
   function evidence(match) {
@@ -128,6 +131,11 @@ export function mountTargetBrowser(container, {read, openEvidence, canOpenEviden
       pick.disabled = !chosen.has(match.id) && chosen.size === 2;
       actions.append(pick);
       if (canOpenEvidence(match, scope)) actions.append(evidence(match));
+      if (frozenTechniqueUrl && activeRelease) {
+        const link = element('a', '查看发布稿', 'button secondary');
+        link.href = frozenTechniqueUrl(activeRelease.id, match.id);
+        actions.append(link);
+      }
       card.append(actions);
       return card;
     }));
@@ -170,6 +178,21 @@ export function mountTargetBrowser(container, {read, openEvidence, canOpenEviden
       target.replaceChildren(option('全部目标', ''), ...groups, ...ungrouped.map(item => option(item.label, item.id)));
       target.value = result.targets.some(item => item.id === filters.target) ? filters.target : '';
       matches = result.matches;
+      activeRelease = result.release ?? null;
+      releaseInfo.replaceChildren();
+      if (activeRelease && Number.isInteger(activeRelease.sequence)) {
+        releaseInfo.append(element('p', `发布版 ${activeRelease.sequence} · ${activeRelease.technique_count} 条技法`,
+          'muted small'));
+        const guide = result.entrypoint;
+        if (guide) {
+          const details = element('details');
+          details.append(element('summary', '使用说明'));
+          for (const key of ['when_to_use', 'search', 'choose', 'validate', 'record']) {
+            if (guide[key]) details.append(element('p', guide[key]));
+          }
+          releaseInfo.append(details);
+        }
+      }
       status.textContent = matches.length ? `找到 ${matches.length} 条匹配` : '当前条件下没有匹配的技法。';
       render();
     } catch (error) {
