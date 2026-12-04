@@ -41,6 +41,9 @@ def test_targets_preserve_release_evidence_and_exact_attachment_identity():
     assert row['package_sha256'] == package['sha256']
     assert row['engine'] == 'canvas' and row['version'] == 1
     assert row['evidence_summary'] == '抽帧显示两条路线' and row['limitation'] == '连续运动还有待验证'
+    scope = row['production_scope']
+    assert scope['verified_scope'] == 'sampled_output' and scope['evidence_kind'] == 'sampled_frames_only'
+    assert 'canvas' in scope['applicability'] and '异题材迁移需另验' in scope['limitations']
     assert row['path'] == 'references/cases-01.md'
     assert row['id'] in package['files'][row['path']]
     assert animation_target_index(value, q='斐波那契')['matches'] == []
@@ -94,6 +97,35 @@ def test_frozen_objective_index_and_planner_do_not_use_changed_live_classificati
     corrupt = rebuild_root(value, {**root_files, targets.OBJECTIVE_INDEX: json.dumps(index)})
     with pytest.raises(ServiceError, match='objective_index_invalid'):
         animation_target_index(corrupt)
+
+
+def test_publication_scope_is_bound_to_sample_evidence_and_reads_legacy_gaps():
+    value, package = example_release()
+    candidate = targets.freeze_animation_objectives(value, include_production_scope=True)
+    files = candidate['packages'][0]['files']
+    index = json.loads(files[targets.OBJECTIVE_INDEX])
+    assert index['schema'] == 'video.animation-wikiskill-objectives.v2'
+    assert index['production_scope']['case']['verified_scope'] == 'sampled_output'
+    assert '## 选用边界' in files[targets.GROUP_GUIDE]
+    assert candidate['packages'][1] == package
+    scoped = rebuild_root(candidate, files)
+    assert [row['production_scope'] for row in animation_target_index(scoped)['matches']] == [
+        row['production_scope'] for row in animation_target_index(value)['matches']]
+
+    index['production_scope']['case']['verified_scope'] = 'approved_transfer'
+    corrupt = rebuild_root(scoped, {**files, targets.OBJECTIVE_INDEX: json.dumps(index)})
+    with pytest.raises(ServiceError, match='objective_index_invalid'):
+        animation_target_index(corrupt)
+
+    case_page = 'references/cases-01.md'
+    legacy_case = {**package['files'], case_page: package['files'][case_page].replace('- Output sample', '- Sample')}
+    rebuilt = build_skill_package(skill_id=package['skill_id'], version=package['version'], kind=package['kind'],
+                                  runtime_requirements=package['runtime_requirements'], files=legacy_case)
+    historical = rebuild_root(dict(value, packages=[value['packages'][0], rebuilt]), value['packages'][0]['files'])
+    assert {row['production_scope']['verified_scope'] for row in animation_target_index(historical)['matches']
+            if row['kind'] == 'case'} == {'not_documented'}
+    with pytest.raises(ServiceError, match='objective_index_invalid'):
+        targets.freeze_animation_objectives(historical, include_production_scope=True)
 
 
 @pytest.mark.parametrize('use_wikiskill', [True, False])

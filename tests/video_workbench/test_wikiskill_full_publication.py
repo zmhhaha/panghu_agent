@@ -1,5 +1,6 @@
 """Explicit full rebuilds use actual archives and the existing full-result gates."""
 from copy import deepcopy
+import json
 from uuid import uuid4
 
 import pytest
@@ -137,7 +138,9 @@ def test_full_result_passes_existing_checker_and_replaces_library_without_patch_
     assert release['sequence'] == old['sequence'] + 1
     assert [row['skill_id'] for row in release['packages']] == ['full-rebuilt-foundation']
     published_files = release['packages'][0]['files']
-    assert 'references/animation-objectives.json' in published_files
+    index = json.loads(published_files['references/animation-objectives.json'])
+    assert index['schema'] == 'video.animation-wikiskill-objectives.v2'
+    assert index['production_scope']['technique']['verified_scope'] == 'not_documented'
     assert '[动画组入口与目标索引](references/animation-group-guide.md)' in published_files['SKILL.md']
     assert canonical_bytes(store.get_release('publisher', old['id'])) == old_bytes
 
