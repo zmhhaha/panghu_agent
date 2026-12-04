@@ -1,7 +1,7 @@
 """Compile immutable narrative release content from published technique records."""
 from copy import deepcopy
 
-from agent_service.contracts import digest
+from agent_service.contracts import ServiceError, digest
 
 from .narrative_production import skill_markdown
 from .wikiskill_targets import _key, target_catalogue
@@ -143,3 +143,54 @@ def build_narrative_content(domain, skills, cards):
 
     return dict(entrypoint=entrypoint, objectives=list(objectives.values()),
                 techniques=techniques, cases=list(cases.values()), comparison=comparison)
+
+
+
+def validate_narrative_content(domain, content, frozen_skills):
+    """Require every frozen technique to retain its original evidence and objective paths."""
+    def require(condition):
+        if not condition:
+            raise ServiceError('narrative_wikiskill_release_content_invalid', 500)
+
+    expected = {skill['id']: skill for skill, _ in frozen_skills}
+    techniques = {row['id']: row for row in content['techniques']}
+    cases = {row['id']: row for row in content['cases']}
+    objectives = {row['id']: row for row in content['objectives']}
+    require(len(techniques) == len(content['techniques']) == len(frozen_skills) and techniques.keys() == expected.keys())
+    require(len(cases) == len(content['cases']) and len(objectives) == len(content['objectives']))
+    require(content['entrypoint'] == _ENTRYPOINTS[domain])
+    expected_edges = set()
+    expected_case_techniques = {identity: set() for identity in cases}
+    expected_case_targets = {identity: set() for identity in cases}
+    for identity, technique in techniques.items():
+        frozen = expected[identity]
+        case_id = technique['primary_case_id']
+        case = cases.get(case_id)
+        require(case is not None and case_id in technique['case_ids'])
+        require(frozen['library'] == domain and technique['version'] == frozen['sha256'])
+        require(technique['files']['SKILL.md'] == skill_markdown(frozen))
+        require(all(case.get(key) == frozen.get(key) for key in (
+            'source_id', 'source_title', 'source_url', 'candidate_id', 'evidence', 'source_study_sha256',
+        )))
+        require(bool(case['evidence']) and bool(technique['target_ids']))
+        require(set(technique['case_ids']) <= cases.keys())
+        for linked in technique['case_ids']:
+            expected_case_techniques[linked].add(identity)
+        relations = technique['target_relations']
+        require({row['target_id'] for row in relations} == set(technique['target_ids']) <= objectives.keys())
+        for relation in relations:
+            target_id = relation['target_id']
+            require(relation['technique_id'] == identity and relation['case_ids'] == [case_id])
+            require(relation['excerpt'] == frozen.get(relation['field']))
+            require(relation in objectives[target_id]['links'])
+            expected_edges.add((target_id, identity, case_id))
+            expected_case_targets[case_id].add(target_id)
+    for identity, case in cases.items():
+        require(set(case['technique_ids']) == expected_case_techniques[identity])
+        require(set(case['target_ids']) == expected_case_targets[identity])
+    objective_edges = {(target_id, link['technique_id'], case_id)
+                       for target_id, objective in objectives.items()
+                       for link in objective['links'] for case_id in link['case_ids']}
+    comparison_edges = {(row['target_id'], row['technique_id'], row['case_id']) for row in content['comparison']}
+    require(objective_edges == expected_edges == comparison_edges)
+    require(len(comparison_edges) == len(content['comparison']))

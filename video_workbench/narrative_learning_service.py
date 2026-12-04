@@ -1024,7 +1024,7 @@ class NarrativeLearningService:
             return {domain: self._frozen_skill_rows_in(db, owner, domain, None) for domain in domains}
 
     def publish_wikiskill(self, owner, domain, request_id):
-        from .narrative_release_content import build_narrative_content
+        from .narrative_release_content import build_narrative_content, validate_narrative_content
 
         self._scope(owner, domain)
         operation = 'wikiskill-full-release'
@@ -1052,6 +1052,7 @@ class NarrativeLearningService:
             cards = [self._skill_target_card(domain, skill, self._skill_target_relations(domain, skill))
                      for skill, _ in frozen]
             content = build_narrative_content(domain, eligible, cards)
+            validate_narrative_content(domain, content, frozen)
             release_id = uuid4().hex
             sequence = previous['sequence'] + 1 if previous else 1
             release = dict(schema='video.narrative-wikiskill-release.v1', id=release_id, domain=domain,

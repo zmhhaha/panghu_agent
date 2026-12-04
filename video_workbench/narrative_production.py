@@ -2,15 +2,16 @@
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
-from itertools import zip_longest
+from itertools import accumulate, zip_longest
 
 from agent_service.contracts import canonical_bytes
 from agent_service.narrative_skill_contract import FIELDS
 from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from agent_service.profiles.video_references import strip_reference_urls
 
-from .wikiskill_targets import target_catalogue, target_ids
+from .wikiskill_targets import _key, target_catalogue, target_ids
 
 
 MAX_NARRATIVE_RECOMMENDATIONS = 6
@@ -45,16 +46,42 @@ def skill_markdown(skill, *, include_source_url=True):
     return markdown if include_source_url else strip_reference_urls(markdown)
 
 
-def _decision_texts(document):
+def _explicit_clauses(document):
     brief = document.get('brief', {})
     for label, text in [('简报', brief.get('goal')), ('制作指令', document.get('instruction'))]:
         if text:
-            clauses = filter(None, (part.strip() for part in _CLAUSE_BOUNDARY.split(text[:4000])))
-            for number, clause in enumerate(clauses, 1):
-                yield f'{label}第 {number} 句', clause
+            clauses = [part.strip() for part in _CLAUSE_BOUNDARY.split(text[:4000]) if part.strip()]
+            yield label, clauses
+
+
+def _decision_texts(document):
+    for label, clauses in _explicit_clauses(document):
+        for number, clause in enumerate(clauses, 1):
+            yield f'{label}第 {number} 句', clause
     for number, scene in enumerate(document.get('scenes', ()), 1):
         if text := scene.get('visual_description'):
             yield f'现有第 {number} 镜的视觉说明', text[:4000]
+
+
+def _cross_clause_goals(document, catalogue):
+    for label, clauses in _explicit_clauses(document):
+        if len(clauses) < 2:
+            continue
+        parts = [_key(clause) for clause in clauses]
+        ends = list(accumulate(map(len, parts)))
+        text = ''.join(parts)
+        for goal in catalogue:
+            if goal['kind'] != 'original_goal':
+                continue
+            for alias in sorted({_key(value) for value in goal['aliases']} - {''}):
+                start = text.find(alias)
+                while start >= 0:
+                    first = bisect_right(ends, start)
+                    last = bisect_right(ends, start + len(alias) - 1)
+                    if first < last:
+                        location = f'{label}第 {first + 1}–{last + 1} 句'
+                        yield location, goal['id'], '，'.join(clauses[first:last + 1])
+                    start = text.find(alias, start + 1)
 
 
 def _recommendations(library, owner, domains, document, intent, context, snapshots):
@@ -63,6 +90,11 @@ def _recommendations(library, owner, domains, document, intent, context, snapsho
         for domain in domains:
             release, _ = snapshots[domain]
             for target in target_ids(domain, text, catalogue=release['targets'] if release else None):
+                decisions.setdefault((location, target), {})[domain] = text
+    for domain in domains:
+        release, _ = snapshots[domain]
+        if release:
+            for location, target, text in _cross_clause_goals(document, release['targets']):
                 decisions.setdefault((location, target), {})[domain] = text
     if not decisions:
         for domain in domains:
