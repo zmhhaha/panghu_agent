@@ -109,6 +109,7 @@ def test_conflicting_bundle_identity_is_rejected_without_rewriting_history(monke
 
 def test_checked_output_upgrades_only_the_author_and_keeps_its_model(monkeypatch):
     current = previous_catalog(monkeypatch)
+    current['callers'][-1]['profiles'].append('video.animation-wikiskill-compile.v4')
     before = deepcopy(current)
     author, reviewer = SKILL_PROFILES
     old_author = next(row for row in current['routes'] if row['profile'] == author)
@@ -121,6 +122,7 @@ def test_checked_output_upgrades_only_the_author_and_keeps_its_model(monkeypatch
     assert set(hosts) == {author}
     assert len(merged['kubernetes_workers']) == len(current['kubernetes_workers']) + 1
     assert len(receipt['replaced_routes']) == 1 and receipt['replaced_routes'][0]['before'] == old_author
+    assert merged['callers'] == current['callers']
     assert next(row for row in merged['routes'] if row['profile'] == reviewer) == old_reviewer
     binding = hosts[author]['execution_catalog']['execution_bindings'][0]
     environment = hosts[author]['execution_catalog']['tool_environments'][0]

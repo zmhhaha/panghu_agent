@@ -294,7 +294,8 @@ def prepare_animation_method_catalog_upgrade(current, *, worker_image, resource_
         and type(selected_caller['profiles']) is list
         and all(type(profile) is str for profile in selected_caller['profiles'])
         and len(selected_caller['profiles']) == len(set(selected_caller['profiles']))
-        and set(selected_caller['profiles']) in (set(SKILL_PROFILES), set(SKILL_PROFILES + PROFILES))
+        and (set(SKILL_PROFILES) <= set(selected_caller['profiles']) if checked_author else
+             set(selected_caller['profiles']) in (set(SKILL_PROFILES), set(SKILL_PROFILES + PROFILES)))
         and sum(row == selected_caller for row in current['callers']) == 1,
             'animation_method_upgrade_existing_caller_required')
 
