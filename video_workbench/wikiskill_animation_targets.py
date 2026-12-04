@@ -20,9 +20,23 @@ _CASE_FIELDS = {
     'Sampled review': 'evidence_summary',
     'Observed limitation': 'limitation',
 }
+_CASE_REVIEW = re.compile(r'^- Review SHA-256 `[a-f0-9]{64}`$', re.MULTILINE)
+_CASE_OUTPUT_SAMPLE = re.compile(r'^- Output sample(?: · [^\n]+)? · SHA-256 `[a-f0-9]{64}`$', re.MULTILINE)
 OBJECTIVE_INDEX = 'references/animation-objectives.json'
 GROUP_GUIDE = 'references/animation-group-guide.md'
 _INDEX_SCHEMA = 'video.animation-wikiskill-objectives.v1'
+_SCOPE_INDEX_SCHEMA = 'video.animation-wikiskill-objectives.v2'
+_PRODUCTION_SCOPE = {
+    'case': dict(applicability='具体适用条件待补。按已记录的视觉目标和实现引擎评估后试用。',
+                 limitations='验证仅覆盖已评审的输出抽帧。连续运动、声音、跨引擎和异题材迁移需另验。',
+                 evidence_kind='sampled_frames_only', verified_scope='sampled_output'),
+    'technique': dict(applicability='按技法正文的条件和当前镜头的对象、尺度、节奏及引擎选择。',
+                      limitations='本索引记录已发布技法及其来源。具体失效条件和制作验证见正文或关联案例。',
+                      evidence_kind='published_skill', verified_scope='not_documented'),
+}
+_UNVERIFIED_CASE_SCOPE = dict(applicability='具体适用条件待补。先查原始案例及其评审凭证。',
+                              limitations='当前条目缺少可核对的评审或输出抽帧凭证。',
+                              evidence_kind='undocumented', verified_scope='not_documented')
 _ROOT_LINK = '\n\n## 按表达目标选用动画技法\n\n[动画组入口与目标索引](references/animation-group-guide.md)\n'
 _REVIEWED_RELATIONS = {
     '3502b61fbfb641ae905608eea3c4f870': ('common-origin-branching', 'staggered-arrival'),
@@ -56,14 +70,16 @@ def _source_rows(release):
                 if 'video-work:' + case['id'] not in source_index[skill_id]:
                     continue
                 stop = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+                body = text[heading.end():stop]
                 fields = {field: '' for field in _CASE_FIELDS.values()}
-                for line in text[heading.end():stop].splitlines():
+                for line in body.splitlines():
                     key, marker, value = line.removeprefix('- ').partition(' · ')
                     if marker and key in _CASE_FIELDS:
                         fields[_CASE_FIELDS[key]] = value
                 engine = case['engine'] if case['engine'] in ENGINES else None
                 yield dict(identity, id=case['id'], kind='case', title=case['title'], path=path,
                            engine=engine, engines=[engine] if engine else [], applicability='',
+                           sampled_output_evidence=bool(_CASE_REVIEW.search(body) and _CASE_OUTPUT_SAMPLE.search(body)),
                            **fields)
 
 
@@ -76,7 +92,24 @@ def _relations(row):
     return list(dict.fromkeys((*target_ids('animation', words), *_REVIEWED_RELATIONS.get(row['id'], ()))))
 
 
-def _group_guide(targets, entries, examples_by_target):
+def _scoped_rows(sources, scope_templates):
+    for source in sources:
+        row = dict(source)
+        sampled_output = row.pop('sampled_output_evidence', False)
+        template = (_UNVERIFIED_CASE_SCOPE if row['kind'] == 'case' and not sampled_output
+                    else scope_templates[row['kind']])
+        scope = dict(template)
+        if sampled_output:
+            if row['goal']:
+                scope['applicability'] += ' 目标为「' + row['goal'] + '」。'
+            if row['engine']:
+                scope['applicability'] += ' 已评审实现使用 ' + row['engine'] + '。'
+            if row['limitation'] and row['limitation'] != 'See the original review scope.':
+                scope['limitations'] += ' 评审原有限制可见案例附件。'
+        yield dict(row, production_scope=scope)
+
+
+def _group_guide(targets, entries, examples_by_target, *, include_production_scope=False):
     lines = [
         '# 动画组入口', '',
         '设计画面时先说清观众要理解的关系，或镜头要呈现的质感、空间和节奏。',
@@ -112,10 +145,16 @@ def _group_guide(targets, entries, examples_by_target):
         '原片观察、原题复现抽帧、异题材迁移和正式制作对照各自注明范围。',
         '连续运动、声音或跨引擎表现需要对应证据，未验证的范围记为证据不足。',
     ])
+    if include_production_scope:
+        lines.extend(['', '## 选用边界', '',
+            '先找当前镜头仍难讲清的关系，或需要改善的画面表现。既有做法已经满足目标时，可以略过候选。',
+            '按案例原来的对象、尺度、节奏、引擎和可核对证据判断是否直接采用。条件不同而核心机制相通时，先改编再做短预览。',
+            '每个案例的评审与输出抽帧凭证限定了已验证范围。技法正文可以辅助试用，正式验证记录须有对应案例证据。',
+        ])
     return '\n'.join(lines) + '\n'
 
 
-def freeze_animation_objectives(result):
+def freeze_animation_objectives(result, *, include_production_scope=False):
     """Add canonical target associations to the same release as their evidence."""
     entries = []
     examples_by_target = defaultdict(lambda: {'technique': [], 'case': []})
@@ -131,10 +170,13 @@ def freeze_animation_objectives(result):
                             else 'published_skill_evidence_as_recorded'))
     entries.sort(key=_location)
     index = dict(schema=_INDEX_SCHEMA, targets=targets, entries=entries)
+    if include_production_scope:
+        index.update(schema=_SCOPE_INDEX_SCHEMA, production_scope=_PRODUCTION_SCOPE)
     root = _root_package(result)
     files = dict(root['files'])
     files[OBJECTIVE_INDEX] = canonical_bytes(index).decode('utf-8')
-    files[GROUP_GUIDE] = _group_guide(targets, entries, examples_by_target)
+    files[GROUP_GUIDE] = _group_guide(targets, entries, examples_by_target,
+                                     include_production_scope=include_production_scope)
     files['SKILL.md'] = files['SKILL.md'].replace(_ROOT_LINK, '') + _ROOT_LINK
     package = build_skill_package(skill_id=root['skill_id'], version=root['version'], kind=root['kind'],
                                   runtime_requirements=root['runtime_requirements'], files=files)
@@ -148,13 +190,20 @@ def _index_rows(release, sources):
     error = 'animation_wikiskill_objective_index_invalid'
     require((OBJECTIVE_INDEX in files) == (GROUP_GUIDE in files), error)
     if OBJECTIVE_INDEX not in files:
-        return target_catalogue('animation'), [dict(row, target_ids=_relations(row)) for row in sources]
+        return target_catalogue('animation'), [dict(row, target_ids=_relations(row))
+            for row in _scoped_rows(sources, _PRODUCTION_SCOPE)]
     try:
         index = json.loads(files[OBJECTIVE_INDEX])
     except ValueError:
         raise ServiceError(error, 422) from None
-    require(type(index) is dict and index.get('schema') == _INDEX_SCHEMA
+    require(type(index) is dict and index.get('schema') in {_INDEX_SCHEMA, _SCOPE_INDEX_SCHEMA}
             and type(index.get('targets')) is list and type(index.get('entries')) is list, error)
+    scope_templates = _PRODUCTION_SCOPE
+    if index['schema'] == _SCOPE_INDEX_SCHEMA:
+        scope_templates = index.get('production_scope')
+        require(set(index) == {'schema', 'targets', 'entries', 'production_scope'}
+                and scope_templates == _PRODUCTION_SCOPE
+                and all(row['kind'] != 'case' or row['sampled_output_evidence'] for row in sources), error)
     targets = index['targets']
     require(all(type(row) is dict and set(row) == {'id', 'label', 'kind', 'aliases'}
                 and type(row['id']) is str and type(row['label']) is str
@@ -177,7 +226,7 @@ def _index_rows(release, sources):
         relations[location] = row['target_ids']
         evidence[location] = scope
     return targets, [dict(row, target_ids=relations.get(_location(row), []),
-        evidence_scope=evidence.get(_location(row))) for row in sources]
+        evidence_scope=evidence.get(_location(row))) for row in _scoped_rows(sources, scope_templates)]
 
 
 def _catalogue(release):

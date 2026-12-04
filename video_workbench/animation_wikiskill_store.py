@@ -224,6 +224,7 @@ class AnimationWikiSkillStore:
                 deadline_at=now + timing['publication_seconds'],
                 publication_timing=deepcopy(timing), compiler_revision=revision,
                 freeze_objectives=True,
+                freeze_production_scope=True,
                 base_release=deepcopy(base), incremental_plan=deepcopy(plan),
                 compilation_mode=compilation_mode, compilation_fallback=deepcopy(compilation_fallback),
                 requested_publication_mode=request.get('mode', 'incremental'),
@@ -384,7 +385,8 @@ class AnimationWikiSkillStore:
                     input_document=full_input, compilation_revision='4')
                 result = attach_cases(result, source)
                 if operation.get('freeze_objectives') is True:
-                    result = freeze_animation_objectives(result)
+                    result = freeze_animation_objectives(result,
+                        include_production_scope=operation.get('freeze_production_scope') is True)
                 result = validate_result(result, digest(full_input), full_input,
                     compilation_revision='4', require_admitted_video_evidence=True)
                 merge_receipt = dict(schema='video.animation-wikiskill-merge-receipt.v1',
@@ -431,7 +433,8 @@ class AnimationWikiSkillStore:
                 if has_cases:
                     result = attach_cases(result, source)
         if operation.get('freeze_objectives') is True:
-            result = freeze_animation_objectives(result)
+            result = freeze_animation_objectives(result,
+                include_production_scope=operation.get('freeze_production_scope') is True)
         if has_cases or operation.get('freeze_objectives') is True:
             result = validate_result(result, checksum, document, compilation_revision=revision,
                 require_admitted_video_evidence=True)
