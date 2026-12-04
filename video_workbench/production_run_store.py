@@ -1815,6 +1815,8 @@ class ProductionRunStore:
                 modules=material['prefix'],source_configuration_sha256=material['source_configuration']['sha256'],
                 target_configuration_sha256=material['target_configuration']['sha256'],
                 new_scene_modules=len(run['items'])-material['index'],whole_film_renders=1)
+            if child := material['failed_child']:
+                result.update(previous_operation_id=child['id'], previous_operation_sha256=digest(child))
             return result
 
     def retry_export(self, owner, run_id, request, idem):
