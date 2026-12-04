@@ -6,11 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from agent_service import animation_method_output_tools as tools
-from agent_service.contracts import canonical_bytes
+from agent_service.animation_skills_contract import PACKAGE_DRAFT_FIELDS, build_skill_package
+from agent_service.contracts import canonical_bytes, digest
 from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
 from agent_service.profiles.video_animation_skill_method import (BUNDLE_REVISION, INPUT_NAME,
-    check_author_draft, checked_author_prompt_appendix)
+    check_author_draft, checked_author_prompt_appendix, validate_result)
 from agent_service.registry import ToolEnvironment
 from test_animation_skill_method_profile import context, output
 
@@ -105,6 +106,72 @@ def test_author_draft_also_accepts_the_complete_canonical_package(staged_author_
     path.write_bytes(raw)
     assert check_author_draft(path.parent) == {'valid': True, 'errors': []}
     assert path.read_bytes() == raw
+
+
+def test_author_draft_normalizes_guidance_lines_without_altering_their_text(staged_author_draft):
+    result, path = staged_author_draft
+    lines = ['Keep the leading edge fixed. ', '  Mark the first change on the same scale.']
+    result['methods'][0]['guidance'] = lines
+    raw = canonical_bytes(result)
+    path.write_bytes(raw)
+    value = json.loads((path.parent / 'inputs' / INPUT_NAME).read_bytes())
+
+    assert check_author_draft(path.parent) == {'valid': True, 'errors': []}
+    normalized = validate_result(result, digest(value), value, author_draft=True)
+    assert normalized['methods'][0]['guidance'] == '\n'.join(lines)
+    assert result['methods'][0]['guidance'] == lines
+    assert path.read_bytes() == raw
+
+
+def test_author_draft_normalizes_single_method_engine_alias_when_package_agrees(staged_author_draft):
+    result, path = staged_author_draft
+    method = result['methods'][0]
+    method['runtime_requirements'] = {'engines': ['html-svg']}
+    raw = canonical_bytes(result)
+    path.write_bytes(raw)
+    value = json.loads((path.parent / 'inputs' / INPUT_NAME).read_bytes())
+
+    assert check_author_draft(path.parent) == {'valid': True, 'errors': []}
+    normalized = validate_result(result, digest(value), value, author_draft=True)['methods'][0]
+    assert normalized['runtime_requirements'] == {'engine': 'html-svg'}
+    assert normalized['skill_package'] == method['skill_package']
+    assert method['runtime_requirements'] == {'engines': ['html-svg']}
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(('method_engines', 'package_engines'), [
+    (['html-svg', 'canvas'], ['html-svg', 'canvas']),
+    (['canvas'], ['html-svg']),
+], ids=['ambiguous-alias', 'disagreement-with-package'])
+def test_author_draft_rejects_engine_aliases_without_a_unique_shared_engine(staged_author_draft,
+        method_engines, package_engines):
+    result, path = staged_author_draft
+    input_path = path.parent / 'inputs' / INPUT_NAME
+    value = json.loads(input_path.read_bytes())
+    value['constraints']['allowed_engines'] = ['html-svg', 'canvas']
+    input_path.write_bytes(canonical_bytes(value))
+    result['input_sha256'] = digest(value)
+    method = result['methods'][0]
+    draft = {key: method['skill_package'][key] for key in PACKAGE_DRAFT_FIELDS}
+    draft['runtime_requirements'] = {'engines': package_engines}
+    method['skill_package'] = build_skill_package(**draft)
+    method['runtime_requirements'] = {'engines': method_engines}
+    raw = canonical_bytes(result)
+    path.write_bytes(raw)
+
+    report = check_author_draft(path.parent)
+    assert report['valid'] is False
+    assert {'path': 'methods[0].runtime_requirements.engine', 'code': 'missing'} in report['errors']
+    assert path.read_bytes() == raw
+
+
+def test_author_draft_rejects_conflicting_explicit_and_alias_engines(staged_author_draft):
+    result, path = staged_author_draft
+    result['methods'][0]['runtime_requirements'] = {'engine': 'html-svg', 'engines': ['canvas']}
+    path.write_bytes(canonical_bytes(result))
+
+    assert check_author_draft(path.parent) == {'valid': False, 'errors': [
+        {'path': 'methods[0].runtime_requirements.engines', 'code': 'conflicts_with_engine'}]}
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node is required for Pi hook integration')

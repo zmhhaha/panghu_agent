@@ -64,6 +64,8 @@ def checked_author_prompt_appendix():
         'The machine-readable problem, guidance, limitations and research_record_ids belong on the method object. '
         'Write limitations as a JSON array of strings. Use exactly the five keys inside the skill_package example. '
         'Set kind to expression for a reusable presentation technique, and leave package schema and hashes to the host. '
+        'Use a single engine string at methods[0].runtime_requirements.engine and an engines array with that '
+        'same engine in the Skill package. For a correction, preserve fields accepted in the preceding write. '
         'Use research_record_ids=[] when no frozen research record is cited. The separate skill_package.files["SKILL.md"] '
         'contains the reusable instructions. Copy the shape, using the project\'s own description and reference data.\n'
         + json.dumps(example, indent=2, ensure_ascii=False) + '\n'
@@ -72,7 +74,7 @@ def checked_author_prompt_appendix():
         'Finish once write reports a valid draft. The host performs its own final validation after execution stops.\n')
 
 
-def _package_shape_errors(package, path):
+def _package_shape_errors(package, path, allowed_engines):
     if type(package) is not dict:
         return [dict(path=path, code='expected_object')]
     canonical = {'files_sha256', 'sha256'} <= package.keys()
@@ -110,10 +112,32 @@ def _package_shape_errors(package, path):
                     any(type(engine) is not str or engine not in ENGINES for engine in engines) or
                     len(set(engines)) != len(engines)):
                 errors.append(dict(path=f'{runtime_path}.engines', code='expected_unique_engine_array'))
+            elif any(engine not in allowed_engines for engine in engines):
+                errors.append(dict(path=f'{runtime_path}.engines', code='engine_not_admitted'))
     return errors
 
 
-def _validate_proposal_fields(proposals, *, author_draft):
+def _normalize_author_proposal(proposal):
+    if type(proposal) is not dict:
+        return
+    guidance = proposal.get('guidance')
+    if (type(guidance) is list and guidance and
+            all(type(line) is str and line.strip() for line in guidance)):
+        proposal['guidance'] = '\n'.join(guidance)
+    runtime = proposal.get('runtime_requirements')
+    if type(runtime) is not dict or 'engine' in runtime:
+        return
+    engines = runtime.get('engines')
+    if type(engines) is not list or len(engines) != 1 or type(engines[0]) is not str:
+        return
+    package = proposal.get('skill_package')
+    package_runtime = package.get('runtime_requirements') if type(package) is dict else None
+    if type(package_runtime) is dict and package_runtime.get('engines') == engines:
+        proposal['runtime_requirements'] = {key: value for key, value in runtime.items() if key != 'engines'}
+        proposal['runtime_requirements']['engine'] = engines[0]
+
+
+def _validate_proposal_fields(proposals, *, author_draft, allowed_engines):
     errors = []
     for index, proposal in enumerate(proposals):
         path = f'methods[{index}]'
@@ -131,13 +155,26 @@ def _validate_proposal_fields(proposals, *, author_draft):
         if 'schema' in proposal and proposal['schema'] != METHOD_SCHEMA:
             errors.append(dict(path=f'{path}.schema', code='wrong_schema'))
         if author_draft:
+            for field in ('title', 'problem', 'guidance', 'applicability'):
+                if field in proposal and (type(proposal[field]) is not str or not proposal[field].strip()):
+                    errors.append(dict(path=f'{path}.{field}', code='expected_nonempty_text'))
             for field in ('limitations', 'criteria', 'research_record_ids'):
                 if field in proposal and type(proposal[field]) is not list:
                     errors.append(dict(path=f'{path}.{field}', code='expected_array'))
-            if 'runtime_requirements' in proposal and type(proposal['runtime_requirements']) is not dict:
-                errors.append(dict(path=f'{path}.runtime_requirements', code='expected_object'))
+            if 'runtime_requirements' in proposal:
+                runtime = proposal['runtime_requirements']
+                runtime_path = f'{path}.runtime_requirements'
+                if type(runtime) is not dict:
+                    errors.append(dict(path=runtime_path, code='expected_object'))
+                elif 'engine' not in runtime:
+                    errors.append(dict(path=f'{runtime_path}.engine', code='missing'))
+                elif runtime['engine'] not in allowed_engines:
+                    errors.append(dict(path=f'{runtime_path}.engine', code='engine_not_admitted'))
+                elif 'engines' in runtime and runtime['engines'] != [runtime['engine']]:
+                    errors.append(dict(path=f'{runtime_path}.engines', code='conflicts_with_engine'))
             if 'skill_package' in proposal:
-                errors.extend(_package_shape_errors(proposal['skill_package'], f'{path}.skill_package'))
+                errors.extend(_package_shape_errors(proposal['skill_package'], f'{path}.skill_package',
+                                                    allowed_engines))
     if errors:
         error = ServiceError('invalid_animation_experiment_contract', 422)
         error.details = {'fields': errors[:32]}
@@ -201,13 +238,16 @@ def validate_result(document, input_sha256, input_document=None, *, author_draft
     transfer = context['constraints'].get('method_application', {}).get('role') == 'transfer'
     if context['mode'] == 'review' or transfer:
         _require(proposals == [], 'animation_skill_method_readonly_methods')
-    _validate_proposal_fields(proposals, author_draft=author_draft)
-    parents = {row.get('version_id'): row for row in context['methods'] if row.get('version_id')}
-    research_ids = {row['id'] for row in context['research_records']}
-    identities = set()
     if author_draft:
         document = deepcopy(document)
         proposals = document['methods']
+        for proposal in proposals:
+            _normalize_author_proposal(proposal)
+    _validate_proposal_fields(proposals, author_draft=author_draft,
+                              allowed_engines=context['constraints']['allowed_engines'])
+    parents = {row.get('version_id'): row for row in context['methods'] if row.get('version_id')}
+    research_ids = {row['id'] for row in context['research_records']}
+    identities = set()
     for proposal in proposals:
         package = proposal['skill_package']
         if author_draft and type(package) is dict and package.keys() == PACKAGE_DRAFT_FIELDS:
