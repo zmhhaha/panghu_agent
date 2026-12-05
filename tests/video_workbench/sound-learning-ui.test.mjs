@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {evidenceTime, mediaSource, soundLearningPath, soundLearningView, visibleSoundSources}
+import {evidenceTime, groupSoundSources, mediaSource, soundLearningPath, soundLearningView, visibleSoundSources}
   from '../../video_workbench/web/sound-learning.mjs';
 import {createSoundRequest} from '../../video_workbench/web/sound-learning-request.mjs';
 import {verifiedPauseRecipes} from '../../video_workbench/web/sound-skill-view.mjs';
@@ -76,6 +76,97 @@ test('the source list excludes acquisition failures and keeps other learning out
   const running = {id: 'running', state: 'running'};
   assert.deepEqual(visibleSoundSources([completed, acquisitionFailure, analysisFailure, insufficient, running]),
     [completed, analysisFailure, insufficient, running]);
+});
+
+const originalUrl = 'https://www.bilibili.com/video/BV136k6z4EJE/?p=1';
+function sourceAttempt(id, attributes = {}) {
+  return {id, url: originalUrl, title: 'Reference', targets: ['narration'], state: 'completed', sample_seconds: 12,
+    ...attributes};
+}
+
+test('same source and target set shares a listing regardless of sampling length or target order', () => {
+  const newest = sourceAttempt('new', {sample_seconds: 45, targets: ['narration', 'music']});
+  const older = sourceAttempt('old', {targets: ['music', 'narration']});
+  const music = sourceAttempt('music', {targets: ['music']});
+  const partTwo = sourceAttempt('part-two', {url: originalUrl.replace('p=1', 'p=2'), targets: newest.targets});
+  assert.deepEqual(groupSoundSources([newest, music, partTwo, older]), [
+    {representative: newest, attempts: [newest, older]},
+    {representative: music, attempts: [music]},
+    {representative: partTwo, attempts: [partTwo]},
+  ]);
+});
+
+test('new attempts stay in history and the newest usable result of the strongest status represents a source', () => {
+  const acquisitionFailure = sourceAttempt('hidden', {state: 'failed', source_acquisition_failed: true});
+  const failed = sourceAttempt('failed', {state: 'failed'});
+  const active = sourceAttempt('active', {state: 'running'});
+  const insufficient = sourceAttempt('insufficient', {state: 'insufficient_evidence'});
+  const partial = sourceAttempt('partial', {state: 'partial'});
+  const completed = sourceAttempt('completed');
+  const olderCompleted = sourceAttempt('older-completed');
+  const attempts = [failed, active, insufficient, partial, completed, olderCompleted];
+  assert.deepEqual(groupSoundSources([acquisitionFailure, ...attempts]), [{representative: completed, attempts}]);
+  assert.equal(groupSoundSources(attempts.slice(0, 4))[0].representative, partial);
+  assert.equal(groupSoundSources(attempts.slice(0, 3))[0].representative, insufficient);
+  assert.equal(groupSoundSources(attempts.slice(0, 2))[0].representative, active);
+});
+
+test('a direct old attempt opens its own evidence and exposes a link back to the listed attempt', async t => {
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.childNodes = [];
+      this.attributes = {};
+      this.events = {};
+    }
+    append(...nodes) { this.childNodes.push(...nodes); }
+    replaceChildren(...nodes) { this.childNodes = nodes; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    addEventListener(name, handler) { this.events[name] = handler; }
+  }
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, new Element('div'));
+    return elements.get(id);
+  };
+  const location = new URL('https://workbench.example/dev/sounds/?id=old');
+  globalThis.window = {location, addEventListener() {}};
+  globalThis.document = {getElementById: get, createElement: tag => new Element(tag),
+    querySelector: () => null, querySelectorAll: () => []};
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  get('sound-learning-form').querySelector = () => new Element('button');
+  get('sound-learning-form').querySelectorAll = () => [];
+  let latest = sourceAttempt('new', {sample_seconds: 45});
+  const media = '/api/v1/sound-learning/sources/old/evidence/source.m4a';
+  const old = sourceAttempt('old', {results: {narration: {state: 'completed',
+    evidence: [{start_seconds: 1, end_seconds: 13, media_url: media}]}}});
+  const paths = [];
+  t.mock.method(globalThis, 'fetch', async path => {
+    paths.push(path);
+    return Response.json(path.endsWith('/old') ? old : {sources: [latest, old]});
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await import('../../video_workbench/web/sound-learning.mjs?history-test');
+  await settle();
+  const children = node => [node, ...node.childNodes.flatMap(children)];
+  const detail = get('sound-learning-detail');
+  const audio = children(detail).find(node => node.tag === 'audio');
+  const history = children(detail).find(node => node.tag === 'details');
+  assert.equal(get('sound-learning-count').textContent, '1');
+  assert.ok(paths.includes('/api/v1/sound-learning/sources/old'));
+  assert.equal(audio.src, new URL(media, location).href);
+  assert.equal(history.open, true);
+  const links = children(history).filter(node => node.tag === 'a');
+  assert.deepEqual(links.map(link => link.href), ['/dev/sounds/?view=sources&id=new', '/dev/sounds/?view=sources&id=old']);
+  assert.match(links[0].textContent, /45 秒.*列表展示/);
+  assert.match(links[1].textContent, /12 秒.*当前查看/);
+  assert.equal(links[1].attributes['aria-current'], 'page');
+
+  latest = {...latest, state: 'partial'};
+  get('sound-learning-refresh').events.click();
+  await settle();
+  assert.equal(children(detail).find(node => node.tag === 'audio'), audio);
+  assert.match(children(history).find(node => node.tag === 'a').textContent, /部分完成/);
 });
 
 test('the sound knowledge view shows only accepted comparisons', () => {

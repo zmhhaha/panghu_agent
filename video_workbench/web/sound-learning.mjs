@@ -17,6 +17,7 @@ const statuses = {
   failed: ['未完成', 'failed'],
   insufficient_evidence: ['证据不足', 'review'],
 };
+const sourcePriority = {failed: 0, queued: 1, running: 1, insufficient_evidence: 2, partial: 3, completed: 4};
 const issues = {
   sound_learning_unavailable: '当前无法接收新的声音学习任务，请稍后重试。',
   sound_learning_audio_empty: '未能从原片提取可播放的声音。',
@@ -51,6 +52,23 @@ export function soundLearningPath(view, fields = {}) {
 
 export function visibleSoundSources(sources) {
   return sources.filter(row => row.source_acquisition_failed !== true);
+}
+
+export function groupSoundSources(sources) {
+  const groups = new Map();
+  for (const row of visibleSoundSources(sources)) {
+    const key = JSON.stringify([row.url, [...new Set(row.targets)].sort()]);
+    let group = groups.get(key);
+    if (!group) {
+      group = {representative: row, attempts: []};
+      groups.set(key, group);
+    }
+    group.attempts.push(row);
+    if ((sourcePriority[row.state] ?? -1) > (sourcePriority[group.representative.state] ?? -1)) {
+      group.representative = row;
+    }
+  }
+  return [...groups.values()];
 }
 
 export function evidenceTime({start_seconds: start, end_seconds: end}) {
@@ -120,7 +138,10 @@ function mount(doc) {
   const request = createSoundRequest(token);
   let selected = validId(new URL(window.location.href).searchParams.get('id'));
   let sources = [];
+  let groups = [];
   let record;
+  let historyPanel;
+  let historySnapshot;
   let revision = 0;
   let busy = false;
   let refreshTimer;
@@ -176,8 +197,11 @@ function mount(doc) {
   }
 
   function renderRecord(row) {
+    const historyWasOpen = row && record?.id === row.id ? historyPanel?.open : undefined;
     detail.setAttribute('aria-busy', 'false');
     detail.replaceChildren();
+    historyPanel = null;
+    historySnapshot = null;
     if (!row) {
       detail.append(element('p', sources.length ? '选择一条记录查看详情。' : '提交原片后，学习结果会显示在这里。', 'learning-muted'));
       return;
@@ -194,6 +218,11 @@ function mount(doc) {
     if (Number.isInteger(row.sample_seconds) && row.sample_seconds > 12 && row.sample_seconds <= 60) {
       detail.append(element('p', `单段目标时长 ${row.sample_seconds} 秒`, 'learning-meta'));
     }
+    historyPanel = element('details', '', 'learning-incomplete');
+    historyPanel.hidden = true;
+    detail.append(historyPanel);
+    renderHistory(row);
+    if (historyWasOpen !== undefined) historyPanel.open = historyWasOpen;
     if (row.error) detail.append(element('p', issueText(row.error, '未能完成原片学习，请核对原片是否仍可播放。'), 'learning-meta'));
     for (const target of row.targets) {
       const result = row.results?.[target];
@@ -218,12 +247,43 @@ function mount(doc) {
     }
   }
 
+  function renderHistory(row) {
+    if (!historyPanel || !row) return;
+    const group = groups.find(({attempts}) => attempts.some(attempt => attempt.id === row.id));
+    historyPanel.hidden = !group || group.attempts.length < 2;
+    if (historyPanel.hidden) return;
+
+    const {representative, attempts} = group;
+    const snapshot = JSON.stringify([representative.id,
+      attempts.map(({id, state, sample_seconds, created_at}) => [id, state, sample_seconds, created_at])]);
+    if (snapshot === historySnapshot) return;
+    if (historySnapshot === null) historyPanel.open = representative.id !== row.id;
+    historySnapshot = snapshot;
+
+    const entries = element('ul');
+    for (const attempt of attempts) {
+      const state = statuses[attempt.state]?.[0] ?? '待分析';
+      const submittedAt = Number.isFinite(attempt.created_at) ? new Date(attempt.created_at * 1000) : null;
+      const parts = [`${attempt.sample_seconds ?? 12} 秒`, state];
+      if (submittedAt) parts.push(submittedAt.toLocaleString('zh-CN'));
+      if (attempt.id === representative.id) parts.push('列表展示');
+      if (attempt.id === row.id) parts.push('当前查看');
+      const link = element('a', parts.join(' · '), 'learning-content-link');
+      link.href = soundLearningPath('sources', {id: attempt.id});
+      if (attempt.id === row.id) link.setAttribute('aria-current', 'page');
+      const entry = element('li');
+      entry.append(link);
+      entries.append(entry);
+    }
+    historyPanel.replaceChildren(element('summary', `历史采样（${attempts.length} 条）`), entries);
+  }
+
   function renderList() {
-    count.textContent = String(sources.length);
-    const items = sources.map(row => {
+    count.textContent = String(groups.length);
+    const items = groups.map(({representative: row, attempts}) => {
       const item = element('button', '', 'learning-record');
       item.type = 'button';
-      item.setAttribute('aria-pressed', String(selected === row.id));
+      item.setAttribute('aria-pressed', String(attempts.some(attempt => selected === attempt.id)));
       item.append(element('strong', row.title || row.url || '声音学习'), badge(row.state),
         element('span', row.targets.map(target => targetLabels[target]).join(' · '), 'learning-meta'));
       item.addEventListener('click', () => select(row.id));
@@ -270,6 +330,7 @@ function mount(doc) {
       const visible = visibleSoundSources(listing.value.sources);
       if (!list.childNodes.length || JSON.stringify(visible) !== JSON.stringify(sources)) {
         sources = visible;
+        groups = groupSoundSources(sources);
         renderList();
       }
       if (detailResult.status === 'rejected') {
@@ -278,6 +339,7 @@ function mount(doc) {
       }
       const next = detailResult.value;
       if (record === undefined || JSON.stringify(record) !== JSON.stringify(next)) renderRecord(next);
+      else renderHistory(next);
       record = next;
       scheduleRefresh();
     } catch (error) {
