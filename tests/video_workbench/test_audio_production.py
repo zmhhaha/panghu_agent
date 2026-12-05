@@ -262,3 +262,66 @@ def test_bad_upload_does_not_create_a_candidate(env):
     r = client.post(f'/api/scenes/{sid}/audio/upload?expected_revision={p["revision"]}', content=b'not a wav', headers={'Idempotency-Key': 'bad-recording'})
     assert r.status_code == 422
     assert client.get(f'/api/projects/{p["id"]}').json()['scenes'][0]['audio_versions'] == []
+
+
+def test_narration_review_revoices_selected_sentence_and_preserves_other_pcm(env, monkeypatch):
+    from hashlib import sha256
+
+    from video_workbench import narration_triage
+    from video_workbench.speech import SpeechAudio, inspect_wav
+
+    client, app, calls, _ = env
+    store = app.state.store
+    project = store.create_project('alice', dict(title='视频', script='稿件', style=''))
+    project = store.save_scene('alice', project['id'], dict(FIELDS, narration='第一句话。第二句话。第三句话。'))
+    scene_id = project['scenes'][0]['id']
+    op = store.start_audio('alice', scene_id, dict(expected_revision=project['revision']), 'review-seed-op')
+
+    first = b'\x02\x03' * 9600
+    gap = bytes(6000 * 2)
+    second = b'\x09\x10' * 9600
+    last = b'\x39\x12' * 9600
+    frames = first + gap + second + gap + last
+    output = io.BytesIO()
+    with wave.open(output, 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        wav.writeframes(frames)
+    original = output.getvalue()
+    store.finish_audio(op['id'], audio=SpeechAudio(
+        **vars(inspect_wav(original)), data=original, sha256=sha256(original).hexdigest(),
+        input_sha256=store.audio_operation(op['id'])['provider_input_sha256']))
+    project = store.project('alice', project['id'])
+    original_id = project['scenes'][0]['audio_versions'][0]['id']
+
+    def fake_evidence(wav, text, recognizer):
+        assert wav == original and text == '第一句话。第二句话。第三句话。'
+        return dict(duration_seconds=1.7, asr_available=True, safe_pauses=[(.4, .65), (1.05, 1.30)],
+                    timed_characters=list(zip('第一句话第二句话第三句话',
+                                              [0.04, .12, .2, .28, .65, .72, .82, .94, 1.30, 1.39, 1.48, 1.58])),
+                    issues=[dict(id='test-impulse', kind='quiet_impulse', start_seconds=.8, end_seconds=.85, details={})])
+
+    monkeypatch.setattr(narration_triage, 'analyze_narration', fake_evidence)
+    path = f'/api/v1/audio-versions/{original_id}/triage'
+    response = client.post(path)
+    assert response.status_code == 200, response.text
+    issue, = response.json()['issues']
+    assert issue['sentence_text'] == '第二句话。' and issue['status'] == 'open'
+    write = dict(sentence_id=issue['sentence_id'], expected_revision=project['revision'])
+    headers = {'Idempotency-Key': 'revoice-confirmed-test'}
+    assert client.post(path + '/revoice', json=write, headers=headers).status_code == 409
+    for status in ('confirmed', 'cleared', 'confirmed'):
+        result = client.post(path + '/review', json=dict(issue_id=issue['id'], status=status))
+        assert result.json()['issues'][0]['status'] == status
+    response = client.post(path + '/revoice', json=write, headers=headers)
+    assert response.status_code == 202, response.text
+    replay = client.post(path + '/revoice', json=write, headers=headers)
+    assert replay.json()['id'] == response.json()['id']
+    app.state.audio_workflow.tick()
+    assert len(calls) == 1 and calls[0]['input'] == '第二句话。'
+    scene = store.project('alice', project['id'])['scenes'][0]
+    assert scene['head_audio_version_id'] is None
+    new = scene['audio_versions'][-1]
+    assert new['revoice_source_id'] == original_id and new['revoiced_sentence'] == '第二句话。'
+    assert store.audio_version('alice', original_id)['data'] == original
+    with wave.open(io.BytesIO(store.audio_version('alice', new['id'])['data']), 'rb') as wav:
+        assert wav.readframes(wav.getnframes()) == first + gap + b'\x01\x02' * 36000 + gap + last

@@ -19,6 +19,7 @@ import { createContinuityPanel, createContinuityDraftRequest, continuityErrorLab
 import { projectDurationSummary, durationSummaryLines, plannedSceneSeconds } from './duration.mjs';
 import { createProjectManagement } from './project-management.mjs';
 import { createWordAlignmentPanel } from './word-alignment.mjs';
+import { createNarrationTriagePanel } from './narration-triage.mjs';
 
 const $ = id => document.getElementById(id);
 const nativeMediaIds = ['audio-preview', 'motion-timing-audio', 'batch-audio-preview',
@@ -26,6 +27,7 @@ const nativeMediaIds = ['audio-preview', 'motion-timing-audio', 'batch-audio-pre
 const state = createWorkspaceState();
 const intentKeys = createIntentKeys();
 const wordAlignmentPanel = createWordAlignmentPanel({ document, request });
+const narrationTriagePanel = createNarrationTriagePanel({ document, request, onRevoice: revoiceNarrationSentence });
 const drafts = new Map();
 const feedbacks = new Map();
 const pending = new Set();
@@ -323,6 +325,8 @@ const ERROR_LABELS = {
   audio_head_conflict: '采用的配音已发生变化，请重新读取项目。',
   invalid_audio: '音频未通过校验，请上传完整、非静音的 PCM WAV。',
   narration_required: '请先填写并保存这个镜头的旁白。',
+  narration_review_busy: '旁白检查正在处理其他配音，请稍后重试。',
+  narration_sentence_unavailable: '这句旁白暂时不能单独重配，请刷新排查结果。',
   speech_busy: '配音服务正在处理其他任务，请稍后重新提交。',
   submission_uncertain: '配音提交结果未确认。请检查已有任务，系统不会自动重复生成。',
   media_not_configured: '视频导出暂时不可用，仍可导出项目素材。',
@@ -773,6 +777,25 @@ function updateCaptionButtons() {
       : needsReview ? '试听后可确认当前时间，或直接修改。' : '';
 }
 
+function canRevoiceNarration(project, scene, candidate) {
+  return Boolean(project && scene && candidate && !candidate.stale && editor !== 'new'
+    && !drafts.get(draftKey(scene.id))?.dirty && !speechDrafts.get(draftKey(scene.id))?.dirty
+    && !isActiveOperation(scene.audio_operation) && !pending.has(`audio-generate:${scene.id}`)
+    && !pending.has(`audio-upload:${scene.id}`) && !pending.has(`project-speech:${project.id}`)
+    && !batchPanel.hasUnresolvedOperation(project.id) && !productionRunBusy(project.id)
+    && projectSpeechCanGenerate(project, sessionSettings, projectSpeechDraft(project)));
+}
+
+function revoiceNarrationSentence(versionId, sentenceId) {
+  const project = state.project;
+  const scene = selectedScene(state);
+  const candidate = selectedAudioVersion(state, scene);
+  if (candidate?.id !== versionId || !canRevoiceNarration(project, scene, candidate)) return;
+  const body = { sentence_id: sentenceId, expected_revision: project.revision };
+  perform(`audio-generate:${scene.id}`, () => request(`/api/v1/audio-versions/${encodeURIComponent(versionId)}/triage/revoice`,
+    { method: 'POST', body }), () => success('重配任务已提交，完成后可试听新的配音候选。'));
+}
+
 function renderAudio(scene, project) {
   const batchBusy = batchPanel.hasUnresolvedOperation(state.projectId);
   const settings = scene.speech_settings ?? {};
@@ -825,6 +848,7 @@ function renderAudio(scene, project) {
   }
   $('audio-preview').hidden = !candidate;
   wordAlignmentPanel.select(project, scene, candidate);
+  narrationTriagePanel.select(project, scene, candidate, canRevoiceNarration(project, scene, candidate));
   const adopted = candidate?.id === scene.head_audio_version_id;
   $('audio-version-badge').hidden = !candidate;
   $('audio-version-badge').textContent = candidate?.stale ? '需更新' : adopted ? '已采用配音' : '候选配音';
@@ -1007,7 +1031,11 @@ function render() {
   motionPanel.render();
   batchPanel.render();
   continuityPanel.render();
-  if (!project) { wordAlignmentPanel.select(null); return; }
+  if (!project) {
+    wordAlignmentPanel.select(null);
+    narrationTriagePanel.select(null);
+    return;
+  }
   project.scenes ??= [];
   $('project-title').textContent = project.title;
   const duration = project.scenes.reduce((sum, scene) => sum + Number(scene.duration_seconds || 0), 0);
@@ -1047,6 +1075,7 @@ function render() {
   }
   if (!scene || editor === 'new') {
     wordAlignmentPanel.select(null);
+    narrationTriagePanel.select(null);
     lockProductionControls();
     return;
   }
@@ -1483,6 +1512,7 @@ function captureSpeechDraft() {
   $('save-speech-settings').disabled = false;
   $('generate-audio').disabled = true;
   $('upload-audio').disabled = true;
+  narrationTriagePanel.setRevoiceAvailable(false);
   $('audio-generation-hint').textContent = '请先保存语速与读音设置。';
 }
 

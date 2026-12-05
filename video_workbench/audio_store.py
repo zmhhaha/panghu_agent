@@ -94,6 +94,9 @@ class AudioStoreMixin:
                 document TEXT NOT NULL, document_sha256 TEXT NOT NULL);
         ''')
 
+        from .narration_review import init_review_schema
+        init_review_schema(db)
+
     def configure_speech_provider(self, model, voice, voices=None):
         if (not _text(model, 200) or not _text(voice, 200)
                 or any(ord(c) < 32 for c in model + voice)):
@@ -179,11 +182,13 @@ class AudioStoreMixin:
             raise ServiceError('idempotency_conflict', 409)
         return json.loads(row[1]) if row else None
 
-    def start_audio(self, owner, scene_id, request, idem, *, timeout=1800, provider_speed=None):
+    def start_audio(self, owner, scene_id, request, idem, *, timeout=1800, provider_speed=None, repair=None):
         binding = dict(kind='speech', scene_id=scene_id, request=request)
         if provider_speed is not None:
             provider_speed = speech_options(speed=provider_speed)['speed']
             binding['provider_speed'] = provider_speed
+        if repair is not None:
+            binding['repair'] = repair
         fingerprint = digest(binding)
         with self.transaction() as db:
             previous = self._audio_replay(db, owner, idem, fingerprint)
@@ -204,7 +209,14 @@ class AudioStoreMixin:
             now = time.time()
             settings = document['settings']
             effective_speed = settings['speed'] if provider_speed is None else provider_speed
-            provider_hash = digest(dict(model=settings['model'], input=document['spoken_text'],
+            repair_input = None
+            synthesis_text = document['spoken_text']
+            if repair is not None:
+                from .narration_review import repair_input as prepare_repair
+
+                repair_input = prepare_repair(db, project, scene_id, document, repair)
+                synthesis_text = repair_input['text']
+            provider_hash = digest(dict(model=settings['model'], input=synthesis_text,
                 voice=settings['voice'], speed=effective_speed, response_format='wav'))
             op = dict(id=_id(), owner=owner, project_id=project_id, scene_id=scene_id, kind='speech',
                 status='queued', error=None, created_at=now, deadline_at=now + timeout,
@@ -213,6 +225,8 @@ class AudioStoreMixin:
                 provider_input_sha256=provider_hash, input=document)
             if provider_speed is not None:
                 op['provider_speed'] = provider_speed
+            if repair_input is not None:
+                op['repair'] = repair_input
             db.execute('INSERT INTO audio_operations VALUES (?, ?, ?, ?, ?, ?, ?)',
                        (op['id'], owner, project_id, scene_id, idem, fingerprint, json.dumps(op)))
             self._save(db, project)
@@ -235,6 +249,9 @@ class AudioStoreMixin:
             sha256=hashlib.sha256(data).hexdigest(), audio_bytes=len(data), **vars(info))
         if 'provider_speed' in op:
             metadata['provider_speed'] = op['provider_speed']
+        if 'repair' in op:
+            metadata['revoiced_sentence'] = op['repair']['text']
+            metadata['revoice_source_id'] = op['repair']['audio_version_id']
         db.execute('INSERT INTO audio_versions VALUES (?, ?, ?, ?, ?, ?)',
                    (version_id, project['id'], scene_id, op['id'], json.dumps(metadata), data))
         return version_id

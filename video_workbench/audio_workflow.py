@@ -1,6 +1,7 @@
 """One serial speech worker; claimed requests are never automatically repeated."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 
@@ -74,9 +75,19 @@ class AudioWorkflow:
                             interrupted=self.stopping.is_set(), submission_not_started=True)
                         break
                     settings = op['input']['settings']
-                    result = self.speech_client.synthesize(op['input']['spoken_text'],
+                    repair = op.get('repair')
+                    text = repair['text'] if repair else op['input']['spoken_text']
+                    result = self.speech_client.synthesize(text,
                         voice=settings['voice'], speed=op.get('provider_speed', settings['speed']),
                         cancel_event=_Cancellation(self, op['id']))
+                    if repair:
+                        from .narration_review import splice_repair
+
+                        if (result.input_sha256 != op['provider_input_sha256']
+                                or hashlib.sha256(result.data).hexdigest() != result.sha256):
+                            raise ServiceError('speech_input_mismatch', 502)
+                        source = self.store.audio_version(op['owner'], repair['audio_version_id'])
+                        result = splice_repair(source['data'], result, repair)
                     self.store.finish_audio(op['id'], audio=result)
                 except SpeechPlanningRejected as exc:
                     self.store.finish_audio(op['id'], error=exc.code,

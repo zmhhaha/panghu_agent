@@ -111,6 +111,10 @@ MESSAGES = {
     'joint_plan_operation_limit': '本项目的规划任务记录已达到限制。',
     'joint_plan_queue_limit': '规划任务较多，请等待已有任务完成。',
     'not_found': '项目或资源不存在。', 'revision_conflict': '项目已更新，请核对最新内容后重试。',
+    'narration_review_busy': '另一个旁白检查正在运行，请稍后重试。',
+    'narration_sentence_unavailable': '这句的边界尚未确认，或关联问题尚未确认。',
+    'narration_repair_format_mismatch': '这句新音频的格式与原录音不同。',
+    'narration_review_too_long': '这段录音超过 120 秒，请先拆成较短的镜头旁白。',
     'head_conflict': '采用版本已变化，请核对后重试。', 'idempotency_conflict': '请求标识已用于另一次操作。',
     'operation_in_progress': '这个镜头或项目已有任务，请等待完成。',
     'agent_not_configured': '尚未配置通用 Agent 服务；可以先创建项目和编辑镜头。',
@@ -265,6 +269,15 @@ class SceneEdit(SceneFields):
 
 class Revision(Fields):
     expected_revision: int = Field(ge=1, strict=True)
+
+
+class NarrationIssueReview(Fields):
+    issue_id: str = Field(min_length=1, max_length=140)
+    status: Literal['confirmed', 'cleared']
+
+
+class NarrationSentenceRevoice(Revision):
+    sentence_id: str = Field(min_length=1, max_length=8, pattern=r'^\d+$')
 
 
 class ProductionExportRetry(Revision):
@@ -732,6 +745,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .sound_reference_comparison_service import ReferenceComparisonService
     from .sound_reference_subtitles import SoundReferenceSubtitles
     reference_audio = SoundReferenceAudio(ZipformerNarrativeASR.from_env() if sound_learning.engine else None)
+    from .narration_review import NarrationReview
+    narration_review = NarrationReview(store, reference_audio)
     sound_media = getattr(sound_learning.engine, 'media', None)
     subtitle_reader = (SoundReferenceSubtitles(sound_media.source, getattr(sound_learning.engine, 'model', None))
                        if sound_media is not None else None)
@@ -1648,6 +1663,26 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if speech_client is None:
             raise ServiceError('speech_not_configured', 503)
         return store.start_audio(owner, scene_id, body.model_dump(), idempotency(idempotency_key))
+
+    @app.post('/api/audio-versions/{version_id}/triage')
+    @app.post('/api/v1/audio-versions/{version_id}/triage')
+    def analyze_narration(version_id: str, owner=Depends(mutation)):
+        return narration_review.analyze(owner, version_id)
+
+    @app.post('/api/audio-versions/{version_id}/triage/review')
+    @app.post('/api/v1/audio-versions/{version_id}/triage/review')
+    def mark_narration_issue(version_id: str, body: NarrationIssueReview, owner=Depends(mutation)):
+        return narration_review.mark(owner, version_id, body.issue_id, body.status)
+
+    @app.post('/api/audio-versions/{version_id}/triage/revoice', status_code=202)
+    @app.post('/api/v1/audio-versions/{version_id}/triage/revoice', status_code=202)
+    def revoice_sentence(version_id: str, body: NarrationSentenceRevoice, owner=Depends(mutation),
+                         idempotency_key: str | None = Header(default=None)):
+        audio_workflow.require_client()
+        audio = store.audio_version(owner, version_id)
+        return store.start_audio(owner, audio['scene_id'], {'expected_revision': body.expected_revision},
+                                 idempotency(idempotency_key),
+                                 repair={'audio_version_id': version_id, 'sentence_id': body.sentence_id})
 
     @app.post('/api/scenes/{scene_id}/audio/upload')
     async def upload_audio(scene_id: str, request: Request, expected_revision: int = Query(ge=1),

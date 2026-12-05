@@ -81,3 +81,10 @@
 .audio-word-alignment select { max-width: 100%; }
 .audio-word-transcript { padding: 10px 12px; background: #fff; border: 1px solid var(--line); border-radius: 8px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
 .audio-word-current { background: #d8f0e2; color: #153e2c; border-radius: 3px; }
+.narration-triage { margin: 12px 0; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.narration-triage summary { cursor: pointer; font-weight: 650; }
+.narration-triage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 8px; }
+.narration-triage-issues { list-style: none; padding: 0; margin: 10px 0 0; }
+.narration-triage-issue { padding: 10px 12px; margin-top: 6px; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+.narration-triage-issue p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.narration-triage-sentence { margin: 4px 0 0; line-height: 1.7; }
