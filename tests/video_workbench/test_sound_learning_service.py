@@ -115,6 +115,24 @@ def test_long_sound_request_survives_restart_and_checks_idempotency(tmp_path):
     assert clip['end_seconds'] - clip['start_seconds'] == 45
 
 
+def test_archived_sound_attempt_stays_available_for_existing_evidence_links(tmp_path):
+    database = tmp_path / 'library.db'
+    service = SoundLearningService(database, EvidenceEngine())
+    older = service.submit_source('owner', 'older', URL, ['sound_effects'])
+    assert service.advance()
+    with sqlite3.connect(database) as connection:
+        connection.execute('UPDATE sound_learning_sources SET archived_at=? WHERE id=?', (123, older['id']))
+    newer = service.submit_source('owner', 'newer', URL, ['sound_effects'])
+
+    assert service.list_sources('owner') == [newer]
+    assert service.get_source('owner', older['id'])['archived'] is True
+    assert service.submit_source('owner', 'older', URL, ['sound_effects'])['id'] == older['id']
+    clip, _ = service.get_evidence('owner', older['id'], 'clip.mp4')
+    assert clip.read_bytes() == b'01234'
+    with pytest.raises(ServiceError, match='sound_learning_source_not_found'):
+        service.get_evidence('other', older['id'], 'clip.mp4')
+
+
 def test_sound_acquisition_failure_remains_available_by_id(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ServiceError('sound_learning_audio_incomplete', 409)

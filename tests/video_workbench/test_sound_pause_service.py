@@ -58,6 +58,19 @@ def _vote(service, listener, trial):
                         preference='b', artifact_a=False, artifact_b=False, comment='')
 
 
+def test_existing_pause_study_survives_archive_and_new_study_is_rejected(service, study_inputs, monkeypatch):
+    existing = service.submit_study('owner', **study_inputs)
+    source = service.sound_learning.get_source('owner', study_inputs['source_id'])
+    monkeypatch.setattr(service.sound_learning, 'get_source', lambda *_: source | {'archived': True})
+    assert service.submit_study('owner', **study_inputs)['id'] == existing['id']
+    with pytest.raises(ServiceError, match='sound_pause_source_archived'):
+        service.submit_study('owner', **(study_inputs | {'request_id': 'new-study'}))
+    assert service.advance()
+    persisted = service.get_study('owner', existing['id'])
+    assert persisted['source_observation'] == existing['source_observation']
+    assert service.get_baseline('owner', existing['id']) == b'baseline'
+
+
 def test_blinded_trials_freeze_order_and_require_first_answer(service, study_inputs):
     study_id = service.submit_study('owner', **study_inputs)['id']
     assert service.submit_study('owner', **study_inputs)['id'] == study_id

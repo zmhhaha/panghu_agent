@@ -111,7 +111,7 @@ test('new attempts stay in history and the newest usable result of the strongest
   assert.equal(groupSoundSources(attempts.slice(0, 2))[0].representative, active);
 });
 
-test('a direct old attempt opens its own evidence and exposes a link back to the listed attempt', async t => {
+test('a direct old attempt shows its evidence until archived, then links back to the list', async t => {
   class Element {
     constructor(tag) {
       this.tag = tag;
@@ -138,12 +138,13 @@ test('a direct old attempt opens its own evidence and exposes a link back to the
   get('sound-learning-form').querySelectorAll = () => [];
   let latest = sourceAttempt('new', {sample_seconds: 45});
   const media = '/api/v1/sound-learning/sources/old/evidence/source.m4a';
-  const old = sourceAttempt('old', {results: {narration: {state: 'completed',
-    evidence: [{start_seconds: 1, end_seconds: 13, media_url: media}]}}});
+  let old = sourceAttempt('old', {results: {narration: {state: 'completed',
+    evidence: [{start_seconds: 1, end_seconds: 13, media_url: media}],
+    candidates: [{title: 'Narration technique', start_seconds: 1, end_seconds: 13}]}}});
   const paths = [];
   t.mock.method(globalThis, 'fetch', async path => {
     paths.push(path);
-    return Response.json(path.endsWith('/old') ? old : {sources: [latest, old]});
+    return Response.json(path.endsWith('/old') ? old : {sources: old.archived ? [latest] : [latest, old]});
   });
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await import('../../video_workbench/web/sound-learning.mjs?history-test');
@@ -161,12 +162,22 @@ test('a direct old attempt opens its own evidence and exposes a link back to the
   assert.match(links[0].textContent, /45 秒.*列表展示/);
   assert.match(links[1].textContent, /12 秒.*当前查看/);
   assert.equal(links[1].attributes['aria-current'], 'page');
+  assert.ok(children(detail).some(node => node.textContent === '生成停顿对照'));
 
   latest = {...latest, state: 'partial'};
   get('sound-learning-refresh').events.click();
   await settle();
   assert.equal(children(detail).find(node => node.tag === 'audio'), audio);
   assert.match(children(history).find(node => node.tag === 'a').textContent, /部分完成/);
+
+  old = {...old, archived: true};
+  get('sound-learning-refresh').events.click();
+  await settle();
+  const archivedDetail = children(detail);
+  assert.equal(archivedDetail.find(node => node.tag === 'h2').textContent, old.title);
+  assert.ok(archivedDetail.some(node => node.textContent === '这次采样已归档。'));
+  assert.deepEqual(archivedDetail.filter(node => node.tag === 'a').map(node => node.href), ['/dev/sounds/?view=sources']);
+  assert.ok(!archivedDetail.some(node => ['audio', 'video', 'details'].includes(node.tag)));
 });
 
 test('the sound knowledge view shows only accepted comparisons', () => {

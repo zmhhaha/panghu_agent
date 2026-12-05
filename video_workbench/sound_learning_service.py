@@ -116,13 +116,15 @@ class SoundLearningService:
                 request_sha256 TEXT NOT NULL, url TEXT NOT NULL, targets TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT '', results TEXT, error TEXT,
                 state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
-                deadline_at REAL, sample_seconds INTEGER NOT NULL DEFAULT {WINDOW_SECONDS},
+                deadline_at REAL, sample_seconds INTEGER NOT NULL DEFAULT {WINDOW_SECONDS}, archived_at REAL,
                 UNIQUE (owner, request_id)
             )''')
             columns = {column['name'] for column in db.execute('PRAGMA table_info(sound_learning_sources)')}
             if 'sample_seconds' not in columns:
                 db.execute(f'ALTER TABLE sound_learning_sources '
                            f'ADD COLUMN sample_seconds INTEGER NOT NULL DEFAULT {WINDOW_SECONDS}')
+            if 'archived_at' not in columns:
+                db.execute('ALTER TABLE sound_learning_sources ADD COLUMN archived_at REAL')
             db.execute('CREATE INDEX IF NOT EXISTS sound_learning_queue '
                        'ON sound_learning_sources(state, created_at)')
             db.execute('CREATE INDEX IF NOT EXISTS sound_learning_owner '
@@ -151,6 +153,8 @@ class SoundLearningService:
             'id', 'url', 'title', 'state', 'created_at', 'updated_at', 'sample_seconds'
         )}
         document['targets'] = targets
+        if row['archived_at'] is not None:
+            document['archived'] = True
         if row['error']:
             document['error'] = row['error']
         if row['results'] is not None:
@@ -207,7 +211,7 @@ class SoundLearningService:
         _owner_check(owner)
         with self._db() as db:
             return [self._public(row) for row in db.execute('''SELECT * FROM sound_learning_sources
-                WHERE owner=? ORDER BY created_at DESC, rowid DESC''', (owner,))]
+                WHERE owner=? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC''', (owner,))]
 
     def get_source(self, owner, source_id):
         _owner_check(owner)

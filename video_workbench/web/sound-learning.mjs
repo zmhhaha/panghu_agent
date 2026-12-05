@@ -207,7 +207,14 @@ function mount(doc) {
       return;
     }
     const heading = element('div', '', 'panel-heading learning-view-heading');
-    heading.append(element('h2', row.title || row.url || '声音学习'), badge(row.state));
+    heading.append(element('h2', row.title || row.url || '声音学习'));
+    if (row.archived === true) {
+      const back = element('a', '返回学习列表', 'learning-content-link');
+      back.href = soundLearningPath('sources');
+      detail.append(heading, element('p', '这次采样已归档。', 'learning-meta'), back);
+      return;
+    }
+    heading.append(badge(row.state));
     detail.append(heading, originalLink(row.url, null, '打开原片'));
     if (row.source_acquisition_failed === true) {
       const message = element('p', issueText(row.error, '未能取得可用的原片，请检查链接和播放权限后重新提交。'), 'learning-meta');

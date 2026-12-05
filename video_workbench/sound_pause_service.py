@@ -160,6 +160,8 @@ class PauseStudyService:
 
     def _source_observation(self, owner, source_id, candidate_index, start, end):
         source = self.sound_learning.get_source(owner, source_id)
+        if source.get('archived'):
+            raise ServiceError('sound_pause_source_archived', 409)
         narration = source.get('results', {}).get('narration', {})
         candidates = narration.get('candidates', [])
         if narration.get('state') != 'completed' or not 0 <= candidate_index < len(candidates):

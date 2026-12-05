@@ -13,6 +13,7 @@ const variantLabels = {baseline: '基准版', generic: '通用停顿版', recipe
 const busyPhases = new Set(['queued', 'generating', 'rendering']);
 const issues = {
   sound_pause_candidate_not_found: '未找到对应的旁白候选，请刷新学习记录。',
+  sound_pause_source_archived: '这次采样已归档，请选择最近的学习结果。',
   sound_pause_source_interval_invalid: '请把原片区间设在候选与原片证据的共同范围内。',
   sound_pause_source_evidence_required: '这段原片停顿缺少可回听的证据，请选择有录音的区间。',
   sound_pause_source_duration_invalid: '请核对原片停顿。支持 120 到 5000 毫秒。',
