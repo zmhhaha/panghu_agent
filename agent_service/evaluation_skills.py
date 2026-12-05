@@ -28,6 +28,7 @@ DEFAULT_CATALOG_SHA256 = '2a0ce8a6959dd1ce8d96e3956c29e351e875f4a1bc57a0751ec581
 RECIPES_PATH = Path(__file__).parent / 'resources/evaluation-skill-recipes-v1.json'
 RECIPES_SHA256 = 'fa76c92c52d84db409413facb45058418147bf8f7a1c865436ddaf8a6edad3ab'
 SOURCE_REPOSITORY = 'https://github.com/zmhhaha/panghu_skills'
+EDITORIAL_SKILL_ID = 'joint-plan-editorial-review'
 PICTURE_PROMPT_SURFACE = 'picture-profile-prompt'
 VIDEO_PROMPT_SURFACE = 'video-profile-prompt'
 EFFECT_PROMPT_SURFACE = 'effect-profile-prompt'
@@ -41,6 +42,7 @@ SURFACES = {
     'production-review': {PRODUCTION_PROMPT_SURFACE},
     'capability-review': {CAPABILITY_SYSTEM_SURFACE},
 }
+RELEASE_SKILLS = frozenset(SURFACES) | {EDITORIAL_SKILL_ID}
 _FILES = {'SKILL.md', 'references/guidance.md'}
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
 _VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}\Z')
@@ -110,6 +112,13 @@ def _recipes():
     return value['skills']
 
 
+def _framework_recipe_sha256(skill_id):
+    if skill_id == EDITORIAL_SKILL_ID:
+        from .profiles.video_joint_plan_editorial import BUNDLE_MANIFEST_SHA256
+        return BUNDLE_MANIFEST_SHA256
+    return RECIPES_SHA256
+
+
 def _entries(value):
     require(type(value) is list and len(value) == 2, 'evaluation_skill_manifest_invalid')
     require({row.get('path') for row in value if type(row) is dict} == _FILES,
@@ -133,7 +142,7 @@ class EvaluationSkillRepository:
         self.expected_catalog_sha256 = expected_catalog_sha256
 
     def freeze(self, skill_id):
-        require(type(skill_id) is str and skill_id in SURFACES, 'evaluation_skill_unknown')
+        require(type(skill_id) is str and skill_id in RELEASE_SKILLS, 'evaluation_skill_unknown')
         try:
             return self._freeze(skill_id)
         except ServiceError as error:
@@ -151,11 +160,15 @@ class EvaluationSkillRepository:
             and type(catalog['source_commit']) is str
             and re.fullmatch('[0-9a-f]{40}', catalog['source_commit']) is not None
             and type(catalog['content_version']) is str and _VERSION.fullmatch(catalog['content_version'])
-            and type(catalog['skills']) is list and len(catalog['skills']) == 5,
+            and type(catalog['skills']) is list,
             'evaluation_skill_catalog_invalid')
         rows = catalog['skills']
-        require(all(type(row) is dict for row in rows)
-            and {row.get('id') for row in rows} == set(SURFACES), 'evaluation_skill_catalog_invalid')
+        require(all(type(row) is dict and type(row.get('id')) is str for row in rows),
+            'evaluation_skill_catalog_invalid')
+        ids = {row['id'] for row in rows}
+        require(len(rows) == len(ids) and set(SURFACES) <= ids <= RELEASE_SKILLS,
+            'evaluation_skill_catalog_invalid')
+        require(skill_id in ids, 'evaluation_skill_release_missing')
         row = next(row for row in rows if row['id'] == skill_id)
         require(set(row) == {'id', 'files', 'package_sha256', 'provenance_sha256'}
             and _hash(row['provenance_sha256']), 'evaluation_skill_manifest_invalid')
@@ -175,7 +188,8 @@ class EvaluationSkillRepository:
             content_version=catalog['content_version'], source_repository=catalog['source_repository'],
             source_commit=catalog['source_commit'], catalog_sha256=self.expected_catalog_sha256,
             package_sha256=row['package_sha256'], provenance_sha256=row['provenance_sha256'],
-            framework_recipe_sha256=RECIPES_SHA256, file_manifest=deepcopy(entries), files=files)
+            framework_recipe_sha256=_framework_recipe_sha256(skill_id),
+            file_manifest=deepcopy(entries), files=files)
         value['sha256'] = digest(value)
         return validate_binding(value, expected_skill_id=skill_id)
 
@@ -206,13 +220,13 @@ def validate_binding(binding, expected_skill_id=None):
     except (ValueError, TypeError, UnicodeError, RecursionError):
         raise ServiceError('evaluation_skill_binding_invalid', 409) from None
     skill_id = binding['skill_id']
-    require(binding['schema'] == BINDING_SCHEMA and type(skill_id) is str and skill_id in SURFACES
+    require(binding['schema'] == BINDING_SCHEMA and type(skill_id) is str and skill_id in RELEASE_SKILLS
         and (expected_skill_id is None or skill_id == expected_skill_id)
         and binding['source_repository'] == SOURCE_REPOSITORY
         and type(binding['source_commit']) is str and re.fullmatch('[0-9a-f]{40}', binding['source_commit'])
         and type(binding['content_version']) is str and _VERSION.fullmatch(binding['content_version'])
         and all(_hash(binding[key]) for key in ('catalog_sha256', 'package_sha256', 'provenance_sha256'))
-        and binding['framework_recipe_sha256'] == RECIPES_SHA256,
+        and binding['framework_recipe_sha256'] == _framework_recipe_sha256(skill_id),
         'evaluation_skill_binding_invalid')
     entries = _entries(binding['file_manifest'])
     require(binding['package_sha256'] == digest(dict(skill_id=skill_id, files=entries))
@@ -227,9 +241,12 @@ def validate_binding(binding, expected_skill_id=None):
             raise ServiceError('evaluation_skill_encoding_invalid', 409) from None
         require(len(raw) == row['bytes'] and _sha(raw) == row['sha256'],
             'evaluation_skill_content_changed')
-    recipe = _recipes()[skill_id]
     guidance = binding['files']['references/guidance.md'].encode('utf-8')
     require(bool(guidance.strip()), 'evaluation_skill_guidance_empty')
+    if skill_id == EDITORIAL_SKILL_ID:
+        require(bool(binding['files']['SKILL.md'].strip()), 'evaluation_skill_guidance_empty')
+        return deepcopy(binding)
+    recipe = _recipes()[skill_id]
     if _sha(guidance) == recipe['original_guidance_sha256']:
         for anchor in recipe['anchors']:
             piece = guidance[anchor['start_byte']:anchor['end_byte']]
@@ -250,7 +267,7 @@ def render_text(text, binding, *, surface):
     """Use frozen text inside fixed framework slots; return exact delivery data."""
     value = validate_binding(binding)
     skill_id = value['skill_id']
-    require(type(text) is str and surface in SURFACES[skill_id], 'evaluation_skill_surface_invalid')
+    require(type(text) is str and surface in SURFACES.get(skill_id, ()), 'evaluation_skill_surface_invalid')
     recipe = _recipes()[skill_id]
     guidance = value['files']['references/guidance.md'].encode('utf-8')
     original = _sha(guidance) == recipe['original_guidance_sha256']

@@ -26,7 +26,7 @@ from service_auth import authenticate, issue_csrf, require_write
 from .agent import VideoAgentGateway
 from .config import (AgentSettings, ExplanationSettings, MotionSettings,
                      ProductionMethodSettings, ProductionAgentSettings, SkillProductionAgentSettings, JointPlanAgentSettings,
-                     ResourcePlanningAgentSettings,
+                     ResourcePlanningAgentSettings, JointPlanEditorialAgentSettings,
                      creative_runtime_capabilities)
 from .service import Workflow
 from .store import Store
@@ -100,6 +100,9 @@ MESSAGES = {
     'production_sequence_not_found': '制作关联记录暂不可用，请联系维护者检查。',
     'joint_plan_disabled': '整片联合方案尚未启用。',
     'joint_plan_profile_unavailable': '通用 Agent 尚未启用整片联合规划能力。',
+    'joint_plan_editorial_unavailable': '剧本和分镜评审服务暂未就绪。',
+    'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
+    'joint_plan_editorial_revision_required': '请查看评审意见并修改后重新统筹。',
     'joint_plan_preflight_unavailable': '未能确认整片规划能力，尚未提交任务，请稍后再试。',
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
     'joint_plan_stale': '文稿、镜头或配音设置已变化，请基于当前项目重新生成方案。',
@@ -660,7 +663,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                resource_planning_gateway=None, resource_producer_catalog=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
-               sound_learning=None):
+               sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -673,6 +676,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     joint_gate = joint_setting == '1' if joint_plan_enabled is None else joint_plan_enabled
     if type(joint_gate) is not bool:
         raise ValueError('An explicit boolean joint plan feature gate is required')
+    editorial_setting = os.environ.get('VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED', '0')
+    if joint_plan_editorial_enabled is None and editorial_setting not in {'0', '1'}:
+        raise ValueError('Invalid joint plan editorial review feature settings')
+    editorial_gate = editorial_setting == '1' if joint_plan_editorial_enabled is None else joint_plan_editorial_enabled
+    if type(editorial_gate) is not bool:
+        raise ValueError('An explicit boolean joint plan editorial review feature gate is required')
     motion_settings = MotionSettings.from_env()
     if creative_capabilities is None:
         creative_capabilities = creative_runtime_capabilities(
@@ -693,6 +702,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     owned_production_client = None
     owned_skill_client = None
     owned_joint_plan_client = None
+    owned_joint_plan_editorial_client = None
     owned_resource_planning_client = None
     owned_film_client = None
     owned_film_renderer = None
@@ -811,9 +821,16 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             producer_catalog=resource_producer_catalog or (
                 lambda owner: admitted_resource_producers(film_creation, owner)))
         joint_plan_store.resource_producer_catalog = resource_planner.producer_catalog
+    if joint_plan_editorial_gateway is None:
+        editorial_settings = JointPlanEditorialAgentSettings.from_env()
+        if editorial_settings is not None:
+            from .joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
+            owned_joint_plan_editorial_client = AgentClient(editorial_settings.base_url, editorial_settings.token)
+            joint_plan_editorial_gateway = JointPlanEditorialAgentGateway(owned_joint_plan_editorial_client,
+                editorial_settings.revision, skill_repository=evaluation_skills)
     joint_plan_workflow = JointPlanWorkflow(joint_plan_store, joint_plan_gateway, enabled=joint_gate,
         method_adapter=skill_adapter if callable(getattr(skill_adapter, 'pin', None)) else method_adapter,
-        resource_planner=resource_planner)
+        resource_planner=resource_planner, editorial_gateway=joint_plan_editorial_gateway)
     motion_workflow = MotionWorkflow(motion_store, motion_gateway, enabled=motion_gate,
                                     process_gateway=process_gateway, process_enabled=process_gate,
                                     creative_gateway=creative_gateway, creative_enabled=creative_gate,
@@ -1014,6 +1031,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             owned_skill_client.close()
         if owned_joint_plan_client:
             owned_joint_plan_client.close()
+        if owned_joint_plan_editorial_client:
+            owned_joint_plan_editorial_client.close()
         if owned_resource_planning_client:
             owned_resource_planning_client.close()
         if owned_film_client:
@@ -1525,7 +1544,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def generate_joint_plan(project_id: str, body: JointPlanRequest, owner=Depends(mutation),
                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         joint_plan_workflow.require_gateway()
-        return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key))
+        return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key),
+            freeze_editorial_skill=joint_plan_workflow.freeze_editorial_skill if editorial_gate else None)
 
     @app.post('/api/projects/{project_id}/joint-plan/adopt')
     @app.post('/api/v1/projects/{project_id}/joint-plan/adopt')

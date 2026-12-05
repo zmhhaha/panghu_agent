@@ -49,9 +49,11 @@ def animation_profile_bundles():
         video_picture_review_v2 as picture_review_v2,
         video_reference_learning as reference_learning,
         video_joint_plan_skills as joint_skills, video_resource_plan as resource_plan,
+        video_joint_plan_editorial as editorial,
         video_joint_plan_mixed as mixed_joint, video_animation_film_module_mixed as mixed_film,
         video_resource_plan_mixed as mixed_resource)
     return (
+        (editorial.BUNDLE_ROOT, editorial.BUNDLE_FILES, editorial.verified_bundle),
         (mixed_joint.BUNDLE_ROOT, mixed_joint.BUNDLE_FILES, mixed_joint.verified_bundle),
         (mixed_joint.bundle_root('video-joint-plan-v5'), mixed_joint.BUNDLE_FILES,
          lambda: mixed_joint.verified_bundle('video-joint-plan-v5')),
@@ -577,6 +579,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
         'agent_service/resources/video-resource-plan-v2/' + name
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
+        'agent_service/resources/video-joint-plan-editorial-review-v1/' + name
+        for name in ('manifest.json', 'CONTRACT.md')} | {
             'agent_service/resources/picture-learning-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'learning-procedure/SKILL.md')} | {
             'agent_service/resources/picture-review-v2/' + name

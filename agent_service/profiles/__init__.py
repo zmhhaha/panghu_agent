@@ -19,6 +19,11 @@ def implementation_for_binding(policy):
 
 
 def implementation(name, revision='1'):
+    if name == 'video.joint-plan-editorial-review.v1':
+        if revision != '1':
+            raise ValueError('No reviewed profile implementation')
+        from .video_joint_plan_editorial import VideoJointPlanEditorialProfile
+        return VideoJointPlanEditorialProfile()
     if name in {'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'}:
         if revision != '1':
             raise ValueError('No reviewed profile implementation')

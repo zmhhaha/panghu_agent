@@ -1,12 +1,14 @@
 """Exact original review input identity plus optional frozen evaluation content.
 
 This does not approve an image, copy acceptance, or loosen custody checks. Only
-the four existing review roles can add a verified evaluation content binding.
+registered review roles can add a verified evaluation content binding.
 """
+from agent_service.evaluation_skills import EDITORIAL_SKILL_ID
 from agent_service.profiles.evaluation_skill_task import FIELD
 
 
 REVIEW_SKILLS = {
+    'video.joint-plan-editorial-review.v1': EDITORIAL_SKILL_ID,
     'video.animation-review.v4': 'production-review',
     'video.animation-method-review.v2': 'effect-review',
     'video.picture-learning-review.v1': 'picture-learning-review',

@@ -102,6 +102,15 @@ python -m agent_service.deploy.evaluation_skill_release `
 
 能力 A/B 的直接模型路径另外保存 `model-attempt.json`、`model-receipt.json`、`evaluation-skill-delivery.json`，校验实际传输 system prompt SHA 与请求 SHA，且图像交付收据必须绑定同一个请求。它仍明确 `model_understanding_verified: false`，不能推导审美质量已经提升。上述实现验证没有产生新的付费复评，也没有证明音频听感能力。
 
+
+## 联合策划草案评审
+
+`joint-plan-editorial-review` 用于联合策划提交草案后、资源策划和采纳前。独立 Agent 读取创作要求、顺序镜头、旁白、画面动作、计划时长及采用的参考技法。评审结果逐项记录草案依据、对观众的影响和建议改法。通过后才能策划资源或采纳。需要修改时保留草案和评语，下次统筹时可把意见写进制作要求。关键镜头预览仍负责验证实际读屏时间、声音和画面。
+
+每次提交固定草案摘要、评审报告摘要、Skill 发布标识和 Git 提交。已保存的评审使用原始 Skill 快照恢复，后续新提交可以使用更新的发布版本。制作 WikiSkill 的开关独立于这个评审。
+
+首次启用需要准入 `video.joint-plan-editorial-review.v1`，部署接受独立身份 `video-joint-plan-editorial` 的路由，并编译包含新 Skill 的版本。使用上文的发布编译命令并增加 `--include-joint-plan-editorial-review`。在 Workbench 将评审 Skill 目录和目录摘要指向同一份发布包，配置 `VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_AGENT_URL` 和 `VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_AGENT_TOKEN_FILE` 后，设置 `VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED=1`。已接收的旧任务依照提交时的设置继续运行。
+
 ## Same-content failure recovery
 
 Stopped failed reviews can explicitly request `mode: "recheck"` through the

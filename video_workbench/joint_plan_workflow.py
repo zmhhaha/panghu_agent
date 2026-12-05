@@ -7,6 +7,7 @@ import time
 
 from agent_service.contracts import ServiceError
 from .joint_plan_store import ACTIVE
+from .joint_plan_editorial_review import JointPlanEditorialReview, EDITORIAL_TRANSPORT_ERRORS
 
 
 LOG = logging.getLogger(__name__)
@@ -14,12 +15,15 @@ CANCEL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
 
 
 class JointPlanWorkflow:
-    def __init__(self, store, gateway=None, *, enabled=False, method_adapter=None, resource_planner=None):
+    def __init__(self, store, gateway=None, *, enabled=False, method_adapter=None, resource_planner=None,
+                 editorial_gateway=None):
         if type(enabled) is not bool:
             raise ValueError('An explicit boolean joint_plan feature gate is required')
         self.store, self.gateway, self.enabled = store, gateway, enabled
         self.method_adapter = method_adapter
         self.resource_planner = resource_planner
+        self.editorial_review = (JointPlanEditorialReview(store, editorial_gateway)
+                                 if editorial_gateway is not None else None)
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.thread = None
@@ -30,6 +34,11 @@ class JointPlanWorkflow:
         if self.gateway is None:
             raise ServiceError('agent_not_configured', 503)
         return self.gateway
+
+    def freeze_editorial_skill(self):
+        if self.editorial_review is None:
+            raise ServiceError('joint_plan_editorial_unavailable', 503)
+        return self.editorial_review.gateway.freeze_skill()
 
     def start(self):
         # Disabling new admission must still drain already admitted jobs.
@@ -57,7 +66,12 @@ class JointPlanWorkflow:
                 except ServiceError as exc:
                     current = self.store.operation(op['id'])
                     resource = current.get('resource_planning')
-                    if resource and resource.get('submit_attempted') and not resource.get('stop_proven'):
+                    editorial = current.get('editorial_review')
+                    if editorial and resource is None:
+                        transient = exc.status >= 500 and exc.code.startswith(EDITORIAL_TRANSPORT_ERRORS)
+                        self.store.update_editorial(op['id'], dict(error=exc.code),
+                            terminal=None if editorial['submit_attempted'] or transient else 'failed')
+                    elif resource and resource.get('submit_attempted') and not resource.get('stop_proven'):
                         self.store.update_operation(op['id'], error=exc.code)
                     elif resource and self.resource_planner is not None:
                         self.resource_planner._update(op['id'], dict(stop_proven=True, error=exc.code), terminal='failed')
@@ -81,6 +95,13 @@ class JointPlanWorkflow:
                 self.store.update_operation(op['id'], error='resource_planning_unavailable')
                 return
             self.resource_planner.advance(op['id'], enabled=self.enabled)
+            return
+        if 'editorial_review' in op:
+            if self.editorial_review is None:
+                self.store.update_editorial(op['id'], dict(error='joint_plan_editorial_unavailable'),
+                    terminal=None if op['editorial_review']['submit_attempted'] else 'failed')
+            else:
+                self.editorial_review.advance(op, enabled=self.enabled)
             return
         if not self.enabled and not op['submit_attempted'] and not op['job_id']:
             self.store.update_operation(op['id'], status='cancelled', error='joint_plan_disabled')

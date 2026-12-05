@@ -117,6 +117,109 @@ def adopt(client, app, project, candidate):
         expected_revision=current['revision'], version_id=candidate['id'], expected_head_version_id=None))
 
 
+class EditorialGateway:
+    profile = 'video.joint-plan-editorial-review.v1'
+    profile_revision = '1'
+
+    def __init__(self, verdict, lose_response=False):
+        self.verdict = verdict
+        self.lose_response = lose_response
+        self.jobs = {}
+        self.submits = 0
+
+    def freeze_skill(self):
+        import hashlib
+        from agent_service.evaluation_skills import BINDING_SCHEMA, EDITORIAL_SKILL_ID, SOURCE_REPOSITORY
+        from agent_service.profiles.video_joint_plan_editorial import BUNDLE_MANIFEST_SHA256
+        files = {'SKILL.md': 'Editorial review', 'references/guidance.md': 'Use evidence'}
+        manifest = [dict(path=path, bytes=len(value), sha256=hashlib.sha256(value.encode()).hexdigest())
+                    for path, value in files.items()]
+        skill = dict(schema=BINDING_SCHEMA, skill_id=EDITORIAL_SKILL_ID, content_version='test-1',
+            source_repository=SOURCE_REPOSITORY, source_commit='a' * 40, catalog_sha256='b' * 64,
+            package_sha256=digest(dict(skill_id=EDITORIAL_SKILL_ID, files=manifest)), provenance_sha256='c' * 64,
+            framework_recipe_sha256=BUNDLE_MANIFEST_SHA256, file_manifest=manifest, files=files)
+        return dict(skill, sha256=digest(skill))
+
+    def document(self, brief, draft, skill):
+        from video_workbench.joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
+        return JointPlanEditorialAgentGateway.document(brief, draft, skill)
+
+    def upload(self, document):
+        return dict(input_id=str(uuid4()), sha256=digest({
+            key: value for key, value in document.items() if key != 'evaluation_skill_binding'}))
+
+    def submit(self, operation_id, document, deadline_at, input_ref=None):
+        assert document['draft']['shots'][0]['narration'] == '任务先进入队列。'
+        assert document['brief']['goal'] == '理解队列'
+        self.submits += 1
+        job = dict(job_id=str(uuid4()), state='running')
+        self.jobs[operation_id] = job
+        if self.lose_response:
+            raise ServiceError('service_timeout', 504)
+        return job
+
+    def lookup(self, operation_id):
+        return self.jobs[operation_id]
+
+    def poll(self, job_id):
+        attempt_id = str(uuid4())
+        return dict(job_id=job_id, state='completed', stop_proven=True,
+            attempt=dict(attempt_id=attempt_id, fence=1), pins=dict(profile=self.profile, profile_revision='1'),
+            stop_proof=dict(stop_proven=True, attempt_id=attempt_id, fence=1, request_sha256='a' * 64,
+                result_sha256='b' * 64, resource_ids=['worker'], observed_at=1))
+
+    def collect(self, job_id, checksum, document):
+        from video_workbench.joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
+        from agent_service.profiles.video_joint_plan_editorial import OUTPUT_SCHEMA
+        findings = [] if self.verdict == 'approve' else [dict(severity='blocking', category='pacing',
+            shot_id='segment-0', evidence='任务先进入队列。', impact='旁白重复首镜画面', recommendation='压缩重复的解释')]
+        result = dict(schema_version=OUTPUT_SCHEMA, input_sha256=checksum, skill_sha256=document['skill_sha256'],
+                      review=dict(verdict=self.verdict, summary='评审意见', findings=findings))
+        return JointPlanEditorialAgentGateway.result_validator(result, checksum, document)
+
+
+@pytest.mark.parametrize('verdict,resource,lose_response', [
+    ('approve', False, False), ('approve', True, True), ('revise', True, False),
+])
+def test_independent_editorial_stage_controls_adoption_and_resource_dispatch(tmp_path, verdict, resource, lose_response):
+    editorial = EditorialGateway(verdict, lose_response)
+    app = create_app(db_path=tmp_path / 'review.db', local_mode=True, background=False,
+        joint_plan_gateway=Gateway(), joint_plan_enabled=True, trusted_hosts={'testserver'},
+        joint_plan_editorial_gateway=editorial, joint_plan_editorial_enabled=True,
+        resource_planning_gateway=object() if resource else None)
+    workflow = app.state.joint_plan_workflow
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='任务旅程',
+            script='任务先进入队列。执行器再处理任务。', style='清晰图解')).json()
+        request = start(client, project, brief=dict(audience='成人', goal='理解队列', tone='conversational'),
+                        use_wikiskill=False)
+        assert request.status_code == 202, request.text
+        operation_id = request.json()['id']
+        workflow.tick()
+        version_id = workflow.store.operation(operation_id)['version_id']
+        pending = workflow.store.version('local-developer', version_id)
+        assert pending['editorial_review']['status'] == 'pending'
+        assert pending['adoptable'] is False
+        assert 'resource_planning' not in workflow.store.operation(operation_id)
+        assert adopt(client, app, project, pending).status_code == 409
+        workflow.tick()
+        if lose_response:
+            assert workflow.store.operation(operation_id)['editorial_review']['status'] == 'submission_unknown'
+            workflow.tick()
+        assert editorial.submits == 1
+        finished = workflow.store.version('local-developer', version_id)
+        review = finished['editorial_review']
+        assert review['status'] == ('approved' if verdict == 'approve' else 'revision_required')
+        assert review['skill']['source_commit'] == 'a' * 40
+        assert review['report']['verdict'] == verdict
+        assert review['draft_sha256'] == digest(finished['result'])
+        assert review['report_sha256'] == digest(review['report'])
+        assert ('resource_planning' in workflow.store.operation(operation_id)) == (verdict == 'approve' and resource)
+        allowed = verdict == 'approve' and not resource
+        assert finished['adoptable'] == allowed
+        response = adopt(client, app, project, finished)
+        assert response.status_code == (200 if allowed else 409), response.text
 @pytest.mark.parametrize('instruction,scope_fits,continuity_fits', [
     ('请保留原稿。', True, True),
     ('字' * 1800, True, False),

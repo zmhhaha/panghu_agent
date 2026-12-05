@@ -13,6 +13,7 @@ from threading import Lock
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.evaluation_skills import receipt as evaluation_skill_receipt
 from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from .mixed_rendering import (
     validate_joint_plan_input, validate_joint_plan_result, planning_method_task,
@@ -150,7 +151,10 @@ class JointPlanStore:
 
     @staticmethod
     def _public(op):
-        return {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
+        value = {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
+        if 'editorial_review' in op:
+            value['editorial_review'] = {key: op['editorial_review'].get(key) for key in ('status', 'error', 'job_id')}
+        return value
 
     @staticmethod
     def _op(db, operation_id, owner=None):
@@ -238,7 +242,14 @@ class JointPlanStore:
         if admission is not None:
             version['rendering_admission'] = admission
         version['adoptable'] = (not version['stale'] and (admission is None or admission['compatible'])
+            and self._editorial_approved(version)
             and version.get('resource_planning', {}).get('status', 'completed') == 'completed')
+
+    @staticmethod
+    def _editorial_approved(version):
+        review = version.get('editorial_review')
+        return review is None or (review['status'] == 'approved'
+            and review.get('human_edited_result_sha256', review['draft_sha256']) == digest(version['result']))
 
     def project(self, owner, project_id):
         capabilities = self._rendering_capabilities(owner, project_id, cached=True)
@@ -292,7 +303,7 @@ class JointPlanStore:
                         'The resource planner decides availability, duration and placement.')
         return ''
 
-    def start(self, owner, project_id, request, idem, *, timeout=600):
+    def start(self, owner, project_id, request, idem, *, timeout=600, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction', 'preserve_script',
                      'library_release_id', 'use_wikiskill', 'rendering_engine'}
@@ -317,6 +328,7 @@ class JointPlanStore:
         if replay is not None:
             _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
+        editorial_skill = freeze_editorial_skill() if freeze_editorial_skill is not None else None
         capabilities = self._rendering_capabilities(owner, project_id)
         engines = list(self.allowed_engines if capabilities is None else sorted({
             row['engine'] for row in capabilities['routes'] if row['route'] == 'hyperframes-film'}))
@@ -408,6 +420,8 @@ class JointPlanStore:
             if library_binding is not None:
                 op['library_binding'] = library_binding
                 op['output_reserve_bytes'] = SKILL_OUTPUT_RESERVE_BYTES
+            if editorial_skill is not None:
+                op['editorial_skill'] = editorial_skill
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
             db.execute('INSERT INTO joint_plan_operations VALUES (?, ?, ?, ?, ?, ?)',
@@ -470,6 +484,7 @@ class JointPlanStore:
                             (owner, project_id)).fetchone()
         _require(latest is not None and latest['id'] == version['id']
             and not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+        _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
         stage = source.get('resource_planning')
         _require(request['expected_joint_input_sha256'] == source['input_sha256']
             and request['expected_joint_result_sha256'] == digest(version['result']),
@@ -699,7 +714,7 @@ class JointPlanStore:
     def complete(self, operation_id, result, *, resource_planning=False):
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] not in ACTIVE:
+            if op['status'] not in ACTIVE or op['version_id'] is not None:
                 return self._public(op)
             old_size = _size(op)
             project = self.store._project(db, op['owner'], op['project_id'])
@@ -741,23 +756,78 @@ class JointPlanStore:
                     version['resource_planning'] = dict(status='blocked', error=admission['error'])
                 _require(_size(version) <= op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) - 8192,
                     'joint_plan_candidate_too_large', 413)
-                op.update(status='running' if resource_planning else 'completed', error=None, version_id=version['id'])
-                if resource_planning:
-                    op['phase'] = 'resource-plan'
-                    op['resource_planning'] = dict(operation_id=str(uuid4()), status='pending', document=None,
-                        input_ref=None, job_id=None, submit_attempted=False, stop_proven=True,
-                        cancel_attempts=0, next_cancel_at=0, error=None)
-                    version['resource_planning'] = dict(status='pending', profile=('video.resource-plan.v2'
-                        if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video.resource-plan.v1'),
-                        origin='agent_resource_planner', operation_id=op['resource_planning']['operation_id'])
+                editorial_pending = 'editorial_skill' in op
+                op.update(status='running' if editorial_pending or resource_planning else 'completed',
+                          error=None, version_id=version['id'])
+                if editorial_pending:
+                    op['editorial_review'] = dict(operation_id=str(uuid4()), status='pending',
+                        resource_after_approval=resource_planning, input_ref=None, job_id=None,
+                        submit_attempted=False, cancel_attempts=0, next_cancel_at=0, error=None)
+                    version['editorial_review'] = dict(status='pending', operation_id=op['editorial_review']['operation_id'],
+                        draft_sha256=digest(result))
+                elif resource_planning:
+                    self._queue_resources(op, version)
                 self._capacity(db, project['id'], extra_bytes=_size(version) + _size(op) - old_size,
-                    active_delta=0 if resource_planning else -1,
+                    active_delta=0 if editorial_pending or resource_planning else -1,
                     reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
                 db.execute('INSERT INTO joint_plan_versions VALUES (?, ?, ?, ?, ?)',
                            (version['id'], op['owner'], project['id'], op['id'], _json(version)))
             self._write_op(db, op)
             self.store._save(db, project)
             return self._public(op)
+
+    @staticmethod
+    def _queue_resources(op, version):
+        op['phase'] = 'resource-plan'
+        op['resource_planning'] = dict(operation_id=str(uuid4()), status='pending', document=None,
+            input_ref=None, job_id=None, submit_attempted=False, stop_proven=True,
+            cancel_attempts=0, next_cancel_at=0, error=None)
+        version['resource_planning'] = dict(status='pending', profile=('video.resource-plan.v2'
+            if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video-resource-plan.v1'),
+            origin='agent_resource_planner', operation_id=op['resource_planning']['operation_id'])
+
+    def update_editorial(self, operation_id, changes, *, claim=None, terminal=None, report=None):
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id)
+            stage = op['editorial_review']
+            if op['status'] not in ACTIVE or 'resource_planning' in op:
+                return None
+            now = time.time()
+            stopping = op['cancel_requested'] or now >= op['deadline_at']
+            if claim == 'submit' and (stage['submit_attempted'] or stopping):
+                return None
+            if claim == 'cancel':
+                attempt = stage['cancel_attempts']
+                delays = (2, 5, 15, 30)
+                if now < stage['next_cancel_at'] or attempt >= len(delays):
+                    return None
+                changes = dict(changes, cancel_attempts=attempt + 1, next_cancel_at=now + delays[attempt])
+            if 'input_ref' in changes and stage['input_ref'] is not None:
+                return op
+            version = self._version(db, op['owner'], op['version_id'])
+            previous_size = _size(op) + _size(version)
+            stage.update(deepcopy(changes))
+            if terminal is not None:
+                review = version['editorial_review']
+                if stopping:
+                    terminal, report = ('cancelled' if op['cancel_requested'] else 'timed_out'), None
+                stage['status'] = terminal
+                review.update(status=terminal, error=stage['error'], job_id=stage['job_id'],
+                    skill=evaluation_skill_receipt(op['editorial_skill']), input_sha256=stage.get('input_sha256'))
+                if report is not None:
+                    review.update(report=deepcopy(report), report_sha256=digest(report))
+                if terminal == 'approved' and stage['resource_after_approval']:
+                    self._queue_resources(op, version)
+                else:
+                    state = {'approved': 'completed', 'revision_required': 'needs_input'}.get(terminal, terminal)
+                    op.update(status=state, error=stage['error'])
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) + _size(version) - previous_size,
+                active_delta=0 if op['status'] in ACTIVE else -1,
+                reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
+            self._write_op(db, op)
+            if terminal is not None:
+                db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version['id']))
+            return op
 
     @staticmethod
     def _require_idle(db, project_id):
@@ -781,6 +851,8 @@ class JointPlanStore:
             scene['communication_objective'] = deepcopy(objective)
         if edited['result'] == version['result']:
             return version
+        if 'editorial_review' in edited:
+            edited['editorial_review']['human_edited_result_sha256'] = digest(edited['result'])
         _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
                  .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
         version_id = str(uuid4())
@@ -808,6 +880,7 @@ class JointPlanStore:
             head = self._head(db, owner, project_id)
             _require(head['version_id'] == request['expected_head_version_id'], 'joint_plan_head_conflict', 409)
             _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+            _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
             admission = self._rendering_admission(version, capabilities)
             if version['id'] != head['version_id'] and admission is not None and not admission['compatible']:
                 error = ServiceError(admission['error'], 409)
