@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .remote_reference_media import SOURCE_ACQUISITION_ERRORS, normalize_source_url
+from .sound_learning_media import MAX_WINDOW_SECONDS, WINDOW_SECONDS
 
 
 TARGETS = ('narration', 'music', 'sound_effects')
@@ -110,13 +111,18 @@ class SoundLearningService:
         self.worker = None
         self.engine_closed = False
         with self._db(write=True) as db:
-            db.execute('''CREATE TABLE IF NOT EXISTS sound_learning_sources (
+            db.execute(f'''CREATE TABLE IF NOT EXISTS sound_learning_sources (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_id TEXT NOT NULL,
                 request_sha256 TEXT NOT NULL, url TEXT NOT NULL, targets TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT '', results TEXT, error TEXT,
                 state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
-                deadline_at REAL, UNIQUE (owner, request_id)
+                deadline_at REAL, sample_seconds INTEGER NOT NULL DEFAULT {WINDOW_SECONDS},
+                UNIQUE (owner, request_id)
             )''')
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(sound_learning_sources)')}
+            if 'sample_seconds' not in columns:
+                db.execute(f'ALTER TABLE sound_learning_sources '
+                           f'ADD COLUMN sample_seconds INTEGER NOT NULL DEFAULT {WINDOW_SECONDS}')
             db.execute('CREATE INDEX IF NOT EXISTS sound_learning_queue '
                        'ON sound_learning_sources(state, created_at)')
             db.execute('CREATE INDEX IF NOT EXISTS sound_learning_owner '
@@ -141,7 +147,9 @@ class SoundLearningService:
     @staticmethod
     def _public(row):
         targets = json.loads(row['targets'])
-        document = {key: row[key] for key in ('id', 'url', 'title', 'state', 'created_at', 'updated_at')}
+        document = {key: row[key] for key in (
+            'id', 'url', 'title', 'state', 'created_at', 'updated_at', 'sample_seconds'
+        )}
         document['targets'] = targets
         if row['error']:
             document['error'] = row['error']
@@ -161,16 +169,21 @@ class SoundLearningService:
         document['results'] = results
         return document
 
-    def submit_source(self, owner, request_id, source_url, targets):
+    def submit_source(self, owner, request_id, source_url, targets, *, sample_seconds=WINDOW_SECONDS):
         _owner_check(owner)
         if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
             raise ServiceError('sound_learning_request_id_invalid', 422)
         if (not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= len(TARGETS)
                 or any(target not in TARGETS for target in targets) or len(set(targets)) != len(targets)):
             raise ServiceError('sound_learning_targets_invalid', 422)
+        if type(sample_seconds) is not int or not WINDOW_SECONDS <= sample_seconds <= MAX_WINDOW_SECONDS:
+            raise ServiceError('sound_learning_sample_seconds_invalid', 422)
         targets = [target for target in TARGETS if target in targets]
         url = normalize_source_url(source_url)
-        request_sha256 = digest({'url': url, 'targets': targets})
+        request = {'url': url, 'targets': targets}
+        if sample_seconds != WINDOW_SECONDS:
+            request['sample_seconds'] = sample_seconds
+        request_sha256 = digest(request)
         with self._db(write=True) as db:
             row = db.execute('SELECT * FROM sound_learning_sources WHERE owner=? AND request_id=?',
                              (owner, request_id)).fetchone()
@@ -183,9 +196,9 @@ class SoundLearningService:
             source_id = uuid4().hex
             now = self.clock()
             db.execute('''INSERT INTO sound_learning_sources
-                (id, owner, request_id, request_sha256, url, targets, state, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)''',
-                (source_id, owner, request_id, request_sha256, url, json.dumps(targets), now, now))
+                (id, owner, request_id, request_sha256, url, targets, state, created_at, updated_at, sample_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)''',
+                (source_id, owner, request_id, request_sha256, url, json.dumps(targets), now, now, sample_seconds))
             document = self._public(self._row(db, owner, source_id))
         self.wake.set()
         return document
@@ -231,7 +244,11 @@ class SoundLearningService:
         targets = json.loads(row['targets'])
         directory = self.evidence_dir / row['id']
         directory.mkdir(parents=True, exist_ok=True)
-        study = self.engine.study(row['url'], targets, evidence_dir=directory, deadline_at=row['deadline_at'])
+        options = {}
+        if row['sample_seconds'] != WINDOW_SECONDS:
+            options['sample_seconds'] = row['sample_seconds']
+        study = self.engine.study(row['url'], targets, evidence_dir=directory, deadline_at=row['deadline_at'],
+                                  **options)
         title = study['title']
         if not isinstance(title, str) or not title.strip():
             raise ValueError('Invalid sound learning source title')

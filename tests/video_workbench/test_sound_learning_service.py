@@ -1,3 +1,5 @@
+import sqlite3
+
 from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -77,6 +79,42 @@ def test_interrupted_sound_study_expires_without_replaying_same_request(tmp_path
     assert engine.calls == []
 
 
+def test_old_sound_database_and_requests_keep_twelve_second_default(tmp_path):
+    database = tmp_path / 'library.db'
+    original = SoundLearningService(database, EvidenceEngine())
+    queued = original.submit_source('owner', 'first', URL, ['narration'])
+    with sqlite3.connect(database) as connection:
+        connection.execute('ALTER TABLE sound_learning_sources DROP COLUMN sample_seconds')
+
+    reopened = SoundLearningService(database, EvidenceEngine())
+    assert reopened.submit_source('owner', 'first', URL, ['narration'], sample_seconds=12) == queued
+    assert reopened.advance()
+    assert reopened.get_source('owner', queued['id'])['sample_seconds'] == 12
+
+
+def test_long_sound_request_survives_restart_and_checks_idempotency(tmp_path):
+    class LongEvidenceEngine(EvidenceEngine):
+        def study(self, source_url, targets, *, evidence_dir, deadline_at, sample_seconds):
+            assert sample_seconds == 45
+            result = super().study(source_url, targets, evidence_dir=evidence_dir, deadline_at=deadline_at)
+            result['results']['sound_effects']['evidence'][0]['end_seconds'] = 48
+            return result
+
+    database = tmp_path / 'library.db'
+    service = SoundLearningService(database, LongEvidenceEngine())
+    queued = service.submit_source('owner', 'long', URL, ['sound_effects'], sample_seconds=45)
+    assert queued['sample_seconds'] == 45
+    reopened = SoundLearningService(database, LongEvidenceEngine())
+    assert reopened.submit_source('owner', 'long', URL, ['sound_effects'], sample_seconds=45) == queued
+    with pytest.raises(ServiceError, match='sound_learning_request_conflict'):
+        reopened.submit_source('owner', 'long', URL, ['sound_effects'])
+    assert reopened.advance()
+    completed = reopened.get_source('owner', queued['id'])
+    assert completed['sample_seconds'] == 45
+    clip = completed['results']['sound_effects']['evidence'][0]
+    assert clip['end_seconds'] - clip['start_seconds'] == 45
+
+
 def test_sound_acquisition_failure_remains_available_by_id(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ServiceError('sound_learning_audio_incomplete', 409)
@@ -110,9 +148,12 @@ def test_sound_http_only_serves_owner_evidence_referenced_by_results(tmp_path):
     client = TestClient(app)
     owner = {'x-owner': 'owner'}
     other = {'x-owner': 'other'}
-    response = client.post(SOURCES, json={'request_id': 'first', 'source_url': URL, 'targets': ['sound_effects']},
-                           headers=owner)
+    body = {'request_id': 'first', 'source_url': URL, 'targets': ['sound_effects']}
+    for invalid in (11, 61, True, '45', 45.5, None):
+        assert client.post(SOURCES, json={**body, 'sample_seconds': invalid}, headers=owner).status_code == 422
+    response = client.post(SOURCES, json=body, headers=owner)
     assert response.status_code == 202
+    assert response.json()['sample_seconds'] == 12
     source = f"{SOURCES}/{response.json()['id']}"
     assert service.advance() is True
     assert client.get(SOURCES, headers=other).json()['sources'] == []

@@ -39,6 +39,16 @@
         <label for="sound-source-url">B 站原片链接
           <input id="sound-source-url" type="url" name="source_url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off">
         </label>
+        <div class="sound-learning-duration">
+          <label for="sound-sample-seconds">每段连续采样时长</label>
+          <p class="muted small" id="sound-duration-instructions">原片较短时，按实际时长采样。</p>
+          <select id="sound-sample-seconds" name="sample_seconds" aria-describedby="sound-duration-instructions">
+            <option value="12">12 秒</option>
+            <option value="30">30 秒</option>
+            <option value="45" selected>45 秒</option>
+            <option value="60">60 秒</option>
+          </select>
+        </div>
         <fieldset class="sound-learning-targets" aria-describedby="sound-target-instructions">
           <legend>学习方向</legend>
           <p class="muted small" id="sound-target-instructions">至少选择一项，可多选。</p>

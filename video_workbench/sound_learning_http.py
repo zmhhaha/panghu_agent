@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_service.contracts import ServiceError
+from .sound_learning_media import MAX_WINDOW_SECONDS, WINDOW_SECONDS
 
 
 class SubmitSoundSource(BaseModel):
@@ -15,6 +16,7 @@ class SubmitSoundSource(BaseModel):
     request_id: str = Field(min_length=1, max_length=96)
     source_url: str = Field(min_length=1, max_length=4096)
     targets: list[Literal['narration', 'music', 'sound_effects']] = Field(min_length=1, max_length=3)
+    sample_seconds: int = Field(default=WINDOW_SECONDS, ge=WINDOW_SECONDS, le=MAX_WINDOW_SECONDS, strict=True)
 
 
 def register_sound_learning_routes(app, *, learning, identity, mutation):
@@ -32,7 +34,8 @@ def register_sound_learning_routes(app, *, learning, identity, mutation):
 
     @router.post('', status_code=202)
     def submit_source(body: SubmitSoundSource, owner=Depends(mutation)):
-        return service().submit_source(owner, body.request_id, body.source_url, body.targets)
+        return service().submit_source(owner, body.request_id, body.source_url, body.targets,
+                                       sample_seconds=body.sample_seconds)
 
     @router.get('/{source_id}')
     def get_source(source_id: str, owner=Depends(identity)):

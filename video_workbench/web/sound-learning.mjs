@@ -97,6 +97,7 @@ function mount(doc) {
   if (!get('sound-learning-app')) return;
   const form = get('sound-learning-form');
   const input = get('sound-source-url');
+  const duration = get('sound-sample-seconds');
   const list = get('sound-learning-list');
   const detail = get('sound-learning-detail');
   const count = get('sound-learning-count');
@@ -189,6 +190,9 @@ function mount(doc) {
       message.setAttribute('role', 'alert');
       detail.append(message);
       return;
+    }
+    if (Number.isInteger(row.sample_seconds) && row.sample_seconds > 12 && row.sample_seconds <= 60) {
+      detail.append(element('p', `单段目标时长 ${row.sample_seconds} 秒`, 'learning-meta'));
     }
     if (row.error) detail.append(element('p', issueText(row.error, '未能完成原片学习，请核对原片是否仍可播放。'), 'learning-meta'));
     for (const target of row.targets) {
@@ -309,6 +313,7 @@ function mount(doc) {
   function updateForm() {
     const canSubmit = available && /^[\w-]{43}$/.test(token);
     input.disabled = !canSubmit || busy;
+    duration.disabled = input.disabled;
     for (const choice of choices) choice.disabled = !canSubmit || busy;
     submit.disabled = !canSubmit || busy || !selectedTargets().length;
     get('sound-learning-unavailable').hidden = canSubmit;
@@ -345,7 +350,7 @@ function mount(doc) {
     if (submit.disabled) return;
     const sourceUrl = input.value.trim();
     if (!timestampLink(sourceUrl, null)) return notification(null, new Error('请输入有效的原片播放页链接。'));
-    start({source_url: sourceUrl, targets: selectedTargets()});
+    start({source_url: sourceUrl, targets: selectedTargets(), sample_seconds: Number(duration.value)});
   });
   get('sound-learning-refresh').addEventListener('click', () => {
     notification();

@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from types import SimpleNamespace
+import wave
 
 import pytest
 
@@ -11,7 +12,7 @@ from agent_service.contracts import ServiceError
 from test_remote_reference_media import Transport
 from video_workbench.narrative_learning_media import BilibiliNarrativeSource
 from video_workbench.remote_reference_media import RemoteReferenceMedia
-from video_workbench.sound_learning_media import SoundLearningMedia
+from video_workbench.sound_learning_media import SoundLearningMedia, _windows
 
 
 BILI = 'https://www.bilibili.com/video/BV1BxWu6SESe/?p=1'
@@ -55,10 +56,10 @@ class RangeTransport(Transport):
         return super().open(url, budget=budget, method=method, headers=headers)
 
 
-def _collector(tmp_path, monkeypatch, media_files, recognizer=None):
+def _collector(tmp_path, monkeypatch, media_files, recognizer=None, *, duration=14):
     media = RemoteReferenceMedia(tmp_path / 'remote', transport=RangeTransport(media_files))
     descriptor = dict(source_url=BILI, source_id='bilibili:BV1BxWu6SESe:p1', title='Source audio',
-                      duration_seconds=14, width=160, height=90, source_snapshot_sha256='a' * 64)
+                      duration_seconds=duration, width=160, height=90, source_snapshot_sha256='a' * 64)
     monkeypatch.setattr(media, '_bilibili', lambda url, budget, *, include_tracks: (
         descriptor, VIDEO, {}, 1, [{'baseUrl': AUDIO}]))
     monkeypatch.setattr(media, '_json', lambda url, budget: {})
@@ -68,6 +69,44 @@ def _collector(tmp_path, monkeypatch, media_files, recognizer=None):
 def _streams(path):
     return json.loads(_run('ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,channels,duration',
                            '-of', 'json', str(path)))['streams']
+
+
+def test_selected_window_lengths_and_legacy_short_splits():
+    assert _windows(14) == [(0, 7), (7, 14)]
+    assert _windows(14, 60) == [(0, 14)]
+    assert _windows(61, 45) == [(0, 45)]
+    assert _windows(100, 45) == [(0, 45), (55, 100)]
+    assert _windows(300, 60) == [(0, 60), (80, 140), (160, 220), (240, 300)]
+
+
+@pytest.mark.parametrize('sample_seconds', [11, 61, 60.0, True])
+def test_collect_rejects_invalid_window_lengths(sample_seconds, tmp_path, monkeypatch):
+    collector = _collector(tmp_path, monkeypatch, {})
+    with pytest.raises(ServiceError, match='sound_learning_sample_seconds_invalid'):
+        collector.collect(BILI, ('narration',), evidence_dir=tmp_path / 'evidence', sample_seconds=sample_seconds)
+
+
+def test_minute_evidence_stays_continuous_and_transcribable(tmp_path, monkeypatch, media_files):
+    audio = tmp_path / 'long.m4a'
+    _run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000:duration=62',
+         '-c:a', 'aac', '-movflags', '+faststart', str(audio))
+
+    def transcribe(path, *, deadline_at):
+        with wave.open(str(path), 'rb') as source:
+            assert source.getnchannels() == 1
+            assert source.getframerate() == 16000
+            assert source.getnframes() == 60 * 16000
+        return [{'start_seconds': 58, 'end_seconds': 59, 'text': 'Near the end', 'needs_review': True}]
+
+    recognizer = SimpleNamespace(transcribe=transcribe)
+    collector = _collector(tmp_path, monkeypatch, {**media_files, AUDIO: audio.read_bytes()}, recognizer, duration=63)
+    output = tmp_path / 'evidence'
+    result = collector.collect(BILI, ('narration',), evidence_dir=output, sample_seconds=60)
+    window, = result['windows']
+    assert (window['start_seconds'], window['end_seconds']) == (0, 60)
+    assert window['speech_status'] == 'observed'
+    assert window['speech'][0]['end_seconds'] == 59
+    assert float(_streams(output / window['filename'])[0]['duration']) == pytest.approx(60, abs=0.03)
 
 
 def test_collect_measured_stereo_and_synchronized_video(tmp_path, monkeypatch, media_files):

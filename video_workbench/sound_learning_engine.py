@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .animation_lab_model import ModelError
+from .sound_learning_media import WINDOW_SECONDS
 
 
 _TARGETS = {
@@ -54,8 +55,11 @@ class SoundLearningEngine:
     def close(self):
         self.model.close()
 
-    def study(self, source_url, targets, *, evidence_dir, deadline_at):
-        acquired = self.media.collect(source_url, targets, evidence_dir=evidence_dir, deadline_at=deadline_at)
+    def study(self, source_url, targets, *, evidence_dir, deadline_at, sample_seconds=WINDOW_SECONDS):
+        settings = {'evidence_dir': evidence_dir, 'deadline_at': deadline_at}
+        if type(sample_seconds) is not int or sample_seconds != WINDOW_SECONDS:
+            settings['sample_seconds'] = sample_seconds
+        acquired = self.media.collect(source_url, targets, **settings)
         windows = {f'w{index}': window for index, window in enumerate(acquired['windows'], start=1)}
         results = {}
         for target in targets:
@@ -112,6 +116,12 @@ def _image_part(path):
 
 
 def _messages(target, instruction, title, targets, windows):
+    if any(window['end_seconds'] - window['start_seconds'] > WINDOW_SECONDS + 1e-6 for window in windows.values()):
+        instruction += (
+            ' For a long window, include the approximate source-time subrange of each observation in its '
+            'description when supported by the evidence times. Use the full window bounds if the evidence '
+            'does not localize the event further. Do not infer exact word or event timings from coarse evidence.'
+        )
     context = {'source_title': title, 'target': target, 'selected_targets': targets}
     user = [{'type': 'text', 'text': json.dumps(context, ensure_ascii=False)}]
     for key, window in windows.items():

@@ -19,6 +19,7 @@ from .remote_reference_media import _Budget, _RangeProxy, normalize_source_url
 
 SOUND_TARGETS = frozenset({'narration', 'music', 'sound_effects'})
 WINDOW_SECONDS = 12
+MAX_WINDOW_SECONDS = 60
 MAX_WINDOWS = 4
 SAMPLE_RATE = 48000
 LEVEL_INTERVAL = 0.1
@@ -27,11 +28,15 @@ _LOCAL = SimpleNamespace(error=None)
 _FRAME_PTS = re.compile(r'\bpts_time:(-?\d+(?:\.\d+)?)')
 
 
-def _windows(duration):
-    count = min(MAX_WINDOWS, math.ceil(duration / WINDOW_SECONDS))
-    length = min(WINDOW_SECONDS, duration / count)
+def _windows(duration, sample_seconds=WINDOW_SECONDS):
+    if sample_seconds == WINDOW_SECONDS:
+        count = min(MAX_WINDOWS, math.ceil(duration / WINDOW_SECONDS))
+        length = min(WINDOW_SECONDS, duration / count)
+    else:
+        count = min(MAX_WINDOWS, max(1, math.floor(duration / sample_seconds)))
+        length = min(sample_seconds, duration)
     if count == 1:
-        return [(0, duration)]
+        return [(0, length)]
     return [(round(start, 6), round(start + length, 6)) for start in
             ((duration - length) * index / (count - 1) for index in range(count))]
 
@@ -119,10 +124,12 @@ class SoundLearningMedia:
             return duration
         return None
 
-    def collect(self, source_url, targets, *, evidence_dir, deadline_at=None):
+    def collect(self, source_url, targets, *, evidence_dir, deadline_at=None, sample_seconds=WINDOW_SECONDS):
         url = normalize_source_url(source_url)
         selected = set(targets)
         source_check(bool(selected) and selected <= SOUND_TARGETS, 'sound_learning_target_invalid')
+        source_check(type(sample_seconds) is int and WINDOW_SECONDS <= sample_seconds <= MAX_WINDOW_SECONDS,
+                     'sound_learning_sample_seconds_invalid')
         budget = _Budget(deadline_at, max_bytes=self.media.max_fetch_bytes)
         cid = None
         if urlsplit(url).hostname == 'www.bilibili.com':
@@ -157,7 +164,7 @@ class SoundLearningMedia:
                     audio_end = self._audio_coverage_end(proxy, budget)
                     if audio_end is not None:
                         sampling_duration = min(duration, audio_end)
-                for index, (start, end) in enumerate(_windows(sampling_duration), 1):
+                for index, (start, end) in enumerate(_windows(sampling_duration, sample_seconds), 1):
                     prefix = scratch / f'source-{index:02d}'
                     wav_path = prefix.with_suffix('.wav')
                     self.media._run([self.media.ffmpeg, '-nostdin', '-v', 'error', '-threads', '1',

@@ -8,9 +8,11 @@ class Media:
     def __init__(self, windows):
         self.windows = windows
         self.calls = []
+        self.settings = []
 
-    def collect(self, source_url, targets, **_settings):
+    def collect(self, source_url, targets, **settings):
         self.calls.append((source_url, targets))
+        self.settings.append(settings)
         return {'title': '原片', 'windows': self.windows}
 
 
@@ -37,6 +39,7 @@ def test_multiple_targets_share_source_and_keep_independent_outcomes(tmp_path):
                                                      evidence_dir=tmp_path, deadline_at=time.time() + 30)
 
     assert media.calls == [('https://www.bilibili.com/video/BV1xx', targets)]
+    assert 'sample_seconds' not in media.settings[0]
     assert len(model.requests) == 1
     assert report['results']['narration']['state'] == 'insufficient_evidence'
     assert report['results']['sound_effects']['state'] == 'insufficient_evidence'
@@ -45,6 +48,23 @@ def test_multiple_targets_share_source_and_keep_independent_outcomes(tmp_path):
     assert music['evidence'][0]['filename'] == 'source-01.m4a'
     assert music['candidates'][0]['start_seconds'] == 20
     assert 'spectrogram_path' in model.requests[0][1]['content'][2]['text']
+
+
+def test_selected_minute_reaches_collector_and_model_with_actual_timing(tmp_path):
+    window = dict(start_seconds=20, end_seconds=80, filename='source-01.m4a',
+                  measurements={'peak_dbfs': -10},
+                  speech=[{'start_seconds': 78, 'end_seconds': 80, 'text': '片段末尾的旁白'}])
+    media = Media([window])
+    model = Model([dict(summary='观察', candidates=[
+        dict(title='末尾留白', description='回看片段的后半段。', window_id='w1')])])
+    report = SoundLearningEngine(media, model).study('https://www.bilibili.com/video/BV1xx', ['narration'],
+                                                     evidence_dir=tmp_path, deadline_at=None, sample_seconds=60)
+    assert media.settings[0]['sample_seconds'] == 60
+    assert report['results']['narration']['evidence'][0]['end_seconds'] == 80
+    context = json.loads(model.requests[0][1]['content'][1]['text'])
+    assert (context['start_seconds'], context['end_seconds']) == (20, 80)
+    assert context['speech'][0]['start_seconds'] == 78
+    assert 'approximate source-time subrange' in model.requests[0][0]['content']
 
 
 def test_invalid_model_citation_leaves_other_target_usable(tmp_path):

@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {evidenceTime, mediaSource, soundLearningPath, soundLearningView, visibleSoundSources}
   from '../../video_workbench/web/sound-learning.mjs';
+import {createSoundRequest} from '../../video_workbench/web/sound-learning-request.mjs';
 import {verifiedPauseRecipes} from '../../video_workbench/web/sound-skill-view.mjs';
 
 test('the sound learning page requires the user to select directions', () => {
@@ -14,6 +15,32 @@ test('the sound learning page requires the user to select directions', () => {
   assert.match(html, /<noscript>/);
   const index = readFileSync(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
   assert.match(index, /href="\/dev\/sounds\/"/);
+});
+
+test('the form offers four continuous sampling lengths and defaults to 45 seconds', () => {
+  const html = readFileSync(new URL('../../video_workbench/web/sound-learning.html', import.meta.url), 'utf8');
+  const select = html.match(/<select\b[^>]*name="sample_seconds"[^>]*>([\s\S]*?)<\/select>/);
+  assert.ok(select);
+  const options = [...select[1].matchAll(/<option value="(\d+)"( selected)?>/g)];
+  assert.deepEqual(options.map(([, value]) => Number(value)), [12, 30, 45, 60]);
+  assert.deepEqual(options.filter(([, , selected]) => selected).map(([, value]) => Number(value)), [45]);
+});
+
+test('retry retains the requested sampling length and original request ID', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_path, options) => {
+    requests.push(JSON.parse(options.body));
+    if (requests.length === 1) throw new Error('network');
+    return Response.json({id: 'source'});
+  });
+  const request = createSoundRequest('test-token');
+  const endpoint = '/api/v1/sound-learning/sources';
+  const body = {source_url: 'https://www.bilibili.com/video/BV1XKyfzEECR/', targets: ['narration'], sample_seconds: 60};
+  await assert.rejects(request(endpoint, body));
+  await request(endpoint, body);
+  assert.equal(requests[0].sample_seconds, 60);
+  assert.ok(requests[0].request_id);
+  assert.deepEqual(requests[1], requests[0]);
 });
 
 test('sound evidence time labels retain subsecond ranges', () => {
