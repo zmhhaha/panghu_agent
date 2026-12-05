@@ -13,11 +13,17 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from .remote_reference_media import normalize_source_url
+from .remote_reference_media import SOURCE_ACQUISITION_ERRORS, normalize_source_url
 from .wikiskill_targets import narrative_production_guidance, target_catalogue, target_ids
 
 
 LIBRARIES = frozenset({'script', 'storyboard'})
+_SOURCE_ACQUISITION_ERRORS = SOURCE_ACQUISITION_ERRORS | {
+    'narrative_audio_incomplete',
+    'narrative_source_duration_unsupported',
+    'narrative_video_incomplete',
+    'remote_reference_quality_changed',
+}
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 TASK_SECONDS = 60 * 60
 LOGGER = logging.getLogger(__name__)
@@ -345,6 +351,8 @@ class NarrativeLearningService:
     def _source_public(row, *, details=False, transcript=None):
         public = {key: row[key] for key in ('id', 'url', 'state', 'stage', 'error', 'created_at', 'updated_at')}
         public.update(title=row['url'], topic=None)
+        if row['state'] == 'failed' and not row['study'] and row['error'] in _SOURCE_ACQUISITION_ERRORS:
+            public['source_acquisition_failed'] = True
         if 'storyboard_source_id' in row.keys() and row['storyboard_source_id']:
             public['storyboard_source_id'] = row['storyboard_source_id']
             public['title'] = row['storyboard_title'] or row['url']

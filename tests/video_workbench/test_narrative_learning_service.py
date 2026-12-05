@@ -65,6 +65,27 @@ def learn(service, domain, index, *, owner='alice'):
 
 
 @pytest.mark.parametrize('domain', ['script', 'storyboard'])
+@pytest.mark.parametrize(('code', 'acquisition_failed'), [
+    ('remote_reference_source_unavailable', True),
+    ('narrative_video_incomplete', True),
+    ('narrative_model_call_failed', False),
+    ('narrative_source_no_audio', False),
+    ('remote_reference_deadline_exhausted', False),
+])
+def test_source_history_distinguishes_acquisition_from_other_failures(service, monkeypatch, domain, code,
+                                                                   acquisition_failed):
+    def fail(*args, **kwargs):
+        raise ServiceError(code, 502)
+
+    monkeypatch.setattr(service.engine, 'analyze', fail)
+    source = learn(service, domain, 0)
+    listed, = service.list_sources('alice', domain)
+    for row in (source, listed):
+        assert row['state'] == 'failed' and row['error'] == code
+        assert row.get('source_acquisition_failed', False) is acquisition_failed
+
+
+@pytest.mark.parametrize('domain', ['script', 'storyboard'])
 def test_automatic_completion_publishes_timed_evidence_without_comparison(tmp_path, domain):
     path = tmp_path / 'automatic.db'
     engine = Engine()

@@ -73,7 +73,26 @@ def test_interrupted_sound_study_expires_without_replaying_same_request(tmp_path
     replay = reopened.submit_source('owner', 'first', URL, ['narration'])
     assert replay['state'] == 'failed'
     assert replay['error'] == 'sound_learning_timed_out'
+    assert not replay.get('source_acquisition_failed')
     assert engine.calls == []
+
+
+def test_sound_acquisition_failure_remains_available_by_id(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise ServiceError('sound_learning_audio_incomplete', 409)
+
+    engine = EvidenceEngine()
+    monkeypatch.setattr(engine, 'study', fail)
+    database = tmp_path / 'library.db'
+    service = SoundLearningService(database, engine)
+    queued = service.submit_source('owner', 'first', URL, ['narration'])
+    assert service.advance()
+    reopened = SoundLearningService(database)
+    source = reopened.get_source('owner', queued['id'])
+    assert reopened.list_sources('owner') == [source]
+    assert source['state'] == 'failed'
+    assert source['source_acquisition_failed'] is True
+    assert source['results']['narration']['reason'] == 'sound_learning_audio_incomplete'
 
 
 def test_sound_http_only_serves_owner_evidence_referenced_by_results(tmp_path):

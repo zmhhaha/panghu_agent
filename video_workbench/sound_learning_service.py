@@ -12,10 +12,15 @@ import time
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from .remote_reference_media import normalize_source_url
+from .remote_reference_media import SOURCE_ACQUISITION_ERRORS, normalize_source_url
 
 
 TARGETS = ('narration', 'music', 'sound_effects')
+_SOURCE_ACQUISITION_ERRORS = SOURCE_ACQUISITION_ERRORS | {
+    'narrative_source_duration_unsupported',
+    'sound_learning_audio_empty',
+    'sound_learning_audio_incomplete',
+}
 TASK_SECONDS = 60 * 60
 EVIDENCE_MEDIA_TYPES = {
     '.aac': 'audio/aac',
@@ -143,6 +148,8 @@ class SoundLearningService:
         if row['results'] is not None:
             results = json.loads(row['results'])
         elif row['state'] == 'failed':
+            if row['error'] in _SOURCE_ACQUISITION_ERRORS:
+                document['source_acquisition_failed'] = True
             results = {target: _failed_target(row['error']) for target in targets}
         else:
             return document

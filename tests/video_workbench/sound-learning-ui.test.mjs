@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {evidenceTime, mediaSource, soundLearningPath, soundLearningView} from '../../video_workbench/web/sound-learning.mjs';
+import {evidenceTime, mediaSource, soundLearningPath, soundLearningView, visibleSoundSources}
+  from '../../video_workbench/web/sound-learning.mjs';
 import {verifiedPauseRecipes} from '../../video_workbench/web/sound-skill-view.mjs';
 
 test('the sound learning page requires the user to select directions', () => {
@@ -38,6 +39,16 @@ test('sound learning uses source, comparison and knowledge views with stable lin
   assert.equal(soundLearningView('?view=skills&id=study'), 'skills');
   assert.equal(soundLearningPath('validations', {source_id: 'source', candidate_index: 0}),
     '/dev/sounds/?view=validations&source_id=source&candidate_index=0');
+});
+
+test('the source list excludes acquisition failures and keeps other learning outcomes', () => {
+  const completed = {id: 'completed', state: 'completed'};
+  const acquisitionFailure = {id: 'capture-failed', state: 'failed', source_acquisition_failed: true};
+  const analysisFailure = {id: 'analysis-failed', state: 'failed', source_acquisition_failed: false};
+  const insufficient = {id: 'insufficient', state: 'insufficient_evidence'};
+  const running = {id: 'running', state: 'running'};
+  assert.deepEqual(visibleSoundSources([completed, acquisitionFailure, analysisFailure, insufficient, running]),
+    [completed, analysisFailure, insufficient, running]);
 });
 
 test('the sound knowledge view shows only accepted comparisons', () => {

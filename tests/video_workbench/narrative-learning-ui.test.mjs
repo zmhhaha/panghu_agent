@@ -4,8 +4,30 @@ import test from 'node:test';
 import {comparisonFields, fieldText, targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
 import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
-  skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visualEvidenceTime}
+  skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visibleLearningRows, visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
+
+test('only source acquisition failures are removed from the displayed source history', () => {
+  const records = [
+    {id: 'working', state: 'running'},
+    {id: 'download', state: 'failed', source_acquisition_failed: true},
+    {id: 'model', state: 'failed', source_acquisition_failed: false},
+    {id: 'legacy', state: 'failed'},
+  ];
+  assert.deepEqual(visibleLearningRows('sources', records).map(row => row.id), ['working', 'model', 'legacy']);
+  assert.equal(visibleLearningRows('validations', records), records);
+  assert.equal(records.find(row => row.id === 'download').source_acquisition_failed, true);
+});
+
+test('source acquisition failures have a retry prompt and preserve more precise messages', () => {
+  assert.deepEqual(sourceIssue('remote_reference_fetch_failed', true), {
+    label: '未取得原片',
+    message: '未能从这个链接取得可用的原片。请检查链接和播放权限后重新提交。',
+    retry: true,
+  });
+  assert.equal(sourceIssue('narrative_source_duration_unsupported', true).label, '片长超出限制');
+  assert.equal(sourceIssue('narrative_model_call_failed').label, '分析未完成');
+});
 
 test('original video timestamps retain the Bilibili part', () => {
   assert.equal(timestampLink('https://www.bilibili.com/video/BV1example/?p=2', 14.7),

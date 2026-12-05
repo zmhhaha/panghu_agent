@@ -38,6 +38,22 @@ MAX_OVERVIEW_BYTES = 96 * 1024
 DEFAULT_FETCH_BYTES = 128 * 1024 * 1024
 MAX_REQUESTS = 128
 MAX_OBSERVATION_SAMPLES = 24
+# Deadlines can also occur during supplemental analysis, so they are excluded.
+SOURCE_ACQUISITION_ERRORS = frozenset({
+    'remote_reference_access_required',
+    'remote_reference_decode_failed',
+    'remote_reference_destination_rejected',
+    'remote_reference_dns_failed',
+    'remote_reference_fetch_failed',
+    'remote_reference_media_unavailable',
+    'remote_reference_page_invalid',
+    'remote_reference_playback_unsupported',
+    'remote_reference_range_unsupported',
+    'remote_reference_read_failed',
+    'remote_reference_redirect_rejected',
+    'remote_reference_source_metadata_invalid',
+    'remote_reference_source_unavailable',
+})
 _RANGE = re.compile(r'bytes=(?:\d+-\d*|-\d+)\Z')
 _BILI_PATH = re.compile(r'/video/(?P<identity>BV[A-Za-z0-9]{10}|av[1-9][0-9]{0,15})/?\Z')
 _SAFE_HEADERS = frozenset({'accept', 'accept-language', 'user-agent', 'referer', 'origin', 'range'})

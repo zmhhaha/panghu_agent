@@ -19,8 +19,11 @@ const statuses = {
 };
 const issues = {
   sound_learning_unavailable: '当前无法接收新的声音学习任务，请稍后重试。',
+  sound_learning_audio_empty: '未能从原片提取可播放的声音。',
+  sound_learning_audio_incomplete: '原片音轨采样不完整，请重新提交链接。',
   sound_learning_media_unavailable: '未能读取原片声音，请核对原片是否仍可播放。',
   sound_learning_no_audio: '未取得可播放的原片音轨。',
+  narrative_source_duration_unsupported: '当前支持学习不超过 60 分钟的原片。',
   sound_learning_timed_out: '学习时间已用完。',
 };
 const views = {
@@ -44,6 +47,10 @@ export function soundLearningPath(view, fields = {}) {
   const query = new URLSearchParams({view});
   for (const [key, value] of Object.entries(fields)) query.set(key, String(value));
   return '/dev/sounds/?' + query;
+}
+
+export function visibleSoundSources(sources) {
+  return sources.filter(row => row.source_acquisition_failed !== true);
 }
 
 export function evidenceTime({start_seconds: start, end_seconds: end}) {
@@ -177,6 +184,12 @@ function mount(doc) {
     const heading = element('div', '', 'panel-heading learning-view-heading');
     heading.append(element('h2', row.title || row.url || '声音学习'), badge(row.state));
     detail.append(heading, originalLink(row.url, null, '打开原片'));
+    if (row.source_acquisition_failed === true) {
+      const message = element('p', issueText(row.error, '未能取得可用的原片，请检查链接和播放权限后重新提交。'), 'learning-meta');
+      message.setAttribute('role', 'alert');
+      detail.append(message);
+      return;
+    }
     if (row.error) detail.append(element('p', issueText(row.error, '未能完成原片学习，请核对原片是否仍可播放。'), 'learning-meta'));
     for (const target of row.targets) {
       const result = row.results?.[target];
@@ -250,8 +263,9 @@ function mount(doc) {
         available = listing.value.learning_available;
         updateForm();
       }
-      if (!list.childNodes.length || JSON.stringify(listing.value.sources) !== JSON.stringify(sources)) {
-        sources = listing.value.sources;
+      const visible = visibleSoundSources(listing.value.sources);
+      if (!list.childNodes.length || JSON.stringify(visible) !== JSON.stringify(sources)) {
+        sources = visible;
         renderList();
       }
       if (detailResult.status === 'rejected') {
@@ -270,7 +284,7 @@ function mount(doc) {
     }
   }
 
-  function select(id) {
+  function select(id, submittedRecord) {
     if (selected !== id) {
       selected = id;
       record = undefined;
@@ -280,6 +294,10 @@ function mount(doc) {
       detail.replaceChildren();
       detail.setAttribute('aria-busy', 'true');
       renderList();
+    }
+    if (submittedRecord) {
+      renderRecord(submittedRecord);
+      record = submittedRecord;
     }
     return refresh();
   }
@@ -315,7 +333,7 @@ function mount(doc) {
     }
     if (row) {
       notification('已打开学习记录。');
-      await select(row.id);
+      await select(row.id, row);
     } else {
       scheduleRefresh();
     }

@@ -24,6 +24,10 @@ const label = object => object?.title || object?.name || object?.topic || object
 const segmentText = section => section?.description || section?.summary || section?.text || '';
 const isActive = row => ['queued', 'running', 'waiting'].includes(row?.state);
 
+export function visibleLearningRows(view, list) {
+  return view === 'sources' ? list.filter(row => row.source_acquisition_failed !== true) : list;
+}
+
 const sourceIssues = {
   narrative_source_no_speech: {
     label: '未取得台词', message: '上次未取得可用的字幕或语音转写。重新学习时可以从画面分析叙事。',
@@ -44,9 +48,16 @@ const sourceIssues = {
   },
 };
 
-export function sourceIssue(error) {
+export function sourceIssue(error, acquisitionFailed = false) {
   const code = error?.code || error;
   if (Object.hasOwn(sourceIssues, code)) return sourceIssues[code];
+  if (acquisitionFailed) {
+    return {
+      label: '未取得原片',
+      message: '未能从这个链接取得可用的原片。请检查链接和播放权限后重新提交。',
+      retry: true,
+    };
+  }
   if (typeof code === 'string' && (code.startsWith('narrative_model_') || [
     'narrative_learning_timed_out', 'narrative_learning_deadline', 'remote_reference_deadline_exhausted',
   ].includes(code))) {
@@ -314,11 +325,13 @@ function mount(doc) {
     detail.replaceChildren();
   }
 
-  function panelHeading(title, row) {
+  function panelHeading(title, row, statusLabel) {
     const heading = element('header', null, 'panel-heading learning-view-heading');
     heading.append(element('h2', title));
     if (row.state) {
-      heading.append(statusBadge(row.state, isActive(row) ? stages[row.stage] : null));
+      const badge = statusBadge(row.state, isActive(row) ? stages[row.stage] : null);
+      if (statusLabel) badge.textContent = statusLabel;
+      heading.append(badge);
     }
     detail.append(heading);
   }
@@ -435,7 +448,9 @@ function mount(doc) {
   }
 
   function renderSource(source) {
-    panelHeading(label(source), source);
+    const acquisitionFailed = source.source_acquisition_failed === true;
+    const issue = source.state === 'failed' ? sourceIssue(source.error, acquisitionFailed) : null;
+    panelHeading(label(source), source, acquisitionFailed ? issue?.label : undefined);
     const sourceUrl = source.source_url || source.url;
     const evidenceMode = library === 'script' ? scriptEvidenceMode(source) : null;
     const visual = evidenceMode === 'visual';
@@ -456,9 +471,10 @@ function mount(doc) {
     if (storyboard?.sampled) {
       detail.append(element('p', '按抽样时间点回看构图、图层、渐变和画面节奏。', 'learning-muted'));
     }
-    if (source.state === 'failed') {
-      const issue = sourceIssue(source.error);
-      detail.append(element('p', issue.message));
+    if (issue) {
+      const message = element('p', issue.message);
+      if (acquisitionFailed) message.setAttribute('role', 'alert');
+      detail.append(message);
       const controls = element('div', null, 'learning-controls');
       if (issue.retry && !form.querySelector('button').disabled && timestampLink(sourceUrl, null)) {
         const payload = storyboard ? {url: source.url, reanalyze: true} : {url: sourceUrl};
@@ -1016,7 +1032,7 @@ function mount(doc) {
       let next = stable ? current.detail : found;
       if (selection && view !== 'skills' && !stable) next = await request(root + '/' + view + '/' + encodeURIComponent(selection));
       if (call !== revision) return;
-      current.list = rows(list[view]);
+      current.list = visibleLearningRows(view, rows(list[view]));
       current.id = selection;
       const same = poll && JSON.stringify(next) === JSON.stringify(current.detail);
       current.detail = next;
