@@ -98,6 +98,27 @@ class SoundLearningMedia:
                 '-rw_timeout', '20000000', *self.media._demuxer_options(proxy),
                 '-ss', str(start), '-i', proxy.url]
 
+    def _audio_coverage_end(self, proxy, budget):
+        try:
+            probe = self.media._run([self.media.ffprobe, '-v', 'error', '-protocol_whitelist', 'http,tcp',
+                '-format_whitelist', 'mov,matroska,webm', '-rw_timeout', '20000000',
+                '-probesize', '4194304', '-analyzeduration', '2000000', '-select_streams', 'a:0',
+                '-show_entries', 'stream=start_time,duration', '-of', 'json',
+                *self.media._demuxer_options(proxy), proxy.url], budget, proxy)
+        except ServiceError as error:
+            if error.code != 'remote_reference_decode_failed':
+                raise
+            return None
+        try:
+            stream, = json.loads(probe.stdout)['streams']
+            start, duration = float(stream['start_time']), float(stream['duration'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        # The separated DASH track shares the page clock when it starts at zero.
+        if start == 0 and math.isfinite(duration) and duration > 0:
+            return duration
+        return None
+
     def collect(self, source_url, targets, *, evidence_dir, deadline_at=None):
         url = normalize_source_url(source_url)
         selected = set(targets)
@@ -131,7 +152,12 @@ class SoundLearningMedia:
         with tempfile.TemporaryDirectory(prefix='sound-media-', dir=evidence_dir) as scratch:
             scratch = Path(scratch)
             with _RangeProxy(self.media.transport, audio_url, budget, headers) as proxy:
-                for index, (start, end) in enumerate(_windows(duration), 1):
+                sampling_duration = duration
+                if cid is not None:
+                    audio_end = self._audio_coverage_end(proxy, budget)
+                    if audio_end is not None:
+                        sampling_duration = min(duration, audio_end)
+                for index, (start, end) in enumerate(_windows(sampling_duration), 1):
                     prefix = scratch / f'source-{index:02d}'
                     wav_path = prefix.with_suffix('.wav')
                     self.media._run([self.media.ffmpeg, '-nostdin', '-v', 'error', '-threads', '1',

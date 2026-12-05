@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_service.contracts import ServiceError
 from test_remote_reference_media import Transport
 from video_workbench.narrative_learning_media import BilibiliNarrativeSource
 from video_workbench.remote_reference_media import RemoteReferenceMedia
@@ -98,6 +99,26 @@ def test_collect_measured_stereo_and_synchronized_video(tmp_path, monkeypatch, m
         assert all(frame['path'].read_bytes().startswith(b'\xff\xd8\xff') for frame in row['frames'])
         assert all(frame['sha256'] == sha256(frame['path'].read_bytes()).hexdigest() for frame in row['frames'])
     assert all(path.is_file() for path in output.iterdir())
+
+
+def test_bilibili_audio_uses_probed_end_and_rejects_short_decode(tmp_path, monkeypatch, media_files):
+    short_audio = tmp_path / 'short.m4a'
+    _run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=13',
+         '-c:a', 'aac', '-movflags', '+faststart', str(short_audio))
+    collector = _collector(tmp_path, monkeypatch, {**media_files, AUDIO: short_audio.read_bytes()})
+    output = tmp_path / 'evidence'
+    result = collector.collect(BILI, ('music',), evidence_dir=output)
+    first, last = result['windows']
+    assert result['duration_seconds'] == 14
+    assert first['start_seconds'] == 0
+    assert first['end_seconds'] == pytest.approx(6.5, abs=0.001)
+    assert last['start_seconds'] == pytest.approx(6.5, abs=0.001)
+    assert last['end_seconds'] == pytest.approx(13, abs=0.001)
+    assert float(_streams(output / last['filename'])[0]['duration']) == pytest.approx(6.5, abs=0.03)
+
+    monkeypatch.setattr(collector, '_audio_coverage_end', lambda proxy, budget: 14)
+    with pytest.raises(ServiceError, match='sound_learning_audio_incomplete'):
+        collector.collect(BILI, ('music',), evidence_dir=tmp_path / 'truncated')
 
 
 def test_direct_video_and_missing_audio(tmp_path, monkeypatch, media_files):
