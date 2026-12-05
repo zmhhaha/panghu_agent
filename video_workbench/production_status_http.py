@@ -253,7 +253,7 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
             planning=dict(operation=operation, adopted_plan_stale=plans['head_stale'],
                 candidate_version_id=candidate['id'] if candidate else None,
                 rendering_admission=adopted_admission, latest_plan=_summary(latest_plan,
-                    ('id', 'stale', 'adoptable', 'rendering_admission'))),
+                    ('id', 'stale', 'adoptable', 'rendering_admission', 'editorial_review'))),
             run=_summary(run, ('id', 'status', 'phase', 'error', 'blocked_reason', 'current',
                 'draining', 'progress', 'renderer_mode', 'audio_mode', 'draft_render_id', 'sequence_registration')),
             active_run_ids=active_runs, active_refinement_ids=active_refinements,

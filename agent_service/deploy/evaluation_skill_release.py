@@ -15,7 +15,7 @@ import subprocess
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.evaluation_skills import (CATALOG_SCHEMA, SOURCE_REPOSITORY,
-    SURFACES, EvaluationSkillRepository, require)
+    EDITORIAL_SKILL_ID, SURFACES, EvaluationSkillRepository, require)
 
 
 def _git(source, *args):
@@ -29,7 +29,7 @@ def _git(source, *args):
     return result.stdout
 
 
-def build_release(source_repo, output, *, commit, content_version=None):
+def build_release(source_repo, output, *, commit, content_version=None, include_joint_plan_editorial_review=False):
     require(type(commit) is str and re.fullmatch('[0-9a-f]{40}', commit),
         'evaluation_skill_source_commit_required')
     source = Path(source_repo)
@@ -48,8 +48,11 @@ def build_release(source_repo, output, *, commit, content_version=None):
     catalog = dict(schema=CATALOG_SCHEMA, source_repository=SOURCE_REPOSITORY,
         source_commit=commit, content_version=content_version, skills=[])
     paths = []
-    for skill_id in ('picture-learning-review', 'video-learning-review', 'effect-review',
-                     'capability-review', 'production-review'):
+    skill_ids = ['picture-learning-review', 'video-learning-review', 'effect-review',
+                 'capability-review', 'production-review']
+    if include_joint_plan_editorial_review:
+        skill_ids.append(EDITORIAL_SKILL_ID)
+    for skill_id in skill_ids:
         prefix = 'skills/evaluation/' + skill_id + '/'
         files = []
         for name in ('SKILL.md', 'references/guidance.md', 'provenance.json'):
@@ -69,12 +72,13 @@ def build_release(source_repo, output, *, commit, content_version=None):
     checksum = hashlib.sha256(raw).hexdigest()
     catalog_path = root/'catalog.json'; catalog_path.write_bytes(raw); paths.append(catalog_path)
     repository = EvaluationSkillRepository(root, checksum)
-    for skill_id in SURFACES:
+    for skill_id in skill_ids:
         repository.freeze(skill_id)
     for path in paths:
         path.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     return dict(schema=CATALOG_SCHEMA, source_commit=commit, content_version=content_version,
-        catalog_sha256=checksum, skills=list(SURFACES), files=len(paths),
+        catalog_sha256=checksum, skills=[*SURFACES, *([EDITORIAL_SKILL_ID] if include_joint_plan_editorial_review else [])],
+        files=len(paths),
         model_requests=0, published=False)
 
 
@@ -84,9 +88,11 @@ def main():
     parser.add_argument('--commit', required=True)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--content-version')
+    parser.add_argument('--include-joint-plan-editorial-review', action='store_true')
     args = parser.parse_args()
     print(json.dumps(build_release(args.source_repo, args.output, commit=args.commit,
-        content_version=args.content_version), sort_keys=True))
+        content_version=args.content_version,
+        include_joint_plan_editorial_review=args.include_joint_plan_editorial_review), sort_keys=True))
 
 
 if __name__ == '__main__':

@@ -22,6 +22,9 @@ const ERRORS = {
   cancellation_uncertain: '取消结果尚未确认，正在继续查询原任务。',
   cancellation_retry_exhausted: '取消结果仍未确认，已停止重复申请；会继续查询真实状态。',
   joint_plan_disabled: '整片方案尚未启用，已有项目仍可查看。',
+  joint_plan_editorial_unavailable: '剧本与分镜评审暂未就绪。',
+  joint_plan_editorial_review_required: '草案通过剧本与分镜评审后才能采用。',
+  joint_plan_editorial_revision_required: '请根据评审意见修改后重新统筹。',
   joint_plan_preflight_unavailable: '暂时无法确认方案服务是否可用，请稍后重试。',
   joint_plan_profile_unavailable: '方案服务暂未准备就绪，请稍后重试。',
   joint_plan_deadline_expired: '本次规划时间已到，请重新读取状态。',
@@ -191,7 +194,41 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const target = $('joint-plan-review'); target.replaceChildren();
     if (!version) return;
     const result = version.result ?? {}, estimate = jointPlanEstimate(version);
-    target.append(text('h3', '整片方案'), text('p', result.summary ?? '', 'preserve-whitespace'));
+    const editorial = version.editorial_review;
+    const passed = !editorial || editorial.status === 'approved';
+    target.append(text('h3', passed ? '整片方案' : '联合策划草案'));
+    if (editorial) {
+      const section = text('section');
+      section.append(text('h4', '剧本与分镜评审'));
+      const report = editorial.report;
+      if (report) {
+        section.append(text('p', passed ? '已通过评审' : '修改后重新提交'));
+        section.append(text('p', report.summary, 'preserve-whitespace'));
+        const shotLabels = new Map((result.scenes ?? []).map((shot, index) =>
+          [shot.segment_id, `第 ${index + 1} 镜 · ${shot.title}`]));
+        for (const finding of report.findings ?? []) {
+          const heading = finding.severity === 'blocking' ? '必须修改' : '修改建议';
+          const row = text('article');
+          row.append(text('h5', `${heading} · ${shotLabels.get(finding.shot_id) ?? '整片'}`));
+          addText(row, '草案依据', finding.evidence);
+          addText(row, '对观众的影响', finding.impact);
+          addText(row, '建议改法', finding.recommendation);
+          section.append(row);
+        }
+        if (editorial.human_edited_result_sha256) {
+          section.append(text('p', '评审依据为人工编辑表达目标之前的草案。', 'field-note'));
+        }
+      } else {
+        section.append(text('p', editorial.status === 'pending'
+          ? '独立评审进行中。' : '评审未完成。可重新统筹后再评审。'));
+      }
+      if (editorial.skill?.content_version) {
+        section.append(text('p', `评审 Skill 版本 ${editorial.skill.content_version}`, 'field-note'));
+      }
+      target.append(section);
+      if (editorial.status === 'pending') return;
+    }
+    target.append(text('p', result.summary ?? '', 'preserve-whitespace'));
     if (version.library_binding) target.append(text('p', version.library_binding.use_wikiskill === false
       ? '本次统筹及后续制作关闭动效 WikiSkill，平台运行规范仍提供。'
       : version.library_binding.release_id
@@ -365,7 +402,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     banner.classList.toggle('active', active);
     banner.classList.toggle('failed', ['failed', 'rejected', 'timed_out', 'needs_input'].includes(operation?.status));
     const elapsed = operationElapsedLabel(operation);
-    $('joint-plan-status-text').textContent = operation ? `整片方案 · ${statusLabel(operation.status)}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
+    const stageLabel = operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
+      ? '正在评审剧本与分镜' : statusLabel(operation?.status);
+    $('joint-plan-status-text').textContent = operation ? `整片方案 · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
@@ -373,7 +412,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     wikiskillUsage.render(project, selected, versions);
     if (selected) selections.set(project.id, selected.id);
     const options = versions.map((version, index) => {
-      const option = text('option', `方案 ${index + 1}${version.id === data.head_version_id ? ' · 已采用' : ' · 候选'}${version.stale ? ' · 内容已变化' : ''}`);
+      const stage = version.editorial_review;
+      const state = version.id === data.head_version_id ? '已采用'
+        : !stage || stage.status === 'approved' ? '候选'
+        : stage.status === 'revision_required' ? '草案待修改' : stage.status === 'pending' ? '草案评审中' : '草案评审未完成';
+      const option = text('option', `方案 ${index + 1} · ${state}${version.stale ? ' · 内容已变化' : ''}`);
       option.value = version.id; return option;
     });
     $('joint-plan-version').replaceChildren(...(options.length ? options : [text('option', '尚无整片方案')]));
@@ -421,6 +464,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const adopted = selected?.id === data?.head_version_id;
     const eligible = context.configured && fresh && selected?.adoptable === true && !selected.stale && !adopted && !incompatible;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
+      selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
@@ -430,6 +474,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : adopted && (selected?.stale || data?.head_stale) ? '这份方案曾被采用，项目之后已有变化；可生成新的整片方案。'
       : adopted ? '这份方案已采用。段落已保存，可继续制作画面与配音。'
       : selected?.stale ? '项目内容已变化，这份历史方案仅供查看。请重新生成。'
+      : selected?.editorial_review && selected.editorial_review.status !== 'approved'
+        ? '草案通过评审后才可采用。'
       : !eligible ? '这份方案当前不能采用，请重新读取状态。'
       : `一次确认整份方案，将${project.scenes?.length ? '替换现有镜头结构并保存旧镜头备份' : '创建全部表达段落'}。总文稿和项目统一音色保留；采用后再继续制作画面与配音。`;
     $('confirm-joint-plan-adoption').disabled = !eligible || blocked || unresolved || submitting;

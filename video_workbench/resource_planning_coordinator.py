@@ -30,11 +30,11 @@ def stage_profile(stage):
     return 'video.resource-plan.v2' if document.get('schema_version') == 'video-resource-plan-input.v2' else PROFILE
 
 
-def stopped(job, profile=PROFILE):
+def stopped(job, profile=PROFILE, profile_revision='1'):
     attempt, proof, pins = (job.get(key) for key in ('attempt', 'stop_proof', 'pins'))
     return (job.get('stop_proven') is True and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
         and type(attempt.get('fence')) is int and attempt['fence'] >= 1
-        and type(pins) is dict and pins.get('profile') == profile and pins.get('profile_revision') == '1'
+        and type(pins) is dict and pins.get('profile') == profile and pins.get('profile_revision') == profile_revision
         and type(proof) is dict and proof.get('stop_proven') is True
         and proof.get('attempt_id') == attempt['attempt_id'] and type(proof.get('fence')) is int
         and proof['fence'] == attempt['fence']
