@@ -1,5 +1,7 @@
 """Authenticated routes for comparing source and synthesized speech."""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
@@ -19,6 +21,7 @@ class TranscriptRequest(BaseModel):
 class ComparisonRequest(TranscriptRequest):
     request_id: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$')
     text: str = Field(min_length=1, max_length=MAX_REFERENCE_TEXT)
+    transcript_source: Literal['platform_subtitles', 'video_subtitles', 'audio_asr'] | None = None
 
 
 def register_sound_reference_comparison_routes(app, *, comparisons, identity, mutation):

@@ -3,10 +3,12 @@ import {candidateEvidence} from './sound-pause.mjs';
 const endpoint = '/api/v1/sound-learning/reference-comparisons';
 const sourceEndpoint = '/api/v1/sound-learning/sources';
 const states = {queued: '排队中', generating: '合成中', completed: '已完成', failed: '未完成'};
+const transcriptSources = {platform_subtitles: '平台字幕', video_subtitles: '画面字幕识别', audio_asr: '音频转写'};
 
-export function referenceComparisonPath({id, sourceId, candidateIndex, create} = {}) {
+export function referenceComparisonPath({id, sourceId, candidateIndex, create, revise} = {}) {
   const params = new URLSearchParams({view: 'validations', mode: 'reference'});
   if (id) params.set('id', id);
+  else if (revise) params.set('revise', revise);
   else if (sourceId) {
     params.set('source_id', sourceId);
     if (Number.isInteger(candidateIndex)) params.set('candidate_index', String(candidateIndex));
@@ -38,7 +40,8 @@ export function mountReferenceComparisons(list, detail, tools) {
   const {element, request, originalLink, mediaSource, evidenceTime, notification, count} = tools;
   const query = new URLSearchParams(window.location.search);
   let selected = query.get('id');
-  let creating = !selected && (query.get('new') === '1' || query.has('source_id'));
+  const revisionId = query.get('revise');
+  let creating = !selected && (query.get('new') === '1' || query.has('source_id') || Boolean(revisionId));
   let rendered;
   let hasForm = false;
   let revision = 0;
@@ -111,7 +114,7 @@ export function mountReferenceComparisons(list, detail, tools) {
     }
   }
 
-  function renderForm(sources, listing) {
+  function renderForm(sources, listing, previous) {
     const form = element('form', '', 'learning-card sound-study-form');
     const source = field('原片', 'select', {required: true});
     const candidate = field('旁白候选', 'select', {required: true});
@@ -121,9 +124,10 @@ export function mountReferenceComparisons(list, detail, tools) {
     const transcript = field('校订后的原文', 'textarea', {rows: 5, maxLength: 4000, required: true});
     const feedback = element('p', '', 'learning-meta');
     feedback.setAttribute('aria-live', 'polite');
-    const transcribe = button('自动转写', readTranscript);
+    const transcribe = button('获取原片字幕', readTranscript);
     const synthesize = button('用这段文字合成');
     let transcriptRevision = 0;
+    let transcriptOrigin;
 
     function option(select, value, label) {
       const node = element('option', label);
@@ -152,19 +156,34 @@ export function mountReferenceComparisons(list, detail, tools) {
       return {source_id: source.control.value, candidate_index: clip.index, source_start_seconds, source_end_seconds};
     }
 
+    function setTranscriptOrigin(source, clip) {
+      transcriptOrigin = Object.hasOwn(transcriptSources, source) ? {source, clip} : undefined;
+    }
+
     function readTranscript() {
       run(async () => {
         const clip = clipPayload();
         const call = ++transcriptRevision;
         const previous = transcript.control.value;
-        feedback.textContent = '正在转写原片…';
+        feedback.textContent = '正在获取原片字幕…';
         const result = await request(endpoint + '/transcript', clip, {includeRequestId: false}).catch(error => {
           if (call === transcriptRevision) feedback.textContent = '可回听原片并手动填写正文。';
           throw error;
         });
-        if (!form.isConnected || call !== transcriptRevision || transcript.control.value !== previous) return;
-        transcript.control.value = result.text || '';
-        feedback.textContent = result.text ? '请核对自动转写，再开始合成。' : '可回听原片并手动填写正文。';
+        if (!form.isConnected || call !== transcriptRevision) return;
+        if (transcript.control.value !== previous) {
+          feedback.textContent = '已保留正在编辑的文字。';
+          return;
+        }
+        if (!result.text) {
+          feedback.textContent = '未取得可用字幕或转写，可回听原片并手动填写。';
+          return;
+        }
+        transcript.control.value = result.text;
+        setTranscriptOrigin(result.transcript_source, clip);
+        const label = transcriptOrigin ? `起稿来源 · ${transcriptSources[transcriptOrigin.source]}` : '已获取原文';
+        const time = evidenceTime({start_seconds: clip.source_start_seconds, end_seconds: clip.source_end_seconds});
+        feedback.textContent = `${label} · ${time}。请回听校订后再合成。`;
       }, transcribe, false).then(() => { transcribe.disabled = !listing.transcript_available || !selectedClip(); });
     }
 
@@ -175,7 +194,8 @@ export function mountReferenceComparisons(list, detail, tools) {
       transcribe.disabled = !listing.transcript_available || !clip;
       synthesize.disabled = !clip;
       transcript.control.value = '';
-      feedback.textContent = listing.transcript_available ? '' : '自动转写暂不可用，可手动填写正文。';
+      transcriptOrigin = undefined;
+      feedback.textContent = listing.transcript_available ? '' : '暂无法自动获取字幕，可手动填写正文。';
       if (!clip) return;
       const {candidate: mark, evidence} = clip;
       start.control.min = end.control.min = mark.start_seconds;
@@ -187,35 +207,55 @@ export function mountReferenceComparisons(list, detail, tools) {
       if (audio) preview.append(audio);
     }
 
-    function updateCandidates() {
+    function updateCandidates(preselected) {
       const row = selectedSource();
       candidate.control.replaceChildren();
       option(candidate.control, '', '请选择旁白候选');
       for (const {candidate: mark, index} of row ? availableCandidates(row) : []) {
         option(candidate.control, index, `${mark.title} · ${evidenceTime(mark)}`);
       }
-      if (row?.id === query.get('source_id')) candidate.control.value = query.get('candidate_index') || '';
+      if (row && preselected != null) candidate.control.value = String(preselected);
       updateClip();
     }
 
-    source.control.addEventListener('change', updateCandidates);
+    source.control.addEventListener('change', () => updateCandidates());
     candidate.control.addEventListener('change', updateClip);
     for (const input of [start.control, end.control]) input.addEventListener('input', () => {
       transcriptRevision += 1;
-      if (transcript.control.value) feedback.textContent = '原片区间已更新，请核对文字。';
+      feedback.textContent = transcript.control.value ? '原片区间已更新，请核对文字。' : '可按新选区间获取字幕。';
     });
-    if (sources.some(row => row.id === query.get('source_id'))) source.control.value = query.get('source_id');
-    updateCandidates();
+    const initialSource = previous?.source_id ?? query.get('source_id');
+    const initialCandidate = previous?.candidate_index ?? query.get('candidate_index');
+    if (sources.some(row => row.id === initialSource)) source.control.value = initialSource;
+    updateCandidates(initialCandidate);
+    if (previous) {
+      if (selectedClip()) {
+        start.control.value = previous.source_start_seconds;
+        end.control.value = previous.source_end_seconds;
+        setTranscriptOrigin(previous.transcript_source, clipPayload());
+      }
+      transcript.control.value = previous.text;
+      feedback.textContent = transcriptOrigin ? `已载入上次的校订稿 · 起稿来源 ${transcriptSources[transcriptOrigin.source]}`
+        : '已载入上次用于合成的文字。';
+      const back = element('a', '查看上次对照', 'learning-content-link');
+      back.href = referenceComparisonPath({id: previous.id});
+      form.append(back);
+    }
     const interval = element('div', '', 'form-row');
     interval.append(start.label, end.label);
-    form.append(source.label, candidate.label, preview, interval, transcribe, transcript.label, feedback, synthesize);
+    const wording = element('p', '标点和换行会影响合成的停顿与断句。', 'learning-meta');
+    form.append(source.label, candidate.label, preview, interval, transcribe, transcript.label, wording, feedback, synthesize);
     form.addEventListener('submit', event => {
       event.preventDefault();
       let body;
       try {
         const text = transcript.control.value.trim();
         if (!text) throw new Error('请填写校订后的原文。');
-        body = {...clipPayload(), text};
+        const clip = clipPayload();
+        body = {...clip, text};
+        if (transcriptOrigin && JSON.stringify(clip) === JSON.stringify(transcriptOrigin.clip)) {
+          body.transcript_source = transcriptOrigin.source;
+        }
       } catch (error) {
         notification(null, error);
         return;
@@ -304,6 +344,14 @@ export function mountReferenceComparisons(list, detail, tools) {
     if (row.synthesis?.voice) speechCard.append(element('p', row.synthesis.voice, 'learning-meta'));
     grid.append(sourceCard, speechCard);
     detail.append(grid, element('h3', '合成使用的文字'), element('p', row.text, 'learning-whitespace'));
+    if (Object.hasOwn(transcriptSources, row.transcript_source)) {
+      detail.append(element('p', `起稿来源 · ${transcriptSources[row.transcript_source]}`, 'learning-meta'));
+    }
+    const revise = element('a', '校订原文并重做', 'button secondary');
+    revise.href = referenceComparisonPath({revise: row.id});
+    const actions = element('div', '', 'learning-controls');
+    actions.append(revise);
+    detail.append(actions);
     appendDifferences(row, original, speech);
   }
 
@@ -329,14 +377,24 @@ export function mountReferenceComparisons(list, detail, tools) {
     if (call !== revision || !detail.isConnected) return;
     if (!selected && !creating) selected = listing.comparisons[0]?.id;
     if (creating && !hasForm) {
-      const {sources} = listing.synthesis_available ? await request(sourceEndpoint) : {sources: []};
+      const [{sources}, previous] = await Promise.all([
+        listing.synthesis_available ? request(sourceEndpoint) : {sources: []},
+        revisionId ? request(endpoint + '/' + encodeURIComponent(revisionId)) : null,
+      ]);
       if (call !== revision || !detail.isConnected) return;
       const eligible = sources.filter(row => availableCandidates(row).length);
-      detail.replaceChildren(element('h2', '新建原声对照'));
+      detail.replaceChildren(element('h2', previous ? '校订原文并重做' : '新建原声对照'));
       if (eligible.length) {
-        detail.append(renderForm(eligible, listing));
+        detail.append(renderForm(eligible, listing, previous));
         hasForm = true;
-      } else detail.append(element('p', listing.synthesis_available ? '请先学习有旁白的原片。' : '配音服务暂不可用。', 'learning-muted'));
+      } else {
+        detail.append(element('p', listing.synthesis_available ? '请先学习有旁白的原片。' : '配音服务暂不可用。', 'learning-muted'));
+        if (previous) {
+          const back = element('a', '查看上次对照', 'learning-content-link');
+          back.href = referenceComparisonPath({id: previous.id});
+          detail.append(element('h3', '上次用于合成的文字'), element('p', previous.text, 'learning-whitespace'), back);
+        }
+      }
     } else if (!creating) {
       const row = selected ? await request(endpoint + '/' + encodeURIComponent(selected)) : null;
       if (call !== revision || !detail.isConnected) return;

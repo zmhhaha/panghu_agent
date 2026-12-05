@@ -19,6 +19,8 @@ from .speech import inspect_wav
 
 MAX_REFERENCE_SECONDS = 60
 MAX_REFERENCE_TEXT = 4000
+SUBTITLE_SOURCES = frozenset({'platform_subtitles', 'video_subtitles'})
+TRANSCRIPT_SOURCES = SUBTITLE_SOURCES | {'audio_asr'}
 PREFIX = '/api/v1/sound-learning/reference-comparisons'
 METADATA = ('id, owner, source_id, input, state, error, created_at, updated_at, synthesis, '
             'differences, speech IS NOT NULL AS has_speech')
@@ -30,12 +32,14 @@ def _pack(data):
 
 
 class ReferenceComparisonService:
-    def __init__(self, path, sound_learning, speech_client, *, audio_diagnostics=None, clock=time.time):
+    def __init__(self, path, sound_learning, speech_client, *, audio_diagnostics=None, subtitle_reader=None,
+                 clock=time.time):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.sound_learning = sound_learning
         self.speech_client = speech_client
         self.audio_diagnostics = audio_diagnostics
+        self.subtitle_reader = subtitle_reader
         self.clock = clock
         self.stopping = threading.Event()
         self.wake = threading.Event()
@@ -58,7 +62,7 @@ class ReferenceComparisonService:
 
     @property
     def transcript_available(self):
-        return bool(getattr(self.audio_diagnostics, 'transcript_available', False))
+        return self.subtitle_reader is not None or bool(getattr(self.audio_diagnostics, 'transcript_available', False))
 
     @contextmanager
     def _db(self, *, write=False):
@@ -127,20 +131,29 @@ class ReferenceComparisonService:
         self._interval(candidate_index, source_start_seconds, source_end_seconds)
         observation, path = resolve_source_evidence(self.sound_learning, owner, source_id, candidate_index,
                                                    source_start_seconds, source_end_seconds)
-        offsets = self._offsets(source_start_seconds, source_end_seconds, observation)
-        text, available = '', self.transcript_available
-        if available:
+        text, origin = '', None
+        if self.subtitle_reader is not None:
             try:
-                text = self.audio_diagnostics.transcript(path, **offsets)
-                if not isinstance(text, str) or len(text) > MAX_REFERENCE_TEXT:
-                    raise ValueError('Invalid transcript draft')
+                found, found_origin = self.subtitle_reader.read(
+                    observation['url'], source_start_seconds, source_end_seconds,
+                )
+                if found_origin in SUBTITLE_SOURCES and isinstance(found, str) and 0 < len(found.strip()) <= MAX_REFERENCE_TEXT:
+                    text, origin = found.strip(), found_origin
+            except Exception as error:
+                _LOGGER.warning('Sound reference subtitle retrieval failed: %s', type(error).__name__)
+        offsets = self._offsets(source_start_seconds, source_end_seconds, observation)
+        if not text and getattr(self.audio_diagnostics, 'transcript_available', False):
+            try:
+                found = self.audio_diagnostics.transcript(path, **offsets)
+                if isinstance(found, str) and 0 < len(found.strip()) <= MAX_REFERENCE_TEXT:
+                    text, origin = found.strip(), 'audio_asr'
             except Exception as error:
                 _LOGGER.warning('Sound reference transcription failed: %s', type(error).__name__)
-                text, available = '', False
-        return dict(text=text, source_observation=observation, needs_review=True, transcript_available=available)
+        return dict(text=text, source_observation=observation, needs_review=True,
+                    transcript_available=self.transcript_available, transcript_source=origin)
 
     def submit_comparison(self, owner, *, request_id, source_id, candidate_index, text, source_start_seconds,
-                          source_end_seconds):
+                          source_end_seconds, transcript_source=None):
         _owner_check(owner)
         if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
             raise ServiceError('sound_reference_request_id_invalid', 422)
@@ -149,6 +162,10 @@ class ReferenceComparisonService:
         self._interval(candidate_index, source_start_seconds, source_end_seconds)
         inputs = dict(candidate_index=candidate_index, text=text.strip(),
                       source_start_seconds=source_start_seconds, source_end_seconds=source_end_seconds)
+        if transcript_source is not None:
+            if not isinstance(transcript_source, str) or transcript_source not in TRANSCRIPT_SOURCES:
+                raise ServiceError('sound_reference_transcript_source_invalid', 422)
+            inputs['transcript_source'] = transcript_source
         fingerprint = digest(dict(source_id=source_id, **inputs))
         with self._db(write=True) as db:
             prior = db.execute(f'SELECT {METADATA}, request_sha256 FROM sound_reference_comparisons '

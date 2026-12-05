@@ -730,10 +730,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .narrative_learning_media import ZipformerNarrativeASR
     from .sound_reference_audio import SoundReferenceAudio
     from .sound_reference_comparison_service import ReferenceComparisonService
+    from .sound_reference_subtitles import SoundReferenceSubtitles
     reference_audio = SoundReferenceAudio(ZipformerNarrativeASR.from_env() if sound_learning.engine else None)
+    sound_media = getattr(sound_learning.engine, 'media', None)
+    subtitle_reader = (SoundReferenceSubtitles(sound_media.source, getattr(sound_learning.engine, 'model', None))
+                       if sound_media is not None else None)
     reference_comparisons = ReferenceComparisonService(
         sound_learning.path.with_name('reference-comparisons.db'), sound_learning, speech_client,
-        audio_diagnostics=reference_audio,
+        audio_diagnostics=reference_audio, subtitle_reader=subtitle_reader,
     )
     workflow = Workflow(store, gateway)
     # Keep an Agent handle for reconciling already admitted work even when new

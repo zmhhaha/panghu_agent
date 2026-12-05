@@ -109,11 +109,22 @@ def test_workbench_reference_comparison_keeps_edited_text_and_playable_audio(tmp
         assert response.status_code == 200, response.text
         draft = response.json()
         assert draft['text'] == '自动转写的草稿'
+        assert draft['transcript_source'] == 'audio_asr'
         assert draft['needs_review'] is True
         assert draft['source_observation']['evidence']['start_seconds'] == 12
         assert client.post(transcript_url, json=interval | {'source_end_seconds': 15}).status_code == 422
 
-        revised = interval | {'text': '人工核对后的文本', 'request_id': 'same-text-1'}
+        def read_captions(url, start, end):
+            assert 'BV1C7sK6HEAj' in url and (start, end) == (12.75, 13.25)
+            return '这是第一句。\n这是第二句？', 'video_subtitles'
+
+        comparisons.subtitle_reader = SimpleNamespace(read=read_captions)
+        subtitle_draft = client.post(transcript_url, json=interval).json()
+        assert subtitle_draft['text'] == '这是第一句。\n这是第二句？'
+        assert subtitle_draft['transcript_source'] == 'video_subtitles'
+        assert diagnostics.calls == [('transcript', 0.75, 0.5)]
+        revised = interval | {'text': '这是第一句。\n这是第二句话？', 'request_id': 'same-text-1',
+                              'transcript_source': 'video_subtitles'}
         queued = client.post(COMPARISONS, json=revised)
         assert queued.status_code == 202, queued.text
         comparison_id = queued.json()['id']
@@ -127,6 +138,7 @@ def test_workbench_reference_comparison_keeps_edited_text_and_playable_audio(tmp
         record = client.get(path.replace('/v1', '', 1)).json()
         assert record['state'] == 'completed'
         assert record['text'] == revised['text']
+        assert record['transcript_source'] == 'video_subtitles'
         assert record['differences'] == {'state': 'unavailable'}
         assert record['source_observation'] == draft['source_observation']
         assert speech.calls == [revised['text']]

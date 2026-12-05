@@ -54,19 +54,22 @@ test('reference comparison paths retain the selected recording and the source of
   assert.equal(referenceComparisonPath({sourceId: 'source', candidateIndex: 0}),
     '/dev/sounds/?view=validations&mode=reference&source_id=source&candidate_index=0');
   assert.equal(referenceComparisonPath({id: 'comparison'}), '/dev/sounds/?view=validations&mode=reference&id=comparison');
+  assert.equal(referenceComparisonPath({revise: 'comparison'}), '/dev/sounds/?view=validations&mode=reference&revise=comparison');
   assert.equal(originalPlaybackOffset({...interval, source_observation: observation}, 2.5), 7.5);
 });
 
-test('a selected clip can be transcribed, edited and submitted for same-text synthesis', async t => {
+test('a selected clip can load platform subtitles, retain their range and submit edited punctuation and line breaks', async t => {
   const submitted = [];
-  const row = {...interval, id: 'comparison', state: 'completed', text: '校订稿', source_observation: observation};
+  const text = '原句，稍停。\n下一句。';
+  const row = {...interval, id: 'comparison', state: 'completed', text, source_observation: observation,
+    transcript_source: 'platform_subtitles'};
   const ui = page(t, referenceComparisonPath({sourceId: 'source', candidateIndex: 0}), async (path, body, options) => {
     if (path === sources) return {sources: [{id: 'source', url: originalUrl, title: 'Source title',
       results: {narration: {state: 'completed', candidates: [candidate], evidence: [evidence]}}}]};
     if (path.endsWith('/transcript')) {
       assert.deepEqual(body, interval);
       assert.deepEqual(options, {includeRequestId: false});
-      return {text: '自动转写', needs_review: true, transcript_available: true};
+      return {text: '平台字幕内容', needs_review: true, transcript_available: true, transcript_source: 'platform_subtitles'};
     }
     if (body) {
       submitted.push(body);
@@ -76,16 +79,51 @@ test('a selected clip can be transcribed, edited and submitted for same-text syn
     return {comparisons: [], synthesis_available: true, transcript_available: true};
   });
   await settled();
-  ui.get('自动转写').events.click();
+  ui.get('获取原片字幕').events.click();
   await settled();
   const [textarea] = ui.byTag('textarea');
-  assert.equal(textarea.value, '自动转写');
-  textarea.value = '校订稿';
+  assert.equal(textarea.value, '平台字幕内容');
+  assert.ok(ui.get('起稿来源 · 平台字幕 · 00:25–00:35。请回听校订后再合成。'));
+  assert.ok(ui.get('标点和换行会影响合成的停顿与断句。'));
+  textarea.value = text;
   ui.byTag('form')[0].events.submit({preventDefault() {}});
   await settled();
-  assert.deepEqual(submitted, [{...interval, text: '校订稿'}]);
+  assert.deepEqual(submitted, [{...interval, text, transcript_source: 'platform_subtitles'}]);
   assert.equal(ui.navigations[0], referenceComparisonPath({id: 'comparison'}));
-  assert.ok(ui.get('校订稿'));
+  assert.ok(ui.get(text));
+  assert.ok(ui.get('起稿来源 · 平台字幕'));
+  assert.equal(ui.get('校订原文并重做').href, referenceComparisonPath({revise: 'comparison'}));
+});
+
+test('redo preloads the saved text and exact interval, dropping subtitle provenance if the interval changes', async t => {
+  const submitted = [];
+  const saved = {...interval, source_start_seconds: 27, source_end_seconds: 33, id: 'prior', state: 'completed',
+    text: '旧稿。\n旧断句。', transcript_source: 'video_subtitles', source_observation: observation};
+  const ui = page(t, referenceComparisonPath({revise: saved.id}), async (path, body) => {
+    if (path === sources) return {sources: [{id: 'source', url: originalUrl, title: 'Source title',
+      results: {narration: {state: 'completed', candidates: [candidate], evidence: [evidence]}}}]};
+    if (path.endsWith('/prior')) return saved;
+    if (body) {
+      submitted.push(body);
+      return {...body, source_observation: observation, state: 'completed', id: 'next'};
+    }
+    if (path.endsWith('/next')) return {...submitted[0], source_observation: observation, state: 'completed', id: 'next'};
+    return {comparisons: [saved], synthesis_available: true, transcript_available: true};
+  });
+  await settled();
+  const [start, end] = ui.byTag('input');
+  const [textarea] = ui.byTag('textarea');
+  assert.equal(start.valueAsNumber, 27);
+  assert.equal(end.valueAsNumber, 33);
+  assert.equal(textarea.value, saved.text);
+  assert.ok(ui.get('已载入上次的校订稿 · 起稿来源 画面字幕识别'));
+  assert.equal(ui.get('查看上次对照').href, referenceComparisonPath({id: 'prior'}));
+  start.value = '28';
+  start.events.input();
+  textarea.value = '新稿。\n第二句。';
+  ui.byTag('form')[0].events.submit({preventDefault() {}});
+  await settled();
+  assert.deepEqual(submitted, [{...interval, source_start_seconds: 28, source_end_seconds: 33, text: textarea.value}]);
 });
 
 test('original evidence is bounded to the selected excerpt and diagnostics seek the correct player clock', async t => {
