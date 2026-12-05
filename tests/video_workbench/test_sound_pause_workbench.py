@@ -3,20 +3,25 @@ import json
 import math
 import shutil
 import struct
+from types import SimpleNamespace
 import wave
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from agent_service.contracts import ServiceError
 from video_workbench.app import create_app
 from video_workbench.sound_learning_service import SoundLearningService
+from video_workbench.sound_pause_service import SYNTHESIS_SECONDS
+from video_workbench.sound_reference_comparison_service import ReferenceComparisonService
 from video_workbench.speech import SpeechClient, SpeechSettings, inspect_wav
 
 
 SOUND = '/api/v1/sound-learning'
 STUDIES = f'{SOUND}/pause-studies'
 TRIALS = f'{SOUND}/pause-trials'
+COMPARISONS = f'{SOUND}/reference-comparisons'
 
 
 def _wav():
@@ -31,14 +36,153 @@ def _wav():
 
 
 class _LearnedNarration:
+    def __init__(self, start=0):
+        self.start = start
+
     def study(self, source_url, targets, *, evidence_dir, deadline_at):
         (evidence_dir / 'source.wav').write_bytes(_wav())
+        clip = {'start_seconds': self.start, 'end_seconds': self.start + 2.2}
         return {'title': 'Narration reference', 'results': {'narration': {
             'state': 'completed',
-            'evidence': [{'start_seconds': 0, 'end_seconds': 2.2, 'label': 'source', 'filename': 'source.wav'}],
+            'evidence': [clip | {'label': 'source', 'filename': 'source.wav'}],
             'candidates': [{'title': 'Pause before an answer', 'description': 'Hold before revealing the cause.',
-                            'start_seconds': 0, 'end_seconds': 2.2}],
+                            **clip}],
         }}}
+
+
+class _ReferenceDiagnostics:
+    transcript_available = True
+
+    def __init__(self):
+        self.calls = []
+
+    def transcript(self, path, *, offset_seconds, duration_seconds):
+        assert path.read_bytes() == _wav()
+        self.calls.append(('transcript', offset_seconds, duration_seconds))
+        return '自动转写的草稿'
+
+    def compare(self, path, speech, *, offset_seconds, duration_seconds, text):
+        assert path.read_bytes() == speech == _wav()
+        self.calls.append(('compare', offset_seconds, duration_seconds, text))
+        raise RuntimeError('Diagnostics unavailable')
+
+
+class _ReferenceSpeech:
+    settings = SpeechSettings('http://speech.invalid/v1', 'test-model', voice='test-voice')
+    voice_catalog = [{'id': settings.voice}]
+
+    def __init__(self):
+        self.calls = []
+
+    def synthesize(self, text, *, voice, speed, cancel_event):
+        assert voice == self.settings.voice and speed == 1.0 and not cancel_event.is_set()
+        self.calls.append(text)
+        return SimpleNamespace(data=_wav())
+
+
+def test_workbench_reference_comparison_keeps_edited_text_and_playable_audio(tmp_path):
+    speech = _ReferenceSpeech()
+    sound = SoundLearningService(tmp_path / 'sounds' / 'library.db', _LearnedNarration(start=12))
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+                     sound_learning=sound, speech_client=speech)
+    comparisons = app.state.sound_reference_comparisons
+    diagnostics = comparisons.audio_diagnostics = _ReferenceDiagnostics()
+    with TestClient(app, base_url='http://localhost') as client:
+        assert client.get('/dev/sounds/').status_code == 200
+        assert client.get(COMPARISONS).json() == {
+            'comparisons': [], 'synthesis_available': True, 'transcript_available': True,
+        }
+        csrf = client.cookies['service_csrf'].partition('.')[2]
+        headers = {'Origin': 'http://localhost', 'x-csrf-token': csrf}
+        source = client.post(f'{SOUND}/sources', headers=headers, json={
+            'request_id': 'learning-source-1', 'source_url': 'https://www.bilibili.com/video/BV1C7sK6HEAj/',
+            'targets': ['narration'],
+        })
+        assert source.status_code == 202, source.text
+        assert sound.advance()
+        interval = dict(source_id=source.json()['id'], candidate_index=0,
+                        source_start_seconds=12.75, source_end_seconds=13.25)
+        transcript_url = f'{COMPARISONS}/transcript'
+        assert client.post(transcript_url, json=interval).status_code == 403
+        client.headers.update(headers)
+        response = client.post(transcript_url, json=interval)
+        assert response.status_code == 200, response.text
+        draft = response.json()
+        assert draft['text'] == '自动转写的草稿'
+        assert draft['needs_review'] is True
+        assert draft['source_observation']['evidence']['start_seconds'] == 12
+        assert client.post(transcript_url, json=interval | {'source_end_seconds': 15}).status_code == 422
+
+        revised = interval | {'text': '人工核对后的文本', 'request_id': 'same-text-1'}
+        queued = client.post(COMPARISONS, json=revised)
+        assert queued.status_code == 202, queued.text
+        comparison_id = queued.json()['id']
+        assert queued.json()['state'] == 'queued'
+        assert client.post(COMPARISONS, json=revised).json()['id'] == comparison_id
+        assert client.post(COMPARISONS, json=revised | {'text': '另一段文本'}).status_code == 409
+        assert comparisons.advance()
+        assert not comparisons.advance()
+
+        path = f'{COMPARISONS}/{comparison_id}'
+        record = client.get(path.replace('/v1', '', 1)).json()
+        assert record['state'] == 'completed'
+        assert record['text'] == revised['text']
+        assert record['differences'] == {'state': 'unavailable'}
+        assert record['source_observation'] == draft['source_observation']
+        assert speech.calls == [revised['text']]
+        assert diagnostics.calls == [('transcript', 0.75, 0.5), ('compare', 0.75, 0.5, revised['text'])]
+        assert client.get(COMPARISONS).json()['comparisons'] == [record]
+        wav = _wav()
+        playback = client.get(record['speech_url'], headers={'Range': 'bytes=0-15'})
+        assert playback.status_code == 206
+        assert playback.headers['Content-Range'] == f'bytes 0-15/{len(wav)}'
+        assert 'no-store' in playback.headers['Cache-Control']
+        assert playback.content == wav[:16]
+        for read in (comparisons.get_comparison, comparisons.get_speech):
+            with pytest.raises(ServiceError) as error:
+                read('another-owner', comparison_id)
+            assert error.value.status == 404
+        assert comparisons.list_comparisons('another-owner') == []
+
+        with sound._db(write=True) as db:
+            db.execute('UPDATE sound_learning_sources SET archived_at=1 WHERE id=?', (interval['source_id'],))
+        assert client.post(transcript_url, json=interval).status_code == 409
+        assert client.post(COMPARISONS, json=revised | {'request_id': 'archive-blocked'}).status_code == 409
+        assert client.post(COMPARISONS, json=revised).json() == record
+        assert client.get(record['speech_url']).content == wav
+
+
+def test_reference_comparison_restart_recovers_audio_without_resynthesis(tmp_path, monkeypatch):
+    sound = SoundLearningService(tmp_path / 'sounds' / 'library.db', _LearnedNarration())
+    source = sound.submit_source('owner', 'source', 'https://www.bilibili.com/video/BV1C7sK6HEAj/',
+                                 ['narration'])
+    assert sound.advance()
+    now = 100
+    speech = _ReferenceSpeech()
+    service = ReferenceComparisonService(tmp_path / 'comparisons.db', sound, speech, clock=lambda: now)
+    inputs = dict(source_id=source['id'], candidate_index=0, source_start_seconds=0.5,
+                  source_end_seconds=1.5, text='同一句话')
+    unfinished = service.submit_comparison('owner', request_id='unfinished', **inputs)['id']
+    assert service._claim()['id'] == unfinished
+    saved = service.submit_comparison('owner', request_id='saved', **inputs)['id']
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('Interrupted while finishing diagnostics')
+
+    monkeypatch.setattr(service, '_finish', interrupted)
+    with pytest.raises(RuntimeError, match='Interrupted'):
+        service.advance()
+    now += SYNTHESIS_SECONDS + 1
+    restarted = ReferenceComparisonService(service.path, sound, speech, clock=lambda: now)
+    assert not restarted.advance()
+    failure = restarted.get_comparison('owner', unfinished)
+    assert failure['state'] == 'failed'
+    assert failure['error'] == 'sound_reference_synthesis_outcome_unknown'
+    recovered = restarted.get_comparison('owner', saved)
+    assert recovered['state'] == 'completed'
+    assert recovered['differences'] == {'state': 'unavailable'}
+    assert restarted.get_speech('owner', saved) == _wav()
+    assert speech.calls == [inputs['text']]
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg'), reason='Pause studies require FFmpeg loudness measurements')

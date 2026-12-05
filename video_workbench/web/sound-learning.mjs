@@ -1,6 +1,7 @@
 import {learningLoginPath, timeLabel, timestampLink} from './learning-libraries.mjs';
 import {createSoundRequest} from './sound-learning-request.mjs';
 import {mountPauseStudies} from './sound-pause.mjs';
+import {mountReferenceComparisons, referenceComparisonPath} from './sound-reference-comparison.mjs';
 import {mountSoundSkillView, soundSkillId} from './sound-skill-view.mjs';
 
 const endpoint = '/api/v1/sound-learning/sources';
@@ -120,7 +121,9 @@ function mount(doc) {
   const detail = get('sound-learning-detail');
   const count = get('sound-learning-count');
   const view = soundLearningView(window.location.search);
-  const activeView = views[view];
+  const referenceMode = view === 'validations' && new URLSearchParams(window.location.search).get('mode') === 'reference';
+  const activeView = referenceMode ? {title: '原声对合成', list: '原声对照记录',
+    description: '选取原片旁白，校订转写后用同一段文字合成。'} : views[view];
   for (const link of doc.querySelectorAll('.workspace-nav [data-view]')) {
     if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -130,6 +133,8 @@ function mount(doc) {
   get('sound-learning-list-title').textContent = activeView.list;
   if (activeView.description) get('sound-learning-description').textContent = activeView.description;
   get('sound-learning-source-panel').hidden = view !== 'sources';
+  get('sound-comparison-modes').hidden = view !== 'validations';
+  if (view === 'validations') get(referenceMode ? 'sound-reference-mode' : 'sound-pause-mode').setAttribute('aria-current', 'page');
   detail.setAttribute('aria-label', activeView.title + '详情');
   const choices = Array.from(form.querySelectorAll('[name="target"]'));
   const submit = form.querySelector('button[type="submit"]');
@@ -252,7 +257,9 @@ function mount(doc) {
               && candidate.end_seconds <= clip.end_seconds && mediaSource(clip.media_url, window.location.origin))) return;
           const link = element('a', '生成停顿对照', 'button secondary');
           link.href = soundLearningPath('validations', {source_id: row.id, candidate_index: index});
-          controls.append(link);
+          const original = element('a', '原声对合成', 'button secondary');
+          original.href = referenceComparisonPath({sourceId: row.id, candidateIndex: index});
+          controls.append(link, original);
         } : null;
       renderEvidence(section, result?.candidates, row.url, false, candidateAction);
       detail.append(section);
@@ -437,7 +444,9 @@ function mount(doc) {
   });
   const tools = {element, request, originalLink, mediaSource, evidenceTime, targetLabels, badge, notification, count};
   let refreshView = refresh;
-  if (view === 'validations') refreshView = mountPauseStudies(list, detail, tools).refresh;
+  if (view === 'validations') {
+    refreshView = (referenceMode ? mountReferenceComparisons : mountPauseStudies)(list, detail, tools).refresh;
+  }
   if (view === 'skills') refreshView = mountSoundSkillView(list, detail, tools, soundLearningPath).refresh;
   window.addEventListener('pagehide', () => clearTimeout(refreshTimer));
   window.addEventListener('pageshow', event => { if (event.persisted) refreshView(); });

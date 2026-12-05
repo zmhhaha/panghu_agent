@@ -727,6 +727,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .sound_pause_service import PauseStudyService
     pause_studies = PauseStudyService(sound_learning.path.with_name('pause-studies.db'),
                                       sound_learning, speech_client)
+    from .narrative_learning_media import ZipformerNarrativeASR
+    from .sound_reference_audio import SoundReferenceAudio
+    from .sound_reference_comparison_service import ReferenceComparisonService
+    reference_audio = SoundReferenceAudio(ZipformerNarrativeASR.from_env() if sound_learning.engine else None)
+    reference_comparisons = ReferenceComparisonService(
+        sound_learning.path.with_name('reference-comparisons.db'), sound_learning, speech_client,
+        audio_diagnostics=reference_audio,
+    )
     workflow = Workflow(store, gateway)
     # Keep an Agent handle for reconciling already admitted work even when new
     # explanation generation is disabled. The public admission gate stays shut.
@@ -975,6 +983,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             narrative_learning.start()
             sound_learning.start()
             pause_studies.start()
+            reference_comparisons.start()
             workflow.start()
             explanation_workflow.start()
             joint_plan_workflow.start()
@@ -991,6 +1000,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 production_workspace.start()
             refinement_workflow.start()
         yield
+        reference_comparisons.close()
         pause_studies.close()
         sound_learning.close()
         narrative_learning.close()
@@ -1037,6 +1047,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.narrative_learning = narrative_learning
     app.state.sound_learning = sound_learning
     app.state.pause_studies = pause_studies
+    app.state.sound_reference_comparisons = reference_comparisons
     app.state.audio_workflow, app.state.production = audio_workflow, production
     app.state.explanation_store, app.state.explanation_workflow = explanation_store, explanation_workflow
     app.state.joint_plan_store, app.state.joint_plan_workflow = joint_plan_store, joint_plan_workflow
@@ -1084,6 +1095,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .narrative_learning_http import register_narrative_learning_routes
     from .sound_learning_http import register_sound_learning_routes
     from .sound_pause_http import register_sound_pause_routes
+    from .sound_reference_comparison_http import register_sound_reference_comparison_routes
     register_learning_library_pages(app, library_identity, listener_identity=identity, local_mode=local_mode)
     register_narrative_learning_routes(app, learning=narrative_learning,
                                        identity=library_identity, mutation=library_mutation)
@@ -1091,6 +1103,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                    identity=library_identity, mutation=library_mutation)
     register_sound_pause_routes(app, studies=pause_studies, identity=library_identity,
                                 mutation=library_mutation, listener_identity=identity, listener_mutation=mutation)
+    register_sound_reference_comparison_routes(app, comparisons=reference_comparisons,
+                                               identity=library_identity, mutation=library_mutation)
 
     @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
     def shot_preview_video(request: Request, run_id: str, preview_id: str, owner=Depends(identity)):

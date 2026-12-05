@@ -131,6 +131,7 @@
 .learning-page .learning-transcript-form .button { justify-self: start; }
 
 .sound-learning-page .sound-learning-form-panel { margin-bottom: 22px; }
+.sound-learning-page .sound-comparison-modes { width: fit-content; margin-bottom: 18px; }
 .sound-learning-page #sound-learning-form {
   display: grid;
   grid-template-columns: minmax(180px, 1fr) auto minmax(0, auto) auto;

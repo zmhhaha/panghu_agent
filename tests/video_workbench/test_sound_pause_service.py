@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ class _SoundLearning:
     @staticmethod
     def get_evidence(owner, source_id, filename):
         assert (owner, source_id, filename) == ('owner', 'source', 'audio.wav')
+        return Path('audio.wav'), 'audio/wav'
 
 
 class _Speech:

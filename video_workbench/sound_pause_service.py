@@ -33,6 +33,33 @@ def _inside(start, end, interval):
             and left <= start < end <= right)
 
 
+def resolve_source_evidence(sound_learning, owner, source_id, candidate_index, start, end):
+    source = sound_learning.get_source(owner, source_id)
+    if source.get('archived'):
+        raise ServiceError('sound_pause_source_archived', 409)
+    narration = source.get('results', {}).get('narration', {})
+    candidates = narration.get('candidates', [])
+    if narration.get('state') != 'completed' or not 0 <= candidate_index < len(candidates):
+        raise ServiceError('sound_pause_candidate_not_found', 404)
+    candidate = candidates[candidate_index]
+    if not _inside(start, end, candidate):
+        raise ServiceError('sound_pause_source_interval_invalid', 422)
+    media_prefix = f'{_PREFIX}/sources/{source_id}/evidence/'
+    for evidence in narration.get('evidence', []):
+        media_url = evidence.get('media_url')
+        if (not isinstance(media_url, str) or not media_url.startswith(media_prefix)
+                or not _inside(start, end, evidence)):
+            continue
+        try:
+            path, _ = sound_learning.get_evidence(owner, source_id, media_url[len(media_prefix):])
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+            continue
+        return {'url': source['url'], 'title': source['title'], 'candidate': candidate, 'evidence': evidence}, path
+    raise ServiceError('sound_pause_source_evidence_required', 422)
+
+
 def _match_anchors(text, before, after):
     if not before or not after:
         return False
@@ -159,30 +186,8 @@ class PauseStudyService:
             return self._public(db, self._study_row(db, owner, study_id), detail=True)
 
     def _source_observation(self, owner, source_id, candidate_index, start, end):
-        source = self.sound_learning.get_source(owner, source_id)
-        if source.get('archived'):
-            raise ServiceError('sound_pause_source_archived', 409)
-        narration = source.get('results', {}).get('narration', {})
-        candidates = narration.get('candidates', [])
-        if narration.get('state') != 'completed' or not 0 <= candidate_index < len(candidates):
-            raise ServiceError('sound_pause_candidate_not_found', 404)
-        candidate = candidates[candidate_index]
-        if not _inside(start, end, candidate):
-            raise ServiceError('sound_pause_source_interval_invalid', 422)
-        media_prefix = f'{_PREFIX}/sources/{source_id}/evidence/'
-        for evidence in narration.get('evidence', []):
-            media_url = evidence.get('media_url')
-            if (not isinstance(media_url, str) or not media_url.startswith(media_prefix)
-                    or not _inside(start, end, evidence)):
-                continue
-            try:
-                self.sound_learning.get_evidence(owner, source_id, media_url[len(media_prefix):])
-            except ServiceError as exc:
-                if exc.status != 404:
-                    raise
-                continue
-            return {'url': source['url'], 'title': source['title'], 'candidate': candidate, 'evidence': evidence}
-        raise ServiceError('sound_pause_source_evidence_required', 422)
+        observation, _ = resolve_source_evidence(self.sound_learning, owner, source_id, candidate_index, start, end)
+        return observation
 
     def submit_study(self, owner, *, request_id, source_id, candidate_index, text, source_start_seconds,
                      source_end_seconds, question, expected_answer):
