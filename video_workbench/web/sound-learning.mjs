@@ -1,5 +1,7 @@
-import {learningLoginPath, readLearningResponse, timeLabel, timestampLink} from './learning-libraries.mjs';
-import {createIntentKeys} from './model.mjs';
+import {learningLoginPath, timeLabel, timestampLink} from './learning-libraries.mjs';
+import {createSoundRequest} from './sound-learning-request.mjs';
+import {mountPauseStudies} from './sound-pause.mjs';
+import {mountSoundSkillView} from './sound-skill-view.mjs';
 
 const endpoint = '/api/v1/sound-learning/sources';
 const targetLabels = {
@@ -21,6 +23,28 @@ const issues = {
   sound_learning_no_audio: '未取得可播放的原片音轨。',
   sound_learning_timed_out: '学习时间已用完。',
 };
+const views = {
+  sources: {title: '声音学习库', list: '学习记录'},
+  validations: {
+    title: '声音 A/B 对照', list: '对照记录',
+    description: '选择一个旁白候选，生成停顿对照、发起盲听并保存验收结论。',
+  },
+  skills: {
+    title: '声音 WikiSkill', list: '已验收配方',
+    description: '查看已通过换内容验证的停顿配方。WikiSkill 制作和发布待接入。',
+  },
+};
+
+export function soundLearningView(search) {
+  const view = new URLSearchParams(search).get('view');
+  return Object.hasOwn(views, view) ? view : 'sources';
+}
+
+export function soundLearningPath(view, fields = {}) {
+  const query = new URLSearchParams({view});
+  for (const [key, value] of Object.entries(fields)) query.set(key, String(value));
+  return '/dev/sounds/?' + query;
+}
 
 export function evidenceTime({start_seconds: start, end_seconds: end}) {
   if (!Number.isFinite(start) || start < 0) return '';
@@ -68,11 +92,24 @@ function mount(doc) {
   const input = get('sound-source-url');
   const list = get('sound-learning-list');
   const detail = get('sound-learning-detail');
+  const count = get('sound-learning-count');
+  const view = soundLearningView(window.location.search);
+  const activeView = views[view];
+  for (const link of doc.querySelectorAll('.workspace-nav [data-view]')) {
+    if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  get('sound-learning-title').textContent = activeView.title;
+  doc.title = activeView.title + ' · Video Service';
+  get('sound-learning-list-title').textContent = activeView.list;
+  if (activeView.description) get('sound-learning-description').textContent = activeView.description;
+  get('sound-learning-source-panel').hidden = view !== 'sources';
+  detail.setAttribute('aria-label', activeView.title + '详情');
   const choices = Array.from(form.querySelectorAll('[name="target"]'));
   const submit = form.querySelector('button[type="submit"]');
   const token = doc.querySelector('meta[name="learning-csrf-token"]')?.content || '';
   let available = doc.querySelector('meta[name="learning-available"]')?.content === 'true';
-  const intents = createIntentKeys();
+  const request = createSoundRequest(token);
   let selected = validId(new URL(window.location.href).searchParams.get('id'));
   let sources = [];
   let record;
@@ -103,16 +140,17 @@ function mount(doc) {
     return link;
   }
 
-  function renderEvidence(section, marks, url, supportingMedia) {
+  function renderEvidence(section, marks, url, supportingMedia, onCandidate) {
     if (!marks?.length) return;
     section.append(element('h4', supportingMedia ? '原片证据' : '候选技法'));
     const items = element('ul', '', 'learning-ordered');
-    for (const mark of marks) {
+    for (const [index, mark] of marks.entries()) {
       const item = element('li', '', 'learning-card');
       const time = evidenceTime(mark);
       const title = mark.label || mark.title || '原片片段';
       item.append(originalLink(url, mark.start_seconds, time ? time + ' · ' + title : title));
       if (mark.description) item.append(element('p', mark.description));
+      if (onCandidate) onCandidate(item, mark, index);
       const media = supportingMedia && mediaSource(mark.media_url, window.location.origin);
       if (media) {
         const video = mark.media_kind === 'video' || /\.(mp4|mov)$/i.test(media.pathname);
@@ -150,12 +188,21 @@ function mount(doc) {
       if (result?.summary) section.append(element('p', result.summary, 'learning-whitespace'));
       if (result?.reason) section.append(element('p', issueText(result.reason, '这个方向暂未取得可核对的学习结果。'), 'learning-meta'));
       renderEvidence(section, result?.evidence, row.url, true);
-      renderEvidence(section, result?.candidates, row.url, false);
+      const candidateAction = target === 'narration' && result?.state === 'completed'
+        ? (item, candidate, index) => {
+          if (!result.evidence?.some(clip => clip.start_seconds <= candidate.start_seconds
+              && candidate.end_seconds <= clip.end_seconds && mediaSource(clip.media_url, window.location.origin))) return;
+          const link = element('a', '生成停顿对照', 'button secondary sound-candidate-action');
+          link.href = soundLearningPath('validations', {source_id: row.id, candidate_index: index});
+          item.append(link);
+        } : null;
+      renderEvidence(section, result?.candidates, row.url, false, candidateAction);
       detail.append(section);
     }
   }
 
   function renderList() {
+    count.textContent = String(sources.length);
     const items = sources.map(row => {
       const item = element('button', '', 'learning-record');
       item.type = 'button';
@@ -180,23 +227,6 @@ function mount(doc) {
     login.href = learningLoginPath(window.location);
     retry = error?.status === 401 ? null : action;
     get('sound-learning-retry').hidden = !retry;
-  }
-
-  async function request(path, body) {
-    const headers = {Accept: 'application/json'};
-    const options = {credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers};
-    if (body) {
-      const requestId = intents.get('POST', path, body);
-      Object.assign(headers, {'Content-Type': 'application/json', 'X-CSRF-Token': token, 'Idempotency-Key': requestId});
-      options.method = 'POST';
-      options.body = JSON.stringify({...body, request_id: requestId});
-    }
-    const response = await fetch(path, options).catch(() => {
-      throw new Error('未能连接声音学习库，请检查网络后重试。');
-    });
-    const result = await readLearningResponse(response);
-    if (body) intents.complete('POST', path, body);
-    return result;
   }
 
   function scheduleRefresh() {
@@ -301,17 +331,23 @@ function mount(doc) {
   });
   get('sound-learning-refresh').addEventListener('click', () => {
     notification();
-    refresh();
+    refreshView();
   });
   get('sound-learning-retry').addEventListener('click', () => {
     const action = retry;
     notification();
     action?.();
   });
+  const tools = {element, request, originalLink, mediaSource, evidenceTime, badge, notification, count};
+  let refreshView = refresh;
+  if (view === 'validations') refreshView = mountPauseStudies(list, detail, tools).refresh;
+  if (view === 'skills') refreshView = mountSoundSkillView(list, detail, tools, soundLearningPath).refresh;
   window.addEventListener('pagehide', () => clearTimeout(refreshTimer));
-  window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
-  updateForm();
-  refresh();
+  window.addEventListener('pageshow', event => { if (event.persisted) refreshView(); });
+  if (view === 'sources') {
+    updateForm();
+    refresh();
+  }
 }
 
 if (typeof document !== 'undefined') mount(document);

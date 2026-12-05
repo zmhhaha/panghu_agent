@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="learning-csrf-token" content="$csrf_token">
+  <title>旁白盲听 · Video Service</title>
+  <link rel="stylesheet" href="/assets/animation-method-gallery.css">
+  <link rel="stylesheet" href="/assets/learning-libraries.css">
+  <script type="module" src="/assets/sound-pause-review.mjs"></script>
+</head>
+<body class="learning-page sound-learning-page">
+  <header class="topbar">
+    <span class="brand"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE</span><strong>旁白盲听</strong></span></span>
+  </header>
+  <main class="workspace sound-pause-review" id="sound-pause-review">
+    <div class="page-heading"><h1>旁白盲听</h1></div>
+    <p id="pause-review-status" class="muted" role="status">正在读取盲听任务…</p>
+    <div id="pause-review-error" class="message error" role="alert" hidden>
+      <span id="pause-review-error-text"></span>
+      <a id="pause-review-login" class="button secondary" href="/oauth2/start" hidden>重新登录</a>
+    </div>
+    <section id="pause-review-listen" class="panel" aria-labelledby="pause-review-a-title" hidden>
+      <h2 id="pause-review-a-title">先听 A</h2>
+      <audio controls preload="none" id="pause-review-a" class="sound-evidence-media" aria-label="录音 A"></audio>
+      <form id="pause-review-understanding" class="sound-study-form">
+        <label for="pause-review-answer" id="pause-review-question"></label>
+        <textarea id="pause-review-answer" name="understanding_answer" required maxlength="1000" rows="3"></textarea>
+        <button class="button primary" type="submit">保存回答，继续听 B</button>
+      </form>
+    </section>
+    <section id="pause-review-compare" class="panel" aria-labelledby="pause-review-b-title" hidden>
+      <h2 id="pause-review-b-title" tabindex="-1">再听 B</h2>
+      <audio controls preload="none" id="pause-review-b" class="sound-evidence-media" aria-label="录音 B"></audio>
+      <form id="pause-review-vote" class="sound-study-form">
+        <p class="muted small">请分别评价两段朗读的自然程度。1 表示很不自然，5 表示很自然。</p>
+        <div class="form-row">
+          <label>A 的自然度
+            <select name="naturalness_a" required>
+              <option value="">请选择</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+            </select>
+          </label>
+          <label>B 的自然度
+            <select name="naturalness_b" required>
+              <option value="">请选择</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>A 是否听到接缝或异响
+            <select name="artifact_a" required><option value="">请选择</option><option value="yes">有</option><option value="no">没有</option></select>
+          </label>
+          <label>B 是否听到接缝或异响
+            <select name="artifact_b" required><option value="">请选择</option><option value="yes">有</option><option value="no">没有</option></select>
+          </label>
+        </div>
+        <label>更愿意继续听哪一版
+          <select name="preference" required>
+            <option value="">请选择</option><option value="a">A</option><option value="b">B</option><option value="tie">无偏好</option>
+          </select>
+        </label>
+        <label>听感补充（选填）
+          <textarea name="comment" maxlength="1000" rows="3" placeholder="可记录听到异响的大致位置"></textarea>
+        </label>
+        <button class="button primary" type="submit">提交独立听评</button>
+      </form>
+    </section>
+    <noscript><p class="muted">请启用 JavaScript 后完成盲听。</p></noscript>
+  </main>
+</body>
+</html>

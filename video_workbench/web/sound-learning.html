@@ -14,13 +14,27 @@
 <body class="learning-page sound-learning-page">
   <header class="topbar">
     <a class="brand" href="/dev/sounds/" aria-label="声音学习库首页"><span class="brand-icon" aria-hidden="true">◈</span><span><span class="eyebrow">VIDEO SERVICE · 开发者</span><strong>声音学习库</strong></span></a>
-    <nav class="workspace-nav" aria-label="工作台"><a href="/">返回视频工作台</a></nav>
+    <nav class="workspace-nav" aria-label="声音学习库导航">
+      <a href="/dev/sounds/?view=sources" data-view="sources" aria-current="page">原片学习</a>
+      <a href="/dev/sounds/?view=validations" data-view="validations">声音 A/B 对照</a>
+      <a href="/dev/sounds/?view=skills" data-view="skills">声音 WikiSkill</a>
+    </nav>
   </header>
   <main class="workspace" id="sound-learning-app">
-    <div class="page-heading">
-      <div><h1>声音学习库</h1><p class="muted">提交原片播放页，按所选方向分析并回听对应片段。</p></div>
+    <div class="workspace-actionbar">
+      <div class="library-sync">
+        <p class="small muted">已登录 · $owner</p>
+        <button class="button secondary" id="sound-learning-refresh" type="button">手动刷新</button>
+      </div>
+      <a class="button secondary" href="/">返回视频工作台</a>
     </div>
-    <section class="panel sound-learning-form-panel" aria-label="新建声音学习">
+    <div class="page-heading">
+      <div>
+        <h1 id="sound-learning-title">声音学习库</h1>
+        <p class="muted" id="sound-learning-description">提交原片播放页，按所选方向学习并回听对应片段。</p>
+      </div>
+    </div>
+    <section class="panel sound-learning-form-panel" id="sound-learning-source-panel" aria-label="新建声音学习">
       <form id="sound-learning-form">
         <label for="sound-source-url">B 站原片链接
           <input id="sound-source-url" type="url" name="source_url" maxlength="2000" required placeholder="https://www.bilibili.com/video/…" autocomplete="off">
@@ -37,8 +51,8 @@
         <button class="button primary" type="submit" disabled>开始学习</button>
       </form>
       <p class="muted small" id="sound-learning-unavailable" hidden>当前可查看学习记录，新任务暂不可提交。</p>
-      <noscript><p class="muted">请启用 JavaScript 后提交任务或查看学习结果。</p></noscript>
     </section>
+    <noscript><p class="muted">请启用 JavaScript 后提交任务或查看学习结果。</p></noscript>
     <p class="message" id="sound-learning-status" role="status" hidden></p>
     <div class="message error" id="sound-learning-error" role="alert" hidden>
       <span id="sound-learning-error-text"></span>
@@ -49,9 +63,9 @@
       <aside class="panel learning-records" aria-labelledby="sound-learning-list-title">
         <div class="panel-heading">
           <h2 id="sound-learning-list-title">学习记录</h2>
-          <button class="button secondary" id="sound-learning-refresh" type="button">刷新</button>
+          <span class="count" id="sound-learning-count"></span>
         </div>
-        <div class="learning-list" id="sound-learning-list"></div>
+        <div class="learning-list" id="sound-learning-list" aria-live="polite"></div>
       </aside>
       <section class="panel learning-detail" id="sound-learning-detail" aria-label="声音学习详情" aria-busy="true"></section>
     </div>

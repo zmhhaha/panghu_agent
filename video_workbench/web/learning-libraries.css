@@ -54,6 +54,7 @@
   width: 100%;
   min-width: 0;
   text-align: left;
+  text-decoration: none;
   padding: 11px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -62,7 +63,7 @@
   overflow-wrap: anywhere;
 }
 .learning-page .learning-record:hover { border-color: #4d6087; }
-.learning-page .learning-record[aria-pressed="true"] { border-color: var(--accent); background: #26334f; }
+.learning-page .learning-record:is([aria-pressed="true"], [aria-current="page"]) { border-color: var(--accent); background: #26334f; }
 .learning-page .learning-record strong { min-width: 0; max-width: 100%; font-size: 14px; }
 .learning-page .learning-detail > :where(p, section, details, form, .comparison-grid) { margin: 20px 0 0; }
 .learning-page .learning-detail :where(p, li, video) { max-width: 100%; }
@@ -165,6 +166,18 @@
 .sound-learning-page .sound-evidence-media { display: block; max-width: 100%; margin-top: 8px; }
 .sound-learning-page video.sound-evidence-media { max-height: 280px; }
 .sound-learning-page #sound-learning-error .button { margin-left: 8px; }
+.sound-learning-page .sound-candidate-action { margin-top: 10px; }
+.sound-learning-page .sound-study-form { display: grid; gap: 12px; margin-top: 12px; }
+.sound-learning-page .sound-study-form > :is(label, p, h5, textarea) { margin: 0; }
+.sound-learning-page .sound-study-form > button { justify-self: start; }
+.sound-learning-page .sound-study-form .checkbox-label { align-items: center; }
+.sound-learning-page .sound-study-form .checkbox-label input { margin: 0; }
+.sound-learning-page .sound-pause-trials { margin-top: 18px; }
+.sound-learning-page .sound-pause-trials > .learning-controls { margin-top: 12px; }
+.sound-learning-page .sound-pause-review { max-width: 820px; }
+.sound-learning-page .sound-pause-review .sound-evidence-media { width: min(100%, 460px); }
+.sound-learning-page .sound-pause-review #pause-review-status:empty { display: none; }
+.sound-learning-page .sound-pause-review #pause-review-error .button { margin-left: 8px; }
 
 @media (max-width: 760px) {
   .learning-page #learning-add-source { flex: 1; }
