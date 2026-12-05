@@ -1,7 +1,7 @@
 import {learningLoginPath, timeLabel, timestampLink} from './learning-libraries.mjs';
 import {createSoundRequest} from './sound-learning-request.mjs';
 import {mountPauseStudies} from './sound-pause.mjs';
-import {mountSoundSkillView} from './sound-skill-view.mjs';
+import {mountSoundSkillView, soundSkillId} from './sound-skill-view.mjs';
 
 const endpoint = '/api/v1/sound-learning/sources';
 const targetLabels = {
@@ -34,8 +34,8 @@ const views = {
     description: '选择一个旁白候选，生成停顿对照、发起盲听并保存验收结论。',
   },
   skills: {
-    title: '声音 WikiSkill', list: '已验收配方',
-    description: '查看已通过换内容验证的停顿配方。WikiSkill 制作和发布待接入。',
+    title: '声音 WikiSkill', list: '声音技法',
+    description: '查看原片中提炼的声音技法与已通过对照的配方。',
   },
 };
 
@@ -241,13 +241,18 @@ function mount(doc) {
       if (result?.summary) section.append(element('p', result.summary, 'learning-whitespace'));
       if (result?.reason) section.append(element('p', issueText(result.reason, '这个方向暂未取得可核对的学习结果。'), 'learning-meta'));
       renderEvidence(section, result?.evidence, row.url, true);
-      const candidateAction = target === 'narration' && result?.state === 'completed'
+      const candidateAction = result?.state === 'completed'
         ? (item, candidate, index) => {
-          if (!result.evidence?.some(clip => clip.start_seconds <= candidate.start_seconds
+          const controls = element('div', '', 'learning-controls sound-candidate-action');
+          const skill = element('a', '查看 WikiSkill', 'button secondary');
+          skill.href = soundLearningPath('skills', {id: soundSkillId(row.id, target, index)});
+          controls.append(skill);
+          item.append(controls);
+          if (target !== 'narration' || !result.evidence?.some(clip => clip.start_seconds <= candidate.start_seconds
               && candidate.end_seconds <= clip.end_seconds && mediaSource(clip.media_url, window.location.origin))) return;
-          const link = element('a', '生成停顿对照', 'button secondary sound-candidate-action');
+          const link = element('a', '生成停顿对照', 'button secondary');
           link.href = soundLearningPath('validations', {source_id: row.id, candidate_index: index});
-          item.append(link);
+          controls.append(link);
         } : null;
       renderEvidence(section, result?.candidates, row.url, false, candidateAction);
       detail.append(section);
@@ -430,7 +435,7 @@ function mount(doc) {
     notification();
     action?.();
   });
-  const tools = {element, request, originalLink, mediaSource, evidenceTime, badge, notification, count};
+  const tools = {element, request, originalLink, mediaSource, evidenceTime, targetLabels, badge, notification, count};
   let refreshView = refresh;
   if (view === 'validations') refreshView = mountPauseStudies(list, detail, tools).refresh;
   if (view === 'skills') refreshView = mountSoundSkillView(list, detail, tools, soundLearningPath).refresh;

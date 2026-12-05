@@ -4,7 +4,7 @@ import test from 'node:test';
 import {evidenceTime, groupSoundSources, mediaSource, soundLearningPath, soundLearningView, visibleSoundSources}
   from '../../video_workbench/web/sound-learning.mjs';
 import {createSoundRequest} from '../../video_workbench/web/sound-learning-request.mjs';
-import {verifiedPauseRecipes} from '../../video_workbench/web/sound-skill-view.mjs';
+import {mountSoundSkillView, soundSkillId, verifiedPauseRecipes} from '../../video_workbench/web/sound-skill-view.mjs';
 
 test('the sound learning page requires the user to select directions', () => {
   const html = readFileSync(new URL('../../video_workbench/web/sound-learning.html', import.meta.url), 'utf8');
@@ -163,6 +163,8 @@ test('a direct old attempt shows its evidence until archived, then links back to
   assert.match(links[1].textContent, /12 秒.*当前查看/);
   assert.equal(links[1].attributes['aria-current'], 'page');
   assert.ok(children(detail).some(node => node.textContent === '生成停顿对照'));
+  assert.equal(children(detail).find(node => node.textContent === '查看 WikiSkill').href,
+    '/dev/sounds/?view=skills&id=old-narration-0');
 
   latest = {...latest, state: 'partial'};
   get('sound-learning-refresh').events.click();
@@ -185,4 +187,62 @@ test('the sound knowledge view shows only accepted comparisons', () => {
   const rejected = {id: 'rejected', decision: {decision: 'reject'}};
   const approved = {id: 'approved', decision: {decision: 'approve'}};
   assert.deepEqual(verifiedPauseRecipes([waiting, rejected, approved]), [approved]);
+});
+
+test('sound knowledge shows learned technique evidence and preserves approved comparison links', async t => {
+  class Item {
+    constructor(tag, text) { this.tag = tag; this.text = text; this.children = []; }
+    append(...items) { this.children.push(...items); }
+    replaceChildren(...items) { this.children = items; }
+    setAttribute() {}
+    addEventListener(_event, callback) { this.click = callback; }
+  }
+  const source = 'a'.repeat(32);
+  const archivedListSource = 'b'.repeat(32);
+  const legacyId = soundSkillId(source, 'narration', 1);
+  const origin = 'https://workbench.example';
+  const location = new URL(`${origin}/dev/sounds/?view=skills&id=${legacyId}`);
+  const navigations = [];
+  globalThis.window = {location, history: {replaceState(_state, _title, path) { navigations.push(path); }}};
+  t.after(() => { delete globalThis.window; });
+  const element = (tag, text) => new Item(tag, text);
+  const detail = element('section');
+  const list = element('aside');
+  const count = element('span');
+  const media = '/api/v1/sound-learning/sources/' + source + '/evidence/source.mp4';
+  const hiddenLearnedSkill = {id: legacyId, source_id: source, source_url: originalUrl, source_title: '原片名称',
+    target: 'narration', title: '补充较早声音技法', description: '揭晓前留一段停顿。', start_seconds: 15, end_seconds: 18,
+    evidence: {media_url: media, start_seconds: 12, end_seconds: 24, label: '原片采样'}};
+  const latestLearnedSkill = {...hiddenLearnedSkill, id: soundSkillId(archivedListSource, 'narration', 1),
+    source_id: archivedListSource, title: '最新原片技法', evidence: null};
+  const recipe = {id: 'recipe', source_observation: {url: originalUrl, candidate: {title: '已验证配方'}},
+    decision: {decision: 'approve', reason: '对照验收意见'}};
+  const requests = [];
+  mountSoundSkillView(list, detail, {element, count, mediaSource, evidenceTime, targetLabels: {narration: '旁白与语音'},
+    originalLink(url, timestamp, text) { return Object.assign(element('a', text), {href: url, timestamp}); },
+    notification(_message, error) { assert.fail(error); },
+    async request(path) {
+      requests.push(path);
+      if (path.endsWith('/pause-studies')) return {studies: [recipe, {id: 'waiting'}]};
+      if (path.endsWith('/' + legacyId)) return hiddenLearnedSkill;
+      return {skills: [latestLearnedSkill]};
+    },
+  }, soundLearningPath);
+  await new Promise(resolve => setImmediate(resolve));
+  const all = node => [node, ...node.children.flatMap(all)];
+  assert.equal(count.textContent, '2');
+  assert.ok(requests.includes(`/api/v1/sound-learning/skills/${legacyId}`));
+  assert.ok(all(detail).some(node => node.text === hiddenLearnedSkill.title));
+  assert.ok(all(detail).some(node => node.text === '未做对照'));
+  assert.ok(all(detail).some(node => node.text === hiddenLearnedSkill.description));
+  assert.ok(all(detail).some(node => node.text === '回听原片 · 00:15–00:18'));
+  assert.equal(all(detail).find(node => node.tag === 'video').src, origin + media);
+  assert.equal(all(detail).find(node => node.text === '查看原片学习记录').href, `/dev/sounds/?view=sources&id=${source}`);
+
+  list.children[1].click();
+  assert.equal(navigations.at(-1), '/dev/sounds/?view=skills&id=recipe');
+  assert.ok(all(detail).some(node => node.text === '已通过对照'));
+  assert.ok(all(detail).some(node => node.text === '对照验收意见'));
+  assert.equal(all(detail).find(node => node.text === '查看对照与验收记录').href,
+    '/dev/sounds/?view=validations&id=recipe');
 });

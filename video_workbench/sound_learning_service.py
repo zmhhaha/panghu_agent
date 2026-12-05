@@ -37,6 +37,7 @@ EVIDENCE_MEDIA_TYPES = {
 _RESULT_STATES = {'completed', 'insufficient_evidence', 'failed'}
 _REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 _FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z')
+_SKILL_ID = re.compile(rf'([a-f0-9]{{32}})-({"|".join(TARGETS)})-(0|[1-9][0-9]{{0,8}})\Z')
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -72,6 +73,10 @@ def _evidence_path(directory, filename):
     if path.suffix.lower() not in EVIDENCE_MEDIA_TYPES or directory.is_symlink() or path.is_symlink():
         return None
     return path if path.is_file() else None
+
+
+def _evidence_url(source_id, filename):
+    return f'/api/v1/sound-learning/sources/{source_id}/evidence/{filename}'
 
 
 def _target_result(value, directory):
@@ -169,7 +174,7 @@ class SoundLearningService:
             for clip in result['evidence']:
                 filename = clip.pop('filename', None)
                 if filename:
-                    clip['media_url'] = f"/api/v1/sound-learning/sources/{row['id']}/evidence/{filename}"
+                    clip['media_url'] = _evidence_url(row['id'], filename)
         document['results'] = results
         return document
 
@@ -212,6 +217,61 @@ class SoundLearningService:
         with self._db() as db:
             return [self._public(row) for row in db.execute('''SELECT * FROM sound_learning_sources
                 WHERE owner=? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC''', (owner,))]
+
+    def _skill(self, source, target, result, index):
+        candidate = result['candidates'][index]
+        source_id = source['id']
+        directory = self.evidence_dir / source_id
+        clip = next((item for item in result['evidence']
+                     if item['start_seconds'] <= candidate['start_seconds']
+                     and candidate['end_seconds'] <= item['end_seconds']
+                     and _evidence_path(directory, item.get('filename')) is not None), None)
+        evidence = None
+        if clip is not None:
+            evidence = {field: clip[field] for field in ('label', 'start_seconds', 'end_seconds')}
+            evidence['media_url'] = _evidence_url(source_id, clip['filename'])
+        return dict(candidate, id=f'{source_id}-{target}-{index}', source_id=source_id,
+                    source_title=source['title'] or source['url'], source_url=source['url'],
+                    target=target, candidate_index=index, evidence=evidence)
+
+    def list_skills(self, owner):
+        _owner_check(owner)
+        with self._db() as db:
+            sources = db.execute('''SELECT id, url, title, targets, results FROM sound_learning_sources
+                WHERE owner=? AND archived_at IS NULL AND state IN ('completed', 'partial') AND results IS NOT NULL
+                ORDER BY created_at DESC, rowid DESC''', (owner,)).fetchall()
+
+        skills = []
+        collected = set()
+        for source in sources:
+            targets = tuple(sorted(json.loads(source['targets'])))
+            results = json.loads(source['results'])
+            for target in TARGETS:
+                result = results.get(target, {})
+                candidates = result.get('candidates', [])
+                key = (source['url'], targets, target)
+                if key in collected or result.get('state') != 'completed' or not candidates:
+                    continue
+                collected.add(key)
+                skills.extend(self._skill(source, target, result, index) for index in range(len(candidates)))
+        return skills
+
+    def get_skill(self, owner, skill_id):
+        _owner_check(owner)
+        matched = _SKILL_ID.fullmatch(skill_id)
+        if matched is None:
+            raise ServiceError('sound_learning_skill_not_found', 404)
+        source_id, target, ordinal = matched.groups()
+        with self._db() as db:
+            source = db.execute('''SELECT id, url, title, results FROM sound_learning_sources
+                WHERE id=? AND owner=? AND archived_at IS NULL AND state IN ('completed', 'partial')
+                  AND results IS NOT NULL''', (source_id, owner)).fetchone()
+        if source is not None:
+            result = json.loads(source['results']).get(target, {})
+            index = int(ordinal)
+            if result.get('state') == 'completed' and index < len(result.get('candidates', [])):
+                return self._skill(source, target, result, index)
+        raise ServiceError('sound_learning_skill_not_found', 404)
 
     def get_source(self, owner, source_id):
         _owner_check(owner)

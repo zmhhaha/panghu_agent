@@ -12,6 +12,7 @@ from video_workbench.sound_learning_service import SoundLearningService, TASK_SE
 
 URL = 'https://www.bilibili.com/video/BV1xx411c7mD/'
 SOURCES = '/api/v1/sound-learning/sources'
+SKILLS = '/api/v1/sound-learning/skills'
 
 
 class EvidenceEngine:
@@ -27,6 +28,9 @@ class EvidenceEngine:
             'sound_effects': {'state': 'completed', 'summary': 'Impact follows cut', 'evidence': [
                 {'start_seconds': 3, 'end_seconds': 6, 'label': 'Original clip', 'filename': 'clip.mp4'},
                 {'start_seconds': 5, 'end_seconds': 7, 'label': 'Time-only evidence', 'filename': '../private.wav'},
+            ], 'candidates': [
+                {'start_seconds': 3.5, 'end_seconds': 5, 'title': 'Impact at the cut', 'description': 'Review the sound.'},
+                {'start_seconds': 6, 'end_seconds': 7, 'title': 'Second impact', 'description': 'Examine the next beat.'},
             ]},
         }}
 
@@ -151,6 +155,46 @@ def test_sound_acquisition_failure_remains_available_by_id(tmp_path, monkeypatch
     assert source['results']['narration']['reason'] == 'sound_learning_audio_incomplete'
 
 
+def test_skill_projection_replaces_only_completed_directions_and_keeps_old_detail(tmp_path, monkeypatch):
+    database = tmp_path / 'library.db'
+    engine = EvidenceEngine()
+    service = SoundLearningService(database, engine)
+    base_study = engine.study
+
+    def both_directions(*args, **kwargs):
+        study = base_study(*args, **kwargs)
+        study['results']['narration'] = dict(study['results']['sound_effects'])
+        return study
+
+    with monkeypatch.context() as scope:
+        scope.setattr(engine, 'study', both_directions)
+        earlier = service.submit_source('owner', 'earlier', URL, ['narration', 'sound_effects'])
+        assert service.advance()
+    earlier_id = earlier['id']
+    later_id = service.submit_source('owner', 'later', URL, ['sound_effects', 'narration'])['id']
+    separate_id = service.submit_source('owner', 'separate', URL, ['sound_effects'])['id']
+    assert {skill['source_id'] for skill in service.list_skills('owner')} == {earlier_id}
+    assert service.advance() and service.advance()
+
+    reopened = SoundLearningService(database)
+    skills = reopened.list_skills('owner')
+    assert {(skill['source_id'], skill['target']) for skill in skills} == {
+        (earlier_id, 'narration'), (later_id, 'sound_effects'), (separate_id, 'sound_effects'),
+    }
+    assert reopened.list_skills('other') == []
+    historical_id = f'{earlier_id}-sound_effects-0'
+    historical = reopened.get_skill('owner', historical_id)
+    assert historical['id'] == historical_id
+    assert historical['evidence']['media_url'] == f'{SOURCES}/{earlier_id}/evidence/clip.mp4'
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE sound_learning_sources SET archived_at=? WHERE id=?', (123, later_id))
+    assert (earlier_id, 'sound_effects') in {
+        (skill['source_id'], skill['target']) for skill in reopened.list_skills('owner')
+    }
+    with pytest.raises(ServiceError, match='sound_learning_skill_not_found'):
+        reopened.get_skill('owner', f'{later_id}-sound_effects-0')
+
+
 def test_sound_http_only_serves_owner_evidence_referenced_by_results(tmp_path):
     app = FastAPI()
     service = SoundLearningService(tmp_path / 'library.db', EvidenceEngine())
@@ -172,7 +216,11 @@ def test_sound_http_only_serves_owner_evidence_referenced_by_results(tmp_path):
     response = client.post(SOURCES, json=body, headers=owner)
     assert response.status_code == 202
     assert response.json()['sample_seconds'] == 12
-    source = f"{SOURCES}/{response.json()['id']}"
+    source_id = response.json()['id']
+    source = f'{SOURCES}/{source_id}'
+    skill_id = f'{source_id}-sound_effects-0'
+    assert client.get(SKILLS, headers=owner).json() == {'skills': []}
+    assert client.get(f'{SKILLS}/{skill_id}', headers=owner).status_code == 404
     assert service.advance() is True
     assert client.get(SOURCES, headers=other).json()['sources'] == []
     assert client.get(source, headers=other).status_code == 404
@@ -185,3 +233,21 @@ def test_sound_http_only_serves_owner_evidence_referenced_by_results(tmp_path):
     assert clip.headers['content-type'] == 'video/mp4'
     assert clip.headers['cache-control'] == 'private, no-store'
     assert clip.content == b'012'
+
+    skills = client.get(SKILLS, headers=owner).json()['skills']
+    assert skills[0] == {
+        'id': skill_id, 'source_id': source_id, 'source_title': 'Reference clip', 'source_url': URL + '?p=1',
+        'target': 'sound_effects', 'candidate_index': 0, 'title': 'Impact at the cut', 'description': 'Review the sound.',
+        'start_seconds': 3.5, 'end_seconds': 5,
+        'evidence': {'label': 'Original clip', 'start_seconds': 3, 'end_seconds': 6, 'media_url': media_url},
+    }
+    assert skills[1]['evidence'] is None
+    assert client.get(f'{SKILLS}/{skill_id}', headers=owner).json() == skills[0]
+    assert client.get(f'{SKILLS}/{skill_id}', headers=other).status_code == 404
+    assert client.get(SKILLS, headers=other).json() == {'skills': []}
+    assert client.get(f'{SKILLS}/{source_id}-sound_effects-2', headers=owner).status_code == 404
+    assert client.get(f'{SKILLS}/invalid', headers=owner).status_code == 404
+
+    path, _ = service.get_evidence('owner', source_id, 'clip.mp4')
+    path.unlink()
+    assert client.get(f'{SKILLS}/{skill_id}', headers=owner).json()['evidence'] is None
