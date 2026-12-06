@@ -103,8 +103,11 @@ class VideoJointPlanEditorialProfile:
         max_artifact_file_bytes=OUTPUT_MAX_BYTES, max_artifact_files=1)
 
     def validate_task(self, task):
-        require(type(task) is dict and set(task) == {'input_sha256', 'evaluation_skill_binding'}
-                and _checksum(task['input_sha256']), 'joint_plan_editorial_task_invalid')
+        fields = {'input_sha256', 'evaluation_skill_binding'}
+        require(type(task) is dict and fields <= set(task) <= fields | {'check_spatial_review'}
+                and _checksum(task['input_sha256'])
+                and ('check_spatial_review' not in task or task['check_spatial_review'] is True),
+                'joint_plan_editorial_task_invalid')
         validate_binding(task['evaluation_skill_binding'], expected_skill_id=EDITORIAL_SKILL_ID)
 
     def _input(self, workspace, task, input_root=None):
@@ -113,7 +116,9 @@ class VideoJointPlanEditorialProfile:
         raw = _read(root, INPUT_NAME, INPUT_MAX_BYTES)
         document = validate_input(decode_video_json(raw))
         require(canonical_bytes(document) == raw and hashlib.sha256(raw).hexdigest() == task['input_sha256']
-                and document['skill_sha256'] == task['evaluation_skill_binding']['sha256'],
+                and document['skill_sha256'] == task['evaluation_skill_binding']['sha256']
+                and task.get('check_spatial_review', False)
+                    == any('spatial_review' in shot for shot in document['draft']['shots']),
                 'joint_plan_editorial_input_binding_mismatch')
         entries = list(root.iterdir())
         require(entries == [root / INPUT_NAME], 'joint_plan_editorial_unexpected_input')
@@ -125,8 +130,16 @@ class VideoJointPlanEditorialProfile:
     def build_prompt(self, task):
         self.validate_task(task)
         files = task['evaluation_skill_binding']['files']
-        return (verified_bundle()['CONTRACT.md'] + '\nImmutable review input: ' + INPUT_NAME + '\nInput SHA-256: '
-                + task['input_sha256'] + '\n\n' + files['SKILL.md'] + '\n\n' + files['references/guidance.md'])
+        prompt = (verified_bundle()['CONTRACT.md'] + '\nImmutable review input: ' + INPUT_NAME + '\nInput SHA-256: '
+                  + task['input_sha256'] + '\n\n' + files['SKILL.md'] + '\n\n' + files['references/guidance.md'])
+        if task.get('check_spatial_review'):
+            prompt += (
+                '\n\nCheck whether each planned spatial_review reflects the relationships that carry the shot. '
+                'If perspective, relative scale, occlusion or lighting is central to its effect and the draft '
+                'omits an observable check for that relationship, name the gap in a finding. '
+                'Apply the planned visual conventions for diagrams and stylized scenes.'
+            )
+        return prompt
 
     def collect_output(self, workspace, envelope, proof):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id

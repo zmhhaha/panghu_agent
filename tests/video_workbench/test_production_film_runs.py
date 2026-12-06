@@ -17,13 +17,16 @@ from agent_service.animation_skills_contract import bundle_files
 from agent_service.contracts import InlineFile, ServiceError, canonical_bytes, digest
 from agent_service.engines import StopEvidence
 from agent_service.profiles import video_animation_film_module as P
+from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
 from video_workbench.animation_skill_production import SkillProductionAdapter
 from video_workbench.creative_film_module_contract import predecessor_from_package
+from video_workbench.explanation_store import scene_visual_binding
 from video_workbench.film_creation_store import FilmCreationStore
 from video_workbench.hyperframes_film_browser import HOST_NAMES
 from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
 from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.production_run_store import ProductionRunStore
+from video_workbench.production_shot_previews import ProductionShotPreviews
 from video_workbench.store import Store
 from test_creative_film_module_contract import raw_result, RUNTIME
 from test_production_runs import (OWNER, CandidateMotion, CandidateProduction, NarrationPlanner,
@@ -60,13 +63,19 @@ class CreationFacade:
         return self.creation.cancel_render(owner, child_id)
 
 
-def current_plan_fixture(store, joint, project, *, engines=('html-svg',)):
+def current_plan_fixture(store, joint, project, *, engines=('html-svg',), final_shot_checks=None):
     """Synthetic current-plan fixture, never a production migration of old jobs."""
     from video_workbench.mixed_rendering import default_choices
     with store.transaction() as db:
         current = store._project(db, OWNER, project['id'])
         for scene in current['scenes']:
             scene.setdefault('joint_plan', {})['rendering_choices'] = default_choices(list(engines))
+        if final_shot_checks is not None:
+            last_shot = current['scenes'][-1]
+            last_shot['joint_plan'].update(spatial_review=final_shot_checks,
+                visual_binding_sha256=scene_visual_binding(last_shot), expression='Show the window shadow.',
+                visual_style='Natural light', continuity='Hold the camera.', key_points=['Window panes'],
+                visual_steps=['Show the floor.'], delivery_note='Read normally.')
         store._save(db, current)
         db.execute('UPDATE joint_plan_heads SET applied_binding_sha256=? WHERE project_id=?',
             (joint._binding(current), project['id']))
@@ -289,6 +298,63 @@ def test_all_recordings_then_exact_native_modules_then_one_film_without_old_moti
     after = env.store.project(OWNER, env.project['id'])
     assert [scene['head_audio_version_id'] for scene in after['scenes']] == [None, None]
     assert [scene['narration'] for scene in after['scenes']] == [scene['narration'] for scene in before['scenes']]
+
+
+@pytest.fixture
+def spatial_film(env):
+    checks = [dict(id='lighting', description='The shadow lands on the floor and follows the window panes.')]
+    env.project = current_plan_fixture(env.store, env.joint, env.project, final_shot_checks=checks)
+    return env
+
+
+def test_critical_shot_cannot_start_without_the_preflight_path(spatial_film):
+    with pytest.raises(ServiceError, match='production_shot_spatial_review_unavailable'):
+        begin(spatial_film)
+    assert not children(spatial_film, 'audio_operations')
+
+
+@pytest.mark.parametrize('outcome', ['passed', 'worker_failed', 'stale_version'])
+def test_draft_requires_a_passing_spatial_review_of_the_actual_selected_module(spatial_film, outcome):
+    env = spatial_film
+    env.facade.git_preview_available = True
+    previews = ProductionShotPreviews(env.store, env.facade, SimpleNamespace(profile=REVIEW_PACKED_PROFILE))
+    env.runs.shot_previews = previews
+    run = begin(env)
+    audio_phase(env)
+    module_phase(env)
+
+    state = env.runs.get(OWNER, run['id'])
+    assert state['phase'] == 'shot_preview'
+    last_shot = state['items'][-1]
+    assert last_shot['module_version_id'] and not children(env, 'film_render_operations')
+    preview = previews.get(OWNER, run['id'], last_shot['shot_preview']['preview_id'])
+    assert preview['required_visual_checks'] == env.project['scenes'][-1]['joint_plan']['spatial_review']
+    if outcome == 'worker_failed':
+        preview.update(status='failed', error='worker_output_invalid', stop_proven=True)
+    else:
+        # Supply a synthetic authoritative review without invoking the renderer or model.
+        clip = dict(version_id=preview['id'], sha256='a' * 64)
+        snapshot_manifest = dict(shot_start_frame=42, shot_end_frame=108, incoming_transition=None,
+            frame_window=dict(start_frame=42, end_frame=108), source_clock=dict(fps=24, frame_count=108))
+        preview.update(status='completed', stop_proven=True, clip=clip, snapshot_manifest=snapshot_manifest,
+            review_progress=dict(state='completed', clip=dict(state='completed', issues=[], source=clip,
+                frames=[dict(frame_id='frame-01', absolute_seconds=2.0)],
+                visual_checks=[dict(id='lighting', status='passed', frame_ids=['frame-01'],
+                                    reason='The rendered shadow follows the window panes.')])))
+        if outcome == 'stale_version':
+            preview['version_id'] = 'different-module-version'
+    with env.store.transaction() as db:
+        previews._save(db, preview)
+
+    env.runs.tick()
+    current = env.runs.get(OWNER, run['id'])
+    renders = children(env, 'film_render_operations')
+    if outcome == 'passed':
+        assert current['phase'] == 'draft' and len(renders) == 1
+    else:
+        assert current['status'] == 'failed' and current['phase'] == 'shot_preview'
+        assert current['error'] == 'production_shot_spatial_review_required'
+        assert not renders
 
 
 def deadline_cancel_module(env, operation, *, requested=False):

@@ -4,7 +4,7 @@ from uuid import UUID
 
 import pytest
 
-from agent_service.contracts import ServiceError, digest
+from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from video_workbench.production_clip_review import ProductionClipReview
 from test_visual_sampling_http import OWNER, env, fake_decoder
@@ -122,6 +122,45 @@ def test_baseline_is_separately_bound_and_compares_aligned_samples(env, monkeypa
     assert outcome['clip']['review_id'] != comparison['baseline']['review_id']
     assert comparison['aligned_frames'][0]['clip']['absolute_seconds'] == 6
     assert comparison['aligned_frames'][0]['baseline']['absolute_seconds'] == 6
+
+
+def test_clip_review_keeps_required_checks_on_reopened_render_evidence(env, monkeypatch):
+    fake_decoder(monkeypatch)
+    raw = b'window-light-review'
+    peer = ReviewPeer()
+    adapter = ProductionClipReview(env.client, peer)
+    criteria = [dict(id='lighting', description='The projected light agrees with the window and floor.')]
+    intent = adapter.freeze(OWNER, 'project-1', 'lighting-preview', metadata(raw),
+        narration='', visual_relation='Window light falls on the floor.', deadline_at=env.deadline,
+        required_visual_checks=criteria, visual_check_scope='Review only clip seconds 0.4 through 1.0.')
+    criteria[0]['description'] = 'Changed by the caller after freezing'
+    progress = adapter.advance(intent, raw)
+    env.service.advance(OWNER, progress['sampling_id'])
+
+    collect = peer.collect
+
+    def checked_result(identity, checksum, document):
+        assert document['required_visual_checks'] == intent['required_visual_checks']
+        assert 'Review only clip seconds 0.4 through 1.0.' in document['goal']
+        assert peer.jobs[identity][1][visual.REVIEW_INPUT_NAME] == canonical_bytes(document)
+        frame_id = document['observation']['frames'][0]['frame_id']
+        return dict(collect(identity, checksum, document), visual_checks=[
+            dict(id='lighting', status='needs_revision', frame_ids=[frame_id],
+                 reason='The window shadow lands on the opposite side of the room.')])
+
+    monkeypatch.setattr(peer, 'collect', checked_result)
+    receipt = peer.model_frame_receipt
+    monkeypatch.setattr(peer, 'model_frame_receipt', lambda identity: dict(receipt(identity), images=[]))
+    with pytest.raises(ServiceError, match='animation_model_frame_evidence_incomplete'):
+        adapter.advance(intent, raw, submit=True)
+
+    monkeypatch.setattr(peer, 'model_frame_receipt', receipt)
+    outcome = adapter.advance(intent, raw)
+    checks = outcome['clip']['visual_checks']
+    assert checks[0]['status'] == 'needs_revision'
+    frames = adapter.author_frames(intent, outcome, frame_ids=checks[0]['frame_ids'])
+    assert [frame['frame_id'] for frame in frames] == checks[0]['frame_ids']
+    assert peer.submissions == 1
 
 
 def test_cancel_discovers_original_children_without_sampling_or_admitting(env):

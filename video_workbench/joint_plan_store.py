@@ -928,10 +928,9 @@ class JointPlanStore:
                             'expression', 'visual_steps', 'delivery_note', 'source_quotes')},
                         visual_style=result['visual_style'], continuity=result['continuity'],
                         visual_binding_sha256=scene_visual_binding(scene))
-                    if 'rendering_choices' in proposed:
-                        scene['joint_plan']['rendering_choices'] = deepcopy(proposed['rendering_choices'])
-                    if 'communication_objective' in proposed:
-                        scene['joint_plan']['communication_objective'] = deepcopy(proposed['communication_objective'])
+                    for key in ('rendering_choices', 'communication_objective', 'spatial_review'):
+                        if key in proposed:
+                            scene['joint_plan'][key] = deepcopy(proposed[key])
                     references = _read_skill_references(version, proposed['segment_id'])
                     if references:
                         scene['joint_plan']['skill_references'] = references

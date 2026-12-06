@@ -136,6 +136,21 @@ def _failed_render(db, source, intent):
     return child, snapshot, files
 
 
+def _require_spatial_review(scene, item):
+    required = scene.get('spatial_review')
+    if not required:
+        return
+    preview = item.get('shot_preview') or {}
+    decision = preview.get('spatial_review') or {}
+    checks = decision.get('checks', [])
+    version_id = item['module_version_id']
+    _require(decision.get('status') == 'passed'
+        and version_id == preview.get('selected_version_id') == decision.get('version_id')
+        and {row['id'] for row in required} == {row['id'] for row in checks}
+        and all(row['status'] == 'passed' and row['frame_ids'] for row in checks),
+        'production_run_module_reuse_spatial_review_required')
+
+
 def _source_prefix(runs, db, source):
     from .creative_film_module_contract import predecessor_from_package
     from .hyperframes_film_project import module_identity
@@ -177,6 +192,7 @@ def _source_prefix(runs, db, source):
             and child is not None and child.get('status') == 'completed'
             and child.get('error') is None and not child.get('cancel_requested')
             and child.get('version_id') == item['module_version_id'])
+        _require_spatial_review(source['frozen']['scenes'][index], item)
         material = runs._film_service().module_reuse_material(db, source['owner'], item['module_version_id'])
         version, package, available = (material[key] for key in ('version', 'package', 'assets'))
         document, module = package['input_document'], package['result']['module']
