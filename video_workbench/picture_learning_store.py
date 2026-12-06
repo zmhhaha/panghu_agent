@@ -18,6 +18,9 @@ from uuid import uuid4
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 
 TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
+# SQLite stores this Boolean with the rowid, so polling can scan unfinished
+# rows in creation order without reading or decoding historical documents.
+UNFINISHED_SQL = f"COALESCE(json_extract(document,'$.state'),'') NOT IN {tuple(sorted(TERMINAL))}"
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}\Z')
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -75,6 +78,8 @@ class PictureLearningStore:
                        'PRIMARY KEY(owner,kind,request_id))')
             db.execute(f'CREATE INDEX IF NOT EXISTS {self.table_prefix}_experiment_project '
                        f'ON {self.table_prefix}_experiments(owner,project_id)')
+            db.execute(f'CREATE INDEX IF NOT EXISTS {self.table_prefix}_experiment_unfinished '
+                       f'ON {self.table_prefix}_experiments(({UNFINISHED_SQL}))')
             db.execute(f'CREATE TABLE IF NOT EXISTS {self.table_prefix}_preparations ('
                 'owner TEXT NOT NULL,kind TEXT NOT NULL,request_id TEXT NOT NULL,'
                 'request_sha256 TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(owner,kind,request_id))')
@@ -185,6 +190,12 @@ class PictureLearningStore:
         query += ' ORDER BY rowid DESC'
         with self.db() as db:
             return [self.decode(row) for row in db.execute(query, args)]
+
+    def pending_experiments(self, limit):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                f'SELECT owner,id FROM {self.table_prefix}_experiments '
+                f'WHERE ({UNFINISHED_SQL})=1 ORDER BY rowid LIMIT ?', (limit,))]
 
     def request(self, owner, kind, request_id, body, *, db=None):
         owner_id(owner)

@@ -293,13 +293,11 @@ class CreationHandler(BaseHTTPRequestHandler):
             if route_private(self,owner,method,parsed.path):return
         if method == 'GET' and parsed.path.startswith('/api/video-lab/'):
             from .video_learning_http import route_private
-            _require(not parsed.query)
-            if route_private(self, owner, method, parsed.path):
+            if route_private(self, owner, method, parsed.path, query=parsed.query):
                 return
         if method == 'GET' and parsed.path.startswith('/api/picture-lab/'):
             from .picture_learning_http import route_private
-            _require(not parsed.query)
-            if route_private(self, owner, method, parsed.path):
+            if route_private(self, owner, method, parsed.path, query=parsed.query):
                 return
         if method == 'GET' and parsed.path.startswith('/api/film-reviews/'):
             from .film_review_proxy_http import route_private

@@ -136,6 +136,17 @@ a.video-film-name { display: inline; color: var(--accent); text-underline-offset
   margin-top: 20px;
 }
 .video-pagination .button { min-height: 34px; padding: 4px 12px; }
+.video-saved-fields:not([hidden]) {
+  display: grid;
+  gap: 10px;
+}
+.video-saved-fields .video-pagination,
+.video-film-contents .video-pagination,
+.video-analysis-history .video-pagination {
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+}
 @media (max-width: 620px) {
   .video-browse-tools { align-items: flex-start; gap: 10px; }
   .video-browse-tools .search-label { flex-basis: 100%; }

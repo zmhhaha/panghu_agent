@@ -1,6 +1,7 @@
 """Owner-scoped video library over the existing authenticated lab boundary."""
 from pathlib import Path
 from urllib.parse import quote
+from .learning_catalog_page import catalogue_path, parse_catalogue_query
 import re
 import json
 from agent_service.contracts import digest
@@ -19,9 +20,9 @@ def identifier(value):
 
 
 class VideoLabClient(CreationAPIClient):
-    def video_catalogue(self, owner):
+    def video_catalogue(self, owner, **page):
         from .animation_creation_http import _json
-        raw, mime = self._request(owner, 'GET', PREFIX + '/catalog', artifact=True,
+        raw, mime = self._request(owner, 'GET', catalogue_path(PREFIX, page), artifact=True,
             response_limit=MAX_DETAIL)
         _require(mime == 'application/json', 'video_learning_catalogue_invalid', 502)
         return _json(raw)
@@ -85,17 +86,18 @@ def _send_detail(handler, value, status=200):
     handler._send(raw,status,raw=True,mime='application/json; charset=utf-8')
 
 
-def route_private(handler, owner, method, path, body=None):
+def route_private(handler, owner, method, path, body=None, *, query=''):
     if path != PREFIX and not path.startswith(PREFIX + '/'):
         return False
     service = getattr(handler.server, 'video_learning_service', None)
     _require(service is not None, 'video_learning_unavailable', 503)
     pieces = path[len(PREFIX):].strip('/').split('/')
+    _require(not query or method == 'GET' and pieces == ['catalog'], 'video_learning_query_invalid')
     for value in pieces:
         identifier(value)
     if method == 'GET':
         if pieces == ['catalog']:
-            handler._send(service.catalogue(owner))
+            handler._send(service.catalogue(owner, **parse_catalogue_query(query, video=True)))
         elif len(pieces) == 3 and pieces[0] == 'references' and pieces[2] == 'media':
             _artifact(handler, service.reference_artifact(owner, pieces[1]))
         elif len(pieces) == 4 and pieces[0] == 'references' and pieces[2] == 'analyses':
@@ -141,13 +143,15 @@ def route_private(handler, owner, method, path, body=None):
     return False
 
 
-def route_public(handler, client, owner, method, path, body=None):
+def route_public(handler, client, owner, method, path, body=None, *, query=''):
     """Called after the lab's existing owner, Origin and CSRF checks."""
     if path != PREFIX and not path.startswith(PREFIX + '/'):
         return False
     pieces = path[len(PREFIX):].strip('/').split('/')
+    _require(not query or method == 'GET' and pieces == ['catalog'], 'video_learning_query_invalid')
     if method == 'GET' and pieces == ['catalog']:
-        value = (client.video_catalogue(owner) if client else
+        page = parse_catalogue_query(query, video=True)
+        value = (client.video_catalogue(owner, **page) if client else
             dict(projects=[], availability=dict(enabled=False, reason='视频学习执行器尚未配置')))
         handler._json(dict(value, csrf_token=handler.server.lab.csrf_token,
             owner_key=digest(dict(namespace='video-learning-library', owner=owner))))

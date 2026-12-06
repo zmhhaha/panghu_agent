@@ -131,7 +131,7 @@ def test_register_only_retains_descriptor_and_metadata_gets_do_not_fetch(tmp_pat
     assert service.upload_reference(OWNER, body)['id'] == ref['id']
     service.catalogue(OWNER)
     assert remote.describes == [URL] and remote.reads == []
-    assert service.catalogue(OWNER)['references'][0]['id'] == ref['id']
+    assert service.catalogue(OWNER, view='references')['references'][0]['id'] == ref['id']
     with pytest.raises(ServiceError) as error:
         service.upload_reference(OWNER, dict(body, timestamp_seconds=3))
     assert error.value.status == 409
@@ -371,7 +371,8 @@ def test_video_remote_clip_and_independent_analysis_use_same_source_without_stor
     assert len(frozen['reference_observation']['frames']) == 8
     assert frozen['reference_sources'][0]['start_seconds'] == 21
     catalogue = service.catalogue(OWNER)
-    assert catalogue['projects'][0]['reference_url'] is None
+    entries = service.catalogue(OWNER, view='reference_entries', mode='projects', reference_id=ref['id'])
+    assert entries['projects'][0]['reference_url'] is None
     first_sha = frozen['reference_observation']['frames'][0]['sha256']
     frame_artifact = 'reference-' + first_sha
     assert catalogue['references'][0]['original_frame_url'] == (

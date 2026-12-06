@@ -3,7 +3,8 @@ from copy import deepcopy
 import json
 
 from agent_service.contracts import canonical_bytes, digest
-from .picture_learning_store import PictureLearningStore, identifier, owner_id, require
+from .video_learning_catalogue import install_video_catalogue
+from .picture_learning_store import PictureLearningStore, UNFINISHED_SQL, identifier, owner_id, require
 
 
 class VideoLearningStore(PictureLearningStore):
@@ -14,9 +15,24 @@ class VideoLearningStore(PictureLearningStore):
     def __init__(self, root):
         super().__init__(root)
         with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS video_analyses ('
                 'owner TEXT NOT NULL,id TEXT NOT NULL,reference_id TEXT NOT NULL,document TEXT NOT NULL,'
                 'PRIMARY KEY(owner,id))')
+            db.execute('CREATE INDEX IF NOT EXISTS video_analysis_unfinished '
+                       f'ON video_analyses(({UNFINISHED_SQL}))')
+            db.execute("CREATE INDEX IF NOT EXISTS video_render_queue "
+                       "ON video_operations(json_extract(document,'$.render_dispatch.queued_at')) "
+                       "WHERE json_extract(document,'$.stage')='render' "
+                       "AND json_extract(document,'$.status')='reserved' "
+                       "AND json_type(document,'$.render_dispatch')='object'")
+            install_video_catalogue(db)
+
+    def pending_analyses(self, limit):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                f'SELECT owner,id FROM video_analyses WHERE ({UNFINISHED_SQL})=1 '
+                'ORDER BY rowid DESC LIMIT ?', (limit,))]
 
     def pending_renders(self, limit):
         with self.db() as db:

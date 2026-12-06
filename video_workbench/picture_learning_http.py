@@ -1,6 +1,7 @@
 """Owner-scoped picture library over the existing authenticated lab boundary."""
 from pathlib import Path
 from urllib.parse import quote
+from .learning_catalog_page import catalogue_path, parse_catalogue_query
 import re
 import json
 from agent_service.contracts import digest
@@ -19,8 +20,8 @@ def identifier(value):
 
 
 class PictureLabClient(CreationAPIClient):
-    def picture_catalogue(self, owner):
-        return self._request(owner, 'GET', PREFIX + '/catalog')
+    def picture_catalogue(self, owner, **page):
+        return self._request(owner, 'GET', catalogue_path(PREFIX, page))
 
     def picture_upload(self, owner, body):
         return self._request(owner, 'POST', PREFIX + '/references', body)
@@ -66,17 +67,18 @@ def _send_detail(handler, value):
     handler._send(raw,raw=True,mime='application/json; charset=utf-8')
 
 
-def route_private(handler, owner, method, path, body=None):
+def route_private(handler, owner, method, path, body=None, *, query=''):
     if path != PREFIX and not path.startswith(PREFIX + '/'):
         return False
     service = getattr(handler.server, 'picture_service', None)
     _require(service is not None, 'picture_learning_unavailable', 503)
     pieces = path[len(PREFIX):].strip('/').split('/')
+    _require(not query or method == 'GET' and pieces == ['catalog'], 'picture_learning_query_invalid')
     for value in pieces:
         identifier(value)
     if method == 'GET':
         if pieces == ['catalog']:
-            handler._send(service.catalogue(owner))
+            handler._send(service.catalogue(owner, **parse_catalogue_query(query)))
         elif len(pieces) == 3 and pieces[0] == 'references' and pieces[2] == 'media':
             _artifact(handler, service.reference_artifact(owner, pieces[1]))
         elif len(pieces) == 2 and pieces[0] == 'projects':
@@ -120,13 +122,15 @@ def route_private(handler, owner, method, path, body=None):
     return False
 
 
-def route_public(handler, client, owner, method, path, body=None):
+def route_public(handler, client, owner, method, path, body=None, *, query=''):
     """Called after the lab's existing owner, Origin and CSRF checks."""
     if path != PREFIX and not path.startswith(PREFIX + '/'):
         return False
     pieces = path[len(PREFIX):].strip('/').split('/')
+    _require(not query or method == 'GET' and pieces == ['catalog'], 'picture_learning_query_invalid')
     if method == 'GET' and pieces == ['catalog']:
-        value = (client.picture_catalogue(owner) if client else
+        page = parse_catalogue_query(query)
+        value = (client.picture_catalogue(owner, **page) if client else
             dict(projects=[], availability=dict(enabled=False, reason='图片制作执行器尚未配置')))
         handler._json(dict(value, csrf_token=handler.server.lab.csrf_token,
             owner_key=digest(dict(namespace='picture-learning-library', owner=owner))))

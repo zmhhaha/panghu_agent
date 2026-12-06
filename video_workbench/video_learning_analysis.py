@@ -108,11 +108,10 @@ class VideoLearningAnalysis:
         return self.get_analysis(owner, reference_id, analysis_id)
 
     def pending(self, limit=100):
-        require(type(limit) is int and 1 <= limit <= 1000)
         projects = super().pending(limit)
-        analyses = [dict(owner=value['owner'], id=value['id']) for value in self.store.analyses()
-                    if value['state'] not in TERMINAL]
-        return (projects + analyses)[:limit]
+        if len(projects) == limit:
+            return projects
+        return projects + self.store.pending_analyses(limit - len(projects))
 
     def advance(self, owner, experiment_id):
         if experiment_id.startswith('analysis-'):

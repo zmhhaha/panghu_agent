@@ -1,5 +1,6 @@
 """Real clip decoding and durable learning orchestration, without model calls."""
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -15,6 +16,81 @@ from agent_service.profiles import video_reference_learning as protocol
 from video_workbench.video_learning_service import VideoLearningService
 from video_workbench.video_learning_media import VideoLearningMedia
 from test_picture_learning_service import Gateway as PictureGateway, source, request_transfer
+
+
+def test_background_poll_bounds_history_and_preserves_priority(tmp_path, monkeypatch):
+    service = VideoLearningService(tmp_path, author_gateway=None, review_gateway=None, renderer=None)
+    store = service.store
+    with store.db() as db:
+        for table in ('experiments', 'analyses'):
+            relation_id = 'project_id' if table == 'experiments' else 'reference_id'
+            insert = f'INSERT INTO video_{table} (owner,id,document,{relation_id}) VALUES (?,?,?,?)'
+            db.executemany(insert, [('developer', str(i), json.dumps(dict(state='completed')), 'parent')
+                                    for i in range(500)])
+            for identity, state in [('old', 'stopping'), ('new', 'queued'), ('ignored', 'failed')]:
+                row_id = table + '-' + identity
+                db.execute(insert, ('developer', row_id, json.dumps(dict(state=state)), 'parent'))
+
+    open_db = store.db
+
+    @contextmanager
+    def bounded_read():
+        with open_db() as db:
+            # A full scan would exceed this SQLite instruction budget before the first match.
+            db.set_progress_handler(lambda: 1, 500)
+            yield db
+
+    monkeypatch.setattr(store, 'db', bounded_read)
+    for limit, expected in [(1, ['experiments-old']),
+                            (3, ['experiments-old', 'experiments-new', 'analyses-new']),
+                            (5, ['experiments-old', 'experiments-new', 'analyses-new', 'analyses-old'])]:
+        assert service.pending(limit) == [dict(owner='developer', id=identity) for identity in expected]
+
+
+def test_video_catalogue_groups_aliases_and_pages_existing_history(tmp_path):
+    def open_service():
+        return VideoLearningService(tmp_path, author_gateway=None, review_gateway=None, renderer=None)
+
+    service = open_service()
+    with service.store.db() as db:
+        # Simulate the ledger written before browsing summaries were introduced.
+        for name in ('video_catalog_runs', 'video_catalog_analyses'):
+            for event in ('insert', 'update', 'delete'):
+                db.execute(f'DROP TRIGGER {name}_{event}')
+            db.execute(f'DROP TABLE {name}')
+        for owner in ('developer', 'someone-else'):
+            for number, file_name in enumerate(('Ｄｕｐ', 'alias', 'unrelated')):
+                ref = dict(id=f'r{number}', file_name=file_name, mime_type='video/mp4',
+                           sha256=('a' if number < 2 else 'b') * 64, width=10, height=20,
+                           duration_seconds=1, has_audio=False, source_url='', created_at=number)
+                db.execute('INSERT INTO video_references VALUES (?,?,?)', (owner, ref['id'], json.dumps(ref)))
+            for i in range(4):
+                analysis = dict(id=f'a{i}', reference_id=f'r{i % 2}', created_at=i, state='queued',
+                                frozen={'goal': 'target' + str(i)}, request_id='receipt' + str(i))
+                db.execute('INSERT INTO video_analyses VALUES (?,?,?,?)',
+                           (owner, analysis['id'], analysis['reference_id'], json.dumps(analysis)))
+            db.execute('INSERT INTO video_requests VALUES (?,?,?,?,?)',
+                       (owner, 'reference-analysis:r1', 'receipt1', 'hash', 'a1'))
+    service = open_service()
+    page = service.catalogue('developer', q='dup', limit=1)
+    assert page['pagination']['total'] == 1
+    assert page['counts']['references'] == 2 and page['counts']['saved_references'] == 3
+    assert page['references'][0]['analysis_count'] == 4 and page['analyses'] == []
+    assert service.catalogue('developer', view='saved_references', limit=1)['pagination']['total'] == 3
+    entries = service.catalogue('developer', view='reference_entries', mode='analyses', reference_id='r0',
+                                offset=1, limit=2, request_id='receipt1')
+    assert [r['id'] for r in entries['analyses']] == ['a2', 'a1']
+    assert entries['lookup']['analysis']['id'] == 'a1'
+    assert entries['counts']['analyses'] == entries['active_count'] == 4
+    with service.store.db() as db:
+        db.execute("""UPDATE video_analyses SET document=json_set(document,'$.state','completed')
+                      WHERE owner='developer' AND id='a1'""")
+        db.execute("DELETE FROM video_analyses WHERE owner='developer' AND id='a3'")
+    changed = service.catalogue('developer', analysis_id='a1')
+    assert changed['lookup']['analysis']['state'] == 'completed'
+    assert changed['counts']['analyses'] == 3 and changed['active_count'] == 2
+    assert service.catalogue('someone-else')['active_count'] == 4
+    assert service.catalogue('unknown', request_id='receipt1')['lookup'] == {}
 
 
 @pytest.fixture(scope='module')
@@ -178,7 +254,7 @@ def test_reproduction_and_transfer_preserve_mp4_source_and_actual_visual_inputs(
     review = reviewer.uploads[0][0]
     assert {row['purpose'] for row in review['observation']['frames']} == {'reference', 'output'}
     submissions = (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
-    row = service.catalogue('developer')['projects'][0]
+    row = service.catalogue('developer', view='projects')['projects'][0]
     assert row['preview_url'] and (row['start_seconds'], row['end_seconds']) == (0, 2)
     service.get('developer', project['id'])
     assert submissions == (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
@@ -466,7 +542,9 @@ def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(syste
     assert result['continuous_motion_verified'] is result['audio_verified'] is False
     assert len(reviewer.submissions) == 1 and not author.submissions and not renderer.calls
     catalogue = service.catalogue('developer')
-    assert not catalogue['projects'] and catalogue['analyses'][0]['id'] == analysis['id']
+    assert not catalogue['projects'] and not catalogue['analyses']
+    entries = service.catalogue('developer', view='reference_entries', reference_id=ref['id'], mode='analyses')
+    assert entries['analyses'][0]['id'] == analysis['id']
     card = catalogue['references'][0]
     frame_sha = result['observation']['frames'][0]['sha256']
     assert card['id'] == ref['id']

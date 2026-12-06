@@ -6,6 +6,8 @@ import {buildPictureProject, buildPictureExperiment, pictureAssetUrl, pictureDef
 import {PictureLibraryController, picturePendingStorage, referenceBody, renderPictureDetail, renderPictureCard, mountPictureLibrary} from '../../video_workbench/animation_lab_web/picture-library.mjs';
 
 const root = new URL('https://video-service.panghuer.top/dev/animations/');
+const projectCatalog = 'api/picture-lab/catalog?view=projects&limit=15&offset=0';
+const isCatalog = path => path.startsWith('api/picture-lab/catalog?');
 const uuid = '00000000-0000-4000-8000-000000000001';
 const fields = {title: '山石的皴擦', goal: '学习笔触怎样构成体积', width: 1280, height: 720, max_rounds: 3, max_minutes: 15};
 const project = (extra = {}) => ({id: 'picture-project-1', title: fields.title, goal: fields.goal, state: 'completed',
@@ -17,6 +19,7 @@ const candidate = (id, extra = {}) => ({id, work_kind: 'reproduction',
   source_url: '/api/picture-lab/projects/picture-project-1/artifacts/' + id + '-source',
   receipt_url: '/api/picture-lab/projects/picture-project-1/artifacts/' + id + '-receipt', ...extra});
 const catalog = (projects = [], extra = {}) => ({availability: {enabled: true}, csrf_token: 'csrf', owner_key: 'owner-test', projects, ...extra});
+const page = (total, offset = 0) => ({pagination: {limit: 15, offset, total}});
 function memoryStorage() {
   const values = new Map(); return {getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key)};
@@ -108,7 +111,7 @@ test('all image and source URLs stay in the authenticated picture API, including
 
 test('opening and polling an active picture project only read state; disabled availability never starts a task', async () => {
   const running = project({state: 'running', experiments: [{id: 'exp', state: 'running'}]});
-  const h = harness(path => path.endsWith('catalog') ? catalog([running]) : running);
+  const h = harness(path => isCatalog(path) ? catalog([running]) : running);
   await h.controller.refresh(); await h.controller.open(running.id);
   const timer = [...h.timers.entries()][0]; h.timers.delete(timer[0]); await timer[1]();
   assert.ok(h.requests.length >= 4); assert.ok(h.requests.every(row => !row.request.method));
@@ -124,7 +127,7 @@ test('new project submission uploads once and starts one immutable paid request;
     : request.method === 'POST' ? project({state: 'queued', experiments: [{id: 'exp-1', state: 'queued'}]}) : catalog());
   await h.controller.refresh();
   assert.equal(await h.controller.start(fields, {name: 'ref.png', type: 'image/png', size: 3, arrayBuffer: async () => bytes.buffer}), true);
-  assert.deepEqual(h.requests.map(row => row.path), ['api/picture-lab/catalog', 'api/picture-lab/references', 'api/picture-lab/projects']);
+  assert.deepEqual(h.requests.map(row => row.path), [projectCatalog, 'api/picture-lab/references', 'api/picture-lab/projects']);
   assert.equal(JSON.parse(h.requests.at(-1).request.body).request_id, uuid); assert.equal(h.controller.state.pending, null);
   assert.equal(h.controller.state.detail.id, 'picture-project-1');
 });
@@ -136,7 +139,7 @@ test('unknown submission persists across reload and explicit replay sends exactl
   original.goal = 'mutated outside';
   const second = harness((path, request) => request.method ? project() : catalog(), {storage, uuid: () => '00000000-0000-4000-8000-000000000099'});
   await second.controller.refresh(); assert.ok(second.controller.state.pending); assert.equal(await second.controller.replayPending(), true);
-  const replay = JSON.parse(second.requests[1].request.body);
+  const replay = JSON.parse(second.requests.find(row => row.request.method).request.body);
   assert.equal(replay.request_id, uuid); assert.equal(replay.goal, fields.goal); assert.equal(second.controller.state.pending, null);
 });
 
@@ -151,7 +154,7 @@ test('catalog request identity can reconcile a lost new-project response without
 
 test('running experiments reject next feedback and adoption; stopping is an explicit request without new generation', async () => {
   const running = project({state: 'running', experiments: [{id: 'exp', state: 'running'}]});
-  const h = harness((path, request) => request.method ? project({state: 'stopping', experiments: [{id: 'exp', state: 'stopping'}]}) : path.endsWith('catalog') ? catalog() : running);
+  const h = harness((path, request) => request.method ? project({state: 'stopping', experiments: [{id: 'exp', state: 'stopping'}]}) : isCatalog(path) ? catalog() : running);
   await h.controller.refresh(); await h.controller.open(running.id);
   assert.equal(await h.controller.experiment({mode: 'continue', feedback: '修改'}), false);
   assert.equal(await h.controller.adopt('candidate-1'), false);
@@ -193,7 +196,7 @@ test('source-only failed candidates keep their download and retry but cannot con
   assert.match(detail.textContent, /图片未完成/); assert.match(detail.textContent, /绘制源码已保存/);
   assert.ok(all(detail).some(row => row.tagName === 'A' && row.textContent === '下载绘制源码'));
   assert.equal(all(detail).filter(row => row.tagName === 'IMG').length, 1);
-  const h = harness(path => path.endsWith('catalog') ? catalog() : p);
+  const h = harness(path => isCatalog(path) ? catalog() : p);
   await h.controller.refresh(); await h.controller.open(p.id);
   assert.equal(await h.controller.experiment({mode: 'continue', feedback: '继续', base_candidate_id: sourceOnly.id}), false);
   assert.equal(await h.controller.adopt(sourceOnly.id), false);
@@ -204,7 +207,7 @@ test('transfer validation images cannot be continued or adopted as reproduction 
   const transfer = candidate('transfer', {work_kind: 'transfer'}), p = project({candidates: [transfer]});
   const detail = renderPictureDetail(doc, p, {root});
   assert.equal(buttons(detail).some(row => ['继续优化', '采用为默认作品'].includes(row.textContent)), false);
-  const h = harness(path => path.endsWith('catalog') ? catalog() : p);
+  const h = harness(path => isCatalog(path) ? catalog() : p);
   await h.controller.refresh(); await h.controller.open(p.id);
   assert.equal(await h.controller.experiment({mode: 'continue', feedback: '继续', base_candidate_id: transfer.id}), false);
   assert.equal(await h.controller.adopt(transfer.id), false);
@@ -301,7 +304,7 @@ test('unwritable pending storage rejects a paid submission before POST', async (
 test('late detail reads never replace the project most recently opened', async () => {
   let resolveOld;
   const waiting = new Promise(resolve => { resolveOld = resolve; });
-  const h = harness(path => path.endsWith('/old') ? waiting : path.endsWith('catalog') ? catalog() : project({id: 'new'}));
+  const h = harness(path => path.endsWith('/old') ? waiting : isCatalog(path) ? catalog() : project({id: 'new'}));
   await h.controller.refresh(); const older = h.controller.open('old'); await h.controller.open('new');
   resolveOld(project({id: 'old'})); await older;
   assert.equal(h.controller.state.detail.id, 'new');
@@ -356,7 +359,8 @@ test('unknown reference upload reloads without POST and explicit replay retains 
   assert.equal(await first.controller.start(mutableFields, {name: 'ref.png', type: 'image/png', size: 3, arrayBuffer: async () => bytes.buffer}), false);
   const original = structuredClone(first.controller.state.pending); mutableFields.goal = 'changed later';
   const second = harness((path, request) => !request.method ? catalog() : path.endsWith('references') ? {id: 'saved-reference'} : project(), {storage});
-  await second.controller.refresh(); assert.equal(second.requests.length, 1);
+  await second.controller.refresh();
+  assert.deepEqual(second.requests.map(row => row.path), [projectCatalog]);
   assert.equal(await second.controller.replayPending(), true);
   const posts = second.requests.filter(row => row.request.method);
   assert.deepEqual(JSON.parse(posts[0].request.body), original.body);
@@ -375,10 +379,11 @@ test('known upload and unknown project submission only replay the original proje
   assert.equal(original.path, 'api/picture-lab/projects');
   assert.equal(original.body.content_base64, undefined); assert.equal(original.continuation, undefined);
   const second = harness((_path, request) => request.method ? project() : catalog(), {storage});
-  await second.controller.refresh(); assert.equal(second.requests.length, 1);
+  await second.controller.refresh();
+  assert.deepEqual(second.requests.map(row => row.path), [projectCatalog, projectCatalog + '&request_id=' + uuid]);
   assert.equal(await second.controller.replayPending(), true);
-  assert.equal(second.requests[1].path, original.path);
-  assert.deepEqual(JSON.parse(second.requests[1].request.body), original.body);
+  assert.equal(second.requests.find(row => row.request.method).path, original.path);
+  assert.deepEqual(JSON.parse(second.requests.find(row => row.request.method).request.body), original.body);
 });
 
 test('failed IndexedDB persistence prevents reference upload and every paid project request', async () => {
@@ -491,7 +496,7 @@ test('manual picture validation accepts rendered unscored work and rejects unava
   const p = project({candidates:[work],best_candidate_id:work.id});
   const view=renderPictureDetail(doc,p,{root});
   assert.ok(buttons(view).some(row=>row.textContent==='认可并验证换内容'));
-  const h=harness((path,r)=>r.method?p:path.endsWith('catalog')?catalog([p]):p);
+  const h=harness((path,r)=>r.method?p:isCatalog(path)?catalog([p]):p);
   await h.controller.refresh();await h.controller.open(p.id);
   await assert.rejects(h.controller.experiment({mode:'transfer',base_candidate_id:work.id}),/认可/);
   for(const change of [{status:'authored'},{method:null},{method:{}},{work_kind:'transfer'},{picture_url:null}]) {
@@ -559,14 +564,121 @@ test('picture approval form waits for submission and pins the chosen version acr
 test('lost approved picture validation replays the original candidate and approval without adoption', async () => {
   const storage=memoryStorage(),work=candidate('chosen',{status:'rendered',method:{technique:'form'}});
   const p=project({candidates:[work],experiments:[{id:'old',state:'completed',request_id:'00000000-0000-4000-8000-000000000002'}]});
-  const first=harness((path,r)=>{if(r.method)throw Error('lost');return path.endsWith('catalog')?catalog([p]):p;},{storage});
+  const first=harness((path,r)=>{if(r.method)throw Error('lost');return isCatalog(path)?catalog([p]):p;},{storage});
   await first.controller.refresh();await first.controller.open(p.id);
   await first.controller.experiment({mode:'transfer',base_candidate_id:work.id,approve_candidate:true,max_minutes:2});
   const original=JSON.parse(first.requests.find(row=>row.request.method).request.body);
   p.best_candidate_id='different';
-  const next=harness((path,r)=>r.method?p:path.endsWith('catalog')?catalog([p]):p,{storage});
+  const next=harness((path,r)=>r.method?p:isCatalog(path)?catalog([p]):p,{storage});
   await next.controller.refresh();assert.ok(next.controller.state.pending);
   assert.equal(await next.controller.replayPending(),true);
   assert.deepEqual(JSON.parse(next.requests.find(row=>row.request.method).request.body),original);
   assert.ok(next.requests.every(row=>!row.path.endsWith('/adopt')));
+});
+
+test('picture list queries the whole library, changes pages, ignores a late result and polls off-page work', async () => {
+  const slow = deferred();
+  const first = project({id: 'first'}), last = project({id: 'off-page', title: '月亮、黑云'});
+  const h = harness(path => {
+    const query = new URL(path, root).searchParams;
+    if (query.get('q') === '较慢') return slow.promise;
+    if (query.get('q') === '黑云') return catalog([last], {...page(1), active_count: 1});
+    if (query.get('offset') === '15') return catalog([last], {...page(16, 15), active_count: 1});
+    return catalog([first], {...page(16), active_count: 1});
+  });
+  await h.controller.refresh();
+  assert.deepEqual(h.requests.map(row => row.path), [projectCatalog]);
+  assert.deepEqual(h.controller.state.catalog.projects, [first]);
+  assert.equal(h.timers.size, 1);
+  await h.controller.refresh({offset: 15, query: ''});
+  assert.equal(new URL(h.requests.at(-1).path, root).searchParams.get('offset'), '15');
+  assert.deepEqual(h.controller.state.catalog.projects, [last]);
+  const outdated = h.controller.refresh({offset: 0, query: '较慢'});
+  await h.controller.refresh({offset: 0, query: '黑云'});
+  assert.equal(new URL(h.requests.at(-1).path, root).searchParams.get('q'), '黑云');
+  slow.resolve(catalog([first], page(1)));
+  await outdated;
+  assert.deepEqual(h.controller.state.catalog.projects, [last]);
+  const timer = [...h.timers.values()][0];
+  await timer();
+  assert.equal(new URL(h.requests.at(-1).path, root).searchParams.get('q'), '黑云');
+  assert.ok(h.requests.every(row => !row.request.method));
+});
+
+test('a saved request on an older experiment is recovered by exact owner receipt outside the current project page', async () => {
+  const storage = memoryStorage(), older = {id: 'prior-project', title: '历史项目', state: 'completed'};
+  const pendingPath = 'api/picture-lab/projects/' + older.id + '/experiments';
+  const original = {request_id: uuid, mode: 'fresh'};
+  const first = harness((path, request) => {
+    if (request.method) throw Error('lost response');
+    return catalog([], page(0));
+  }, {storage});
+  await first.controller.refresh();
+  assert.equal(await first.controller.send(pendingPath, original), false);
+  first.controller.destroy();
+  const reopened = harness(path => {
+    if (!isCatalog(path)) return project({...older, experiments: [{id: 'finished', request_id: uuid}]});
+    const query = new URL(path, root).searchParams;
+    const extra = query.has('request_id') ? {lookup: {project: older, request_id: uuid}} : {};
+    return catalog([], {...page(0), ...extra});
+  }, {storage});
+  await reopened.controller.refresh();
+  assert.equal(reopened.controller.state.pending, null);
+  assert.equal(reopened.controller.state.detail.id, older.id);
+  assert.deepEqual(reopened.requests.map(row => row.path), [projectCatalog,
+    projectCatalog + '&project_id=' + older.id + '&request_id=' + uuid, 'api/picture-lab/projects/' + older.id]);
+  assert.ok(reopened.requests.every(row => !row.request.method));
+});
+
+test('picture picker loads saved references on demand and keeps a selection across pages', async () => {
+  const formDoc = pictureFormDocument(), get = id => formDoc.getElementById(id), requests = [];
+  const fetcher = async url => {
+    const filter = url.searchParams;
+    requests.push(Object.fromEntries(filter));
+    const offset = Number(filter.get('offset'));
+    const extra = filter.get('view') === 'references'
+      ? {...page(18, offset), references: [{id: 'ref-' + offset, file_name: '画面-' + offset}]}
+      : page(0);
+    return {ok: true, json: async () => catalog([], extra)};
+  };
+  const app = mountPictureLibrary(formDoc, {root, fetcher, storage: memoryStorage()});
+  await app.ready;
+  assert.deepEqual(requests, [{view: 'projects', limit: '15', offset: '0'}]);
+  get('picture-new').handlers.click();
+  get('picture-reference-source').value = 'saved';
+  await get('picture-reference-source').handlers.change();
+  get('picture-saved-reference').value = 'ref-0';
+  get('picture-saved-reference').handlers.change();
+  assert.equal(get('picture-reference-previous').disabled, true);
+  assert.equal(get('picture-reference-next').disabled, false);
+  await get('picture-reference-next').handlers.click();
+  assert.deepEqual(requests.at(-1), {view: 'references', limit: '15', offset: '15'});
+  assert.equal(get('picture-reference-next').disabled, true);
+  assert.equal(get('picture-reference-previous').disabled, false);
+  assert.equal(get('picture-saved-reference').value, 'ref-0');
+  assert.deepEqual(get('picture-saved-reference').children.map(node => node.value), ['', 'ref-0', 'ref-15']);
+  app.destroy();
+});
+
+test('a direct picture project URL opens its history without looking for it on catalogue pages', async () => {
+  const formDoc = pictureFormDocument(), get = id => formDoc.getElementById(id), requests = [];
+  const fetcher = async url => {
+    requests.push(url);
+    return {ok: true, json: async () => url.pathname.endsWith('/catalog') ? catalog([], page(150))
+      : project({id: 'historical-project'})};
+  };
+  const location = new URL('picture-library.html?project=historical-project', root);
+  const history = {replaceState: (_state, _label, url) => { location.href = url.href; }};
+  const app = mountPictureLibrary(formDoc, {root, fetcher, storage: memoryStorage(), location, history});
+  await app.ready;
+  assert.equal(get('picture-home').hidden, true);
+  assert.equal(get('picture-detail').hidden, false);
+  assert.deepEqual(requests.map(url => url.pathname.split('/api/')[1]), [
+    'picture-lab/catalog', 'picture-lab/projects/historical-project',
+  ]);
+  buttons(get('picture-detail')).find(row => row.textContent === '返回图片学习库').handlers.click();
+  assert.equal(get('picture-home').hidden, false);
+  assert.equal(location.searchParams.has('project'), false);
+  assert.equal(app.controller.state.detail, null);
+  app.destroy();
 });
