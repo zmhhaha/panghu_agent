@@ -361,6 +361,25 @@ def test_storyboard_declines_if_the_actual_images_do_not_show_the_technique():
     assert sum(part['type'] == 'image_url' for part in model.messages[-1][1]['content']) == 2
 
 
+def test_grounding_layout_choice_on_a_new_subject_keeps_source_examples_out_of_the_target_evidence():
+    candidate = dict(title='按任务选择版式', technique='用网格对比符号，在并列表里逐项对比端子。',
+                     evidence=[dict(evidence_id='sample-10', description='六个管脚符号。')])
+    # The two studies can independently assign the same sample IDs to unrelated images.
+    shots = [dict(row, id=f'sample-{index}') for index, row in enumerate(_storyboard(), 10)]
+    reason = 'sample-10、sample-11 已有登机队列与计时的对照。改变顺序或时长无法单独改变它们的版式。'
+    model = Responses([dict(suitable=False, reason=reason)])
+    with pytest.raises(ServiceError, match='narrative_validation_technique_not_visible') as error:
+        NarrativeLearningEngine(None, model)._ground_storyboard(candidate, shots, None)
+    assert error.value.selection_reason == reason
+    _, message = model.messages[0]
+    data = json.loads(message['content'][0]['text'])
+    assert data['reference_candidate'] == candidate
+    assert data['stipulated_use_goal'] is None
+    assert data['target_frames'] == [dict(id=row['id'], source_time=row['evidence_time']) for row in shots]
+    assert [part['image_url']['url'] for part in message['content'] if part['type'] == 'image_url'] == [
+        row['preview_image'] for row in shots]
+
+
 def test_storyboard_rejects_altered_image_before_visual_model_call():
     shots = _storyboard()
     shots[1]['frame_sha256'] = shots[0]['frame_sha256']

@@ -605,9 +605,16 @@ class NarrativeLearningEngine:
         supplied_goal = candidate.get('goal')
         result = self._ask(
             'First inspect the actual ordered target images. Draft labels and off-screen narration are not evidence. '
+            'The reference candidate describes another subject. Transfer its visual operation and viewing task: '
+            'identify the corresponding objects, relationships and comparison attributes visible in the target. '
+            'Reference-specific objects, labels, numbers and shot IDs illustrate the operation. Require a literal '
+            'match only if the stipulated use goal calls for it. '
             'Determine whether the selected technique can be tested using only the visible frames, either by changing '
             'their order or by changing their relative time on screen. The pictures, text, audio and total duration '
-            'are identical across drafts. Reject if success would depend on adding/moving overlays, changing crops, '
+            'are identical across drafts. Identify what A and B could do differently that tests this operation. '
+            'A layout already visible in both drafts does not test the choice of layout when only its position in '
+            'the sequence or its duration changes. Preserve the operation even when adapting it to a new subject. '
+            'Reject if success would depend on adding/moving overlays, changing crops, '
             'highlighting details, displaying figures, altering framing, introducing missing views, or on motion, audio '
             'or facts absent from these exact images. If there is a stipulated use goal, test its exact feasibility. '
             'Only if the technique really fits, return {"suitable":true,"factor":"order|pacing",'
@@ -616,8 +623,10 @@ class NarrativeLearningEngine:
             'comparison works here without making new media", "evidence_ids":["at least two exact frame IDs"],'
             '"shots":[{"id":"exact provided ID","description":"observable objects, composition and text only"}]}. '
             'The descriptions must follow the supplied input order. For an unsuitable excerpt return '
-            '{"suitable":false,"reason":"concrete visible prerequisite absent from these image IDs"}.',
-            dict(candidate=candidate, frames=metadata), images=shots, deadline_at=deadline_at)
+            '{"suitable":false,"reason":"cite target image IDs and the missing visual prerequisite or '
+            'the required A/B change that order and pacing cannot produce"}.',
+            dict(reference_candidate=candidate, stipulated_use_goal=supplied_goal, target_frames=metadata),
+            images=shots, deadline_at=deadline_at)
         source_check(type(result.get('suitable')) is bool, 'narrative_validation_grounding_invalid', 502)
         if not result['suitable']:
             raise StoryboardGroundingRejected(_text(result.get('reason'), 1200))
