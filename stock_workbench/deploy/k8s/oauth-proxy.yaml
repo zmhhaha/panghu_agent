@@ -1,0 +1,166 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oauth2-proxy-stock-workbench
+  namespace: oauth
+data:
+  alpha-config.yaml: |
+    providers:
+      - id: casdoor
+        provider: oidc
+        clientID: ${STOCK_OIDC_CLIENT_ID}
+        clientSecretFile: /etc/stock-workbench-oidc/client-secret
+        code_challenge_method: S256
+        scope: openid email profile
+        oidcConfig:
+          issuerURL: https://auth.panghuer.top
+          userIDClaim: email
+          emailClaim: email
+          groupsClaim: groups
+          audienceClaims: [aud]
+    server:
+      BindAddress: 0.0.0.0:4180
+    upstreamConfig:
+      upstreams:
+        - id: stock-workbench
+          path: /
+          uri: http://stock-workbench.stock-workbench.svc.cluster.local:8788
+          passHostHeader: true
+    injectRequestHeaders:
+      - name: Authorization
+        preserveRequestValue: false
+        values:
+          - claim: access_token
+            prefix: "Bearer "
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oauth2-proxy-stock-workbench
+  namespace: oauth
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oauth2-proxy-stock-workbench
+  template:
+    metadata:
+      labels:
+        app: oauth2-proxy-stock-workbench
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: oauth2-proxy
+          image: arm-cluster-master:5000/oauth2-proxy:latest@sha256:8faea7a71a25f04626f81a563e0cc9d6eb174a012f8a541c536577d7127e8dc1
+          args:
+            - --alpha-config=/etc/oauth2-proxy/alpha-config.yaml
+            - --redirect-url=https://stock-workbench.panghuer.top/oauth2/callback
+            - --email-domain=*
+            - --reverse-proxy=true
+            - --skip-provider-button=true
+            - --api-route=^/api/
+            - --cookie-name=__Host-stock_workbench
+            - --cookie-path=/
+            - --cookie-secure=true
+            - --cookie-httponly=true
+            - --cookie-samesite=lax
+            - --cookie-csrf-per-request=true
+            - --cookie-csrf-expire=5m
+            - --cookie-expire=8h
+            - --request-logging=false
+          env:
+            - name: STOCK_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-oidc
+                  key: client-id
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-proxy-session
+                  key: cookie-secret
+          ports:
+            - name: http
+              containerPort: 4180
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/oauth2-proxy
+              readOnly: true
+            - name: oidc-client-secret
+              mountPath: /etc/stock-workbench-oidc
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: oauth2-proxy-stock-workbench
+        - name: oidc-client-secret
+          secret:
+            secretName: stock-workbench-oidc
+            items:
+              - key: client-secret
+                path: client-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oauth2-proxy-stock-workbench
+  namespace: oauth
+spec:
+  selector:
+    app: oauth2-proxy-stock-workbench
+  ports:
+    - name: http
+      port: 4180
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oauth2-proxy-stock-workbench
+  namespace: oauth
+spec:
+  podSelector:
+    matchLabels:
+      app: oauth2-proxy-stock-workbench
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
+          podSelector:
+            matchLabels:
+              app: cloudflared
+              tunnel: main
+      ports:
+        - protocol: TCP
+          port: 4180

@@ -1,0 +1,10 @@
+web/node_modules/
+web/dist/
+web/coverage/
+web/*.tsbuildinfo
+.stock-workbench/
+data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/

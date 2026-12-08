@@ -1,0 +1,30 @@
+# Reference copy for a repository-root build context; Docker selects the sibling
+# Dockerfile.dockerignore for `-f stock_workbench/Dockerfile`.
+**
+!stock_workbench/
+!stock_workbench/*.py
+!stock_workbench/requirements-server.txt
+!stock_workbench/requirements-server-linux-py313.lock.txt
+!stock_workbench/schemas/
+!stock_workbench/schemas/**
+!stock_workbench/capabilities/
+!stock_workbench/capabilities/**
+!stock_workbench/web/
+!stock_workbench/web/package.json
+!stock_workbench/web/package-lock.json
+!stock_workbench/web/index.html
+!stock_workbench/web/tsconfig.json
+!stock_workbench/web/vite.config.ts
+!stock_workbench/web/src/
+!stock_workbench/web/src/**
+!agent_service/
+!agent_service/*.py
+**/.env*
+**/__pycache__/
+**/*.pyc
+**/node_modules/
+**/dist/
+**/*.db
+**/*.db-*
+**/data/
+**/.stock-workbench/

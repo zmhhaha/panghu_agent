@@ -81,6 +81,26 @@ class WireModel(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
 
 
+class ModelPolicy(WireModel):
+    revision: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,100}$')
+    api_mode: Literal['openai-responses']
+    provider: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,80}$')
+    model: str = Field(pattern=r'^[A-Za-z0-9_./:-]{1,200}$')
+    capabilities: tuple[Literal['text', 'tool_calls', 'vision'], ...] = Field(min_length=1, max_length=3)
+
+    @field_validator('capabilities', mode='before')
+    @classmethod
+    def accept_json_array(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator('capabilities')
+    @classmethod
+    def unique_capabilities(cls, values):
+        if len(set(values)) != len(values):
+            raise ValueError('Duplicate capability')
+        return tuple(sorted(values))
+
+
 class ExecutionBindingPins(WireModel):
     """Content-addressed server resolution, never a caller-selected backend.
 

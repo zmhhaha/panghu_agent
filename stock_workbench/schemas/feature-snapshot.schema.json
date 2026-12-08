@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:stock-workbench:stock-feature-snapshot.v1",
+  "title": "Caller-provided aggregated stock feature snapshot",
+  "description": "Structural contract only. The Python validator additionally requires trade_date to equal the Asia/Shanghai date of as_of, annual publications to occur on a Shanghai date strictly after the reported year ends, timezone-aware availability comparisons, unique codes and financial years, and finite numeric values. This does not certify original-source provenance, financial period arithmetic, corporate-action calculations or historical point-in-time completeness. Additional source metadata is retained.",
+  "type": "object",
+  "required": ["schema_version", "snapshot_id", "as_of", "trade_date", "industry_version", "price_basis", "stocks"],
+  "properties": {
+    "schema_version": {"const": "stock-feature-snapshot.v1"},
+    "snapshot_id": {"$ref": "#/$defs/nonempty"},
+    "as_of": {"$ref": "#/$defs/timestamp"},
+    "trade_date": {"$ref": "#/$defs/date"},
+    "industry_version": {"$ref": "#/$defs/nonempty"},
+    "price_basis": {"const": "total-return-v1"},
+    "stocks": {"type": "array", "maxItems": 10000, "items": {"$ref": "#/$defs/stock"}}
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "nonempty": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "date": {"type": "string", "format": "date", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "description": "A valid ISO timestamp with explicit timezone; must not exceed as_of for availability and publication fields. Seconds are optional. Date validity and temporal comparisons require the Python validator."
+    },
+    "numberOrNull": {"type": ["number", "null"]},
+    "booleanOrNull": {"type": ["boolean", "null"]},
+    "positiveOrNull": {"type": ["number", "null"], "exclusiveMinimum": 0},
+    "fractionOrNull": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+    "nonnegativeOrNull": {"type": ["number", "null"], "minimum": 0},
+    "annual": {
+      "type": "object",
+      "required": ["year", "published_at"],
+      "properties": {
+        "year": {"type": "integer", "minimum": 1, "maximum": 9999},
+        "published_at": {"$ref": "#/$defs/timestamp"},
+        "net_profit": {"$ref": "#/$defs/numberOrNull"},
+        "operating_cashflow": {"$ref": "#/$defs/numberOrNull"},
+        "roe": {"$ref": "#/$defs/numberOrNull"}
+      },
+      "additionalProperties": true
+    },
+    "stock": {
+      "type": "object",
+      "required": ["code", "exchange", "board", "available_at", "source_id"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^\\d{6}\\.(SH|SZ)$"},
+        "exchange": {"enum": ["SH", "SZ"]},
+        "board": {"$ref": "#/$defs/nonempty"},
+        "name": {"type": "string"},
+        "industry": {"anyOf": [{"$ref": "#/$defs/nonempty"}, {"type": "null"}]},
+        "listing_date": {"anyOf": [{"$ref": "#/$defs/date"}, {"type": "null"}]},
+        "status_known": {"type": "boolean", "default": false},
+        "is_financial": {"$ref": "#/$defs/booleanOrNull"},
+        "is_st": {"$ref": "#/$defs/booleanOrNull"},
+        "is_delisting": {"$ref": "#/$defs/booleanOrNull"},
+        "is_delisted": {"$ref": "#/$defs/booleanOrNull"},
+        "is_suspended": {"$ref": "#/$defs/booleanOrNull"},
+        "available_at": {"$ref": "#/$defs/timestamp"},
+        "source_id": {"$ref": "#/$defs/nonempty"},
+        "amount_60d": {"type": "array", "minItems": 60, "maxItems": 60, "items": {"type": ["number", "null"], "minimum": 0}},
+        "close": {"$ref": "#/$defs/positiveOrNull"},
+        "ma60": {"$ref": "#/$defs/positiveOrNull"},
+        "ma120": {"$ref": "#/$defs/positiveOrNull"},
+        "return20": {"$ref": "#/$defs/numberOrNull"},
+        "mdd120": {"$ref": "#/$defs/fractionOrNull"},
+        "ttm_net_profit": {"$ref": "#/$defs/numberOrNull"},
+        "ttm_operating_cashflow": {"$ref": "#/$defs/numberOrNull"},
+        "pe_ttm": {"$ref": "#/$defs/numberOrNull"},
+        "debt_ratio": {"$ref": "#/$defs/nonnegativeOrNull"},
+        "annual_financials": {"type": "array", "items": {"$ref": "#/$defs/annual"}}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["status_known"], "properties": {"status_known": {"const": true}}},
+          "then": {
+            "required": ["is_financial", "is_st", "is_delisting", "is_delisted", "is_suspended", "listing_date", "industry"],
+            "properties": {
+              "is_financial": {"type": "boolean"},
+              "is_st": {"type": "boolean"},
+              "is_delisting": {"type": "boolean"},
+              "is_delisted": {"type": "boolean"},
+              "is_suspended": {"type": "boolean"},
+              "listing_date": {"$ref": "#/$defs/date"},
+              "industry": {"$ref": "#/$defs/nonempty"}
+            }
+          }
+        },
+        {"if": {"properties": {"exchange": {"const": "SH"}}}, "then": {"properties": {"code": {"pattern": "\\.SH$"}}}},
+        {"if": {"properties": {"exchange": {"const": "SZ"}}}, "then": {"properties": {"code": {"pattern": "\\.SZ$"}}}}
+      ],
+      "additionalProperties": true
+    }
+  }
+}

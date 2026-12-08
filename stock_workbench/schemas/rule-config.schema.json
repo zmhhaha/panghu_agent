@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stock-rule-config.v1",
+  "title": "Supported A-share research hypothesis configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "rule_version", "validation_status", "base", "percentile_method", "tie_break", "B", "C"],
+  "properties": {
+    "schema_version": {"const": "stock-rule-config.v1"},
+    "rule_version": {"type": "string", "pattern": "^stock-rules\\.[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$", "maxLength": 92},
+    "validation_status": {"const": "unvalidated-hypothesis"},
+    "percentile_method": {"const": "ascending-average-rank"},
+    "tie_break": {"const": "code-ascending"},
+    "base": {
+      "type": "object", "additionalProperties": false,
+      "required": ["exchanges", "board", "exclude_financial", "minimum_listing_years", "amount_window", "minimum_amount_median", "minimum_industry_peers"],
+      "properties": {
+        "exchanges": {"type": "array", "const": ["SH", "SZ"]},
+        "board": {"const": "main"},
+        "exclude_financial": {"type": "boolean", "const": true},
+        "minimum_listing_years": {"type": "integer", "const": 1},
+        "amount_window": {"type": "integer", "const": 60},
+        "minimum_amount_median": {"type": "number", "minimum": 0, "maximum": 1000000000000},
+        "minimum_industry_peers": {"type": "integer", "const": 20}
+      }
+    },
+    "B": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ma_windows", "relative_return_window", "drawdown_window", "positive_ttm_profit_and_cashflow", "weights"],
+      "properties": {
+        "ma_windows": {"type": "array", "const": [60, 120], "items": {"type": "integer"}},
+        "relative_return_window": {"type": "integer", "const": 20},
+        "drawdown_window": {"type": "integer", "const": 120},
+        "positive_ttm_profit_and_cashflow": {"type": "boolean", "const": true},
+        "weights": {
+          "type": "object", "additionalProperties": false,
+          "required": ["relative_return", "inverse_drawdown", "inverse_ma_bias"],
+          "properties": {
+            "relative_return": {"$ref": "#/$defs/weight"},
+            "inverse_drawdown": {"$ref": "#/$defs/weight"},
+            "inverse_ma_bias": {"$ref": "#/$defs/weight"}
+          }
+        }
+      }
+    },
+    "C": {
+      "type": "object", "additionalProperties": false,
+      "required": ["consecutive_completed_years", "each_year_positive", "minimum_roe_percentile", "minimum_cash_conversion", "positive_pe_at_most_industry_median", "debt_at_most_industry_median", "weights"],
+      "properties": {
+        "consecutive_completed_years": {"type": "integer", "const": 3},
+        "each_year_positive": {"type": "boolean", "const": true},
+        "minimum_roe_percentile": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_cash_conversion": {"type": "number", "minimum": 0, "maximum": 5},
+        "positive_pe_at_most_industry_median": {"type": "boolean", "const": true},
+        "debt_at_most_industry_median": {"type": "boolean", "const": true},
+        "weights": {
+          "type": "object", "additionalProperties": false,
+          "required": ["roe", "cash_conversion", "inverse_pe"],
+          "properties": {
+            "roe": {"$ref": "#/$defs/weight"},
+            "cash_conversion": {"$ref": "#/$defs/weight"},
+            "inverse_pe": {"$ref": "#/$defs/weight"}
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "weight": {"type": "number", "minimum": 0, "maximum": 1.000000001}
+  },
+  "$comment": "Runtime validation also requires each weight group to sum to 1 within absolute tolerance 1e-9, all numbers finite, and fixed integer fields to be actual integers without bool/float coercion. Feature windows are fixed to implemented ma60/ma120/return20/mdd120 calculations. Caller configuration is never adoption or profitability evidence. Version uniqueness is enforced by the adopting store."
+}

@@ -1,0 +1,13 @@
+# Overlay for launching the published latest image by its observed digest.
+x-stock-release-image: &stock-release-image
+  image: ${STOCK_RELEASE_REPOSITORY:?Set the registry and image repository}:latest@${STOCK_RELEASE_IMAGE_DIGEST:?Set the published latest manifest digest}
+  pull_policy: always
+  labels:
+    com.panghu.stock-workbench.image-digest: ${STOCK_RELEASE_IMAGE_DIGEST:?Set the published latest manifest digest}
+
+services:
+  migrate:
+    <<: *stock-release-image
+  app:
+    <<: *stock-release-image
+    build: !reset null

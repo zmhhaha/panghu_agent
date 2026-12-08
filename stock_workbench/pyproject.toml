@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "panghu-stock-workbench"
+version = "0.1.0"
+description = "Deterministic A-share screening and evidence contracts"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+server = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "sqlalchemy>=2.0,<3", "pyarrow>=18,<25", "duckdb>=1.4,<2", "PyJWT[crypto]>=2.10,<3", "psycopg[binary]>=3.2,<4", "tzdata>=2025.2"]
+data = ["akshare>=1.17,<2"]
+
+[project.scripts]
+stock-workbench = "stock_workbench.cli:main"
+
+[tool.setuptools]
+packages = ["stock_workbench"]
+package-dir = {"stock_workbench" = "."}
+
+[tool.setuptools.package-data]
+stock_workbench = ["schemas/*.json", "capabilities/**/*.md", "web/dist/**/*"]

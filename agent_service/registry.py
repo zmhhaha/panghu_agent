@@ -13,8 +13,8 @@ from typing import Literal, Mapping
 
 from pydantic import Field, field_validator, model_validator
 
-from .contracts import (MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, ExecutionBindingPins, ProfilePolicy, ProfileRegistry,
-                        WireModel, digest, safe_relative_path)
+from .contracts import (MAX_INPUT_TOTAL_BYTES, MAX_INPUT_FILES, ExecutionBindingPins, ModelPolicy, ProfilePolicy,
+                        ProfileRegistry, WireModel, digest, safe_relative_path)
 from .profiles import implementation
 from .animation_method_output_tools import (
     AUTHOR_OUTPUT_SCHEMA, CHECKED_AUTHOR_ENVIRONMENTS, CHECKED_AUTHOR_PROFILE,
@@ -255,19 +255,6 @@ class ToolEnvironment(_Record):
 class ResourceRef(_Record):
     name: str = Field(pattern=NAME)
     revision: str = Field(pattern=REVISION)
-
-
-class ModelPolicy(_Record):
-    revision: str = Field(pattern=REVISION)
-    api_mode: Literal['openai-responses']
-    provider: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,80}$')
-    model: str = Field(pattern=r'^[A-Za-z0-9_./:-]{1,200}$')
-    capabilities: tuple[Literal['text', 'tool_calls', 'vision'], ...] = Field(min_length=1, max_length=3)
-
-    @field_validator('capabilities')
-    @classmethod
-    def unique_capabilities(cls, values):
-        return _unique(values)
 
 
 class AcceptanceRecord(_Record):

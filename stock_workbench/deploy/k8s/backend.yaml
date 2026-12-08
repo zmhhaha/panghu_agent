@@ -1,0 +1,350 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stock-workbench
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: stock-workbench-data
+  namespace: stock-workbench
+spec:
+  storageClassName: ceph-rbd
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stock-workbench-postgres
+  namespace: stock-workbench
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: stock-workbench
+    app.kubernetes.io/component: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: stock-workbench-postgres
+  namespace: stock-workbench
+spec:
+  serviceName: stock-workbench-postgres
+  replicas: 1
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: stock-workbench
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: stock-workbench
+        app.kubernetes.io/component: postgres
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+          imagePullPolicy: IfNotPresent
+          args:
+            - -c
+            - listen_addresses=*
+          env:
+            - name: POSTGRES_DB
+              value: stock_workbench
+            - name: POSTGRES_USER
+              value: stock_workbench
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-runtime
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-host=scram-sha-256
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, stock_workbench, -d, stock_workbench]
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, stock_workbench, -d, stock_workbench]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+            - name: postgres-run
+              mountPath: /var/run/postgresql
+            - name: postgres-tmp
+              mountPath: /tmp
+      volumes:
+        - name: postgres-run
+          emptyDir: {}
+        - name: postgres-tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+      spec:
+        storageClassName: ceph-rbd
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock-workbench
+  namespace: stock-workbench
+  annotations: &release-annotations
+    org.opencontainers.image.revision: 989d0407c9d1491ac09fe9151542a300edcebfbd
+    org.opencontainers.image.created: "2026-11-27T05:39:23Z"
+    org.opencontainers.image.source: https://github.com/zmhhaha/panghu_agent
+    org.opencontainers.image.base.digest: sha256:603f165d41b23f117dcd89c326cf09a827c2a4d353141eaa059351e6579415ef
+    com.panghu.stock-workbench.image-digest: sha256:dddc0114e7679dd624f7563543de17220cb454e5bc58ef57ebc30864f79cd1e3
+    com.panghu.stock-workbench.source-context-sha256: 78b720c45059a145d3881f9a49ed06efaa23dee89ad989fcc2ddbc5f6e392072
+    com.panghu.stock-workbench.build-recipe-sha256: 733005718d6f31edbd0e8b2a50f8992b45d6871662763ade285d7a6ac66fc8f7
+    com.panghu.stock-workbench.runtime-lock-sha256: ba6595597a4d45607615c9ffb98f03e421739f6255cdbfbce257b4e20967789a
+    com.panghu.stock-workbench.verified-runtime-image-id: sha256:7255d19abfff33d7c060af00ff68625b47aa184dbba9df7af8e4756bbbaec26a
+    com.panghu.stock-workbench.default-rule: stock-rules.v1
+    com.panghu.stock-workbench.feature-contract: stock-feature-snapshot.v1
+    com.panghu.stock-workbench.review-contract: stock-research-review.v1
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: stock-workbench
+      app.kubernetes.io/component: app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: stock-workbench
+        app.kubernetes.io/component: app
+      annotations: *release-annotations
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: &workbench-image arm-cluster-master:5000/panghu-stock-workbench:latest@sha256:dddc0114e7679dd624f7563543de17220cb454e5bc58ef57ebc30864f79cd1e3
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -ec
+            - |
+              attempt=0
+              until python -c 'import os, psycopg; url = os.environ["STOCK_DATABASE_URL"].replace("postgresql+psycopg:", "postgresql:", 1); psycopg.connect(url, connect_timeout=2).close()' 2>/dev/null; do
+                attempt=$((attempt + 1))
+                if [ "$attempt" -ge 60 ]; then
+                  echo "Stock Workbench database is unavailable after 60 attempts" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+              exec python -m stock_workbench init-db
+          env: &stock-env
+            - name: STOCK_AUTH_MODE
+              value: oidc
+            - name: STOCK_DATA_ROOT
+              value: /var/lib/stock-workbench
+            - name: STOCK_ALLOWED_ORIGINS
+              value: https://stock-workbench.panghuer.top
+            - name: STOCK_OIDC_ISSUER
+              value: https://auth.panghuer.top
+            - name: STOCK_OIDC_JWKS_URL
+              value: https://auth.panghuer.top/.well-known/jwks
+            - name: STOCK_OIDC_AUDIENCE
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-runtime
+                  key: OIDC_AUDIENCE
+            - name: STOCK_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-runtime
+                  key: STOCK_DATABASE_URL
+            - name: STOCK_CSRF_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: stock-workbench-runtime
+                  key: STOCK_CSRF_SECRET
+          securityContext: &app-container-security
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts: &app-mounts
+            - name: data
+              mountPath: /var/lib/stock-workbench
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: app
+          image: *workbench-image
+          imagePullPolicy: Always
+          env: *stock-env
+          securityContext: *app-container-security
+          ports:
+            - name: http
+              containerPort: 8788
+          startupProbe:
+            httpGet: &workbench-ready
+              path: /readyz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: stock-workbench.panghuer.top
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: *workbench-ready
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: stock-workbench.panghuer.top
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts: *app-mounts
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: stock-workbench-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stock-workbench
+  namespace: stock-workbench
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: stock-workbench
+    app.kubernetes.io/component: app
+  ports:
+    - name: http
+      port: 8788
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stock-workbench-from-oauth-proxy
+  namespace: stock-workbench
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stock-workbench
+      app.kubernetes.io/component: app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: oauth
+          podSelector:
+            matchLabels:
+              app: oauth2-proxy-stock-workbench
+      ports:
+        - protocol: TCP
+          port: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stock-workbench-postgres-from-app
+  namespace: stock-workbench
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stock-workbench
+      app.kubernetes.io/component: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stock-workbench
+              app.kubernetes.io/component: app
+      ports:
+        - protocol: TCP
+          port: postgres

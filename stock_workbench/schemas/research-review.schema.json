@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stock-research-review.v1",
+  "title": "Advisory stock research review",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "snapshot_id", "code", "findings", "conclusion"],
+  "properties": {
+    "schema_version": {"const": "stock-research-review.v1"},
+    "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "code": {"type": "string", "pattern": "^[0-9]{6}\\.(SH|SZ)$"},
+    "findings": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["kind", "summary", "source_ids"],
+        "properties": {
+          "kind": {"enum": ["evidence", "counterpoint", "gap"]},
+          "summary": {"type": "string", "minLength": 1, "maxLength": 1000, "pattern": "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$"},
+          "source_ids": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+        },
+        "allOf": [{"if": {"properties": {"kind": {"enum": ["evidence", "counterpoint"]}}}, "then": {"properties": {"source_ids": {"minItems": 1}}}}]
+      }
+    },
+    "conclusion": {"type": "string", "minLength": 1, "maxLength": 2000, "pattern": "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$"}
+  },
+  "$comment": "Draft capability, not registered or live accepted. Business validation additionally requires exact frozen run/snapshot/code identity, allowlisted source references, <=32768 UTF-8 bytes, no duplicate JSON properties, valid stopped job/attempt and independently verified manifest/file hashes."
+}

@@ -1,0 +1,45 @@
+{
+  "date": "2026-11-26",
+  "provider": "akshare",
+  "provider_version": "1.20.70",
+  "requested_codes": [
+    "600519.SH"
+  ],
+  "availability": {
+    "all_requested_calls_succeeded": false,
+    "financial_pit_verified": false,
+    "historical_qualification_verified": false,
+    "ready_for_formal_screening": false,
+    "record_counts": {
+      "calendar": 8797,
+      "daily:600519.SH": 0,
+      "universe": 5224
+    },
+    "total_return_verified": false
+  },
+  "errors": [
+    {
+      "interface": "daily:600519.SH",
+      "error": "ProviderError"
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "akshare:stock_info_a_code_name:013f18eff6fc0b83f947",
+      "interface": "stock_info_a_code_name",
+      "raw_sha256": "013f18eff6fc0b83f947ddf39aa70e2cba5ec595eaa4fd970cb31383feeac4bf",
+      "fetched_at": "2026-11-26T04:50:47.210717+00:00",
+      "published_at": null
+    },
+    {
+      "source_id": "akshare:calendar_trade_date_hist_sina:8860629267cabf7144ab",
+      "interface": "calendar_trade_date_hist_sina",
+      "raw_sha256": "8860629267cabf7144aba4d8b4ae0a76ac4a86fb9af4b189ce08b48638187ad7",
+      "fetched_at": "2026-11-26T04:50:49.724640+00:00",
+      "published_at": null
+    }
+  ],
+  "evidence_file": ".runtime/stock-source-probe-20261126/collection-b3488327cc05d868268dcf715efdf02c31d4c608dc0609b12178e1e80ca1b6be.json",
+  "ready_for_formal_screening": false,
+  "limited_probe_only": true
+}
