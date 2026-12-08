@@ -1050,8 +1050,15 @@ class ProductionRunStore:
                     sequence_registration=self._registration(parent_sequence['sequence_id'] if parent_sequence else None,
                         parent_sequence['source'] if parent_sequence else None))
                 self._require_sequence_admission(run)
-            if (self.shot_previews is not None and self.shot_previews.available and self._uses_film(run)
-                    and 'module_reuse' not in run):
+            requires_shot_review = any(scene.get('spatial_review') for scene in run['frozen']['scenes'])
+            shot_review_ready = (self.shot_previews is not None and self.shot_previews.available
+                                 and self._uses_film(run))
+            if requires_shot_review:
+                require(shot_review_ready, 'production_shot_spatial_review_unavailable', 503)
+            if shot_review_ready and 'module_reuse' in run and requires_shot_review:
+                run['shot_preview_indices'] = [i for i, scene in enumerate(run['frozen']['scenes'])
+                                              if scene.get('spatial_review')]
+            elif shot_review_ready and 'module_reuse' not in run:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
             raw = packed(run)
             require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
@@ -2305,7 +2312,21 @@ class ProductionRunStore:
                 run['status'] = 'running'
                 self._save(run)
                 return
-            if all(item['module_version_id'] for item in run['items']):
+            all_modules_ready = all(item['module_version_id'] for item in run['items'])
+            if admit:
+                for scene, item in zip(run['frozen']['scenes'], run['items']):
+                    if not scene.get('spatial_review') or not item['module_version_id']:
+                        continue
+                    state = item.get('shot_preview', {})
+                    decision = state.get('spatial_review', {})
+                    if (decision.get('status') == 'passed' and item['module_version_id']
+                            == state.get('selected_version_id') == decision.get('version_id')):
+                        continue
+                    self._finish(run, 'failed', 'production_shot_spatial_review_required')
+                    run['phase'] = 'shot_preview'
+                    self._save(run)
+                    return
+            if all_modules_ready:
                 run['phase'] = 'draft'
         else:
             run['phase'] = 'audio'

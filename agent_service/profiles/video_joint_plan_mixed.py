@@ -22,11 +22,11 @@ PROFILE = 'video.joint-plan.v3'
 INPUT_NAME = 'joint-plan-input.json'
 INPUT_ROLE = 'joint_plan_input'
 RESULT_NAME = 'joint-plan-result.json'
-INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-4'
-BUNDLE_REVISION = 'video-joint-plan-v6'
+INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-5'
+BUNDLE_REVISION = 'video-joint-plan-v7'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = '64add4abd7efa91e1dd9a75f7c4ff8649135a6fbc7d4977f00c077bf6e463cec'
+BUNDLE_MANIFEST_SHA256 = '29f40af3c23c4cdd9d4a52e46a34c7507724defd11eda68c9482a423ccd71200'
 HISTORICAL_BUNDLES = {
     'video-joint-plan-v3': ('joint-plan-mixed-instructions-1',
         'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f'),
@@ -34,6 +34,8 @@ HISTORICAL_BUNDLES = {
         '1b81516b71a24d835c546e113f37ad5c5abf0c864631ce12bca93b2a1fa6aca8'),
     'video-joint-plan-v5': ('joint-plan-mixed-instructions-3',
         'ae4eb104bddbe07fd81f1064990c102723fc81c8b749806beb069c4675674add'),
+    'video-joint-plan-v6': ('joint-plan-mixed-instructions-4',
+        '64add4abd7efa91e1dd9a75f7c4ff8649135a6fbc7d4977f00c077bf6e463cec'),
     BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256),
 }
 
@@ -133,7 +135,7 @@ class VideoJointPlanMixedProfile:
             'When the catalogue has one foundation package, open its SKILL.md by its provided hash. '
             'With several packages, use the catalogue or one engine-neutral search by visible effect. '
             'Read one or two relevant attachments from the root index, then write the plan. Do not expand or read the entire package directory. '
-            if self.bundle_revision in {'video-joint-plan-v5', BUNDLE_REVISION} else
+            if self.bundle_revision in {'video-joint-plan-v5', 'video-joint-plan-v6', BUNDLE_REVISION} else
             'When skill_catalog is present, use skill_search and skill_read for useful exact versions; do not expand or read the entire package directory. ')
         return (bundle['joint-plan-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
             + '\nJoint planner. Instruction revision: ' + HISTORICAL_BUNDLES[self.bundle_revision][0]
@@ -169,7 +171,7 @@ class VideoJointPlanMixedProfile:
             'joint_plan_input_binding_mismatch')
         result = validate_joint_plan_result(
             decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES)),
-            envelope.task['input_sha256'], context)
+            envelope.task['input_sha256'], context, require_spatial_review=self.bundle_revision == 'video-joint-plan-v7')
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result))]
 
     def collect_output_with_host_evidence(self, workspace, envelope, proof, evidence):
@@ -199,6 +201,7 @@ class VideoJointPlanMixedProfile:
         reads = {event['receipt']['package_sha256'] for event in evidence['events']
             if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         result = validate_joint_plan_result(raw, envelope.task['input_sha256'], context,
-            read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'])
+            read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'],
+            require_spatial_review=self.bundle_revision == 'video-joint-plan-v7')
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result)),
                 InlineFile.from_bytes('animation-skill-tool-evidence.json', canonical_bytes(evidence))]

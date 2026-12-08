@@ -32,6 +32,40 @@ def test_complete_input_review_has_its_own_pinned_bundle_and_no_individual_read_
     assert artifact and implementation(visual.REVIEW_BATCH_PROFILE).required_tools == ('read', 'write')
 
 
+@pytest.mark.parametrize('change', ['missing', 'wrong_frame', 'missing_check', 'no_evidence', None])
+def test_required_visual_checks_are_explicit_and_use_supplied_frames(tmp_path, change):
+    document = input_document()
+    document['required_visual_checks'] = [
+        dict(id='spatial_structure', description='Verify the window frame and floor share a consistent perspective.'),
+        dict(id='lighting', description='Verify light direction and the resulting shadow agree.'),
+    ]
+    profile, envelope = prepare(tmp_path, document=document, profile_name=visual.REVIEW_PACKED_PROFILE)
+    checks = [
+        dict(id='spatial_structure', status='passed', frame_ids=['frame-1'],
+             reason='The window and floor align with the shared viewpoint.'),
+        dict(id='lighting', status='insufficient_evidence', frame_ids=[],
+             reason='The source and the receiving surface are never visible together.'),
+    ]
+    if change == 'wrong_frame':
+        checks[0]['frame_ids'] = ['frame-unknown']
+    elif change == 'missing_check':
+        checks.pop()
+    elif change == 'no_evidence':
+        checks[0]['frame_ids'] = []
+    if change != 'missing':
+        (tmp_path / 'output.json').write_bytes(canonical_bytes(dict(opinion(), visual_checks=checks)))
+    if change:
+        with pytest.raises(ServiceError):
+            collect(profile, tmp_path, envelope)
+    else:
+        result = json.loads(collect(profile, tmp_path, envelope)[0].content())
+        assert result['visual_checks'] == checks
+        assert visual.validate_review_result(result, envelope.task['input_sha256'], document) == result
+        del result['visual_checks']
+        with pytest.raises(ServiceError):
+            visual.validate_review_result(result, envelope.task['input_sha256'], document)
+
+
 def input_document(review=True):
     document = dict(schema=visual.REVIEW_INPUT_SCHEMA if review else visual.OBSERVE_INPUT_SCHEMA,
         clip_id='arbitrary-expression-fragment', goal='Keep the moving object traceable through a crossing.',

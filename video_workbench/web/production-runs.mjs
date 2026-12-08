@@ -65,6 +65,9 @@ export function productionRunActualSeconds(run, renders = []) {
 
 export function productionRunErrorLabel(code) {
   const labels = {
+    production_shot_spatial_review_required: '关键镜头的空间和光照验收尚未通过。可查看镜头预演和评审意见。',
+    production_shot_spatial_review_unavailable: '当前制作路线无法执行关键镜头验收。',
+    production_run_module_reuse_spatial_review_required: '要沿用的关键镜头缺少该版本的验收记录。',
     scene_space_preview_quality_not_met:'预演画面尚未达到本次目标，已保留预演和意见，尚未导出整片。',
     scene_space_review_frame_transport_incomplete:'预演审阅尚未完成，已保留原画面并停止后续导出。',
     scene_space_export_budget_unavailable:'制作额度不足或实际用量尚未确认，已保留已有结果。',
@@ -352,6 +355,18 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
       if (item.shot_preview) {
         const preview = item.shot_preview;
+        const review = preview.spatial_review;
+        if (review && (stopped || preview.selected_version_id)) {
+          const labels = { passed: '通过', needs_revision: '需修改',
+            insufficient_evidence: '证据不足', review_failed: '评审未完成' };
+          const criteria = { spatial_structure: '空间关系', lighting: '光照关系', visual_readability: '画面可读性' };
+          node.append(text('span', `关键镜头验收 · ${labels[review.status] ?? '待评审'}`));
+          for (const check of review.checks ?? []) {
+            const frames = check.evidence_seconds?.length
+              ? `（${check.evidence_seconds.map(time => time.toFixed(2)).join('、')} 秒）` : '';
+            node.append(text('p', `${criteria[check.id]} · ${labels[check.status]}${frames} ${check.reason}`));
+          }
+        }
         const links = [[preview.preview_id, '初版镜头预览', preview.preview_media_ready],
           [preview.revised_preview_id, '修订镜头预览', preview.revised_media_ready]];
         if (preview.selected_version_id) {

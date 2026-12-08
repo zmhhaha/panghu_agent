@@ -59,4 +59,8 @@ def freeze_production_inputs(store, project, *, film_aware=False):
             objective = shot_objective(item)
             if objective is not None:
                 item['communication_objective'] = deepcopy(objective)
+            plan = scene.get('joint_plan') or {}
+            checks = plan.get('spatial_review')
+            if checks is not None and plan.get('visual_binding_sha256') == scene_visual_binding(scene):
+                item['spatial_review'] = deepcopy(checks)
     return frozen

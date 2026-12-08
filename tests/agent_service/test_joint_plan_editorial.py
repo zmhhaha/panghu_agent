@@ -32,15 +32,19 @@ def binding():
     return result
 
 
-def test_immutable_input_and_stopped_review_artifact(binding, tmp_path):
+@pytest.mark.parametrize('spatial_decision', [False, True])
+def test_immutable_input_and_stopped_review_artifact(binding, tmp_path, spatial_decision):
     handler = implementation(editorial.PROFILE)
     gateway = JointPlanEditorialAgentGateway(object())
-    draft = gateway.document({'audience': 'general'}, {'shots': [
-        {'id': 'shot-4', 'narration': '500 seconds is eight minutes and twenty seconds'}
-    ]}, binding)
+    shot = {'id': 'shot-4', 'narration': '500 seconds is eight minutes and twenty seconds'}
+    if spatial_decision:
+        shot['spatial_review'] = None
+    draft = gateway.document({'audience': 'general'}, {'shots': [shot]}, binding)
     raw = gateway._document_bytes(draft)
     sha256 = hashlib.sha256(raw).hexdigest()
     task = gateway._task(draft, sha256)
+    assert task.get('check_spatial_review', False) is spatial_decision
+    assert ('omits an observable check' in handler.build_prompt(task)) is spatial_decision
     assert 'evaluation_skill_binding' not in json.loads(raw)
     assert receipt(binding)['source_commit'] == 'a' * 40
     assert [value for value in binding['files'].values() if value in handler.build_prompt(task)] == list(binding['files'].values())
@@ -48,6 +52,13 @@ def test_immutable_input_and_stopped_review_artifact(binding, tmp_path):
     inputs.mkdir()
     (inputs / editorial.INPUT_NAME).write_bytes(raw)
     handler.validate_inputs(tmp_path, task)
+    mismatched_task = dict(task)
+    if spatial_decision:
+        mismatched_task.pop('check_spatial_review')
+    else:
+        mismatched_task['check_spatial_review'] = True
+    with pytest.raises(ServiceError, match='joint_plan_editorial_input_binding_mismatch'):
+        handler.validate_inputs(tmp_path, mismatched_task)
     review = dict(verdict='revise', summary='Compress the final conversion beat.', findings=[
         dict(severity='blocking', category='pacing', shot_id='shot-4', evidence='The conversion is already stated.',
             impact='Repeating the calculation dilutes the ending.', recommendation='Use a single spoken result.')

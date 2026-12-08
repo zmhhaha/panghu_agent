@@ -62,6 +62,10 @@ def visual_generation_description(scene, *, enforce_limit=False):
                  + '\n画面展开顺序：\n' + '\n'.join(f'{i}. {step}' for i, step in enumerate(joint['visual_steps'], 1))
                  + '\n旁白表达提示：' + joint['delivery_note']
                  + '\n让对象和关系随讲解展开，关键词服务于理解，避免铺满旁白字幕。')
+        checks = joint.get('spatial_review')
+        if checks:
+            extra += '\n\n\u7ed8\u5236\u65f6\u9700\u8981\u4fdd\u7559\u7684\u7a7a\u95f4\u4e0e\u5149\u5f71\u5173\u7cfb\n' + '\n'.join(
+                '- ' + check['description'] for check in checks)
         if enforce_limit:
             _require(len(description) + len(extra) <= 10000, 'joint_plan_visual_requires_split')
         return description + extra

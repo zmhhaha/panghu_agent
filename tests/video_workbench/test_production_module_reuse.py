@@ -194,6 +194,29 @@ def test_reuse_retains_original_prefix_and_targets_authors_only_fresh_suffix_the
     assert after['film_module_versions'][0] == before['film_module_versions'][0]
 
 
+def test_stopped_prefix_requires_pass_for_exact_spatial_review_version():
+    from video_workbench.production_module_reuse import _require_spatial_review
+
+    scene = dict(spatial_review=[dict(id='lighting', description='Shadows follow the sun direction.')])
+    item = dict(module_version_id='module-accepted')
+    with pytest.raises(ServiceError, match='production_run_module_reuse_spatial_review_required'):
+        _require_spatial_review(scene, item)
+
+    check = dict(id='lighting', status='passed', frame_ids=['frame-1'])
+    decision = dict(status='passed', version_id='module-older', checks=[check])
+    item['shot_preview'] = dict(selected_version_id='module-older', spatial_review=decision)
+    with pytest.raises(ServiceError, match='production_run_module_reuse_spatial_review_required'):
+        _require_spatial_review(scene, item)
+
+    item['shot_preview']['selected_version_id'] = item['module_version_id']
+    decision['version_id'] = item['module_version_id']
+    _require_spatial_review(scene, item)
+
+    check['id'] = 'spatial_structure'
+    with pytest.raises(ServiceError, match='production_run_module_reuse_spatial_review_required'):
+        _require_spatial_review(scene, item)
+
+
 @pytest.mark.parametrize('change', ['not_failed', 'draining', 'blocked', 'render', 'missing_child',
     'unstopped', 'wrong_package', 'wrong_source', 'wrong_target', 'wrong_configuration', 'wrong_release',
     'hole', 'resources'])

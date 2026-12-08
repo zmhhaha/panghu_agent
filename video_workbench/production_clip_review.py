@@ -44,6 +44,12 @@ def _media_bytes(value, source):
     return value
 
 
+def _review_document(document, intent):
+    if 'required_visual_checks' not in intent:
+        return document
+    return visual.validate_review_input(dict(document, required_visual_checks=intent['required_visual_checks']))
+
+
 class ProductionClipReview:
     def __init__(self, sampling_client, review_gateway, *, evaluation_skills=None):
         require(getattr(review_gateway, 'profile', None) == visual.REVIEW_PACKED_PROFILE,
@@ -52,7 +58,8 @@ class ProductionClipReview:
         self.reviewer = review_gateway
         self.evaluation_skills = evaluation_skills
 
-    def freeze(self, owner, project_id, operation_id, clip, *, narration, visual_relation, deadline_at, baseline=None):
+    def freeze(self, owner, project_id, operation_id, clip, *, narration, visual_relation, deadline_at,
+               baseline=None, required_visual_checks=None, visual_check_scope=None):
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
             and time.time() < deadline_at <= time.time() + 600, 'production_clip_review_deadline_invalid')
         repository = self.evaluation_skills or configured_repository()
@@ -61,6 +68,11 @@ class ProductionClipReview:
             narration='' if narration == '' else prose(narration, 3500),
             visual_relation=prose(visual_relation, 3500), deadline_at=deadline_at,
             evaluation_skill_binding=validate_binding(repository.freeze('production-review'), expected_skill_id='production-review'))
+        if required_visual_checks is not None:
+            value['required_visual_checks'] = visual.validate_required_visual_checks(required_visual_checks)
+        if visual_check_scope is not None:
+            require(required_visual_checks is not None, 'production_clip_review_check_scope_invalid')
+            value['visual_check_scope'] = prose(visual_check_scope, 1500)
         value['sha256'] = digest(value)
         return value
 
@@ -107,6 +119,9 @@ class ProductionClipReview:
         goal = ('检查此正式片段的可见构图、因果表达和所供抽帧中可核对的动作。'
             '片段时间从零计，原片起点为 ' + str(clip['offset_seconds']) + ' 秒。'
             '旁白文本供画面语义对照。旁白文本：' + intent['narration'] + '\n画面关系：' + intent['visual_relation'])
+        if 'visual_check_scope' in intent:
+            goal += ('\n必查画面项的证据范围，片段时间从零计：' + intent['visual_check_scope']
+                     + '\n只有范围内的帧可以支持必查画面项的通过或需修正结论。')
         policy = dict(strategy='formal_legacy', clip_id=review_id, goal=goal, source_sha256=clip['source_sha256'],
             sample_fps=min(3, 23 / clip['duration_seconds']), frame_limit=24, review_profile=self.reviewer.profile)
         sampled = self.sampler.prepare_media(owner, sampling_id, reference, policy, raw, deadline_at=intent['deadline_at'])
@@ -125,6 +140,10 @@ class ProductionClipReview:
         files = {name.removeprefix('inputs/'): content for name, content in exported.items() if name.startswith('inputs/')}
         require(files.get(visual.REVIEW_INPUT_NAME) == canonical_bytes(document),
             'production_clip_review_sample_changed', 409)
+        if 'required_visual_checks' in intent:
+            document = _review_document(document, intent)
+            # Keep the original sampling manifest and image bytes. The review has its own frozen input hash.
+            files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
         reviewer = self._bound_review(intent, clip)
         try:
             job = reviewer.lookup(review_id)
@@ -151,12 +170,16 @@ class ProductionClipReview:
         findings = [dict(issue, absolute_start_seconds=round(offset + issue['start_seconds'], 9),
             absolute_end_seconds=round(offset + issue['end_seconds'], 9),
             frames=[frames[identity] for identity in issue['frame_ids']]) for issue in result['issues']]
-        return dict(state='completed', stop_proven=True, offset_seconds=offset, sampling_id=sampling_id,
+        outcome = dict(state='completed', stop_proven=True, offset_seconds=offset, sampling_id=sampling_id,
             review_id=review_id, source=source, input_sha256=checksum, sampling_manifest_sha256=manifest['manifest_sha256'],
             model_frame_receipt_sha256=observation['model_evidence_sha256'],
             evaluation_skill_sha256=intent['evaluation_skill_binding']['sha256'], summary=result['summary'],
             issues=findings, frames=list(frames.values()), limitations=result['limitations'],
             evidence_scope=result['evidence_scope'], audio_reviewed=False, continuous_playback_reviewed=False)
+        if 'required_visual_checks' in intent:
+            outcome['visual_checks'] = visual.validate_visual_checks(
+                result.get('visual_checks'), frames, intent['required_visual_checks'])
+        return outcome
 
     def cancel(self, intent):
         """Reconcile cancellation after the coordinator closes its submission gate."""
@@ -208,6 +231,7 @@ class ProductionClipReview:
         require(clip['sampling_id'] == 'clip-sample-' + key and clip['review_id'] == 'clip-review-' + key
             and clip['source']['sha256'] == source['sha256'], 'production_clip_review_author_frames_changed', 409)
         profile, document, files, manifest = self.sampler.export_bundle(intent['owner'], clip['sampling_id'])
+        document = _review_document(document, intent)
         require(profile == self.reviewer.profile and digest(document) == clip['input_sha256']
             and manifest['manifest_sha256'] == clip['sampling_manifest_sha256'],
             'production_clip_review_author_frames_changed', 409)

@@ -7,6 +7,7 @@ from agent_service.mixed_rendering_contract import CHOICES_SCHEMA
 from agent_service.spatial_rendering_contract import foundation_guidance
 from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
 from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result as validate_historical_result
+from video_workbench.production_film_context import freeze_production_inputs
 from test_joint_plan_api import env, start, adopt, proposal
 from test_spatial_rendering_route import intent
 
@@ -23,12 +24,19 @@ def test_each_scene_choices_are_frozen_and_survive_adoption(env):
     app.state.joint_plan_store.rendering_foundation=True
     app.state.joint_plan_store.allowed_engines=['html-svg', 'canvas']
     original=gateway.collect
+    checks = [
+        dict(id='lighting', description='Window frame shadows keep their direction as sunlight brightens.'),
+        dict(id='spatial_structure', description='Compare depth using two floorboards of equal width.'),
+    ]
+
     def collect(job_id,input_sha256,document):
         result=original(job_id,input_sha256,document)
         assert document['schema_version']=='video-joint-plan-input.v2'
         assert 'rendering_foundation' not in document
         result['scenes'][0]['rendering_choices']=choices('html-svg', 'canvas')
         result['scenes'][1]['rendering_choices']=choices('canvas')
+        result['scenes'][0]['spatial_review'] = deepcopy(checks)
+        result['scenes'][1]['spatial_review'] = None
         return result
     gateway.collect=collect
     assert start(client,project,preserve_script=True).status_code==202
@@ -42,6 +50,18 @@ def test_each_scene_choices_are_frozen_and_survive_adoption(env):
     assert 'rendering_intent' not in adopted.json()['joint_plan']
     assert [scene['joint_plan']['rendering_choices'] for scene in adopted.json()['scenes']]==expected
     assert expected[0]['preferred_engine']=='html-svg' and expected[1]['preferred_engine']=='canvas'
+    project = adopted.json()
+    assert project['scenes'][0]['joint_plan']['spatial_review'] == checks
+    assert project['scenes'][1]['joint_plan']['spatial_review'] is None
+    frozen = freeze_production_inputs(app.state.store, project, film_aware=True)
+    assert frozen['scenes'][0]['spatial_review'] == checks
+    assert 'spatial_review' not in frozen['scenes'][1]
+    assert checks[0]['description'] in frozen['scenes'][0]['visual_intent']
+
+    project['scenes'][0]['visual_description'] = 'Reframed by the user.'
+    edited = freeze_production_inputs(app.state.store, project, film_aware=True)
+    assert 'spatial_review' not in edited['scenes'][0]
+    assert checks[0]['description'] not in edited['scenes'][0]['visual_intent']
 
 
 def test_new_plan_requires_scene_choices_while_frozen_historical_contract_remains_valid(env):
@@ -52,6 +72,24 @@ def test_new_plan_requires_scene_choices_while_frozen_historical_contract_remain
         saved=app.state.joint_plan_store._op(db,op['id'])
     document=saved['document'];result=proposal(document,digest(document))
     assert validate_joint_plan_result(result,digest(document),document)
+    with pytest.raises(ServiceError, match='joint_plan_spatial_review_decision_missing'):
+        validate_joint_plan_result(result, digest(document), document, require_spatial_review=True)
+    explicit = deepcopy(result)
+    for scene in explicit['scenes']:
+        scene['spatial_review'] = None
+    assert validate_joint_plan_result(explicit, digest(document), document, require_spatial_review=True)
+    with_invalid_checks = deepcopy(result)
+    with_invalid_checks['scenes'][0]['spatial_review'] = [
+        dict(id='lighting', description='The shadow remains fixed.'),
+        dict(id='lighting', description='The color warms.'),
+    ]
+    with pytest.raises(ServiceError, match='joint_plan_spatial_review_invalid'):
+        validate_joint_plan_result(with_invalid_checks, digest(document), document)
+    with_invalid_checks['scenes'][0]['spatial_review'] = [
+        dict(id='lighting', description='See https://example.invalid/unprovided.'),
+    ]
+    with pytest.raises(ServiceError, match='video_reference_not_in_input'):
+        validate_joint_plan_result(with_invalid_checks, digest(document), document)
     missing=deepcopy(result);missing['scenes'][0].pop('rendering_choices')
     with pytest.raises(ServiceError):
         validate_joint_plan_result(missing,digest(document),document)

@@ -22,7 +22,7 @@ class JointPlanEditorialReview:
                  'joint_plan_editorial_draft_changed', 409)
         shots = [dict(id=scene['segment_id'], **{key: deepcopy(scene[key]) for key in (
             'title', 'narration', 'duration_seconds', 'visual_description', 'visual_steps',
-            'expression', 'delivery_note', 'communication_objective') if key in scene})
+            'expression', 'delivery_note', 'communication_objective', 'spatial_review') if key in scene})
             for scene in draft['scenes']]
         rules = op['document']
         brief = dict(**rules['brief'], title=rules['project']['title'],

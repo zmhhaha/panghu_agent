@@ -6,7 +6,7 @@ import hashlib
 import re
 
 from ..contracts import canonical_bytes
-from ..video_shot_objective import validate_communication_objective
+from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from ..animation_skills_contract import validate_skill_catalog
 from .video_explanation_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, FACT_REVIEW_WARNING,
@@ -123,7 +123,7 @@ def validate_planning_method_decision(delivery, decision, segment_ids):
 
 
 def validate_joint_plan_result(result, input_sha256, input_document, *, read_package_sha256s=None,
-                               tool_evidence_sha256=None):
+                               tool_evidence_sha256=None, require_spatial_review=False):
     context = validate_joint_plan_input(input_document)
     _require(type(input_sha256) is str and re.fullmatch('[0-9a-f]{64}', input_sha256)
              and hashlib.sha256(canonical_bytes(context)).hexdigest() == input_sha256,
@@ -147,7 +147,11 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
                         'duration_seconds', 'pronunciation', 'key_points', 'expression',
                         'visual_steps', 'delivery_note', 'source_quotes', 'rendering_choices'}
         _require(type(scene) is dict
-                 and scene_fields <= set(scene) <= scene_fields | {'communication_objective'})
+                 and scene_fields <= set(scene) <= scene_fields | {'communication_objective', 'spatial_review'})
+        if require_spatial_review:
+            _require('spatial_review' in scene, 'joint_plan_spatial_review_decision_missing')
+        if scene.get('spatial_review') is not None:
+            validate_spatial_review(scene['spatial_review'])
         from ..mixed_rendering_contract import validate_rendering_choices
         validate_rendering_choices(scene['rendering_choices'], allowed_engines=context['allowed_engines'])
         if context.get('require_communication_objectives') or 'communication_objective' in scene:
@@ -194,6 +198,7 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
         outputs.extend(row['pronunciation'].values())
         if 'communication_objective' in row:
             outputs.extend(row['communication_objective'].values())
+        outputs.extend(check['description'] for check in row.get('spatial_review') or ())
     if result['method_decision'] is not None:
         outputs.extend(row['reason'] for row in result['method_decision']['decisions'])
     outputs.extend(result['warnings'])

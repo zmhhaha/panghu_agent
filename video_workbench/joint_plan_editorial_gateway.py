@@ -42,7 +42,10 @@ class JointPlanEditorialAgentGateway(JointPlanAgentGateway):
         return raw
 
     def _task(self, document, checksum):
-        return dict(input_sha256=checksum, evaluation_skill_binding=document['evaluation_skill_binding'])
+        task = dict(input_sha256=checksum, evaluation_skill_binding=document['evaluation_skill_binding'])
+        if any('spatial_review' in shot for shot in document['draft']['shots']):
+            task['check_spatial_review'] = True
+        return task
 
     @staticmethod
     def result_validator(result, input_sha256, input_document):

@@ -25,6 +25,51 @@ def _quality(issues):
     return (sum(row.get('severity') == 'major' for row in issues), len(issues))
 
 
+def _spatial_review(preview, required):
+    report = preview.get('review_progress', {}).get('clip') or {}
+    checks = report.get('visual_checks', [])
+    source = report.get('source', {})
+    clip = preview.get('clip', {})
+    if preview['status'] != 'completed':
+        status = 'review_failed'
+    elif (not preview.get('snapshot_manifest') or not clip
+          or source.get('version_id') != preview['id'] or source.get('sha256') != clip['sha256']
+          or len(checks) != len(required) or {check['id'] for check in required} != {check.get('id') for check in checks}):
+        status = 'insufficient_evidence'
+    else:
+        checks = _current_shot_checks(preview['snapshot_manifest'], report)
+        if any(check['status'] == 'needs_revision' for check in checks):
+            status = 'needs_revision'
+        elif all(check['status'] == 'passed' for check in checks):
+            status = 'passed'
+        else:
+            status = 'insufficient_evidence'
+    return dict(status=status, version_id=preview['version_id'], checks=checks)
+
+
+def _shot_evidence_frames(manifest):
+    # The preview can start during the transition from the previous shot.
+    incoming = manifest.get('incoming_transition') or {}
+    return max(manifest['shot_start_frame'], incoming.get('end_frame', 0)), manifest['shot_end_frame']
+
+
+def _current_shot_checks(manifest, report):
+    first_frame, end_frame = _shot_evidence_frames(manifest)
+    start, end = round(first_frame / 24, 9), round(end_frame / 24, 9)
+    timestamps = {frame['frame_id']: frame['absolute_seconds'] for frame in report['frames']
+                  if start <= frame['absolute_seconds'] < end}
+    checks = []
+    for check in report['visual_checks']:
+        frame_ids = [identity for identity in check['frame_ids'] if identity in timestamps]
+        if not frame_ids and check['status'] != 'insufficient_evidence':
+            checks.append(dict(check, status='insufficient_evidence', frame_ids=[],
+                               reason='评审引用的画面未覆盖本镜独立呈现的时段。'))
+        else:
+            checks.append(dict(check, frame_ids=frame_ids,
+                               evidence_seconds=[timestamps[identity] for identity in frame_ids]))
+    return checks
+
+
 class ProductionShotPreviews:
     def __init__(self, store, film, review):
         self.store, self.film, self.review = store, film, review
@@ -42,15 +87,17 @@ class ProductionShotPreviews:
 
     @staticmethod
     def select(run):
-        """Review the opening visual and the shot with the strongest planned reuse risk."""
+        """Review all required shots, plus the existing sample of other shots."""
         scenes = run['frozen']['scenes']
+        required = {i for i, scene in enumerate(scenes) if scene.get('spatial_review')}
         candidates = [i for i, scene in enumerate(scenes) if scene.get('communication_objective')]
-        if len(candidates) < 2:
-            return candidates
         route = run.get('rendering_route', {}).get('scenes', [])
         def options(index):
             return len(route[index].get('choices', {}).get('options', [])) if index < len(route) else 0
-        return [candidates[0], max(candidates[1:], key=lambda i: (options(i), -i))]
+        sampled = candidates[:1]
+        if len(candidates) > 1:
+            sampled.append(max(candidates[1:], key=lambda i: (options(i), -i)))
+        return sorted(required.union(sampled))
 
     @staticmethod
     def _save(db, row):
@@ -74,6 +121,8 @@ class ProductionShotPreviews:
                        original_film_sha256=run['film_sha256'], status='queued',
                        baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
+            if frozen_scene.get('spatial_review'):
+                row['required_visual_checks'] = frozen_scene['spatial_review']
             db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,NULL)',
                        (identity, row['owner'], row['run_id'], json.dumps(row, ensure_ascii=False)))
             return row
@@ -108,9 +157,13 @@ class ProductionShotPreviews:
                 return False
             if self._advance(runs, run, project, index, item):
                 return True
+            state = item['shot_preview']
+            if run['frozen']['scenes'][index].get('spatial_review') and not state.get('selected_version_id'):
+                return False
         return False
 
     def _advance(self, runs, run, project, index, item):
+        required = run['frozen']['scenes'][index].get('spatial_review', [])
         state = item.get('shot_preview')
         if state is None:
             first = self.reserve(run, index, item['module_version_id'])
@@ -125,7 +178,18 @@ class ProductionShotPreviews:
         state['status'] = first['status']
         state['preview_media_ready'] = 'clip' in first
         observations = _issues(first.get('review_progress', {}))
-        if first['status'] != 'completed' or not observations:
+        if required:
+            decision = _spatial_review(first, required)
+            state['spatial_review'] = decision
+            if decision['status'] == 'passed':
+                state['selected_version_id'] = first['version_id']
+                return False
+            if decision['status'] != 'needs_revision' or any(
+                following.get('module_version_id') for following in run['items'][index + 1:]
+            ):
+                return False
+            observations = [check for check in decision['checks'] if check['status'] == 'needs_revision']
+        elif first['status'] != 'completed' or not observations:
             state.update(selected_version_id=state['original_version_id'], error=first.get('error'))
             return False
         key = 'shot-preview:' + first['id'] + ':correction'
@@ -148,21 +212,29 @@ class ProductionShotPreviews:
             return True
         new_version = child.get('version_id')
         if child['status'] != 'completed' or not new_version:
-            state.update(status='completed', selected_version_id=state['original_version_id'], error=child.get('error'))
+            state.update(status='failed' if required else 'completed', error=child.get('error'))
+            if not required:
+                state['selected_version_id'] = state['original_version_id']
             return False
-        second = self.reserve(run, index, new_version, baseline=first['id'])
+        second = self.reserve(run, index, new_version, baseline=None if required else first['id'])
         state.update(status='comparing', revised_preview_id=second['id'])
         if second['status'] not in TERMINAL:
             return True
         state['revised_media_ready'] = 'clip' in second
-        comparable = second['status'] == 'completed' and self._prefer_revision(second)
-        if comparable:
+        if required:
+            state['spatial_review'] = _spatial_review(second, required)
+            use_revision = state['spatial_review']['status'] == 'passed'
+        else:
+            use_revision = second['status'] == 'completed' and self._prefer_revision(second)
+        if use_revision:
             from .creative_film_module_contract import predecessor_from_package, validate_module_package
             package = validate_module_package(self.film.module_package(run['owner'], new_version))
             predecessor = predecessor_from_package(runs._frozen_module_package(run, index - 1)) if index else None
             runs._bind_module_result(run, index, child, package, predecessor)
             item['module_operation_id'] = child['id']
-        state.update(status='completed', selected_version_id=item['module_version_id'], error=second.get('error'))
+        if use_revision or not required:
+            state['selected_version_id'] = item['module_version_id']
+        state.update(status=second['status'] if required else 'completed', error=second.get('error'))
         return False
 
     @staticmethod
@@ -176,7 +248,10 @@ class ProductionShotPreviews:
     def _start_correction(self, run, item, first, request, key):
         from agent_service.film_revision_evidence import freeze_revision_evidence
         output = first['review_progress']
-        frame_ids = list(dict.fromkeys(frame for issue in _issues(output) for frame in issue['frame_ids']))[:4]
+        issues = (_current_shot_checks(first['snapshot_manifest'], output['clip'])
+                  if first.get('required_visual_checks') else _issues(output))
+        frame_ids = list(dict.fromkeys(frame for issue in issues if issue.get('status', 'needs_revision')
+                                      == 'needs_revision' for frame in issue['frame_ids']))[:4]
         frames = self.review.author_frames(first['review_intent'], output, frame_ids=frame_ids or None)
         source = dict(run_id=run['id'], scene_id=item['scene_id'], module_version_id=first['version_id'],
             film_sha256=first['original_film_sha256'], preview_id=first['id'], preview_sha256=first['clip']['sha256'],
@@ -266,16 +341,31 @@ class ProductionShotPreviews:
             source_sha256=snapshot['sha256'], duration_seconds=(window['end_frame']-window['start_frame'])/24,
             offset_seconds=window['start_frame']/24)
         prior = self.get(row['owner'], row['run_id'], row['baseline_id']) if row['baseline_id'] else None
-        review_deadline = min(row['deadline_at'], time.time() + 599)
-        if review_deadline <= time.time():
-            raise ServiceError('production_shot_preview_timed_out', 409)
-        intent = self.review.freeze(row['owner'], row['project_id'], row['id'], clip,
-            narration=row['narration'], visual_relation=row['visual_relation'],
-            deadline_at=review_deadline, baseline=prior['clip'] if prior else None)
+        intent = self._freeze_review(row, clip, prior['clip'] if prior else None)
         with self.store.transaction() as db:
             db.execute('UPDATE production_shot_previews SET video=? WHERE id=?', (raw, row['id']))
             row.update(status='reviewing', clip=clip, review_intent=intent)
             self._save(db, row)
+
+    def _freeze_review(self, row, clip, baseline, *, retry=False):
+        review_deadline = min(row['deadline_at'], time.time() + 599)
+        if review_deadline <= time.time():
+            raise ServiceError('production_shot_preview_timed_out', 409)
+        operation_id = row['id'] + '-retry' if retry else row['id']
+        checks = row.get('required_visual_checks')
+        options = {}
+        if checks:
+            options['required_visual_checks'] = checks
+            if manifest := row.get('snapshot_manifest'):
+                first_frame, end_frame = _shot_evidence_frames(manifest)
+                offset = manifest['frame_window']['start_frame']
+                start = (first_frame - offset) / 24
+                end = (end_frame - offset) / 24
+                options['visual_check_scope'] = (f'必检项仅使用片段内 {start:.6f} 秒起、{end:.6f} 秒前的帧。'
+                                                 '若没有覆盖该镜头或指定状态的帧，记为证据不足。')
+        return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
+            narration=row['narration'], visual_relation=row['visual_relation'],
+            deadline_at=review_deadline, baseline=baseline, **options)
 
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
@@ -286,12 +376,17 @@ class ProductionShotPreviews:
                     self._save(db, row)
             return
         _, raw = self.get(row['owner'], row['run_id'], row['id'], media=True)
-        baseline = (self.get(row['owner'], row['run_id'], row['baseline_id'], media=True)[1]
-                    if row['baseline_id'] else None)
+        prior, baseline = (self.get(row['owner'], row['run_id'], row['baseline_id'], media=True)
+                           if row['baseline_id'] else (None, None))
         progress = self.review.advance(row['review_intent'], raw, baseline_media=baseline, submit=True)
         with self.store.transaction() as db:
             row['review_progress'] = progress
-            if progress['state'] == 'completed' or (
+            if (row.get('required_visual_checks') and not row.get('review_retry_error')
+                and progress['state'] in {'failed', 'timed_out'} and progress.get('stop_proven') is True
+                and row['deadline_at'] > time.time()):
+                intent = self._freeze_review(row, row['clip'], prior['clip'] if prior else None, retry=True)
+                row.update(review_intent=intent, review_retry_error=progress.get('error') or progress['state'])
+            elif progress['state'] == 'completed' or (
                 progress['state'] in TERMINAL and progress.get('stop_proven') is True
             ):
                 row.update(status=progress['state'], error=progress.get('error'), stop_proven=True)

@@ -57,6 +57,8 @@ PRODUCTION_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'production-procedure/SK
 ANIMATION_RUNTIME_BUNDLES = (
     ('video-joint-plan-editorial-review-v1', 'd5c7cc2158db2e820e6176422e71debb7a9da2ef9df811b212b157f63689258f',
      frozenset({'CONTRACT.md'})),
+    ('video-joint-plan-v7', '29f40af3c23c4cdd9d4a52e46a34c7507724defd11eda68c9482a423ccd71200',
+     frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})),
     ('video-joint-plan-v6', '64add4abd7efa91e1dd9a75f7c4ff8649135a6fbc7d4977f00c077bf6e463cec',
      frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})),
     ('video-joint-plan-v5', 'ae4eb104bddbe07fd81f1064990c102723fc81c8b749806beb069c4675674add',
