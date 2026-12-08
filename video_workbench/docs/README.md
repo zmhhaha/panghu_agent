@@ -29,6 +29,7 @@
 | --- | --- | --- |
 | 了解整体服务 | [当前架构与实施边界](current-architecture.md) | 效果库、知识库、正式制作、渲染与公共服务关系；已实现和未完成的区别 |
 | 继续失败的有声影片 | [有声制作恢复与原产物下载](narrated-production-recovery.md) | 同一 run 的严格预检和幂等续做；完整前镜结构化交接，保留配音、前缀镜头和旧 WikiSkill 绑定 |
+| 评审已完成的正式影片 | [独立画面评审](standalone-film-review.md) | 私有接口复用方案、两次 DSH 实测及公共入口的待实现范围 |
 | 了解目标设计 | [Agent 效果库、视频工作台与 HyperFrames 统一设计](agent-creation-effect-library-plan.md) | 当前设计及历次检查点；不能将设计图中的全部节点当成已验收能力 |
 | 正式制作的本地复跑与评审迭代 | [设计与首轮实验](local-production-iteration.md) | Codex／DSH 复跑、评价 Skill 盲评、23 帧取样对照和四库 WikiSkill 反馈 |
 | 正式制作优化 | [raea 制作设计与 video-service 正式视频生产优化](raea-video-production-design-comparison.md) | 制作工作区、现有能力对照、首批三项和后续优化顺序 |
