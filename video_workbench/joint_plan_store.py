@@ -111,10 +111,42 @@ class JointPlanStore:
                     applied_binding_sha256 TEXT NOT NULL, PRIMARY KEY(owner, project_id));
                 CREATE INDEX IF NOT EXISTS joint_plan_operations_project ON joint_plan_operations(project_id);
                 CREATE INDEX IF NOT EXISTS joint_plan_versions_project ON joint_plan_versions(project_id);
+                CREATE TABLE IF NOT EXISTS joint_plan_execution_archive (
+                    operation_id TEXT PRIMARY KEY, document TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS joint_plan_adoptions (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                     version_id TEXT NOT NULL, document TEXT NOT NULL);
             ''')
+        with store.transaction() as db:
+            self._remove_retired_script_mode(db)
+
+    def _remove_retired_script_mode(self, db):
+        rows = db.execute("SELECT id FROM joint_plan_operations "
+                          "WHERE json_type(document, '$.document.preserve_script') IS NOT NULL").fetchall()
+        for row in rows:
+            original = db.execute('SELECT document FROM joint_plan_operations WHERE id=?',
+                                  (row['id'],)).fetchone()['document']
+            operation = json.loads(original)
+            document = operation['document']
+            if operation['status'] in ACTIVE:
+                # Once a remote submit is possible, its exact input is needed to drain on the old runtime.
+                _require(not (operation.get('submit_attempted') or operation.get('job_id')
+                              or operation.get('version_id')),
+                         'joint_plan_legacy_execution_active', 409)
+                document.pop('preserve_script')
+                document.pop('skill_catalog', None)
+                document['method_delivery'] = None
+                operation.update(input_ref=None, method_prepared=False,
+                                 planning_consumer_id='video-joint-plan:' + operation['id'] + ':topic-reference',
+                                 input_sha256=digest(validate_joint_plan_input(document)))
+            else:
+                db.execute('INSERT INTO joint_plan_execution_archive VALUES (?, ?)',
+                           (operation['id'], original))
+                document.pop('preserve_script')
+                resource_input = (operation.get('resource_planning') or {}).get('document')
+                if resource_input is not None:
+                    resource_input['joint_input'].pop('preserve_script', None)
+            self._write_op(db, operation)
 
     def _content(self, project):
         return dict(project=dict(title=project['title'], script=project['script'], style=project.get('style', ''),
@@ -142,7 +174,10 @@ class JointPlanStore:
                               'FROM joint_plan_versions' + clause, args).fetchone()[0]
         adoptions = db.execute('SELECT COALESCE(SUM(length(CAST(document AS BLOB))),0) '
                               'FROM joint_plan_adoptions' + clause, args).fetchone()[0]
-        return op[0] + versions + adoptions + op[1]
+        archives = db.execute('SELECT COALESCE(SUM(length(CAST(archive.document AS BLOB))),0) '
+                              'FROM joint_plan_execution_archive archive JOIN joint_plan_operations op '
+                              'ON op.id=archive.operation_id' + clause, args).fetchone()[0]
+        return op[0] + versions + adoptions + archives + op[1]
 
     def _capacity(self, db, project_id, *, extra_bytes=0, active_delta=0, reserve_bytes=OUTPUT_RESERVE_BYTES):
         extra = extra_bytes + active_delta * reserve_bytes
@@ -269,7 +304,6 @@ class JointPlanStore:
                 brief=latest_op['document']['brief'] if latest_op else None,
                 instruction=(latest_op.get('user_instruction', latest_op['document'].get('instruction', ''))
                              if latest_op else ''),
-                preserve_script=latest_op['document']['preserve_script'] if latest_op else False,
                 head_version_id=head['version_id'], head_stale=bool(head['version_id'] and
                     (adopted is None or adopted['stale'])), versions=versions)
             if capabilities is not None:
@@ -305,7 +339,7 @@ class JointPlanStore:
 
     def start(self, owner, project_id, request, idem, *, timeout=600, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
-                 and set(request) <= {'expected_revision', 'brief', 'instruction', 'preserve_script',
+                 and set(request) <= {'expected_revision', 'brief', 'instruction',
                      'library_release_id', 'use_wikiskill', 'rendering_engine'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1)
         use_wikiskill = request.get('use_wikiskill', True)
@@ -382,8 +416,8 @@ class JointPlanStore:
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
             document = dict(schema_version='video-joint-plan-input.v2', **self._content(project),
                             brief=request['brief'], instruction=instruction,
-                            preserve_script=request.get('preserve_script', False), method_delivery=None,
-                            allowed_engines=engines, require_communication_objectives=True)
+                            method_delivery=None, allowed_engines=engines,
+                            require_communication_objectives=True)
             offered = self.store.add_narrative_references(document, owner, ('script', 'storyboard')) if use_wikiskill else []
             document = validate_joint_plan_input(document)
             has_wikiskill_guidance = False
@@ -469,6 +503,9 @@ class JointPlanStore:
         project = self.store._project(db, owner, project_id)
         source = self._op(db, operation_id, owner)
         _require(source['project_id'] == project_id, 'not_found', 404)
+        _require(db.execute('SELECT 1 FROM joint_plan_execution_archive WHERE operation_id=?',
+                            (operation_id,)).fetchone() is None,
+                 'joint_plan_topic_replan_required', 409)
         _require(not source.get('resource_recovery'), 'joint_plan_resource_recovery_recursive', 409)
         previous = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
             "AND json_extract(document,'$.resource_recovery.source_operation_id')=? LIMIT 1",
@@ -621,7 +658,8 @@ class JointPlanStore:
         if adapter is not None and (op.get('library_binding', {}).get('use_wikiskill', True)
                 or callable(getattr(adapter, 'pin', None))):
             task = planning_method_task(content)
-            snapshot = adapter.freeze(op['owner'], 'video-joint-plan:' + op['id'], task,
+            consumer_id = op.get('planning_consumer_id', 'video-joint-plan:' + op['id'])
+            snapshot = adapter.freeze(op['owner'], consumer_id, task,
                 content['allowed_engines'], **(dict(library_binding=op['library_binding'], discovery_only=True)
                     if 'library_binding' in op else {}))
         with self.store.transaction() as db:

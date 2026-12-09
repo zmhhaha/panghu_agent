@@ -192,20 +192,21 @@ test('disabled knowledge can plan despite catalogue failure and adopted versions
   assert.doesNotMatch(empty.$('joint-plan-review').textContent, /关闭动效 WikiSkill/);
 });
 
-test('zero-scene project can plan saved script with immutable bounded inputs and original-script option', () => {
+test('a saved topic can plan with bounded inputs and omits a legacy verbatim preference', () => {
   const draft = { ...jointPlanDraft(), goal: ' 讲清楚 ', preserve_script: true };
   const intent = createJointPlanRequest(project('../p?'), draft);
   assert.equal(intent.path, '/api/v1/projects/..%2Fp%3F/joint-plan');
   assert.deepEqual(intent.body, { expected_revision: 1, brief: { audience: '', goal: '讲清楚', tone: 'conversational' },
-    instruction: '', preserve_script: true, use_wikiskill: true });
+    instruction: '', use_wikiskill: true });
   draft.goal = '后来改变'; assert.equal(intent.body.brief.goal, '讲清楚');
   assert.throws(() => { intent.body.brief.goal = '改写'; }, TypeError);
-  assert.throws(() => createJointPlanRequest({ ...project(), script: ' ' }, draft), /总文稿/);
+  assert.throws(() => createJointPlanRequest({ ...project(), script: ' ' }, draft), /主题/);
   for (const [field, max] of [['audience', 300], ['goal', 1200], ['instruction', 2000]]) {
     assert.throws(() => createJointPlanRequest(project(), { ...draft, [field]: '字'.repeat(max + 1) }));
   }
   assert.throws(() => createJointPlanRequest(project(), { ...draft, tone: 'unknown' }));
-  assert.throws(() => createJointPlanRequest(project(), { ...draft, preserve_script: 'yes' }));
+  assert.doesNotMatch(html, /id="joint-plan-preserve-script"/);
+  assert.match(html, /想讲清的主题与参考资料/);
 });
 
 test('review supports autonomous structure, global expression and inert text, without synthetic recommendations', async () => {
@@ -341,24 +342,25 @@ test('project changes and changed adoption head invalidate confirmation while lo
   assert.equal(h.$('joint-plan-goal').value, '理解任务的全过程');
 });
 
-test('polling restores settings once and preserves edits, checkbox and edits during first read', async () => {
+test('polling restores settings once, preserves edits and does not reuse a legacy verbatim preference', async () => {
   const saved = { brief: { audience: '老观众', goal: '旧目标', tone: 'precise' }, instruction: '旧要求', preserve_script: true };
   const h = harness(); h.state.data = { ...response(), ...saved }; await h.load();
-  assert.equal(h.$('joint-plan-goal').value, '旧目标'); assert.equal(h.$('joint-plan-preserve-script').checked, true);
+  assert.equal(h.$('joint-plan-goal').value, '旧目标');
   assert.equal(h.panel.hasDrafts(), false);
-  await fill(h); h.$('joint-plan-preserve-script').checked = false; await h.$('joint-plan-preserve-script').emit('change');
-  await h.load(); assert.equal(h.$('joint-plan-preserve-script').checked, false);
+  await fill(h);
+  await h.load();
   assert.equal(h.$('joint-plan-goal').value, '理解任务的全过程');
   h.state.context = { ...h.state.context, project: project('p2'), epoch: 2 }; await h.load();
-  assert.equal(h.$('joint-plan-preserve-script').checked, true);
+  assert.equal(h.$('joint-plan-goal').value, '旧目标');
   h.state.context = { ...h.state.context, project: project(), epoch: 3 }; await h.load();
-  assert.equal(h.$('joint-plan-preserve-script').checked, false);
+  assert.equal(h.$('joint-plan-goal').value, '理解任务的全过程');
+  await h.panel.generate();
+  assert.equal(posts(h).length, 1);
+  assert.equal(Object.hasOwn(posts(h)[0].options.body, 'preserve_script'), false);
   const pending = harness(); let resolve;
   pending.state.transport = () => new Promise(done => { resolve = done; });
   const loading = pending.load(); await fill(pending);
-  pending.$('joint-plan-preserve-script').checked = false; await pending.$('joint-plan-preserve-script').emit('change');
   resolve({ ...response(), ...saved }); await loading;
-  assert.equal(pending.$('joint-plan-preserve-script').checked, false);
   assert.equal(pending.$('joint-plan-goal').value, '理解任务的全过程');
 });
 
@@ -370,7 +372,7 @@ test('generation uses zero scenes, keeps in-flight draft changes and never start
   resolve({ id: 'op', kind: 'joint-plan', status: 'queued' }); await generating;
   assert.equal(posts(h).length, 1);
   assert.deepEqual(posts(h)[0].options.body, { expected_revision: 1, brief: { audience: '初学者', goal: '理解任务的全过程', tone: 'conversational' },
-    instruction: '使用贯穿全片的例子', preserve_script: false, use_wikiskill: true });
+    instruction: '使用贯穿全片的例子', use_wikiskill: true });
   assert.equal(h.panel.hasDrafts(), true); assert.equal(h.$('joint-plan-instruction').value, '新要求');
   assert.equal(h.panel.hasUnresolvedOperation(), true);
   assert.equal(h.panel.hasUnresolvedOperation('other-project'), false);

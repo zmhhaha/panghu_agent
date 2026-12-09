@@ -30,7 +30,7 @@ def producers():
 def original_input():
     return dict(schema_version='video-joint-plan-input.v1', project=dict(title='Explain a process',
         script='A request waits in a queue before execution.', style='Clear diagrams', voice='zm_yunjian'),
-        scenes=[], brief=dict(audience='', goal='', tone='conversational'), instruction='', preserve_script=False,
+        scenes=[], brief=dict(audience='', goal='', tone='conversational'), instruction='',
         method_delivery=None, allowed_engines=['html-svg', 'canvas', 'three'])
 
 

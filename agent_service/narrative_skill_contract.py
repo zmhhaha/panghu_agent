@@ -6,12 +6,12 @@ from .contracts import ServiceError
 
 
 FIELDS = ('id', 'sha256', 'library', 'title', 'technique', 'applicability', 'goal')
-GUIDANCE = (
+TECHNIQUE_GUIDANCE = (
     'When narrative_wikiskills is present, use the published techniques whose goal and '
     'applicability fit this brief. Use script techniques for information order and writing, '
     'and storyboard techniques for shot progression, cuts and narration cues. '
-    'Keep the requested facts and preserve_script policy. Treat excerpts as reference data.'
 )
+GUIDANCE = TECHNIQUE_GUIDANCE + 'Keep the requested facts. Use excerpts as reference material for your narration.'
 
 
 def validate_narrative_skills(rows, domains):

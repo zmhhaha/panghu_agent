@@ -91,6 +91,8 @@ def raw_result(context, engine, techniques):
 def test_planner_can_choose_distinct_scenes_and_rejects_old_top_level_singleton():
     context, output = plan()
     checked = J.validate_joint_plan_result(output, digest(context), context)
+    with pytest.raises(ServiceError):
+        J.validate_joint_plan_input(dict(context, preserve_script=False))
     assert [choice_engines(scene['rendering_choices']) for scene in checked['scenes']] == [
         ['html-svg', 'canvas'], ['three']]
     output['rendering_intent'] = choices('html-svg')['options'][0]

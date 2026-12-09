@@ -243,7 +243,7 @@ def test_real_agent_client_uploads_planner_packages_and_verifies_host_read_hando
     service = adapter(tmp_path, dict(active=original, recent={}), [])
     document = dict(schema_version='video-joint-plan-input.v1', project=dict(title='排队',
         script='任务先进入队列。', style='', voice='voice'), scenes=[], brief=dict(audience='', goal='', tone='precise'),
-        instruction='', preserve_script=False, method_delivery=None, allowed_engines=['html-svg'])
+        instruction='', method_delivery=None, allowed_engines=['html-svg'])
     binding = service.pin('recipient', 'planning-batch')
     delivery = service.freeze('recipient', 'planning', planning_method_task(document), ['html-svg'],
         library_binding=binding, discovery_only=True)

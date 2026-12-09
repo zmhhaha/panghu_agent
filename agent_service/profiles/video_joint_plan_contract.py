@@ -33,7 +33,7 @@ def planning_method_task(document):
 
 def validate_joint_plan_input(document):
     fields = {'schema_version', 'project', 'scenes', 'brief', 'instruction',
-              'preserve_script', 'method_delivery', 'allowed_engines'}
+              'method_delivery', 'allowed_engines'}
     optional = {'skill_catalog', 'rendering_foundation', 'require_communication_objectives'}
     _require(type(document) is dict and fields <= set(document) <= fields | optional)
     _require('require_communication_objectives' not in document
@@ -54,12 +54,6 @@ def validate_joint_plan_input(document):
     _text(brief['goal'], 1200, empty=True)
     _require(type(brief['tone']) is str and brief['tone'] in {'conversational', 'precise', 'storytelling'})
     _text(document['instruction'], 2000, empty=True)
-    _require(type(document['preserve_script']) is bool)
-    if document['preserve_script']:
-        # Reject material that cannot fit the exact-output contract before a
-        # paid request. The planner cannot rewrite forbidden prose or exceed
-        # the total 24 x 2000 character speech boundary in verbatim mode.
-        _text(project['script'], 48000, prose=True)
     engines = document['allowed_engines']
     _require(type(engines) is list and bool(engines)
              and all(type(x) is str for x in engines) and len(set(engines)) == len(engines)
@@ -179,9 +173,6 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
         _strings(scene['source_quotes'], 1, 8, 4000)
         _require(all(any(quote in text for text in source_texts) for quote in scene['source_quotes']),
                  'joint_plan_source_quote_not_found')
-    if context['preserve_script']:
-        _require(''.join(row['narration'] for row in scenes) == context['project']['script'],
-                 'joint_plan_script_not_preserved')
     validate_planning_method_decision(context['method_delivery'], result['method_decision'], seen)
     if context.get('skill_catalog') is not None:
         validate_planning_skill_decisions(result, context['skill_catalog'], seen,

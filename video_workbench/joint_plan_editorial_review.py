@@ -26,8 +26,7 @@ class JointPlanEditorialReview:
             for scene in draft['scenes']]
         rules = op['document']
         brief = dict(**rules['brief'], title=rules['project']['title'],
-                     instruction=op.get('user_instruction', rules['instruction']),
-                     preserve_script=rules['preserve_script'])
+                     instruction=op.get('user_instruction', rules['instruction']))
         draft = dict(sha256=version['editorial_review']['draft_sha256'], summary=draft['summary'],
                      understanding_goal=draft['understanding_goal'], continuity=draft['continuity'],
                      visual_style=draft['visual_style'], shots=shots)

@@ -24,7 +24,7 @@
       <nav id="project-list" aria-label="项目列表" data-testid="project-list"><p class="sidebar-empty">正在读取项目…</p></nav>
       <p id="project-trash-note" class="field-note" hidden>删除的项目可恢复，原有素材与制作记录保留。</p><button id="reload-project-trash" class="text-button" type="button" hidden>刷新回收站</button>
       <p id="project-delete-status" class="field-note" role="status" hidden></p><button id="reload-project-management" class="text-button" type="button" hidden>重新读取项目状态</button>
-      <p class="sidebar-note">从一份文稿开始，<br>让讲解随画面展开。</p>
+      <p class="sidebar-note">从一个想讲清的问题开始。</p>
     </aside>
 
     <main id="main-content">
@@ -33,29 +33,29 @@
 
       <section class="welcome" id="welcome" data-testid="welcome">
         <div class="eyebrow">让画面跟着讲解展开</div>
-        <h1>一份文稿，<br><span>做一段看得懂的视频。</span></h1>
+        <h1>把想讲清的问题，<br><span>做成看得懂的视频。</span></h1>
         <p>先梳理讲解，再制作动态图解与配音。<br>用视频草稿检查表达，确认后导出成片。</p>
         <button class="button primary" id="welcome-create" type="button">创建第一个项目 <span aria-hidden="true">↗</span></button>
-        <div class="welcome-steps"><div><b>01</b><span>准备文稿</span><small>明确想讲什么</small></div><div><b>02</b><span>图解与配音</span><small>让重点逐步展开</small></div><div><b>03</b><span>预览与交付</span><small>先审阅草稿，再导出</small></div></div>
+        <div class="welcome-steps"><div><b>01</b><span>填写主题和参考资料</span><small>明确想讲什么</small></div><div><b>02</b><span>图解与配音</span><small>让重点逐步展开</small></div><div><b>03</b><span>预览与交付</span><small>先审阅草稿，再导出</small></div></div>
       </section>
 
       <section class="workspace" id="workspace" hidden data-testid="workspace">
         <div class="workspace-heading"><div><div class="eyebrow">制作中的项目</div><h1 id="project-title"></h1><p id="project-meta"></p><div id="project-duration-summary" class="field-note" aria-live="polite"></div></div><div class="project-management-actions"><button class="button secondary" type="button" id="delete-project">删除项目</button><p class="field-note" id="delete-project-note" hidden></p></div></div>
         <section class="production-mode-panel" id="production-mode-panel" aria-label="项目制作方式"><div><strong id="production-mode-label">动态视频制作</strong><p id="production-mode-note"></p></div><button class="button secondary" id="convert-project-motion" type="button" hidden>转为动态制作</button></section>
-        <details class="brief-panel"><summary><span>文稿与视觉方向</span><small>查看项目原稿</small><span aria-hidden="true">⌄</span></summary><div class="brief-content"><div><h3>原始文稿</h3><p class="preserve-whitespace" id="project-script"></p></div><div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div></div></details>
+        <details class="brief-panel"><summary><span>主题、参考资料与视觉方向</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary><div class="brief-content"><div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div><div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div></div></details>
         <details class="explanation-panel joint-plan-panel" id="joint-plan-panel" hidden open>
-          <summary><span>整片制作方案</span><small>总文稿 → 旁白、画面与衔接 → 一次整体确认</small><span aria-hidden="true">⌄</span></summary>
+          <summary><span>整片制作方案</span><small>先策划剧本、旁白与画面，再审阅整份方案</small><span aria-hidden="true">⌄</span></summary>
           <div class="explanation-content">
-            <p class="field-note">从总文稿规划完整视频。无需提前拆镜头，由 Agent 安排表达段落、旁白与画面。先看完整方案，再一次确认；方案采用后，可继续制作画面与配音。</p>
+            <p class="field-note">补充观众、理解目标和必须遵守的要求。Agent 根据主题和参考资料原创剧本与旁白，并安排画面和衔接。</p>
             <form id="joint-plan-form">
-              <div class="explanation-brief-grid"><label>讲给谁听 <span class="optional">选填</span><input id="joint-plan-audience" maxlength="300" placeholder="例如：第一次接触这个概念的观众"></label><label>讲述方式<select id="joint-plan-tone"><option value="conversational">自然口语 · 便于理解</option><option value="precise">严谨说明 · 清楚准确</option><option value="storytelling">循序讲述 · 用过程解释</option></select></label></div>
-              <label>希望观众理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如：理解这个过程为什么有效，以及关键步骤之间的关系。"></textarea></label>
-              <label>制作要求 <span class="optional">选填</span><textarea id="joint-plan-instruction" rows="3" maxlength="2000" placeholder="例如：用一个贯穿的例子，不堆砌术语，让画面跟随讲解逐步展开。"></textarea></label>
+              <div class="explanation-brief-grid"><label>讲给谁听 <span class="optional">选填</span><input id="joint-plan-audience" maxlength="300" placeholder="例如，听过 GPU，但不了解它与 CPU 如何分工的观众"></label><label>讲述方式<select id="joint-plan-tone"><option value="conversational">自然口语 · 便于理解</option><option value="precise">严谨说明 · 清楚准确</option><option value="storytelling">循序讲述 · 用过程解释</option></select></label></div>
+              <label>希望观众看完能理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如，能解释为什么同一项工作会先由 CPU 调度，再交给 GPU 并行处理。"></textarea></label>
+              <label>必须遵守的制作要求 <span class="optional">选填</span><textarea id="joint-plan-instruction" rows="3" maxlength="2000" aria-describedby="joint-plan-instruction-note" placeholder="例如，统一使用资料中的产品名称。片长控制在 60 秒以内。"></textarea></label>
+              <p class="field-note" id="joint-plan-instruction-note">仅填写必须保留的事实、单位、术语或交付限制。参考原文可放进项目资料。旁白措辞、镜头数量和主引擎默认由策划决定。</p>
               <div class="joint-plan-rendering-options" id="joint-plan-rendering-options" hidden>
                 <label>主引擎限制 <span class="optional">选填</span><select id="joint-plan-rendering-engine"></select></label>
                 <p class="field-note" id="joint-plan-rendering-note"></p>
               </div>
-              <label class="checkbox-label joint-plan-preserve"><input id="joint-plan-preserve-script" type="checkbox">保留原稿措辞，只安排段落与画面</label><p class="field-note">未勾选时，可在保留事实和原意的基础上，把原稿整理成更适合讲述的旁白。原始总文稿始终保留。</p>
               <details id="joint-plan-library-options"><summary>高级：动效 WikiSkill</summary><label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载动效 WikiSkill</label><label>本次统筹使用<select id="joint-plan-library-release"><option value="">当前正式版（默认）</option></select></label><p class="field-note" id="joint-plan-library-note">从统筹到画面制作、打磨固定本次选择。关闭知识仍提供平台工具和 HyperFrames 运行规范。</p></details>
               <div class="explanation-actions"><p class="field-note" id="joint-plan-form-note"></p><button class="text-button" id="reload-joint-plan" type="button">重新读取方案</button><button class="button primary" id="generate-joint-plan" type="submit" disabled>生成整片方案</button></div>
             </form>
@@ -283,12 +283,12 @@
     </main>
   </div>
 
-  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">从文稿开始</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>文稿<textarea id="new-script" name="script" rows="8" required maxlength="50000" placeholder="粘贴你已经准备好的讲解文稿。" data-testid="new-script"></textarea></label><label>视觉与讲解方向 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的视觉与讲解方向。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
+  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">填写主题和参考资料</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>想讲清的主题与参考资料<textarea id="new-script" name="script" rows="6" required maxlength="50000" aria-describedby="new-script-note" placeholder="先写想讲清的问题，例如 CPU 和 GPU 为什么擅长不同工作。也可附上参考链接、事实、数据或摘录。" data-testid="new-script"></textarea></label><p class="field-note" id="new-script-note">一句话写清主题即可。参考正文用于核对事实，Agent 会据此起草剧本和旁白。</p><label>视觉与讲解方向 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的视觉与讲解方向。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
 把关键词、关系图和准确标识融入画面，不要把整段旁白放到画面上。
 旁白使用口语短句，先解释再引入术语，必要时用贴切类比；技术路径和代码标识不逐字念。
-保持原文事实和术语含义，密集内容拆成多个镜头，不凭空补充结论。
+准确表达参考资料中的事实和术语含义，密集内容分段讲解。
 使用清晰布局和大字号，让图形、对象与关系随讲解逐步展开。
-每个变化都服务于理解，不堆叠装饰动画，不把整段旁白逐字展示。</textarea></label><p class="message error-message" id="create-error" role="alert" hidden></p><p class="dialog-hint">新项目使用动态视频制作。先保存文稿，再安排镜头、制作图解与配音；不会自动提交生成任务。</p><div class="dialog-actions"><button class="button secondary" id="cancel-create-project" type="button">取消</button><button class="button primary" id="submit-create-project" type="submit" data-testid="submit-create-project">创建项目 <span aria-hidden="true">→</span></button></div></form></dialog>
+每个变化都服务于理解，不堆叠装饰动画，不把整段旁白逐字展示。</textarea></label><p class="message error-message" id="create-error" role="alert" hidden></p><p class="dialog-hint">创建后可在整片制作方案中填写观众和理解目标，再发起策划。</p><div class="dialog-actions"><button class="button secondary" id="cancel-create-project" type="button">取消</button><button class="button primary" id="submit-create-project" type="submit" data-testid="submit-create-project">创建项目 <span aria-hidden="true">→</span></button></div></form></dialog>
   <dialog id="project-player-dialog" class="project-player-dialog" aria-labelledby="project-player-heading"><div class="dialog-heading"><div><span class="eyebrow">项目预览</span><h2 id="project-player-heading">音画与字幕</h2></div><button class="icon-button" id="close-project-player" type="button" aria-label="关闭项目预览">×</button></div><div class="project-player-stage"><iframe id="project-player-frame" title="项目画面预览" sandbox="" referrerpolicy="no-referrer"></iframe><p id="project-player-caption" hidden></p></div><audio id="project-player-audio" preload="auto" hidden></audio><p class="field-note" id="project-player-scene"></p><div class="project-player-controls"><button class="button primary" id="project-player-toggle" type="button">播放</button><label class="sr-only" for="project-player-seek">播放进度</label><input id="project-player-seek" type="range" min="0" max="1" step="0.05" value="0"><span id="project-player-clock">0:00 / 0:00</span></div><p class="field-note" id="project-player-note">预览使用打开时的采用版本。调整项目后，重新打开预览查看最新内容。</p></dialog>
 <dialog id="motion-render-dialog" class="motion-render-player" aria-labelledby="motion-render-heading"><div class="dialog-heading"><h2 id="motion-render-heading">视频草稿</h2><button class="icon-button" id="close-motion-render" type="button" aria-label="关闭视频播放">×</button></div><video id="motion-render-video" class="motion-draft-video" controls preload="metadata"></video><p class="field-note" id="motion-render-note"></p></dialog>
   <dialog id="delete-project-dialog" aria-labelledby="delete-project-heading"><div class="dialog-heading"><h2 id="delete-project-heading">删除这个项目？</h2><button id="close-delete-project" class="icon-button" type="button" aria-label="关闭删除项目">×</button></div><p class="project-delete-name" id="delete-project-name"></p><p>项目将移到回收站，从项目列表隐藏。画面、录音和制作记录会保留，可随时恢复。</p><div class="dialog-actions"><button id="cancel-delete-project" class="button secondary" type="button">取消</button><button id="confirm-delete-project" class="button project-delete-button" type="button">移到回收站</button></div></dialog>

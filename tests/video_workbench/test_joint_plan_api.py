@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import ServiceError, digest
 from video_workbench.app import create_app
+from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.explanation_store import visual_generation_description
 from video_workbench.animation_method_production import MethodProductionAdapter
 
@@ -109,6 +110,71 @@ def env(tmp_path):
 def start(client, project, key='joint-plan-intent-1', **fields):
     return client.post(f'/api/projects/{project["id"]}/joint-plan',
         json=dict(expected_revision=project['revision'], **fields), headers={'Idempotency-Key': key})
+
+
+@pytest.mark.parametrize('prefix', ('/api', '/api/v1'))
+@pytest.mark.parametrize('value', (True, False))
+def test_joint_plan_request_rejects_removed_field(env, prefix, value):
+    client, _, gateway, project = env
+    result = client.post(f'{prefix}/projects/{project["id"]}/joint-plan',
+        json=dict(expected_revision=project['revision'], preserve_script=value),
+        headers={'Idempotency-Key': 'removed-field'})
+    assert result.status_code == 422
+    assert result.json()['detail']['code'] == 'invalid_request'
+    assert gateway.uploads == gateway.submits == 0
+
+
+def store_retired_script_mode(app, operation_id):
+    store = app.state.joint_plan_store
+    with app.state.store.transaction() as db:
+        operation = store._op(db, operation_id)
+        operation['document']['preserve_script'] = True
+        operation['input_sha256'] = digest(operation['document'])
+        store._write_op(db, operation)
+    return operation
+
+
+def test_queued_joint_plan_migrates_to_topic_input(env):
+    client, app, gateway, project = env
+    operation_id = start(client, project).json()['id']
+    previous = store_retired_script_mode(app, operation_id)
+    migrated = JointPlanStore(app.state.store).operation(operation_id)
+    assert 'preserve_script' not in migrated['document']
+    assert migrated['input_sha256'] == digest(migrated['document']) != previous['input_sha256']
+    assert migrated['status'] == 'queued'
+    app.state.joint_plan_workflow.tick()
+    assert gateway.submits == 1
+
+
+def test_completed_joint_plan_archives_exact_execution(env):
+    client, app, _, project = env
+    operation_id = start(client, project).json()['id']
+    app.state.joint_plan_workflow.tick()
+    previous = store_retired_script_mode(app, operation_id)
+    assert previous['status'] == 'completed'
+    store = JointPlanStore(app.state.store)
+    migrated = store.operation(operation_id)
+    assert 'preserve_script' not in migrated['document']
+    assert migrated['input_sha256'] == previous['input_sha256']
+    assert migrated['version_id'] == previous['version_id']
+    with app.state.store.transaction() as db:
+        archived = db.execute('SELECT document FROM joint_plan_execution_archive WHERE operation_id=?',
+                              (operation_id,)).fetchone()
+    assert json.loads(archived['document']) == previous
+    assert JointPlanStore(app.state.store).operation(operation_id) == migrated
+    assert 'preserve_script' not in client.get(f'/api/projects/{project["id"]}/joint-plan').json()
+
+
+def test_migration_waits_for_a_submitted_joint_plan(env):
+    client, app, gateway, project = env
+    gateway.lose_response = True
+    operation_id = start(client, project).json()['id']
+    app.state.joint_plan_workflow.tick()
+    submitted = store_retired_script_mode(app, operation_id)
+    assert submitted['submit_attempted'] is True and not submitted['job_id']
+    with pytest.raises(ServiceError, match='joint_plan_legacy_execution_active'):
+        JointPlanStore(app.state.store)
+    assert app.state.joint_plan_store.operation(operation_id) == submitted
 
 
 def adopt(client, app, project, candidate):
@@ -235,13 +301,13 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(
         return []
 
     monkeypatch.setattr(app.state.store, 'add_narrative_references', record_matching)
-    response = start(client, project, instruction=instruction, preserve_script=True)
+    response = start(client, project, instruction=instruction)
     assert response.status_code == 202
     operation_id = response.json()['id']
     store = app.state.joint_plan_store
     op = store.operation(operation_id)
     assert matched == [instruction]
-    assert op['document']['preserve_script'] is True
+    assert 'preserve_script' not in op['document']
     frozen = op['document']['instruction']
     assert frozen.startswith(instruction) and len(frozen) <= 2000
     assert ('关键条件不符时跳过' in frozen) is scope_fits
@@ -254,7 +320,7 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(
     assert op['input_sha256'] == digest(op['document'])
     endpoint = f'/api/projects/{project["id"]}/joint-plan'
     assert client.get(endpoint).json()['instruction'] == instruction
-    replay = start(client, project, instruction=instruction, preserve_script=True)
+    replay = start(client, project, instruction=instruction)
     assert replay.status_code == 202 and replay.json()['id'] == operation_id
     assert store.operation(operation_id)['document']['instruction'] == frozen
     assert matched == [instruction]
@@ -263,12 +329,12 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(
 def test_empty_project_can_plan_before_any_storyboard_then_explicitly_adopt(env):
     client, app, gateway, project = env
     assert client.get('/api/session').json()['joint_plan_configured'] is True
-    response = start(client, project, preserve_script=True)
+    response = start(client, project)
     assert response.status_code == 202
     app.state.joint_plan_workflow.tick()
     state = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
     assert state['operation']['status'] == 'completed'
-    assert state['preserve_script'] is True
+    assert 'preserve_script' not in state
     candidate = state['versions'][0]
     assert candidate['adoptable'] and not candidate['stale']
     assert app.state.store.project('local-developer', project['id'])['scenes'] == []
@@ -289,7 +355,7 @@ def test_empty_project_can_plan_before_any_storyboard_then_explicitly_adopt(env)
 def test_adoption_freezes_edited_objective_as_new_version_without_mixing_adjacent_shots(env):
     client, app, gateway, project = env
     path = f'/api/v1/projects/{project["id"]}/joint-plan'
-    assert start(client, project, preserve_script=True).status_code == 202
+    assert start(client, project).status_code == 202
     app.state.joint_plan_workflow.tick()
     original = client.get(path).json()['versions'][0]
     first, second = original['result']['scenes']
@@ -334,7 +400,7 @@ def test_old_planner_result_without_objectives_can_still_validate():
     from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result
     doc = dict(schema_version='video-joint-plan-input.v1',
         project=dict(title='队列', script='先进入队列。', style='', voice='voice'),
-        scenes=[], brief=dict(audience='', goal='', tone='precise'), instruction='', preserve_script=True,
+        scenes=[], brief=dict(audience='', goal='', tone='precise'), instruction='',
         method_delivery=None, allowed_engines=['html-svg'])
     result = proposal(doc, digest(doc))
     assert 'communication_objective' not in validate_joint_plan_result(result, digest(doc), doc)['scenes'][0]

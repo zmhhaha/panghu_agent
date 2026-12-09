@@ -11,6 +11,7 @@ from agent_service.spatial_rendering_contract import FEATURES
 
 def test_real_planner_prompt_supplies_complete_usable_spatial_option_vocabulary():
     prompt=VideoJointPlanMixedProfile().build_prompt({'input_sha256':'a'*64})
+    assert 'preserve_script' not in prompt
     begin='\nAPP-FROZEN-MIXED-RENDERING-GUIDANCE\n'
     end='\nEND-APP-FROZEN-MIXED-RENDERING-GUIDANCE\n'
     assert prompt.count(begin)==prompt.count(end)==1

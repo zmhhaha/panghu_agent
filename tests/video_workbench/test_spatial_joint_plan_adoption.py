@@ -39,7 +39,7 @@ def test_each_scene_choices_are_frozen_and_survive_adoption(env):
         result['scenes'][1]['spatial_review'] = None
         return result
     gateway.collect=collect
-    assert start(client,project,preserve_script=True).status_code==202
+    assert start(client,project).status_code==202
     app.state.joint_plan_workflow.tick()
     state=app.state.joint_plan_store.project('local-developer',project['id'])
     candidate=state['versions'][0]
@@ -66,7 +66,7 @@ def test_each_scene_choices_are_frozen_and_survive_adoption(env):
 
 def test_new_plan_requires_scene_choices_while_frozen_historical_contract_remains_valid(env):
     client,app,gateway,project=env
-    assert start(client,project,preserve_script=True).status_code==202
+    assert start(client,project).status_code==202
     op=app.state.joint_plan_store.project('local-developer',project['id'])['operation']
     with app.state.store.transaction() as db:
         saved=app.state.joint_plan_store._op(db,op['id'])
@@ -157,7 +157,7 @@ def test_incompatible_scene_choice_blocks_adoption_and_allows_regeneration(env):
 
     gateway.collect = collect
     route = f"/api/projects/{project['id']}/joint-plan"
-    assert start(client, project, preserve_script=True).status_code == 202
+    assert start(client, project).status_code == 202
     app.state.joint_plan_workflow.tick()
     state = client.get(route).json()
     assert state['rendering_capabilities']['available_engines'] == ['canvas', 'html-svg']

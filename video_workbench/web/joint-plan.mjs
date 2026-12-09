@@ -29,8 +29,8 @@ const ERRORS = {
   joint_plan_profile_unavailable: '方案服务暂未准备就绪，请稍后重试。',
   joint_plan_deadline_expired: '本次规划时间已到，请重新读取状态。',
   joint_plan_result_after_deadline: '方案返回时已超过本次处理时限，没有保存为候选。',
-  joint_plan_stale: '项目内容已变化，请重新生成匹配当前文稿的方案。',
-  joint_plan_plan_stale: '项目内容已变化，请重新生成匹配当前文稿的方案。',
+  joint_plan_stale: '项目内容已变化，请重新生成匹配当前输入的方案。',
+  joint_plan_plan_stale: '项目内容已变化，请重新生成匹配当前输入的方案。',
   joint_plan_version_stale: '项目内容已变化，这份历史方案仅供查看。',
   joint_plan_head_conflict: '已采用方案发生变化，请重新读取后再确认。',
   joint_plan_operation_in_progress: '项目已有方案任务，请等待结束或申请取消。',
@@ -43,13 +43,13 @@ const ERRORS = {
   spatial_rendering_engine_unavailable: '所选渲染引擎当前不可用，请重新读取方案并选择可用引擎。',
   spatial_rendering_required_features_unavailable: '当前渲染引擎缺少方案要求的能力，请按可用引擎重新规划。',
   spatial_rendering_route_unavailable: '当前暂无可用渲染路径，请重新读取渲染能力。',
-  joint_plan_input_too_large: '文稿或项目内容过长，请精简后再规划。',
+  joint_plan_input_too_large: '主题或参考资料过长，请精简后再规划。',
   joint_plan_narration_requires_split: '方案中的个别段落过长，请补充拆分要求后重新规划。',
   joint_plan_visual_requires_split: '方案中的个别画面过于复杂，请补充拆分或简化要求后重新规划。',
-  joint_plan_script_not_preserved: '这份方案未能完整保留原稿措辞，没有保存为候选；请检查原稿和保留原稿选项。',
+  joint_plan_script_not_preserved: '该历史任务的结果与提交时的原稿不一致，请核对历史任务记录。',
   agent_failed: '本次方案生成未完成，请检查要求后重新提交。',
   agent_timed_out: '本次方案生成超时，没有保存候选。',
-  agent_needs_input: '请检查文稿和制作要求，补充缺少的信息。',
+  agent_needs_input: '请检查主题、参考资料和制作要求，补充缺少的信息。',
   reconciliation_failed: '任务状态暂时无法更新，正在继续查询。',
 };
 
@@ -59,17 +59,17 @@ export function jointPlanErrorLabel(code) {
 }
 
 export function jointPlanDraft() {
-  return { audience: '', goal: '', tone: 'conversational', instruction: '', preserve_script: false,
+  return { audience: '', goal: '', tone: 'conversational', instruction: '',
     use_wikiskill: true, library_release_id: '', rendering_engine: '', dirty: false };
 }
 
 export function createJointPlanRequest(project, draft) {
   if (!project?.id || !Number.isInteger(project.revision)) throw new Error('请先读取项目。');
-  if (typeof project.script !== 'string' || !project.script.trim()) throw new Error('请先保存一份非空的总文稿。');
+  if (typeof project.script !== 'string' || !project.script.trim()) throw new Error('请先保存想讲清的主题。');
   for (const [field, maximum] of [['audience', 300], ['goal', 1200], ['instruction', 2000]]) {
     if (typeof draft?.[field] !== 'string' || draft[field].length > maximum) throw new Error('请检查制作要求的内容和长度。');
   }
-  if (!TONES.has(draft.tone) || typeof draft.preserve_script !== 'boolean') throw new Error('请选择有效的讲述方式与原稿选项。');
+  if (!TONES.has(draft.tone)) throw new Error('请选择有效的讲述方式。');
   if (draft.library_release_id != null && (typeof draft.library_release_id !== 'string' || draft.library_release_id.length > 200)) throw new Error('请选择有效的技能版本。');
   if (draft.use_wikiskill !== undefined && typeof draft.use_wikiskill !== 'boolean') throw new Error('请明确是否加载动效 WikiSkill。');
   if (draft.use_wikiskill === false && draft.library_release_id) throw new Error('关闭动效 WikiSkill 时不能同时指定技能版本。');
@@ -77,7 +77,7 @@ export function createJointPlanRequest(project, draft) {
   return Object.freeze({ path: `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan`,
     body: Object.freeze({ expected_revision: project.revision,
       brief: Object.freeze({ audience: draft.audience.trim(), goal: draft.goal.trim(), tone: draft.tone }),
-      instruction: draft.instruction.trim(), preserve_script: draft.preserve_script, use_wikiskill: draft.use_wikiskill !== false,
+      instruction: draft.instruction.trim(), use_wikiskill: draft.use_wikiskill !== false,
       ...(draft.library_release_id ? { library_release_id: draft.library_release_id } : {}),
       ...(draft.rendering_engine ? { rendering_engine: draft.rendering_engine } : {}) }) });
 }
@@ -87,7 +87,7 @@ export function createJointPlanAdoption(project, data, version, { unsaved = fals
   if (!project?.id || !Number.isInteger(project.revision) || !version?.id
       || !data?.versions?.some(row => row.id === version.id) || version.stale
       || version.adoptable !== true || version.rendering_admission?.compatible===false || version.id === data.head_version_id) {
-    throw new Error('这份方案当前不能采用，请重新读取或生成匹配当前文稿的方案。');
+    throw new Error('这份方案当前不能采用，请重新读取或生成匹配当前输入的方案。');
   }
   const updates = Object.entries(communicationObjectives ?? {}).map(([segmentId, draft]) => {
     const scene = version.result?.scenes?.find(row => row.segment_id === segmentId);
@@ -294,7 +294,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     const warnings = text('div', undefined, 'explanation-warnings');
     addList(warnings, '内容核对', result.warnings, false, '请核对事实、数字和术语。');
-    warnings.append(text('p', '来源摘录用于追溯总文稿，请检查改写后的事实和条件。', 'field-note'));
+    warnings.append(text('p', '来源摘录用于核对策划中的事实和条件。', 'field-note'));
     target.append(warnings);
     for (const [index, scene] of (result.scenes ?? []).entries()) {
       const details = text('details', undefined, 'explanation-scene');
@@ -362,8 +362,6 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (input.value !== draft[field]) input.value = draft[field];
       input.disabled = !context.configured;
     }
-    $('joint-plan-preserve-script').checked = draft.preserve_script;
-    $('joint-plan-preserve-script').disabled = !context.configured;
     const releaseSelect = $('joint-plan-library-release');
     $('joint-plan-use-wikiskill').checked = draft.use_wikiskill !== false;
     $('joint-plan-use-wikiskill').disabled = !context.configured || unresolved || submitting;
@@ -395,9 +393,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('joint-plan-form-note').textContent = !context.configured ? '暂未开放新方案，已有方案仍可查看。'
       : context.unsaved ? '请先保存或重新载入未保存的项目修改。你的草稿会保留。'
       : context.projectBusy ? '项目中还有正在处理的任务，请等待结束后再规划或采用。'
-      : !project.script?.trim() ? '请先保存一份总文稿。无需提前拆分镜头。'
+      : !project.script?.trim() ? '请先保存想讲清的主题。'
       : draft.dirty ? '制作要求已修改，切换项目或读取进度会保留这些输入。'
-      : '从总文稿统筹旁白、画面与衔接，由 Agent 决定段落数量；先审阅，再整体确认。';
+      : '请先审阅整片方案，再整体确认。';
     const banner = $('joint-plan-status'); banner.hidden = !operation;
     banner.classList.toggle('active', active);
     banner.classList.toggle('failed', ['failed', 'rejected', 'timed_out', 'needs_input'].includes(operation?.status));
@@ -477,7 +475,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : selected?.editorial_review && selected.editorial_review.status !== 'approved'
         ? '草案通过评审后才可采用。'
       : !eligible ? '这份方案当前不能采用，请重新读取状态。'
-      : `一次确认整份方案，将${project.scenes?.length ? '替换现有镜头结构并保存旧镜头备份' : '创建全部表达段落'}。总文稿和项目统一音色保留；采用后再继续制作画面与配音。`;
+      : `一次确认整份方案，将${project.scenes?.length ? '替换现有镜头结构并保存旧镜头备份' : '创建全部表达段落'}。采用后可使用项目统一音色制作画面与配音。`;
     $('confirm-joint-plan-adoption').disabled = !eligible || blocked || unresolved || submitting;
     $('adopt-joint-plan').disabled = !eligible || blocked || unresolved || submitting || !$('confirm-joint-plan-adoption').checked;
     $('joint-plan-new-candidate').hidden = !selected || versions.at(-1)?.id === selected.id;
@@ -504,7 +502,6 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
           }
           if (TONES.has(result.brief?.tone)) draft.tone = result.brief.tone;
           if (typeof result.instruction === 'string' && result.instruction.length <= 2000) draft.instruction = result.instruction;
-          if (typeof result.preserve_script === 'boolean') draft.preserve_script = result.preserve_script;
         }
         restored.add(projectId);
       }
@@ -559,7 +556,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       cache.set(project.id, { ...(dataFor(project.id) ?? { versions: [], head_version_id: null }), operation });
       const draft = draftFor(project.id), body = intent.body;
       if (draft.audience.trim() === body.brief.audience && draft.goal.trim() === body.brief.goal
-          && draft.tone === body.brief.tone && draft.instruction.trim() === body.instruction && draft.preserve_script === body.preserve_script
+          && draft.tone === body.brief.tone && draft.instruction.trim() === body.instruction
           && (draft.use_wikiskill !== false) === body.use_wikiskill
           && draft.rendering_engine === (body.rendering_engine ?? '')
           && draft.library_release_id === (body.library_release_id ?? '')) draft.dirty = false;
@@ -608,10 +605,6 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       Object.assign(draftFor(id), { [field]: event.target.value, dirty: true }); render();
     });
   }
-  $('joint-plan-preserve-script').addEventListener('change', event => {
-    const id = current().project?.id; if (!id) return;
-    Object.assign(draftFor(id), { preserve_script: event.target.checked, dirty: true }); render();
-  });
   $('joint-plan-rendering-engine').addEventListener('change',event=>{
     const id=current().project?.id;if (!id) return;
     Object.assign(draftFor(id),{rendering_engine:event.target.value,dirty:true});render();

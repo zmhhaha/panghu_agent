@@ -1,4 +1,4 @@
-"""A planner may repartition material, but cannot change custody or verbatim text."""
+"""A planner uses source material to write narration with verifiable custody."""
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ def document():
     return dict(schema_version='video-joint-plan-input.v1',
         project=dict(title='先解释现象', script='先看水滴。再解释扩散。', style='', voice='zm_yunjian'),
         scenes=[], brief=dict(audience='', goal='理解扩散', tone='conversational'),
-        instruction='', preserve_script=False, method_delivery=None, allowed_engines=['html-svg', 'canvas'])
+        instruction='', method_delivery=None, allowed_engines=['html-svg', 'canvas'])
 
 
 def result(context):
@@ -39,18 +39,12 @@ def test_zero_scene_input_supports_free_expression_and_autonomous_segmentation()
     assert set(profile.verified_bundle()) == profile.BUNDLE_FILES
 
 
-def test_verbatim_checks_exact_concatenation_including_whitespace():
-    context = document(); context['preserve_script'] = True
-    context['project']['script'] = '先看水滴。\n再解释扩散。'
+def test_planner_can_write_new_narration_from_reference_material():
+    context = document()
     output = result(context)
-    second = deepcopy(output['scenes'][0]); second['segment_id'] = 's2'
-    output['scenes'][0]['narration'] = '先看水滴。\n'
-    second['narration'] = '再解释扩散。'
-    output['scenes'].append(second)
-    assert len(profile.validate_joint_plan_result(output, digest(context), context)['scenes']) == 2
-    output['scenes'][0]['narration'] = '先看水滴。'
-    with pytest.raises(ServiceError, match='script_not_preserved'):
-        profile.validate_joint_plan_result(output, digest(context), context)
+    output['scenes'][0]['narration'] = '你见过水滴落下时向外扩开的波纹吗？'
+    checked = profile.validate_joint_plan_result(output, digest(context), context)
+    assert checked['scenes'][0]['narration'] == '你见过水滴落下时向外扩开的波纹吗？'
 
 
 @pytest.mark.parametrize('change', ['unknown-source', 'duplicate-id', 'quote', 'invented-url', 'title-url', 'spoken-url', 'speech-expand', 'binding'])
@@ -83,12 +77,11 @@ def test_bad_enum_types_are_contract_errors_not_server_errors(value):
     with pytest.raises(ServiceError): profile.validate_joint_plan_input(context)
 
 
-@pytest.mark.parametrize('script', ['字' * 48001, '标签<svg>。', '代码```内容'],
-                         ids=['too-long', 'markup', 'code-fence'])
-def test_impossible_verbatim_input_is_rejected_before_model_admission(script):
-    context = document(); context.update(preserve_script=True)
-    context['project']['script'] = script
-    with pytest.raises(ServiceError): profile.validate_joint_plan_input(context)
+@pytest.mark.parametrize('value', [True, False])
+def test_removed_preserve_script_field_is_rejected(value):
+    context = document()
+    with pytest.raises(ServiceError):
+        profile.validate_joint_plan_input(dict(context, preserve_script=value))
 
 
 def test_stopped_artifact_custody_and_canonical_input(tmp_path):

@@ -99,6 +99,7 @@ MESSAGES = {
     'production_run_sequence_registration_interrupted': '制作记录保存中断，正在按原记录恢复，请稍后重试。',
     'production_sequence_not_found': '制作关联记录暂不可用，请联系维护者检查。',
     'joint_plan_disabled': '整片联合方案尚未启用。',
+    'joint_plan_topic_replan_required': '这份旧方案的资源任务已结束。请按内容方向和参考资料重新生成整片方案。',
     'joint_plan_profile_unavailable': '通用 Agent 尚未启用整片联合规划能力。',
     'joint_plan_editorial_unavailable': '剧本和分镜评审服务暂未就绪。',
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
@@ -343,7 +344,6 @@ class JointPlanAdoption(ExplanationAdoption):
 
 
 class JointPlanRequest(ExplanationRequest):
-    preserve_script: bool = Field(default=False, strict=True)
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None

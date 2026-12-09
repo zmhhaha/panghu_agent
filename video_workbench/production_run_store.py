@@ -1402,7 +1402,9 @@ class ProductionRunStore:
             ids.add(stage['job_id'])
         recovery=operation.get('resource_recovery')
         if recovery:
-            old_row=db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? AND id=?',
+            old_row=db.execute('SELECT COALESCE(archive.document, operation.document) FROM joint_plan_operations operation '
+                'LEFT JOIN joint_plan_execution_archive archive ON archive.operation_id=operation.id '
+                'WHERE operation.owner=? AND operation.project_id=? AND operation.id=?',
                 (owner,parent['project_id'],recovery['source_operation_id'])).fetchone()
             require(old_row is not None,'scene_review_continuation_resource_lineage_missing',409)
             old=json.loads(old_row[0]);old_stage=old.get('resource_planning') or {}

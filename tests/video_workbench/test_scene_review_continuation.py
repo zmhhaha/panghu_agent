@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import ServiceError, digest
 from video_workbench.app import create_app
+from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.scene_review_continuation import MODEL_LIMITS, MODEL_LIMIT_CAPABILITY
 from test_scene_space_production import scene_env, gated_scene_env, legacy_env, finish, WorldReview, OWNER
@@ -55,7 +56,8 @@ class BoundedReview(WorldReview):
 def seed_lineage(env,parent):
     planner,failed_resource,resource=(str(uuid4()) for _ in range(3))
     original=dict(id=str(uuid4()),owner=OWNER,project_id=parent['project_id'],version_id='failed-plan',
-        status='failed',job_id=planner,resource_planning=dict(status='failed',job_id=failed_resource,stop_proven=True))
+        status='failed',job_id=planner,document=dict(preserve_script=True),
+        resource_planning=dict(status='failed',job_id=failed_resource,stop_proven=True))
     operation=dict(id=str(uuid4()),owner=OWNER,project_id=parent['project_id'],version_id=parent['joint_plan_version_id'],
         status='completed',job_id=planner,resource_planning=dict(status='completed',job_id=resource,stop_proven=True),
         resource_recovery=dict(source_operation_id=original['id'],source_operation_sha256=digest(original),
@@ -67,6 +69,7 @@ def seed_lineage(env,parent):
                 (item['id'],OWNER,parent['project_id'],item['id'],digest(item),json.dumps(item)))
         db.execute('INSERT INTO joint_plan_versions VALUES (?,?,?,?,?)',
             (version['id'],OWNER,parent['project_id'],operation['id'],json.dumps(version)))
+    JointPlanStore(env.store)
     return planner,failed_resource,resource
 
 

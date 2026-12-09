@@ -24,7 +24,7 @@ def document():
         script='先把请求交给队列，再由执行节点处理。', style='清晰图解', voice='zm_yunjian'),
         brief=dict(audience='', goal='', tone='conversational'), scenes=[dict(scene_id='scene-a',
             title='请求如何完成', narration='先把请求交给队列。', visual_description='请求进入队列',
-            duration_seconds=8, format='svg', speech=dict(speed=1.0, pronunciation={}))], instruction='', preserve_script=False, method_delivery=None, allowed_engines=['html-svg'])
+            duration_seconds=8, format='svg', speech=dict(speed=1.0, pronunciation={}))], instruction='', method_delivery=None, allowed_engines=['html-svg'])
 
 
 class Peer:
