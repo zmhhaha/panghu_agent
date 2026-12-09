@@ -363,6 +363,40 @@ test('completed status is not duplicated, schedule and encoded duration stay dis
   assert.equal(posts(h).length,0);
 });
 
+test('history keeps archived recordings and completed drafts playable during a new production cycle', async () => {
+  const h = harness();
+  h.state.context.project.workflow_mode = 'manual';
+  h.state.context.workflowView = 'history';
+  h.state.context.renders = [{ id: 'old-render', status: 'completed' }];
+  h.state.data = { runs: [readyRun({
+    id: 'old', joint_plan_version_id: 'old-plan', status: 'stale', current: false, draft_render_id: 'old-render',
+  })] };
+  await h.load();
+  assert.equal(h.panel.hasHistory('p1'), true);
+  assert.equal(h.panel.hasHistory('other'), false);
+  assert.equal(h.$('production-run-history').hidden, false);
+  assert.equal(h.$('production-run-select').value, 'old');
+  assert.equal(h.$('production-run-video').src, '/api/v1/renders/old-render/video');
+  assert.equal(h.$('download-production-run').href, '/api/v1/renders/old-render/video');
+  const recording = h.$('production-run-items').children[0].children.find(node => node.tagName === 'audio');
+  assert.equal(recording.src, '/api/v1/audio-versions/exact-audio/audio');
+  assert.equal(recording.controls, true);
+  await recording.emit('play');
+  assert.equal(h.state.plays, 1);
+  h.panel.render();
+  assert.equal(h.$('production-run-items').children[0].children.includes(recording), true);
+
+  h.state.data.runs.push(run({ id: 'latest', current: true, created_at: 2 }));
+  await h.load();
+  h.$('production-run-select').value = 'latest';
+  await h.$('production-run-select').emit('change');
+  assert.equal(h.$('cancel-production-run').hidden, true);
+  await h.panel.start();
+  await h.panel.cancel();
+  assert.equal(posts(h).length, 0);
+  assert.equal(h.panel.workflowRun(h.state.context.project).id, 'latest');
+});
+
 test('revision changes, failed reads and late project reads cannot keep a current-candidate projection',async()=>{
   const h=harness();h.state.data={runs:[readyRun()]};await h.load();
   assert.ok(h.panel.currentRun(h.state.context.project));

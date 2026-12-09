@@ -120,9 +120,11 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey }) {
   const $ = id => document.getElementById(id);
   const lists = new Map(), selected = new Map(), sequences = new Map(), errors = new Map();
+  const historySelections = new Map();
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
   const audioChoices = new Map();
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
+  let historyItemsKey = null, archivedAudio = [];
   const context = () => getContext();
   const gitPreviews = createGitPreviewsPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeGitRequestKey,
@@ -144,6 +146,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const ordered = rows => [...rows].sort((a,b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
   const selectedRun = id => rowsFor(id).find(run => run.id === selected.get(id))
     ?? rowsFor(id).find(productionRunUnresolved) ?? ordered(rowsFor(id)).at(-1) ?? null;
+  const historyRun = id => rowsFor(id).find(run => run.id === historySelections.get(id)) ?? selectedRun(id);
   const hasUnresolvedOperation = (id = context().project?.id) => Boolean(id &&
     (busy.has(id) || unresolvedStarts.has(id) || rowsFor(id).some(productionRunUnresolved)));
   const text = (tag, content, className) => {
@@ -152,7 +155,13 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (className) node.className = className;
     return node;
   };
-  function pause() { $('production-run-video').pause(); }
+  function pauseArchivedAudio(except) {
+    for (const audio of archivedAudio) if (audio !== except) audio.pause();
+  }
+  function pause() {
+    $('production-run-video').pause();
+    pauseArchivedAudio();
+  }
   function clearMedia() {
     if (mediaKey === null) return;
     pause(); mediaKey = null;
@@ -231,20 +240,28 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   function render() {
     const value = context(), project = value.project, id = project?.id;
-    const staged = Boolean(value.workflowView && value.workflowView !== 'tools');
-    const rows = ordered(rowsFor(id)), run = staged ? workflowRun(project) : selectedRun(id), waiting = unresolvedStarts.has(id);
+    const history = value.workflowView === 'history';
+    const staged = Boolean(value.workflowView && value.workflowView !== 'tools' && !history);
+    const rows = ordered(rowsFor(id)), run = history ? historyRun(id) : staged ? workflowRun(project) : selectedRun(id);
+    const waiting = unresolvedStarts.has(id);
     const formalSelection = productionSelection.render();
-    const formal = staged && value.workflowView !== 'delivery' ? null : formalSelection;
-    const gitPreview = gitPreviews.render(!formal?.explicit);
-    const preview = staged ? null : gitPreview;
-    const gitVisible = !staged && gitPreviews.visible(id);
+    const showFormal = history ? !run || formalSelection?.explicit : !staged || value.workflowView === 'delivery';
+    const formal = showFormal ? formalSelection : null;
+    const gitPreview = gitPreviews.render(!history && !formal?.explicit);
+    const preview = staged || history ? null : gitPreview;
+    const gitVisible = !staged && !history && gitPreviews.visible(id);
     const formalVisible = productionSelection.visible(id);
     const wholeDraft = value.enabled || rows.length > 0 || waiting;
     $('production-runs-panel').hidden = !project || (!wholeDraft && !gitVisible && !formalVisible);
-    $('production-runs-heading').textContent = staged && value.workflowLabel ? value.workflowLabel
+    $('production-runs-heading').textContent = history ? '制作记录与产物' : staged && value.workflowLabel ? value.workflowLabel
       : gitVisible || formalVisible ? '制作与预览' : '整片草稿';
     $('production-run-controls').hidden = !wholeDraft;
-    if (!project) { clearMedia(); $('production-run-player').hidden = true; return; }
+    if (!project) {
+      renderItems(null, false);
+      clearMedia();
+      $('production-run-player').hidden = true;
+      return;
+    }
     const running = rows.some(productionRunUnresolved), adopted = Boolean(project.joint_plan?.version_id && project.scenes?.length);
     const audioSelect=$('production-run-audio-mode');
     const checkingRendering = renderingAdmissionPending(value);
@@ -255,13 +272,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     audioSelect.value = mode ?? '';
     const silent = mode === 'silent';
     const narrationUnavailable=(audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
-    $('production-run-audio-choice').hidden=!audioChoice;
+    $('production-run-audio-choice').hidden=history || !audioChoice;
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
-    $('start-production-run').disabled = !value.enabled || loaded.get(id) !== project.revision || !adopted
+    $('start-production-run').disabled = history || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering;
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
+    $('production-run-note').hidden = history;
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
@@ -286,12 +304,19 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     $('production-run-error').hidden = !errors.get(id);
     $('production-run-error').textContent = errors.get(id) ?? '';
-    $('production-run-history').hidden = rows.length < 2;
+    $('production-run-history').hidden = rows.length < (history ? 1 : 2);
     const options = rows.map((item,index) => { const option = text('option', `制作 ${index+1} · ${STATUS[item.status] ?? '状态待确认'}${item.current === false ? ' · 历史内容' : ''}`); option.value = item.id; return option; });
     $('production-run-select').replaceChildren(...options);
-    if (run) { selected.set(id, run.id); $('production-run-select').value = run.id; }
+    if (run) {
+      if (!history) selected.set(id, run.id);
+      $('production-run-select').value = run.id;
+    }
     $('production-run-result').hidden = !run;
-    if (!run) { renderPlayer(value, run, false, preview, formal); return; }
+    if (!run) {
+      renderItems(null, false);
+      renderPlayer(value, run, false, preview, formal);
+      return;
+    }
     const total = run.items?.length ?? 0;
     const contentKnown = loaded.get(id) === project.revision && !errors.has(id);
     const steps = Number.isInteger(run.progress?.total) && run.progress.total > 0;
@@ -331,10 +356,10 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       .map(publicPreview).filter(Boolean);
     const clips=(run.scene_space?.preview_clips ?? []).filter(item=>item.status==='completed')
       .map(publicPreview).filter(Boolean);
-    const history=(run.scene_space?.retained_attempts ?? []).flatMap(attempt=>(attempt.previews ?? [])
+    const retainedPreviews=(run.scene_space?.retained_attempts ?? []).flatMap(attempt=>(attempt.previews ?? [])
       .map(publicPreview).filter(Boolean)
       .map(item=>({...item,attempt:attempt.attempt})));
-    $('production-run-previews').hidden=!previews.length&&!clips.length&&!history.length;
+    $('production-run-previews').hidden=!previews.length&&!clips.length&&!retainedPreviews.length;
     $('production-run-preview-images').replaceChildren(...previews.map((item,index)=>{
       const figure=text('figure'),link=text('a'),image=document.createElement('img');
       link.href=item.url;link.target='_blank';link.rel='noopener';
@@ -345,14 +370,24 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       video.src=item.url;video.controls=true;video.muted=true;video.preload='metadata';
       figure.append(video,text('figcaption',`短片预演 ${index+1} · ${(item.end_frame-item.start_frame)/24} 秒`));
       return figure;
-    }),...history.map(item=>{
+    }),...retainedPreviews.map(item=>{
       const link=text('a',`修正前预演 ${item.attempt+1} · 第 ${item.frame+1} 帧`);
       link.href=item.url;link.target='_blank';link.rel='noopener';return link;
     }));
-    $('cancel-production-run').hidden = !['queued', 'running'].includes(run.status);
+    $('cancel-production-run').hidden = history || !['queued', 'running'].includes(run.status);
     $('cancel-production-run').disabled = cancelPending.has(run.id) || busy.has(id);
     $('cancel-production-run').textContent = cancelPending.has(run.id) ? '已申请取消，正在读取状态' : '申请取消本次制作';
-    const items = (run.items ?? []).map((item,index) => {
+    renderItems(run, history);
+    renderPlayer(value, run, contentKnown, preview, formal);
+  }
+
+  function renderItems(run, history) {
+    const key = history ? JSON.stringify([run.project_id, run.id, run.status, run.audio_mode, run.renderer_mode, run.items]) : null;
+    if (key !== null && key === historyItemsKey) return;
+    historyItemsKey = key;
+    pauseArchivedAudio();
+    archivedAudio = [];
+    const items = (run?.items ?? []).map((item,index) => {
       const node = text('li', undefined, 'production-run-item');
       const stopped = TERMINAL.has(run.status) && run.status !== 'completed';
       const seconds = run.audio_mode==='silent' ? '无旁白'
@@ -362,6 +397,20 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       const motion = animationReady(run, item) ? run.renderer_mode==='scene-space' ? '共用场景已准备' : '动画候选已生成'
         : stopped ? '动画尚未完成' : operation ? '正在制作动画' : '动画待制作';
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
+      if (history && item.audio_version_id) {
+        const audio = text('audio');
+        audio.controls = true;
+        audio.preload = 'none';
+        audio.src = `/api/v1/audio-versions/${encodeURIComponent(item.audio_version_id)}/audio`;
+        audio.setAttribute('aria-label', `段落 ${index+1} 的旁白录音`);
+        audio.addEventListener('play', () => {
+          $('production-run-video').pause();
+          pauseArchivedAudio(audio);
+          onMediaPlay();
+        });
+        archivedAudio.push(audio);
+        node.append(audio);
+      }
       if (item.shot_preview) {
         const preview = item.shot_preview;
         const review = preview.spatial_review;
@@ -395,7 +444,6 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       return node;
     });
     $('production-run-items').replaceChildren(...items);
-    renderPlayer(value, run, contentKnown, preview, formal);
   }
 
   function renderPlayer(value, run, contentKnown, preview, formal) {
@@ -411,7 +459,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       showMedia(JSON.stringify([id, 'git', preview.id, preview.url]), preview.url, preview.label, preview.note, null, preview.range);
       return;
     }
-    if (preview || (run?.status !== 'completed' && run?.workflow_checkpoint !== 'draft')
+    const archivedDraft = value.workflowView === 'history' && (value.renders ?? [])
+      .some(item => item.id === run?.draft_render_id && item.status === 'completed');
+    if (preview || (run?.status !== 'completed' && run?.workflow_checkpoint !== 'draft' && !archivedDraft)
       || typeof run?.draft_render_id !== 'string' || !run.draft_render_id) {
       clearMedia();
       $('production-run-player').hidden = true;
@@ -451,7 +501,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function start() {
     const value = context(), project = value.project, id = project?.id;
-    if (!value.enabled || !project || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
+    if (value.workflowView === 'history' || !value.enabled || !project || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
     const silent = audioMode(value) === 'silent';
@@ -487,6 +537,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function cancel() {
     const value = context(), id = value.project?.id;
+    if (value.workflowView === 'history') return;
     const run = value.workflowView && value.workflowView !== 'tools'
       ? workflowRun(value.project) : selectedRun(id);
     if (!run || !['queued', 'running'].includes(run.status) || cancelPending.has(run.id)) return;
@@ -514,9 +565,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('cancel-production-run').addEventListener('click', cancel);
   $('reload-production-runs').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   $('production-run-select').addEventListener('change', event => {
-    const id = context().project?.id;
+    const value = context(), id = value.project?.id;
     if (id) {
-      selected.set(id, event.target.value);
+      (value.workflowView === 'history' ? historySelections : selected).set(id, event.target.value);
       gitPreviews.showWholeDraft(id);
       productionSelection.clearPlayer(id);
     }
@@ -528,8 +579,10 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-run-video').addEventListener('loadedmetadata', finishComparisonSeek);
   $('production-run-video').addEventListener('seeking', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', clearMissingComparisonTime);
+  $('production-run-video').addEventListener('play', () => pauseArchivedAudio());
   $('production-run-video').addEventListener('play', onMediaPlay);
   return { render, start, cancel, pause, hasUnresolvedOperation, currentRun, workflowRun,
+    hasHistory: projectId => rowsFor(projectId).length > 0 || productionSelection.visible(projectId),
     adoptedWorkflowVersion: project => productionSelection.adoptedVersion(project?.id),
     async load(projectId, epoch) {
       await Promise.all([loadRuns(projectId, epoch), gitPreviews.load(projectId, epoch),

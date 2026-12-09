@@ -809,6 +809,14 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.match($('production-run-review-note').textContent,/项目内容已变化/);
       assert.match($('project-meta').textContent,/整片草稿实际 24.5 秒/,'Reviewing history does not replace current project duration');
       assert.ok($('scene-list').children.every(card=>/草稿画面就绪/.test(card.textContent)));
+      await $('workflow-open-history').emit('click');
+      assert.equal($('workspace').dataset.workflowStage, 'history');
+      assert.equal($('workspace').dataset.workflowHistory, 'runs');
+      assert.equal($('workflow-history-view').hidden, false);
+      assert.equal($('workflow-confirmation').hidden, true);
+      await $('workflow-open-history').emit('click');
+      assert.equal($('workflow-history-view').hidden, true);
+      assert.equal($('workspace').dataset.workflowStage, 'review');
       current.current=false;
       await $('refresh-all').emit('click');
       assert.ok($('scene-list').children.every(card=>!/草稿画面就绪|草稿配音就绪/.test(card.textContent)));

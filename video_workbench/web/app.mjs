@@ -72,6 +72,7 @@ let staticMaterialsScene = null;
 const jointPlanPanel = createJointPlanPanel({
   document, request, refresh: () => loadProject(), onError: showError, onSuccess: success,
   getContext: () => ({ project: state.project, epoch: state.epoch,
+    readOnly: $('workspace').dataset.workflowStage === 'history',
     configured: sessionSettings.joint_plan_configured === true,
     unsaved: projectHasUnsavedEdits(state.projectId),
     projectBusy: activeOperations(state.project).length > 0 || pending.size > 0
@@ -232,15 +233,18 @@ const productionWorkflow = createProductionWorkflow({
   context: () => {
     const project = state.project, run = productionRunsPanel.workflowRun(project);
     return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),
+      planHistory: jointPlanPanel.hasHistory(project?.id),
+      runHistory: productionRunsPanel.hasHistory(project?.id),
       reviewBusy: refinementsPanel.hasUnresolvedOperation(state.projectId) || refinementsPanel.pendingWorkflowReview(project, run),
       unsaved: projectHasUnsavedEdits(state.projectId) };
   },
   onView: (previous, next) => {
     if (previous === 'review') refinementsPanel.pause();
-    if (['draft', 'review', 'delivery'].includes(previous)
-      && !['draft', 'review', 'delivery'].includes(next)) productionRunsPanel.pause();
+    if (['draft', 'review', 'delivery', 'history'].includes(previous)
+      && !['draft', 'review', 'delivery', 'history'].includes(next)) productionRunsPanel.pause();
     productionRunsPanel.render();
   },
+  onHistoryMediaPause: () => productionRunsPanel.pause(),
   onMediaPlay: () => { productionRunsPanel.pause(); refinementsPanel.pause(); $('audio-preview').pause(); closeMotionRender(); pauseProjectPlayer(); },
 });
 

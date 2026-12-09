@@ -77,11 +77,14 @@ const resourceKind = { animation: '动画', audio: '声音', image: '图片', vi
   manim: '预制动画', 'generated-image': '生成图片' };
 const resourceStatus = { completed: '已完成', running: '制作中', failed: '制作失败', blocked: '暂停' };
 
-export function createProductionWorkflow({ document, request, refresh, context, onError, onSuccess, onView, onMediaPlay }) {
+export function createProductionWorkflow({ document, request, refresh, context, onError, onSuccess, onView,
+  onHistoryMediaPause, onMediaPlay }) {
   const $ = id => document.getElementById(id);
   const workspace = $('workspace');
   const shell = $('production-workflow');
   const list = $('workflow-steps');
+  const historyButton = $('workflow-open-history');
+  const historyView = $('workflow-history-view');
   const artifacts = $('workflow-artifacts');
   const settle = $('workflow-confirm');
   const briefEditor = $('workflow-brief-editor');
@@ -91,7 +94,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   const briefClose = $('workflow-brief-editor-close');
   const briefError = $('workflow-brief-editor-error');
   let projectId, runId, selection, shown, stepSignature, artifactSignature = '', pending = false;
-  let toolsOpen = false;
+  let toolsOpen = false, historyOpen = false, historySection = null;
   let briefEdit = null, briefPending = false;
   let artifactAudio = [];
   let displayed = null;
@@ -180,10 +183,11 @@ export function createProductionWorkflow({ document, request, refresh, context, 
 
   function render() {
     const value = context();
-    const { project, adopted, reviewBusy } = value;
+    const { project, adopted, reviewBusy, planHistory, runHistory } = value;
     const run = project?.workflow_needs_plan ? null : value.run;
     const workflow = getProductionWorkflow(project, run, adopted, reviewBusy);
     shell.hidden = !workflow;
+    historyButton.hidden = !workflow;
     if (briefEditor.open && project?.id !== briefEdit?.projectId) briefEditor.close();
     if (!workflow) {
       workspace.classList.toggle('staged-production', false);
@@ -194,19 +198,24 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       delete workspace.dataset.workflowMode;
       delete workspace.dataset.workflowLabel;
       delete workspace.dataset.workflowHistorical;
+      delete workspace.dataset.workflowHistory;
       shown = null;
       displayed = null;
       toolsOpen = false;
+      historyOpen = false;
+      historySection = null;
+      historyView.hidden = true;
+      historyButton.setAttribute('aria-expanded', 'false');
       renderArtifacts(null, null, null);
       return;
     }
     const { route, current, ready, manual, delivered, historical, deliveryAvailable } = workflow;
-    const hasPreviousProduction = Boolean(project.joint_plan?.version_id && project.workflow_brief_revision > 1);
-    const showTools = historical || hasPreviousProduction;
     const next = route.indexOf(current);
     if (projectId !== project.id) {
       selection = null;
       toolsOpen = false;
+      historyOpen = false;
+      historySection = null;
       projectId = project.id;
     } else if (runId !== run?.id && selection !== 'brief') {
       selection = null;
@@ -215,8 +224,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const available = key => route.indexOf(key) >= 0
       && (route.indexOf(key) <= next || key === 'delivery' && deliveryAvailable);
     if (selection && !available(selection)) selection = null;
-    if (!showTools) toolsOpen = false;
-    const view = toolsOpen ? 'tools' : selection ?? current;
+    if (!historical) toolsOpen = false;
+    const view = historyOpen ? 'history' : toolsOpen ? 'tools' : selection ?? current;
     const previous = shown;
     shown = view;
     workspace.classList.toggle('staged-production', !toolsOpen);
@@ -226,18 +235,30 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     workspace.dataset.workflowMode = historical ? 'existing' : manual ? 'manual' : 'automatic';
     workspace.dataset.workflowLabel = stages[view]?.label ?? '';
     workspace.dataset.workflowHistorical = String(view !== current);
+    const shownHistory = historySection === 'runs' && runHistory ? 'runs' :
+      planHistory ? 'plans' : runHistory ? 'runs' : '';
+    workspace.dataset.workflowHistory = shownHistory;
+    historyView.hidden = !historyOpen;
+    $('workflow-history-tabs').hidden = !shownHistory;
+    $('workflow-history-empty').hidden = Boolean(shownHistory);
+    for (const [section, available] of [['plans', planHistory], ['runs', runHistory]]) {
+      const tab = $('workflow-history-' + section);
+      tab.disabled = !available;
+      tab.setAttribute('aria-pressed', String(section === shownHistory));
+    }
+    historyButton.setAttribute('aria-expanded', String(historyOpen));
     $('workflow-status').textContent = project.workflow_automation?.state === 'failed'
       ? '自动制作未完成，可查看本阶段的记录。'
       : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '';
     $('workflow-status').hidden = !($('workflow-status').textContent);
     $('workflow-mode').textContent = historical ? '已有制作记录' : manual ? '逐步确认' : '全程自动';
     $('workflow-brief-actions').hidden = view !== 'brief';
-    $('workflow-tools').hidden = !showTools;
-    $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : hasPreviousProduction ? '查看以往制作' : '逐镜工具';
+    $('workflow-tools').hidden = !historical || historyOpen;
+    $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : '逐镜工具';
     if (view === 'brief') $('workflow-brief').open = true;
-    if (view === 'plan') $('joint-plan-panel').open = true;
-    if (['preview', 'shots'].includes(view)) $('workflow-shot-previews').open = true;
-    if (view === 'delivery') $('production-formal-versions').open = true;
+    if (view === 'plan' || view === 'history') $('joint-plan-panel').open = true;
+    if (['preview', 'shots', 'history'].includes(view)) $('workflow-shot-previews').open = true;
+    if (view === 'delivery' || view === 'history') $('production-formal-versions').open = true;
     $('workflow-back').hidden = view === current || toolsOpen;
     const failed = ['failed', 'cancelled', 'stale'].includes(run?.status)
       || project.workflow_automation?.state === 'failed';
@@ -284,11 +305,13 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const button = event.target.closest('button[data-stage]');
     if (!button || button.disabled || !displayed) return;
     toolsOpen = false;
+    historyOpen = false;
     selection = button.dataset.stage === displayed.current ? null : button.dataset.stage;
     render();
     list.querySelector('[aria-pressed="true"]')?.focus();
   });
   $('workflow-back').addEventListener('click', () => {
+    historyOpen = false;
     selection = null;
     render();
     list.querySelector('[aria-pressed="true"]')?.focus();
@@ -297,6 +320,22 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     toolsOpen = !toolsOpen;
     render();
   });
+  historyButton.addEventListener('click', () => {
+    if (!displayed) return;
+    historyOpen = !historyOpen;
+    toolsOpen = false;
+    selection = null;
+    render();
+    if (historyOpen) $('workflow-history-heading').focus();
+  });
+  for (const section of ['plans', 'runs']) {
+    $('workflow-history-' + section).addEventListener('click', event => {
+      if (!historyOpen || event.currentTarget?.disabled) return;
+      if (section === 'plans') onHistoryMediaPause();
+      historySection = section;
+      render();
+    });
+  }
   settle.addEventListener('click', async () => {
     if (!displayed || pending || settle.disabled || $('workflow-confirmation').hidden) return;
     const { project, run, view } = displayed;

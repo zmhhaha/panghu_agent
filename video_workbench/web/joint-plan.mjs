@@ -537,7 +537,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
 
   async function generate() {
     const context = current(), project = context.project;
-    if (!project || !context.configured || context.unsaved || context.projectBusy || busy.has(project.id)
+    if (!project || context.readOnly || !context.configured || context.unsaved || context.projectBusy || busy.has(project.id)
         || revisions.get(project.id) !== project.revision || isUnresolvedProductionOperation(dataFor(project.id)?.operation)
         || !$('joint-plan-form').reportValidity()) return;
     const engine=draftFor(project.id).rendering_engine;
@@ -566,7 +566,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
 
   async function adopt() {
     const context = current(), project = context.project, data = dataFor(project?.id);
-    if (!project || !context.configured || context.projectBusy || busy.has(project.id) || revisions.get(project.id) !== project.revision
+    if (!project || context.readOnly || !context.configured || context.projectBusy || busy.has(project.id) || revisions.get(project.id) !== project.revision
         || isUnresolvedProductionOperation(data?.operation) || !$('confirm-joint-plan-adoption').checked) return;
     const version = jointPlanSelection(data, selections.get(project.id));
     const key = version && objectiveKey(project, version);
@@ -592,7 +592,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
 
   async function cancel() {
     const context = current(), operation = dataFor(context.project?.id)?.operation;
-    if (!context.project || !isActiveOperation(operation) || ['cancelling', 'cancel_requested'].includes(operation.status)) return;
+    if (!context.project || context.readOnly || !isActiveOperation(operation) || ['cancelling', 'cancel_requested'].includes(operation.status)) return;
     await mutate(context, () => request(`/api/v1/joint-plan-operations/${encodeURIComponent(operation.id)}/cancel`, { method: 'POST', body: {} }), result => {
       cache.set(context.project.id, { ...dataFor(context.project.id), operation: result });
       onSuccess('已申请取消，将继续查询真实任务状态。');
@@ -643,6 +643,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   });
   $('reload-joint-plan').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   return { render, load, generate, adopt, cancel, refreshElapsed: render,
+    hasHistory: projectId => Boolean(dataFor(projectId)?.versions?.length),
     adoptedRenderingAdmission: project => {
       if (!project?.id || revisions.get(project.id) !== project.revision) return null;
       const data = dataFor(project.id);

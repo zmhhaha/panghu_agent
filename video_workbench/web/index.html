@@ -40,7 +40,7 @@
       </section>
 
       <section class="workspace" id="workspace" hidden data-testid="workspace">
-        <div class="workspace-heading"><div><div class="eyebrow">制作中的项目</div><h1 id="project-title"></h1><p id="project-meta"></p><div id="project-duration-summary" class="field-note" aria-live="polite"></div></div><div class="project-management-actions"><button class="button secondary" type="button" id="delete-project">删除项目</button><p class="field-note" id="delete-project-note" hidden></p></div></div>
+        <div class="workspace-heading"><div><div class="eyebrow">制作中的项目</div><h1 id="project-title"></h1><p id="project-meta"></p><div id="project-duration-summary" class="field-note" aria-live="polite"></div></div><div class="project-management-actions"><button class="button secondary" type="button" id="workflow-open-history" aria-controls="workflow-history-view" aria-expanded="false" hidden>历史方案与产物</button><button class="button secondary" type="button" id="delete-project">删除项目</button><p class="field-note" id="delete-project-note" hidden></p></div></div>
         <div id="production-workflow" hidden>
           <nav class="workflow-progress" aria-label="正式制作步骤">
             <ol class="workflow-step-list" id="workflow-steps"></ol>
@@ -52,6 +52,14 @@
             <button id="workflow-tools" type="button" class="text-button" hidden>逐镜工具</button>
           </div>
         </div>
+        <section id="workflow-history-view" class="workflow-history-view" aria-labelledby="workflow-history-heading" hidden>
+          <h2 id="workflow-history-heading" tabindex="-1">历史方案与产物</h2>
+          <div id="workflow-history-tabs" class="workflow-history-tabs" role="group" aria-label="历史记录类型" hidden>
+            <button type="button" id="workflow-history-plans" class="button secondary" aria-controls="joint-plan-panel" aria-pressed="false">方案版本</button>
+            <button type="button" id="workflow-history-runs" class="button secondary" aria-controls="production-runs-panel" aria-pressed="false">制作产物</button>
+          </div>
+          <p id="workflow-history-empty" class="field-note" hidden>本项目还没有可回看的方案或制作产物。</p>
+        </section>
         <section class="production-mode-panel" id="production-mode-panel" aria-label="项目制作方式"><div><strong id="production-mode-label">动态视频制作</strong><p id="production-mode-note"></p></div><button class="button secondary" id="convert-project-motion" type="button" hidden>转为动态制作</button></section>
         <details class="brief-panel" id="workflow-brief">
           <summary><span>主题、参考资料与视觉方向</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary>

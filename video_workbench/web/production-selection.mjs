@@ -199,7 +199,8 @@ export function createProductionSelectionPanel({ document, getContext, request, 
   }
 
   async function apply(retry = false) {
-    const { project, epoch } = getContext();
+    const { project, epoch, workflowView } = getContext();
+    if (workflowView === 'history') return;
     const id = project?.id;
     const entry = entries.get(id);
     if (!entry?.view || entry.readEpoch !== epoch || entry.busy) return;
