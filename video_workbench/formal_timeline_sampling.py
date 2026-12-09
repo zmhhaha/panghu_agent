@@ -208,4 +208,3 @@ def sample_formal_timeline(path, timeline, check, *, ffmpeg='ffmpeg', ffprobe='f
     return rows, dict(timeline_sha256=digest(timeline), time_base=time_base, fps=timeline['fps'],
                       frame_count=timeline['frame_count'], clock_scope=_CLOCK_SCOPE,
                       visual_selection_scope='sampled_frames_with_declared_state_windows_and_visual_change')
-
