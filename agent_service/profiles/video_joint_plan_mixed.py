@@ -189,7 +189,7 @@ class VideoJointPlanMixedProfile:
             return self.collect_output(workspace, envelope, proof)
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id
             and proof.all_writers_stopped is True and bool(proof.resource_ids), 'writers_not_stopped')
-        require(envelope.profile == PROFILE and envelope.profile_revision == '1',
+        require(envelope.profile == PROFILE and envelope.profile_revision in {'1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION},
                 'joint_plan_profile_binding_mismatch')
         verified_bundle(self.bundle_revision)
         snapshot, packages = load_skill_bundle(Path(workspace) / 'inputs')
