@@ -15,6 +15,9 @@ from agent_service.deploy.mixed_rendering_catalog import (
     PROFILES, SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog, role,
 )
 from agent_service.profiles import implementation
+from agent_service.profiles.video_joint_plan_mixed import (
+    PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
+)
 from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
 from agent_service.worker_entry import HostConfig, accepted_host
 from test_animation_review_catalog import IMAGE, public_config
@@ -23,10 +26,10 @@ from test_mixed_rendering_contracts import plan, module_document, raw_result
 import test_wikiskill_acceptance as captures
 
 
-def prepare(profile):
+def prepare(profile, profile_revision='1'):
     manifests, _ = measure_mixed_rendering_bundle(profile)
     return prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
-        resource_manifests=manifests, source_pool_id='existing-pool')
+        resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=profile_revision)
 
 
 def role_source(tmp_path, profile, **unused):
@@ -40,6 +43,8 @@ def role_source(tmp_path, profile, **unused):
             context['skill_catalog'] = freeze_skill_catalog([], recipient_owner='author', consumer_id='planner',
                 task_sha256=digest(planning_method_task(context)), allowed_engines=context['allowed_engines'])
             raw.update(input_sha256=digest(context), skill_decisions=[])
+            for scene in raw['scenes']:
+                scene['spatial_review'] = None
         else:
             context = dict(schema_version='video-resource-plan-input.v2', joint_input=context,
                 joint_input_sha256=digest(context), joint_result=raw, joint_result_sha256=digest(raw),
@@ -69,10 +74,10 @@ def role_source(tmp_path, profile, **unused):
     return (context, {item.name: item.content() for item in files}, artifacts), attempt
 
 
-def capture(tmp_path, monkeypatch, profile):
+def capture(tmp_path, monkeypatch, profile, profile_revision='1'):
     monkeypatch.setattr(captures, 'profile_module', role)
     monkeypatch.setattr(captures, 'COMPILER_PROFILES', ())
-    monkeypatch.setattr(captures, 'prepare', prepare)
+    monkeypatch.setattr(captures, 'prepare', lambda profile: prepare(profile, profile_revision))
     monkeypatch.setattr(captures, 'role_source', role_source)
     monkeypatch.setattr(worker_entry, '_read_operator_json', lambda path, **kwargs: captures.read(path))
     return captures.capture(tmp_path, profile)
@@ -96,6 +101,17 @@ def test_exact_new_role_capture_creates_only_a_disabled_technical_host(tmp_path,
         assert report['checks']['rendering_selection'] == artifact['rendering_selection']
     if profile != 'video.resource-plan.v2':
         assert report['checks']['skill_use_required'] is False and report['checks']['actual_root_read_count'] == 0
+
+
+def test_extended_joint_plan_capture_can_be_technically_accepted(tmp_path, monkeypatch, synthetic_source_root_owner):
+    directory, root, _, _ = capture(tmp_path, monkeypatch, JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION)
+    summary = admission.review_candidate(directory, tmp_path / 'extended-technical-host',
+        source_root=Path(admission.__file__).parents[1])
+    assert summary['profile_revision'] == JOINT_PLAN_TIMEOUT_PROFILE_REVISION
+    assert summary['accepted_host'] and not summary['enabled']
+    deadlines = {row['metadata']['name'].rsplit('-', 1)[-1]: row['spec']['activeDeadlineSeconds']
+        for row in captures.read(root / 'manifest.json')['items'] if row['kind'] == 'Pod'}
+    assert deadlines == {'proxy': JOINT_PLAN_TIMEOUT_SECONDS + 180, 'worker': JOINT_PLAN_TIMEOUT_SECONDS + 90}
 
 
 @pytest.mark.parametrize('profile', PROFILES)

@@ -40,6 +40,8 @@ def _require(condition, code='skill_production_agent_protocol_invalid', status=5
 class SkillProductionAgentGateway(MotionAgentGateway):
     """Only the separately admitted Skill author, with exact normal input refs."""
     profile = PROFILE
+    max_timeout_seconds = 600
+    previous_profile_revisions = ()
     input_name, input_role, result_name = INPUT_NAME, INPUT_ROLE, RESULT_NAME
     business_prefix, idempotency_prefix = 'video-skill-production:', 'skill-production-'
     input_limit, output_limit = INPUT_MAX_BYTES, OUTPUT_MAX_BYTES
@@ -151,7 +153,7 @@ class SkillProductionAgentGateway(MotionAgentGateway):
         request = dict(api_version='1', profile=self.profile, profile_revision=self.profile_revision,
             business_ref=self.business_prefix + operation_id, task=self._task(document, input_sha256),
             inputs=refs, execution_deadline_at=deadline_at,
-            timeout_seconds=min(600, route['max_timeout_seconds'], math.ceil(remaining)))
+            timeout_seconds=min(self.max_timeout_seconds, route['max_timeout_seconds'], math.ceil(remaining)))
 
         def admit():
             _require(deadline_at > time.time(), 'skill_production_deadline_expired', 409)
@@ -179,7 +181,7 @@ class SkillProductionAgentGateway(MotionAgentGateway):
         _require(type(attempt) is dict and _uuid(attempt.get('attempt_id'))
                  and type(attempt.get('fence')) is int and attempt['fence'] >= 1
                  and type(pins) is dict and pins.get('profile') == self.profile
-                 and pins.get('profile_revision') == self.profile_revision
+                 and pins.get('profile_revision') in (self.profile_revision, *self.previous_profile_revisions)
                  and job.get('stop_proven') is True and type(proof) is dict
                  and proof.get('stop_proven') is True and proof.get('attempt_id') == attempt['attempt_id']
                  and type(proof.get('fence')) is int and proof['fence'] == attempt['fence']

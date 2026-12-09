@@ -19,6 +19,8 @@ from ..mixed_rendering_contract import mixed_foundation_guidance
 from .video_animation_skill_production_contract import MAX_TOOL_EVIDENCE_BYTES
 
 PROFILE = 'video.joint-plan.v3'
+JOINT_PLAN_TIMEOUT_PROFILE_REVISION = '2'
+JOINT_PLAN_TIMEOUT_SECONDS = 1800
 INPUT_NAME = 'joint-plan-input.json'
 INPUT_ROLE = 'joint_plan_input'
 RESULT_NAME = 'joint-plan-result.json'

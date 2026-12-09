@@ -22,6 +22,9 @@ from agent_service.pi_cage import PI_CAGE_REPOSITORY, PI_CAGE_REVISION, PI_VERSI
 from agent_service.model_proxy import profile_model_call_limit
 from agent_service.deploy.mixed_rendering_catalog import PROFILES, SUITES, role as profile_module
 from agent_service.profiles import implementation
+from agent_service.profiles.video_joint_plan_mixed import (
+    PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
+)
 from agent_service.animation_skills_contract import bundle_files
 from agent_service.skill_tool_evidence import load_skill_bundle, validate_tool_evidence
 from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, FILM_REVISION_EXTENSION_SHA256,
@@ -51,11 +54,18 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _profile_revision_allowed(profile, revision):
+    return profile in PROFILES and (revision == '1' or
+        (profile, revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION))
+
+
 def _bundle(package, registry, binding, policy):
-    require(binding.profile in PROFILES and binding.profile_revision == policy.revision == '1',
+    require(binding.profile_revision == policy.revision
+        and _profile_revision_allowed(binding.profile, binding.profile_revision),
         'mixed_rendering_admission_profile_not_allowed')
-    module, handler = profile_module(binding.profile), implementation(binding.profile)
-    contract = registry.contract(binding.profile, '1')
+    module = profile_module(binding.profile)
+    handler = implementation(binding.profile, binding.profile_revision)
+    contract = registry.contract(binding.profile, binding.profile_revision)
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     tools = set(handler.required_tools)
@@ -65,6 +75,9 @@ def _bundle(package, registry, binding, policy):
         and set(environment.capabilities) == {handler.output_schema}
         and set(contract.required_tools) == set(bundle.required_tools) == set(environment.tools) == tools,
         'mixed_rendering_admission_contract_mismatch')
+    if (binding.profile, binding.profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
+        require(contract.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS,
+            'mixed_rendering_admission_contract_mismatch')
     if 'skill_search' in tools:
         require(environment.name in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME}
             and environment.revision == skill_tools_environment_revision(environment.model_dump(mode='json'))
@@ -108,9 +121,10 @@ def _bundle(package, registry, binding, policy):
 
 def _role_capture(root, envelope, result, raw):
     """Check original immutable inputs, stopped artifacts and host tool receipts."""
-    require(envelope.profile in PROFILES and envelope.profile_revision == '1',
+    require(_profile_revision_allowed(envelope.profile, envelope.profile_revision),
         'mixed_rendering_admission_profile_not_allowed')
-    module, handler = profile_module(envelope.profile), implementation(envelope.profile)
+    module = profile_module(envelope.profile)
+    handler = implementation(envelope.profile, envelope.profile_revision)
     inputs = {item.name: item.content() for item in envelope.inputs}
     require(len(inputs) == len(envelope.inputs) and module.INPUT_NAME in inputs
         and len(inputs) <= handler.limits.max_input_files
@@ -195,7 +209,7 @@ def assess_candidate(candidate_dir, *, source_root=None):
     docs = {name:decode_video_json(value) for name,value in raw.items() if name.endswith('.json')}
     require(all(type(value) is dict for value in docs.values()))
     envelope, result = verify_parent({name:docs[name] for name in PARENT_FILES.values()})
-    require(envelope.profile in PROFILES and envelope.profile_revision == '1' and envelope.engine == 'pi'
+    require(_profile_revision_allowed(envelope.profile, envelope.profile_revision) and envelope.engine == 'pi'
         and not envelope.checkpoint_inputs and envelope.checkpoint_ref is None,
         'mixed_rendering_admission_profile_not_allowed')
     profile, proof = envelope.profile, result.stop_receipt

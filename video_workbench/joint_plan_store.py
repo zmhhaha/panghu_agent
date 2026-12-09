@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from agent_service.evaluation_skills import receipt as evaluation_skill_receipt
+from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_PROFILE_REVISION,
+    JOINT_PLAN_TIMEOUT_SECONDS)
 from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from .mixed_rendering import (
     validate_joint_plan_input, validate_joint_plan_result, planning_method_task,
@@ -341,7 +343,7 @@ class JointPlanStore:
                         'The resource planner decides availability, duration and placement.')
         return ''
 
-    def start(self, owner, project_id, request, idem, *, timeout=600, freeze_editorial_skill=None):
+    def start(self, owner, project_id, request, idem, *, timeout=None, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction',
                      'library_release_id', 'use_wikiskill', 'rendering_engine'}
@@ -356,15 +358,21 @@ class JointPlanStore:
         if use_wikiskill:
             request.pop('use_wikiskill', None)
         _require(type(idem) is str and 1 <= len(idem) <= 128 and all(33 <= ord(c) <= 126 for c in idem))
-        _require(type(timeout) in (int, float) and 1 <= timeout <= 600)
+        uses_default_timeout = timeout is None
+        if uses_default_timeout:
+            timeout = JOINT_PLAN_TIMEOUT_SECONDS
+        _require(type(timeout) in (int, float) and 1 <= timeout <= JOINT_PLAN_TIMEOUT_SECONDS)
         fingerprint = digest(dict(project_id=project_id, request=request, timeout=timeout))
+        replay_fingerprints = {fingerprint}
+        if uses_default_timeout:
+            replay_fingerprints.add(digest(dict(project_id=project_id, request=request, timeout=600)))
         with self.store.transaction() as db:
             replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
                                 (owner, idem)).fetchone()
             if replay is None:
                 self.store._revision(self.store._project(db, owner, project_id), request['expected_revision'])
         if replay is not None:
-            _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
+            _require(replay['request_hash'] in replay_fingerprints, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
         editorial_skill = freeze_editorial_skill() if freeze_editorial_skill is not None else None
         capabilities = self._rendering_capabilities(owner, project_id)
@@ -406,7 +414,7 @@ class JointPlanStore:
             existing = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
                                   (owner, idem)).fetchone()
             if existing:
-                _require(existing['request_hash'] == fingerprint, 'idempotency_conflict', 409)
+                _require(existing['request_hash'] in replay_fingerprints, 'idempotency_conflict', 409)
                 return self._public(json.loads(existing['document']))
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
@@ -608,7 +616,9 @@ class JointPlanStore:
             if stage is None:
                 _require(source_job.get('job_id') == source['job_id']
                     and source_job.get('business_ref') == 'video-joint-plan:' + operation_id
-                    and source_job.get('state') == 'completed' and stopped(source_job, 'video.joint-plan.v3'),
+                    and source_job.get('state') == 'completed'
+                    and any(stopped(source_job, 'video.joint-plan.v3', revision)
+                            for revision in ('1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION)),
                     'joint_plan_resource_recovery_stop_unproven', 409)
                 observed = {key: deepcopy(source_job[key]) for key in proof_fields}
                 lineage.update(mode='blocked_rendering_admission', source_planner_stop=observed,

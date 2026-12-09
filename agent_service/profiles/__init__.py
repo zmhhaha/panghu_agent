@@ -3,7 +3,7 @@ from .base import ProfileImplementation, ProfileLimits
 
 
 def implementation_for_binding(policy):
-    if policy.name == 'video.joint-plan.v3' and policy.revision == '1':
+    if policy.name == 'video.joint-plan.v3':
         from .video_joint_plan_mixed import VideoJointPlanMixedProfile
         if policy.execution_binding is None:
             raise ValueError('Missing joint planner execution binding')
@@ -19,17 +19,19 @@ def implementation_for_binding(policy):
 
 
 def implementation(name, revision='1'):
+    if name == 'video.joint-plan.v3':
+        from .video_joint_plan_mixed import JOINT_PLAN_TIMEOUT_PROFILE_REVISION, VideoJointPlanMixedProfile
+        if revision not in {'1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION}:
+            raise ValueError('No reviewed profile implementation')
+        return VideoJointPlanMixedProfile()
     if name == 'video.joint-plan-editorial-review.v1':
         if revision != '1':
             raise ValueError('No reviewed profile implementation')
         from .video_joint_plan_editorial import VideoJointPlanEditorialProfile
         return VideoJointPlanEditorialProfile()
-    if name in {'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'}:
+    if name in {'video.animation-film-module.v2', 'video.resource-plan.v2'}:
         if revision != '1':
             raise ValueError('No reviewed profile implementation')
-        if name == 'video.joint-plan.v3':
-            from .video_joint_plan_mixed import VideoJointPlanMixedProfile
-            return VideoJointPlanMixedProfile()
         if name == 'video.animation-film-module.v2':
             from .video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
             return VideoAnimationFilmModuleMixedProfile()

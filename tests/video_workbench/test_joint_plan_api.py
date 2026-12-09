@@ -146,6 +146,27 @@ def test_queued_joint_plan_migrates_to_topic_input(env):
     assert gateway.submits == 1
 
 
+def test_new_joint_plan_has_thirty_minutes_and_replays_prior_deadline(env):
+    client, app, _, project = env
+    operation = start(client, project)
+    assert operation.status_code == 202
+    operation_id = operation.json()['id']
+    store = app.state.joint_plan_store
+    saved = store.operation(operation_id)
+    assert saved['deadline_at'] - saved['created_at'] == 1800
+
+    with app.state.store.transaction() as db:
+        saved['deadline_at'] = saved['created_at'] + 600
+        store._write_op(db, saved)
+        old_hash = digest(dict(project_id=project['id'], timeout=600,
+            request=dict(expected_revision=project['revision'], brief=dict(audience='', goal='', tone='conversational'),
+                         instruction='')))
+        db.execute('UPDATE joint_plan_operations SET request_hash=? WHERE id=?', (old_hash, operation_id))
+    replay = start(client, project)
+    assert replay.status_code == 202 and replay.json()['id'] == operation_id
+    assert store.operation(operation_id)['deadline_at'] == saved['deadline_at']
+
+
 def test_completed_joint_plan_archives_exact_execution(env):
     client, app, _, project = env
     operation_id = start(client, project).json()['id']

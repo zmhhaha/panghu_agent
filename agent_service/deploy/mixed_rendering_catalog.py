@@ -12,6 +12,9 @@ from agent_service.deploy.animation_review_catalog import _model, _pool
 from agent_service.deploy.video_catalog import append_row, registry, require
 from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
 from agent_service.profiles import implementation
+from agent_service.profiles.video_joint_plan_mixed import (
+    PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
+)
 from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME,
     skill_tools_environment_revision)
 from agent_service.registry import (CapabilityBundle, ExecutionBinding, TaskContract,
@@ -51,6 +54,7 @@ def measure_mixed_rendering_bundle(profile):
 
 def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_manifests,
         source_pool_id, model_policy=None, runtime_revision=None, revision_vision=False,
+        profile_revision='1',
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     module = role(profile)
     require(type(revision_vision) is bool and (not revision_vision or profile == 'video.animation-film-module.v2'),
@@ -58,7 +62,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     role_name = profile.replace('.', '-')
     bundle_revision = module.BUNDLE_REVISION
     bundle_manifest_sha = module.BUNDLE_MANIFEST_SHA256
-    skills = 'skill_search' in implementation(profile).required_tools
+    handler = implementation(profile, profile_revision)
+    skills = 'skill_search' in handler.required_tools
     before = deepcopy(current)
     existing = registry(current)
     require(type(worker_image) is str and re.fullmatch(
@@ -79,12 +84,14 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
             model_policy['capabilities'] = sorted(set(model_policy['capabilities']) | {'vision'})
     model = _model(source_binding.model_policy if model_policy is None else model_policy,
                    model_capabilities, 'animation_production_model_policy_required')
-    handler = implementation(profile)
-    contract = TaskContract.model_validate(dict(name=profile, revision='1',
+    max_timeout_seconds = 1200 if profile == 'video.animation-film-module.v2' else 600
+    if profile == JOINT_PLAN_PROFILE and profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION:
+        max_timeout_seconds = JOINT_PLAN_TIMEOUT_SECONDS
+    contract = TaskContract.model_validate(dict(name=profile, revision=profile_revision,
         task_schema=handler.task_schema, output_schema=handler.output_schema,
         required_tools=list(handler.required_tools),
         required_model_capabilities=list(required_model_capabilities(handler)),
-        max_timeout_seconds=1200 if profile == 'video.animation-film-module.v2' else 600, **handler.limits.as_dict()))
+        max_timeout_seconds=max_timeout_seconds, **handler.limits.as_dict()))
     bundle = CapabilityBundle.model_validate(dict(name=role_name,
         revision=bundle_revision, source='original-local-' + bundle_revision,
         license='MIT', required_tools=list(handler.required_tools),
@@ -101,14 +108,14 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
                                     read_inputs_environment_revision(environment_data))
     environment = ToolEnvironment.model_validate(environment_data)
     binding_data = dict(id='video-' + role_name + '-pi', revision='v1',
-        profile=profile, profile_revision='1', engine='pi', adapter_revision=PI_ADAPTER_REVISION,
+        profile=profile, profile_revision=profile_revision, engine='pi', adapter_revision=PI_ADAPTER_REVISION,
         bundle=dict(name=bundle.name, revision=bundle.revision),
         tool_environment=dict(name=environment.name, revision=environment.revision),
         model_policy=model.model_dump(mode='json'))
     fingerprint = binding_fingerprint(contract, bundle, environment, ExecutionBinding.model_validate(binding_data))
     binding_data['revision'] = 'binding-' + fingerprint[:20]
     binding = ExecutionBinding.model_validate(binding_data)
-    route = dict(profile=profile, profile_revision='1', binding_id=binding.id,
+    route = dict(profile=profile, profile_revision=profile_revision, binding_id=binding.id,
                  binding_revision=binding.revision, enabled=False)
     host_name = role_name + '-pi-' + fingerprint[:20]
     pool = deepcopy(source_pool)
@@ -128,7 +135,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     append_row(merged, 'kubernetes_workers', pool, ('pool_id',))
     host = HostConfig.model_validate(dict(schema_version=1, engine='pi',
         binding_id=binding.id, binding_revision=binding.revision,
-        profile=dict(name=profile, revision='1', enabled=False,
+        profile=dict(name=profile, revision=profile_revision, enabled=False,
             runtime_revision=environment.runtime_revision, image_digest=environment.image_digest,
             max_timeout_seconds=contract.max_timeout_seconds),
         model=dict(model=model.model, provider=model.provider, api='openai-responses',
@@ -145,7 +152,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     return merged, {profile: host.model_dump(mode='json', exclude_none=True)}, dict(
         schema=role_name + '-catalog-preparation.v1', before_sha256=digest(before),
         after_sha256=digest(merged), source_pool_id=source_pool_id,
-        combinations=[dict(profile=profile, profile_revision='1', binding_id=binding.id,
+        combinations=[dict(profile=profile, profile_revision=profile_revision, binding_id=binding.id,
             binding_revision=binding.revision, combination_sha256=fingerprint,
             acceptance_suite=SUITES[profile],
             worker_host_config_map=host_name, worker_pool_id=host_name,
@@ -159,6 +166,31 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
         caller_permission_update_required=True, route_enabled=False, pool_enabled=False,
         acceptance_created=False, uid_reserved=False, production_task_exercised=False,
         model_requests=0, secrets_created=False)
+
+
+def prepare_joint_plan_budget_candidate(current, *, expected_binding_id, expected_binding_revision,
+        worker_image, model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
+    """Append the extended planner contract with its own disabled execution binding."""
+    previous = registry(current)
+    source = previous.profiles().policy(JOINT_PLAN_PROFILE, '1')
+    selector = (expected_binding_id, expected_binding_revision)
+    require(source is not None and source.enabled and source.execution_binding is not None
+        and (source.execution_binding.binding_id, source.execution_binding.binding_revision) == selector,
+        'joint_plan_budget_active_binding_mismatch')
+    module = role(JOINT_PLAN_PROFILE)
+    require(source.execution_binding.bundle_revision == module.BUNDLE_REVISION,
+        'joint_plan_budget_source_bundle_mismatch')
+    pools = [pool for pool in current['kubernetes_workers'] if pool['enabled']
+             and (pool.get('binding_id'), pool.get('binding_revision')) == selector]
+    require(len(pools) == 1, 'joint_plan_budget_active_pool_required')
+    manifests, _ = measure_mixed_rendering_bundle(JOINT_PLAN_PROFILE)
+    candidate, hosts, report = prepare_mixed_rendering_catalog(current, profile=JOINT_PLAN_PROFILE,
+        profile_revision=JOINT_PLAN_TIMEOUT_PROFILE_REVISION, worker_image=worker_image,
+        resource_manifests=manifests, source_pool_id=pools[0]['pool_id'],
+        model_proxy_url=model_proxy_url)
+    report['caller_permission_update_required'] = not any(
+        JOINT_PLAN_PROFILE in row['profiles'] for row in current['callers'])
+    return candidate, hosts, report
 
 
 def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expected_binding_revision,

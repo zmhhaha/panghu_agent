@@ -970,11 +970,12 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
             scenario_args += ['--parent-evidence-dir', '/run/agent-probe-parent']
             scenario_mounts.append(dict(name='scenario-parent', mountPath='/run/agent-probe-parent', readOnly=True))
             scenario_volumes.append(dict(name='scenario-parent', hostPath=dict(path=str(prepared.parent_dir), type='Directory')))
-    # Use the exact fixed Worker image for both Pods, so the proxy also has the
-    # same neutral profile validators; no native Agent runs in the proxy.
-    large_staging = policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}
+    # Longer candidates need time for their full budget and handoff in both Pods.
+    from agent_service.profiles.video_joint_plan_mixed import PROFILE as joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION
+    extended_budget = ((policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'})
+        or (policy.name, policy.revision) == (joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION))
     items.append(obj('Pod', 'agent-service', name + '-proxy', spec={**base_spec,
-        'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if large_staging else 1200,
+        'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if extended_budget else 1200,
         'containers': [dict(name='proxy', image=worker_image, imagePullPolicy='IfNotPresent',
             command=command, args=['proxy', '--config', '/probe/config.json', '--worker-name', worker_name,
                 '--uid-start', str(uid_start), *scenario_args, *route_args], env=base_env, securityContext=security,
@@ -991,7 +992,7 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
         add=['CHOWN', 'DAC_OVERRIDE', 'KILL', 'SETUID', 'SETGID', 'SYS_ADMIN']),
         'appArmorProfile': dict(type='Localhost', localhostProfile='agent-capsule-inputs')}
     items.append(obj('Pod', 'agent-workers', worker_name, spec={**base_spec,
-        'activeDeadlineSeconds': policy.max_timeout_seconds + 90 if large_staging else 900,
+        'activeDeadlineSeconds': policy.max_timeout_seconds + 90 if extended_budget else 900,
         'nodeSelector': {'kubernetes.io/hostname': node},
         'containers': [dict(name='worker', image=worker_image, imagePullPolicy='IfNotPresent',
             command=command, args=['worker', '--proxy-origin', origin],

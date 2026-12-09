@@ -120,7 +120,7 @@ def capture(tmp_path,profile=PROFILES[0], *, rendering_foundation=False):
         model_round_trip=dict(api_mode='responses',status=200,response_sha256='9'*64))
     record=dict(schema_version='agent-candidate-probe.v1',candidate_only=True,candidate_scope_only=True,
         production_acceptance_created=False,production_routes_changed=False,
-        engine='pi',profile=profile,profile_revision='1',image_digest=envelope.image_digest,
+        engine='pi',profile=profile,profile_revision=envelope.profile_revision,image_digest=envelope.image_digest,
         binding_id=binding.id,binding_revision=binding.revision,
         combination_sha256=envelope.execution_binding.combination_sha256,
         execution_binding_sha256=envelope.execution_binding.sha256,

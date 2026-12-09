@@ -10,7 +10,8 @@ from agent_service.catalog import CATALOG_KEYS
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_worker_host import project_animation_worker_host
 from agent_service.deploy.mixed_rendering_catalog import (
-    PROFILES, SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog, role,
+    PROFILES, SUITES, measure_mixed_rendering_bundle, prepare_joint_plan_budget_candidate,
+    prepare_mixed_rendering_catalog, role,
 )
 from agent_service.deploy.video_catalog import registry
 from agent_service.model_proxy import profile_model_call_limit
@@ -18,6 +19,9 @@ from agent_service.profiles import implementation
 from agent_service.profiles import video_animation_film_module as previous_module
 from agent_service.profiles import video_joint_plan as previous_planner
 from agent_service.profiles import video_joint_plan_skills as previous_skills_planner
+from agent_service.profiles.video_joint_plan_mixed import (
+    PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
+)
 from agent_service.registry import TaskContract, required_model_capabilities
 from test_animation_review_catalog import IMAGE, public_config
 
@@ -73,6 +77,35 @@ def test_new_task_contract_cannot_reuse_an_old_output_schema_or_profile_revision
         **handler.limits.as_dict())
     with pytest.raises(ValueError): TaskContract.model_validate(fields)
     with pytest.raises(ValueError): implementation(handler.name, '2')
+
+
+def test_extended_joint_plan_budget_adds_a_binding_without_changing_the_current_route():
+    profile = JOINT_PLAN_PROFILE
+    manifests, _ = measure_mixed_rendering_bundle(profile)
+    live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
+        resource_manifests=manifests, source_pool_id='existing-pool')
+    binding = live['execution_bindings'][-1]
+    selector = (binding['id'], binding['revision'])
+    existing = registry(live).binding_policy(*selector)
+    binding['acceptance'] = dict(suite=SUITES[profile], report_sha256='c' * 64,
+        combination_sha256=existing.execution_binding.combination_sha256)
+    live['routes'][-1]['enabled'] = True
+    live['kubernetes_workers'][-1].update(enabled=True, uid_start=12000000, uid_count=65536)
+    baseline = deepcopy(live)
+
+    candidate, hosts, _ = prepare_joint_plan_budget_candidate(live, expected_binding_id=selector[0],
+        expected_binding_revision=selector[1], worker_image=IMAGE)
+
+    assert live == baseline
+    assert candidate['routes'][:-1] == baseline['routes']
+    assert candidate['kubernetes_workers'][:-1] == baseline['kubernetes_workers']
+    resolved = registry(candidate)
+    assert resolved.binding_policy(*selector).pins() == registry(live).binding_policy(*selector).pins()
+    assert resolved.profiles().policy(profile, '1').max_timeout_seconds == 600
+    _, policy, new_binding = candidate_config(hosts[profile])
+    assert policy.revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION
+    assert policy.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS
+    assert not policy.enabled and new_binding.revision != selector[1] and new_binding.acceptance is None
 
 
 @pytest.mark.parametrize(('profile', 'archived'), [

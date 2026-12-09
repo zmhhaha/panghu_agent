@@ -12,6 +12,8 @@ import time
 from agent_service.contracts import ServiceError, canonical_bytes
 from agent_service.profiles.video_joint_plan import (INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     planner_task)
+from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_SECONDS,
+    VideoJointPlanMixedProfile)
 from .mixed_rendering import validate_joint_plan_input, validate_joint_plan_result
 from .agent import VideoAgentGateway, _decode, _finite_number, _operation, _sha, _uuid
 from .skill_production_gateway import SkillProductionAgentGateway
@@ -64,8 +66,9 @@ class JointPlanAgentGateway(VideoAgentGateway):
         self.skill_adapter = skill_adapter
 
     def _skills(self, document=None):
-        role = JointPlanMixedAgentGateway if document and document.get('schema_version') == 'video-joint-plan-input.v2' else JointPlanSkillAgentGateway
-        return role(self.client, self.skill_adapter, self.profile_revision)
+        if document and document.get('schema_version') == 'video-joint-plan-input.v2':
+            return JointPlanMixedAgentGateway(self.client, self.skill_adapter, self.profile_revision)
+        return JointPlanSkillAgentGateway(self.client, self.skill_adapter)
 
     def _task(self, document, checksum):
         if document.get('schema_version') == 'video-joint-plan-input.v2':
@@ -108,7 +111,7 @@ class JointPlanAgentGateway(VideoAgentGateway):
         if document.get('skill_catalog') is not None:
             return self._skills(document).submit(operation_id, document, deadline_at, input_ref)
         if document.get('schema_version') == 'video-joint-plan-input.v1' and self.profile == PROFILE:
-            return HistoricalJointPlanAgentGateway(self.client, self.profile_revision).submit(operation_id, document, deadline_at, input_ref)
+            return HistoricalJointPlanAgentGateway(self.client).submit(operation_id, document, deadline_at, input_ref)
         key = self._key(operation_id)
         checksum = hashlib.sha256(self._document_bytes(document)).hexdigest()
         _require(type(input_ref) is dict and set(input_ref) == {'input_id', 'sha256', 'path', 'role'}
@@ -169,7 +172,7 @@ class JointPlanAgentGateway(VideoAgentGateway):
         if input_document.get('skill_catalog') is not None:
             return self._skills(input_document).collect(job_id, input_sha256, input_document)
         if input_document.get('schema_version') == 'video-joint-plan-input.v1' and self.profile == PROFILE:
-            return HistoricalJointPlanAgentGateway(self.client, self.profile_revision).collect(job_id, input_sha256, input_document)
+            return HistoricalJointPlanAgentGateway(self.client).collect(job_id, input_sha256, input_document)
         _require(_sha(input_sha256), 'invalid_joint_plan_input_ref', 422)
         job = self.poll(job_id)
         _require(job.get('state') == 'completed', 'joint_plan_result_not_ready', 409)
@@ -226,8 +229,10 @@ class JointPlanSkillAgentGateway(SkillProductionAgentGateway):
 
 
 class JointPlanMixedAgentGateway(JointPlanSkillAgentGateway):
-    profile = 'video.joint-plan.v3'
-    from agent_service.profiles.video_joint_plan_mixed import VideoJointPlanMixedProfile as profile_implementation
+    profile = PROFILE
+    max_timeout_seconds = JOINT_PLAN_TIMEOUT_SECONDS
+    previous_profile_revisions = ('1',)
+    profile_implementation = VideoJointPlanMixedProfile
 
     def _task(self, document, input_sha256):
         from agent_service.profiles.video_joint_plan_mixed import planner_task as task
