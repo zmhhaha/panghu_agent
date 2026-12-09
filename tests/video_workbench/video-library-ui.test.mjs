@@ -225,6 +225,131 @@ function mountedAnalysisLibrary(t, initial) {
 const analysisCards=host=>all(host).filter(node=>node.tagName==='ARTICLE'&&node.getAttribute('data-analysis-id'));
 const analysisAttempt=(host,id)=>all(host).find(node=>node.tagName==='BUTTON'&&node.getAttribute('data-analysis-id')===id);
 const analysisStatus=host=>all(host).find(node=>node.className==='video-status');
+function mountedPagedVideoLibrary(t, handle, {storage = memoryStorage(), search = ''} = {}) {
+  const document = videoFormDocument(), requests = [], scheduled = new Map();
+  let timer = 0;
+  const app = mountVideoLibrary(document, {root, storage, uuid: () => uuid, location: {search},
+    schedule: callback => { scheduled.set(++timer, callback); return timer; },
+    unschedule: id => scheduled.delete(id),
+    fetcher: async (url, options) => {
+      requests.push({url, method: options.method ?? 'GET'});
+      const value = await handle(url, options);
+      return {ok: true, status: 200, json: async () => value};
+    },
+  });
+  t.after(() => app.destroy());
+  return {app, requests, scheduled, get: id => document.getElementById(id)};
+}
+
+test('the video catalogue requests bounded film and sample pages and loads history only on expansion', async t => {
+  const initial = referenceAnalysisCatalog();
+  const analysis = initial.analyses.find(row => row.id === 'a-success');
+  const sample = project({reference_ids: ['ref-a'], preview_url: 'api/video-lab/projects/video-one/artifacts/poster'});
+  const {app, requests, scheduled, get} = mountedPagedVideoLibrary(t, url => {
+    if (url.pathname.endsWith('/analyses/a-success')) return analysis;
+    assert.ok(url.pathname.endsWith('/catalog'));
+    const query = url.searchParams, offset = Number(query.get('offset')), limit = Number(query.get('limit'));
+    const view = query.get('view'), mode = query.get('mode');
+    const metadata = {...catalog(), counts: {references: 16, projects: 1, samples: 1, analyses: 14},
+      active_count: 1, lookup: {}};
+    if (view === 'projects') return {...metadata, projects: [sample], references: [initial.references[0]],
+      pagination: {offset, limit, total: 1}};
+    if (view === 'reference_entries') {
+      assert.equal(query.get('reference_id'), 'ref-a');
+      assert.equal(mode, 'analyses');
+      return {...metadata, analyses: [analysis], pagination: {offset, limit, total: 14}};
+    }
+    assert.equal(view, 'references');
+    return {...metadata, references: [{...initial.references[offset ? 0 : 1], project_count: 0, analysis_count: offset ? 14 : 0}],
+      pagination: {offset, limit, total: 16}};
+  });
+  await app.ready;
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url.searchParams.get('limit'), '15');
+  assert.equal(scheduled.size, 1, 'an off-page active task still triggers polling');
+  assert.match(get('video-analyses').textContent, /霓虹城市/);
+  await get('video-next').handlers.click();
+  assert.equal(requests.at(-1).url.searchParams.get('offset'), '15');
+  assert.match(get('video-analyses').textContent, /山水漫游/);
+  assert.equal(analysisCards(get('video-analyses')).length, 0);
+  await clickButton(get('video-analyses'), '查看片段');
+  assert.equal(requests.at(-1).url.searchParams.get('limit'), '12');
+  await clickButton(get('video-analyses'), '查看分析与候选');
+  assert.ok(requests.at(-1).url.pathname.endsWith('/analyses/a-success'));
+  const history = detailsNamed(get('video-analysis-detail'), '分析历史');
+  assert.match(history.textContent, /14 次/);
+  await clickButton(history, '下一页');
+  assert.equal(requests.at(-1).url.searchParams.get('offset'), '12');
+  await clickButton(get('video-analysis-detail'), '返回视频学习库');
+  await get('video-browse-samples').handlers.click();
+  assert.equal(requests.at(-1).url.searchParams.get('view'), 'projects');
+  assert.equal(requests.at(-1).url.searchParams.get('limit'), '12');
+  assert.match(get('video-cards').textContent, /群体涟漪/);
+});
+
+test('the saved-reference picker loads its own pages and retains a selection outside the page', async t => {
+  const refs = referenceAnalysisCatalog().references;
+  const {app, get, requests} = mountedPagedVideoLibrary(t, url => {
+    const query = url.searchParams, offset = Number(query.get('offset')), limit = Number(query.get('limit'));
+    const metadata = {...catalog(), counts: {references: 13}, active_count: 0};
+    if (query.get('view') === 'saved_references') return {...metadata, references: [refs[offset ? 1 : 0]],
+      lookup: offset ? {reference: refs[0]} : {}, pagination: {offset, limit, total: 13}};
+    return {...metadata, references: [], analyses: [],
+      pagination: {offset, limit, total: query.get('view') === 'reference_entries' ? 0 : 13}};
+  });
+  await app.ready;
+  await get('video-new').handlers.click();
+  assert.equal(requests.length, 1);
+  get('video-reference-source').value = 'saved';
+  await get('video-reference-source').handlers.change();
+  assert.equal(requests.at(-1).url.searchParams.get('view'), 'saved_references');
+  const select = get('video-saved-reference');
+  select.value = 'ref-a';
+  await select.handlers.change();
+  await clickButton(get('video-saved-pages'), '下一页');
+  assert.equal(requests.at(-1).url.searchParams.get('reference_id'), 'ref-a');
+  assert.equal(requests.at(-1).url.searchParams.get('offset'), '12');
+  assert.deepEqual(select.children.map(option => option.value), ['', 'ref-a', 'ref-b']);
+  assert.equal(get('video-reference-id').value, 'ref-a');
+});
+
+test('a paid project lost from the selected catalogue page recovers through the ownership-scoped receipt', async t => {
+  const storage = memoryStorage();
+  const first = harness((_path, options) => {
+    if (options.method) throw Error('response lost');
+    return catalog();
+  }, storage);
+  await first.controller.refresh();
+  await first.controller.send('api/video-lab/projects', buildVideoProject(fields, ['ref-a'], uuid));
+  first.controller.destroy();
+  const recovered = project({id: 'off-page-project'});
+  const {app, requests} = mountedPagedVideoLibrary(t, url => {
+    if (url.pathname.endsWith('/projects/' + recovered.id)) return recovered;
+    const query = url.searchParams;
+    assert.ok(query.has('view') && query.has('limit'));
+    return {...catalog(), pagination: {offset: 0, limit: Number(query.get('limit')), total: 0},
+      lookup: query.get('request_id') === uuid ? {project: {id: recovered.id}, request_id: uuid} : {}};
+  }, {storage});
+  await app.ready;
+  assert.equal(app.controller.state.pending, null);
+  assert.equal(app.controller.state.detail.id, recovered.id);
+  assert.ok(requests.every(request => request.method === 'GET'));
+});
+
+test('an analysis deep link looks up its off-page reference and reads the correct immutable attempt', async t => {
+  const analysis = referenceAnalysisCatalog().analyses[0];
+  const {app, get, requests} = mountedPagedVideoLibrary(t, url => {
+    if (url.pathname.endsWith('/references/ref-a/analyses/a-success')) return analysis;
+    const query = url.searchParams;
+    return {...catalog(), pagination: {limit: Number(query.get('limit')), offset: 0, total: 0},
+      lookup: query.get('analysis_id') ? {analysis} : {}};
+  }, {search: '?analysis_id=a-success'});
+  await app.ready;
+  assert.equal(get('video-analysis-detail').hidden, false);
+  assert.match(get('video-analysis-detail').textContent, /HiddenWaterfall/);
+  assert.ok(requests.some(request => request.url.searchParams.get('analysis_id') === analysis.id));
+});
+
 async function clickButton(host,label) {
   const node=all(host).find(node=>node.tagName==='BUTTON'&&node.textContent===label);
   assert.ok(node,'missing button: '+label);await node.handlers.click();

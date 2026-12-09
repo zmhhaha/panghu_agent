@@ -59,7 +59,7 @@ def test_video_upload_project_media_and_owner_survive_both_hops(peers, real_mp4)
     status, project, _ = public_request(public, 'POST', PREFIX + '/projects', project_body)
     assert status == 202, project
     assert project['references'][0]['url'].startswith(PREFIX)
-    status, catalogue, _ = public_request(public, 'GET', PREFIX + '/catalog')
+    status, catalogue, _ = public_request(public, 'GET', PREFIX + '/catalog?view=reference_entries&mode=projects&reference_id=' + reference['id'])
     assert status == 200 and catalogue['projects'][0]['id'] == project['id']
     assert not author.submissions and not reviewer.submissions and not renderer.calls
 
@@ -80,7 +80,7 @@ def test_analysis_post_get_stop_are_explicit_and_never_create_project(peers, rea
     service.advance(USER, analysis['id'])
     status, stopped, _ = public_request(public, 'GET', path + '/' + analysis['id'])
     assert status == 200 and stopped['state'] == 'cancelled'
-    status, catalogue, _ = public_request(public, 'GET', PREFIX + '/catalog')
+    status, catalogue, _ = public_request(public, 'GET', PREFIX + '/catalog?view=reference_entries&mode=analyses&reference_id=' + reference['id'])
     assert status == 200 and catalogue['analyses'][0]['id'] == analysis['id']
     assert catalogue['references'][0]['id'] == reference['id'] and not catalogue['projects']
     assert not author.submissions and not reviewer.submissions and not renderer.calls

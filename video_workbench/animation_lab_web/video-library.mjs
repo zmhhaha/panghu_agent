@@ -102,11 +102,30 @@ export async function analyzeVideoSelection(controller, fields, file, onReferenc
   if (success && controller.state.analysis?.reference_id) onReference(videoId(controller.state.analysis.reference_id));
   return success;
 }
+function videoCatalogPath(filters) {
+  const params = new URLSearchParams(Object.entries(filters ?? {}).filter(([, value]) =>
+    value !== null && value !== undefined && value !== ''));
+  return VIDEO_API + 'catalog' + (params.size ? '?' + params : '');
+}
+
+function pendingCatalogFilters(pending) {
+  if (!pending) return {};
+  const project = /^api\/video-lab\/projects\/([^/]+)\//.exec(pending.path);
+  const analysis = /^api\/video-lab\/references\/[^/]+\/analyses\/([^/]+)\/stop$/.exec(pending.path);
+  return {
+    request_id: pending.body.request_id,
+    project_id: project ? decodeURIComponent(project[1]) : undefined,
+    analysis_id: analysis ? decodeURIComponent(analysis[1]) : undefined,
+  };
+}
+
 export class VideoLibraryController {
   constructor({request, root, storage = null, uuid = () => globalThis.crypto.randomUUID(),
-    schedule = (fn, ms) => setTimeout(fn, ms), unschedule = id => clearTimeout(id), onChange = () => {}}) {
+    schedule = (fn, ms) => setTimeout(fn, ms), unschedule = id => clearTimeout(id), onChange = () => {},
+    catalogFilters = () => null, onCatalog = () => {}, detailVisible = () => true}) {
     this.request = request; this.root = root; this.storage = storage; this.uuid = uuid;
     this.schedule = schedule; this.unschedule = unschedule; this.onChange = onChange; this.timer = null; this.closed = false;
+    this.catalogFilters = catalogFilters; this.onCatalog = onCatalog; this.detailVisible = detailVisible;
     this.readEpoch = 0; this.detailEpoch = 0; this.ownerEpoch = 0; this.ownerLoad = null; this.writeReady = false;
     this.state = {catalog: null, detail: null, busy: false, message: '', pending: null, pendingInvalid: false, pendingLoading: false, owner_key: null, lastRead: null};
   }
@@ -170,27 +189,37 @@ export class VideoLibraryController {
   poll() {
     if (this.timer !== null) this.unschedule(this.timer);
     this.timer = null;
-    if (!this.closed && (videoIsActive(this.state.detail) || rows(this.state.catalog?.projects).some(videoIsActive)
+    if (!this.closed && (Number(this.state.catalog?.active_count) > 0 || videoIsActive(this.state.detail) || rows(this.state.catalog?.projects).some(videoIsActive)
       || rows(this.state.catalog?.analyses).some(row => !['completed', 'failed', 'cancelled'].includes(row.state)) || this.state.pending)) {
-      this.timer = this.schedule(() => { this.timer = null; return this.refresh(); }, 5000);
+      this.timer = this.schedule(() => { this.timer = null; return this.refresh({polling: true}); }, 5000);
     }
   }
-  async refresh() {
+  async refresh({polling = false} = {}) {
     const epoch = ++this.readEpoch;
+    const filters = this.catalogFilters();
+    const pending = this.state.pending;
+    const path = videoCatalogPath(filters);
     try {
-      const catalog = await this.request(VIDEO_API + 'catalog');
+      const catalog = await this.request(videoCatalogPath(filters ? {...filters, ...pendingCatalogFilters(pending)} : null));
       if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
       if (!ownerKey(catalog?.owner_key) || !text(catalog?.csrf_token)) throw Error('目录缺少当前账号的授权信息，请刷新核对');
       await this.useOwner(catalog.owner_key);
       if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
-      this.state.catalog = catalog; this.writeReady = !this.state.pendingInvalid;
+      this.state.catalog = catalog; this.state.catalogPath = path; this.writeReady = !this.state.pendingInvalid;
       const detailId = this.state.detail?.id, detailEpoch = this.detailEpoch;
-      if (detailId) {
+      if (detailId && this.detailVisible()) {
         const detail = await this.request(videoRequestPath(detailId));
         if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
         if (detailEpoch === this.detailEpoch && this.state.detail?.id === detailId) this.state.detail = detail;
       }
-      const recovered = await this.reconcilePending();
+      let lookup = catalog.lookup;
+      if (catalog.pagination && this.state.pending && pending !== this.state.pending) {
+        const recovery = await this.request(videoCatalogPath({view: filters?.view ?? 'projects', limit: 1,
+          ...pendingCatalogFilters(this.state.pending)}));
+        if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
+        if (recovery.owner_key === this.state.owner_key) lookup = recovery.lookup;
+      }
+      const recovered = await this.reconcilePending(lookup);
       if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
       if (recovered && !Array.isArray(recovered.experiments)) {
         const detailEpoch = this.detailEpoch, owner = this.state.owner_key;
@@ -199,6 +228,11 @@ export class VideoLibraryController {
       }
       this.state.lastRead = new Date();
       if (!this.state.pending && !this.state.pendingInvalid) this.state.message = '';
+      this.changed();
+      await this.onCatalog(catalog, () => epoch === this.readEpoch && !this.closed, polling);
+      if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
+      this.poll();
+      return this.state.catalog;
     } catch (error) {
       if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
       this.writeReady = false; if (this.state.catalog) this.state.catalog = {...this.state.catalog, csrf_token: ''};
@@ -206,10 +240,21 @@ export class VideoLibraryController {
     }
     this.changed(); this.poll(); return this.state.catalog;
   }
-  async reconcilePending() {
+  async reconcilePending(lookup) {
+    if (this.state.busy) return;
     const pending = this.state.pending, requestId = pending?.body?.request_id;
-    if (pending?.path === VIDEO_API + 'references') return;
-    const projects = [...rows(this.state.catalog?.projects), ...(this.state.detail ? [this.state.detail] : [])];
+    if (pending?.path === VIDEO_API + 'references') {
+      const reference = lookup?.reference;
+      if (reference && requestId && (reference.request_id === requestId || lookup.request_id === requestId)) {
+        const next = structuredClone(pending.continuation);
+        if (next.path === VIDEO_API + 'references/pending/analyses') {
+          next.path = VIDEO_API + 'references/' + encodeURIComponent(videoId(reference.id)) + '/analyses';
+        } else next.body.reference_ids = [videoId(reference.id)];
+        await this.setPending(next);
+      }
+      return;
+    }
+    const projects = [lookup?.project, ...rows(this.state.catalog?.projects), this.state.detail].filter(Boolean);
     if (pending && !requestId) {
       const match = /^api\/video-lab\/projects\/([^/]+)\/(stop|adopt)$/.exec(pending.path);
       const project = match && projects.find(row => row.id === decodeURIComponent(match[1]));
@@ -218,12 +263,17 @@ export class VideoLibraryController {
       if (match) return;
     }
     if (/^api\/video-lab\/references\/[^/]+\/analyses/.test(pending?.path ?? '')) {
-      const found = rows(this.state.catalog?.analyses).find(row => requestId ? row.request_id === requestId
-        : pending.path.includes('/' + row.id + '/stop') && ['completed', 'failed', 'cancelled'].includes(row.state));
-      if (found) { await this.setPending(null); return; }
+      const found = [lookup?.analysis, ...rows(this.state.catalog?.analyses)].filter(Boolean).find(row => requestId
+        ? row.request_id === requestId || row === lookup?.analysis && lookup.request_id === requestId
+        : pending.path.endsWith('/' + row.id + '/stop') && ['completed', 'failed', 'cancelled'].includes(row.state));
+      if (found) {
+        if (await this.setPending(null)) this.state.analysis = found;
+        return;
+      }
     }
     if (!requestId) return;
     const found = projects.find(project => project.request_id === requestId || project.latest_experiment_request_id === requestId
+      || project === lookup?.project && (lookup.request_id === requestId || lookup.experiment?.request_id === requestId)
       || rows(project.experiments).some(experiment => experiment.request_id === requestId));
     if (found) {
       const owner = this.state.owner_key, epoch = this.ownerEpoch;
@@ -497,6 +547,7 @@ export function renderVideoCard(doc, project, {root, onOpen, filmTitle}) {
     + (videoCandidates(project).length ? ' · ' + videoCandidates(project).length + ' 份作品' : ''))); article.append(body); return article;
 }
 const analysisCandidates = analysis => rows(analysis?.candidates ?? analysis?.candidate_segments);
+const analysisCandidateCount = analysis => analysis.candidate_count ?? analysisCandidates(analysis).length;
 const analysisCreatedAt = analysis => typeof analysis?.created_at === 'number' && Number.isFinite(analysis.created_at)
   ? analysis.created_at : -Infinity;
 export function groupVideoAnalyses(analyses) {
@@ -524,13 +575,15 @@ const analysisDate = analysis => Number.isFinite(analysisCreatedAt(analysis))
 const analysisHistoryKey = analysis => text(analysis.reference_id).trim()
   ? viewKey('analysis-history', 'reference', analysis.reference_id)
   : viewKey('analysis-history', 'unknown-reference', analysis.id);
+const analysisIsActive = analysis => analysis && !['completed', 'failed', 'cancelled'].includes(analysis.state);
 function analysisState(analysis) {
   return ({queued: '等待分析', running: '正在分析', observing_reference: '正在补充参考画面', stopping: '正在停止分析', failed: '分析失败',
     cancelled: '分析已停止', submission_unknown: '提交结果待核对'})[analysis.state]
-    ?? (analysis.state === 'completed' ? analysisCandidates(analysis).length ? '待选学习片段' : '分析已结束' : videoState(analysis.state));
+    ?? (analysis.state === 'completed' ? analysisCandidateCount(analysis) ? '待选学习片段' : '分析已结束' : videoState(analysis.state));
 }
 
 const VIDEO_BROWSE_PAGE_SIZE = {films: 15, samples: 12};
+const VIDEO_REFERENCE_PAGE_SIZE = 12;
 const browseText = value => text(value).trim().toLocaleLowerCase();
 const browseTime = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 const browseDuration = seconds => {
@@ -592,16 +645,34 @@ function videoBrowseIndex(catalog, analyses, root) {
     film.descriptionSource = description?.description_source;
     film.projects.sort((a, b) => (browseTime(a.project.start_seconds) ?? Infinity) - (browseTime(b.project.start_seconds) ?? Infinity));
   }
-  return {films: [...films.values()].sort((a, b) => b.updated - a.updated), samples};
+  const filmRows = [...films.values()];
+  if (!catalog?.pagination) filmRows.sort((a, b) => b.updated - a.updated);
+  return {films: filmRows, samples};
 }
 
-function renderVideoFilmRow(doc, film, {open, onToggle, onProject, onAnalysis, bodyId}) {
+function videoPageControls(doc, pagination, name, onPage) {
+  if (!pagination || pagination.total <= pagination.limit) return null;
+  const {total, limit, offset} = pagination;
+  const nav = el(doc, 'nav', 'video-pagination');
+  nav.setAttribute('aria-label', name);
+  const prev = button(doc, '上一页', () => onPage(Math.max(0, offset - limit)), {className: 'button secondary'});
+  prev.disabled = offset === 0;
+  const next = button(doc, '下一页', () => onPage(offset + limit), {className: 'button secondary'});
+  next.disabled = offset + limit >= total;
+  nav.append(prev, el(doc, 'span', 'small muted', '第 ' + (Math.floor(offset / limit) + 1) + ' / ' + Math.ceil(total / limit) + ' 页'), next);
+  return nav;
+}
+
+function renderVideoFilmRow(doc, film, {open, onToggle, onProject, onAnalysis, bodyId, pages, onPage}) {
   const row = el(doc, 'article', 'video-film-row');
-  const sampleCount = film.projects.filter(entry => entry.hasSample).length;
-  const analysisCount = film.analyses.reduce((count, group) => count + group.history.length, 0);
+  const summaryRef = film.references[0];
+  const sampleCount = summaryRef?.sample_count ?? film.projects.filter(entry => entry.hasSample).length;
+  const projectCount = summaryRef?.project_count ?? film.projects.length;
+  const analysisCount = summaryRef?.analysis_count ?? film.analyses.reduce((count, group) => count + group.history.length, 0);
   const duration = browseTime(film.references[0]?.duration_seconds);
-  const meta = [duration !== null ? browseDuration(duration) : '', sampleCount + ' 支样片',
-    film.projects.length > sampleCount ? (film.projects.length - sampleCount) + ' 个无样片项目' : '',
+  const meta = [duration !== null ? browseDuration(duration) : '',
+    pages && summaryRef?.sample_count === undefined ? projectCount + ' 个项目' : sampleCount + ' 支样片',
+    (!pages || summaryRef?.sample_count !== undefined) && projectCount > sampleCount ? (projectCount - sampleCount) + ' 个无样片项目' : '',
     analysisCount ? analysisCount + ' 次分析' : ''].filter(Boolean);
   const summary = el(doc, 'div', 'video-film-header');
   const placeholder = () => {
@@ -634,7 +705,7 @@ function renderVideoFilmRow(doc, film, {open, onToggle, onProject, onAnalysis, b
   body.id = bodyId;
   const toggle = button(doc, '', () => {
     setExpanded(body.hidden);
-    onToggle(!body.hidden);
+    return onToggle(!body.hidden);
   }, {className: 'button secondary video-film-toggle'});
   toggle.setAttribute('aria-controls', bodyId);
   function setExpanded(expanded) {
@@ -659,12 +730,19 @@ function renderVideoFilmRow(doc, film, {open, onToggle, onProject, onAnalysis, b
     }
     body.append(projects);
   }
+  const projectsPage = videoPageControls(doc, pages?.projects?.pagination, '片段项目分页', offset => onPage('projects', offset));
+  if (projectsPage) body.append(projectsPage);
   for (const group of film.analyses) {
     const analysis = group.latest;
     const reference = film.references.find(ref => ref.id === group.reference_id);
     body.append(renderVideoAnalysisCard(doc, analysis, {history: group.history, reference, onOpen: onAnalysis}));
   }
-  if (!film.projects.length && !film.analyses.length) body.append(el(doc, 'p', 'small muted', '已登记参考视频，尚无学习项目或分析。'));
+  const analysesPage = videoPageControls(doc, pages?.analyses?.pagination, '参考分析分页', offset => onPage('analyses', offset));
+  if (analysesPage) body.append(analysesPage);
+  if (!film.projects.length && !film.analyses.length) {
+    const loading = pages && (projectCount > 0 && !pages.projects || analysisCount > 0 && !pages.analyses);
+    body.append(el(doc, 'p', 'small muted', loading ? '正在读取学习项目和分析…' : '已登记参考视频，尚无学习项目或分析。'));
+  }
   row.append(body);
   return row;
 }
@@ -678,35 +756,40 @@ export function renderVideoAnalysisCard(doc, analysis, {reference = null, histor
   body.append(button(doc, reference?.file_name || '参考视频分析', () => onOpen(analysis.id), {className: 'effect-title'}),
     el(doc, 'p', 'card-goal', text(analysis.goal).slice(0, 160) || '分析参考视频中的可学习效果片段。'),
     el(doc, 'span', 'badge', analysisState(analysis)));
-  const count = analysisCandidates(analysis).length;
+  const count = analysisCandidateCount(analysis);
   if (analysis.error) body.append(el(doc, 'p', 'small muted', '分析执行信息：' + (analysis.error.code ?? analysis.error)));
   body.append(el(doc, 'div', 'card-meta', history.length + ' 次分析 · ' + (count ? count + ' 个候选片段' : '候选片段尚未生成')),
     button(doc, '查看分析与候选', () => onOpen(analysis.id)));
   article.append(body); return article;
 }
 export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null, locked = false,
-  history = [analysis], onSelectAnalysis = () => {}, onBack = () => {}, onStop = () => {}, onChoose = () => {}, backLabel = '返回视频学习库'} = {}) {
+  history = [analysis], historyPage = null, onHistoryPage = () => {}, onSelectAnalysis = () => {},
+  onBack = () => {}, onStop = () => {}, onChoose = () => {}, backLabel = '返回视频学习库'} = {}) {
   reference = analysis.reference_observation ?? reference;
   const fragment = doc.createDocumentFragment(), header = el(doc, 'div', 'detail-heading'), intro = el(doc, 'div');
   intro.append(el(doc, 'p', 'eyebrow', '参考视频分析'), el(doc, 'h1', '', reference?.file_name || '参考视频分析'),
     el(doc, 'p', 'muted', analysis.goal)); header.append(intro);
   fragment.append(button(doc, backLabel, onBack), header);
   const attempts = stateKey(el(doc, 'details', 'technical-details video-analysis-history'), analysisHistoryKey(analysis));
-  attempts.append(el(doc, 'summary', '', '分析历史（' + history.length + ' 次）'));
+  attempts.append(el(doc, 'summary', '', '分析历史（' + (historyPage?.total ?? history.length) + ' 次）'));
   const historyList = el(doc, 'ol', 'video-history');
   for (const [index, attempt] of history.entries()) {
     const item = el(doc, 'li'), content = el(doc, 'div');
-    content.append(el(doc, 'strong', '', (index === 0 ? '最新分析' : '历史分析') + ' · ' + analysisState(attempt)),
+    content.append(el(doc, 'strong', '', (index === 0 && !historyPage?.offset ? '最新分析' : '历史分析') + ' · ' + analysisState(attempt)),
       el(doc, 'p', 'small muted', analysisDate(attempt)), el(doc, 'p', 'small muted', text(attempt.goal).slice(0, 160)));
     if (attempt.error) content.append(el(doc, 'p', 'small muted', '分析执行信息：' + (attempt.error.code ?? attempt.error)));
-    const select = button(doc, attempt.id === analysis.id ? '正在查看' : '查看这次分析', () => onSelectAnalysis(attempt.id));
+    const select = button(doc, attempt.id === analysis.id ? '正在查看' : '查看这次分析',
+      () => onSelectAnalysis(attempt.id, attempt.reference_id));
     select.setAttribute('aria-pressed', String(attempt.id === analysis.id));
     select.setAttribute('data-analysis-id', attempt.id);
     item.append(content, select); historyList.append(item);
   }
-  attempts.append(historyList); fragment.append(attempts);
+  attempts.append(historyList);
+  const pages = videoPageControls(doc, historyPage, '分析历史分页', onHistoryPage);
+  if (pages) attempts.append(pages);
+  fragment.append(attempts);
   const status = el(doc, 'div', 'video-status'); status.append(el(doc, 'strong', '', analysisState(analysis)),
-    el(doc, 'p', 'small muted', (history[0]?.id === analysis.id ? '最新分析' : '正在查看历史分析') + ' · ' + analysisDate(analysis)),
+    el(doc, 'p', 'small muted', (!historyPage?.offset && history[0]?.id === analysis.id ? '最新分析' : '正在查看分析') + ' · ' + analysisDate(analysis)),
     el(doc, 'p', 'small muted', '先查看候选，再选择要学习的片段。选择只填写需求，点击“开始视频学习”才会制作。'));
   if (!['completed', 'failed', 'cancelled'].includes(analysis.state)) status.append(button(doc, '停止本次分析', onStop,
     {disabled: locked || analysis.state === 'stopping'}));
@@ -860,7 +943,8 @@ export function updateVideoDetail(doc, host, project, options) {
   return updateVideoView(host, viewKey(options.ownerKey ?? null, project.id), signature, () => renderVideoDetail(doc, project, options));
 }
 export function updateVideoAnalysisDetail(doc, host, analysis, options) {
-  const signature = JSON.stringify({analysis, history: options.history, reference: options.reference, locked: options.locked, backLabel: options.backLabel},
+  const signature = JSON.stringify({analysis, history: options.history, historyPage: options.historyPage,
+    reference: options.reference, locked: options.locked, backLabel: options.backLabel},
     (key, value) => key === 'updated_at' ? undefined : value);
   return updateVideoView(host, viewKey(options.ownerKey ?? null, analysisHistoryKey(analysis)), signature,
     () => renderVideoAnalysisDetail(doc, analysis, options));
@@ -910,14 +994,24 @@ function updateVideoView(host, scope, signature, render) {
 }
 
 export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location?.href), fetcher = globalThis.fetch,
-  storage = browserStorage(), uuid, schedule, unschedule, URLObject = globalThis.URL} = {}) {
+  storage = browserStorage(), uuid, schedule, unschedule, URLObject = globalThis.URL,
+  location = doc.defaultView?.location} = {}) {
   const $ = id => doc.getElementById(id), app = $('video-library-app'); if (!app) return null;
   let formMode = null, shown = 'home', selectedId = null, transferCandidateId = null, transferProjectId = null, previewUrl = null, controller;
   let referencesSignature = '', renderedOwner = null, selectedAnalysisId = null, analysisReturnTo = 'home';
   let browseMode = 'films', indexedCatalog, indexedGroups, browseIndex, homeScroll = 0, visiblePageSignature;
+  let selectedAnalysis = null, analysisEpoch = 0, historyReferenceId = null, selectionReference = null, searchTimer, pickerTimer;
+  let pickerPage = null, pickerEpoch = 0, pickerLoaded = false, ownerPageChanged = false;
+  const referenceEntries = new Map();
   const browseState = {films: {query: '', page: 1}, samples: {query: '', page: 1}};
   const expandedFilms = new Set();
   const currentCatalog = state => state.catalog?.owner_key === state.owner_key ? state.catalog : null;
+  const catalogFilters = () => ({
+    view: browseMode === 'films' ? 'references' : 'projects',
+    limit: VIDEO_BROWSE_PAGE_SIZE[browseMode],
+    offset: (browseState[browseMode].page - 1) * VIDEO_BROWSE_PAGE_SIZE[browseMode],
+    q: browseState[browseMode].query.trim(),
+  });
   const request = async (path, options = {}) => {
     const headers = {Accept: 'application/json'};
     if (options.method === 'POST') Object.assign(headers, {'Content-Type': 'application/json', 'X-Animation-Lab': '1',
@@ -957,9 +1051,36 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     }
     if (leavingHome || returning) doc.defaultView?.scrollTo(0, returning ? homeScroll : 0);
   };
-  const openAnalysis = (id, origin = 'home') => {
-    if (!rows(currentCatalog(controller.state)?.analyses).some(row => row.id === id)) return;
-    selectedAnalysisId = id; analysisReturnTo = origin; show('analysis'); render(controller.state);
+  const recordsFrom = field => [
+    ...rows(currentCatalog(controller.state)?.[field]), ...rows(pickerPage?.[field]),
+    ...Array.from(referenceEntries.values()).flatMap(entry => [...rows(entry.projects?.[field]), ...rows(entry.analyses?.[field])]),
+  ];
+  const refreshAnalysis = async (id, referenceId, epoch) => {
+    const analysis = await request(VIDEO_API + 'references/' + encodeURIComponent(videoId(referenceId))
+      + '/analyses/' + encodeURIComponent(videoId(id)));
+    if (epoch === analysisEpoch && shown === 'analysis' && analysis.id === id && analysis.reference_id === referenceId) {
+      selectedAnalysis = analysis;
+      render(controller.state);
+    }
+  };
+  const openAnalysis = (id, origin = 'home', referenceId = null, historyId = referenceId) => {
+    const analysis = recordsFrom('analyses').find(row => row.id === id);
+    if (!analysis && !referenceId) return;
+    const paged = Boolean(controller.state.catalog?.pagination);
+    selectedAnalysisId = id; selectedAnalysis = paged ? null : analysis; analysisReturnTo = origin;
+    historyReferenceId = historyId ?? analysis?.reference_id;
+    show('analysis'); render(controller.state);
+    if (paged) {
+      const epoch = ++analysisEpoch;
+      const ref = referenceId ?? analysis.reference_id;
+      return Promise.all([refreshAnalysis(id, ref, epoch).catch(error => {
+        if (epoch === analysisEpoch && shown === 'analysis') {
+          show(analysisReturnTo);
+          controller.setMessage(errorMessage(error));
+        }
+      }), ...(!referenceEntries.get(historyReferenceId)?.analyses
+        ? [loadReferenceEntries(historyReferenceId, 'analyses')] : [])]);
+    }
   };
   const openProject = async id => {
     selectedId = null;
@@ -971,45 +1092,115 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     indexedGroups = groupVideoAnalyses(catalog?.analyses);
     browseIndex = videoBrowseIndex(catalog, indexedGroups, root);
   };
+  const loadReferenceEntries = async (referenceId, mode, offset = 0) => {
+    const owner = controller.state.owner_key;
+    const entry = referenceEntries.get(referenceId) ?? {};
+    referenceEntries.delete(referenceId);
+    referenceEntries.set(referenceId, entry);
+    if (referenceEntries.size > 45) referenceEntries.delete(referenceEntries.keys().next().value);
+    const inFlight = entry[mode + 'Request'];
+    if (inFlight?.offset === offset) return inFlight.promise;
+    const token = {offset};
+    entry[mode + 'Request'] = token;
+    token.promise = request(videoCatalogPath({view: 'reference_entries', reference_id: referenceId, mode,
+      limit: VIDEO_REFERENCE_PAGE_SIZE, offset})).then(page => {
+      if (entry[mode + 'Request'] !== token || page.owner_key !== owner || controller.state.owner_key !== owner
+          || controller.closed) return;
+      entry[mode] = page;
+      render(controller.state);
+    }).catch(error => {
+      if (entry[mode + 'Request'] === token && controller.state.owner_key === owner && !controller.closed) {
+        controller.setMessage(errorMessage(error));
+      }
+    }).finally(() => {
+      if (entry[mode + 'Request'] === token) delete entry[mode + 'Request'];
+    });
+    return token.promise;
+  };
+  const loadFilmEntries = (film, refresh = false, polling = false) => {
+    const ref = film.references[0];
+    if (!ref) return [];
+    const entry = referenceEntries.get(ref.id);
+    const counts = {projects: ref.project_count, analyses: ref.analysis_count};
+    return ['projects', 'analyses'].filter(mode => {
+      const page = entry?.[mode];
+      if (!page) return counts[mode] !== 0;
+      if (!refresh) return false;
+      if (!polling) return true;
+      return Number.isInteger(counts[mode]) && page.pagination?.total !== counts[mode]
+        || rows(page[mode]).some(mode === 'projects' ? videoIsActive : analysisIsActive);
+    }).map(mode => loadReferenceEntries(ref.id, mode, entry?.[mode]?.pagination?.offset ?? 0));
+  };
   const renderCards = () => {
     const catalog = currentCatalog(controller.state);
-    indexCatalog(catalog);
+    const paged = Boolean(catalog?.pagination);
+    const matches = !paged || controller.state.catalogPath === videoCatalogPath(catalogFilters());
+    indexCatalog(matches ? catalog : null);
     const {films, samples} = browseIndex;
     const byFilm = browseMode === 'films', state = browseState[browseMode], needle = browseText(state.query);
     const results = byFilm ? films.filter(film => [film.title, ...film.references.map(ref => ref.file_name)]
       .some(title => browseText(title).includes(needle)))
       : samples.filter(({project}) => browseText(project.title).includes(needle));
-    const size = VIDEO_BROWSE_PAGE_SIZE[browseMode], pages = Math.max(1, Math.ceil(results.length / size));
-    state.page = Math.min(state.page, pages);
+    const size = catalog?.pagination?.limit ?? VIDEO_BROWSE_PAGE_SIZE[browseMode];
+    const total = paged ? catalog.pagination.total : results.length;
+    const pages = Math.max(1, Math.ceil(total / size));
+    if (!paged) state.page = Math.min(state.page, pages);
     const offset = (state.page - 1) * size;
-    const page = results.slice(offset, offset + size);
+    const page = paged ? byFilm ? films : samples : results.slice(offset, offset + size);
     const host = $(byFilm ? 'video-analyses' : 'video-cards');
-    $('video-analyses-section').hidden = !byFilm || !films.length;
-    $('video-cards').hidden = byFilm || !films.length;
-    const displayPage = byFilm ? page : page.map(({project, film}) => ({project, title: film.references.length ? film.title : null}));
-    const signature = JSON.stringify([browseMode, state.page, Boolean(films.length), Boolean(needle), displayPage],
+    $('video-analyses-section').hidden = !byFilm || (!paged && !films.length);
+    $('video-cards').hidden = byFilm || (!paged && !films.length);
+    const displayPage = byFilm ? page.map(film => {
+      const entry = paged && referenceEntries.get(film.references[0]?.id);
+      if (!entry || !expandedFilms.has(film.key)) return film;
+      const groups = groupVideoAnalyses(entry.analyses?.analyses);
+      const linked = videoBrowseIndex({references: film.references, projects: entry.projects?.projects, pagination: {}}, groups, root);
+      return {...film, projects: linked.films.flatMap(row => row.projects), analyses: groups};
+    }) : page.map(({project, film}) => ({project, title: film.references.length ? film.title : null}));
+    const signature = JSON.stringify([browseMode, state.page, matches, Boolean(films.length), Boolean(needle),
+      displayPage, byFilm && displayPage.map(film => {
+        const entry = referenceEntries.get(film.references[0]?.id);
+        return [entry?.projects?.pagination, entry?.analyses?.pagination];
+      })],
       (key, value) => key === 'updated_at' ? undefined : value);
     if (signature !== visiblePageSignature) {
       visiblePageSignature = signature;
       const nodes = byFilm ? displayPage.map((film, index) => renderVideoFilmRow(doc, film, {
         bodyId: 'video-film-contents-' + index,
         open: expandedFilms.has(film.key),
-        onToggle: open => { if (open) expandedFilms.add(film.key); else expandedFilms.delete(film.key); },
-        onProject: openProject, onAnalysis: id => openAnalysis(id),
+        onToggle: async open => {
+          if (open) {
+            expandedFilms.add(film.key);
+            renderCards();
+            if (paged) await Promise.all(loadFilmEntries(film));
+          } else expandedFilms.delete(film.key);
+        },
+        pages: paged ? referenceEntries.get(film.references[0]?.id) ?? {} : null,
+        onPage: (mode, index) => loadReferenceEntries(film.references[0]?.id, mode, index),
+        onProject: openProject, onAnalysis: id => {
+          const ref = film.analyses.find(group => group.latest.id === id)?.latest.reference_id;
+          return openAnalysis(id, 'home', ref, film.references[0]?.id);
+        },
       })) : displayPage.map(({project, title}) => renderVideoCard(doc, project, {root, onOpen: openProject, filmTitle: title}));
-      if (films.length && !nodes.length) nodes.push(el(doc, 'p', 'muted', needle ? '没有符合条件的' + (byFilm ? '原片。' : '样片。') : '样片尚未生成。'));
+      if (!matches) nodes.push(el(doc, 'p', 'muted', '正在读取…'));
+      else if ((paged ? catalog.counts?.references || catalog.counts?.projects || needle : films.length) && !nodes.length) {
+        nodes.push(el(doc, 'p', 'muted', needle ? '没有符合条件的' + (byFilm ? '原片。' : '样片。') : '样片尚未生成。'));
+      }
       host.replaceChildren(...nodes);
     }
-    const analysesCount = rows(catalog?.analyses).length;
-    const count = films.length + ' 部原片 · ' + samples.length + ' 支样片';
+    const analysesCount = catalog?.counts?.analyses ?? rows(catalog?.analyses).length;
+    const filmCount = catalog?.counts?.references ?? films.length;
+    const sampleCount = catalog?.counts?.samples ?? (paged ? (!byFilm && !needle ? total : null) : samples.length);
+    const count = filmCount + ' 部原片' + (sampleCount === null ? '' : ' · ' + sampleCount + ' 支样片');
     $('video-count').textContent = catalog ? count + (analysesCount ? ' · ' + analysesCount + ' 次分析' : '') : '';
-    $('video-empty').hidden = !catalog || films.length > 0;
-    $('video-pagination').hidden = pages <= 1;
-    $('video-prev').disabled = state.page === 1;
-    $('video-next').disabled = state.page === pages;
+    $('video-empty').hidden = !catalog || filmCount > 0 || Boolean(needle);
+    $('video-pagination').hidden = !matches || pages <= 1;
+    $('video-prev').disabled = !matches || state.page <= 1;
+    $('video-next').disabled = !matches || state.page >= pages;
     $('video-page').textContent = '第 ' + state.page + ' / ' + pages + ' 页';
   };
-  const setBrowseMode = mode => {
+  const setBrowseMode = (mode, refresh = true) => {
+    clearTimeout(searchTimer);
     browseMode = mode;
     const films = mode === 'films';
     $('video-search-label').textContent = films ? '查找原片' : '查找样片';
@@ -1018,14 +1209,84 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     $('video-browse-films').setAttribute('aria-pressed', String(films));
     $('video-browse-samples').setAttribute('aria-pressed', String(!films));
     renderCards();
+    if (refresh && controller.state.catalog?.pagination) return controller.refresh();
+  };
+  const loadPickerPage = async (offset = 0) => {
+    if (!controller.state.catalog?.pagination) return;
+    const owner = controller.state.owner_key, epoch = ++pickerEpoch;
+    const query = $('video-saved-search').value.trim();
+    pickerLoaded = true;
+    try {
+      const page = await request(videoCatalogPath({view: 'saved_references', limit: VIDEO_REFERENCE_PAGE_SIZE,
+        offset, q: query, reference_id: $('video-reference-id').value}));
+      if (epoch !== pickerEpoch || owner !== page.owner_key || controller.closed) return;
+      pickerPage = page;
+      render(controller.state);
+    } catch (error) {
+      if (epoch === pickerEpoch && !controller.closed) {
+        pickerLoaded = false;
+        controller.setMessage(errorMessage(error));
+      }
+    }
+  };
+  const selectSavedReference = (referenceId, fallback = null) => {
+    selectionReference = recordsFrom('references').find(row => row.id === referenceId)
+      ?? (fallback?.id === referenceId ? fallback : null) ?? {id: referenceId};
+    $('video-reference-id').value = referenceId;
+    $('video-reference-source').value = 'saved';
+    referencesSignature = '';
+    render(controller.state);
+    if (referenceId && controller.state.catalog?.pagination) {
+      void loadReferenceEntries(referenceId, 'analyses');
+      if (!pickerLoaded) void loadPickerPage();
+    }
+  };
+  const onCatalog = async (catalog, stillCurrent, polling) => {
+    if (!catalog.pagination || !stillCurrent()) return;
+    if (ownerPageChanged) {
+      ownerPageChanged = false;
+      await controller.refresh();
+      return;
+    }
+    const maxPage = Math.max(1, Math.ceil(catalog.pagination.total / catalog.pagination.limit));
+    if (browseState[browseMode].page > maxPage) {
+      browseState[browseMode].page = maxPage;
+      await controller.refresh();
+      return;
+    }
+    const liveLoads = [];
+    if (shown === 'home' && browseMode === 'films') {
+      for (const film of browseIndex.films) {
+        if (expandedFilms.has(film.key)) liveLoads.push(...loadFilmEntries(film, true, polling));
+      }
+    }
+    const referenceId = shown === 'analysis' ? historyReferenceId : $('video-reference-id').value;
+    if (shown === 'analysis' && selectedAnalysis && (!polling || analysisIsActive(selectedAnalysis))) {
+      liveLoads.push(refreshAnalysis(selectedAnalysisId, selectedAnalysis.reference_id, analysisEpoch).catch(error => {
+        if (stillCurrent() && shown === 'analysis') controller.setMessage(errorMessage(error));
+      }));
+    }
+    const history = referenceEntries.get(referenceId)?.analyses;
+    if (shown !== 'home' && referenceId && (!history || !polling || rows(history.analyses).some(analysisIsActive))) {
+      liveLoads.push(loadReferenceEntries(referenceId, 'analyses',
+        history?.pagination?.offset ?? 0));
+    }
+    await Promise.all(liveLoads);
   };
   const render = state => {
     if (renderedOwner !== state.owner_key) {
+      const previouslyRendered = renderedOwner !== null;
       renderedOwner = state.owner_key; referencesSignature = ''; selectedId = null; transferCandidateId = null; transferProjectId = null; selectedAnalysisId = null; analysisReturnTo = 'home'; formMode = null;
+      selectedAnalysis = null; historyReferenceId = null; selectionReference = null;
+      pickerPage = null; pickerLoaded = false;
+      analysisEpoch++; pickerEpoch++; referenceEntries.clear();
+      clearTimeout(searchTimer); clearTimeout(pickerTimer);
       clearPreview(); $('video-form').reset(); $('video-reference-id').value = ''; $('video-analysis-id').value = ''; $('video-segment-index').value = '';
-      for (const view of Object.values(browseState)) { view.query = ''; view.page = 1; }
+      if (previouslyRendered) for (const view of Object.values(browseState)) { view.query = ''; view.page = 1; }
       $('video-cards').replaceChildren(); visiblePageSignature = undefined;
-      expandedFilms.clear(); homeScroll = 0; setBrowseMode('films');
+      expandedFilms.clear(); homeScroll = 0; setBrowseMode(previouslyRendered ? 'films' : browseMode, false);
+      ownerPageChanged = previouslyRendered && Boolean(state.catalog?.pagination)
+        && state.catalogPath !== videoCatalogPath(catalogFilters());
       $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
       show('home');
       for (const id of ['video-detail', 'video-analysis-detail']) { $(id).replaceChildren(); detailViews.delete($(id)); }
@@ -1043,36 +1304,66 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     updateLearningControls(doc, 'video', state.catalog, {locked: state.busy || Boolean(state.pending), retry: ['retry', 'transfer'].includes(formMode)});
     syncReferenceSource();
     renderCards();
-    const catalog = currentCatalog(state), refs = rows(catalog?.references), analyses = rows(catalog?.analyses), refSignature = JSON.stringify(refs.map(row => [row.id, row.file_name]));
-    if (referencesSignature !== refSignature) {
-      referencesSignature = refSignature; const select = $('video-saved-reference'), previous = select.value || $('video-reference-id').value;
-      const blank = el(doc, 'option', '', '请选择参考'); blank.value = ''; select.replaceChildren(blank);
-      for (const ref of refs) { const option = el(doc, 'option', '', (ref.file_name || ref.source_url || ref.id) + ' · ' + Number(ref.duration_seconds).toFixed(1) + ' 秒' + (isRemoteReference(ref) ? ' · 视频链接' : '')); option.value = ref.id; select.append(option); }
-      if (refs.some(ref => ref.id === previous)) select.value = previous;
-    }
+    const catalog = currentCatalog(state), paged = Boolean(catalog?.pagination);
     const selectedReference = $('video-reference-id').value;
+    const refs = paged ? rows(pickerPage?.references) : rows(catalog?.references);
+    const chosen = refs.find(row => row.id === selectedReference) ?? pickerPage?.lookup?.reference
+      ?? (selectionReference?.id === selectedReference ? selectionReference : null);
+    const options = chosen?.id === selectedReference && !refs.some(ref => ref.id === chosen.id) ? [chosen, ...refs] : refs;
+    const refSignature = JSON.stringify([selectedReference, options, pickerPage?.pagination]);
+    if (referencesSignature !== refSignature) {
+      referencesSignature = refSignature; const select = $('video-saved-reference'), previous = selectedReference;
+      const blank = el(doc, 'option', '', '请选择参考'); blank.value = ''; select.replaceChildren(blank);
+      for (const ref of options) {
+        const duration = browseTime(ref.duration_seconds);
+        const option = el(doc, 'option', '', (ref.file_name || ref.source_url || ref.id)
+          + (duration === null ? '' : ' · ' + duration.toFixed(1) + ' 秒') + (isRemoteReference(ref) ? ' · 视频链接' : ''));
+        option.value = ref.id; select.append(option);
+      }
+      if (options.some(ref => ref.id === previous)) select.value = previous;
+      const controls = videoPageControls(doc, pickerPage?.pagination, '已保存参考分页', loadPickerPage);
+      $('video-saved-pages').replaceChildren(...(controls ? [controls] : []));
+    }
+    $('video-saved-search').disabled = controller.locked();
     indexCatalog(catalog);
     const groups = indexedGroups;
+    const getReference = id => [...refs, ...recordsFrom('references'), selectionReference].find(ref => ref?.id === id);
     if (shown === 'form') {
-      const formAnalyses = selectedReference ? groups.filter(group => group.reference_id === selectedReference) : groups;
+      const page = referenceEntries.get(selectedReference)?.analyses;
+      const known = rows(page?.analyses);
+      const immediate = state.analysis?.reference_id === selectedReference && !known.some(row => row.id === state.analysis.id)
+        ? [state.analysis] : [];
+      const formAnalyses = paged ? groupVideoAnalyses([...immediate, ...known])
+        : selectedReference ? groups.filter(group => group.reference_id === selectedReference) : groups;
       $('video-form-analyses-section').hidden = !formAnalyses.length;
       $('video-form-analyses').replaceChildren(...formAnalyses.map(group => renderVideoAnalysisCard(doc, group.latest,
-        {history: group.history, reference: refs.find(ref => ref.id === group.reference_id), onOpen: id => openAnalysis(id, 'form')})));
+        {history: group.history, reference: getReference(group.reference_id),
+          onOpen: id => openAnalysis(id, 'form', group.reference_id, selectedReference)})));
     }
     $('video-analyze').disabled = !controller.enabled() || controller.locked();
     if (shown === 'analysis') {
-      const analysis = analyses.find(row => row.id === selectedAnalysisId);
-      if (!analysis) { selectedAnalysisId = null; show('home'); $('video-analysis-detail').replaceChildren(); }
-      else updateVideoAnalysisDetail(doc, $('video-analysis-detail'), analysis, {root, history: groups.find(group => group.history.includes(analysis))?.history ?? [analysis],
-        reference: refs.find(ref => ref.id === analysis.reference_id), onSelectAnalysis: id => openAnalysis(id, analysisReturnTo),
+      const analysis = paged ? selectedAnalysis : rows(catalog?.analyses).find(row => row.id === selectedAnalysisId);
+      if (!analysis && !paged) { selectedAnalysisId = null; show('home'); $('video-analysis-detail').replaceChildren(); }
+      if (!analysis && paged) {
+        $('video-analysis-detail').replaceChildren(button(doc, '返回视频学习库', () => show('home')),
+          el(doc, 'p', 'muted', '正在读取参考分析…'));
+      }
+      if (analysis) {
+        const page = referenceEntries.get(historyReferenceId)?.analyses;
+        const history = paged ? rows(page?.analyses)
+          : groups.find(group => group.history.includes(analysis))?.history;
+        updateVideoAnalysisDetail(doc, $('video-analysis-detail'), analysis, {root, history: history?.length ? history : [analysis],
+        historyPage: page?.pagination, onHistoryPage: offset => loadReferenceEntries(historyReferenceId, 'analyses', offset),
+        reference: getReference(analysis.reference_id), onSelectAnalysis: (id, ref) => openAnalysis(id, analysisReturnTo, ref, historyReferenceId),
         ownerKey: state.owner_key, locked: controller.locked(), backLabel: analysisReturnTo === 'form' ? '返回填写需求' : '返回视频学习库',
         onBack: () => { show(analysisReturnTo); render(controller.state); }, onStop: () => void controller.stopAnalysis(analysis),
         onChoose: index => {
-          const current = rows(currentCatalog(controller.state)?.analyses).find(row => row.id === selectedAnalysisId);
+          const current = controller.state.catalog?.pagination ? selectedAnalysis
+            : rows(currentCatalog(controller.state)?.analyses).find(row => row.id === selectedAnalysisId);
           const candidate = analysisCandidates(current)[index]; if (!current || !candidate || controller.locked()) return;
           if (analysisReturnTo !== 'form' || formMode) openForm(); else show('form');
-          controller.clearAnalysis(); $('video-reference-id').value = current.reference_id; $('video-saved-reference').value = current.reference_id;
-          $('video-reference-source').value = 'saved'; syncReferenceSource();
+          controller.clearAnalysis();
+          selectSavedReference(current.reference_id, current.reference_observation);
           $('video-reference').value = ''; $('video-reference').required = false; clearPreview();
           $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
           $('video-name').value = candidate.title; $('video-goal').value = candidate.learning_goal;
@@ -1080,6 +1371,7 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
           $('video-analysis-id').value = current.id; $('video-segment-index').value = index;
           controller.setMessage('已选择候选片段。请核对目标和预算，再点击“开始视频学习”。');
         }});
+      }
     }
     if (state.detail && shown === 'detail') {
       const projectId = state.detail.id;
@@ -1097,6 +1389,7 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     controller.clearAnalysis();
     formMode = mode; clearPreview(); $('video-form').reset(); $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
     $('video-reference-id').value = ''; $('video-saved-reference').value = '';
+    selectionReference = null; pickerPage = null; pickerLoaded = false; pickerEpoch++;
     $('video-new-fields').hidden = Boolean(mode); $('video-feedback-label').hidden = !mode || ['retry', 'transfer'].includes(mode);
     $('video-transfer-fields').hidden = mode !== 'transfer';
     $('video-transfer-source').textContent = mode === 'transfer' ? '所选复现作品：版本 ' + (videoCandidates(controller.state.detail).findIndex(row => row.id === transferCandidateId) + 1) : '';
@@ -1121,7 +1414,8 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     $('video-skill-help').hidden = ['retry', 'transfer'].includes(mode);
     show('form'); render(controller.state); (['transfer', 'retry'].includes(mode) ? $('video-submit') : mode ? $('video-feedback') : $('video-name')).focus();
   };
-  controller = new VideoLibraryController({request, root, storage, uuid, schedule, unschedule, onChange: render});
+  controller = new VideoLibraryController({request, root, storage, uuid, schedule, unschedule, onChange: render,
+    catalogFilters, onCatalog, detailVisible: () => shown === 'detail' || Boolean(formMode)});
   $('video-refresh').addEventListener('click', () => void controller.refresh());
   $('video-new').addEventListener('click', () => openForm()); $('video-empty-new').addEventListener('click', () => openForm());
   $('video-pending-retry').addEventListener('click', () => void controller.replayPending());
@@ -1133,13 +1427,21 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     state.query = $('video-search').value;
     state.page = 1;
     renderCards();
+    if (controller.state.catalog?.pagination) {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => void controller.refresh(), 200);
+    }
   });
   $('video-prev').addEventListener('click', () => {
     const state = browseState[browseMode];
     state.page = Math.max(1, state.page - 1);
     renderCards();
+    if (controller.state.catalog?.pagination) return controller.refresh();
   });
-  $('video-next').addEventListener('click', () => { browseState[browseMode].page++; renderCards(); });
+  $('video-next').addEventListener('click', () => {
+    browseState[browseMode].page++; renderCards();
+    if (controller.state.catalog?.pagination) return controller.refresh();
+  });
   $('video-learning-options')?.addEventListener('change', () => updateLearningControls(doc, 'video', controller.state.catalog,
     {locked: controller.state.busy || Boolean(controller.state.pending), retry: ['retry', 'transfer'].includes(formMode)}));
   $('video-reference').addEventListener('change', () => {
@@ -1157,8 +1459,8 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
   $('video-saved-reference').addEventListener('change', () => {
     controller.clearAnalysis();
     $('video-analysis-id').value = ''; $('video-segment-index').value = '';
-    const referenceId = $('video-saved-reference').value; $('video-reference-id').value = referenceId;
-    $('video-reference-source').value = 'saved'; syncReferenceSource();
+    const referenceId = $('video-saved-reference').value;
+    selectSavedReference(referenceId);
     if (referenceId) { $('video-reference').value = ''; clearPreview(); $('video-reference-preview').hidden = true; }
     render(controller.state);
   });
@@ -1168,7 +1470,14 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     clearPreview(); $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
     syncReferenceSource();
   };
-  $('video-reference-source').addEventListener('change', () => { $('video-reference').value = ''; changeRemoteSource(); });
+  $('video-reference-source').addEventListener('change', () => {
+    $('video-reference').value = ''; changeRemoteSource();
+    if ($('video-reference-source').value === 'saved' && !pickerLoaded) return loadPickerPage();
+  });
+  $('video-saved-search').addEventListener('input', () => {
+    clearTimeout(pickerTimer);
+    pickerTimer = setTimeout(() => void loadPickerPage(), 200);
+  });
   $('video-source-url').addEventListener('input', changeRemoteSource);
   for (const id of ['video-start', 'video-end', 'video-reference']) $(id).addEventListener('input', () => {
     $('video-analysis-id').value = ''; $('video-segment-index').value = '';
@@ -1178,8 +1487,7 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
       await analyzeVideoSelection(controller, {reference_id: $('video-reference-id').value, goal: $('video-goal').value,
         reference_source: $('video-reference-source').value, source_url: $('video-source-url').value,
         analysis_minutes: $('video-analysis-minutes').value}, $('video-reference').files?.[0], referenceId => {
-          $('video-reference-id').value = referenceId; $('video-saved-reference').value = referenceId;
-          $('video-reference-source').value = 'saved'; syncReferenceSource();
+          selectSavedReference(referenceId, controller.state.analysis?.reference_observation);
         });
     } catch (error) {controller.setMessage(errorMessage(error));}
   });
@@ -1197,7 +1505,24 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
       if (success && controller.state.detail) { clearPreview(); show('detail'); selectedId = null; render(controller.state); void controller.refresh(); }
     } catch (error) { controller.setMessage(errorMessage(error)); }
   });
-  const ready = controller.refresh();
-  return {controller, ready, destroy: () => { clearPreview(); controller.destroy(); }};
+  const ready = controller.refresh().then(async () => {
+    if (!location?.search || controller.closed) return;
+    const params = new URLSearchParams(location.search);
+    const projectId = params.get('project_id') ?? params.get('project');
+    const analysisId = params.get('analysis_id') ?? params.get('analysis');
+    const referenceId = params.get('reference_id') ?? params.get('reference');
+    try {
+      if (projectId) await openProject(videoId(projectId));
+      else if (analysisId) {
+        const found = referenceId ? null : await request(videoCatalogPath({view: 'references', limit: 1,
+          analysis_id: videoId(analysisId)}));
+        const id = referenceId ?? (found?.owner_key === controller.state.owner_key ? found?.lookup?.analysis?.reference_id : null);
+        if (id) await openAnalysis(videoId(analysisId), 'home', videoId(id));
+      }
+    } catch (error) { controller.setMessage(errorMessage(error)); }
+  });
+  return {controller, ready, destroy: () => {
+    clearPreview(); clearTimeout(searchTimer); clearTimeout(pickerTimer); controller.destroy();
+  }};
 }
 if (typeof document !== 'undefined' && document.getElementById('video-library-app')) mountVideoLibrary(document);

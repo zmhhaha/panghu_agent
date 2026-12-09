@@ -1,14 +1,29 @@
 import {PICTURE_API, MAX_REFERENCE_BYTES, buildPictureProject, buildPictureExperiment, buildPictureAnimation, validateReferenceFile,
   pictureAssetUrl, pictureCandidates, latestPictureExperiment, pictureProjectState, pictureState,
-  pictureIsActive, pictureDefaultCandidate, pictureCandidateRole, pictureProjectMatches,
+  pictureIsActive, pictureDefaultCandidate, pictureCandidateRole,
   pictureStopReason, pictureRequestPath, pictureArtifactPath, pictureId, rows, text} from './picture-model.mjs';
 import {readLearningControls, restoreLearningControls, updateLearningControls, renderLearningProgress, renderInternalAttempts} from './learning-controls.mjs';
 import {REMOTE_VIDEO_SOURCE, remoteReferenceBody, validRemoteReferenceBody, isRemoteReference,
   renderRemoteReference, remoteReferenceErrorMessage} from './remote-reference.mjs';
 
 const PENDING_KEY = 'video.picture-learning.pending.v1';
+const PAGE_SIZE = 15;
 const ownerKey = value => typeof value === 'string' && value.length > 0 && value.length <= 300;
 const pendingKey = owner => PENDING_KEY + ':' + encodeURIComponent(owner);
+function pendingProjectId(pending) {
+  const match = /^api\/picture-lab\/projects\/([^/]+)\//.exec(pending?.path ?? '');
+  return match ? decodeURIComponent(match[1]) : null;
+}
+function pictureCatalogPath(view, {offset, query}, pending = null) {
+  const params = new URLSearchParams({view, limit: String(PAGE_SIZE), offset: String(offset)});
+  if (query) params.set('q', query);
+  if (pending && pending.path !== PICTURE_API + 'references') {
+    const projectId = pendingProjectId(pending);
+    if (projectId) params.set('project_id', projectId);
+    if (pending.body.request_id) params.set('request_id', pending.body.request_id);
+  }
+  return PICTURE_API + 'catalog?' + params;
+}
 export function picturePendingStorage(indexedDB = globalThis.indexedDB) {
   let opened;
   const database = () => opened ??= new Promise((resolve, reject) => {
@@ -103,7 +118,10 @@ export class PictureLibraryController {
     this.request = request; this.root = root; this.storage = storage; this.uuid = uuid;
     this.schedule = schedule; this.unschedule = unschedule; this.onChange = onChange; this.timer = null; this.closed = false;
     this.readEpoch = 0; this.detailEpoch = 0; this.ownerEpoch = 0; this.ownerLoad = null; this.writeReady = false;
-    this.state = {catalog: null, detail: null, busy: false, message: '', pending: null, pendingInvalid: false, pendingLoading: false, owner_key: null, lastRead: null};
+    this.referenceEpoch = 0;
+    this.projectPage = {offset: 0, query: ''};
+    this.state = {catalog: null, catalogQuery: '', referencePage: null, referenceLoading: false, referenceError: '',
+      detail: null, busy: false, message: '', pending: null, pendingInvalid: false, pendingLoading: false, owner_key: null, lastRead: null};
   }
   changed() { this.onChange(this.state); }
   enabled() { return this.writeReady && this.state.catalog?.availability?.enabled === true; }
@@ -113,6 +131,12 @@ export class PictureLibraryController {
     if (this.state.owner_key === owner && !this.state.pendingInvalid) return this.ownerLoad;
     const epoch = ++this.ownerEpoch;
     this.writeReady = false;
+    if (this.state.owner_key !== owner) {
+      this.referenceEpoch++;
+      this.state.referencePage = null;
+      this.state.referenceLoading = false;
+      this.state.referenceError = '';
+    }
     this.state.owner_key = owner; this.state.detail = null; this.detailEpoch++;
     this.state.animationLink = null;
     this.state.pending = null; this.state.pendingInvalid = false; this.state.pendingLoading = true;
@@ -164,32 +188,44 @@ export class PictureLibraryController {
   poll() {
     if (this.timer !== null) this.unschedule(this.timer);
     this.timer = null;
-    if (!this.closed && (pictureIsActive(this.state.detail) || rows(this.state.catalog?.projects).some(pictureIsActive) || this.state.pending)) {
+    const active = this.state.catalog?.active_count ?? rows(this.state.catalog?.projects).filter(pictureIsActive).length;
+    if (!this.closed && (pictureIsActive(this.state.detail) || active > 0 || this.state.pending)) {
       this.timer = this.schedule(() => { this.timer = null; return this.refresh(); }, 5000);
     }
   }
-  async refresh() {
+  async refresh(page = this.projectPage) {
+    this.projectPage = page;
     const epoch = ++this.readEpoch;
+    const isCurrent = () => epoch === this.readEpoch && !this.closed;
+    const queriedPending = this.state.pending;
     try {
-      const catalog = await this.request(PICTURE_API + 'catalog');
-      if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
+      let catalog = await this.request(pictureCatalogPath('projects', page, queriedPending));
+      if (!isCurrent()) return this.state.catalog;
       if (!ownerKey(catalog?.owner_key) || !text(catalog?.csrf_token)) throw Error('目录缺少当前账号的授权信息，请刷新核对');
       await this.useOwner(catalog.owner_key);
-      if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
-      this.state.catalog = catalog; this.writeReady = !this.state.pendingInvalid;
+      if (!isCurrent()) return this.state.catalog;
+      const pending = this.state.pending;
+      if (pending && pending !== queriedPending && pending.path !== PICTURE_API + 'references') {
+        const recovered = await this.request(pictureCatalogPath('projects', page, pending));
+        if (!isCurrent()) return this.state.catalog;
+        if (recovered?.owner_key !== catalog.owner_key || !text(recovered?.csrf_token)) {
+          throw Error('账号已切换，请刷新核对原请求');
+        }
+        catalog = recovered;
+      }
+      if (catalog.pagination && page.offset && page.offset >= catalog.pagination.total) {
+        const offset = Math.max(0, Math.ceil(catalog.pagination.total / PAGE_SIZE) - 1) * PAGE_SIZE;
+        return this.refresh({...page, offset});
+      }
+      this.state.catalog = catalog; this.state.catalogQuery = page.query; this.writeReady = !this.state.pendingInvalid;
       const detailId = this.state.detail?.id, detailEpoch = this.detailEpoch;
       if (detailId) {
         const detail = await this.request(pictureRequestPath(detailId));
-        if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
+        if (!isCurrent()) return this.state.catalog;
         if (detailEpoch === this.detailEpoch && this.state.detail?.id === detailId) this.state.detail = detail;
       }
-      const recovered = await this.reconcilePending();
-      if (epoch !== this.readEpoch || this.closed) return this.state.catalog;
-      if (recovered && !Array.isArray(recovered.experiments)) {
-        const detailEpoch = this.detailEpoch, owner = this.state.owner_key;
-        const detail = await this.request(pictureRequestPath(recovered.id));
-        if (epoch === this.readEpoch && detailEpoch === this.detailEpoch && owner === this.state.owner_key) this.state.detail = detail;
-      }
+      await this.reconcilePending(catalog.lookup, pending, isCurrent);
+      if (!isCurrent()) return this.state.catalog;
       this.state.lastRead = new Date();
       if (!this.state.pending && !this.state.pendingInvalid) this.state.message = '';
     } catch (error) {
@@ -199,30 +235,55 @@ export class PictureLibraryController {
     }
     this.changed(); this.poll(); return this.state.catalog;
   }
-  async reconcilePending() {
-    const pending = this.state.pending, requestId = pending?.body?.request_id;
-    if (pending?.path === PICTURE_API + 'references') return;
-    const projects = [...rows(this.state.catalog?.projects), ...(this.state.detail ? [this.state.detail] : [])];
-    if (pending && !requestId) {
-      const match = /^api\/picture-lab\/projects\/([^/]+)\/(stop|adopt)$/.exec(pending.path);
-      const project = match && projects.find(row => row.id === decodeURIComponent(match[1]));
-      if (project && (match[2] === 'stop' && !pictureIsActive(project)
-        || match[2] === 'adopt' && project.adopted_candidate_id === pending.body.candidate_id)) await this.setPending(null);
+  async reconcilePending(lookup, pending, isCurrent) {
+    if (!pending || this.state.pending !== pending || pending.path === PICTURE_API + 'references') return;
+    const requestId = pending.body.request_id, projectId = pendingProjectId(pending);
+    const projects = [lookup?.project, ...rows(this.state.catalog?.projects), this.state.detail].filter(Boolean);
+    if (!requestId) {
+      const project = projects.find(row => row.id === projectId);
+      if (project && (pending.path.endsWith('/stop') && !pictureIsActive(project)
+        || pending.path.endsWith('/adopt') && project.adopted_candidate_id === pending.body.candidate_id)) await this.setPending(null);
       return;
     }
-    if (!requestId) return;
     if (pending.path.endsWith('/animations')) {
-      const linked = rows(this.state.detail?.animation_links).find(row => row.request_id === requestId);
-      if (linked) { await this.setPending(null); this.state.animationLink = linked; }
+      const detail = this.state.detail?.id === projectId ? this.state.detail : await this.request(pictureRequestPath(projectId));
+      if (!isCurrent() || this.state.pending !== pending) return;
+      const linked = rows(detail?.animation_links).find(row => row.request_id === requestId);
+      if (linked && await this.setPending(null)) this.state.animationLink = linked;
       return;
     }
-    const found = projects.find(project => project.request_id === requestId || project.latest_experiment_request_id === requestId
-      || rows(project.experiments).some(experiment => experiment.request_id === requestId));
+    const found = lookup?.request_id === requestId ? lookup.project
+      : projects.find(project => project.request_id === requestId || project.latest_experiment_request_id === requestId
+        || rows(project.experiments).some(experiment => experiment.request_id === requestId));
     if (found) {
       const owner = this.state.owner_key, epoch = this.ownerEpoch;
-      await this.setPending(null);
-      if (owner !== this.state.owner_key || epoch !== this.ownerEpoch || this.closed) return;
-      if (!this.state.detail) this.state.detail = found; return found;
+      const detailEpoch = this.detailEpoch;
+      const detail = Array.isArray(found.experiments) ? found : await this.request(pictureRequestPath(found.id));
+      if (!isCurrent() || this.state.pending !== pending) return;
+      if (!await this.setPending(null) || owner !== this.state.owner_key || epoch !== this.ownerEpoch || !isCurrent()) return;
+      if (detailEpoch === this.detailEpoch && !this.state.detail) this.state.detail = detail;
+    }
+  }
+  async loadReferences(page) {
+    const owner = this.state.owner_key;
+    if (!owner || this.closed) return;
+    const epoch = ++this.referenceEpoch;
+    const isCurrent = () => epoch === this.referenceEpoch && owner === this.state.owner_key && !this.closed;
+    this.state.referenceLoading = true;
+    this.state.referenceError = '';
+    this.changed();
+    try {
+      const result = await this.request(pictureCatalogPath('references', page));
+      if (!isCurrent()) return;
+      if (result?.owner_key !== owner) throw Error('账号已切换，请刷新后查看已保存参考');
+      this.state.referencePage = result;
+    } catch (error) {
+      if (isCurrent()) this.state.referenceError = errorMessage(error);
+    } finally {
+      if (isCurrent()) {
+        this.state.referenceLoading = false;
+        this.changed();
+      }
     }
   }
   async open(projectId) {
@@ -233,6 +294,11 @@ export class PictureLibraryController {
       this.state.detail = detail; this.state.message = '';
     } catch (error) { if (epoch === this.detailEpoch) this.state.message = errorMessage(error); }
     this.changed(); this.poll(); return this.state.detail;
+  }
+  closeDetail() {
+    this.detailEpoch++;
+    this.state.detail = null;
+    this.poll();
   }
   async send(path, body, continuation) {
     if (!this.writeReady || this.locked()) return false;
@@ -545,9 +611,13 @@ export function renderPictureDetail(doc, project, {root, selection = null, onSel
 function IDENTIFIER_FOR_LINK(value) { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(value); }
 
 export function mountPictureLibrary(doc, {root = new URL('./', globalThis.location?.href), fetcher = globalThis.fetch,
-  storage = browserStorage(), uuid, schedule, unschedule, URLObject = globalThis.URL} = {}) {
+  storage = browserStorage(), uuid, schedule, unschedule, URLObject = globalThis.URL,
+  location = doc.defaultView?.location, history = doc.defaultView?.history} = {}) {
   const $ = id => doc.getElementById(id), app = $('picture-library-app'); if (!app) return null;
-  let formMode = null, shown = 'home', selectedId = null, transferCandidateId = null, transferProjectId = null, animationCandidateId = null, previewUrl = null, detailSignature = '', referencesSignature = '', controller;
+  let formMode = null, shown = 'home', selectedId = null, transferCandidateId = null, transferProjectId = null, animationCandidateId = null, previewUrl = null, detailSignature = '', referencesSignature = '', cardsSignature = '', controller;
+  let renderedOwner = null, selectedReference = null, searchTimer, referenceSearchTimer;
+  const search = $('picture-search'), referenceSearch = $('picture-reference-search'), referenceSelect = $('picture-saved-reference');
+  const pageQuery = field => text(field.value).trim().slice(0, 200);
   const request = async (path, options = {}) => {
     const headers = {Accept: 'application/json'};
     if (options.method === 'POST') Object.assign(headers, {'Content-Type': 'application/json', 'X-Animation-Lab': '1',
@@ -576,17 +646,76 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     $('picture-reference-source').disabled = locked;
   };
   const show = mode => { shown = mode; $('picture-home').hidden = mode !== 'home'; $('picture-detail').hidden = mode !== 'detail'; $('picture-form-panel').hidden = mode !== 'form'; if ($('picture-animation-panel')) $('picture-animation-panel').hidden = mode !== 'animation'; };
+  const setDetailUrl = id => {
+    if (!location?.href || !history) return;
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('project', id); else url.searchParams.delete('project');
+    history.replaceState(history.state, '', url);
+  };
+  const showDetail = () => {
+    selectedId = null; detailSignature = '';
+    setDetailUrl(controller.state.detail.id);
+    show('detail'); render(controller.state);
+  };
+  const openDetail = async id => {
+    await controller.open(id);
+    if (controller.state.detail?.id === id) showDetail();
+  };
+  const renderPagination = (prefix, pagination, loading = false) => {
+    const {offset = 0, limit = PAGE_SIZE, total = 0} = pagination ?? {};
+    const pages = Math.max(1, Math.ceil(total / limit));
+    $(prefix + '-pagination').hidden = pages <= 1 && offset === 0;
+    $(prefix + '-previous').disabled = loading || offset === 0;
+    $(prefix + '-next').disabled = loading || offset + limit >= total;
+    $(prefix + '-page').textContent = '第 ' + (Math.floor(offset / limit) + 1) + ' / ' + pages + ' 页';
+  };
   const renderCards = () => {
-    const projects = rows(controller.state.catalog?.projects), query = $('picture-search').value;
-    const filtered = projects.filter(project => pictureProjectMatches(project, query));
-    $('picture-cards').replaceChildren(...filtered.map(project => renderPictureCard(doc, project, {root, onOpen: async id => {
-      await controller.open(id); if (controller.state.detail?.id === id) { show('detail'); detailSignature = ''; render(controller.state); }
-    }})));
-    $('picture-count').textContent = projects.length + ' 个学习项目';
-    $('picture-empty').hidden = projects.length > 0;
-    if (projects.length && !filtered.length) $('picture-cards').append(el(doc, 'p', 'muted', '没有符合条件的学习项目。'));
+    const {owner_key: owner, catalogQuery: query} = controller.state;
+    const catalog = controller.state.catalog?.owner_key === owner ? controller.state.catalog : null;
+    const projects = rows(catalog?.projects);
+    const total = catalog?.pagination?.total ?? projects.length;
+    const libraryCount = catalog?.counts?.projects ?? total;
+    const signature = JSON.stringify([owner, projects]);
+    if (signature !== cardsSignature) {
+      cardsSignature = signature;
+      $('picture-cards').replaceChildren(...projects.map(project => renderPictureCard(doc, project, {root, onOpen: openDetail})));
+    }
+    $('picture-count').textContent = catalog ? total + (query ? ' 个匹配项目' : ' 个学习项目') : '';
+    $('picture-empty').hidden = !catalog || Boolean(query) || libraryCount > 0;
+    $('picture-no-matches').hidden = !catalog || !query || total > 0;
+    renderPagination('picture', catalog?.pagination);
+  };
+  const renderReferences = state => {
+    const references = rows(state.referencePage?.references);
+    const options = selectedReference && !references.some(row => row.id === selectedReference.id)
+      ? [selectedReference, ...references] : references;
+    const signature = JSON.stringify([state.owner_key, options.map(row => [row.id, row.file_name, row.source_url])]);
+    if (signature !== referencesSignature) {
+      referencesSignature = signature;
+      const blank = el(doc, 'option', '', '请选择参考'); blank.value = '';
+      referenceSelect.replaceChildren(blank);
+      for (const reference of options) {
+        const option = el(doc, 'option', '', (reference.file_name || reference.source_url || reference.id)
+          + (isRemoteReference(reference) ? ' · 视频链接' : ' · 上传图片'));
+        option.value = reference.id; referenceSelect.append(option);
+      }
+      referenceSelect.value = selectedReference?.id ?? '';
+    }
+    $('picture-reference-status').textContent = state.referenceLoading ? '正在读取已保存参考…'
+      : state.referenceError || (state.referencePage && !references.length ? '没有找到已保存的参考。' : '');
+    renderPagination('picture-reference', state.referencePage?.pagination, state.referenceLoading || controller.locked());
   };
   const render = state => {
+    if (state.owner_key !== renderedOwner) {
+      const switched = renderedOwner !== null;
+      renderedOwner = state.owner_key;
+      selectedReference = null;
+      if (switched) {
+        clearPreview(); selectedId = null; detailSignature = '';
+        $('picture-detail').replaceChildren(); $('picture-form').reset();
+        setDetailUrl(null); show('home');
+      }
+    }
     $('picture-message').hidden = !state.message; $('picture-message').textContent = state.message;
     $('picture-pending').hidden = !state.pending; $('picture-pending-retry').disabled = state.busy;
     $('picture-new').disabled = !controller.enabled() || controller.locked(); $('picture-empty-new').disabled = $('picture-new').disabled;
@@ -598,19 +727,7 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
       || formMode === 'transfer' && element.id === 'picture-rounds';
     $('picture-submit').disabled = !controller.enabled() || controller.locked();
     updateLearningControls(doc, 'picture', state.catalog, {locked: state.busy || Boolean(state.pending), retry: ['retry', 'transfer'].includes(formMode)});
-    const references = state.catalog?.owner_key === state.owner_key ? rows(state.catalog?.references) : [];
-    const referenceSignature = JSON.stringify([state.owner_key, references.map(row => [row.id, row.file_name, row.source_url])]);
-    if (referenceSignature !== referencesSignature) {
-      referencesSignature = referenceSignature;
-      const select = $('picture-saved-reference'), previous = select.value, blank = el(doc, 'option', '', '请选择参考'); blank.value = '';
-      select.replaceChildren(blank);
-      for (const reference of references) {
-        const option = el(doc, 'option', '', (reference.file_name || reference.source_url || reference.id)
-          + (isRemoteReference(reference) ? ' · 视频链接' : ' · 上传图片'));
-        option.value = reference.id; select.append(option);
-      }
-      select.value = references.some(row => row.id === previous) ? previous : '';
-    }
+    renderReferences(state);
     syncReferenceSource();
     renderCards();
     if (state.detail && shown === 'detail') {
@@ -618,7 +735,8 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
       if (signature !== detailSignature) {
         detailSignature = signature;
         $('picture-detail').replaceChildren(renderPictureDetail(doc, state.detail, {root, selection: selectedId, locked: controller.locked(),
-          onSelect: id => { selectedId = id; detailSignature = ''; render(state); }, onBack: () => show('home'),
+          onSelect: id => { selectedId = id; detailSignature = ''; render(state); },
+          onBack: () => { controller.closeDetail(); setDetailUrl(null); show('home'); },
           onStop: () => void controller.stop(), onExperiment: (mode, candidateId) => openForm(mode, candidateId), onAdopt: id => void controller.adopt(id),
           onAnimate: $('picture-animation-panel') ? id => { animationCandidateId = id; $('picture-animation-form').reset(); show('animation'); $('picture-animation-goal').focus(); } : null,
           onInspect: experimentId => request(pictureRequestPath(state.detail.id, 'experiments/' + encodeURIComponent(pictureId(experimentId)) + '/input'))}));
@@ -631,7 +749,7 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     if (mode === 'transfer' && !pictureCanTransfer(approved, controller.state.detail, root)) return;
     transferCandidateId = approved?.id ?? null; transferProjectId = approved ? controller.state.detail.id : null;
     formMode = mode; clearPreview(); $('picture-form').reset(); $('picture-reference-preview').replaceChildren(); $('picture-reference-preview').hidden = true;
-    $('picture-saved-reference').value = '';
+    selectedReference = null; referenceSelect.value = '';
     $('picture-new-fields').hidden = Boolean(mode); $('picture-feedback-label').hidden = !mode || ['retry', 'transfer'].includes(mode);
     $('picture-transfer-fields').hidden = mode !== 'transfer';
     $('picture-transfer-source').textContent = mode === 'transfer' ? '所选复现作品：版本 ' + (pictureCandidates(controller.state.detail).findIndex(row => row.id === transferCandidateId) + 1) : '';
@@ -657,15 +775,33 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     show('form'); render(controller.state); (['transfer', 'retry'].includes(mode) ? $('picture-submit') : mode ? $('picture-feedback') : $('picture-name')).focus();
   };
   controller = new PictureLibraryController({request, root, storage, uuid, schedule, unschedule, onChange: render});
-  $('picture-refresh').addEventListener('click', () => void controller.refresh());
+  const readProjectPage = offset => controller.refresh({offset, query: pageQuery(search)});
+  const readReferencePage = offset => controller.loadReferences({offset, query: pageQuery(referenceSearch)});
+  const addPageButtons = (prefix, currentPage, read) => {
+    $(prefix + '-previous').addEventListener('click', () => read(Math.max(0, (currentPage()?.offset ?? 0) - PAGE_SIZE)));
+    $(prefix + '-next').addEventListener('click', () => read((currentPage()?.offset ?? 0) + PAGE_SIZE));
+  };
+  addPageButtons('picture', () => controller.state.catalog?.pagination, readProjectPage);
+  addPageButtons('picture-reference', () => controller.state.referencePage?.pagination, readReferencePage);
+  $('picture-refresh').addEventListener('click', async () => {
+    await controller.refresh();
+    if (shown === 'form' && $('picture-reference-source').value === 'saved') {
+      await readReferencePage(controller.state.referencePage?.pagination?.offset ?? 0);
+    }
+  });
   $('picture-new').addEventListener('click', () => openForm()); $('picture-empty-new').addEventListener('click', () => openForm());
   $('picture-pending-retry').addEventListener('click', () => void controller.replayPending());
   $('picture-form-close').addEventListener('click', () => { clearPreview(); show(formMode ? 'detail' : 'home'); detailSignature = ''; render(controller.state); });
-  $('picture-search').addEventListener('input', renderCards);
+  search.addEventListener('input', () => {
+    clearTimeout(searchTimer); searchTimer = setTimeout(() => void readProjectPage(0), 250);
+  });
+  referenceSearch.addEventListener('input', () => {
+    clearTimeout(referenceSearchTimer); referenceSearchTimer = setTimeout(() => void readReferencePage(0), 250);
+  });
   $('picture-learning-options')?.addEventListener('change', () => updateLearningControls(doc, 'picture', controller.state.catalog,
     {locked: controller.state.busy || Boolean(controller.state.pending), retry: ['retry', 'transfer'].includes(formMode)}));
   $('picture-reference').addEventListener('change', () => {
-    $('picture-reference-source').value = 'upload'; $('picture-saved-reference').value = ''; syncReferenceSource();
+    $('picture-reference-source').value = 'upload'; selectedReference = null; referenceSelect.value = ''; syncReferenceSource();
     clearPreview(); const host = $('picture-reference-preview'); host.replaceChildren(); host.hidden = true;
     const file = $('picture-reference').files?.[0]; if (!file) return;
     try {
@@ -675,10 +811,14 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     } catch (error) { $('picture-reference').value = ''; controller.setMessage(errorMessage(error)); }
   });
   $('picture-reference-source').addEventListener('change', () => {
-    $('picture-saved-reference').value = ''; $('picture-reference').value = ''; clearPreview();
+    selectedReference = null; referenceSelect.value = ''; $('picture-reference').value = ''; clearPreview();
     $('picture-reference-preview').replaceChildren(); $('picture-reference-preview').hidden = true; syncReferenceSource();
+    clearTimeout(referenceSearchTimer);
+    if ($('picture-reference-source').value === 'saved') return readReferencePage(0);
   });
-  $('picture-saved-reference').addEventListener('change', () => {
+  referenceSelect.addEventListener('change', () => {
+    selectedReference = rows(controller.state.referencePage?.references).find(row => row.id === referenceSelect.value)
+      ?? (selectedReference?.id === referenceSelect.value ? selectedReference : null);
     $('picture-reference-source').value = 'saved'; syncReferenceSource();
   });
   $('picture-form').addEventListener('submit', async event => {
@@ -692,7 +832,7 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     }
     try {
       const success = formMode ? await controller.experiment({...fields, mode: formMode}) : await controller.start(fields, $('picture-reference').files?.[0]);
-      if (success && controller.state.detail) { clearPreview(); show('detail'); selectedId = null; detailSignature = ''; render(controller.state); void controller.refresh(); }
+      if (success && controller.state.detail) { clearPreview(); showDetail(); void controller.refresh(); }
     } catch (error) { controller.setMessage(errorMessage(error)); }
   });
   $('picture-animation-close')?.addEventListener('click', () => { show('detail'); render(controller.state); });
@@ -708,7 +848,14 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     } catch (error) { controller.setMessage(errorMessage(error)); }
     finally { $('picture-animation-submit').disabled = false; }
   });
-  const ready = controller.refresh();
-  return {controller, ready, destroy: () => { clearPreview(); controller.destroy(); }};
+  const directProject = location?.href ? new URL(location.href).searchParams.get('project') : null;
+  const ready = controller.refresh().then(async catalog => {
+    if (catalog && IDENTIFIER_FOR_LINK(directProject)) await openDetail(directProject);
+    return catalog;
+  });
+  return {controller, ready, destroy: () => {
+    clearTimeout(searchTimer); clearTimeout(referenceSearchTimer);
+    clearPreview(); controller.destroy();
+  }};
 }
 if (typeof document !== 'undefined' && document.getElementById('picture-library-app')) mountPictureLibrary(document);

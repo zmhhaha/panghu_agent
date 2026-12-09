@@ -805,15 +805,13 @@ class LabHandler(BaseHTTPRequestHandler):
                          or path.startswith('/api/method-lab/') or path.startswith('/api/picture-lab/') or path.startswith('/api/video-lab/'), 'animation_lab_not_found', 404)
             if path.startswith('/api/video-lab/'):
                 from .video_learning_http import route_public
-                _require(not urlsplit(self.path).query, 'video_learning_query_invalid')
                 if route_public(self, getattr(lab, 'method_client', None),
-                        self.forwarded_user or 'local-developer', 'GET', path):
+                        self.forwarded_user or 'local-developer', 'GET', path, query=parsed.query):
                     return
             if path.startswith('/api/picture-lab/'):
                 from .picture_learning_http import route_public
-                _require(not parsed.query, 'picture_learning_query_invalid')
                 if route_public(self, getattr(lab, 'method_client', None),
-                        self.forwarded_user or 'local-developer', 'GET', path):
+                        self.forwarded_user or 'local-developer', 'GET', path, query=parsed.query):
                     return
             if path == '/api/catalog':
                 return self._json(lab.get_catalog())

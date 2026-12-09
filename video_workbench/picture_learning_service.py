@@ -27,7 +27,7 @@ from .learning_recheck import LearningRecheckMixin
 from .picture_learning_recovery import PictureSourceRecoveryMixin
 from .remote_reference_service import RemoteReferenceServiceMixin, remote_reference, MAX_SOURCE_SECONDS
 from .picture_learning_store import (
-    PictureLearningStore, TERMINAL, identifier, new_id, owner_id, require,
+    PictureLearningStore, TERMINAL, UNFINISHED_SQL, identifier, new_id, owner_id, require,
 )
 
 PREFIX = '/api/picture-lab'
@@ -607,8 +607,7 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
 
     def pending(self, limit=100):
         require(type(limit) is int and 1 <= limit <= 1000)
-        return [dict(owner=run['owner'], id=run['id'])
-                for run in reversed(self.store.list('experiments')) if run['state'] not in TERMINAL][:limit]
+        return self.store.pending_experiments(limit)
 
     def _save(self, run):
         run['updated_at'] = self.clock()
@@ -1337,26 +1336,66 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             result['animation_links'] = bridge.links(owner, project_id)
         return self._project_remote_references(result, latest)
 
-    def catalogue(self, owner):
+    def _catalogue_project(self, db, owner, project):
+        from .learning_catalog_page import project_preview
+        latest = db.execute(
+            "SELECT json_extract(document,'$.state'), json_extract(document,'$.request_id') "
+            "FROM picture_experiments WHERE owner=? AND id=? AND project_id=?",
+            (owner, project['latest_experiment_id'], project['id'])).fetchone()
+        require(latest is not None, 'picture_learning_record_changed', 409)
+        count = db.execute('SELECT count(*) FROM picture_experiments WHERE owner=? AND project_id=?',
+                           (owner, project['id'])).fetchone()[0]
+        chosen = project['adopted_candidate_id'] or project['best_candidate_id']
+        preview = project_preview(db, 'picture', owner, project['id'], chosen, 'picture_sha256')
+        reference = self.store.read('references', owner, project['reference_ids'][0], db=db)
+        row = {key: value for key, value in project.items() if key != 'owner'}
+        row.update(state=latest[0], experiments_count=count, latest_experiment_request_id=latest[1],
+            reference_url=None if remote_reference(reference) else
+                PREFIX + '/references/' + reference['id'] + '/media',
+            preview_url=PREFIX + '/projects/' + project['id'] + '/artifacts/' + preview['artifact_id']
+                if preview else None)
+        return row
+
+    def catalogue(self, owner, *, view='projects', limit=15, offset=0, q='',
+                  project_id=None, reference_id=None, request_id=None):
+        from .learning_catalog_page import (
+            catalogue_request, catalogue_text, page_rows, register_catalogue_search, validate_catalogue_page,
+        )
         owner_id(owner)
-        projects = []
-        for project in self.store.list('projects', owner):
-            runs = self.store.list('experiments', owner, project_id=project['id'])
-            latest = next(item for item in runs if item['id'] == project['latest_experiment_id'])
-            candidates = [item for run in runs for item in run['candidates'] if item.get('picture_sha256')]
-            chosen = project['adopted_candidate_id'] or project['best_candidate_id']
-            preview = next((item for item in candidates if item['id'] == chosen), None)
-            if preview is None and candidates:
-                preview = candidates[0]
-            row = {key: deepcopy(value) for key, value in project.items() if key != 'owner'}
-            reference = self._reference(owner, project['reference_ids'][0])
-            row.update(state=latest['state'], experiments_count=len(runs),
-                latest_experiment_request_id=latest['request_id'], reference_url=
-                    None if remote_reference(reference) else
-                    PREFIX + '/references/' + project['reference_ids'][0] + '/media',
-                preview_url=(PREFIX + '/projects/' + project['id'] + '/artifacts/'
-                    + preview['artifacts']['picture']['id']) if preview else None)
-            projects.append(row)
+        validate_catalogue_page(limit, offset, q)
+        require(view in ('projects', 'references'), 'learning_catalogue_query_invalid')
+        table = 'picture_projects' if view == 'projects' else 'picture_references'
+        needle = catalogue_text(q)
+        query = f'SELECT rowid, document FROM {table} WHERE owner=?'
+        params = (owner,)
+        if needle:
+            expressions = ("'$.title'", "'$.goal'") if view == 'projects' else ("'$.file_name'", "'$.source_url'")
+            query += ' AND (' + ' OR '.join(
+                f'instr(catalogue_text(json_extract(document,{field})),?)>0' for field in expressions) + ')'
+            params += (needle,) * len(expressions)
+        with self.store.db() as db:
+            db.execute('BEGIN')
+            register_catalogue_search(db)
+            records, total = page_rows(db, query, params, limit=limit, offset=offset, order='rowid DESC')
+            projects = [self._catalogue_project(db, owner, self.store.decode(row)) for row in records] if view == 'projects' else []
+            references = [self._reference_public(self.store.decode(row)) for row in records] if view == 'references' else []
+            counts = {name: db.execute(f'SELECT count(*) FROM picture_{name} WHERE owner=?', (owner,)).fetchone()[0]
+                      for name in ('projects', 'references')}
+            active_count = db.execute(
+                f'SELECT count(*) FROM picture_experiments WHERE owner=? AND {UNFINISHED_SQL}',
+                (owner,)).fetchone()[0]
+            receipt = catalogue_request(db, 'picture', owner, request_id)
+            lookup = {key: receipt[key] for key in ('request_id',) if key in receipt}
+            for name, identity in (('project', receipt.get('project_id') or project_id),
+                                   ('reference', receipt.get('reference_id') or reference_id)):
+                if not identity:
+                    continue
+                stored = db.execute(f'SELECT document FROM picture_{name}s WHERE owner=? AND id=?',
+                                    (owner, identity)).fetchone()
+                if stored is not None:
+                    document = self.store.decode(stored)
+                    lookup[name] = (self._catalogue_project(db, owner, document) if name == 'project'
+                                    else self._reference_public(document))
         return dict(schema='video.picture-learning-catalog.v1', enabled=self._enabled(),
             owner_key=hashlib.sha256(owner.encode('utf-8')).hexdigest(),
             availability=dict(enabled=self._enabled(), reason=None if self._enabled() else '图片创作执行器尚未配置'),
@@ -1364,7 +1403,8 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                 max_rounds=8, max_seconds=3600, max_width=1920, max_height=1080,
                 remote_reference_duration_seconds=MAX_SOURCE_SECONDS,
                 supplemental_observation_requests=4, supplemental_observation_frames=32),
-            references=[self._reference_public(value) for value in self.store.list('references', owner)],
+            references=references, pagination=dict(offset=offset, limit=limit, total=total),
+            counts=counts, active_count=active_count, lookup=lookup,
             runtime_capabilities=self._runtime_capabilities(), capabilities=dict(self._capabilities_public(),
                 remote_video_reference=True, on_demand_reference_observation=True),
             verification_scope='static_only')
