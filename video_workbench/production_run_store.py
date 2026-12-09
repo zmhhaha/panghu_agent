@@ -2140,8 +2140,11 @@ class ProductionRunStore:
             pending = self.shot_previews.cancel(run)
         if self._uses_scene_space(run):
             pending = not self._scene_space_service().cancel(run)
-        # The audio gate precedes resource registration and all resource work.
-        if 'resource_plan_registration' in run and run.get('workflow_checkpoint') != 'audio':
+        registration = run.get('resource_plan_registration')
+        # No resource intent exists before the manual run starts its clock.
+        resources_started = registration and (run.get('workflow_mode') != 'manual'
+            or registration['status'] == 'registered' or registration.get('workflow_clock_started'))
+        if resources_started:
             self._ensure_resource_plan(run)
             resources = self.resource_stage.cancel(run)
             self._resource_progress(run, resources)
