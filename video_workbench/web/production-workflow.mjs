@@ -64,7 +64,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   const list = $('workflow-steps');
   const artifacts = $('workflow-artifacts');
   const settle = $('workflow-confirm');
-  let projectId, runId, selection, shown, stepSignature, artifactSignature, pending = false;
+  let projectId, runId, selection, shown, stepSignature, artifactSignature = '', pending = false;
   let displayed = null;
 
   function node(tag, value, className) {
