@@ -157,6 +157,25 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
           workflow_brief_confirmed: false, workflow_brief_revision: 2, workflow_needs_plan: true });
         return { ok: true, status: 200, json: async () => ({ project: structuredClone(editable) }) };
       }
+      if (path === '/api/projects/editable/workflow/confirm-brief') {
+        assert.equal(JSON.parse(options.body).expected_revision, editable.revision);
+        editable.workflow_brief_confirmed = true;
+        editable.revision++;
+        return { ok: true, status: 200, json: async () => ({ project: structuredClone(editable) }) };
+      }
+      if (path === '/api/production-runs/staged-audit-run/workflow/confirm') {
+        const run = productionRunRows.get(editable.id)[0];
+        const { checkpoint } = JSON.parse(options.body);
+        assert.equal(checkpoint, run.workflow_checkpoint);
+        run.workflow_approved.push(checkpoint);
+        run.workflow_checkpoint = run.workflow_stages[run.workflow_approved.length] ?? null;
+        run.phase = {
+          audio: 'audio', assets: 'resources', shots: 'module',
+          preview: 'shot_preview', draft: 'draft', review: 'completed',
+        }[run.workflow_checkpoint] ?? 'completed';
+        if (run.phase === 'completed') run.status = 'completed';
+        return { ok: true, status: 200, json: async () => structuredClone(run) };
+      }
       if (allowSceneSave && path === '/api/scenes/audition-scene' && options.method === 'PATCH') {
         const body = JSON.parse(options.body);
         sceneWrites.push(body);
@@ -936,6 +955,36 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.equal($('workspace').dataset.workflowActive, 'brief');
       assert.equal($('workflow-confirmation').hidden, false);
       assert.ok(steps.children.slice(1).every(item => item.children[0].disabled));
+      await $('workflow-edit-brief').emit('click');
+      await $('workflow-brief-editor-close').emit('click');
+      await $('workflow-confirm').emit('click');
+      assert.equal($('workspace').dataset.workflowStage, 'plan',
+        'Closing the editor must not keep the confirmed brief pinned over the next stage');
+      assert.equal($('joint-plan-panel').open, true);
+      assert.equal($('workflow-confirmation').hidden, true);
+    });
+    await t.test('each server-confirmed production step opens the next stage and delivery', async () => {
+      const stages = ['audio', 'assets', 'shots', 'preview', 'draft', 'review'];
+      const run = { id: 'staged-audit-run', project_id: editable.id, current: true,
+        joint_plan_version_id: 'editable-plan', status: 'running', phase: 'audio', items: [],
+        sequence_id: 'audit-sequence', sequence_registration: { status: 'registered' },
+        workflow_stages: stages, workflow_checkpoint: 'audio', workflow_approved: [] };
+      editable.workflow_needs_plan = false;
+      productionRunRows.set(editable.id, [run]);
+      try {
+        await $('refresh-all').emit('click');
+        for (const stage of stages) {
+          assert.equal($('workspace').dataset.workflowStage, stage);
+          assert.equal($('workflow-confirmation').hidden, false, stage);
+          await $('workflow-confirm').emit('click');
+        }
+        assert.equal($('workspace').dataset.workflowStage, 'delivery');
+        assert.equal($('production-formal-versions').open, true);
+        assert.equal($('workflow-confirmation').hidden, true);
+        assert.deepEqual(run.workflow_approved, stages);
+      } finally {
+        productionRunRows.delete(editable.id);
+      }
     });
     for (const [id, timer] of timers) if (timer.duration === 5000) {
       timers.delete(id); timer.callback();

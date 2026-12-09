@@ -234,6 +234,7 @@ const productionWorkflow = createProductionWorkflow({
     const project = state.project, run = productionRunsPanel.workflowRun(project);
     return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),
       planHistory: jointPlanPanel.hasHistory(project?.id),
+      planStale: jointPlanPanel.hasStaleHead(project?.id),
       runHistory: productionRunsPanel.hasHistory(project?.id),
       reviewBusy: refinementsPanel.hasUnresolvedOperation(state.projectId) || refinementsPanel.pendingWorkflowReview(project, run),
       unsaved: projectHasUnsavedEdits(state.projectId) };
@@ -242,6 +243,7 @@ const productionWorkflow = createProductionWorkflow({
     if (previous === 'review') refinementsPanel.pause();
     if (['draft', 'review', 'delivery', 'history'].includes(previous)
       && !['draft', 'review', 'delivery', 'history'].includes(next)) productionRunsPanel.pause();
+    if (previous === 'history' || next === 'history') jointPlanPanel.render();
     productionRunsPanel.render();
   },
   onHistoryMediaPause: () => productionRunsPanel.pause(),

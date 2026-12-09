@@ -171,12 +171,13 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
     const refs=new Map(),run=value.run;
     if(validSource(run?.sequence_registration?.source))refs.set(run.sequence_registration.source.version_id,
       {source:run.sequence_registration.source,label:'原始草稿 · 未经人工认可'});
-    for(const row of [...(data?.operations??[])].reverse()) {
+    for(const row of [...reviewOperations(value,data)].reverse()) {
       const source=row.result?.source;
       if(row.status==='completed'&&validSource(source)&&!refs.has(source.version_id))refs.set(source.version_id,
         {source,label:(LABEL[row.kind]??'修改')+'草稿 · 未经人工认可'});
     }
     for (const line of data?.sequences??[]) {
+      if (value.project?.workflow_mode && line.id !== run?.sequence_id) continue;
       for (const source of line.sources??[]) {
         if (validSource(source) && !refs.has(source.version_id)) {
           refs.set(source.version_id,{source,label:'历史草稿 · 未经人工认可'});
@@ -184,6 +185,13 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
       }
     }
     return [...refs.values()];
+  }
+
+  function reviewOperations(value,data) {
+    const operations=data?.operations??[];
+    return value.project?.workflow_mode
+      ? operations.filter(row=>value.run?.sequence_id && row.sequence_id===value.run.sequence_id)
+      : operations;
   }
 
   function renderRows(value) {
@@ -346,7 +354,8 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
 
   function render() {
     const value=context(),id=value.project?.id,data=cache.get(id),options=sourceOptions(value,data);
-    section.hidden=!id||(!options.length&&!data?.operations?.length&&!data?.enabled);
+    const operations=reviewOperations(value,data);
+    section.hidden=!id||(!options.length&&!operations.length&&!data?.enabled);
     if(!id){pause();activeRegion=null;pendingSeek=null;highlight.hidden=true;return;}
     const wanted=selected.get(id),chosen=options.find(row=>row.source.version_id===wanted)??options[0];
     chooser.replaceChildren(...options.map(row=>{const option=node('option',row.label);option.value=row.source.version_id;return option;}));
@@ -392,7 +401,7 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
       :'追加两轮已用完；继续优化需要填写具体问题与希望达到的效果。';
     note.textContent+=' 抽帧检查不能替代完整播放和试听；所有结果仍是未经人工认可的草稿。';
     error.hidden=!readErrors.has(id);error.textContent=readErrors.get(id)??'';
-    const entries=(data?.operations??[]).map(row=>{
+    const entries=operations.map(row=>{
       const entry=node('div',null,'production-run-item');
       entry.append(node('strong',`${LABEL[row.kind]??'打磨'} · ${STATUS[row.status]??'状态待确认'} · ${PHASE[row.phase]??''}`));
       if(row.usage&&row.budget)entry.append(node('p',`本轮任务 ${row.usage.agent_tasks}/${row.budget.max_agent_tasks}，合成 ${row.usage.renders}/${row.budget.max_renders}。`,'field-note'));

@@ -132,14 +132,22 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     reloadFormalVersions: (id, epoch) => productionSelection.load(id, epoch),
   });
   const productionSelection = createProductionSelectionPanel({
-    document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeSelectionRequestKey,
+    document, request, refresh, notify, onError, onSuccess, makeRequestKey: makeSelectionRequestKey,
+    getContext: () => {
+      const value = context();
+      if (value.workflowView !== 'delivery' || !value.project?.workflow_mode) return value;
+      return { ...value, deliverySequence: workflowRun(value.project)?.sequence_id ?? null };
+    },
     selectPlayer: id => gitPreviews.showWholeDraft(id),
     playbackTime: () => pendingSeek?.time ?? unavailableSeek ?? $('production-run-video').currentTime,
   });
   const audioMode = value => {
     if (renderingAdmissionPending(value)) return undefined;
     const modes = audioModes(value), choice = audioChoices.get(value.project?.id);
-    return modes.includes(choice) ? choice : modes.includes('narration') ? 'narration' : modes[0];
+    const previous = workflowRun(value.project)?.audio_mode;
+    if (modes.includes(choice)) return choice;
+    if (modes.includes(previous)) return previous;
+    return modes.includes('narration') ? 'narration' : modes[0];
   };
   const same = value => context().project?.id === value.project?.id && context().epoch === value.epoch;
   const rowsFor = id => lists.get(id) ?? [];
@@ -274,7 +282,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const narrationUnavailable=(audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
     $('production-run-audio-choice').hidden=history || !audioChoice;
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
-    $('start-production-run').disabled = history || !value.enabled || loaded.get(id) !== project.revision || !adopted
+    $('start-production-run').disabled = history || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering;
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
@@ -336,9 +344,11 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (run.library_binding) $('production-run-voice').textContent += run.library_binding.release_id
       ? ` 本批次固定使用技能版本 ${run.library_binding.release_sequence}。`
       : ' 本批次使用空技能目录，可自由创作。';
-    $('production-run-problem').hidden = !run.error && !run.blocked_reason;
+    const deliveryBlocked = run.sequence_registration?.status === 'blocked';
+    $('production-run-problem').hidden = !run.error && !run.blocked_reason && !deliveryBlocked;
     $('production-run-problem').textContent = run.blocked_reason
       ? '本次制作仍在等待上游停止或结果确认，已暂停后续任务；请继续读取状态，不要重复制作。'
+      : deliveryBlocked ? '正式版本登记遇到问题，暂时无法确认审阅。已生成的草稿仍可查看，请重新读取制作状态。'
       : run.error ? productionRunErrorLabel(run.error) : '';
     const publicPrefix=`/api/v1/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const storedPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
@@ -501,7 +511,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function start() {
     const value = context(), project = value.project, id = project?.id;
-    if (value.workflowView === 'history' || !value.enabled || !project || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
+    if (value.workflowView === 'history' || !value.enabled || !project || project.workflow_needs_plan
+        || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
     const silent = audioMode(value) === 'silent';
@@ -522,9 +533,11 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       sequences.set(id, ++sequence);
       lists.set(id, [...rowsFor(id).filter(row => row.id !== run.id), run]);
       unresolvedStarts.delete(id); selected.set(id, run.id);
-      if (same(value)) onSuccess(intent.body.audio_mode==='silent'
-        ? '无旁白草稿制作已开始，完成后请观看整片。'
-        : '整片草稿制作已开始。将自动完成配音、动画与合成，完成后请看整片。');
+      if (same(value)) onSuccess(project.workflow_mode === 'manual'
+        ? '阶段制作已开始。每个制作步骤就绪后会暂停，等你确认。'
+        : intent.body.audio_mode === 'silent'
+          ? '无旁白草稿制作已开始，完成后请观看整片。'
+          : '整片草稿制作已开始。将自动完成配音、动画与合成，完成后请看整片。');
     } catch (error) {
       if (Number.isInteger(error?.status) && error.status < 500) unresolvedStarts.delete(id);
       errors.set(id, mutationErrorLabel(error));

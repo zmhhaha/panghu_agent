@@ -326,6 +326,41 @@ test('per-shot edits adopt exact excerpts and the frozen version opens read-only
   assert.match(h.$('joint-plan-review').textContent, /说明为什么任务会等在队尾/);
 });
 
+test('replanning opens the current candidate and keeps history selection separate', async () => {
+  const h = harness();
+  const original = version('old-head');
+  h.state.data = response([original], null, original.id);
+  await h.load();
+  h.$('joint-plan-version').value = original.id;
+  await h.$('joint-plan-version').emit('change');
+
+  h.state.context.project = { ...project('p1', 2), workflow_needs_plan: true, workflow_brief_generation: 2 };
+  const expired = { ...original, stale: true };
+  h.state.data = { ...response([expired], null, original.id), head_stale: true };
+  await h.load();
+  assert.equal(h.panel.hasStaleHead('p1'), true);
+  assert.equal(h.$('adopt-joint-plan').disabled, true);
+
+  const replanned = version('new-candidate', 2);
+  h.state.data.versions.push(replanned);
+  await h.load();
+  assert.equal(h.$('joint-plan-version').value, replanned.id);
+  h.$('confirm-joint-plan-adoption').checked = true;
+  await h.$('confirm-joint-plan-adoption').emit('change');
+  assert.equal(h.$('adopt-joint-plan').disabled, false);
+
+  h.state.context.readOnly = true;
+  h.panel.render();
+  h.$('joint-plan-version').value = original.id;
+  await h.$('joint-plan-version').emit('change');
+  assert.equal(h.$('joint-plan-version').value, original.id);
+  assert.equal(h.$('adopt-joint-plan').disabled, true);
+  h.state.context.readOnly = false;
+  h.panel.render();
+  assert.equal(h.$('joint-plan-version').value, replanned.id);
+  assert.equal(h.$('confirm-joint-plan-adoption').checked, false);
+});
+
 test('project changes and changed adoption head invalidate confirmation while local drafts remain', async () => {
   const h = harness(); h.state.context.project.scenes = [{ id: 'old-scene', title: '旧镜头' }]; await h.load(); await fill(h);
   assert.match(h.$('joint-plan-adoption-note').textContent, /替换现有镜头结构/);

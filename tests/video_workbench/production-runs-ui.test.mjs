@@ -81,6 +81,22 @@ test('audio defaults to narration when another project only allowed silence', as
   assert.equal(posts(h)[0].options.body.audio_mode, undefined);
 });
 
+test('a manual silent retry preserves sound mode and explains the stage confirmations', async () => {
+  const h = harness();
+  h.state.context.project.workflow_mode = 'manual';
+  h.state.context.workflowView = 'shots';
+  h.state.context.renderingAdmission = { compatible:true, audio_modes:['narration', 'silent'] };
+  h.state.data.runs = [run({ current:true, status:'failed', phase:'module', audio_mode:'silent' })];
+  h.state.transport = (path, options) => options.method === 'POST'
+    ? run({ id:'retry-run', current:true, audio_mode:'silent' }) : h.state.data;
+  await h.load();
+  assert.equal(h.$('production-run-audio-mode').value, 'silent');
+  assert.equal(h.$('start-production-run').disabled, false);
+  await h.panel.start();
+  assert.equal(posts(h)[0].options.body.audio_mode, 'silent');
+  assert.match(h.state.successes.at(-1), /暂停，等你确认/);
+});
+
 test('an adopted intent waits for its own rendering admission before enabling production', async () => {
   const h = harness();
   h.state.context.project.joint_plan.rendering_intent = { engine:'canvas' };
@@ -700,6 +716,38 @@ async function acknowledgeSelection(h) {
   acknowledgement.checked = true;
   await acknowledgement.emit('change');
 }
+
+test('manual delivery is scoped to the current run sequence after viewing an older version', async () => {
+  const h = harness();
+  h.state.context.project.workflow_mode = 'manual';
+  h.state.context.workflowView = 'history';
+  const prior = { ...oldest, run_id:'previous-run', sequence_id:'previous-sequence' };
+  h.state.data.runs = [run({ current:true, sequence_id:'sequence-1', status:'completed',
+    phase:'completed', draft_render_id:'current-draft' })];
+  h.state.selectionData = selectionView({ revision:1, adopted:prior,
+    versions:[newest, current, prior], history:[eventFor(prior, 1, 'old-adoption')] });
+  await h.load();
+  await showFormalVersion(h, prior.version_id);
+  assert.equal(h.$('production-run-video').src, prior.video_url);
+
+  h.state.context.workflowView = 'delivery';
+  h.panel.render();
+  assert.equal(h.$('production-run-video').src, '/api/v1/renders/current-draft/video');
+  assert.equal(selectionField(h,'version').children.some(option => option.value === prior.version_id), false);
+  assert.equal(selectionField(h,'history').hidden, true);
+  await showFormalVersion(h, prior.version_id);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.equal(posts(h).length, 0);
+
+  await showFormalVersion(h, newest.version_id);
+  assert.equal(h.$('production-run-video').src, newest.video_url);
+  assert.equal(selectionField(h,'compare').hidden, true);
+  await acknowledgeSelection(h);
+  await selectionField(h,'apply').emit('click');
+  assert.equal(posts(h).length, 1);
+  assert.equal(posts(h)[0].options.body.version_id, newest.version_id);
+});
 
 test('formal catalogue, viewing and playback stay read-only until explicit version confirmation', async () => {
   const h = harness();

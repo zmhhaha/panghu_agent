@@ -111,9 +111,12 @@ export function createJointPlanAdoption(project, data, version, { unsaved = fals
 
 const timestamp = value => typeof value === 'number' ? value * 1000 : Date.parse(value) || 0;
 export const orderedJointPlanVersions = data => [...(data?.versions ?? [])].sort((a, b) => timestamp(a.created_at) - timestamp(b.created_at));
-export function jointPlanSelection(data, id) {
+export function jointPlanSelection(data, id, { preferCurrent = false } = {}) {
   const versions = orderedJointPlanVersions(data);
-  return versions.find(row => row.id === id) ?? versions.find(row => row.id === data?.head_version_id) ?? versions.at(-1) ?? null;
+  const selected = versions.find(row => row.id === id);
+  if (selected) return selected;
+  const current = preferCurrent ? versions.findLast(row => !row.stale) : null;
+  return current ?? versions.find(row => row.id === data?.head_version_id) ?? versions.at(-1) ?? null;
 }
 const validEstimate = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
 export function jointPlanEstimate(version) {
@@ -125,7 +128,7 @@ export function jointPlanEstimate(version) {
 export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess }) {
   const $ = id => document.getElementById(id);
   const wikiskillUsage = createWikiSkillUsage({ document, request });
-  const cache = new Map(), drafts = new Map(), selections = new Map(), busy = new Set();
+  const cache = new Map(), drafts = new Map(), selections = new Map(), archiveSelections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
   let library = null, libraryUnavailable = false;
@@ -134,6 +137,25 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const current = () => getContext();
   const same = context => current().project?.id === context.project?.id && current().epoch === context.epoch;
   const dataFor = id => cache.get(id);
+  const prefersCurrentPlan = (context, data) => !context.readOnly
+    && Boolean(context.project.workflow_needs_plan || data?.head_stale);
+  function selectedPlan(context, data) {
+    const { project, readOnly } = context;
+    const choice = readOnly ? archiveSelections.get(project.id) : selections.get(project.id);
+    const preferCurrent = prefersCurrentPlan(context, data);
+    const id = choice?.generation === project.workflow_brief_generation && (!preferCurrent || choice?.explicit)
+      ? choice?.id : null;
+    return jointPlanSelection(data, id, { preferCurrent });
+  }
+  function choosePlan(context, id, explicit = true) {
+    const { project, readOnly } = context;
+    if (!project) return;
+    const choices = readOnly ? archiveSelections : selections;
+    const generation = project.workflow_brief_generation;
+    const previous = choices.get(project.id);
+    if (!explicit && previous?.id === id && previous.generation === generation) return;
+    choices.set(project.id, { id, generation, explicit });
+  }
   const draftFor = id => { if (!drafts.has(id)) drafts.set(id, jointPlanDraft()); return drafts.get(id); };
   const objectiveKey = (project, version) => JSON.stringify([project.id, version.id]);
   const text = (tag, value, className) => {
@@ -406,9 +428,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
-    const selected = jointPlanSelection(data, selections.get(project.id)), versions = orderedJointPlanVersions(data);
+    const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
     wikiskillUsage.render(project, selected, versions);
-    if (selected) selections.set(project.id, selected.id);
+    if (selected && !prefersCurrentPlan(context, data)) choosePlan(context, selected.id, false);
     const options = versions.map((version, index) => {
       const stage = version.editorial_review;
       const state = version.id === data.head_version_id ? '已采用'
@@ -460,7 +482,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const binding = JSON.stringify([project.id, project.revision, selected?.id, data?.head_version_id, selected?.stale, selected?.adoptable,incompatible]);
     if (confirmationKey !== binding) { confirmationKey = binding; $('confirm-joint-plan-adoption').checked = false; }
     const adopted = selected?.id === data?.head_version_id;
-    const eligible = context.configured && fresh && selected?.adoptable === true && !selected.stale && !adopted && !incompatible;
+    const eligible = !context.readOnly && context.configured && fresh && selected?.adoptable === true
+      && !selected.stale && !adopted && !incompatible;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
@@ -491,7 +514,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       cache.set(projectId, result); revisions.set(projectId, context.project.revision); readErrors.delete(projectId);
       const saved = savedSelections.get(projectId);
       if (saved && saved === result.head_version_id) {
-        selections.set(projectId, saved);
+        choosePlan({ project: context.project, readOnly: false }, saved, false);
         savedSelections.delete(projectId);
       }
       if (!restored.has(projectId)) {
@@ -568,7 +591,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const context = current(), project = context.project, data = dataFor(project?.id);
     if (!project || context.readOnly || !context.configured || context.projectBusy || busy.has(project.id) || revisions.get(project.id) !== project.revision
         || isUnresolvedProductionOperation(data?.operation) || !$('confirm-joint-plan-adoption').checked) return;
-    const version = jointPlanSelection(data, selections.get(project.id));
+    const version = selectedPlan(context, data);
     const key = version && objectiveKey(project, version);
     const changes = objectiveDrafts.get(key)?.updates;
     let intent;
@@ -636,14 +659,17 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   $('cancel-joint-plan').addEventListener('click', cancel);
   $('confirm-joint-plan-adoption').addEventListener('change', render);
   $('joint-plan-version').addEventListener('change', event => {
-    if (current().project) selections.set(current().project.id, event.target.value); render();
+    choosePlan(current(), event.target.value); render();
   });
   $('joint-plan-new-candidate').addEventListener('click', () => {
-    const id = current().project?.id; if (id) selections.set(id, orderedJointPlanVersions(dataFor(id)).at(-1)?.id); render();
+    const context = current();
+    choosePlan(context, orderedJointPlanVersions(dataFor(context.project?.id)).at(-1)?.id);
+    render();
   });
   $('reload-joint-plan').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   return { render, load, generate, adopt, cancel, refreshElapsed: render,
     hasHistory: projectId => Boolean(dataFor(projectId)?.versions?.length),
+    hasStaleHead: projectId => dataFor(projectId)?.head_stale === true,
     adoptedRenderingAdmission: project => {
       if (!project?.id || revisions.get(project.id) !== project.revision) return null;
       const data = dataFor(project.id);

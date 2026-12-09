@@ -52,6 +52,21 @@ function harness(){
 }
 const posts=h=>h.state.calls.filter(row=>row.options.method==='POST');
 
+test('staged review shows its current run only after a prior draft was selected',async()=>{
+  const h=harness();
+  h.state.context.project={...project,workflow_mode:'manual'};
+  await h.load();
+  assert.equal(h.panel.nodes.chooser.value,'original');
+  const nextSource={run_id:'next-run',version_id:'next-draft',sha256:'b'.repeat(64)};
+  h.state.context.run={id:'next-run',current:true,sequence_id:'next-sequence',sequence_registration:{source:nextSource}};
+  h.state.data.sequences.push({...sequence(),id:'next-sequence',sources:[nextSource],automatic_finished:false});
+  await h.load();
+  assert.equal(h.panel.nodes.chooser.value,'next-draft');
+  assert.deepEqual(h.panel.nodes.chooser.children.map(option=>option.value),['next-draft']);
+  assert.equal(h.panel.nodes.player.src,'/api/v1/renders/next-draft/video');
+  assert.doesNotMatch(h.panel.nodes.history.textContent,/仅核对抽帧/);
+});
+
 test('whole-film requests preserve source identity and enforce default plus two explicit user rounds',()=>{
   const request=createRefinementRequest(project,source,'user_requested',{instruction:'  改善对象主次  '},sequence(),{requestId:'request'});
   assert.deepEqual(request.body,{source,kind:'user_requested',request_id:'request',instruction:'改善对象主次'});

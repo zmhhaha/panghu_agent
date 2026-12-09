@@ -16,6 +16,10 @@ function sameSource(left, right) {
     && left.run_id === right.run_id && left.sha256 === right.sha256 && left.sequence_id === right.sequence_id);
 }
 
+function inDeliverySequence(source, sequence) {
+  return Boolean(source && (sequence === undefined || source.sequence_id === sequence));
+}
+
 function readView(value, projectId) {
   if (value?.project_id !== projectId || !Number.isSafeInteger(value.revision) || value.revision < 0
       || !Array.isArray(value.versions) || !Array.isArray(value.history)) {
@@ -47,14 +51,17 @@ export function createProductionSelectionPanel({ document, getContext, request, 
     const value = getContext();
     return value.project?.id === id && value.epoch === epoch;
   }
-  function candidateFor(entry) {
-    return entry.view?.versions.find(source => source.version_id === entry.candidateId);
+  function candidateFor(entry, sequence) {
+    return entry.view?.versions.find(source => source.version_id === entry.candidateId
+      && inDeliverySequence(source, sequence));
   }
   function openVersion(versionId) {
-    const id = getContext().project?.id;
+    const { project, deliverySequence } = getContext();
+    const id = project?.id;
     if (!id) return;
     const entry = entryFor(id);
-    if (versionId && versionId !== DRAFT_VIEW && !entry.view?.versions.some(source => source.version_id === versionId)) return;
+    if (versionId && versionId !== DRAFT_VIEW && !entry.view?.versions.some(source =>
+      source.version_id === versionId && inDeliverySequence(source, deliverySequence))) return;
     entry.candidateId = versionId;
     entry.side = 'candidate';
     entry.seek = null;
@@ -64,11 +71,13 @@ export function createProductionSelectionPanel({ document, getContext, request, 
     notify();
   }
   function compare(side) {
-    const id = getContext().project?.id;
+    const { project, deliverySequence } = getContext();
+    const id = project?.id;
     if (!id) return;
     const entry = entries.get(id);
-    const candidate = entry && candidateFor(entry);
-    if (!candidate || !entry.view.adopted || sameSource(candidate, entry.view.adopted) || entry.side === side) return;
+    const candidate = entry && candidateFor(entry, deliverySequence);
+    const adopted = entry?.view?.adopted;
+    if (!candidate || !inDeliverySequence(adopted, deliverySequence) || sameSource(candidate, adopted) || entry.side === side) return;
     entry.seek = playbackTime();
     entry.side = side;
     notify();
@@ -98,22 +107,24 @@ export function createProductionSelectionPanel({ document, getContext, request, 
   }
 
   function render() {
-    const { project, epoch } = getContext();
+    const { project, epoch, workflowView, deliverySequence } = getContext();
     const id = project?.id;
     const entry = entries.get(id);
     const view = entry?.view;
     $('production-formal-versions').hidden = !view;
-    const candidate = view && candidateFor(entry);
-    const adopted = view?.adopted;
+    const candidate = view && candidateFor(entry, deliverySequence);
+    const adopted = inDeliverySequence(view?.adopted, deliverySequence) ? view.adopted : null;
     const compareAvailable = Boolean(candidate && adopted && !sameSource(candidate, adopted));
     const playingCurrent = compareAvailable && entry.side === 'current';
     field('compare').hidden = !compareAvailable;
     field('compare-current').setAttribute('aria-pressed', String(playingCurrent));
     field('compare-candidate').setAttribute('aria-pressed', String(compareAvailable && !playingCurrent));
-    field('confirmation').hidden = !candidate || sameSource(candidate, adopted) || playingCurrent;
+    field('confirmation').hidden = workflowView === 'history' || !candidate || sameSource(candidate, adopted) || playingCurrent;
     if (!view) return null;
-    field('current').textContent = adopted ? '当前采用版本 ' + adopted.version_id : '尚未采用正式制作版本';
-    const options = [['', adopted ? '跟随当前采用版本' : '选择正式版本'], [DRAFT_VIEW, '查看整片草稿'], ...view.versions.map(source => [
+    const versions = view.versions.filter(source => inDeliverySequence(source, deliverySequence));
+    field('current').textContent = adopted ? '当前采用版本 ' + adopted.version_id
+      : deliverySequence === undefined ? '尚未采用正式制作版本' : '本次制作尚未采用正式版本';
+    const options = [['', adopted ? '跟随当前采用版本' : '选择正式版本'], [DRAFT_VIEW, '查看整片草稿'], ...versions.map(source => [
       source.version_id, (sameSource(source, adopted) ? '当前采用 · ' : '') + source.version_id,
     ])];
     const nextPickerSignature = JSON.stringify(options);
@@ -129,8 +140,8 @@ export function createProductionSelectionPanel({ document, getContext, request, 
     }
     const selectedValue = entry.candidateId === DRAFT_VIEW ? DRAFT_VIEW : candidate?.version_id ?? '';
     if (picker.value !== selectedValue) picker.value = selectedValue;
-    field('picker').hidden = !view.versions.length;
-    field('history').hidden = !view.history.length;
+    field('picker').hidden = !versions.length;
+    field('history').hidden = deliverySequence !== undefined || !view.history.length;
     renderHistory(id, view);
 
     const restoring = Boolean(candidate && adopted && (view.versions.indexOf(candidate) > view.versions.indexOf(adopted)
@@ -145,7 +156,7 @@ export function createProductionSelectionPanel({ document, getContext, request, 
     field('error').textContent = entry.readError || entry.error
       || (entry.busy ? '正在提交版本选择。' : entry.intent ? '提交结果待确认，正在读取采用记录。' : '');
     field('error').hidden = !field('error').textContent;
-    field('retry').hidden = !entry.intent || entry.busy;
+    field('retry').hidden = workflowView === 'history' || !inDeliverySequence(entry.intent?.source, deliverySequence) || entry.busy;
     field('retry').disabled = entry.readEpoch !== epoch;
     const source = entry.candidateId === DRAFT_VIEW ? null : playingCurrent ? adopted : candidate ?? adopted;
     if (!source) return null;
@@ -199,15 +210,15 @@ export function createProductionSelectionPanel({ document, getContext, request, 
   }
 
   async function apply(retry = false) {
-    const { project, epoch, workflowView } = getContext();
+    const { project, epoch, workflowView, deliverySequence } = getContext();
     if (workflowView === 'history') return;
     const id = project?.id;
     const entry = entries.get(id);
     if (!entry?.view || entry.readEpoch !== epoch || entry.busy) return;
     if (retry) {
-      if (!entry.intent) return;
+      if (!inDeliverySequence(entry.intent?.source, deliverySequence)) return;
     } else {
-      const source = candidateFor(entry);
+      const source = candidateFor(entry, deliverySequence);
       if (entry.intent || !entry.acknowledged || entry.side !== 'candidate' || !source || sameSource(source, entry.view.adopted)) return;
       entry.intent = { key: makeRequestKey(), source, body: {
         version_id: source.version_id, expected_selection_revision: entry.view.revision,

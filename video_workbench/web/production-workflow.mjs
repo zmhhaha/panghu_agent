@@ -14,6 +14,7 @@ const phaseStage = {
   audio: 'audio', resources: 'assets', module: 'shots', motion: 'shots',
   shot_preview: 'preview', draft: 'draft', completed: 'review',
   scene_space_author: 'shots', scene_space_preview: 'preview', scene_space_review: 'preview',
+  scene_space_clip_preview: 'preview', scene_space_repair: 'preview',
   scene_space_planned: 'draft', scene_space_rendering: 'draft',
 };
 
@@ -33,7 +34,7 @@ function historicalStages(run, plan) {
   });
 }
 
-export function getProductionWorkflow(project, run, adopted, reviewBusy = false) {
+export function getProductionWorkflow(project, run, adopted, reviewBusy = false, planStale = false) {
   if (!usesStagedProduction(project)) return null;
   const historical = !project.workflow_mode;
   const manual = project.workflow_mode === 'manual';
@@ -49,7 +50,7 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false)
   if (manual && !project.workflow_brief_confirmed) {
     current = 'brief';
     ready = true;
-  } else if (project.workflow_needs_plan || !project.joint_plan?.version_id) {
+  } else if (project.workflow_needs_plan || !project.joint_plan?.version_id || (planStale && !run?.current)) {
     current = 'plan';
   } else if (pending && route.includes(pending)) {
     current = pending;
@@ -183,9 +184,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
 
   function render() {
     const value = context();
-    const { project, adopted, reviewBusy, planHistory, runHistory } = value;
+    const { project, adopted, reviewBusy, planHistory, runHistory, planStale } = value;
     const run = project?.workflow_needs_plan ? null : value.run;
-    const workflow = getProductionWorkflow(project, run, adopted, reviewBusy);
+    const workflow = getProductionWorkflow(project, run, adopted, reviewBusy, planStale);
     shell.hidden = !workflow;
     historyButton.hidden = !workflow;
     if (briefEditor.open && project?.id !== briefEdit?.projectId) briefEditor.close();
@@ -375,7 +376,6 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     if (displayed?.view !== 'brief' || briefPending || briefEditor.open) return;
     const { project, current } = displayed;
     const brief = currentBrief(project);
-    selection = 'brief';
     briefEdit = { ...brief, projectId: project.id };
     briefScript.value = brief.script;
     briefStyle.value = brief.style;

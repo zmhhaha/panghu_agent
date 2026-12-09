@@ -111,3 +111,21 @@ test('saving a supplement as a draft preserves the active production checkpoint'
   assert.equal(withDraft.current, 'audio');
   assert.equal(withDraft.ready, true);
 });
+
+test('the server checkpoint opens each produced stage in its established order', () => {
+  const sequence = ['audio', 'assets', 'shots', 'preview', 'draft', 'review'];
+  const progressing = { ...run, workflow_stages: sequence };
+  for (const stage of sequence) {
+    const ready = getProductionWorkflow(planned, { ...progressing, workflow_checkpoint: stage }, null);
+    assert.equal(ready.current, stage);
+    assert.equal(ready.ready, true);
+  }
+  for (const phase of ['scene_space_clip_preview', 'scene_space_repair']) {
+    assert.equal(getProductionWorkflow(historicalPlan, { status: 'running', phase }, null).current, 'preview');
+  }
+});
+
+test('an outdated plan returns to planning before accepting a fresh run', () => {
+  assert.equal(getProductionWorkflow(planned, null, null, false, true).current, 'plan');
+  assert.equal(getProductionWorkflow(planned, { ...run, current: true }, null, false, false).current, 'audio');
+});

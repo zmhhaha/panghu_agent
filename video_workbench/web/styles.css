@@ -311,7 +311,7 @@
 .staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="review"], [data-workflow-stage="delivery"], [data-workflow-stage="history"]) #production-run-player,
 .staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="delivery"], [data-workflow-stage="history"]) #download-production-run,
 .staged-production:not(:is([data-workflow-mode="manual"], [data-workflow-mode="existing"]):is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"], [data-workflow-run="stale"])) #start-production-run,
-.staged-production:not([data-workflow-stage="audio"][data-workflow-run="new"], [data-workflow-stage="shots"][data-workflow-run="new"], [data-workflow-stage="draft"][data-workflow-run="new"]) #production-run-audio-choice,
+.staged-production:not(:is([data-workflow-stage="audio"], [data-workflow-stage="shots"], [data-workflow-stage="preview"], [data-workflow-stage="assets"], [data-workflow-stage="draft"]):is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"], [data-workflow-run="stale"])[data-workflow-historical="false"]) #production-run-audio-choice,
 .staged-production:not([data-workflow-stage="review"][data-workflow-active="review"]:is([data-workflow-mode="manual"], [data-workflow-mode="existing"])) #formal-refinements-panel form {
   display: none;
 }
