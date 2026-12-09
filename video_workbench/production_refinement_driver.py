@@ -21,6 +21,7 @@ from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
+from .production_timeline_review import TimelineReview
 from .production_refinement_service import time_range_intersects
 from .production_review_findings import bind_findings, verification_coverage, verification_results
 from . import production_review_geometry
@@ -45,7 +46,7 @@ class ProductionRefinementDriver:
     """
 
     def __init__(self, store, film_creation, review_gateway, root, *, review_timeout_seconds=600,
-                 sampling_client=None, evaluation_skills=None):
+                 sampling_client=None, evaluation_skills=None, timeline_review=False):
         self.store, self.film, self.reviewer = store, film_creation, review_gateway
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -56,6 +57,8 @@ class ProductionRefinementDriver:
         self.review_timeout = review_timeout_seconds
         self.sampling_client = sampling_client
         self.evaluation_skills = evaluation_skills
+        require(type(timeline_review) is bool)
+        self.timeline_review = timeline_review
 
     def authorize(self, owner, project_id):
         with self.store.transaction() as db:
@@ -132,6 +135,8 @@ class ProductionRefinementDriver:
             result['corrective_overlays'] = deepcopy(overlays)
         result.update(review_goal_revision=CONTINUITY_REVIEW_GOAL_REVISION, subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
+        if self.timeline_review:
+            result['review_timeline'] = self._freeze_timeline(result['film'], snapshot)
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
@@ -141,6 +146,187 @@ class ProductionRefinementDriver:
             expected_skill_id='production-review')
         self._reviewer(result).preflight(result['review_deadline_at'])
         return result
+
+    @staticmethod
+    def _freeze_timeline(film, snapshot):
+        clock = snapshot['clock']
+        fps, frame_count = clock['fps'], clock['frame_count']
+        require(type(fps) is int and fps > 0 and type(frame_count) is int and frame_count > 0
+            and 'frame_window' not in snapshot, 'production_refinement_timeline_invalid', 409)
+        shots = []
+        previous = 0
+        for scene in film['scenes']:
+            start = scene['start_seconds'] * fps
+            end = scene['end_seconds'] * fps
+            start_frame, end_frame = round(start), round(end)
+            require(abs(start - start_frame) <= 1e-5 and abs(end - end_frame) <= 1e-5
+                and start_frame == previous < end_frame <= frame_count,
+                'production_refinement_timeline_invalid', 409)
+            shots.append(dict(shot_id=scene['scene_id'], start_frame=start_frame, end_frame=end_frame))
+            previous = end_frame
+        require(previous == frame_count and len({shot['shot_id'] for shot in shots}) == len(shots),
+            'production_refinement_timeline_invalid', 409)
+        from .formal_timeline_windows import frozen_state_windows
+        return dict(fps=fps, frame_count=frame_count, shots=shots,
+            state_windows=frozen_state_windows(snapshot, shots, fps))
+
+    def _timeline_goal(self, context):
+        if 'verification_findings' in context:
+            return self._verification_goal(context['verification_findings'], context.get('verification_scope'))
+        goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
+                '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
+        revision = context.get('review_goal_revision')
+        if revision == CONTINUITY_REVIEW_GOAL_REVISION:
+            goal = CONTINUITY_REVIEW_GUIDANCE + goal
+        if revision in {'subtitle-checks-v1', CONTINUITY_REVIEW_GOAL_REVISION}:
+            goal = (production_review_geometry.SUBTITLE_REVIEW_GUIDANCE + goal)[:8000]
+        return goal
+
+    @staticmethod
+    def _sampling_source(context):
+        return dict(owner=context['owner'], project_id=context['project_id'],
+            render_id=context['source']['version_id'], production_run_id=context['source']['run_id'],
+            media_sha256=context['source']['sha256'], film_sha256=context['film_sha256'],
+            snapshot_sha256=context['snapshot_sha256'])
+
+    @staticmethod
+    def _clip_id(state):
+        clip_id = state['id']
+        return 'formal-' + clip_id if '0' <= clip_id[0] <= '9' else clip_id
+
+    def _timeline_samples(self, key, context, state):
+        require('review_timeline' in context, 'production_refinement_timeline_invalid', 409)
+        timeline = context['review_timeline']
+        owner = context['owner']
+        sampling_id = self._sampling_id(key, context, state)
+        source = self._sampling_source(context)
+        policy = dict(strategy='formal_timeline', clip_id=self._clip_id(state),
+            goal=self._timeline_goal(context), source_sha256=context['film_sha256'],
+            review_profile=context['review_profile'], timeline=timeline)
+        intent = dict(operation_id=sampling_id, source=source, policy=policy,
+            deadline_at=context['review_deadline_at'])
+        parent = self._review_directory(state, verification='verification_findings' in context).parent
+        directory = parent / 'timeline-evidence'
+        if not directory.exists():
+            self._download_timeline_samples(context, parent, directory, intent)
+        retained = self._read_timeline_manifest(directory)
+        require(retained.get('intent') == intent and retained.get('manifest_sha256') == digest(retained.get('manifest')),
+            'production_refinement_sampling_identity_changed', 409)
+        return retained['manifest'], self._read_timeline_frames(directory, retained['manifest'], timeline)
+
+    @staticmethod
+    def _read_timeline_manifest(directory):
+        try:
+            value = json.loads((directory / 'manifest.json').read_bytes())
+        except (OSError, ValueError) as error:
+            raise ServiceError('production_refinement_sampling_identity_changed', 409) from error
+        require(type(value) is dict and type(value.get('manifest')) is dict
+            and value.get('manifest_sha256') == digest(value['manifest']),
+            'production_refinement_sampling_identity_changed', 409)
+        return value
+
+    def timeline_review_frame(self, state, frame_id, expected_sha256):
+        context = state['context']
+        directory = self._review_directory(state).parent / 'timeline-evidence'
+        require(directory.is_dir(), 'production_refinement_evidence_frame_not_found', 404)
+        retained = self._read_timeline_manifest(directory)
+        require(retained['intent']['source'] == self._sampling_source(context)
+            and retained['intent']['policy']['timeline'] == context['review_timeline'],
+            'production_refinement_sampling_identity_changed', 409)
+        for index, frame in enumerate(retained['manifest']['frames']):
+            if frame['original']['frame_id'] == frame_id and frame['sha256'] == expected_sha256:
+                return self._timeline_frame_bytes(directory, index, frame)
+        raise ServiceError('production_refinement_evidence_frame_not_found', 404)
+
+    @staticmethod
+    def _timeline_frame_bytes(directory, index, frame):
+        try:
+            raw = (directory / str(index)).read_bytes()
+        except OSError as error:
+            raise ServiceError('production_refinement_sampling_identity_changed', 409) from error
+        require(len(raw) == frame['bytes'] and hashlib.sha256(raw).hexdigest() == frame['sha256'],
+            'production_refinement_sampling_identity_changed', 409)
+        return raw
+
+    def _download_timeline_samples(self, context, parent, directory, intent):
+        sampler = self.sampling_client
+        require(sampler is not None, 'production_refinement_shared_sampling_unavailable', 503)
+        parent.mkdir(parents=True, exist_ok=True)
+        identity, owner = intent['operation_id'], context['owner']
+        source, policy = intent['source'], intent['policy']
+        frozen = canonical_bytes(intent)
+        path = parent / 'sampling-intent.json'
+        try:
+            with path.open('xb') as stream:
+                stream.write(frozen)
+        except FileExistsError:
+            require(path.read_bytes() == frozen, 'production_refinement_sampling_identity_changed', 409)
+        try:
+            sampled = sampler.get(owner, identity)
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+            sampled = None
+        if sampled is None or sampled['state'] == 'uploading':
+            raw = self.film.video(owner, context['source']['version_id'])
+            require(hashlib.sha256(raw).hexdigest() == source['media_sha256'],
+                'production_refinement_source_changed', 409)
+            sampled = sampler.prepare_media(owner, identity, source, policy, raw,
+                deadline_at=intent['deadline_at'])
+        require(sampled.get('operation_id') == identity and sampled.get('source') == source
+            and sampled.get('policy') == policy and sampled.get('deadline_at') == intent['deadline_at'],
+            'production_refinement_sampling_identity_changed', 409)
+        if sampled['state'] in {'uploading', 'queued', 'running', 'cancelling'}:
+            raise ServiceError('production_refinement_sampling_pending', 503)
+        require(sampled['state'] == 'completed' and sampled.get('stop_proven') is True,
+            sampled.get('error') or 'production_refinement_sampling_failed', 409)
+        manifest = sampler.manifest(owner, identity)
+        require(manifest.get('manifest_sha256') == sampled.get('sampling_manifest_sha256')
+            and manifest.get('policy') == policy
+            and manifest.get('source', {}).get('timeline_sha256') == digest(policy['timeline']),
+            'production_refinement_sampling_identity_changed', 409)
+        rows = sampler.read_frames(owner, identity)
+        recorded = manifest.get('frames')
+        require(type(recorded) is list and len(recorded) == len(rows) and bool(rows),
+            'production_refinement_sampling_identity_changed', 409)
+        temporary = parent / ('timeline-preparing-' + str(uuid4()))
+        try:
+            temporary.mkdir()
+            for index, row in enumerate(rows):
+                require({key: value for key, value in row.items() if key != 'raw'} == recorded[index]['original'],
+                    'production_refinement_sampling_identity_changed', 409)
+                (temporary / str(index)).write_bytes(row['raw'])
+            self._read_timeline_frames(temporary, manifest, policy['timeline'])
+            (temporary / 'manifest.json').write_bytes(canonical_bytes(dict(intent=intent,
+                manifest_sha256=digest(manifest), manifest=manifest)))
+            try:
+                temporary.rename(directory)
+            except FileExistsError:
+                require(directory.is_dir(), 'production_refinement_sampling_identity_changed', 409)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+
+    @staticmethod
+    def _read_timeline_frames(directory, manifest, timeline):
+        frames = manifest.get('frames')
+        require(type(frames) is list and 1 <= len(frames) <= timeline['frame_count'],
+            'production_refinement_sampling_identity_changed', 409)
+        shots = {shot['shot_id']: shot for shot in timeline['shots']}
+        rows, previous = [], -1
+        for index, frame in enumerate(frames):
+            row = frame['original']
+            position = row.get('frame_index')
+            shot = shots.get(row.get('shot_id'))
+            require(type(position) is int and position > previous and shot is not None
+                and shot['start_frame'] <= position < shot['end_frame']
+                and row.get('frame_id') == ('timeline-%06d' % position)
+                and type(row.get('timestamp_seconds')) in (int, float)
+                and abs(row['timestamp_seconds'] - position / timeline['fps']) <= 1e-6,
+                'production_refinement_sampling_identity_changed', 409)
+            rows.append(dict(row, raw=ProductionRefinementDriver._timeline_frame_bytes(directory, index, frame)))
+            previous = position
+        return rows
 
     def _bundle(self, key, context, state):
         # UUID task identity controls the directory; caller text is never a path.
@@ -158,24 +344,10 @@ class ProductionRefinementDriver:
             # explicitly an overview; it cannot verify unsampled transitions.
             require(0 < duration <= MAX_SECONDS, 'production_refinement_review_duration_budget', 422)
             fps = min(3, FORMAL_OVERVIEW_SAMPLE_COUNT / duration)
-            goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
-                '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
-            review_revision = context.get('review_goal_revision')
-            if review_revision == CONTINUITY_REVIEW_GOAL_REVISION:
-                goal = CONTINUITY_REVIEW_GUIDANCE + goal
-            if review_revision in {'subtitle-checks-v1', CONTINUITY_REVIEW_GOAL_REVISION}:
-                goal = (production_review_geometry.SUBTITLE_REVIEW_GUIDANCE + goal)[:8000]
-            if 'verification_findings' in context:
-                goal = self._verification_goal(context['verification_findings'], context.get('verification_scope'))
+            goal = self._timeline_goal(context)
             sampling_id = self._sampling_id(key, context, state)
-            source = dict(owner=context['owner'], project_id=context['project_id'],
-                render_id=context['source']['version_id'], production_run_id=context['source']['run_id'],
-                media_sha256=context['source']['sha256'], film_sha256=context['film_sha256'],
-                snapshot_sha256=context['snapshot_sha256'])
-            clip_id = state['id']
-            # Keep valid UUID clip IDs stable for saved sampling intents.
-            if '0' <= clip_id[0] <= '9':
-                clip_id = 'formal-' + clip_id
+            source = self._sampling_source(context)
+            clip_id = self._clip_id(state)
             policy = dict(strategy='formal_legacy', clip_id=clip_id, goal=goal,
                 source_sha256=context['film_sha256'], sample_fps=fps, frame_limit=24,
                 review_profile=context['review_profile'])
@@ -278,9 +450,12 @@ class ProductionRefinementDriver:
                       review_deadline_at=time.time() + self.review_timeout, verification_findings=findings)
         if scope:
             frozen['verification_scope'] = scope
+        frozen.pop('review_timeline', None)
         return frozen
 
     def review_frame(self, state, frame_id, expected_sha256, *, verification=False):
+        if not verification and 'review_timeline' in state['context']:
+            return self.timeline_review_frame(state, frame_id, expected_sha256)
         directory = self._review_directory(state, verification=verification)
         require(directory.is_dir(), 'production_refinement_evidence_frame_not_found', 404)
         _, document, files = load_bundle(directory)
@@ -401,6 +576,8 @@ class ProductionRefinementDriver:
             configuration_sha256=context['configuration_sha256'])
 
     def prepare(self, stage, key, context, state):
+        if stage == 'review' and 'review_timeline' in context:
+            return TimelineReview(self, key, context, state).prepare()
         if stage in {'review', 'verification'}:
             if stage == 'verification':
                 context = state['verification_context']
@@ -422,7 +599,12 @@ class ProductionRefinementDriver:
                 context['film']['scenes'][index]['scene_id'], request, key)
         return digest(request), lambda: self.film.start_render(context['owner'], context['project_id'], request, key)
 
+    def timeline_review_task_count(self, key, context, state):
+        return TimelineReview(self, key, context, state).batch_count()
+
     def lookup(self, stage, key, context, state):
+        if stage == 'review' and 'review_timeline' in context:
+            return TimelineReview(self, key, context, state).lookup()
         if stage in {'review', 'verification'}:
             if stage == 'verification':
                 context = state['verification_context']
@@ -496,6 +678,9 @@ class ProductionRefinementDriver:
         return receipt
 
     def cancel(self, stage, key, context, state):
+        if stage == 'review' and 'review_timeline' in context:
+            TimelineReview(self, key, context, state).cancel()
+            return
         if stage in {'review', 'verification'}:
             if stage == 'verification':
                 context = state['verification_context']

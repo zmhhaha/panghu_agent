@@ -676,7 +676,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                resource_planning_gateway=None, resource_producer_catalog=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
-               sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None):
+               sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None,
+               refinement_timeline_review=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -980,6 +981,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         refinement_enabled = refinement_service is not None or refinement_setting == '1'
     if type(refinement_enabled) is not bool:
         raise ValueError('An explicit boolean formal refinement feature gate is required')
+    if refinement_timeline_review is None:
+        timeline_setting = os.environ.get('VIDEO_REFINEMENT_TIMELINE_REVIEW_ENABLED', '0')
+        if timeline_setting not in {'0', '1'}:
+            raise ValueError('Invalid VIDEO_REFINEMENT_TIMELINE_REVIEW_ENABLED')
+        refinement_timeline_review = timeline_setting == '1'
+    if type(refinement_timeline_review) is not bool:
+        raise ValueError('An explicit boolean timeline review setting is required')
     if refinement_service is None and refinement_enabled and film_creation is not None:
         if method_client is None:
             refinement_methods = ProductionMethodSettings.from_env()
@@ -997,7 +1005,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 Path(store.path).with_name('production-refinements.sqlite3'), production_sequence_store,
                 ProductionRefinementDriver(store, film_creation, FilmReviewGateway(method_client), refinement_root,
                     evaluation_skills=configured_repository(evaluation_skills),
-                    sampling_client=VisualSamplingClient(method_client)))
+                    sampling_client=VisualSamplingClient(method_client), timeline_review=refinement_timeline_review))
     refinement_workflow = ProductionRefinementWorkflow(store, production_sequence_store, refinement_service,
         enabled=bool(refinement_enabled and refinement_service is not None),
         activation_path=Path(store.path).with_name('production-refinement-activation.json'))

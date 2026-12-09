@@ -68,6 +68,7 @@ SOURCE_FILES = frozenset({
     'video_workbench/animation_lab_evaluate.py', 'video_workbench/animation_lab_evaluation_view.py',
     'video_workbench/animation_lab_evidence.py', 'video_workbench/animation_lab_model.py',
     'video_workbench/ability_sampling.py', 'video_workbench/visual_sampling.py',
+    'video_workbench/formal_timeline_sampling.py',
     'video_workbench/animation_observation.py', 'video_workbench/hyperframes_film_limits.py',
     'video_workbench/visual_sampling_http.py', 'video_workbench/config.py',
     'video_workbench/animation_lab_review.py', 'video_workbench/animation_lab_player.mjs',

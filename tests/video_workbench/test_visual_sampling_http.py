@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -57,6 +59,82 @@ def frames():
     raw=png()
     return [dict(raw=raw,mime='image/png',timestamp_seconds=t,frame_id='frame-'+str(i),role='output')
         for i,t in enumerate((0.,1.))]
+
+
+@pytest.fixture
+def timeline_media(tmp_path):
+    ffmpeg, ffprobe = shutil.which('ffmpeg'), shutil.which('ffprobe')
+    if not (ffmpeg and ffprobe):
+        pytest.skip('FFmpeg and FFprobe are required for the presentation-clock test')
+    path = tmp_path / 'formal.mp4'
+    subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x54:rate=24',
+                    '-frames:v', '144', '-c:v', 'mpeg4', '-threads', '1', str(path)],
+                   stdin=subprocess.DEVNULL, check=True, timeout=20)
+    raw = path.read_bytes()
+    source = dict(owner=OWNER, project_id='project', render_id='render',
+                  production_run_id='run', film_sha256='a'*64, media_sha256=hashlib.sha256(raw).hexdigest())
+    timeline = dict(fps=24, frame_count=144,
+                    shots=[dict(shot_id=f'shot-{i}', start_frame=i*24, end_frame=(i+1)*24) for i in range(6)],
+                    state_windows=[dict(window_id='brief-state', shot_id='shot-2', start_frame=50, end_frame=58)])
+    policy = dict(strategy='formal_timeline', clip_id='clip', goal='Inspect shot changes',
+                  source_sha256=source['film_sha256'], review_profile=visual.REVIEW_PROFILE, timeline=timeline)
+    return source, policy, raw
+
+
+def test_formal_timeline_real_decode_retains_cut_pairs_windows_and_presentation_clock(env, timeline_media, monkeypatch):
+    source, policy, raw = timeline_media
+    operation = 'formal-timeline'
+    assert env.client.prepare_media(OWNER, operation, source, policy, raw, deadline_at=env.deadline)['state'] == 'queued'
+    env.service.advance(OWNER, operation)
+    result = env.client.manifest(OWNER, operation)
+    assert result['source']['timeline_sha256'] == digest(policy['timeline'])
+    assert result['source']['transfer_sha256'] == source['media_sha256']
+    assert result['policy'] == policy and result['usage']['model_calls'] == 0
+    assert result['evidence_scope'] == 'retained_samples_not_continuous_playback_or_model_observation'
+    rows = env.client.read_frames(OWNER, operation)
+    indices = [row['frame_index'] for row in rows]
+    assert len(indices) > 23 and indices == sorted(set(indices))
+    assert {0, 143, 50, 53, 57} <= set(indices)
+    for cut in (24, 48, 72, 96, 120):
+        assert {cut-1, cut} <= set(indices)
+    for row in rows:
+        frame = row['frame_index']
+        numerator, denominator = row['time_base']
+        assert row['frame_id'] == f'timeline-{frame:06d}'
+        assert row['shot_id'] == f'shot-{frame//24}'
+        assert row['pts'] * numerator * 24 == frame * denominator
+        assert row['timestamp_seconds'] == frame/24
+        assert row['window_ids'] == (['brief-state'] if 50 <= frame < 58 else [])
+        assert row['raw'].startswith(b'\xff\xd8\xff')
+    assert any('visual-change-before' in row['selection_reasons'] for row in rows)
+    monkeypatch.setattr(env.core, '_decode', lambda *args: pytest.fail('completed sampling should replay'))
+    assert env.client.prepare_media(OWNER, operation, source, policy, raw, deadline_at=env.deadline)['state'] == 'completed'
+    assert env.client.read_frames(OWNER, operation) == rows
+
+
+def test_formal_timeline_rejects_declared_clock_different_from_real_media(env, timeline_media):
+    source, policy, raw = timeline_media
+    policy['timeline']['frame_count'] -= 1
+    policy['timeline']['shots'][-1]['end_frame'] -= 1
+    operation = 'formal-clock-mismatch'
+    env.client.prepare_media(OWNER, operation, source, policy, raw, deadline_at=env.deadline)
+    env.service.advance(OWNER, operation)
+    state = env.client.get(OWNER, operation)
+    assert state['state'] == 'failed'
+    assert state['error'] == 'visual_sampling_formal_clock_changed'
+    assert state['manifest_sha256'] is None
+
+
+def test_formal_timeline_required_frames_overflow_is_explicit_before_upload(env, timeline_media):
+    source, policy, raw = timeline_media
+    timeline = policy['timeline']
+    timeline['frame_count'] = 1200
+    timeline['shots'] = [dict(shot_id=f'shot-{i}', start_frame=i*20, end_frame=(i+1)*20) for i in range(60)]
+    timeline['state_windows'] = []
+    with pytest.raises(ServiceError, match='visual_sampling_formal_timeline_frame_budget_exceeded') as error:
+        env.client.prepare_media(OWNER, 'formal-overflow', source, policy, raw, deadline_at=env.deadline)
+    assert error.value.status == 413
+    assert not env.service.pending()
 
 
 def prepare(env, operation='retained-1', **kwargs):

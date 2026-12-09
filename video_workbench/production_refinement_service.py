@@ -22,6 +22,7 @@ from .animation_creation_service import _run_lock
 from .production_sequence_store import (require, text, prose, source_ref,
     requirement_items, requirement_budget)
 from .production_review_findings import selected_impact, verification_scope
+from .production_timeline_review import DEFAULT_REVIEW_TASK_ALLOWANCE
 
 
 TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
@@ -224,13 +225,16 @@ class ProductionRefinementService:
             scope = verification_scope(context['film']['scenes'], impact)
             verification_findings = self.driver.verification_findings(selected['issues'], scope)
         now = time.time()
+        default_agent_tasks = count + 1
+        if selected is None and 'review_timeline' in context:
+            default_agent_tasks = min(64, count + DEFAULT_REVIEW_TASK_ALLOWANCE)
         value = dict(schema='video.production-refinement.v1', id=str(uuid4()), owner=owner, project_id=project_id,
             request=request, request_sha256=fingerprint, source=source, sequence_id=known['sequence']['id'],
             sequence_revision=known['sequence']['revision'], context=deepcopy(context), context_sha256=digest(context),
             kind=kind, status='admitting', phase='allowance', revision=1, created_at=now, updated_at=now,
             allowance_operation_id=None, cancel_requested=False, children=[], review=selected, result=None, error=None,
             module_version_ids=deepcopy(context['module_version_ids']),
-            budget=budget or dict(max_agent_tasks=count + 1, max_renders=1),
+            budget=budget or dict(max_agent_tasks=default_agent_tasks, max_renders=1),
             usage=dict(agent_tasks=0, renders=0))
         if selected is not None:
             value.update(impact=impact, first_changed_index=self._first_changed(value),
@@ -352,8 +356,14 @@ class ProductionRefinementService:
 
     def _advance_child(self, value, child):
         if child['status'] == 'reserved':
+            timeline = child['stage'] == 'review' and 'review_timeline' in value['context']
+            additional_tasks = 0
             try:
                 checksum, submit = self.driver.prepare(child['stage'], child['key'], value['context'], value)
+                if timeline:
+                    additional_tasks = self.driver.timeline_review_task_count(child['key'], value['context'], value) - 1
+                    require(value['usage']['agent_tasks'] + additional_tasks <= value['budget']['max_agent_tasks'],
+                            'production_refinement_budget_exhausted', 409)
             except ServiceError as error:
                 if error.status >= 500:
                     raise
@@ -365,6 +375,7 @@ class ProductionRefinementService:
                 return
             require(child['input_sha256'] in (None, checksum), 'production_refinement_child_input_changed', 409)
             child.update(status='submitting', input_sha256=checksum)
+            value['usage']['agent_tasks'] += additional_tasks
             self._save(value)  # Single CAS claimant alone can call submit.
             try:
                 submit()
@@ -396,6 +407,8 @@ class ProductionRefinementService:
         self._save(value)
 
     def _stop_verification_sampling(self, value, child):
+        if child['stage'] == 'review' and 'review_timeline' in value['context']:
+            return self.driver.stop_verification_sampling(child['key'], value['context'], value)
         return child['stage'] != 'verification' or self.driver.stop_verification_sampling(
             child['key'], value['verification_context'], value)
 
@@ -519,12 +532,13 @@ class ProductionRefinementService:
                     continue
                 # Preparing verification can start an idempotent remote sampler.
                 # Serialize preparation and cancellation across coordinators.
+                serialize = 'findings' in value['request'] or 'review_timeline' in value['context']
                 lock = (_run_lock(Path(self.path).with_suffix('.' + value['id'] + '.lock'))
-                        if 'findings' in value['request'] else nullcontext(True))
+                        if serialize else nullcontext(True))
                 with lock as acquired:
                     if not acquired:
                         continue
-                    if 'findings' in value['request'] and self._read(value['id'])['revision'] != value['revision']:
+                    if serialize and self._read(value['id'])['revision'] != value['revision']:
                         continue
                     self._tick_operation(value)
 

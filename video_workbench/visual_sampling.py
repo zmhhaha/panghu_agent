@@ -473,7 +473,8 @@ class VisualSamplingService:
                 source = _document(provided['source'])
                 bundle = None
                 if 'media_path' in provided:
-                    rows, bundle = self._decode(key, provided, source_ref, check)
+                    rows, bundle, decode_source = self._decode(key, provided, source_ref, check)
+                    source.update(decode_source)
                 else:
                     rows = provided.get('frames')
                     if 'inventory' in provided:
@@ -517,6 +518,12 @@ class VisualSamplingService:
             require(source_ref['media_sha256'] == checksum, 'visual_sampling_media_changed', 409)
         if 'bytes' in source_ref:
             require(source_ref['bytes'] == path.stat().st_size, 'visual_sampling_media_changed', 409)
+        if 'formal_timeline' in provided:
+            from .formal_timeline_sampling import sample_formal_timeline
+            rows, evidence = sample_formal_timeline(path, provided['formal_timeline'], check,
+                                                     scratch_root=self.operations)
+            require(file_sha256(path) == checksum, 'visual_sampling_media_changed', 409)
+            return rows, None, evidence
         args = deepcopy(provided.get('legacy_bundle'))
         require(type(args) is dict and not {'media_path', 'directory', 'check'} & set(args),
                 'visual_sampling_decode_policy_invalid')
@@ -558,7 +565,7 @@ class VisualSamplingService:
                 row.update(requested_time_seconds=sample['requested_time_seconds'],
                            pts=sample['pts'], time_base=deepcopy(sample['time_base']))
             rows.append(row)
-        return rows, dict(profile=profile, document=document, receipt=receipt, files=members)
+        return rows, dict(profile=profile, document=document, receipt=receipt, files=members), {}
 
     def cancel(self, owner, operation_id):
         key = self._key(owner, operation_id)

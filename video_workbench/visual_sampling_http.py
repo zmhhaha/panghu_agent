@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .animation_creation_http import CreationTransportError
 from .animation_observation import FORMAL_OVERVIEW_MIN_SAMPLE_FPS, LEGACY_MIN_SAMPLE_FPS
+from .formal_timeline_sampling import STRATEGY as FORMAL_TIMELINE, timeline_selection, validate_timeline
 
 PREFIX = '/api/visual-sampling'
 SCHEMA = 'video.visual-sampling-transfer.v1'
@@ -94,7 +95,7 @@ def _registration(value):
     require(type(value['bytes']) is int and 0 < value['bytes'] <= maximum,
         'visual_sampling_source_size_invalid', 413)
     if value['kind'] == 'formal-media':
-        require(value['files'] == [] and value['policy'].get('strategy') == 'formal_legacy')
+        require(value['files'] == [] and value['policy'].get('strategy') in ('formal_legacy', FORMAL_TIMELINE))
         source = value['source']
         required = {'project_id', 'render_id', 'production_run_id', 'film_sha256', 'media_sha256'}
         require(required <= set(source) and source['media_sha256'] == value['sha256'])
@@ -102,11 +103,18 @@ def _registration(value):
             require(type(source[key]) is str and 0 < len(source[key]) <= 200)
         for key in ('film_sha256', 'media_sha256'): _sha(source[key])
         policy = value['policy']
-        require(set(policy) == {'strategy', 'clip_id', 'goal', 'source_sha256', 'sample_fps',
-            'frame_limit', 'review_profile'} and policy['source_sha256'] == source['film_sha256'])
-        require(type(policy['sample_fps']) in (int, float) and math.isfinite(policy['sample_fps'])
-            and FORMAL_OVERVIEW_MIN_SAMPLE_FPS <= policy['sample_fps'] <= 12 and type(policy['frame_limit']) is int
-            and 2 <= policy['frame_limit'] <= 24)
+        required_policy = {'strategy', 'clip_id', 'goal', 'source_sha256', 'review_profile'}
+        require(policy.get('source_sha256') == source['film_sha256'])
+        if policy['strategy'] == FORMAL_TIMELINE:
+            require(set(policy) == required_policy | {'timeline'}
+                and all(type(policy[key]) is str and policy[key] for key in ('clip_id', 'goal', 'review_profile')))
+            validate_timeline(policy['timeline'])
+            timeline_selection(policy['timeline'])
+        else:
+            require(set(policy) == required_policy | {'sample_fps', 'frame_limit'})
+            require(type(policy['sample_fps']) in (int, float) and math.isfinite(policy['sample_fps'])
+                and FORMAL_OVERVIEW_MIN_SAMPLE_FPS <= policy['sample_fps'] <= 12 and type(policy['frame_limit']) is int
+                and 2 <= policy['frame_limit'] <= 24)
     else:
         rows = value['files']
         require(type(rows) is list and 1 <= len(rows) <= 240)
@@ -189,6 +197,7 @@ class FormalSamplingTransport:
         return dict(schema=SCHEMA, enabled=True, chunk_bytes=CHUNK_BYTES,
             max_media_bytes=MAX_MEDIA_BYTES, max_frame_bytes=MAX_FRAME_BYTES,
             max_frame_total_bytes=MAX_FRAME_TOTAL, supports=['formal-media', 'retained-frames'],
+            formal_media_strategies=['formal_legacy', FORMAL_TIMELINE],
             evaluation_changed=False, model_calls=0)
 
     def register(self, owner, value):
@@ -295,6 +304,8 @@ class FormalSamplingTransport:
             source = dict(request['source'], transfer_sha256=request['sha256'], transfer_bytes=request['bytes'],
                 provenance_scope='client_retained_source_identity_and_verified_transfer_not_independent_native_capture')
             if request['kind'] == 'formal-media':
+                if policy['strategy'] == FORMAL_TIMELINE:
+                    return dict(source=source, media_path=path, formal_timeline=policy['timeline'])
                 kwargs = {key: value for key, value in policy.items() if key != 'strategy'}
                 if policy['sample_fps'] < LEGACY_MIN_SAMPLE_FPS:
                     kwargs['formal_overview'] = True
