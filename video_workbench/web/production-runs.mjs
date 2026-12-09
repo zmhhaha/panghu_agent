@@ -225,16 +225,23 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   function notify() { render(); onChange(); }
   const currentRun = project => project?.id && loaded.get(project.id) === project.revision && !errors.has(project.id)
     && !unresolvedStarts.has(project?.id) ? currentProductionRun(project, rowsFor(project.id)) : null;
+  const workflowRun = project => ordered(rowsFor(project?.id).filter(run => run.current === true
+    && run.joint_plan_version_id === project?.joint_plan?.version_id)).at(-1) ?? null;
 
   function render() {
     const value = context(), project = value.project, id = project?.id;
-    const rows = ordered(rowsFor(id)), run = selectedRun(id), waiting = unresolvedStarts.has(id);
-    const formal = productionSelection.render();
-    const preview = gitPreviews.render(!formal?.explicit), gitVisible = gitPreviews.visible(id);
+    const staged = ['manual', 'automatic'].includes(project?.workflow_mode);
+    const rows = ordered(rowsFor(id)), run = staged ? workflowRun(project) : selectedRun(id), waiting = unresolvedStarts.has(id);
+    const formalSelection = productionSelection.render();
+    const formal = staged && value.workflowView !== 'delivery' ? null : formalSelection;
+    const gitPreview = gitPreviews.render(!formal?.explicit);
+    const preview = staged ? null : gitPreview;
+    const gitVisible = !staged && gitPreviews.visible(id);
     const formalVisible = productionSelection.visible(id);
     const wholeDraft = value.enabled || rows.length > 0 || waiting;
     $('production-runs-panel').hidden = !project || (!wholeDraft && !gitVisible && !formalVisible);
-    $('production-runs-heading').textContent = gitVisible || formalVisible ? '制作与预览' : '整片草稿';
+    $('production-runs-heading').textContent = staged && value.workflowLabel ? value.workflowLabel
+      : gitVisible || formalVisible ? '制作与预览' : '整片草稿';
     $('production-run-controls').hidden = !wholeDraft;
     if (!project) { clearMedia(); $('production-run-player').hidden = true; return; }
     const running = rows.some(productionRunUnresolved), adopted = Boolean(project.joint_plan?.version_id && project.scenes?.length);
@@ -252,7 +259,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('start-production-run').disabled = !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering;
-    $('start-production-run').textContent = waiting ? '正在确认原制作请求…' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
+    $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
+      : staged ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
@@ -262,7 +270,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : value.unsaved ? '请先保存或重新载入未保存的项目修改。草稿输入会保留。'
       : running ? '本次制作使用已确认方案和统一音色。可查看进度或申请取消。'
       : value.projectBusy ? '项目中还有其他任务，请等待结束后再制作整片草稿。'
-      : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
+      : staged ? '使用已采用的方案制作本片。' : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
     if(silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
       $('production-run-note').textContent=value.renderingAdmission
         ? '使用已采用的整片方案制作无旁白草稿，完成后可播放审阅。'
@@ -288,7 +296,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const steps = Number.isInteger(run.progress?.total) && run.progress.total > 0;
     const progress = steps ? `${run.progress.done}/${run.progress.total} 步`
       : total ? `${run.items.filter(item => animationReady(run, item)).length}/${total} 段动画` : '';
-    const status = STATUS[run.status] ?? '状态待确认';
+    const status = run.workflow_checkpoint ? '等待阶段确认' : STATUS[run.status] ?? '状态待确认';
     const labels = [status];
     if (!TERMINAL.has(run.status) && PHASE[run.phase] && PHASE[run.phase] !== status) labels.push(PHASE[run.phase]);
     if (progress) labels.push(progress);
@@ -402,7 +410,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       showMedia(JSON.stringify([id, 'git', preview.id, preview.url]), preview.url, preview.label, preview.note, null, preview.range);
       return;
     }
-    if (preview || run?.status !== 'completed' || typeof run.draft_render_id !== 'string' || !run.draft_render_id) {
+    if (preview || (run?.status !== 'completed' && run?.workflow_checkpoint !== 'draft')
+      || typeof run?.draft_render_id !== 'string' || !run.draft_render_id) {
       clearMedia();
       $('production-run-player').hidden = true;
       return;
@@ -476,7 +485,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   }
 
   async function cancel() {
-    const value = context(), id = value.project?.id, run = selectedRun(id);
+    const value = context(), id = value.project?.id;
+    const run = value.project?.workflow_mode ? workflowRun(value.project) : selectedRun(id);
     if (!run || !['queued', 'running'].includes(run.status) || cancelPending.has(run.id)) return;
     cancelPending.add(run.id); notify();
     try {
@@ -517,7 +527,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-run-video').addEventListener('seeking', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', onMediaPlay);
-  return { render, start, cancel, pause, hasUnresolvedOperation, currentRun,
+  return { render, start, cancel, pause, hasUnresolvedOperation, currentRun, workflowRun,
+    adoptedWorkflowVersion: project => productionSelection.adoptedVersion(project?.id),
     async load(projectId, epoch) {
       await Promise.all([loadRuns(projectId, epoch), gitPreviews.load(projectId, epoch),
         productionSelection.load(projectId, epoch)]);

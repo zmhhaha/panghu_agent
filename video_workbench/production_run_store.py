@@ -72,6 +72,11 @@ class ProductionRunStore:
         silent = run.get('audio_mode') == 'silent'
         if 'audio_mode' in run:
             result['audio_mode'] = run['audio_mode']
+        if 'workflow_mode' in run:
+            result.update(workflow_mode=run['workflow_mode'],
+                workflow_stages=list(run['workflow_stages']),
+                workflow_approved=list(run['workflow_approved']),
+                workflow_checkpoint=ProductionRunStore._checkpoint(run) if current else None)
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',
@@ -485,6 +490,54 @@ class ProductionRunStore:
     def _save(self, run):
         with self.store.transaction() as db:
             self._write(db, run)
+
+    @staticmethod
+    def _workflow_stages(run):
+        stages = []
+        if run.get('audio_mode') != 'silent':
+            stages.append('audio')
+        if any(node['producer'] != 'verified-recording' for node in run.get('resource_plan', {}).get('nodes', [])):
+            stages.append('assets')
+        stages.append('shots')
+        if run.get('shot_preview_indices'):
+            stages.append('preview')
+        return [*stages, 'draft', 'review']
+
+    @staticmethod
+    def _checkpoint(run):
+        if run.get('workflow_mode') != 'manual' or run.get('cancel_requested') or run.get('draining'):
+            return None
+        if run['status'] in ACTIVE:
+            return run.get('workflow_checkpoint')
+        if (run['status'] == 'completed' and 'draft' in run['workflow_approved']
+                and 'review' not in run['workflow_approved']):
+            return 'review'
+        return None
+
+    @staticmethod
+    def _wait_for_checkpoint(run, stage):
+        if (run.get('workflow_mode') != 'manual' or stage not in run['workflow_stages']
+                or stage in run['workflow_approved']):
+            return False
+        if run.get('workflow_checkpoint') != stage:
+            run.update(status='running', error=None, workflow_checkpoint=stage)
+        return True
+
+    def approve_checkpoint(self, owner, run_id, checkpoint):
+        """Confirm exactly the current candidate and preserve retries of the same action."""
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            require(run.get('workflow_mode') == 'manual', 'production_workflow_checkpoint_unavailable', 409)
+            if checkpoint in run['workflow_approved']:
+                return self.public(run, current=True)
+            require(checkpoint is not None and checkpoint == self._checkpoint(run),
+                    'production_workflow_checkpoint_unavailable', 409)
+            run.pop('workflow_checkpoint', None)
+            run['workflow_approved'].append(checkpoint)
+            self._write(db, run)
+            return self.public(run, current=True)
 
     def get(self, owner, run_id):
         with self.store.transaction() as db:
@@ -1060,6 +1113,9 @@ class ProductionRunStore:
                                               if scene.get('spatial_review')]
             elif shot_review_ready and 'module_reuse' not in run:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
+            if project.get('workflow_mode') in {'manual', 'automatic'}:
+                run.update(workflow_mode=project['workflow_mode'], workflow_stages=self._workflow_stages(run),
+                           workflow_approved=[])
             raw = packed(run)
             require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
             # Reserve the full-film copy before paying for recordings. Child
@@ -1987,6 +2043,8 @@ class ProductionRunStore:
         if phase == 'draft':
             if self._uses_film(run):
                 self._validate_film_draft(run, child)
+            if self._wait_for_checkpoint(run, 'draft'):
+                return
             self._finish(run, 'completed')
             run['phase'] = 'completed'
         elif phase == 'audio':
@@ -2082,7 +2140,8 @@ class ProductionRunStore:
             pending = self.shot_previews.cancel(run)
         if self._uses_scene_space(run):
             pending = not self._scene_space_service().cancel(run)
-        if 'resource_plan_registration' in run:
+        # The audio gate precedes resource registration and all resource work.
+        if 'resource_plan_registration' in run and run.get('workflow_checkpoint') != 'audio':
             self._ensure_resource_plan(run)
             resources = self.resource_stage.cancel(run)
             self._resource_progress(run, resources)
@@ -2112,6 +2171,8 @@ class ProductionRunStore:
             for item in run['items']:
                 if item['status'] != 'completed':
                     item['status'] = 'cancelled'
+        if not pending:
+            run.pop('workflow_checkpoint', None)
 
     def _step(self, run, *, admit=True):
         with self.store.transaction() as db:
@@ -2126,13 +2187,16 @@ class ProductionRunStore:
             return
         if run['status'] not in ACTIVE:
             return
+        if run.get('workflow_checkpoint'):
+            return
         self._require_module_reuse(run)
         self._require_audio_reuse(run)
         for intent in run['intents'].values():
             child = self._lookup(run, intent)
             if child:
                 self._sync(run, intent, child)
-        if run['status'] not in ACTIVE or any(i.get('active') for i in run['intents'].values()):
+        if (run['status'] not in ACTIVE or run.get('workflow_checkpoint')
+                or any(i.get('active') for i in run['intents'].values())):
             self._save(run)
             return
         # Reconcile already-paid children before checking admission. Missing
@@ -2142,7 +2206,7 @@ class ProductionRunStore:
         if self._uses_scene_space(run):
             require(self._audio_ready(run),'scene_space_production_clock_not_ready',409)
             self._freeze_film(run)
-            self._scene_space_service().advance(run,admit=admit,persist=self._save)
+            self._scene_space_service().advance(run, admit=admit, persist=self._save)
             return
         if self._uses_film(run):
             self._step_film(run, project, admit=admit)
@@ -2154,8 +2218,14 @@ class ProductionRunStore:
             self._freeze_film(run)
             if run.get('film'):
                 require(run['film']['total_seconds'] <= MAX_PROJECT_SECONDS, 'media_project_too_long', 422)
+            if self._wait_for_checkpoint(run, 'audio'):
+                self._save(run)
+                return
             run['phase'] = 'motion'
         if all(item['motion_version_id'] for item in run['items']):
+            if self._wait_for_checkpoint(run, 'shots'):
+                self._save(run)
+                return
             run['phase'] = 'draft'
         if not admit:
             self._save(run)
@@ -2292,7 +2362,11 @@ class ProductionRunStore:
             self._freeze_film(run)
             require(run['film']['total_seconds'] <= run['film_creation_configuration']['max_seconds'],
                 'production_run_film_too_long', 422)
+            if self._wait_for_checkpoint(run, 'audio'):
+                self._save(run)
+                return
             if 'resource_plan_registration' in run:
+                self._start_resource_clock(run)
                 self._ensure_resource_plan(run)
                 self.resource_stage.validate_timing(run)
                 resources = self.resource_stage.advance(run, admit=admit)
@@ -2308,13 +2382,20 @@ class ProductionRunStore:
                     return
                 if 'prepared_resource_references' not in run:
                     run['prepared_resource_references'] = self.resource_stage.module_references(run, resources)
+                if self._wait_for_checkpoint(run, 'assets'):
+                    run['phase'] = 'resources'
+                    self._save(run)
+                    return
             run['phase'] = 'module'
+            all_modules_ready = all(item['module_version_id'] for item in run['items'])
+            if all_modules_ready and self._wait_for_checkpoint(run, 'shots'):
+                self._save(run)
+                return
             if admit and self.shot_previews is not None and self.shot_previews.advance(self, run, project):
                 run['phase'] = 'shot_preview'
                 run['status'] = 'running'
                 self._save(run)
                 return
-            all_modules_ready = all(item['module_version_id'] for item in run['items'])
             if admit:
                 for scene, item in zip(run['frozen']['scenes'], run['items']):
                     if not scene.get('spatial_review') or not item['module_version_id']:
@@ -2329,6 +2410,10 @@ class ProductionRunStore:
                     self._save(run)
                     return
             if all_modules_ready:
+                if self._wait_for_checkpoint(run, 'preview'):
+                    run['phase'] = 'shot_preview'
+                    self._save(run)
+                    return
                 run['phase'] = 'draft'
         else:
             run['phase'] = 'audio'
@@ -2375,6 +2460,18 @@ class ProductionRunStore:
         child = self._lookup(run, intent)
         require(child is not None, 'production_run_child_not_visible', 503)
         self._sync(run, intent, child)
+        self._save(run)
+
+    def _start_resource_clock(self, run):
+        registration = run['resource_plan_registration']
+        if (run.get('workflow_mode') != 'manual' or registration['status'] != 'pending'
+                or registration.get('workflow_clock_started')):
+            return
+        # The human may confirm recordings long after the run was created.
+        # Persist the new deadline before registering the first ledger intent.
+        plan = run['resource_plan']
+        plan['deadline_at'] = time.time() + RESOURCE_PLAN_SECONDS
+        registration.update(request_sha256=digest(plan), workflow_clock_started=True)
         self._save(run)
 
     def _ensure_resource_plan(self, run):

@@ -103,6 +103,14 @@ MESSAGES = {
     'joint_plan_profile_unavailable': '通用 Agent 尚未启用整片联合规划能力。',
     'joint_plan_editorial_unavailable': '剧本和分镜评审服务暂未就绪。',
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
+    'production_workflow_brief_unconfirmed': '请先确认本项目的制作需求，再开始联合策划。',
+    'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
+    'production_workflow_checkpoint_unavailable': '当前阶段还无法确认，请刷新项目查看最新进度。',
+    'production_workflow_human_required': '请在工作台中确认当前阶段。',
+    'production_workflow_manual_required': '只有逐步确认项目需要人工确认。',
+    'production_workflow_refinement_active': '整片评审或打磨仍在进行，请等结果就绪后再确认。',
+    'production_workflow_review_unconfirmed': '请先确认整片审阅结果，再采用交付版本。',
+    'production_workflow_requires_motion': '阶段制作适用于动态视频项目。',
     'joint_plan_editorial_revision_required': '请查看评审意见并修改后重新统筹。',
     'joint_plan_preflight_unavailable': '未能确认整片规划能力，尚未提交任务，请稍后再试。',
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
@@ -250,6 +258,11 @@ class ProjectFields(Fields):
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(default='', max_length=4000)
     production_mode: Literal['static', 'motion'] | None = None
+    workflow_mode: Literal['manual', 'automatic'] | None = None
+
+
+class WorkflowConfirmation(Fields):
+    checkpoint: Literal['audio', 'assets', 'shots', 'preview', 'draft', 'review']
 
 
 class SceneFields(Fields):
@@ -1021,6 +1034,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
         production_run_store.shot_previews = shot_previews
 
+    from .formal_workflow import FormalWorkflow
+    formal_workflow = FormalWorkflow(store, joint_plan_store, production_run_store, production_sequence_store,
+        joint_plan_workflow=joint_plan_workflow, production_run_workflow=production_run_workflow,
+        refinement_workflow=refinement_workflow, editorial_gate=editorial_gate)
+
     @asynccontextmanager
     async def lifespan(app):
         if background:
@@ -1043,7 +1061,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if production_workspace is not None:
                 production_workspace.start()
             refinement_workflow.start()
+            formal_workflow.start()
         yield
+        formal_workflow.stop()
         reference_comparisons.close()
         pause_studies.close()
         sound_learning.close()
@@ -1120,6 +1140,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         require_write(request, authenticated, allowed_origins=origins, local_mode=local_mode)
         return authenticated.subject
 
+    def require_workflow_human(request):
+        if principal(request).auth_kind == 'service':
+            raise ServiceError('production_workflow_human_required', 403)
+
+    def human_mutation(request: Request, owner=Depends(mutation)):
+        require_workflow_human(request)
+        return owner
+
+    def require_workflow_available(project):
+        if (project.get('workflow_mode') == 'automatic'
+                and project.get('workflow_automation', {}).get('state') == 'running'):
+            raise ServiceError('production_workflow_automatic_running', 409)
+
     def idempotency(value):
         if value is None or not re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', value):
             raise ServiceError('idempotency_key_required', 422)
@@ -1182,7 +1215,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     from .production_selection_http import register_production_selection_routes
     register_production_selection_routes(app, store=store, sequences=production_sequence_store,
-        identity=identity, mutation=mutation, idempotency=idempotency)
+        identity=identity, mutation=mutation, idempotency=idempotency,
+        require_workflow_human=require_workflow_human, require_workflow_available=require_workflow_available)
 
     from .audio_word_alignment_http import register_word_alignment_routes
     register_word_alignment_routes(app, store=store, identity=identity, mutation=mutation)
@@ -1296,16 +1330,36 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     @app.post('/api/projects')
     def create_project(body: ProjectFields, owner=Depends(mutation)):
-        fields = body.model_dump()
+        fields = body.model_dump(exclude={'workflow_mode'})
         fields['production_mode'] = body.production_mode or ('motion' if motion_gate else 'static')
         if fields['production_mode'] == 'motion' and not motion_gate:
             raise ServiceError('motion_disabled', 503)
+        if fields['production_mode'] == 'motion':
+            mode = body.workflow_mode or 'manual'
+            if mode == 'automatic':
+                joint_plan_workflow.require_gateway()
+                production_run_workflow.require_enabled()
+                fields['workflow_automation'] = dict(state='running', phase='plan')
+            fields.update(workflow_mode=mode, workflow_brief_confirmed=mode == 'automatic')
+        elif body.workflow_mode is not None:
+            raise ServiceError('production_workflow_requires_motion', 422)
         project = store.create_project(owner, fields)
         return motion_store.project(owner, project['id'])
 
     @app.get('/api/projects/{project_id}')
     def project(project_id: str, owner=Depends(identity)):
         return motion_store.project(owner, project_id)
+
+    @app.post('/api/projects/{project_id}/workflow/confirm-brief')
+    def confirm_workflow_brief(project_id: str, owner=Depends(human_mutation)):
+        with store.transaction() as db:
+            project = store._project(db, owner, project_id)
+            if project.get('workflow_mode') != 'manual':
+                raise ServiceError('production_workflow_manual_required', 409)
+            if not project.get('workflow_brief_confirmed'):
+                project['workflow_brief_confirmed'] = True
+                store._save(db, project)
+        return dict(project=motion_store.project(owner, project_id))
 
     def require_motion():
         if not motion_gate:
@@ -1470,6 +1524,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def start_production_run(project_id: str, body: ProductionRunRequest, owner=Depends(mutation),
                              idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         production_run_workflow.require_enabled()
+        with store.transaction() as db:
+            require_workflow_available(store._project(db, owner, project_id))
         return production_run_store.start(owner, project_id, body.model_dump(exclude_none=True),
                                           idempotency(idempotency_key))
 
@@ -1494,6 +1550,24 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.get('/api/production-runs/{run_id}')
     def read_production_run(run_id: str, owner=Depends(identity)):
         return production_run_store.get(owner, run_id)
+
+    @app.post('/api/production-runs/{run_id}/workflow/confirm')
+    def confirm_workflow_checkpoint(run_id: str, body: WorkflowConfirmation, owner=Depends(human_mutation)):
+        if body.checkpoint == 'review':
+            from .production_sequence_store import TERMINAL
+            with store.transaction() as db:
+                run = production_run_store._read(db, run_id, owner)
+            if 'review' not in run.get('workflow_approved', []):
+                registration = run.get('sequence_registration') or {}
+                sequence_id = registration.get('sequence_id')
+                if registration.get('status') != 'registered' or not sequence_id:
+                    raise ServiceError('production_workflow_checkpoint_unavailable', 409)
+                work = production_sequence_store.operations(owner, run['project_id'], sequence_id)
+                if (any(row['status'] not in TERMINAL for row in work)
+                        or refinement_workflow.admits_default_round(run) and not any(
+                            row.get('kind') == 'automatic' for row in work)):
+                    raise ServiceError('production_workflow_refinement_active', 409)
+        return production_run_store.approve_checkpoint(owner, run_id, body.checkpoint)
 
     @app.post('/api/production-runs/{run_id}/resume-narration', status_code=202)
     def resume_production_narration(run_id: str, body: ProductionNarrationResume,
@@ -1594,12 +1668,24 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def generate_joint_plan(project_id: str, body: JointPlanRequest, owner=Depends(mutation),
                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         joint_plan_workflow.require_gateway()
+        with store.transaction() as db:
+            project = store._project(db, owner, project_id)
+            require_workflow_available(project)
+            if project.get('workflow_mode') == 'manual' and not project.get('workflow_brief_confirmed'):
+                raise ServiceError('production_workflow_brief_unconfirmed', 409)
         return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key),
             freeze_editorial_skill=joint_plan_workflow.freeze_editorial_skill if editorial_gate else None)
 
     @app.post('/api/projects/{project_id}/joint-plan/adopt')
     @app.post('/api/v1/projects/{project_id}/joint-plan/adopt')
-    def adopt_joint_plan(project_id: str, body: JointPlanAdoption, owner=Depends(mutation)):
+    def adopt_joint_plan(project_id: str, body: JointPlanAdoption, request: Request, owner=Depends(mutation)):
+        with store.transaction() as db:
+            project = store._project(db, owner, project_id)
+            require_workflow_available(project)
+            if project.get('workflow_mode') == 'manual':
+                require_workflow_human(request)
+                if not project.get('workflow_brief_confirmed'):
+                    raise ServiceError('production_workflow_brief_unconfirmed', 409)
         return joint_plan_store.adopt(owner, project_id, body.model_dump())
 
     @app.post('/api/projects/{project_id}/joint-plan-operations/{operation_id}/resource-recovery', status_code=202)

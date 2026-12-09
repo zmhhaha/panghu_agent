@@ -88,3 +88,289 @@
 .narration-triage-issue { padding: 10px 12px; margin-top: 6px; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
 .narration-triage-issue p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .narration-triage-sentence { margin: 4px 0 0; line-height: 1.7; }
+
+.workflow-progress {
+  padding: 16px 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.workflow-step-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-around;
+  gap: 10px 0;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.workflow-step-list > li {
+  flex: 1 0 82px;
+  position: relative;
+  min-width: 0;
+}
+
+.workflow-step-list > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 18px;
+  left: calc(50% + 22px);
+  right: calc(-50% + 22px);
+  border-top: 1px dashed #b9c2c9;
+  pointer-events: none;
+}
+
+.workflow-step-list > .workflow-step-complete::after {
+  border-color: #ca9b81;
+}
+
+.workflow-step-button {
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+  padding: 0 2px 3px;
+  width: 100%;
+  min-height: 74px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: #52616b;
+  font-size: 12px;
+}
+
+.workflow-step-button:disabled {
+  opacity: 1;
+  color: #65727b;
+}
+
+.workflow-step-button:hover:not(:disabled) {
+  background: #faf6f3;
+}
+
+.workflow-step-number {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: #f6f7f8;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.workflow-step-complete .workflow-step-number {
+  background: #eef6f1;
+  border-color: #d5e7dd;
+  color: #436a59;
+}
+
+.workflow-step-list [aria-current="step"] .workflow-step-number {
+  border-color: var(--orange);
+  color: var(--orange-dark);
+}
+
+.workflow-step-button[aria-pressed="true"] .workflow-step-number {
+  background: #be5728;
+  border-color: #be5728;
+  box-shadow: 0 0 0 4px var(--orange-soft);
+  color: white;
+}
+
+.workflow-step-button[aria-pressed="true"] strong {
+  color: var(--orange-dark);
+}
+
+.workflow-step-state {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.workflow-current {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  min-height: 48px;
+}
+
+#workflow-mode {
+  padding: 3px 8px;
+  background: var(--orange-soft);
+  color: var(--orange-dark);
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+#workflow-status {
+  margin: 0;
+  color: #52616b;
+}
+
+#workflow-back {
+  margin-left: auto;
+}
+
+.staged-production > :not(.workspace-heading, #production-workflow, #workflow-artifacts, #workflow-confirmation),
+.staged-production:not([data-workflow-stage="plan"][data-workflow-active="plan"][data-workflow-mode="manual"])
+  :is(#joint-plan-form, #joint-plan-adoption),
+.staged-production :is(#production-git-previews, #production-run-history),
+.staged-production:not([data-workflow-stage="preview"], [data-workflow-stage="shots"]) :is(#production-run-previews, #workflow-shot-previews),
+.staged-production[data-workflow-historical="true"] :is(#start-production-run, #cancel-production-run),
+.staged-production:not([data-workflow-stage="review"]) #formal-refinements-panel,
+.staged-production:not([data-workflow-stage="delivery"]) :is(#production-formal-versions, #production-selection-confirmation, #register-production-git-preview, #production-selection-compare, #production-selection-seek-note),
+.staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="review"], [data-workflow-stage="delivery"]) #production-run-player,
+.staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="delivery"]) #download-production-run,
+.staged-production:not([data-workflow-mode="manual"][data-workflow-run="new"], [data-workflow-mode="manual"][data-workflow-run="failed"], [data-workflow-mode="manual"][data-workflow-run="cancelled"], [data-workflow-mode="manual"][data-workflow-run="stale"]) #start-production-run,
+.staged-production:not([data-workflow-stage="audio"][data-workflow-run="new"], [data-workflow-stage="shots"][data-workflow-run="new"], [data-workflow-stage="draft"][data-workflow-run="new"]) #production-run-audio-choice,
+.staged-production:not([data-workflow-stage="review"][data-workflow-active="review"][data-workflow-mode="manual"]) #formal-refinements-panel form {
+  display: none;
+}
+
+.staged-production[data-workflow-stage="brief"] > #workflow-brief:not([hidden]),
+.staged-production[data-workflow-stage="plan"] > #joint-plan-panel:not([hidden]),
+.staged-production[data-workflow-stage="audio"][data-workflow-mode="manual"]:is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"]) > .project-speech-panel,
+.staged-production:not([data-workflow-stage="brief"], [data-workflow-stage="plan"]) > #production-runs-panel:not([hidden]) {
+  display: block;
+}
+
+.staged-production #production-runs-panel {
+  background: var(--surface);
+  border-color: var(--line);
+  margin-top: 0;
+}
+
+.staged-production #formal-refinements-panel {
+  margin: 14px 0 0;
+}
+
+.staged-production[data-workflow-stage="review"] #production-runs-panel:has(#formal-refinements-panel:not([hidden]) #refinement-video:not([hidden])) #production-run-player {
+  display: none;
+}
+
+.workflow-artifacts {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 5px 18px;
+  margin-bottom: 16px;
+}
+
+.workflow-artifact-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  font-size: 13px;
+}
+
+.workflow-artifact-list > li {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+
+.workflow-artifact-list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.workflow-artifact-list p {
+  margin: 3px 0 0;
+}
+
+.workflow-artifact-note {
+  color: #52616b;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.workflow-visual-steps {
+  color: #52616b;
+  line-height: 1.65;
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+
+.workflow-artifact-list audio {
+  width: min(100%, 400px);
+  margin-top: 8px;
+}
+
+.workflow-confirmation {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.workflow-mode-choices {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 6px 12px 12px;
+}
+
+.workflow-mode-choices legend {
+  font-size: 12px;
+  font-weight: 650;
+  padding: 0 4px;
+}
+
+.workflow-mode-choices label {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 3px 0 0;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.workflow-mode-choices input {
+  width: auto;
+  accent-color: var(--orange-dark);
+  margin: 2px 0 0;
+}
+
+.workflow-mode-choices label:has(input:checked) {
+  border-color: #ecc9b5;
+  background: var(--orange-soft);
+}
+
+.workflow-mode-choices small {
+  display: block;
+  color: #596771;
+  font-weight: 400;
+  line-height: 1.6;
+}
+
+@media (max-width:1100px) {
+  .workflow-step-list {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .workflow-step-list > li:nth-child(5n)::after {
+    display: none;
+  }
+}
+
+@media (max-width:600px) {
+  .workflow-step-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .workflow-step-list > li:nth-child(5n):not(:last-child)::after {
+    display: block;
+  }
+
+  .workflow-step-list > li:nth-child(3n)::after {
+    display: none;
+  }
+}
+
+@media (min-width:1101px) and (max-width:1200px) {
+  .workflow-step-list > li {
+    flex-basis: 72px;
+  }
+}

@@ -549,6 +549,14 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
   if (typeof globalThis.ResizeObserver==='function') new ResizeObserver(drawRegion).observe(player);
   player.addEventListener('play',()=>{drawRegion();onMediaPlay();});
   return {render,load,pause,start,hasUnresolvedOperation,hasActiveOperation:hasUnresolvedOperation,
+    pendingWorkflowReview(project, run) {
+      if (run?.workflow_checkpoint !== 'review') return false;
+      const data = cache.get(project.id);
+      if (run.sequence_registration?.status !== 'registered' || !data || hasUnresolvedOperation(project.id)) return true;
+      const resumed = run.narration_resumes?.length || run.export_retries?.length || run.module_completion_recoveries?.length;
+      const sequence = data.sequences?.find(item => item.id === run.sequence_id);
+      return Boolean(data.enabled && run.renderer_mode === 'hyperframes-film' && !resumed && !sequence?.automatic_finished);
+    },
     hasRefreshableOperation:hasUnresolvedOperation,hasProjectDrafts:id=>[...(drafts.get(id)?.values()??[])].some(value=>
       value.instruction.trim()||value.findingDrafts.size||value.items.some(row=>row.problem.trim()||row.expected.trim())),
     nodes:{section,note,error,chooser,player,download,instruction,acknowledged,broad,targeted,history,requirements,rows,add,

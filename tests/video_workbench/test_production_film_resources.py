@@ -5,6 +5,7 @@ producer/consumer admission or aesthetic acceptance.
 """
 from copy import deepcopy
 import json
+import time
 
 import pytest
 
@@ -80,6 +81,40 @@ def no_children(env):
 
 def starts(env):
     return [call for call in env.client.calls if call[0] == 'start']
+
+
+def test_manual_assets_wait_for_recording_confirmation_and_hold_first_module(resources):
+    env = resources
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        project['workflow_mode'] = 'manual'
+        env.store._save(db, project)
+    run = env.runs.start(OWNER, env.project['id'], request(env, plan(env)), 'manual-resource-checkpoint')
+    run_id = run['id']
+    assert run['workflow_stages'] == ['audio', 'assets', 'shots', 'draft', 'review']
+    audio_phase(env)
+    assert env.runs.get(OWNER, run_id)['workflow_checkpoint'] == 'audio'
+    assert not starts(env)
+
+    with env.store.transaction() as db:
+        stored = env.runs._read(db, run_id, OWNER)
+        stored['resource_plan']['deadline_at'] = time.time() - 1
+        stored['resource_plan_registration']['request_sha256'] = digest(stored['resource_plan'])
+        env.runs._write(db, stored)
+    env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+    env.runs.tick()
+    assert len(starts(env)) == 1
+    env.client.state, env.client.proven = 'completed', True
+    env.runs.tick()
+    env.runs.tick()
+    assets = env.runs.get(OWNER, run_id)
+    assert assets['workflow_checkpoint'] == 'assets'
+    assert assets['resources']['status'] == 'completed'
+    assert not children(env, 'film_module_operations')
+    env.runs.approve_checkpoint(OWNER, run_id, 'assets')
+    env.runs.tick()
+    assert len(children(env, 'film_module_operations')) == 1
+    assert len(starts(env)) == 1
 
 
 def test_shared_graph_finishes_every_resource_before_first_module_and_uses_actual_recording(resources, monkeypatch):

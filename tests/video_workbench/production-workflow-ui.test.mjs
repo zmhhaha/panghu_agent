@@ -1,0 +1,57 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { getProductionWorkflow } from '../../video_workbench/web/production-workflow.mjs';
+
+const project = { id: 'project', workflow_mode: 'manual' };
+const planned = { ...project, workflow_brief_confirmed: true, joint_plan: { version_id: 'plan' } };
+const run = { id: 'run', status: 'running', phase: 'audio',
+  workflow_stages: ['audio', 'shots', 'draft', 'review'], workflow_approved: [] };
+
+test('manual reload uses server confirmations and only the stages this run needs', () => {
+  assert.equal(getProductionWorkflow({}, null, null), null);
+  const brief = getProductionWorkflow(project, null, null);
+  assert.equal(brief.current, 'brief');
+  assert.equal(brief.ready, true);
+  assert.equal(getProductionWorkflow({ ...project, workflow_brief_confirmed: true }, null, null).current, 'plan');
+  assert.equal(getProductionWorkflow(planned, null, null).current, 'audio');
+  const audio = getProductionWorkflow(planned, { ...run, workflow_checkpoint: 'audio' }, null);
+  assert.deepEqual(audio.route, ['brief', 'plan', 'audio', 'shots', 'draft', 'review', 'delivery']);
+  assert.equal(audio.current, 'audio');
+  assert.equal(audio.ready, true);
+  const shots = getProductionWorkflow(planned, { ...run, phase: 'module', workflow_approved: ['audio'] }, null);
+  assert.equal(shots.current, 'shots');
+  assert.equal(shots.ready, false);
+});
+
+test('interleaved previews do not advance the stage before the shots checkpoint', () => {
+  const previews = { ...run, phase: 'shot_preview',
+    workflow_stages: ['audio', 'assets', 'shots', 'preview', 'draft', 'review'], workflow_approved: ['audio', 'assets'] };
+  assert.equal(getProductionWorkflow(planned, previews, null).current, 'shots');
+  const paused = { ...previews, workflow_approved: [...previews.workflow_approved, 'shots'],
+    workflow_checkpoint: 'preview' };
+  assert.equal(getProductionWorkflow(planned, paused, null).current, 'preview');
+  assert.equal(getProductionWorkflow(planned, paused, null).ready, true);
+});
+
+test('draft review waits for active refinements and delivery follows durable approval', () => {
+  const completed = { ...run, status: 'completed', phase: 'completed', sequence_id: 'series',
+    workflow_checkpoint: 'review', workflow_approved: ['audio', 'shots', 'draft'] };
+  assert.equal(getProductionWorkflow(planned, completed, null, true).ready, false);
+  assert.equal(getProductionWorkflow(planned, completed, null).ready, true);
+  const approved = { ...completed, workflow_checkpoint: null,
+    workflow_approved: [...completed.workflow_approved, 'review'] };
+  assert.equal(getProductionWorkflow(planned, approved, null).current, 'delivery');
+  assert.equal(getProductionWorkflow(planned, approved, { run_id: 'previous' }).delivered, false);
+  assert.equal(getProductionWorkflow(planned, approved, { sequence_id: 'series' }).delivered, true);
+});
+
+test('automatic tasks follow scheduler status without human confirmation', () => {
+  const automatic = { ...planned, workflow_mode: 'automatic',
+    workflow_automation: { state: 'running', phase: 'review' } };
+  assert.equal(getProductionWorkflow({ ...project, workflow_mode: 'automatic' }, null, null).current, 'plan');
+  const completed = { ...run, status: 'completed', phase: 'completed' };
+  assert.equal(getProductionWorkflow(automatic, completed, null).current, 'review');
+  assert.equal(getProductionWorkflow(automatic, completed, null).ready, false);
+  const done = { ...automatic, workflow_automation: { state: 'completed', phase: 'delivery' } };
+  assert.equal(getProductionWorkflow(done, completed, { run_id: run.id }).delivered, true);
+});

@@ -12,6 +12,7 @@ import {
 import { createExplanationPanel, explanationErrorLabel } from './explanation.mjs';
 import { createJointPlanPanel, jointPlanErrorLabel } from './joint-plan.mjs';
 import { createProductionRunsPanel, productionRunErrorLabel, productionRunDraftReady, productionRunActualSeconds } from './production-runs.mjs';
+import { createProductionWorkflow } from './production-workflow.mjs';
 import { createRefinementsPanel, refinementErrorLabel } from './refinements.mjs';
 import { createMotionPanel, createMotionRenderRequest, createProjectMotionDraftRequest, createDynamicProjectRequest, hasMotionScenes, usesDynamicVideo, motionMetadata, motionErrorLabel, motionFailureSource, motionFailureDetails } from './motion.mjs';
 import { createBatchPanel, batchErrorLabel } from './batch.mjs';
@@ -196,6 +197,8 @@ const productionRunsPanel = createProductionRunsPanel({
   onMediaPlay: () => { refinementsPanel.pause(); motionPanel.pause(); batchPanel.pause(); $('audio-preview').pause(); closeMotionRender(); pauseProjectPlayer(); },
   getContext: () => ({ project: state.project, epoch: state.epoch,
     enabled: sessionSettings.production_runs_enabled === true, settings: sessionSettings,
+    workflowView: $('workspace').dataset.workflowStage,
+    workflowLabel: $('workspace').dataset.workflowLabel,
     renderingAdmission: jointPlanPanel.adoptedRenderingAdmission(state.project),
     renders: renderHistories.get(state.projectId) ?? [],
     unsaved: projectHasUnsavedEdits(state.projectId),
@@ -222,6 +225,23 @@ const refinementsPanel = createRefinementsPanel({
       || batchPanel.hasUnresolvedOperation(state.projectId) || continuityPanel.hasUnresolvedOperation(state.projectId)
       || (renderHistories.get(state.projectId) ?? []).some(isActiveOperation),
   }),
+});
+
+const productionWorkflow = createProductionWorkflow({
+  document, request, refresh: () => loadProject(), onError: showError,
+  context: () => {
+    const project = state.project, run = productionRunsPanel.workflowRun(project);
+    return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),
+      reviewBusy: refinementsPanel.hasUnresolvedOperation(state.projectId) || refinementsPanel.pendingWorkflowReview(project, run),
+      unsaved: projectHasUnsavedEdits(state.projectId) };
+  },
+  onView: (previous, next) => {
+    if (previous === 'review') refinementsPanel.pause();
+    if (['draft', 'review', 'delivery'].includes(previous)
+      && !['draft', 'review', 'delivery'].includes(next)) productionRunsPanel.pause();
+    productionRunsPanel.render();
+  },
+  onMediaPlay: () => { productionRunsPanel.pause(); refinementsPanel.pause(); $('audio-preview').pause(); closeMotionRender(); pauseProjectPlayer(); },
 });
 
 const projectManagement = createProjectManagement({
@@ -1032,6 +1052,7 @@ function render() {
   batchPanel.render();
   continuityPanel.render();
   if (!project) {
+    productionWorkflow.render();
     wordAlignmentPanel.select(null);
     narrationTriagePanel.select(null);
     return;
@@ -1044,6 +1065,7 @@ function render() {
   $('project-meta').textContent = `${project.scenes.length} 个镜头 · ${actual !== null ? `整片草稿实际 ${seconds(actual)} 秒` : `方案预计 ${seconds(duration)} 秒`} · 文稿版本 ${project.revision}`;
   $('project-script').textContent = project.script;
   $('project-style').textContent = project.style || '还没有指定视觉方向。';
+  productionWorkflow.render();
   const dynamicIntent = project.production_mode === 'motion';
   $('production-mode-label').textContent = dynamicIntent ? '动态视频制作' : '历史项目 · 素材保留';
   $('production-mode-note').textContent = dynamicIntent
@@ -1105,7 +1127,9 @@ function projectOperations() {
 }
 
 function needsStatusRefresh() {
-  return projectOperations().some(operationNeedsRefresh)
+  return state.project?.workflow_automation?.state === 'running'
+    || refinementsPanel.pendingWorkflowReview(state.project, productionRunsPanel.workflowRun(state.project))
+    || projectOperations().some(operationNeedsRefresh)
     || (renderHistories.get(state.projectId) ?? []).some(operationNeedsRefresh)
     || explanationPanel.hasRefreshableOperation?.(state.projectId)
     || jointPlanPanel.hasRefreshableOperation(state.projectId)
@@ -1134,7 +1158,9 @@ function scheduleStatusClock() {
 function schedulePolling() {
   stopPolling();
   if (document.hidden || !state.projectId || !needsStatusRefresh()) return;
-  const active = activeOperations(state.project).length
+  const active = state.project?.workflow_automation?.state === 'running'
+    || refinementsPanel.pendingWorkflowReview(state.project, productionRunsPanel.workflowRun(state.project))
+    || activeOperations(state.project).length
     || (renderHistories.get(state.projectId) ?? []).some(isActiveOperation)
     || explanationPanel.hasActiveOperation(state.projectId)
     || jointPlanPanel.hasActiveOperation(state.projectId)
@@ -1541,7 +1567,7 @@ $('create-project-form').addEventListener('submit', async event => {
   pending.add('create-project');
   $('submit-create-project').disabled = true;
   const body = { title: $('new-title').value.trim(), script: $('new-script').value.trim(), style: $('new-style').value.trim(),
-    production_mode: 'motion' };
+    production_mode: 'motion', workflow_mode: $('workflow-automatic').checked ? 'automatic' : 'manual' };
   try {
     const project = await request('/api/v1/projects', { method: 'POST', body });
     $('create-project-dialog').close();
@@ -1549,7 +1575,7 @@ $('create-project-form').addEventListener('submit', async event => {
     await loadProjects();
     projectManagement.showActive();
     await openProject(project.id);
-    success('动态视频项目已创建。可以拆分镜头或手动添加，再制作图解与配音。');
+    success(body.workflow_mode === 'automatic' ? '项目已创建，正在自动推进制作。' : '项目已创建，请确认制作需求。');
   } catch (error) { showError(error); }
   finally {
     pending.delete('create-project'); $('submit-create-project').disabled = false;

@@ -258,6 +258,7 @@ export function createProductionSelectionPanel({ document, getContext, request, 
   return {
     load, render,
     visible: id => Boolean(entries.get(id)?.view?.versions.length),
+    adoptedVersion: id => entries.get(id)?.view?.adopted ?? null,
     hasRefreshableOperation: id => Boolean(entries.get(id)?.intent),
     clearPlayer(id) {
       const entry = entries.get(id);

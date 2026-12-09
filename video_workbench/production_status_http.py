@@ -39,7 +39,7 @@ def _run_links(run):
         return {}
     result = {'status': _PUBLIC_API + '/production-runs/' + _path(run['id'])}
     render_id = run.get('draft_render_id')
-    if run['status'] == 'completed' and render_id:
+    if (run['status'] == 'completed' or run.get('workflow_checkpoint') == 'draft') and render_id:
         result['draft_video'] = _PUBLIC_API + '/renders/' + _path(render_id) + '/video'
     items = []
     for item in run.get('items', ()):
@@ -186,20 +186,27 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         actions = []
         confirmations = []
         enabled = run_workflow.enabled
+        manual = project.get('workflow_mode') == 'manual'
+        unattended = (project.get('workflow_automation') or {}).get('state') == 'running'
+        brief_waiting = manual and not project.get('workflow_brief_confirmed')
         running = bool(active_runs or active_refinements or preparing)
-        if candidate is not None and not running:
+        if brief_waiting:
+            confirmations.append(dict(gate='brief', method='POST',
+                path='/api/projects/' + _path(project_id) + '/workflow/confirm-brief'))
+        if candidate is not None and not (running or unattended or brief_waiting):
             adoption = dict(expected_revision=project['revision'], version_id=candidate['id'],
                 expected_head_version_id=head)
             actions.append(_mutation('adopt_plan', links['joint_plan'] + '/adopt', adoption, confirmation=True))
             confirmations.append(dict(gate='plan_adoption', version_id=candidate['id'], action='adopt_plan'))
-        if (not running and candidate is None and (adopted is None or plans['head_stale']
+        if (not (running or unattended or brief_waiting) and candidate is None and (adopted is None or plans['head_stale']
                 or adopted_admission is not None and not adopted_admission['compatible'])
                 and joint_workflow.enabled and joint_workflow.gateway is not None):
             capabilities = plans.get('rendering_capabilities')
             if capabilities is None or capabilities['available_engines']:
                 actions.append(_mutation('plan', links['joint_plan'],
                     dict(expected_revision=project['revision']), idempotency=_REQUEST_KEY))
-        if enabled and adopted is not None and not plans['head_stale'] and not running and current_run is None:
+        if (enabled and adopted is not None and not plans['head_stale']
+                and not (running or unattended or brief_waiting) and current_run is None):
             modes = (list(adopted_admission['audio_modes']) if adopted_admission is not None
                 else (['narration', 'silent'] if scene_space_enabled else ['narration']))
             if not narration_configured:
@@ -221,9 +228,16 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         if 'draft_video' in links and run['draft_render_id'] != adopted_version_id:
             confirmations.append(dict(gate='whole_film_review', render_id=run['draft_render_id'],
                 status='draft_only', method='GET', path=links['draft_video']))
+        if run and run.get('workflow_checkpoint'):
+            confirmations.append(dict(gate=run['workflow_checkpoint'], method='POST',
+                path='/api/production-runs/' + _path(run['id']) + '/workflow/confirm',
+                body=dict(checkpoint=run['workflow_checkpoint'])))
+        reviewed_sequences = {row.get('sequence_id') for row in history
+                              if 'review' in row.get('workflow_approved', [])}
         selection_candidates = [source['version_id'] for source in selection['versions']
-                                if source['version_id'] != adopted_version_id]
-        if selection_candidates:
+                                if source['version_id'] != adopted_version_id
+                                and (not manual or source['sequence_id'] in reviewed_sequences)]
+        if selection_candidates and not unattended:
             actions.append(_mutation('adopt_production_version', links['production_selection'],
                 dict(expected_selection_revision=selection['revision']), confirmation=True,
                 idempotency=_REQUEST_KEY, inputs={'version_id': dict(type='string', enum=selection_candidates)}))
@@ -248,14 +262,16 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         if current['revision'] != project['revision']:
             raise ServiceError('revision_conflict', 409)
         value = dict(schema='video.production-status.v1',
-            project=dict(id=project_id, revision=project['revision'], adopted_plan_version_id=head),
+            project=dict(id=project_id, revision=project['revision'], adopted_plan_version_id=head,
+                **_summary(project, ('workflow_mode', 'workflow_brief_confirmed', 'workflow_automation'))),
             selection=_summary(selection, ('project_id', 'revision', 'adopted')),
             planning=dict(operation=operation, adopted_plan_stale=plans['head_stale'],
                 candidate_version_id=candidate['id'] if candidate else None,
                 rendering_admission=adopted_admission, latest_plan=_summary(latest_plan,
                     ('id', 'stale', 'adoptable', 'rendering_admission', 'editorial_review'))),
             run=_summary(run, ('id', 'status', 'phase', 'error', 'blocked_reason', 'current',
-                'draining', 'progress', 'renderer_mode', 'audio_mode', 'draft_render_id', 'sequence_registration')),
+                'draining', 'progress', 'renderer_mode', 'audio_mode', 'draft_render_id', 'sequence_registration',
+                'workflow_mode', 'workflow_stages', 'workflow_checkpoint', 'workflow_approved')),
             active_run_ids=active_runs, active_refinement_ids=active_refinements,
             refinements=[dict(_summary(item, ('id', 'status', 'phase', 'kind', 'error', 'source')),
                 result_source=(item.get('result') or {}).get('source'),

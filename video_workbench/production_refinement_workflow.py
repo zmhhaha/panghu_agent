@@ -37,29 +37,28 @@ class ProductionRefinementWorkflow:
         self.activated_at = value['activated_at']
         return self.activated_at
 
+    def admits_default_round(self, run):
+        registration = run.get('sequence_registration') or {}
+        if (not self.enabled or run.get('renderer_mode') != 'hyperframes-film' or run.get('status') != 'completed'
+                or run.get('created_at', 0) < self._activation() or registration.get('status') != 'registered'
+                or not registration.get('source')):
+            return False
+        # A continuation or technical export retry cannot authorize another paid review.
+        from .production_recording_reuse import recovery_receipt
+        from .production_export_retry import receipt as export_receipt
+        from .production_corrective_registration import lineage as corrective_registration
+        try:
+            return not (recovery_receipt(run) or export_receipt(run) or corrective_registration(run))
+        except (ServiceError, KeyError, TypeError, ValueError):
+            return False
+
     def _admit_new_films(self):
-        cutoff = self._activation()
         with self.store.transaction() as db:
             rows = [json.loads(row[0]) for row in db.execute('SELECT document FROM production_runs')]
         for run in rows:
-            registration = run.get('sequence_registration') or {}
-            if (run.get('renderer_mode') != 'hyperframes-film' or run.get('status') != 'completed'
-                    or run.get('created_at', 0) < cutoff or registration.get('status') != 'registered'
-                    or not registration.get('source')):
+            if not self.admits_default_round(run):
                 continue
-            # This separately authorized continuation permits missing modules
-            # and one export only. A completed recovery is not authorization
-            # for an automatic rewrite or another render of the valid prefix.
-            from .production_recording_reuse import recovery_receipt
-            from .production_export_retry import receipt as export_receipt
-            from .production_corrective_registration import lineage as corrective_registration
-            try:
-                if recovery_receipt(run) or export_receipt(run) or corrective_registration(run):
-                    continue
-            except (ServiceError, KeyError, TypeError, ValueError):
-                # Invalid custody cannot silently become permission for new
-                # paid work. Other completed films keep their ordinary path.
-                continue
+            registration = run['sequence_registration']
             owner, project_id, sequence_id = run['owner'], run['project_id'], registration['sequence_id']
             work = self.sequences.operations(owner, project_id, sequence_id)
             if any(row.get('kind') == 'automatic' or row['status'] not in TERMINAL for row in work):

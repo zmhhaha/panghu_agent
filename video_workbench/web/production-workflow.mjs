@@ -1,0 +1,270 @@
+const stages = {
+  brief: { label: '需求确认', action: '确认需求，继续策划' },
+  plan: { label: '联合策划' },
+  audio: { label: '全片配音', action: '确认配音，继续制作' },
+  assets: { label: '素材预制', action: '确认素材，继续制作' },
+  shots: { label: '镜头制作', action: '确认镜头，继续制作' },
+  preview: { label: '重点预演', action: '确认预演，继续制作' },
+  draft: { label: '草稿渲染', action: '确认草稿，开始整片审阅' },
+  review: { label: '审阅打磨', action: '确认审阅结果，进入交付' },
+  delivery: { label: '成片交付' },
+};
+const productionStages = ['audio', 'assets', 'shots', 'preview', 'draft'];
+const phaseStage = {
+  audio: 'audio', resources: 'assets', module: 'shots', motion: 'shots',
+  shot_preview: 'preview', draft: 'draft', completed: 'review',
+  scene_space_author: 'shots', scene_space_preview: 'preview', scene_space_review: 'preview',
+  scene_space_planned: 'draft', scene_space_rendering: 'draft',
+};
+
+export function getProductionWorkflow(project, run, adopted, reviewBusy = false) {
+  if (!['manual', 'automatic'].includes(project?.workflow_mode)) return null;
+  const manual = project.workflow_mode === 'manual';
+  const allowed = run?.workflow_stages;
+  const planned = Array.isArray(allowed)
+    ? productionStages.filter(stage => allowed.includes(stage)) : productionStages;
+  const route = ['brief', 'plan', ...planned, 'review', 'delivery'];
+  const pending = run?.workflow_checkpoint;
+  const delivered = Boolean(run && adopted && (adopted.run_id === run.id
+    || run.sequence_id && adopted.sequence_id === run.sequence_id));
+  let current, ready = false;
+  if (manual && !project.workflow_brief_confirmed) {
+    current = 'brief';
+    ready = true;
+  } else if (!project.joint_plan?.version_id) {
+    current = 'plan';
+  } else if (pending && route.includes(pending)) {
+    current = pending;
+    ready = !(pending === 'review' && reviewBusy);
+  } else if (run?.status === 'completed') {
+    const automation = project.workflow_automation;
+    const awaitingAutomaticReview = !manual && (reviewBusy
+      || automation?.state === 'running' && automation.phase !== 'delivery');
+    current = (manual && !run.workflow_approved?.includes('review')) || awaitingAutomaticReview
+      ? 'review' : 'delivery';
+  } else {
+    const buildingShots = manual && run?.phase === 'shot_preview'
+      && run.workflow_approved?.includes('shots') !== true;
+    const phase = buildingShots ? 'shots' : phaseStage[run?.phase];
+    current = route.includes(phase) ? phase : planned[0] ?? 'draft';
+  }
+  return { route, current, ready, manual, delivered };
+}
+
+const duration = seconds => Number.isFinite(seconds) && seconds > 0
+  ? (Math.round(seconds * 100) / 100) + ' 秒' : '';
+const resourceKind = { animation: '动画', audio: '声音', image: '图片', video: '视频',
+  manim: '预制动画', 'generated-image': '生成图片' };
+const resourceStatus = { completed: '已完成', running: '制作中', failed: '制作失败', blocked: '暂停' };
+
+export function createProductionWorkflow({ document, request, refresh, context, onError, onView, onMediaPlay }) {
+  const $ = id => document.getElementById(id);
+  const workspace = $('workspace');
+  const shell = $('production-workflow');
+  const list = $('workflow-steps');
+  const artifacts = $('workflow-artifacts');
+  const settle = $('workflow-confirm');
+  let projectId, runId, selection, shown, stepSignature, artifactSignature, pending = false;
+  let displayed = null;
+
+  function node(tag, value, className) {
+    const element = document.createElement(tag);
+    if (value != null) element.textContent = value;
+    if (className) element.className = className;
+    return element;
+  }
+
+  function renderArtifacts(view, project, run) {
+    let entries = [];
+    if (view === 'assets') {
+      const plan = new Map((project.joint_plan?.resource_plan?.nodes ?? []).map(item => [item.id, item]));
+      const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
+      entries = (run?.resources?.nodes ?? []).filter(item => item.producer !== 'verified-recording').map(item => {
+        const planned = plan.get(item.id);
+        return { ...item, objective: planned?.objective, scene: scenes.get(planned?.placement?.scene_id)?.title };
+      });
+    } else if (view === 'audio') {
+      entries = (run?.items ?? []).map(({ title, audio_version_id, audio_seconds }) =>
+        ({ title, audio_version_id, audio_seconds }));
+    } else if (view === 'shots') {
+      const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
+      entries = (run?.items ?? []).map(item => {
+        const scene = scenes.get(item.scene_id);
+        return {
+          title: item.title, duration_seconds: item.duration_seconds,
+          finished: Boolean(item.module_version_id || item.motion_version_id || item.world_source_sha256),
+          started: Boolean(item.module_operation_id || item.motion_operation_id),
+          visual: scene?.visual_description, steps: scene?.joint_plan?.visual_steps,
+        };
+      });
+    }
+    const signature = ['audio', 'assets', 'shots'].includes(view)
+      ? JSON.stringify([projectId, view, run?.id, entries]) : '';
+    if (artifactSignature === signature) return;
+    artifactSignature = signature;
+    for (const audio of artifacts.querySelectorAll('audio')) audio.pause();
+    artifacts.hidden = !signature || !entries.length;
+    artifacts.replaceChildren();
+    if (artifacts.hidden) return;
+    const rows = node('ol', null, 'workflow-artifact-list');
+    for (const [index, item] of entries.entries()) {
+      const row = node('li');
+      if (view === 'assets') {
+        const label = resourceKind[item.kind] ?? item.kind ?? '素材';
+        row.append(node('strong', label + ' ' + (index + 1)),
+          node('p', resourceStatus[item.status] ?? '待制作', 'field-note'));
+        if (typeof item.objective === 'string') row.append(node('p', item.objective, 'workflow-artifact-note'));
+        if (item.scene) row.append(node('p', '使用镜头 · ' + item.scene, 'field-note'));
+        if (item.resource_version_id) row.append(node('p', '素材版本 ' + item.resource_version_id, 'field-note'));
+      } else {
+        row.append(node('strong', (index + 1) + '. ' + (item.title ?? '')));
+        if (view === 'audio' && item.audio_version_id) {
+          const audio = node('audio');
+          audio.controls = true;
+          audio.preload = 'none';
+          audio.src = '/api/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/audio';
+          audio.setAttribute('aria-label', '试听 ' + (item.title ?? '第 ' + (index + 1) + ' 段'));
+          audio.addEventListener('play', () => {
+            for (const other of rows.querySelectorAll('audio')) if (other !== audio) other.pause();
+            onMediaPlay();
+          });
+          row.append(node('p', duration(item.audio_seconds), 'field-note'), audio);
+        } else if (view === 'audio') {
+          row.append(node('p', '待生成录音', 'field-note'));
+        } else {
+          const status = item.finished ? '画面已编排' : item.started ? '正在编排画面' : '待编排画面';
+          row.append(node('p', [status, duration(item.duration_seconds)].filter(Boolean).join(' · '), 'field-note'));
+          if (typeof item.visual === 'string') row.append(node('p', item.visual, 'workflow-artifact-note'));
+          if (Array.isArray(item.steps) && item.steps.some(step => typeof step === 'string')) {
+            const steps = node('ul', null, 'workflow-visual-steps');
+            for (const step of item.steps) if (typeof step === 'string') steps.append(node('li', step));
+            row.append(steps);
+          }
+        }
+      }
+      rows.append(row);
+    }
+    artifacts.append(rows);
+  }
+
+  function render() {
+    const value = context();
+    const { project, run, adopted, reviewBusy } = value;
+    const workflow = getProductionWorkflow(project, run, adopted, reviewBusy);
+    shell.hidden = !workflow;
+    workspace.classList.toggle('staged-production', Boolean(workflow));
+    if (!workflow) {
+      delete workspace.dataset.workflowStage;
+      delete workspace.dataset.workflowActive;
+      delete workspace.dataset.workflowRun;
+      delete workspace.dataset.workflowMode;
+      delete workspace.dataset.workflowLabel;
+      delete workspace.dataset.workflowHistorical;
+      shown = null;
+      displayed = null;
+      renderArtifacts(null, null, null);
+      return;
+    }
+    const { route, current, ready, manual, delivered } = workflow;
+    const next = route.indexOf(current);
+    if (projectId !== project.id || runId !== run?.id) {
+      selection = null;
+      projectId = project.id;
+      runId = run?.id;
+    }
+    if (selection && !(route.indexOf(selection) >= 0 && route.indexOf(selection) <= next)) selection = null;
+    const view = selection ?? current;
+    const previous = shown;
+    shown = view;
+    workspace.dataset.workflowStage = view;
+    workspace.dataset.workflowActive = current;
+    workspace.dataset.workflowRun = run?.status ?? 'new';
+    workspace.dataset.workflowMode = manual ? 'manual' : 'automatic';
+    workspace.dataset.workflowLabel = stages[view].label;
+    workspace.dataset.workflowHistorical = String(view !== current);
+    $('workflow-status').textContent = project.workflow_automation?.state === 'failed'
+      ? '自动制作未完成，可查看本阶段的记录。'
+      : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '';
+    $('workflow-status').hidden = !($('workflow-status').textContent);
+    $('workflow-mode').textContent = manual ? '逐步确认' : '全程自动';
+    if (view === 'brief') $('workflow-brief').open = true;
+    if (view === 'plan') $('joint-plan-panel').open = true;
+    if (['preview', 'shots'].includes(view)) $('workflow-shot-previews').open = true;
+    if (view === 'delivery') $('production-formal-versions').open = true;
+    $('workflow-back').hidden = view === current;
+    const failed = ['failed', 'cancelled', 'stale'].includes(run?.status)
+      || project.workflow_automation?.state === 'failed';
+    const signature = JSON.stringify([route, view, current, manual, ready, delivered, failed]);
+    if (stepSignature !== signature) {
+      const focusedStep = document.activeElement?.dataset.stage;
+      stepSignature = signature;
+      list.className = 'workflow-step-list workflow-step-count-' + route.length;
+      list.replaceChildren(...route.map((key, index) => {
+        const done = index < next || key === 'delivery' && delivered;
+        const available = index <= next;
+        const label = done ? '已完成' : !available ? '待解锁'
+          : failed ? '未完成'
+          : !run && manual && productionStages.includes(key) ? '待开始'
+          : ready ? '待确认' : key === 'delivery' ? '待采用' : '进行中';
+        const item = node('li', null, done ? 'workflow-step-complete' : null);
+        if (key === current) item.setAttribute('aria-current', 'step');
+        const button = node('button', null, 'workflow-step-button');
+        button.type = 'button';
+        button.disabled = !available;
+        button.dataset.stage = key;
+        button.setAttribute('aria-pressed', String(key === view));
+        if (!Array.isArray(run?.workflow_stages) && ['assets', 'preview'].includes(key)) {
+          button.setAttribute('title', '由制作方案决定是否需要这一步');
+        }
+        const number = node('span', done ? '✓' : index + 1, 'workflow-step-number');
+        number.setAttribute('aria-hidden', 'true');
+        button.append(number, node('strong', stages[key].label), node('span', label, 'workflow-step-state'));
+        item.append(button);
+        return item;
+      }));
+      if (focusedStep && route.includes(focusedStep)) {
+        list.querySelector('[data-stage="' + focusedStep + '"]:not(:disabled)')?.focus({ preventScroll: true });
+      }
+    }
+    $('workflow-confirmation').hidden = !(manual && view === current && ready && stages[view].action);
+    settle.disabled = pending || Boolean(value.unsaved);
+    settle.textContent = pending ? '正在确认…' : stages[view].action ?? '确认并继续';
+    displayed = { project, run, current, view };
+    renderArtifacts(view, project, run);
+    if (previous !== view) onView(previous, view);
+  }
+
+  list.addEventListener('click', event => {
+    const button = event.target.closest('button[data-stage]');
+    if (!button || button.disabled || !displayed) return;
+    selection = button.dataset.stage === displayed.current ? null : button.dataset.stage;
+    render();
+    list.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  $('workflow-back').addEventListener('click', () => {
+    selection = null;
+    render();
+    list.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  settle.addEventListener('click', async () => {
+    if (!displayed || pending || settle.disabled || $('workflow-confirmation').hidden) return;
+    const { project, run, view } = displayed;
+    const path = view === 'brief'
+      ? '/api/projects/' + encodeURIComponent(project.id) + '/workflow/confirm-brief'
+      : '/api/production-runs/' + encodeURIComponent(run.id) + '/workflow/confirm';
+    pending = true;
+    render();
+    try {
+      const body = view === 'brief' ? {} : { checkpoint: view };
+      await request(path, { method: 'POST', body });
+    } catch (error) {
+      onError(error);
+    } finally {
+      try { await refresh(); } catch (error) { onError(error); }
+      pending = false;
+      render();
+    }
+  });
+
+  return { render };
+}

@@ -313,15 +313,29 @@ def test_critical_shot_cannot_start_without_the_preflight_path(spatial_film):
     assert not children(spatial_film, 'audio_operations')
 
 
-@pytest.mark.parametrize('outcome', ['passed', 'worker_failed', 'stale_version'])
-def test_draft_requires_a_passing_spatial_review_of_the_actual_selected_module(spatial_film, outcome):
+@pytest.mark.parametrize(('outcome', 'manual'), [
+    ('passed', False), ('worker_failed', False), ('stale_version', False), ('passed', True)])
+def test_draft_requires_a_passing_spatial_review_of_the_actual_selected_module(spatial_film, outcome, manual):
     env = spatial_film
+    if manual:
+        with env.store.transaction() as db:
+            project = env.store._project(db, OWNER, env.project['id'])
+            project['workflow_mode'] = 'manual'
+            env.store._save(db, project)
     env.facade.git_preview_available = True
     previews = ProductionShotPreviews(env.store, env.facade, SimpleNamespace(profile=REVIEW_PACKED_PROFILE))
     env.runs.shot_previews = previews
     run = begin(env)
     audio_phase(env)
+    if manual:
+        assert run['workflow_stages'] == ['audio', 'shots', 'preview', 'draft', 'review']
+        env.runs.approve_checkpoint(OWNER, run['id'], 'audio')
+        env.runs.tick()
     module_phase(env)
+    if manual:
+        assert env.runs.get(OWNER, run['id'])['workflow_checkpoint'] == 'shots'
+        env.runs.approve_checkpoint(OWNER, run['id'], 'shots')
+        env.runs.tick()
 
     state = env.runs.get(OWNER, run['id'])
     assert state['phase'] == 'shot_preview'
@@ -347,6 +361,11 @@ def test_draft_requires_a_passing_spatial_review_of_the_actual_selected_module(s
         previews._save(db, preview)
 
     env.runs.tick()
+    if manual:
+        assert env.runs.get(OWNER, run['id'])['workflow_checkpoint'] == 'preview'
+        assert not children(env, 'film_render_operations')
+        env.runs.approve_checkpoint(OWNER, run['id'], 'preview')
+        env.runs.tick()
     current = env.runs.get(OWNER, run['id'])
     renders = children(env, 'film_render_operations')
     if outcome == 'passed':

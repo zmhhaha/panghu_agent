@@ -172,6 +172,58 @@ def complete_audio_phase(env):
     env.runs.tick()
 
 
+def test_manual_run_waits_for_each_exact_candidate_across_restart(env):
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        project['workflow_mode'] = 'manual'
+        env.store._save(db, project)
+    env.project = env.store.project(OWNER, env.project['id'])
+    run = begin(env)
+    run_id = run['id']
+    assert run['workflow_stages'] == ['audio', 'shots', 'draft', 'review']
+    complete_audio_phase(env)
+    env.runs = ProductionRunStore(env.store, env.joint, env.motion, env.production)
+    env.runs.tick()
+    assert not children(env, 'motion_operations')
+    assert env.runs.get(OWNER, run_id)['workflow_checkpoint'] == 'audio'
+    with pytest.raises(ServiceError, match='production_workflow_checkpoint_unavailable'):
+        env.runs.approve_checkpoint(OWNER, run_id, 'shots')
+    with pytest.raises(ServiceError, match='not_found'):
+        env.runs.approve_checkpoint('another-person', run_id, 'audio')
+
+    for _ in range(2):
+        accepted = env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+        assert accepted['workflow_approved'] == ['audio']
+    for _ in env.project['scenes']:
+        env.runs.tick()
+        env.motion.finish(children(env, 'motion_operations')[-1]['id'])
+    env.runs.tick()
+    assert not children(env, 'video_renders')
+    assert env.runs.get(OWNER, run_id)['workflow_checkpoint'] == 'shots'
+
+    env.runs.approve_checkpoint(OWNER, run_id, 'shots')
+    env.runs.tick()
+    draft = children(env, 'video_renders')[0]
+    draft['status'] = 'completed'
+    with env.store.transaction() as db:
+        db.execute('UPDATE video_renders SET document=?,data=? WHERE id=?', (json.dumps(draft), b'mp4', draft['id']))
+    env.runs.tick()
+    env.runs.tick()
+    awaiting_draft = env.runs.get(OWNER, run_id)
+    assert awaiting_draft['status'] == 'running'
+    assert awaiting_draft['workflow_checkpoint'] == 'draft'
+    assert awaiting_draft['draft_render_id'] == draft['id']
+    assert len(children(env, 'video_renders')) == 1
+    env.runs.approve_checkpoint(OWNER, run_id, 'draft')
+    env.runs.tick()
+    awaiting_review = env.runs.get(OWNER, run_id)
+    assert awaiting_review['status'] == 'completed'
+    assert awaiting_review['workflow_checkpoint'] == 'review'
+    adopted_review = env.runs.approve_checkpoint(OWNER, run_id, 'review')
+    assert adopted_review['workflow_checkpoint'] is None
+    assert adopted_review['workflow_approved'] == run['workflow_stages']
+
+
 def test_audio_all_first_then_candidate_motions_and_whole_draft_leave_heads_unchanged(env):
     original = deepcopy(env.store.project(OWNER, env.project['id']))
     run = begin(env)

@@ -81,6 +81,47 @@ def test_real_candidate_registered_once_without_review_or_allowance(env, monkeyp
     assert env.runs.get(OWNER, run['id']) == result
 
 
+@pytest.mark.parametrize('mode', ['manual', 'automatic'])
+def test_workflow_modes_control_formal_draft_registration(env, mode):
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        project['workflow_mode'] = mode
+        env.store._save(db, project)
+    run = begin(env)
+    run_id = run['id']
+    assert run['workflow_stages'] == ['audio', 'shots', 'draft', 'review']
+    assert run['workflow_mode'] == mode
+    audio_phase(env)
+    if mode == 'manual':
+        assert env.runs.get(OWNER, run_id)['workflow_checkpoint'] == 'audio'
+        assert not children(env, 'film_module_operations')
+        env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+        env.runs.tick()
+    module_phase(env)
+    if mode == 'manual':
+        assert env.runs.get(OWNER, run_id)['workflow_checkpoint'] == 'shots'
+        assert not children(env, 'film_render_operations')
+        env.runs.approve_checkpoint(OWNER, run_id, 'shots')
+        env.runs.tick()
+
+    render = children(env, 'film_render_operations')[0]
+    finish_render(env, render['id'])
+    env.runs = restarted(env)
+    env.runs.tick()
+    if mode == 'manual':
+        waiting = env.runs.get(OWNER, run_id)
+        assert waiting['workflow_checkpoint'] == 'draft'
+        assert waiting['status'] == 'running'
+        assert waiting['draft_render_id'] == render['id']
+        assert ledger_counts(env)['production_sequences'] == 0
+        env.runs.approve_checkpoint(OWNER, run_id, 'draft')
+        env.runs.tick()
+    settled = env.runs.get(OWNER, run_id)
+    assert settled['sequence_registration']['status'] == 'registered'
+    assert settled['workflow_checkpoint'] == ('review' if mode == 'manual' else None)
+    assert work_counts(env) == dict(audio_operations=2, film_module_operations=2, film_render_operations=1)
+
+
 def test_timed_keyword_registers_reconstructed_module_without_repeating_work(env):
     from video_workbench.word_alignment import build_word_alignment
 
