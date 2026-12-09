@@ -40,7 +40,24 @@
       </section>
 
       <section class="workspace" id="workspace" hidden data-testid="workspace">
-        <div class="workspace-heading"><div><div class="eyebrow">制作中的项目</div><h1 id="project-title"></h1><p id="project-meta"></p><div id="project-duration-summary" class="field-note" aria-live="polite"></div></div><div class="project-management-actions"><button class="button secondary" type="button" id="workflow-open-history" aria-controls="workflow-history-view" aria-expanded="false" hidden>历史方案与产物</button><button class="button secondary" type="button" id="delete-project">删除项目</button><p class="field-note" id="delete-project-note" hidden></p></div></div>
+        <div class="workspace-heading">
+          <div>
+            <div class="eyebrow">制作中的项目</div>
+            <h1 id="project-title"></h1>
+            <p id="project-meta"></p>
+            <div id="project-duration-summary" class="field-note" aria-live="polite"></div>
+          </div>
+          <div class="project-management-actions" role="group" aria-label="项目操作">
+            <button class="button secondary" type="button" id="workflow-open-history" aria-controls="workflow-history-view" aria-expanded="false" hidden>历史方案与产物</button>
+            <details class="project-options" id="project-options">
+              <summary class="button secondary" id="project-options-trigger" aria-label="更多项目操作">更多<span aria-hidden="true">⌄</span></summary>
+              <div class="project-options-panel">
+                <button class="project-options-remove" type="button" id="delete-project" aria-describedby="delete-project-note">移到回收站</button>
+                <p class="field-note" id="delete-project-note" hidden></p>
+              </div>
+            </details>
+          </div>
+        </div>
         <div id="production-workflow" hidden>
           <nav class="workflow-progress" aria-label="正式制作步骤">
             <ol class="workflow-step-list" id="workflow-steps"></ol>
@@ -66,9 +83,6 @@
           <div class="brief-content">
             <div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div>
             <div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div>
-          </div>
-          <div class="workflow-brief-actions" id="workflow-brief-actions" hidden>
-            <button id="workflow-edit-brief" type="button" class="button secondary">编辑需求与参考资料</button>
           </div>
         </details>
         <details class="explanation-panel joint-plan-panel" id="joint-plan-panel" hidden open>
@@ -161,8 +175,13 @@
           </div>
         </section>
         <section class="workflow-artifacts" id="workflow-artifacts" aria-label="本阶段产物" hidden></section>
-        <div class="workflow-confirmation" id="workflow-confirmation" hidden>
-          <button class="button primary" id="workflow-confirm" type="button">确认并继续</button>
+        <div class="workflow-stage-actions" id="workflow-stage-actions" role="group" aria-label="阶段操作" hidden>
+          <div id="workflow-brief-actions" hidden>
+            <button id="workflow-edit-brief" type="button" class="button secondary">编辑需求与参考资料</button>
+          </div>
+          <div id="workflow-confirmation" hidden>
+            <button class="button primary" id="workflow-confirm" type="button">确认并继续</button>
+          </div>
         </div>
         <div class="operation-banner" id="storyboard-status" role="status" hidden><span class="status-dot"></span><span id="storyboard-status-text"></span><button type="button" class="text-button" id="reload-storyboard" hidden>重新读取拆镜状态</button><button class="text-button" id="cancel-storyboard" type="button">申请取消</button></div>
 

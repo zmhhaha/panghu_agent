@@ -841,7 +841,9 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         'project-player-audio', 'motion-render-video', 'production-run-video', 'refinement-video']) await $(id).play();
       assert.equal($('delete-project').disabled, false);
       const previousMutations = mutationCalls.length;
+      $('project-options').open = true;
       await $('delete-project').emit('click');
+      assert.equal($('project-options').open, false);
       assert.equal($('delete-project-dialog').open, true);
       assert.equal(mutationCalls.length, previousMutations, 'Opening a confirmation does not delete');
       await $('confirm-delete-project').emit('click');
@@ -907,6 +909,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await clickProject(editable.id);
       assert.equal($('workspace').dataset.workflowStage, 'audio');
       assert.equal($('workflow-brief-actions').hidden, true);
+      assert.equal($('workflow-stage-actions').hidden, true);
       await $('workflow-edit-brief').emit('click');
       assert.equal($('workflow-brief-editor').open, false);
 
@@ -916,6 +919,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       steps.querySelector = () => null;
       await steps.emit('click', briefButton);
       assert.equal($('workflow-brief-actions').hidden, false);
+      assert.equal($('workflow-stage-actions').hidden, false);
+      assert.equal($('workflow-confirmation').hidden, true);
       await $('workflow-edit-brief').emit('click');
       assert.equal($('workflow-brief-editor').open, true);
       $('workflow-brief-script').value = '新版需求与参考资料。';

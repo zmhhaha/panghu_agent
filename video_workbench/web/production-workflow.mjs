@@ -192,6 +192,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     if (!workflow) {
       workspace.classList.toggle('staged-production', false);
       $('workflow-brief-actions').hidden = true;
+      $('workflow-confirmation').hidden = true;
+      $('workflow-stage-actions').hidden = true;
       delete workspace.dataset.workflowStage;
       delete workspace.dataset.workflowActive;
       delete workspace.dataset.workflowRun;
@@ -293,7 +295,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         list.querySelector('[data-stage="' + focusedStep + '"]:not(:disabled)')?.focus({ preventScroll: true });
       }
     }
-    $('workflow-confirmation').hidden = !(manual && view === current && ready && stages[view]?.action);
+    const canConfirm = manual && view === current && ready && Boolean(stages[view]?.action);
+    $('workflow-confirmation').hidden = !canConfirm;
+    $('workflow-stage-actions').hidden = view !== 'brief' && !canConfirm;
     settle.disabled = pending || Boolean(value.unsaved);
     settle.textContent = pending ? '正在确认…' : stages[view]?.action ?? '确认并继续';
     displayed = { project, run, current, view };

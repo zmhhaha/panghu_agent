@@ -1233,6 +1233,7 @@ async function loadProject() {
 
 async function openProject(id) {
   if (state.projectId === id && state.project) return;
+  $('project-options').open = false;
   stopPolling();
   readController?.abort();
   selectProject(state, id);
@@ -1254,6 +1255,7 @@ async function openProject(id) {
 
 function clearRemovedProject(id) {
   if (state.projectId !== id) return false;
+  $('project-options').open = false;
   stopPolling(); readController?.abort(); sourceController?.abort();
   renderReadSequence += 1;
   selectProject(state, null);
@@ -1559,6 +1561,15 @@ function closeCreateDialog() {
   if (!pending.has('create-project')) $('create-project-dialog').close();
 }
 
+document.addEventListener('click', event => {
+  const options = $('project-options');
+  if (options.open && !options.contains(event.target)) options.open = false;
+});
+$('project-options').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !$('project-options').open) return;
+  $('project-options').open = false;
+  $('project-options-trigger').focus();
+});
 $('new-project').addEventListener('click', openCreateDialog);
 $('welcome-create').addEventListener('click', openCreateDialog);
 for (const id of ['close-project-dialog', 'cancel-create-project']) $(id).addEventListener('click', closeCreateDialog);

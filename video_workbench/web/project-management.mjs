@@ -82,6 +82,11 @@ export function createProjectManagement({ document, request, getContext, onChang
     intent = { action: 'trash', projectId: context.project.id,
       revision: context.project.revision, epoch: context.epoch };
     $('delete-project-name').textContent = context.project.title;
+    const options = $('project-options');
+    if (options?.open) {
+      options.open = false;
+      $('project-options-trigger').focus();
+    }
     $('delete-project-dialog').showModal(); onChange();
   }
   function closeDelete() {
