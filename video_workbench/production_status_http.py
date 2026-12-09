@@ -192,7 +192,7 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         running = bool(active_runs or active_refinements or preparing)
         if brief_waiting:
             confirmations.append(dict(gate='brief', method='POST',
-                path='/api/projects/' + _path(project_id) + '/workflow/confirm-brief'))
+                path=project_url + '/workflow/confirm-brief'))
         if candidate is not None and not (running or unattended or brief_waiting):
             adoption = dict(expected_revision=project['revision'], version_id=candidate['id'],
                 expected_head_version_id=head)
@@ -230,7 +230,7 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
                 status='draft_only', method='GET', path=links['draft_video']))
         if run and run.get('workflow_checkpoint'):
             confirmations.append(dict(gate=run['workflow_checkpoint'], method='POST',
-                path='/api/production-runs/' + _path(run['id']) + '/workflow/confirm',
+                path=links['status'] + '/workflow/confirm',
                 body=dict(checkpoint=run['workflow_checkpoint'])))
         reviewed_sequences = {row.get('sequence_id') for row in history
                               if 'review' in row.get('workflow_approved', [])}

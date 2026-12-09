@@ -78,7 +78,7 @@ def test_brief_can_be_edited_before_confirmation_and_old_revision_cannot_be_conf
         project = client.post('/api/projects', json={'title': '雨后河流', 'script': '解释地下补给'},
                               headers=headers).json()
         project_id = project['id']
-        path = f'/api/projects/{project_id}/workflow'
+        path = f'/api/v1/projects/{project_id}/workflow'
         brief = {'expected_revision': project['revision'], 'expected_draft_revision': 0,
                  'script': '解释地下补给。参考资料补充实测水位。', 'style': '用剖面图对照', 'apply': True}
         assert client.patch(path + '/brief', json=brief).status_code == 403

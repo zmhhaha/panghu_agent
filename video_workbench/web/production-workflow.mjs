@@ -153,7 +153,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
           const audio = node('audio');
           audio.controls = true;
           audio.preload = 'none';
-          audio.src = '/api/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/audio';
+          audio.src = '/api/v1/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/audio';
           audio.setAttribute('aria-label', '试听 ' + (item.title ?? '第 ' + (index + 1) + ' 段'));
           audio.addEventListener('play', () => {
             for (const other of artifactAudio) if (other !== audio) other.pause();
@@ -301,8 +301,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     if (!displayed || pending || settle.disabled || $('workflow-confirmation').hidden) return;
     const { project, run, view } = displayed;
     const path = view === 'brief'
-      ? '/api/projects/' + encodeURIComponent(project.id) + '/workflow/confirm-brief'
-      : '/api/production-runs/' + encodeURIComponent(run.id) + '/workflow/confirm';
+      ? '/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/confirm-brief'
+      : '/api/v1/production-runs/' + encodeURIComponent(run.id) + '/workflow/confirm';
     pending = true;
     render();
     try {
@@ -373,7 +373,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     briefPending = true;
     briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefDraft.disabled = briefApply.disabled = true;
     try {
-      const result = await request('/api/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
+      const result = await request('/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
         method: 'PATCH',
         body: { expected_revision: project.revision, expected_draft_revision: briefEdit.draftRevision, script, style, apply },
       });
