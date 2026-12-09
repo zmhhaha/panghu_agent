@@ -159,8 +159,12 @@ class JointPlanStore:
                 for scene in project['scenes']])
 
     def _binding(self, project):
-        return digest(dict(schema='video-joint-plan-content-binding.v1',
-                           allowed_engines=self.allowed_engines, **self._content(project)))
+        content = dict(schema='video-joint-plan-content-binding.v1',
+                       allowed_engines=self.allowed_engines, **self._content(project))
+        if 'workflow_brief_generation' in project:
+            # Restoring old wording still starts a new production cycle.
+            content['workflow_brief_generation'] = project['workflow_brief_generation']
+        return digest(content)
 
     @staticmethod
     def _usage(db, project_id=None):

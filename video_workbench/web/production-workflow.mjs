@@ -87,8 +87,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   const briefEditor = $('workflow-brief-editor');
   const briefScript = $('workflow-brief-script');
   const briefStyle = $('workflow-brief-style');
-  const briefDraft = $('workflow-brief-save-draft');
-  const briefApply = $('workflow-brief-apply');
+  const briefSave = $('workflow-brief-save');
   const briefClose = $('workflow-brief-editor-close');
   const briefError = $('workflow-brief-editor-error');
   let projectId, runId, selection, shown, stepSignature, artifactSignature = '', pending = false;
@@ -188,6 +187,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     if (briefEditor.open && project?.id !== briefEdit?.projectId) briefEditor.close();
     if (!workflow) {
       workspace.classList.toggle('staged-production', false);
+      $('workflow-brief-actions').hidden = true;
       delete workspace.dataset.workflowStage;
       delete workspace.dataset.workflowActive;
       delete workspace.dataset.workflowRun;
@@ -204,12 +204,14 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const hasPreviousProduction = Boolean(project.joint_plan?.version_id && project.workflow_brief_revision > 1);
     const showTools = historical || hasPreviousProduction;
     const next = route.indexOf(current);
-    if (projectId !== project.id || runId !== run?.id) {
+    if (projectId !== project.id) {
       selection = null;
-      if (projectId !== project.id) toolsOpen = false;
+      toolsOpen = false;
       projectId = project.id;
-      runId = run?.id;
+    } else if (runId !== run?.id && selection !== 'brief') {
+      selection = null;
     }
+    runId = run?.id;
     const available = key => route.indexOf(key) >= 0
       && (route.indexOf(key) <= next || key === 'delivery' && deliveryAvailable);
     if (selection && !available(selection)) selection = null;
@@ -224,14 +226,12 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     workspace.dataset.workflowMode = historical ? 'existing' : manual ? 'manual' : 'automatic';
     workspace.dataset.workflowLabel = stages[view]?.label ?? '';
     workspace.dataset.workflowHistorical = String(view !== current);
-    const status = project.workflow_automation?.state === 'failed'
+    $('workflow-status').textContent = project.workflow_automation?.state === 'failed'
       ? '自动制作未完成，可查看本阶段的记录。'
       : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '';
-    $('workflow-status').textContent = [status, project.workflow_brief_draft ? '有待应用的资料草稿。' : ''].filter(Boolean).join(' ');
     $('workflow-status').hidden = !($('workflow-status').textContent);
     $('workflow-mode').textContent = historical ? '已有制作记录' : manual ? '逐步确认' : '全程自动';
-    $('workflow-edit-brief').textContent = project.workflow_brief_draft ? '编辑资料草稿'
-      : current === 'brief' ? '编辑需求' : '补充参考';
+    $('workflow-brief-actions').hidden = view !== 'brief';
     $('workflow-tools').hidden = !showTools;
     $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : hasPreviousProduction ? '查看以往制作' : '逐镜工具';
     if (view === 'brief') $('workflow-brief').open = true;
@@ -329,17 +329,16 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   }
 
   $('workflow-edit-brief').addEventListener('click', () => {
-    if (!displayed || briefPending || briefEditor.open) return;
+    if (displayed?.view !== 'brief' || briefPending || briefEditor.open) return;
     const { project, current } = displayed;
     const brief = currentBrief(project);
-    const beforeConfirmation = current === 'brief';
+    selection = 'brief';
     briefEdit = { ...brief, projectId: project.id };
     briefScript.value = brief.script;
     briefStyle.value = brief.style;
-    briefApply.textContent = beforeConfirmation ? '保存需求' : '应用并返回需求确认';
-    $('workflow-brief-editor-effect').textContent = beforeConfirmation
-      ? '保存后可在需求确认页核对新版资料。'
-      : '应用后将回到需求确认，之后重新策划。原方案和产物仍可回看。正在执行的阶段会先保留草稿。'
+    $('workflow-brief-editor-effect').textContent = current === 'brief'
+      ? '保存后请确认新版需求，再开始联合策划。'
+      : '保存修改后请重新确认需求，后续阶段将从联合策划重新开始。之前的方案和产物仍可回看。'
         + (project.workflow_mode === 'automatic' ? '新版需求将改用逐步确认。' : '');
     showBriefError('');
     briefEditor.showModal();
@@ -354,10 +353,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   $('workflow-brief-form').addEventListener('submit', async event => {
     event.preventDefault();
     const { project } = context();
-    if (!briefEdit || briefPending || project?.id !== briefEdit.projectId) return;
+    if (!briefEdit || briefPending || displayed?.view !== 'brief' || project?.id !== briefEdit.projectId) return;
     const script = briefScript.value.trim();
     const style = briefStyle.value.trim();
-    const apply = event.submitter !== briefDraft;
     if (!script) {
       showBriefError('请填写主题与参考资料。');
       briefScript.focus();
@@ -371,26 +369,23 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     }
     showBriefError('');
     briefPending = true;
-    briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefDraft.disabled = briefApply.disabled = true;
+    briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefSave.disabled = true;
     try {
-      const result = await request('/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
+      await request('/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
         method: 'PATCH',
-        body: { expected_revision: project.revision, expected_draft_revision: briefEdit.draftRevision, script, style, apply },
+        body: { expected_revision: project.revision, script, style },
       });
-      if (result.applied) {
-        selection = null;
-        toolsOpen = false;
-      }
+      selection = null;
+      toolsOpen = false;
       if (briefEditor.open) briefEditor.close();
-      onSuccess(result.applied ? '需求已保存，等待确认。' : apply
-        ? '资料已保存为草稿，可在当前阶段暂停或完成后应用。' : '资料草稿已保存。');
+      onSuccess('需求已保存。');
     } catch (error) {
-      showBriefError(error?.status === 409 ? '项目已更新。保留了本次编辑，请刷新状态后再试。'
-        : error?.message || '保存失败，请稍后重试。');
+      const message = error?.message || '保存失败，请稍后重试。';
+      showBriefError(error?.status === 409 ? message + ' 本次编辑仍在当前窗口。' : message);
     } finally {
       try { await refresh(); } catch (error) { onError(error); }
       briefPending = false;
-      briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefDraft.disabled = briefApply.disabled = false;
+      briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefSave.disabled = false;
       render();
     }
   });

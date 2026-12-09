@@ -49,12 +49,20 @@
             <span id="workflow-mode"></span>
             <p id="workflow-status" class="field-note" role="status" aria-live="polite" hidden></p>
             <button id="workflow-back" type="button" class="text-button" hidden>返回当前阶段</button>
-            <button id="workflow-edit-brief" type="button" class="button secondary">编辑需求</button>
             <button id="workflow-tools" type="button" class="text-button" hidden>逐镜工具</button>
           </div>
         </div>
         <section class="production-mode-panel" id="production-mode-panel" aria-label="项目制作方式"><div><strong id="production-mode-label">动态视频制作</strong><p id="production-mode-note"></p></div><button class="button secondary" id="convert-project-motion" type="button" hidden>转为动态制作</button></section>
-        <details class="brief-panel" id="workflow-brief"><summary><span>主题、参考资料与视觉方向</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary><div class="brief-content"><div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div><div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div></div></details>
+        <details class="brief-panel" id="workflow-brief">
+          <summary><span>主题、参考资料与视觉方向</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary>
+          <div class="brief-content">
+            <div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div>
+            <div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div>
+          </div>
+          <div class="workflow-brief-actions" id="workflow-brief-actions" hidden>
+            <button id="workflow-edit-brief" type="button" class="button secondary">编辑需求与参考资料</button>
+          </div>
+        </details>
         <details class="explanation-panel joint-plan-panel" id="joint-plan-panel" hidden open>
           <summary><span>整片制作方案</span><small>先策划剧本、旁白与画面，再审阅整份方案</small><span aria-hidden="true">⌄</span></summary>
           <div class="explanation-content">
@@ -325,8 +333,7 @@
       <p id="workflow-brief-editor-error" class="message error-message" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="button secondary" id="workflow-brief-editor-close">取消</button>
-        <button type="submit" class="button secondary" id="workflow-brief-save-draft">保存草稿</button>
-        <button type="submit" class="button primary" id="workflow-brief-apply">应用资料</button>
+        <button type="submit" class="button primary" id="workflow-brief-save">保存需求</button>
       </div>
     </form>
   </dialog>

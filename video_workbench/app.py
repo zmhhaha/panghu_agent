@@ -104,7 +104,8 @@ MESSAGES = {
     'joint_plan_editorial_unavailable': '剧本和分镜评审服务暂未就绪。',
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
     'production_workflow_brief_unconfirmed': '请先确认本项目的制作需求，再开始联合策划。',
-    'production_workflow_brief_draft_conflict': '补充资料已在另一处保存，请重新打开后再编辑。',
+    'production_workflow_brief_busy': '当前仍有制作任务在执行，请等它暂停或结束后再保存新版需求。',
+    'production_workflow_replan_required': '需求已有修改，请先确认新版需求并采用重新生成的方案。',
     'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
     'production_workflow_checkpoint_unavailable': '当前阶段还无法确认，请刷新项目查看最新进度。',
     'production_workflow_human_required': '请在工作台中确认当前阶段。',
@@ -272,10 +273,8 @@ class WorkflowBriefConfirmation(Fields):
 
 class WorkflowBriefEdit(WorkflowBriefConfirmation):
     expected_revision: int = Field(strict=True, ge=1)
-    expected_draft_revision: int = Field(strict=True, ge=0)
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(max_length=4000)
-    apply: bool = Field(strict=True)
 
 
 class SceneFields(Fields):
@@ -1379,29 +1378,20 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if project.get('production_mode') != 'motion' and not project.get('joint_plan'):
                 raise ServiceError('production_workflow_requires_motion', 409)
             store._revision(project, body.expected_revision)
-            draft = project.get('workflow_brief_draft') or {}
-            draft_revision = project.get('workflow_brief_draft_revision', 0)
-            if body.expected_draft_revision != (draft.get('revision') or 0):
-                raise ServiceError('production_workflow_brief_draft_conflict', 409)
             values = dict(script=body.script, style=body.style)
             changed = any(project.get(key, '') != value for key, value in values.items())
-            applied = body.apply and (not changed or brief_can_apply(db, owner, project_id))
-            if applied:
+            if changed:
+                if not brief_can_apply(db, owner, project_id):
+                    raise ServiceError('production_workflow_brief_busy', 409)
+                revision = project.get('workflow_brief_revision', 1) + 1
+                project.update(values, workflow_mode='manual', workflow_brief_confirmed=False,
+                    workflow_brief_revision=revision, workflow_brief_generation=revision,
+                    workflow_needs_plan=bool(project.get('joint_plan')))
+                project.pop('workflow_automation', None)
                 project.pop('workflow_brief_draft', None)
-                if changed:
-                    project.update(values, workflow_mode='manual', workflow_brief_confirmed=False,
-                        workflow_brief_revision=project.get('workflow_brief_revision', 1) + 1,
-                        workflow_needs_plan=bool(project.get('joint_plan')))
-                    project.pop('workflow_automation', None)
-                    store._save(db, project)
-            else:
-                draft_revision += 1
-                project['workflow_brief_draft_revision'] = draft_revision
-                project['workflow_brief_draft'] = dict(values, revision=draft_revision)
-            if not (applied and changed):
-                db.execute('UPDATE projects SET document=? WHERE id=? AND owner=?',
-                           (json.dumps(project), project_id, owner))
-        return dict(project=motion_store.project(owner, project_id), applied=applied)
+                project.pop('workflow_brief_draft_revision', None)
+                store._save(db, project)
+        return dict(project=motion_store.project(owner, project_id), restarted=changed)
 
     @app.post('/api/projects/{project_id}/workflow/confirm-brief')
     def confirm_workflow_brief(project_id: str, body: WorkflowBriefConfirmation | None = None,
@@ -1581,7 +1571,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                              idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         production_run_workflow.require_enabled()
         with store.transaction() as db:
-            require_workflow_available(store._project(db, owner, project_id))
+            project = store._project(db, owner, project_id)
+            require_workflow_available(project)
+            if project.get('workflow_needs_plan'):
+                raise ServiceError('production_workflow_replan_required', 409)
         return production_run_store.start(owner, project_id, body.model_dump(exclude_none=True),
                                           idempotency(idempotency_key))
 

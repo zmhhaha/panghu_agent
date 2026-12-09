@@ -401,6 +401,7 @@ class FilmCreationStore:
     def _film(self, db, owner, project_id, request):
         project = self.store._project(db, owner, project_id)
         self.store._revision(project, request['expected_revision'])
+        require(not project.get('workflow_needs_plan'), 'production_workflow_replan_required', 409)
         film = request['film']
         validate_author_film(film, request['film_sha256'], explicit=film.get('schema') == FILM_CLOCK_SCHEMA)
         frozen = freeze_production_inputs(self.store, project, film_aware=True)

@@ -28,8 +28,8 @@ class Element {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(callback);
   }
-  async emit(name) {
-    for (const callback of this.listeners.get(name) ?? []) await callback({ target: this, preventDefault() {} });
+  async emit(name, target = this) {
+    for (const callback of this.listeners.get(name) ?? []) await callback({ target, preventDefault() {} });
   }
   pause() { this.paused = true; }
   async play() { this.paused = false; await this.emit('play'); }
@@ -97,9 +97,11 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   motionBusy.scenes[0].motion.operation = { id: 'motion-op', status: 'running' };
   const productionBusy = project('production-busy'); productionBusy.joint_plan = {version_id:'adopted-plan'};
   const removable = project('removable');
+  const editable = { ...project('editable'), workflow_mode: 'manual', workflow_brief_confirmed: true,
+    joint_plan: { version_id: 'editable-plan' } };
   const drafted = project('drafted'); drafted.joint_plan = {version_id:'drafted-plan'};
   const draftedSecond = structuredClone(drafted.scenes[0]); draftedSecond.id = 'drafted-second'; drafted.scenes.push(draftedSecond);
-  const all = [idle, motionBusy, explanationBusy, jointBusy, batchBusy, productionBusy, historical, audition, unmade, removable, drafted];
+  const all = [idle, motionBusy, explanationBusy, jointBusy, batchBusy, productionBusy, historical, audition, unmade, removable, drafted, editable];
   const deletedProjects = new Set(), lifecycleWrites = [];
   let listedProjects = [];
   const batch = { id: 'batch-op', project_id: batchBusy.id, status: 'running', items: [] };
@@ -114,7 +116,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   const productionRunRows = new Map();
   let delayWordRead = false, releaseWordRead;
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
-  let allowProjectCreate = false;
+  let allowProjectCreate = false, briefBusy = true;
+  const briefWrites = [];
   const fetchFixture = async (requestedPath, options) => {
     assert.ok(requestedPath.startsWith('/api/v1/'), 'Browser requests use the public API');
     const path = requestedPath.replace(/^\/api\/v1(?=\/)/, '/api');
@@ -143,6 +146,16 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       if (path === '/api/projects/unmade/storyboard') {
         storyboardWrites.push(JSON.parse(options.body)); unmade.revision++;
         return { ok: false, status: 409, json: async () => ({ detail: { code: 'revision_conflict' } }) };
+      }
+      if (path === '/api/projects/editable/workflow/brief' && options.method === 'PATCH') {
+        const body = JSON.parse(options.body);
+        briefWrites.push(body);
+        if (briefBusy) {
+          return { ok: false, status: 409, json: async () => ({ detail: { message: '请等待当前制作结束。' } }) };
+        }
+        Object.assign(editable, { script: body.script, style: body.style, revision: editable.revision + 1,
+          workflow_brief_confirmed: false, workflow_brief_revision: 2, workflow_needs_plan: true });
+        return { ok: true, status: 200, json: async () => ({ project: structuredClone(editable) }) };
       }
       if (allowSceneSave && path === '/api/scenes/audition-scene' && options.method === 'PATCH') {
         const body = JSON.parse(options.body);
@@ -881,6 +894,35 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         { path: '/api/projects', method: 'POST' },
         { path: '/api/projects/newly-created/trash', method: 'POST' },
       ], 'Create and delete must not require a manual refresh or trigger paid production');
+    });
+    await t.test('returning to the brief is the only way to edit, and saving requires a new confirmation', async () => {
+      await clickProject(editable.id);
+      assert.equal($('workspace').dataset.workflowStage, 'audio');
+      assert.equal($('workflow-brief-actions').hidden, true);
+      await $('workflow-edit-brief').emit('click');
+      assert.equal($('workflow-brief-editor').open, false);
+
+      const steps = $('workflow-steps');
+      const briefButton = steps.children.flatMap(item => item.children).find(button => button.dataset.stage === 'brief');
+      briefButton.closest = () => briefButton;
+      steps.querySelector = () => null;
+      await steps.emit('click', briefButton);
+      assert.equal($('workflow-brief-actions').hidden, false);
+      await $('workflow-edit-brief').emit('click');
+      assert.equal($('workflow-brief-editor').open, true);
+      $('workflow-brief-script').value = '新版需求与参考资料。';
+      await $('workflow-brief-form').emit('submit');
+      assert.equal($('workflow-brief-editor').open, true);
+      assert.equal($('workflow-brief-script').value, '新版需求与参考资料。');
+      assert.match($('workflow-brief-editor-error').textContent, /请等待当前制作结束/);
+
+      briefBusy = false;
+      await $('workflow-brief-form').emit('submit');
+      assert.deepEqual(briefWrites, Array(2).fill({ expected_revision: 1, script: '新版需求与参考资料。', style: '' }));
+      assert.equal($('workflow-brief-editor').open, false);
+      assert.equal($('workspace').dataset.workflowActive, 'brief');
+      assert.equal($('workflow-confirmation').hidden, false);
+      assert.ok(steps.children.slice(1).every(item => item.children[0].disabled));
     });
     for (const [id, timer] of timers) if (timer.duration === 5000) {
       timers.delete(id); timer.callback();

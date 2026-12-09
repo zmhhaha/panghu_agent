@@ -4,6 +4,7 @@ import json
 
 from fastapi.testclient import TestClient
 
+from agent_service.contracts import digest
 from video_workbench.app import create_app
 from video_workbench.production_refinement_service import ProductionRefinementService
 
@@ -79,12 +80,11 @@ def test_brief_can_be_edited_before_confirmation_and_old_revision_cannot_be_conf
                               headers=headers).json()
         project_id = project['id']
         path = f'/api/v1/projects/{project_id}/workflow'
-        brief = {'expected_revision': project['revision'], 'expected_draft_revision': 0,
-                 'script': '解释地下补给。参考资料补充实测水位。', 'style': '用剖面图对照', 'apply': True}
+        brief = {'expected_revision': project['revision'],
+                 'script': '解释地下补给。参考资料补充实测水位。', 'style': '用剖面图对照'}
         assert client.patch(path + '/brief', json=brief).status_code == 403
         response = client.patch(path + '/brief', json=brief, headers=headers)
         assert response.status_code == 200, response.text
-        assert response.json()['applied'] is True
         saved = response.json()['project']
         assert saved['id'] == project_id
         assert saved['revision'] > project['revision']
@@ -101,10 +101,13 @@ def test_brief_can_be_edited_before_confirmation_and_old_revision_cannot_be_conf
         assert confirmed.json()['project']['workflow_brief_confirmed'] is True
 
 
-def test_brief_supplement_waits_for_running_work_and_applies_at_quiescent_checkpoint(tmp_path):
+def test_brief_edit_restarts_at_a_paused_checkpoint_and_invalidates_earlier_approval(tmp_path):
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
-                     motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=object())
+                     motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=object(),
+                     production_runs_enabled=True)
     store = app.state.store
+    runs = app.state.production_run_store
+    plans = app.state.joint_plan_store
     owner = 'local-developer'
     project = store.create_project(owner, {'title': '影片', 'script': '解释地下补给', 'style': '剖面图',
                                            'production_mode': 'motion', 'workflow_mode': 'manual',
@@ -112,65 +115,80 @@ def test_brief_supplement_waits_for_running_work_and_applies_at_quiescent_checkp
     project_id = project['id']
     previous_plan = {'version_id': 'previous-plan', 'summary': '雨后地下水示例'}
     run = {'id': 'run-staged', 'project_id': project_id, 'owner': owner, 'status': 'running',
-           'phase': 'module', 'workflow_mode': 'manual',
+           'phase': 'module', 'workflow_mode': 'manual', 'joint_plan_version_id': previous_plan['version_id'],
            'workflow_stages': ['audio', 'shots', 'draft', 'review'], 'workflow_approved': ['audio'],
            'items': [], 'intents': {}}
     with store.transaction() as db:
         project['joint_plan'] = previous_plan
         store._save(db, project)
+        previous_binding = plans._binding(project)
+        run['binding_sha256'] = digest(runs._freeze(project))
+        db.execute('INSERT INTO joint_plan_heads VALUES (?, ?, ?, ?)',
+                   (owner, project_id, previous_plan['version_id'], previous_binding))
         db.execute('INSERT INTO production_runs VALUES (?, ?, ?, ?, ?, ?)',
                    (run['id'], owner, project_id, 'staged-run', 'b' * 64, json.dumps(run)))
+    assert runs.get(owner, run['id'])['current'] is True
 
     with TestClient(app, base_url='http://127.0.0.1') as client:
         headers = {'Origin': 'http://127.0.0.1',
                    'X-CSRF-Token': client.get('/api/session').json()['csrf_token'],
                    'Idempotency-Key': 'revise-staged-brief'}
-        path = f'/api/projects/{project_id}/workflow/brief'
-        draft = {'expected_revision': project['revision'], 'expected_draft_revision': 0,
-                 'script': '补充降雨后地下水水位的实测数据', 'style': '结合实测曲线', 'apply': False}
-        pending = client.patch(path, json=draft, headers=headers)
-        assert pending.status_code == 200, pending.text
-        assert pending.json()['applied'] is False
-        pending_project = pending.json()['project']
-        assert pending_project['revision'] == project['revision']
-        assert pending_project['script'] == project['script']
-        assert pending_project['workflow_brief_confirmed'] is True
-        saved_draft = pending_project['workflow_brief_draft']
-        assert saved_draft['script'] == draft['script']
-
-        conflict = client.patch(path, json=dict(draft, script='旧标签页的资料'), headers=headers)
-        assert conflict.status_code == 409
-        apply = dict(draft, apply=True, expected_draft_revision=saved_draft['revision'])
-        busy = client.patch(path, json=apply, headers=headers)
-        assert busy.status_code == 200, busy.text
-        assert busy.json()['applied'] is False
-        still_running = busy.json()['project']
+        base = f'/api/v1/projects/{project_id}'
+        path = base + '/workflow/brief'
+        edit = {'expected_revision': project['revision'], 'script': '补充降雨后地下水水位的实测数据',
+                'style': '结合实测曲线'}
+        busy = client.patch(path, json=edit, headers=headers)
+        assert busy.status_code == 409, busy.text
+        assert busy.json()['detail']['code'] == 'production_workflow_brief_busy'
+        still_running = client.get(base).json()
         assert still_running['revision'] == project['revision']
         assert still_running['script'] == project['script']
-        assert still_running['workflow_brief_draft']['script'] == draft['script']
+        assert still_running['workflow_brief_confirmed'] is True
+        assert still_running.get('workflow_brief_draft') is None
 
         run['workflow_checkpoint'] = 'shots'
         with store.transaction() as db:
             db.execute('UPDATE production_runs SET document=? WHERE id=?', (json.dumps(run), run['id']))
-        ready = dict(apply, expected_draft_revision=still_running['workflow_brief_draft']['revision'])
-        accepted = client.patch(path, json=ready, headers=headers)
+        accepted = client.patch(path, json=edit, headers=headers)
         assert accepted.status_code == 200, accepted.text
-        assert accepted.json()['applied'] is True
         revised = accepted.json()['project']
         assert revised['id'] == project_id
-        assert revised['script'] == draft['script'] and revised['style'] == draft['style']
+        assert revised['script'] == edit['script'] and revised['style'] == edit['style']
         assert revised['revision'] > project['revision']
+        assert revised['workflow_brief_revision'] == 2
         assert revised['workflow_brief_confirmed'] is False
         assert revised['workflow_needs_plan'] is True
         assert revised['joint_plan'] == previous_plan
         assert revised.get('workflow_brief_draft') is None
+
+        checkpoint = client.post(f"/api/v1/production-runs/{run['id']}/workflow/confirm",
+                                 json={'checkpoint': 'shots'}, headers=headers)
+        assert checkpoint.status_code == 409, checkpoint.text
+        assert checkpoint.json()['detail']['code'] == 'production_run_inputs_changed'
         with store.transaction() as db:
             old_run = json.loads(db.execute('SELECT document FROM production_runs WHERE id=?', (run['id'],)).fetchone()[0])
         assert old_run['workflow_approved'] == ['audio']
         assert old_run['id'] == run['id']
 
+        reverted = client.patch(path, json={'expected_revision': revised['revision'],
+                                'script': project['script'], 'style': project['style']}, headers=headers)
+        assert reverted.status_code == 200, reverted.text
+        restored_text = reverted.json()['project']
+        assert restored_text['workflow_brief_revision'] == 3
+        assert plans._binding(restored_text) != previous_binding
+        assert runs.get(owner, run['id'])['current'] is False
 
-def test_brief_apply_respects_active_refinement_in_separate_database(tmp_path):
+        confirmed = client.post(base + '/workflow/confirm-brief',
+                                json={'expected_revision': restored_text['revision']}, headers=headers)
+        assert confirmed.status_code == 200, confirmed.text
+        start = client.post(base + '/production-runs',
+                            json={'expected_revision': confirmed.json()['project']['revision'],
+                                  'joint_plan_version_id': previous_plan['version_id']}, headers=headers)
+        assert start.status_code == 409, start.text
+        assert start.json()['detail']['code'] == 'production_workflow_replan_required'
+
+
+def test_brief_edit_respects_active_refinement_in_separate_database(tmp_path):
     refinements = ProductionRefinementService(tmp_path / 'refinements.db', object(), object())
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
                      motion_enabled=True, refinement_service=refinements)
@@ -188,21 +206,20 @@ def test_brief_apply_respects_active_refinement_in_separate_database(tmp_path):
     with TestClient(app, base_url='http://127.0.0.1') as client:
         headers = {'Origin': 'http://127.0.0.1',
                    'X-CSRF-Token': client.get('/api/session').json()['csrf_token']}
-        path = f'/api/projects/{project_id}/workflow/brief'
-        edit = {'expected_revision': project['revision'], 'expected_draft_revision': 0,
-                'script': '补充参考的实测数据', 'style': '', 'apply': True}
+        base = f'/api/v1/projects/{project_id}'
+        path = base + '/workflow/brief'
+        edit = {'expected_revision': project['revision'], 'script': '补充参考的实测数据', 'style': ''}
         blocked = client.patch(path, json=edit, headers=headers)
-        assert blocked.status_code == 200, blocked.text
-        assert blocked.json()['applied'] is False
-        blocked_project = blocked.json()['project']
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()['detail']['code'] == 'production_workflow_brief_busy'
+        blocked_project = client.get(base).json()
         assert blocked_project['script'] == project['script']
         assert blocked_project['workflow_brief_confirmed'] is True
+        assert blocked_project.get('workflow_brief_draft') is None
         with refinements._db() as db:
             db.execute('UPDATE production_refinements SET document=? WHERE id=?',
                        (json.dumps({'status': 'completed'}), 'refining'))
-        edit['expected_draft_revision'] = blocked_project['workflow_brief_draft']['revision']
         applied = client.patch(path, json=edit, headers=headers)
         assert applied.status_code == 200, applied.text
-        assert applied.json()['applied'] is True
         assert applied.json()['project']['script'] == edit['script']
         assert applied.json()['project']['workflow_brief_confirmed'] is False
