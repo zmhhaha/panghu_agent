@@ -214,6 +214,14 @@
   margin-left: auto;
 }
 
+#workflow-brief-editor .dialog-actions {
+  flex-wrap: wrap;
+}
+
+#workflow-brief-editor-help {
+  margin: -12px 0 18px;
+}
+
 .staged-production > :not(.workspace-heading, #production-workflow, #workflow-artifacts, #workflow-confirmation),
 .staged-production:not([data-workflow-stage="plan"][data-workflow-active="plan"]:is([data-workflow-mode="manual"], [data-workflow-mode="existing"]))
   :is(#joint-plan-form, #joint-plan-adoption),

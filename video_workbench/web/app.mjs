@@ -228,7 +228,7 @@ const refinementsPanel = createRefinementsPanel({
 });
 
 const productionWorkflow = createProductionWorkflow({
-  document, request, refresh: () => loadProject(), onError: showError,
+  document, request, refresh: () => loadProject(), onError: showError, onSuccess: success,
   context: () => {
     const project = state.project, run = productionRunsPanel.workflowRun(project);
     return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),

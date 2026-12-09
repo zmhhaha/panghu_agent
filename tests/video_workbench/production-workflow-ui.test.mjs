@@ -90,3 +90,24 @@ test('existing completed runs open review or delivery based on actual adoption',
   assert.equal(delivery.ready, false);
   assert.equal(delivery.delivered, true);
 });
+
+test('applying supplemental references requires a new confirmation and plan despite prior artifacts', () => {
+  const complete = { ...run, status: 'completed', workflow_approved: ['review'], sequence_id: 'old-sequence' };
+  const adopted = { sequence_id: 'old-sequence' };
+  const revised = { ...planned, workflow_needs_plan: true, workflow_brief_confirmed: false };
+  const brief = getProductionWorkflow(revised, complete, adopted);
+  assert.equal(brief.current, 'brief');
+  assert.equal(brief.ready, true);
+  assert.equal(brief.delivered, false);
+  const confirmed = getProductionWorkflow({ ...revised, workflow_brief_confirmed: true }, complete, adopted);
+  assert.equal(confirmed.current, 'plan');
+  assert.equal(confirmed.ready, false);
+});
+
+test('saving a supplement as a draft preserves the active production checkpoint', () => {
+  const draft = { script: '补充后的资料', style: '', revision: 1 };
+  const paused = { ...run, workflow_checkpoint: 'audio' };
+  const withDraft = getProductionWorkflow({ ...planned, workflow_brief_draft: draft }, paused, null);
+  assert.equal(withDraft.current, 'audio');
+  assert.equal(withDraft.ready, true);
+});

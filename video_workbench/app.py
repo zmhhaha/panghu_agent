@@ -104,6 +104,7 @@ MESSAGES = {
     'joint_plan_editorial_unavailable': '剧本和分镜评审服务暂未就绪。',
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
     'production_workflow_brief_unconfirmed': '请先确认本项目的制作需求，再开始联合策划。',
+    'production_workflow_brief_draft_conflict': '补充资料已在另一处保存，请重新打开后再编辑。',
     'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
     'production_workflow_checkpoint_unavailable': '当前阶段还无法确认，请刷新项目查看最新进度。',
     'production_workflow_human_required': '请在工作台中确认当前阶段。',
@@ -263,6 +264,18 @@ class ProjectFields(Fields):
 
 class WorkflowConfirmation(Fields):
     checkpoint: Literal['audio', 'assets', 'shots', 'preview', 'draft', 'review']
+
+
+class WorkflowBriefConfirmation(Fields):
+    expected_revision: int | None = Field(default=None, strict=True, ge=1)
+
+
+class WorkflowBriefEdit(WorkflowBriefConfirmation):
+    expected_revision: int = Field(strict=True, ge=1)
+    expected_draft_revision: int = Field(strict=True, ge=0)
+    script: str = Field(min_length=1, max_length=50000)
+    style: str = Field(max_length=4000)
+    apply: bool = Field(strict=True)
 
 
 class SceneFields(Fields):
@@ -1350,12 +1363,61 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def project(project_id: str, owner=Depends(identity)):
         return motion_store.project(owner, project_id)
 
+    def brief_can_apply(db, project_id):
+        try:
+            store._project_delete_busy(db, project_id, allow_paused_production=True)
+        except ServiceError as error:
+            if error.code == 'project_delete_busy':
+                return False
+            raise
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='production_refinements'").fetchone():
+            from .production_sequence_store import TERMINAL
+            for row in db.execute('SELECT document FROM production_refinements WHERE project_id=?', (project_id,)):
+                operation = json.loads(row[0])
+                if operation['status'] not in TERMINAL:
+                    return False
+        return True
+
+    @app.patch('/api/projects/{project_id}/workflow/brief')
+    def edit_workflow_brief(project_id: str, body: WorkflowBriefEdit, owner=Depends(human_mutation)):
+        with store.transaction() as db:
+            project = store._project(db, owner, project_id)
+            if project.get('production_mode') != 'motion' and not project.get('joint_plan'):
+                raise ServiceError('production_workflow_requires_motion', 409)
+            store._revision(project, body.expected_revision)
+            draft = project.get('workflow_brief_draft') or {}
+            draft_revision = project.get('workflow_brief_draft_revision', 0)
+            if body.expected_draft_revision != (draft.get('revision') or 0):
+                raise ServiceError('production_workflow_brief_draft_conflict', 409)
+            values = dict(script=body.script, style=body.style)
+            changed = any(project.get(key, '') != value for key, value in values.items())
+            applied = body.apply and (not changed or brief_can_apply(db, project_id))
+            if applied:
+                project.pop('workflow_brief_draft', None)
+                if changed:
+                    project.update(values, workflow_mode='manual', workflow_brief_confirmed=False,
+                        workflow_brief_revision=project.get('workflow_brief_revision', 1) + 1,
+                        workflow_needs_plan=bool(project.get('joint_plan')))
+                    project.pop('workflow_automation', None)
+                    store._save(db, project)
+            else:
+                draft_revision += 1
+                project['workflow_brief_draft_revision'] = draft_revision
+                project['workflow_brief_draft'] = dict(values, revision=draft_revision)
+            if not (applied and changed):
+                db.execute('UPDATE projects SET document=? WHERE id=? AND owner=?',
+                           (json.dumps(project), project_id, owner))
+        return dict(project=motion_store.project(owner, project_id), applied=applied)
+
     @app.post('/api/projects/{project_id}/workflow/confirm-brief')
-    def confirm_workflow_brief(project_id: str, owner=Depends(human_mutation)):
+    def confirm_workflow_brief(project_id: str, body: WorkflowBriefConfirmation | None = None,
+                               owner=Depends(human_mutation)):
         with store.transaction() as db:
             project = store._project(db, owner, project_id)
             if project.get('workflow_mode') != 'manual':
                 raise ServiceError('production_workflow_manual_required', 409)
+            if body is not None and body.expected_revision is not None:
+                store._revision(project, body.expected_revision)
             if not project.get('workflow_brief_confirmed'):
                 project['workflow_brief_confirmed'] = True
                 store._save(db, project)

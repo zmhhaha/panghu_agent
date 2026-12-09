@@ -35,8 +35,8 @@ class ProjectLifecycleMixin:
             deleted_at=lifecycle['deleted_at'] if lifecycle else None)
 
     @staticmethod
-    def _project_delete_busy(db, project_id):
-        """Called under the same IMMEDIATE transaction as the tombstone write.
+    def _project_delete_busy(db, project_id, *, allow_paused_production=False):
+        """Check work under the same IMMEDIATE transaction as a project update.
 
         Admissions also read _project under an IMMEDIATE transaction. A new
         admission therefore either wins first and blocks trash, or observes
@@ -67,7 +67,13 @@ class ProjectLifecycleMixin:
                     busy = busy or (work.get('status') != 'completed' and work.get('submit_attempted')
                                     and work.get('upstream_stop_confirmed') is False)
                 if table == 'production_runs':
-                    busy = busy or any(intent.get('active') for intent in work.get('intents', {}).values())
+                    active_child = any(intent.get('active') for intent in work.get('intents', {}).values())
+                    if (allow_paused_production and work.get('workflow_mode') == 'manual'
+                            and work.get('status') == 'running' and work.get('workflow_checkpoint')
+                            and not (active_child or error or work.get('draining') or work.get('blocked_reason')
+                                     or work.get('cancel_requested'))):
+                        continue
+                    busy = busy or active_child
                 if table == 'video_batches':
                     busy = busy or any(item.get('_uncertain') for item in work.get('items', []))
                 if busy:

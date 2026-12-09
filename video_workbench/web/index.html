@@ -49,6 +49,7 @@
             <span id="workflow-mode"></span>
             <p id="workflow-status" class="field-note" role="status" aria-live="polite" hidden></p>
             <button id="workflow-back" type="button" class="text-button" hidden>返回当前阶段</button>
+            <button id="workflow-edit-brief" type="button" class="button secondary">编辑需求</button>
             <button id="workflow-tools" type="button" class="text-button" hidden>逐镜工具</button>
           </div>
         </div>
@@ -310,6 +311,25 @@
         <label><input type="radio" name="workflow_mode" id="workflow-automatic" value="automatic"><span><strong>全程自动</strong><small>自动策划、制作和审阅，完成后可获取成片。</small></span></label>
       </fieldset>
       <p class="message error-message" id="create-error" role="alert" hidden></p><div class="dialog-actions"><button class="button secondary" id="cancel-create-project" type="button">取消</button><button class="button primary" id="submit-create-project" type="submit" data-testid="submit-create-project">创建项目 <span aria-hidden="true">→</span></button></div></form></dialog>
+  <dialog id="workflow-brief-editor" aria-labelledby="workflow-brief-editor-heading">
+    <form id="workflow-brief-form">
+      <div class="dialog-heading"><h2 id="workflow-brief-editor-heading">编辑需求与参考资料</h2></div>
+      <label>主题与参考资料
+        <textarea id="workflow-brief-script" name="script" rows="8" required maxlength="50000" aria-describedby="workflow-brief-editor-help"></textarea>
+      </label>
+      <p id="workflow-brief-editor-help" class="field-note">可以改写需求，也可以把参考正文或关键事实粘贴到末尾。</p>
+      <label>视觉与讲解方向 <span class="optional">选填</span>
+        <textarea id="workflow-brief-style" name="style" rows="4" maxlength="4000"></textarea>
+      </label>
+      <p id="workflow-brief-editor-effect" class="field-note"></p>
+      <p id="workflow-brief-editor-error" class="message error-message" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button secondary" id="workflow-brief-editor-close">取消</button>
+        <button type="submit" class="button secondary" id="workflow-brief-save-draft">保存草稿</button>
+        <button type="submit" class="button primary" id="workflow-brief-apply">应用资料</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="project-player-dialog" class="project-player-dialog" aria-labelledby="project-player-heading"><div class="dialog-heading"><div><span class="eyebrow">项目预览</span><h2 id="project-player-heading">音画与字幕</h2></div><button class="icon-button" id="close-project-player" type="button" aria-label="关闭项目预览">×</button></div><div class="project-player-stage"><iframe id="project-player-frame" title="项目画面预览" sandbox="" referrerpolicy="no-referrer"></iframe><p id="project-player-caption" hidden></p></div><audio id="project-player-audio" preload="auto" hidden></audio><p class="field-note" id="project-player-scene"></p><div class="project-player-controls"><button class="button primary" id="project-player-toggle" type="button">播放</button><label class="sr-only" for="project-player-seek">播放进度</label><input id="project-player-seek" type="range" min="0" max="1" step="0.05" value="0"><span id="project-player-clock">0:00 / 0:00</span></div><p class="field-note" id="project-player-note">预览使用打开时的采用版本。调整项目后，重新打开预览查看最新内容。</p></dialog>
 <dialog id="motion-render-dialog" class="motion-render-player" aria-labelledby="motion-render-heading"><div class="dialog-heading"><h2 id="motion-render-heading">视频草稿</h2><button class="icon-button" id="close-motion-render" type="button" aria-label="关闭视频播放">×</button></div><video id="motion-render-video" class="motion-draft-video" controls preload="metadata"></video><p class="field-note" id="motion-render-note"></p></dialog>
   <dialog id="delete-project-dialog" aria-labelledby="delete-project-heading"><div class="dialog-heading"><h2 id="delete-project-heading">删除这个项目？</h2><button id="close-delete-project" class="icon-button" type="button" aria-label="关闭删除项目">×</button></div><p class="project-delete-name" id="delete-project-name"></p><p>项目将移到回收站，从项目列表隐藏。画面、录音和制作记录会保留，可随时恢复。</p><div class="dialog-actions"><button id="cancel-delete-project" class="button secondary" type="button">取消</button><button id="confirm-delete-project" class="button project-delete-button" type="button">移到回收站</button></div></dialog>

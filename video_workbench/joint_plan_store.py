@@ -978,6 +978,7 @@ class JointPlanStore:
                 project['joint_plan'] = dict(version_id=version['id'],
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
+                project.pop('workflow_needs_plan', None)
                 if 'rendering_intent' in result:
                     project['joint_plan']['rendering_intent'] = deepcopy(result['rendering_intent'])
                 if 'library_binding' in version:
