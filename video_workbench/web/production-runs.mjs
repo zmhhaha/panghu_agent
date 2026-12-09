@@ -225,12 +225,13 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   function notify() { render(); onChange(); }
   const currentRun = project => project?.id && loaded.get(project.id) === project.revision && !errors.has(project.id)
     && !unresolvedStarts.has(project?.id) ? currentProductionRun(project, rowsFor(project.id)) : null;
-  const workflowRun = project => ordered(rowsFor(project?.id).filter(run => run.current === true
-    && run.joint_plan_version_id === project?.joint_plan?.version_id)).at(-1) ?? null;
+  const workflowRun = project => !project?.workflow_mode ? selectedRun(project?.id)
+    : ordered(rowsFor(project.id).filter(run => run.current === true
+      && run.joint_plan_version_id === project.joint_plan?.version_id)).at(-1) ?? null;
 
   function render() {
     const value = context(), project = value.project, id = project?.id;
-    const staged = ['manual', 'automatic'].includes(project?.workflow_mode);
+    const staged = Boolean(value.workflowView && value.workflowView !== 'tools');
     const rows = ordered(rowsFor(id)), run = staged ? workflowRun(project) : selectedRun(id), waiting = unresolvedStarts.has(id);
     const formalSelection = productionSelection.render();
     const formal = staged && value.workflowView !== 'delivery' ? null : formalSelection;
@@ -260,7 +261,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering;
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
-      : staged ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
+      : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
@@ -486,7 +487,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function cancel() {
     const value = context(), id = value.project?.id;
-    const run = value.project?.workflow_mode ? workflowRun(value.project) : selectedRun(id);
+    const run = value.workflowView && value.workflowView !== 'tools'
+      ? workflowRun(value.project) : selectedRun(id);
     if (!run || !['queued', 'running'].includes(run.status) || cancelPending.has(run.id)) return;
     cancelPending.add(run.id); notify();
     try {

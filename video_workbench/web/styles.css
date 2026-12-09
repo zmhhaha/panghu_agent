@@ -215,24 +215,25 @@
 }
 
 .staged-production > :not(.workspace-heading, #production-workflow, #workflow-artifacts, #workflow-confirmation),
-.staged-production:not([data-workflow-stage="plan"][data-workflow-active="plan"][data-workflow-mode="manual"])
+.staged-production:not([data-workflow-stage="plan"][data-workflow-active="plan"]:is([data-workflow-mode="manual"], [data-workflow-mode="existing"]))
   :is(#joint-plan-form, #joint-plan-adoption),
-.staged-production :is(#production-git-previews, #production-run-history),
+.staged-production #production-git-previews,
+.staged-production:not([data-workflow-mode="existing"]) #production-run-history,
 .staged-production:not([data-workflow-stage="preview"], [data-workflow-stage="shots"]) :is(#production-run-previews, #workflow-shot-previews),
 .staged-production[data-workflow-historical="true"] :is(#start-production-run, #cancel-production-run),
 .staged-production:not([data-workflow-stage="review"]) #formal-refinements-panel,
 .staged-production:not([data-workflow-stage="delivery"]) :is(#production-formal-versions, #production-selection-confirmation, #register-production-git-preview, #production-selection-compare, #production-selection-seek-note),
 .staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="review"], [data-workflow-stage="delivery"]) #production-run-player,
 .staged-production:not([data-workflow-stage="draft"], [data-workflow-stage="delivery"]) #download-production-run,
-.staged-production:not([data-workflow-mode="manual"][data-workflow-run="new"], [data-workflow-mode="manual"][data-workflow-run="failed"], [data-workflow-mode="manual"][data-workflow-run="cancelled"], [data-workflow-mode="manual"][data-workflow-run="stale"]) #start-production-run,
+.staged-production:not(:is([data-workflow-mode="manual"], [data-workflow-mode="existing"]):is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"], [data-workflow-run="stale"])) #start-production-run,
 .staged-production:not([data-workflow-stage="audio"][data-workflow-run="new"], [data-workflow-stage="shots"][data-workflow-run="new"], [data-workflow-stage="draft"][data-workflow-run="new"]) #production-run-audio-choice,
-.staged-production:not([data-workflow-stage="review"][data-workflow-active="review"][data-workflow-mode="manual"]) #formal-refinements-panel form {
+.staged-production:not([data-workflow-stage="review"][data-workflow-active="review"]:is([data-workflow-mode="manual"], [data-workflow-mode="existing"])) #formal-refinements-panel form {
   display: none;
 }
 
 .staged-production[data-workflow-stage="brief"] > #workflow-brief:not([hidden]),
 .staged-production[data-workflow-stage="plan"] > #joint-plan-panel:not([hidden]),
-.staged-production[data-workflow-stage="audio"][data-workflow-mode="manual"]:is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"]) > .project-speech-panel,
+.staged-production[data-workflow-stage="audio"]:is([data-workflow-mode="manual"], [data-workflow-mode="existing"]):is([data-workflow-run="new"], [data-workflow-run="failed"], [data-workflow-run="cancelled"]) > .project-speech-panel,
 .staged-production:not([data-workflow-stage="brief"], [data-workflow-stage="plan"]) > #production-runs-panel:not([hidden]) {
   display: block;
 }

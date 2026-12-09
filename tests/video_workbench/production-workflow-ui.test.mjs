@@ -55,3 +55,38 @@ test('automatic tasks follow scheduler status without human confirmation', () =>
   const done = { ...automatic, workflow_automation: { state: 'completed', phase: 'delivery' } };
   assert.equal(getProductionWorkflow(done, completed, { run_id: run.id }).delivered, true);
 });
+
+const historical = { id: 'old-project', production_mode: 'motion' };
+const historicalPlan = { ...historical, joint_plan: { version_id: 'old-plan' } };
+
+test('an existing motion project without an adopted plan opens planning', () => {
+  const workflow = getProductionWorkflow(historical, null, null);
+  assert.equal(workflow.current, 'plan');
+  assert.equal(workflow.ready, false);
+  assert.equal(getProductionWorkflow({ id: 'still-project', production_mode: 'static' }, null, null), null);
+});
+
+test('existing runs use the recorded phase and omit audio for silent output', () => {
+  const run = { id: 'old-run', status: 'running', phase: 'resources' };
+  const workflow = getProductionWorkflow(historicalPlan, run, null);
+  assert.equal(workflow.current, 'assets');
+  assert.equal(workflow.ready, false);
+
+  const silent = getProductionWorkflow(historicalPlan, { ...run, audio_mode: 'silent', phase: 'module' }, null);
+  assert.equal(silent.current, 'shots');
+  assert.equal(silent.route.includes('audio'), false);
+  assert.equal(silent.ready, false);
+});
+
+test('existing completed runs open review or delivery based on actual adoption', () => {
+  const run = { id: 'old-run', status: 'completed', phase: 'completed', sequence_id: 'old-series' };
+  const review = getProductionWorkflow(historicalPlan, run, null);
+  assert.equal(review.current, 'review');
+  assert.equal(review.ready, false);
+  assert.equal(review.delivered, false);
+
+  const delivery = getProductionWorkflow(historicalPlan, run, { sequence_id: 'old-series' });
+  assert.equal(delivery.current, 'delivery');
+  assert.equal(delivery.ready, false);
+  assert.equal(delivery.delivered, true);
+});
