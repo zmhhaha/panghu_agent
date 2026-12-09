@@ -32,7 +32,7 @@ def prepare(profile, profile_revision='1'):
         resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=profile_revision)
 
 
-def role_source(tmp_path, profile, **unused):
+def role_source(tmp_path, profile, *, profile_revision='1', **unused):
     module = role(profile)
     if profile == 'video.animation-film-module.v2':
         context = module_document('three')
@@ -62,9 +62,9 @@ def role_source(tmp_path, profile, **unused):
         target.write_bytes(item.content())
     captures.save(workspace / 'output.json', raw)
     attempt = str(uuid4())
-    envelope = SimpleNamespace(profile=profile, profile_revision='1', attempt_id=attempt,
+    envelope = SimpleNamespace(profile=profile, profile_revision=profile_revision, attempt_id=attempt,
         task=dict(input_sha256=digest(context)), inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
-    handler = implementation(profile)
+    handler = implementation(profile, profile_revision)
     proof = StopEvidence(attempt, True, ('synthetic-writer',))
     if profile == 'video.resource-plan.v2':
         artifacts = handler.collect_output(workspace, envelope, proof)
@@ -78,7 +78,8 @@ def capture(tmp_path, monkeypatch, profile, profile_revision='1'):
     monkeypatch.setattr(captures, 'profile_module', role)
     monkeypatch.setattr(captures, 'COMPILER_PROFILES', ())
     monkeypatch.setattr(captures, 'prepare', lambda profile: prepare(profile, profile_revision))
-    monkeypatch.setattr(captures, 'role_source', role_source)
+    monkeypatch.setattr(captures, 'role_source', lambda *args, **kwargs:
+        role_source(*args, profile_revision=profile_revision, **kwargs))
     monkeypatch.setattr(worker_entry, '_read_operator_json', lambda path, **kwargs: captures.read(path))
     return captures.capture(tmp_path, profile)
 
