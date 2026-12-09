@@ -5,6 +5,7 @@ import json
 from fastapi.testclient import TestClient
 
 from video_workbench.app import create_app
+from video_workbench.production_refinement_service import ProductionRefinementService
 
 
 def test_new_motion_project_confirms_brief_before_joint_plan(tmp_path, monkeypatch):
@@ -167,3 +168,41 @@ def test_brief_supplement_waits_for_running_work_and_applies_at_quiescent_checkp
             old_run = json.loads(db.execute('SELECT document FROM production_runs WHERE id=?', (run['id'],)).fetchone()[0])
         assert old_run['workflow_approved'] == ['audio']
         assert old_run['id'] == run['id']
+
+
+def test_brief_apply_respects_active_refinement_in_separate_database(tmp_path):
+    refinements = ProductionRefinementService(tmp_path / 'refinements.db', object(), object())
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+                     motion_enabled=True, refinement_service=refinements)
+    owner = 'local-developer'
+    project = app.state.store.create_project(owner, {
+        'title': '影片', 'script': '原始参考', 'production_mode': 'motion',
+        'workflow_mode': 'manual', 'workflow_brief_confirmed': True,
+    })
+    project_id = project['id']
+    with refinements._db() as db:
+        db.execute('INSERT INTO production_refinements VALUES (?, ?, ?, ?, ?, ?, ?)', (
+            'refining', owner, project_id, 'refining', 'a' * 64, 1,
+            json.dumps({'status': 'running'}),
+        ))
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        headers = {'Origin': 'http://127.0.0.1',
+                   'X-CSRF-Token': client.get('/api/session').json()['csrf_token']}
+        path = f'/api/projects/{project_id}/workflow/brief'
+        edit = {'expected_revision': project['revision'], 'expected_draft_revision': 0,
+                'script': '补充参考的实测数据', 'style': '', 'apply': True}
+        blocked = client.patch(path, json=edit, headers=headers)
+        assert blocked.status_code == 200, blocked.text
+        assert blocked.json()['applied'] is False
+        blocked_project = blocked.json()['project']
+        assert blocked_project['script'] == project['script']
+        assert blocked_project['workflow_brief_confirmed'] is True
+        with refinements._db() as db:
+            db.execute('UPDATE production_refinements SET document=? WHERE id=?',
+                       (json.dumps({'status': 'completed'}), 'refining'))
+        edit['expected_draft_revision'] = blocked_project['workflow_brief_draft']['revision']
+        applied = client.patch(path, json=edit, headers=headers)
+        assert applied.status_code == 200, applied.text
+        assert applied.json()['applied'] is True
+        assert applied.json()['project']['script'] == edit['script']
+        assert applied.json()['project']['workflow_brief_confirmed'] is False

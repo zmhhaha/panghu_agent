@@ -1363,20 +1363,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def project(project_id: str, owner=Depends(identity)):
         return motion_store.project(owner, project_id)
 
-    def brief_can_apply(db, project_id):
+    def brief_can_apply(db, owner, project_id):
         try:
             store._project_delete_busy(db, project_id, allow_paused_production=True)
         except ServiceError as error:
             if error.code == 'project_delete_busy':
                 return False
             raise
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='production_refinements'").fetchone():
-            from .production_sequence_store import TERMINAL
-            for row in db.execute('SELECT document FROM production_refinements WHERE project_id=?', (project_id,)):
-                operation = json.loads(row[0])
-                if operation['status'] not in TERMINAL:
-                    return False
-        return True
+        return refinement_service is None or not refinement_service.has_active(owner, project_id)
 
     @app.patch('/api/projects/{project_id}/workflow/brief')
     def edit_workflow_brief(project_id: str, body: WorkflowBriefEdit, owner=Depends(human_mutation)):
@@ -1391,7 +1385,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_brief_draft_conflict', 409)
             values = dict(script=body.script, style=body.style)
             changed = any(project.get(key, '') != value for key, value in values.items())
-            applied = body.apply and (not changed or brief_can_apply(db, project_id))
+            applied = body.apply and (not changed or brief_can_apply(db, owner, project_id))
             if applied:
                 project.pop('workflow_brief_draft', None)
                 if changed:

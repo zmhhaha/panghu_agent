@@ -120,6 +120,13 @@ class ProductionRefinementService:
                 (owner, project_id)).fetchall()
         return [self.public(json.loads(row[0])) for row in rows]
 
+    def has_active(self, owner, project_id):
+        """Read the refinement journal for an already-authorized project mutation."""
+        with self._db() as db:
+            return db.execute('''SELECT 1 FROM production_refinements
+                WHERE owner=? AND project_id=? AND json_extract(document, '$.status')
+                NOT IN ('completed', 'failed', 'cancelled') LIMIT 1''', (owner, project_id)).fetchone() is not None
+
     def review_frame(self, owner, operation_id, frame_id):
         value = self._read(operation_id, owner)
         self.driver.authorize(owner, value['project_id'])
