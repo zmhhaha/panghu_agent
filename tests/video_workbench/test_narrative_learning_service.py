@@ -18,6 +18,7 @@ URLS = [f'https://www.bilibili.com/video/BV1abc12345{suffix}/?p=1' for suffix in
 class Engine:
     def __init__(self):
         self.analyzed = []
+        self.whole_scripts = []
         self.selections = []
         self.comparisons = []
 
@@ -35,6 +36,12 @@ class Engine:
                     if domain == 'storyboard' else [],
                     candidates=[dict(title='先预测再揭晓', technique='让观众先作判断', applicability='科普开场',
                                      evidence=[dict(start_seconds=2, end_seconds=6, label='先出现问题', evidence_id='speech-1')])])
+
+    def analyze_whole_script(self, study, transcript, *, deadline_at, stopping):
+        self.whole_scripts.append((study['topic'], transcript['revision'], transcript['segments'][0]['text']))
+        assert not stopping()
+        return dict(schema_version='video.whole-script-study.v1', throughline='从预测到解释',
+                    chapters=[], setup_payoffs=[], reuse=[])
 
     def select_target(self, owner, domain, source, candidate, targets, *, deadline_at, progress):
         self.selections.append([row['study']['topic'] for row in targets])
@@ -62,6 +69,120 @@ def learn(service, domain, index, *, owner='alice'):
     row = service.submit_source(owner, domain, f'learn-{index}', URLS[index])
     assert service.advance()
     return service.get_source(owner, domain, row['id'])
+
+
+def test_whole_script_queue_uses_current_transcript_and_reuses_completed_analysis(service):
+    source = learn(service, 'script', 0)
+    source_id = source['id']
+    assert source['whole_script'] is None
+    service.correct_transcript('alice', 'script', 'revise', source_id, 1, 'speech-1', '校正后的证据')
+
+    first = service.submit_whole_script('alice', 'script', 'whole-start', source_id)
+    assert first['status'] == 'queued' and first['transcript_revision'] == 2
+    assert first['result'] is None and service.engine.whole_scripts == []
+    assert service.submit_whole_script('alice', 'script', 'whole-repeat', source_id) == first
+    assert service.submit_whole_script('alice', 'script', 'whole-start', source_id) == first
+    assert service.get_source('alice', 'script', source_id)['whole_script'] == first
+    with pytest.raises(ServiceError, match='narrative_learning_record_not_found'):
+        service.submit_whole_script('bob', 'script', 'whole-other-owner', source_id)
+
+    assert service.advance()
+    assert service.engine.whole_scripts == [('山脉', 2, '校正后的证据')]
+    completed = service.get_source('alice', 'script', source_id)['whole_script']
+    assert completed['status'] == 'completed' and completed['result']['throughline'] == '从预测到解释'
+    reopened = NarrativeLearningService(service.path)
+    assert reopened.submit_whole_script('alice', 'script', 'whole-reopened', source_id) == completed
+    assert reopened.get_source('alice', 'script', source_id)['whole_script'] == completed
+    assert not service.advance()
+
+
+def test_failed_whole_script_attempt_can_be_retried_without_relearning_source(service, monkeypatch):
+    source = learn(service, 'script', 0)
+    source_id = source['id']
+    analyze = service.engine.analyze_whole_script
+
+    def unavailable(*args, **kwargs):
+        raise ServiceError('narrative_model_call_failed', 502)
+
+    monkeypatch.setattr(service.engine, 'analyze_whole_script', unavailable)
+    first = service.submit_whole_script('alice', 'script', 'whole-failed', source_id)
+    assert service.advance()
+    failed = service.get_source('alice', 'script', source_id)
+    assert failed['state'] == 'completed' and failed['candidates'] == source['candidates']
+    assert failed['whole_script']['status'] == 'failed'
+    assert failed['whole_script']['error'] == 'narrative_model_call_failed'
+    assert service.submit_whole_script('alice', 'script', 'whole-failed', source_id) == failed['whole_script']
+
+    retry = service.submit_whole_script('alice', 'script', 'whole-retry', source_id)
+    assert retry['id'] != first['id'] and retry['transcript_revision'] == first['transcript_revision']
+    monkeypatch.setattr(service.engine, 'analyze_whole_script', analyze)
+    assert service.advance()
+    assert service.get_source('alice', 'script', source_id)['whole_script']['status'] == 'completed'
+    assert len(service.engine.analyzed) == 1
+
+
+def test_whole_script_correction_fences_running_attempt_and_hides_historical_analysis(service, monkeypatch):
+    source_id = learn(service, 'script', 0)['id']
+    analyze = service.engine.analyze_whole_script
+    started = Event()
+    release = Event()
+
+    def paused(study, transcript, *, deadline_at, stopping):
+        result = analyze(study, transcript, deadline_at=deadline_at, stopping=stopping)
+        started.set()
+        assert release.wait(5)
+        assert stopping()
+        return result
+
+    first = service.submit_whole_script('alice', 'script', 'whole-active', source_id)
+    monkeypatch.setattr(service.engine, 'analyze_whole_script', paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(service.advance)
+        assert started.wait(5)
+        try:
+            running = service.get_source('alice', 'script', source_id)['whole_script']
+            assert running['status'] == 'running' and running['deadline_at'] is not None
+            corrected = service.correct_transcript('alice', 'script', 'correct-active', source_id, 1,
+                                                   'speech-1', '更正后的材料')
+            assert corrected['whole_script'] is None
+            with pytest.raises(ServiceError, match='narrative_whole_script_transcript_changed'):
+                service.submit_whole_script('alice', 'script', 'whole-active', source_id)
+        finally:
+            release.set()
+        assert worker.result(5)
+
+    with service._db() as db:
+        stale = db.execute('SELECT state,error,result FROM narrative_whole_scripts WHERE id=?',
+                           (first['id'],)).fetchone()
+        assert tuple(stale) == ('failed', 'narrative_whole_script_transcript_changed', None)
+    assert service.get_source('alice', 'script', source_id)['whole_script'] is None
+    monkeypatch.setattr(service.engine, 'analyze_whole_script', analyze)
+    second = service.submit_whole_script('alice', 'script', 'whole-current', source_id)
+    assert second['id'] != first['id'] and second['transcript_revision'] == 2
+    assert service.advance()
+    assert service.engine.whole_scripts == [('山脉', 1, '山脉'), ('山脉', 2, '更正后的材料')]
+    assert service.get_source('alice', 'script', source_id)['whole_script']['status'] == 'completed'
+
+    service.correct_transcript('alice', 'script', 'correct-completed', source_id, 2, 'speech-1', '另一版材料')
+    replay = service.correct_transcript('alice', 'script', 'correct-active', source_id, 1, 'speech-1', '更正后的材料')
+    assert replay['transcript']['revision'] == 2 and replay['whole_script'] is None
+    assert service.get_source('alice', 'script', source_id)['whole_script'] is None
+
+
+def test_whole_script_requires_a_completed_source_with_transcript(service, monkeypatch):
+    analyze = service.engine.analyze
+
+    def without_transcript(*args, **kwargs):
+        return dict(analyze(*args, **kwargs), transcript=[])
+
+    monkeypatch.setattr(service.engine, 'analyze', without_transcript)
+    source = service.submit_source('alice', 'script', 'empty-transcript', URLS[0])
+    with pytest.raises(ServiceError, match='narrative_learning_source_not_completed'):
+        service.submit_whole_script('alice', 'script', 'whole-pending', source['id'])
+    assert service.advance()
+    with pytest.raises(ServiceError, match='narrative_whole_script_requires_transcript'):
+        service.submit_whole_script('alice', 'script', 'whole-empty', source['id'])
+    assert not service.advance()
 
 
 @pytest.mark.parametrize('domain', ['script', 'storyboard'])

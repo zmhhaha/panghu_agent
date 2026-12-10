@@ -239,6 +239,20 @@ class NarrativeLearningService:
                     source_id TEXT NOT NULL REFERENCES narrative_sources(id), revision INTEGER NOT NULL,
                     document TEXT NOT NULL, PRIMARY KEY(source_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS narrative_whole_scripts (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES narrative_sources(id),
+                    transcript_revision INTEGER NOT NULL, transcript_sha256 TEXT NOT NULL,
+                    state TEXT NOT NULL, stage TEXT NOT NULL, error TEXT,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL, deadline_at REAL, result TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS narrative_live_whole_script
+                    ON narrative_whole_scripts(source_id, transcript_revision)
+                    WHERE state IN ('queued', 'running', 'completed');
+                CREATE INDEX IF NOT EXISTS narrative_whole_script_history
+                    ON narrative_whole_scripts(source_id, transcript_revision);
+                CREATE INDEX IF NOT EXISTS narrative_whole_script_queue
+                    ON narrative_whole_scripts(state, created_at);
                 CREATE TABLE IF NOT EXISTS narrative_skill_reviews (
                     sequence INTEGER PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES narrative_skills(id),
                     document TEXT NOT NULL
@@ -407,6 +421,7 @@ class NarrativeLearningService:
     def get_source(self, owner, domain, source_id):
         self._scope(owner, domain)
         with self._db() as db:
+            db.execute('BEGIN')
             row = self._public_source_row(db, owner, domain, source_id)
             return self._source_detail(db, row)
 
@@ -421,6 +436,18 @@ class NarrativeLearningService:
         if transcript is None and row['study'] and row['domain'] == 'script':
             transcript = self._transcript(db, row, allow_visual=True)
         source = self._source_public(row, details=True, transcript=transcript)
+        if row['domain'] == 'script':
+            source['whole_script'] = None
+            if transcript and transcript['segments']:
+                analysis = db.execute("""
+                    SELECT * FROM narrative_whole_scripts
+                    WHERE source_id=? AND transcript_revision=?
+                    AND transcript_revision=coalesce(
+                        (SELECT max(revision) FROM narrative_transcripts WHERE source_id=?), 1)
+                    ORDER BY rowid DESC LIMIT 1
+                """, (row['id'], transcript['revision'], row['id'])).fetchone()
+                if analysis and analysis['transcript_sha256'] == digest(transcript['segments']):
+                    source['whole_script'] = self._whole_script_public(analysis)
         if source.get('candidates'):
             skills = {skill['candidate_id']: skill['id'] for skill in self._source_skills(db, row)}
             for candidate in source['candidates']:
@@ -458,6 +485,48 @@ class NarrativeLearningService:
         _require(domain == 'script', 'narrative_learning_library_not_found', 404)
         with self._db() as db:
             return self._transcript(db, self._row(db, 'sources', owner, domain, source_id), revision)
+
+    @staticmethod
+    def _whole_script_public(row):
+        return {**{key: row[key] for key in ('id', 'transcript_revision', 'created_at', 'updated_at',
+                                            'deadline_at', 'error')},
+                'status': row['state'], 'result': json.loads(row['result']) if row['result'] else None}
+
+    def submit_whole_script(self, owner, domain, request_id, source_id):
+        self._scope(owner, domain)
+        _require(domain == 'script', 'narrative_learning_library_not_found', 404)
+        payload = {'source_id': source_id}
+        with self._db(write=True) as db:
+            entity = self._request(db, owner, domain, 'whole-script', request_id, payload)
+            source = self._row(db, 'sources', owner, domain, source_id)
+            transcript = self._transcript(db, source, allow_visual=True)
+            _require(transcript and transcript['segments'], 'narrative_whole_script_requires_transcript', 409)
+            revision = transcript['revision']
+            checksum = digest(transcript['segments'])
+            if entity is None:
+                existing = db.execute("""
+                    SELECT id FROM narrative_whole_scripts WHERE source_id=? AND transcript_revision=?
+                    AND state IN ('queued', 'running', 'completed')
+                """, (source_id, revision)).fetchone()
+                if existing is None:
+                    _require(callable(getattr(self.engine, 'analyze_whole_script', None)),
+                             'narrative_whole_script_unavailable', 503)
+                    entity, now = uuid4().hex, self.clock()
+                    db.execute("""
+                        INSERT INTO narrative_whole_scripts(
+                            id,owner,domain,source_id,transcript_revision,transcript_sha256,
+                            state,stage,created_at,updated_at
+                        ) VALUES (?,?,?,?,?,?,'queued','queued',?,?)
+                    """, (entity, owner, domain, source_id, revision, checksum, now, now))
+                else:
+                    entity = existing['id']
+                self._bind(db, owner, domain, 'whole-script', request_id, payload, entity)
+            row = self._row(db, 'whole_scripts', owner, domain, entity)
+            _require(row['transcript_revision'] == revision and row['transcript_sha256'] == checksum,
+                     'narrative_whole_script_transcript_changed', 409)
+            result = self._whole_script_public(row)
+        self.wake.set()
+        return result
 
     @staticmethod
     def _cites_segment(candidate, segment, segment_ids):
@@ -558,6 +627,12 @@ class NarrativeLearningService:
                                                                else segment for segment in transcript['segments']],
                                   affected_skill_ids=affected, impact=impact, segment_id=segment_id, changed_at=now)
                 db.execute('INSERT INTO narrative_transcripts VALUES (?,?,?)', (source_id, revision, _pack(transcript)))
+                db.execute("""
+                    UPDATE narrative_whole_scripts
+                    SET state='failed',stage='failed',error='narrative_whole_script_transcript_changed',
+                        updated_at=?,deadline_at=NULL
+                    WHERE source_id=? AND transcript_revision<? AND state IN ('queued','running')
+                """, (now, source_id, revision))
                 db.execute('UPDATE narrative_sources SET updated_at=? WHERE id=?', (now, source_id))
                 self._bind(db, owner, domain, operation, request_id, payload, str(revision))
                 source = self._row(db, 'sources', owner, domain, source_id)
@@ -1237,7 +1312,7 @@ class NarrativeLearningService:
         now = self.clock()
         deadline = now + TASK_SECONDS
         with self._db(write=True) as db:
-            for table in ('sources', 'validations'):
+            for table in ('sources', 'validations', 'whole_scripts'):
                 db.execute(f"UPDATE narrative_{table} SET state='failed',stage='failed',error='narrative_learning_timed_out',"
                            "updated_at=? WHERE state='running' AND deadline_at<=?", (now, now))
             source = db.execute("SELECT * FROM narrative_sources WHERE state='queued' ORDER BY created_at LIMIT 1").fetchone()
@@ -1247,12 +1322,15 @@ class NarrativeLearningService:
                     AND (v.requested_target_id IS NULL OR s.id=v.requested_target_id)
                     AND s.completed_sequence > v.checked_sequence)
                 ORDER BY v.created_at LIMIT 1''').fetchone()
-            if source and (not validation or source['created_at'] <= validation['created_at']):
-                table, row, stage = 'sources', source, 'learning'
-            elif validation:
-                table, row, stage = 'validations', validation, 'matching'
-            else:
+            analysis = db.execute("SELECT * FROM narrative_whole_scripts WHERE state='queued' "
+                                  "ORDER BY created_at,rowid LIMIT 1").fetchone()
+            pending = ((table, row, stage) for table, row, stage in (
+                ('sources', source, 'learning'), ('validations', validation, 'matching'),
+                ('whole_scripts', analysis, 'analyzing')) if row is not None)
+            selected = min(pending, key=lambda item: item[1]['created_at'], default=None)
+            if selected is None:
                 return None
+            table, row, stage = selected
             db.execute(f"UPDATE narrative_{table} SET state='running',stage=?,updated_at=?,deadline_at=? WHERE id=?",
                        (stage, now, deadline, row['id']))
             return table, dict(row, deadline_at=deadline)
@@ -1287,6 +1365,35 @@ class NarrativeLearningService:
                 if self.publication_mode == 'automatic':
                     source = self._row(db, 'sources', row['owner'], row['domain'], row['id'])
                     self._publish_study(db, source, self._effective_study(db, source))
+
+    def _analyze_whole_script(self, row):
+        with self._db() as db:
+            db.execute('BEGIN')
+            source = self._row(db, 'sources', row['owner'], row['domain'], row['source_id'])
+            transcript = self._transcript(db, source)
+            _require(transcript['revision'] == row['transcript_revision']
+                     and digest(transcript['segments']) == row['transcript_sha256'],
+                     'narrative_whole_script_transcript_changed', 409)
+        analyze = getattr(self.engine, 'analyze_whole_script', None)
+        _require(callable(analyze), 'narrative_whole_script_unavailable', 503)
+
+        def stopping():
+            if self.stopping.is_set():
+                return True
+            with self._db() as db:
+                active = db.execute("""
+                    SELECT 1 FROM narrative_whole_scripts
+                    WHERE id=? AND state='running' AND deadline_at=?
+                """, (row['id'], row['deadline_at'])).fetchone()
+            return active is None
+
+        result = analyze(json.loads(source['study']), transcript,
+                         deadline_at=row['deadline_at'], stopping=stopping)
+        _require(isinstance(result, dict), 'narrative_whole_script_result_invalid')
+        packed = _pack(result)
+        with self._db(write=True) as db:
+            if self._finish(db, 'whole_scripts', row, state='completed', stage='completed'):
+                db.execute('UPDATE narrative_whole_scripts SET result=? WHERE id=?', (packed, row['id']))
 
     def _validate(self, row):
         owner, domain = row['owner'], row['domain']
@@ -1384,7 +1491,9 @@ class NarrativeLearningService:
             return False
         table, row = claim
         try:
-            (self._learn if table == 'sources' else self._validate)(row)
+            handlers = {'sources': self._learn, 'validations': self._validate,
+                        'whole_scripts': self._analyze_whole_script}
+            handlers[table](row)
         except Exception as exc:
             if not isinstance(exc, ServiceError):
                 LOGGER.error('Narrative learning job failed: %s', type(exc).__name__)

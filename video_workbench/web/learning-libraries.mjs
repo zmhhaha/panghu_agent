@@ -23,6 +23,11 @@ const rows = value => Array.isArray(value) ? value : [];
 const label = object => object?.title || object?.name || object?.topic || object?.url || '未命名记录';
 const segmentText = section => section?.description || section?.summary || section?.text || '';
 const isActive = row => ['queued', 'running', 'waiting'].includes(row?.state);
+const wholeScriptActive = analysis => ['queued', 'running'].includes(analysis?.status);
+
+export function learningNeedsRefresh(row) {
+  return isActive(row) || wholeScriptActive(row?.whole_script);
+}
 
 export function visibleLearningRows(view, list) {
   return view === 'sources' ? list.filter(row => row.source_acquisition_failed !== true) : list;
@@ -127,7 +132,16 @@ export function shotSequence(shots) {
   });
 }
 
+const wholeScriptIssues = {
+  narrative_whole_script_requires_transcript: '整剧本解析需要可用的原片转写。',
+  narrative_whole_script_transcript_changed: '转写版本已更新，请刷新后重新解析。',
+  narrative_whole_script_unavailable: '整剧本解析服务暂不可用，请稍后重试。',
+  narrative_whole_script_result_invalid: '解析结果未通过校验，可以重新解析。',
+  narrative_learning_timed_out: '整剧本解析超时，可以重新解析。',
+};
+
 const errorMessages = {
+  ...wholeScriptIssues,
   learning_library_developer_required: '当前账号没有访问这个学习库的权限。',
   csrf_rejected: '页面会话需要更新，请刷新页面后重试。',
   origin_rejected: '会话来源校验失败，请刷新页面后重试。',
@@ -246,7 +260,10 @@ function mount(doc) {
     const response = await fetch(path, options).catch(() => {
       throw new Error('未能连接学习库，请检查网络后重试。');
     });
-    const result = await readLearningResponse(response);
+    const result = await readLearningResponse(response).catch(error => {
+      if (body && error.code === 'narrative_whole_script_transcript_changed') intents.complete('POST', path, body);
+      throw error;
+    });
     if (body) intents.complete('POST', path, body);
     return result;
   }
@@ -447,6 +464,114 @@ function mount(doc) {
     return panel;
   }
 
+  function renderWholeScript(source, sourceUrl) {
+    const analysis = source.whole_script;
+    const panel = element('section', null, 'learning-card learning-whole-script');
+    const heading = element('header', null, 'panel-heading');
+    heading.append(element('h3', '整剧本解析'));
+    if (analysis) heading.append(statusBadge(analysis.status));
+    panel.append(heading);
+
+    if (wholeScriptActive(analysis)) {
+      const status = element('p', analysis.status === 'queued' ? '已排队，开始后会分析整份转写。'
+        : '正在分析章节结构、段落衔接和可复用的写法。', 'learning-muted');
+      status.setAttribute('role', 'status');
+      panel.append(status);
+      return panel;
+    }
+
+    if (analysis?.status !== 'completed' || !analysis.result) {
+      if (analysis?.status === 'failed') {
+        const code = analysis.error?.code || analysis.error;
+        const message = wholeScriptIssues[code] || '解析未完成，可以重新解析。';
+        const error = element('p', message, 'learning-muted');
+        error.setAttribute('role', 'status');
+        panel.append(error);
+      } else {
+        panel.append(element('p', '按原片转写查看叙述主线、章节推进和有原片依据的写法。', 'learning-muted'));
+      }
+      const submit = button(analysis?.status === 'failed' ? '重新解析' : '开始整剧本解析', async () => {
+        if (current.busy) return;
+        submit.disabled = true;
+        await mutate(
+          () => request(root + '/sources/' + encodeURIComponent(source.id) + '/whole-script', {}),
+          async result => {
+            if (current.view === 'sources' && current.id === source.id) {
+              current.detail = {...source, whole_script: result};
+              renderDetail();
+            }
+            await refresh();
+          },
+        );
+        if (submit.isConnected) submit.disabled = form.querySelector('button').disabled;
+      });
+      submit.disabled = form.querySelector('button').disabled;
+      panel.append(submit);
+      return panel;
+    }
+
+    const result = analysis.result;
+    const chapters = rows(result.chapters);
+    const chapterById = new Map(chapters.map(chapter => [chapter.id, chapter]));
+    const transcriptById = new Map(rows(source.transcript?.segments).map(segment => [segment.id, segment.text]));
+
+    function originalRange(range, caption = '') {
+      const text = caption + timeLabel(range.start_seconds) + ' – ' + timeLabel(range.end_seconds);
+      return originalLink(sourceUrl, range.start_seconds, text) || element('span', text);
+    }
+
+    panel.append(element('h4', '全片主线'), element('p', result.throughline), element('h4', '章节与节奏'));
+    const timeline = element('ol', null, 'learning-ordered');
+    for (const chapter of chapters) {
+      const item = element('li', null, 'learning-card');
+      item.append(element('h5', chapter.title), originalRange(chapter));
+      const notes = element('dl');
+      for (const [caption, value] of [
+        ['这一章回答什么', chapter.purpose], ['怎样展开', chapter.development],
+        ['怎样衔接', chapter.transition], ['节奏', chapter.pacing],
+      ]) {
+        if (value) notes.append(element('dt', caption), element('dd', value));
+      }
+      item.append(notes);
+      const evidence = rows(chapter.evidence);
+      if (evidence.length) {
+        const excerpts = evidence.map(range => ({...range, text: transcriptById.get(range.id)}));
+        const disclosure = element('details', null, 'technical-details learning-explanation');
+        disclosure.append(element('summary', '转写依据'), evidenceList(excerpts, sourceUrl));
+        item.append(disclosure);
+      }
+      timeline.append(item);
+    }
+    panel.append(timeline);
+
+    if (rows(result.setup_payoffs).length) {
+      const pairs = element('ul', null, 'learning-ordered');
+      for (const pair of result.setup_payoffs) {
+        const item = element('li', null, 'learning-card');
+        item.append(originalRange(pair.setup_evidence, '铺垫 · '), element('p', pair.setup),
+          originalRange(pair.payoff_evidence, '回收 · '), element('p', pair.payoff));
+        pairs.append(item);
+      }
+      panel.append(element('h4', '前后呼应'), pairs);
+    }
+
+    const techniques = element('ul', null, 'learning-candidate-list');
+    for (const technique of rows(result.reuse)) {
+      const item = element('li', null, 'learning-card');
+      item.append(element('h5', technique.principle), element('p', technique.how_to_apply),
+        element('p', technique.limitations, 'learning-muted'));
+      const links = element('div', null, 'learning-candidate-links');
+      for (const id of rows(technique.chapter_ids)) {
+        const chapter = chapterById.get(id);
+        if (chapter) links.append(originalRange(chapter, chapter.title + ' · '));
+      }
+      if (links.hasChildNodes()) item.append(links);
+      techniques.append(item);
+    }
+    if (techniques.hasChildNodes()) panel.append(element('h4', '可复用的写法'), techniques);
+    return panel;
+  }
+
   function renderSource(source) {
     const acquisitionFailed = source.source_acquisition_failed === true;
     const issue = source.state === 'failed' ? sourceIssue(source.error, acquisitionFailed) : null;
@@ -493,9 +618,12 @@ function mount(doc) {
       if (isActive(source)) detail.append(element('p', '学习完成后可查看原片时间点和候选。', 'learning-muted'));
       return;
     }
+    if (source.state === 'completed' && evidenceMode === 'transcript') {
+      detail.append(renderWholeScript(source, sourceUrl));
+    }
     if (structure.length) {
       const section = element('section');
-      const heading = library === 'script' ? '整片叙事结构' : storyboard.sampled ? '画面编排与节奏' : '片段编排';
+      const heading = library === 'script' ? '原片章节速览' : storyboard.sampled ? '画面编排与节奏' : '片段编排';
       section.append(element('h3', heading));
       const list = element('ol', null, 'learning-ordered');
       const chapterKind = library === 'script' ? '章节' : storyboard.sampled ? '段落' : '镜头';
@@ -1010,7 +1138,9 @@ function mount(doc) {
 
   function scheduleRefresh() {
     clearTimeout(refreshTimer);
-    if (current.csrf && (current.list.some(isActive) || isActive(current.detail))) refreshTimer = setTimeout(() => refresh(true), 3500);
+    if (current.csrf && (current.list.some(learningNeedsRefresh) || learningNeedsRefresh(current.detail))) {
+      refreshTimer = setTimeout(() => refresh(true), 3500);
+    }
   }
 
   async function refresh(poll = false) {
@@ -1028,7 +1158,7 @@ function mount(doc) {
       if (view === 'sources') updatePublicationMode(list.publication_mode);
       const selection = id || (view === 'sources' ? null : rows(list[view])[0]?.id);
       const found = rows(list[view]).find(row => row.id === selection);
-      const stable = poll && current.detail && selection === current.id && !isActive(current.detail);
+      const stable = poll && current.detail && selection === current.id && !learningNeedsRefresh(current.detail);
       let next = stable ? current.detail : found;
       if (selection && view !== 'skills' && !stable) next = await request(root + '/' + view + '/' + encodeURIComponent(selection));
       if (call !== revision) return;

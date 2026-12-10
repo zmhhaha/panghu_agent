@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {comparisonFields, fieldText, targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
-import {learningLoginPath, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
+import {learningLoginPath, learningNeedsRefresh, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
   skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visibleLearningRows, visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
 
@@ -67,6 +67,15 @@ test('visual script studies link to the observed frame and do not expose transcr
   assert.equal(scriptEvidenceMode({}), null);
   assert.equal(visualEvidenceTime({start_seconds: 6, evidence_time: 7.75}), 7.75);
   assert.equal(visualEvidenceTime({start_seconds: 6}), 6);
+});
+
+test('an active whole-script analysis keeps a completed source detail refreshing', () => {
+  for (const status of ['queued', 'running', 'completed', 'failed']) {
+    assert.equal(learningNeedsRefresh({state: 'completed', whole_script: {status}}),
+      status === 'queued' || status === 'running');
+  }
+  assert.equal(learningNeedsRefresh({state: 'completed', whole_script: null}), false);
+  assert.equal(learningNeedsRefresh({state: 'waiting'}), true);
 });
 
 test('storyboard samples retain observed times and leave the hard cut count intact', () => {

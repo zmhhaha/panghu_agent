@@ -92,6 +92,17 @@
 .learning-page .learning-card > :last-child { margin-bottom: 0; }
 .learning-page .learning-card > .learning-content-link { display: inline-block; margin-bottom: 8px; }
 .learning-page .learning-card .comparison-grid { margin: 12px 0 0; }
+.learning-page .learning-whole-script > .panel-heading { margin-bottom: 12px; }
+.learning-page .learning-whole-script h4 { margin: 18px 0 8px; }
+.learning-page .learning-whole-script h5 { margin: 0 0 8px; font-size: 15px; }
+.learning-page .learning-whole-script dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 14px;
+  margin: 0 0 10px;
+}
+.learning-page .learning-whole-script dt { color: var(--muted); }
+.learning-page .learning-whole-script dd { margin: 0; }
 .learning-page .learning-candidate-links { display: flex; flex-wrap: wrap; gap: 7px 10px; margin: 10px 0; }
 .learning-page .learning-whitespace { white-space: pre-wrap; }
 .learning-page .learning-version-text { padding: 0 16px 14px; }

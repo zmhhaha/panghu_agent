@@ -80,6 +80,85 @@ def test_script_evidence_is_derived_from_source_and_matches_chapters():
     assert study['coverage']['transcript_kind'] == 'platform_captions'
 
 
+def _whole_script_answer(first='speech-1', last='speech-2'):
+    return {
+        'throughline': '从同一个问题开始，给出条件，再回答问题。',
+        'chapters': [
+            dict(id='chapter-1', purpose='确定观众要判断的对象', development='先留下一个疑问',
+                 transition='需要核对成立条件', pacing='用短开场保留疑问', evidence_ids=[first]),
+            dict(id='chapter-2', purpose='说明结果在什么条件下成立', development='比较已有线索',
+                 transition='回到开场问题', pacing='给条件留出解释时间', evidence_ids=[last]),
+        ],
+        'setup_payoffs': [dict(setup_chapter_id='chapter-1', payoff_chapter_id='chapter-2',
+                               setup='先留下疑问', payoff='用成立条件回答',
+                               setup_evidence_id=first, payoff_evidence_id=last)],
+        'reuse': [dict(principle='同一问题贯穿解释', how_to_apply='先给观察，再补判断所需条件',
+                       limitations='适合可以逐步验证的疑问', chapter_ids=['chapter-1', 'chapter-2'])],
+    }
+
+
+def _whole_script_study(split=1, end=2):
+    return dict(source=dict(_source(), duration_seconds=end), chapters=[
+        dict(title='引入', start_seconds=0, end_seconds=split),
+        dict(title='解释', start_seconds=split, end_seconds=end),
+    ])
+
+
+def test_whole_script_uses_effective_transcript_and_pins_evidence_times():
+    transcript = dict(revision=2, segments=_speech())
+    transcript['segments'][1]['text'] = '转写修订后的解释'
+    model = Responses([_whole_script_answer()])
+    result = NarrativeLearningEngine(None, model).analyze_whole_script(_whole_script_study(), transcript)
+    assert result['schema_version'] == 'video.whole-script-study.v1'
+    assert result['chapters'][1]['evidence'] == [dict(id='speech-2', start_seconds=1, end_seconds=2)]
+    assert result['setup_payoffs'][0]['payoff_evidence'] == result['chapters'][1]['evidence'][0]
+    assert result['reuse'][0]['chapter_ids'] == ['chapter-1', 'chapter-2']
+    data = json.loads(model.messages[0][1]['content'][0]['text'])
+    assert data['speech'][1]['text'] == '转写修订后的解释'
+    assert [row['chapter_id'] for row in data['speech']] == ['chapter-1', 'chapter-2']
+
+
+@pytest.mark.parametrize('location', ['chapter', 'payoff', 'reuse'])
+def test_whole_script_rejects_wrong_chapter_evidence_and_unknown_chapter(location):
+    answer = _whole_script_answer()
+    if location == 'chapter':
+        answer['chapters'][0]['evidence_ids'] = ['speech-2']
+    elif location == 'payoff':
+        answer['setup_payoffs'][0]['setup_evidence_id'] = 'speech-2'
+    else:
+        answer['reuse'][0]['chapter_ids'] = ['chapter-1', 'chapter-3']
+    model = Responses([answer])
+    with pytest.raises(ServiceError, match='narrative_(whole_script_result|model_evidence)_invalid'):
+        NarrativeLearningEngine(None, model).analyze_whole_script(_whole_script_study(), _speech())
+
+
+def test_whole_script_preserves_chapter_boundary_evidence_across_summary_chunks():
+    speech = [dict(id=f'speech-{index + 1}', start_seconds=index, end_seconds=index + 1, text='资料' * 1750)
+              for index in range(6)]
+    model = Responses([
+        dict(summary='前段', observations=[dict(id='speech-1', summary='提出疑问')]),
+        dict(summary='后段', observations=[dict(id='speech-5', summary='回收疑问')]),
+        _whole_script_answer(first='speech-2', last='speech-6'),
+    ])
+    result = NarrativeLearningEngine(None, model).analyze_whole_script(_whole_script_study(2, 6), speech)
+    assert [(row['start_seconds'], row['end_seconds']) for row in result['chapters']] == [(0, 2), (2, 6)]
+    final_data = json.loads(model.messages[-1][1]['content'][0]['text'])
+    assert len(final_data['chunk_summaries']) == 2
+    assert [(row['id'], row['chapter_id']) for row in final_data['speech']] == [
+        ('speech-1', 'chapter-1'), ('speech-2', 'chapter-1'), ('speech-3', 'chapter-2'),
+        ('speech-5', 'chapter-2'), ('speech-6', 'chapter-2'),
+    ]
+    assert all(len(row['text']) <= 180 for row in final_data['speech'])
+
+
+def test_whole_script_stops_before_starting_a_model_request():
+    model = Responses([])
+    with pytest.raises(ServiceError, match='narrative_learning_cancelled'):
+        NarrativeLearningEngine(None, model).analyze_whole_script(_whole_script_study(), _speech(),
+                                                                  stopping=lambda: True)
+    assert model.messages == []
+
+
 def test_only_narrative_learning_uses_the_longer_model_timeout(monkeypatch):
     monkeypatch.setenv('LLM_SERVICE_TOKEN', 'local-test-token-0000')
     monkeypatch.delenv('LLM_SERVICE_TOKEN_FILE', raising=False)
