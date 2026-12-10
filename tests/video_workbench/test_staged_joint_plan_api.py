@@ -13,7 +13,8 @@ from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_joint_plan_staged import CREATIVE_PARTIAL_NAME
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, creative_projection, make_creative_input, make_creative_partial_result,
+    CREATIVE_STAGES, MULTI_SHOT_INSTRUCTION_REVISION, TECHNICAL_RESULT_SCHEMA,
+    creative_projection, make_creative_input, make_creative_partial_result,
     make_creative_result, make_technical_input,
 )
 from video_workbench.animation_skill_production import SkillProductionAdapter
@@ -27,7 +28,7 @@ from test_joint_plan_gateway import document as planning_fixture
 from test_skill_production_gateway import Peer, TOKEN
 
 
-def creative_result(document):
+def creative_result(document, *, split=False):
     source = document['planning_input']['project']['script']
     script = dict(summary='From a request to its execution.', understanding_goal='Explain the queue.',
         visual_style='Blue task cards.', continuity='Follow one card.',
@@ -42,14 +43,27 @@ def creative_result(document):
         visual_relation='The card cannot enter until the worker becomes free.',
         narration_excerpt=source, spatial_review=None,
         expression='Keep the worker and queue visible together.', delivery_note='')])
+    if document['binding'].get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+        boundaries = [0, source.index('. ') + 2, len(source)] if split else [0, len(source)]
+        board = {key: value for key, value in storyboard['scenes'][0].items() if key != 'narration_excerpt'}
+        shots = []
+        for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
+            number = len(boundaries) - 1
+            shot_start, shot_end = 9 * (index - 1) / number, 9 * index / number
+            shots.append(dict(board, shot_id=f'shot-{index}', start_seconds=shot_start, end_seconds=shot_end,
+                narration_start=start, narration_end=end, technique_priority='ordinary', technique_reason='',
+                cue=dict(id=f'cue-{index}', start=start, end=end,
+                         excerpt=source[start:end], at_seconds=shot_start + 1)))
+        storyboard = dict(shots=shots)
     return make_creative_result(document, dict(script=script, narration=narration, storyboard=storyboard))
 
 
 class StagedGateway(Gateway):
-    def __init__(self, step, *, rewrite=False):
+    def __init__(self, step, *, rewrite=False, recording='single'):
         super().__init__()
         self.step = step
         self.rewrite = rewrite
+        self.recording = recording
         self.pending = False
         self.inputs = {}
 
@@ -66,8 +80,26 @@ class StagedGateway(Gateway):
     def collect(self, job_id, input_sha256, input_document):
         assert input_sha256 == digest(input_document)
         if self.step == 'creative':
-            return creative_result(input_document)
+            return creative_result(input_document, split=self.recording != 'single')
         planning = input_document['creative_input']['planning_input']
+        if input_document['creative_input']['binding'].get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+            stages = {row['step']: row['result'] for row in input_document['creative_result']['stages']}
+            shots = stages['storyboard']['shots']
+            recording = stages['narration']['segments'][0]['narration']
+            choices = default_choices(planning['allowed_engines'])
+            mode = 'shared' if self.recording == 'shared' else 'independent'
+            groups = [dict(shot_ids=[row['shot_id']],
+                narration_start=0 if mode == 'shared' else row['narration_start'],
+                narration_end=len(recording) if mode == 'shared' else row['narration_end'],
+                recording_mode=mode, rendering_choices=choices, options=[
+                    dict(engine=option['engine'], reason='The assigned shot can use this module.',
+                         case_package_sha256=None) for option in choices['options']
+                ]) for row in shots]
+            return dict(schema_version=TECHNICAL_RESULT_SCHEMA,
+                input_sha256='0' * 64 if self.rewrite else input_sha256,
+                shot_selections=[dict(shot_id=row['shot_id'], rendering_choices=choices, layers=[],
+                    resource_needs=[], implementation='Keep the card legible.') for row in shots],
+                scene_groups=groups, skill_decisions=[], warnings=[], skill_tool_evidence_sha256='a' * 64)
         result = dict(schema_version='video-joint-plan-result.v2', input_sha256=digest(planning),
             **creative_projection(input_document), method_decision=None, warnings=[])
         for scene in result['scenes']:
@@ -127,7 +159,9 @@ def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite, lost_technic
 
         if rewrite:
             assert operation['status'] == 'failed'
-            assert operation['error'] == 'joint_plan_technical_changed_creative'
+            assert operation['error'] in {
+                'joint_plan_technical_changed_creative', 'joint_plan_input_binding_mismatch',
+            }
             assert operation['version_id'] is None
         else:
             assert operation['status'] == 'completed'
@@ -163,7 +197,7 @@ def test_staged_candidate_binds_wikiskill_to_validated_step(tmp_path, wiki_enabl
                     continue
                 source = next(row for row in sources if row['library'] == library)
                 excerpt = (outputs['narration']['segments'][0]['narration'] if step == 'narration'
-                           else outputs['storyboard']['scenes'][0]['visual_steps'][0])
+                           else outputs['storyboard'].get('shots', outputs['storyboard'].get('scenes'))[0]['visual_steps'][0])
                 outputs[step]['wikiskill_uses'] = [dict(id=source['id'], library=library, segment_id='task',
                     excerpt='Changed after adoption.' if wrong_excerpt else excerpt,
                     reason='Place the transition at the visible change.')]
@@ -204,6 +238,55 @@ def test_staged_candidate_binds_wikiskill_to_validated_step(tmp_path, wiki_enabl
                 assert use['source']['evidence']['state'] == 'source_observation'
         else:
             assert uses == []
+
+
+
+@pytest.mark.parametrize('recording', ['independent', 'shared'])
+def test_staged_candidate_projects_scenes_and_fences_shared_draft(tmp_path, recording):
+    creative = StagedGateway('creative', recording=recording)
+    technical = StagedGateway('technical', recording=recording)
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=creative, staged_technical_gateway=technical, trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        script = 'A task enters the queue. A worker accepts it.'
+        project = client.post('/api/projects', json=dict(title='Task queue', script=script, style='Clean diagrams')).json()
+        started = start(client, project)
+        assert started.status_code == 202, started.text
+        app.state.joint_plan_workflow.tick()
+        app.state.joint_plan_workflow.tick()
+        operation = app.state.joint_plan_store.operation(started.json()['id'])
+        assert operation['status'] == 'completed', operation.get('error')
+        path = f'/api/v1/projects/{project["id"]}/joint-plan'
+        version, = client.get(path).json()['versions']
+        checked = version['staged_adaptation']
+        mapping = checked['mapping']
+        revision = client.get(f'/api/v1/projects/{project["id"]}').json()['revision']
+        adoption = dict(expected_revision=revision, version_id=version['id'], expected_head_version_id=None)
+        assert [row['segment_id'] for row in mapping['scenes']] == ['task', 'task']
+        assert [row['shot_ids'] for row in mapping['scenes']] == [['shot-1'], ['shot-2']]
+        if recording == 'shared':
+            assert mapping['status'] == 'pending_adaptation' and version['adoptable'] is False
+            confirm = f'{path}/{version["id"]}/confirm-draft'
+            body = dict(expected_revision=revision, draft_sha256='0' * 64)
+            assert client.post(confirm, json=body).status_code == 409
+            body['draft_sha256'] = checked['draft_sha256']
+            confirmed = client.post(confirm, json=body)
+            assert confirmed.status_code == 200, confirmed.text
+            assert client.post(confirm, json=body).json() == confirmed.json()
+            denied = client.post(path + '/adopt', json=adoption)
+            assert denied.status_code == 409
+            assert denied.json()['detail']['code'] == 'joint_plan_production_adaptation_pending'
+        else:
+            assert mapping['status'] == 'ready' and version['adoptable'] is True
+            assert ''.join(row['narration'] for row in version['result']['scenes']) == script
+            adopted = client.post(path + '/adopt', json=adoption)
+            assert adopted.status_code == 200, adopted.text
+            production = adopted.json()
+            adopted_mapping = production['joint_plan']['scene_adaptation']['scenes']
+            assert [row['project_scene_id'] for row in adopted_mapping] == [row['id'] for row in production['scenes']]
+
 
 def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',

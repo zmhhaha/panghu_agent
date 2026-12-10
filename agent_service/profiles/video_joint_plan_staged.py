@@ -17,7 +17,8 @@ from .video_joint_plan_mixed import (
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_staged_contract import (
-    CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES,
+    CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, EVIDENCE_INSTRUCTION_REVISIONS,
+    MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES, MULTI_SHOT_INSTRUCTION_REVISION, TECHNICAL_RESULT_SCHEMA,
     creative_stage_input_sha256, creative_step_input, make_creative_partial_result, make_creative_result,
     validate_creative_input, validate_creative_stage, validate_technical_input, validate_technical_result,
 )
@@ -37,7 +38,7 @@ CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
 TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
 PROFILE_REVISION = '1'
 _LEGACY_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-1'
-STAGED_INSTRUCTION_REVISION = CREATIVE_EVIDENCE_INSTRUCTION_REVISION
+STAGED_INSTRUCTION_REVISION = MULTI_SHOT_INSTRUCTION_REVISION
 CREATIVE_INPUT_NAME = 'joint-plan-creative-input.json'
 CREATIVE_RESULT_NAME = 'joint-plan-creative-result.json'
 CREATIVE_PARTIAL_NAME = 'joint-plan-creative-partial.json'
@@ -144,6 +145,65 @@ _TECHNICAL_EVIDENCE_GUIDANCE = (
     'attributions. Keep narrative_wikiskill_uses omitted or empty in this technical handoff.'
 )
 
+_STORYBOARD_SHOT_PROMPT = (
+    'Create the visual storyboard from the validated script and narration. Return an object with '
+    'shots in script segment order and chronological order within each segment. Cover every segment '
+    'with one or more shots and at most 48 shots total. Every shot has exactly segment_id, shot_id, '
+    'start_seconds, end_seconds, narration_start, narration_end, cue, visual_description, visual_steps, '
+    'visual_relation, spatial_review, expression, delivery_note, technique_priority and technique_reason. '
+    'Choose stable globally unique lowercase shot_id values of at most 40 characters. Within each '
+    'segment, start at zero, keep planned time intervals contiguous, and end at the validated '
+    'narration duration. Use Unicode code-point indices, including spaces and punctuation, for the '
+    'half-open narration_start and narration_end offsets in the original segment narration. Use '
+    'overlapping ranges only where continuous narration covers different views. Return cue with '
+    'exactly id, start, end, excerpt and at_seconds. Use a globally unique cue id and exact '
+    'quoted narration at the cue range within this shot narration range. Locate at_seconds inside '
+    'this shot on the segment clock. Describe a visible relationship and 1–10 ordered changes. '
+    'For shots likely to share a module, keep the combined relationship, expression and steps concise. '
+    'Keep adjacent shot continuity, including entry, exit and purposeful changes, in expression '
+    'and visual_steps. Mark technique_priority key only for difficult sync, spatial or visible '
+    'implementation risks and write technique_reason, otherwise use ordinary and an empty reason. '
+    'Set spatial_review to null or one to three {id,description} checks with ids spatial_structure, '
+    'lighting or visual_readability. Preserve supplied source URLs, versions and date markers in visuals.'
+)
+
+_TECHNICAL_SHOT_PROMPT = (
+    'Call read_inputs to read the frozen technical input with creative_input.planning_input and '
+    'creative_result.stages[].result. Write one JSON object to output.json using the project language. '
+    'For schema_version use ' + TECHNICAL_RESULT_SCHEMA + '. Return exactly schema_version, '
+    'input_sha256, shot_selections, scene_groups, skill_decisions and warnings. Copy the supplied '
+    'technical task SHA-256 as input_sha256. The host projects v2 production scenes from the '
+    'validated storyboard and narration. Preserve frozen content, cue order and times. '
+    'For each storyboard shot in order return one shot_selections row with shot_id, rendering_choices, '
+    'layers, resource_needs and implementation. Specify layers as [{engine,purpose}] for required '
+    'auxiliary layers compatible with all of that shot’s primary options. List up to four resource '
+    'needs with intended visible placement, including Manim suggestions when admitted. Use concise '
+    'implementation prose for timing, visual mechanism and switching conditions. Never claim resource '
+    'allocation or preview acceptance. Choose only allowed engines. Rendering choices are '
+    '{schema:"video.rendering-choices.v1",preferred_engine,options:[spatial-rendering-intent objects]}. '
+    'Cover all shots exactly once in consecutive scene_groups, staying within each script segment '
+    'and at most 24 groups. A group has exactly shot_ids, narration_start, narration_end, '
+    'recording_mode, rendering_choices and options. Narration offsets are Unicode code points in '
+    'the frozen script segment narration, with start inclusive and end exclusive. Merge adjacent '
+    'shots when a choice covers the entire scene. For every group rendering option, ensure one '
+    'module with admitted layers can produce every shot in order on one clock, including required '
+    'features, camera, spatial review, cues and resource placement. Each group options row is '
+    '{engine,reason,case_package_sha256}, in the same order as rendering choices. Explain the '
+    'whole-scene implementation and composition in reason. Use null case_package_sha256 for an '
+    'original approach pending preview, or cite one read Skill package applied to a key shot. '
+    'If no complete choice can cover the full segment, split it into independently producible '
+    'groups. Choose recording_mode independent if each group can be voiced on its own. Its '
+    'narration ranges must exactly partition the segment text and preserve pronunciation terms. '
+    'When split groups must share one continuous recording, choose recording_mode shared for all '
+    'of them. The ranges can overlap and must cover the segment without gaps. Preserve each '
+    'assigned shot’s cue and full narration range in its group. Use at most one skill_search '
+    'and at most three skill_read tool calls total across key shots, including failed or duplicate '
+    'calls. Use no WikiSkill lookups for ordinary shots. Return one skill_decisions row with '
+    'package_sha256, action (apply, adapt or reject), reason and shot_ids for each actual Skill '
+    'root read. Include key shot IDs for apply/adapt and an empty list for reject. Use [] when '
+    'the job has no reads. Do not return an evidence checksum or repeat creative WikiSkill uses.'
+)
+
 _LEGACY_PROMPT_SHA256S = {
     **{step: digest(dict(prefix=_CREATIVE_PROMPT_PREFIX, prompt=prompt, prior=_PREVIOUS_STEPS_PROMPT))
        for step, prompt in _CREATIVE_PROMPTS.items()},
@@ -152,7 +212,7 @@ _LEGACY_PROMPT_SHA256S = {
         rendering=mixed_foundation_guidance())),
 }
 
-PROMPT_SHA256S = {
+_EVIDENCE_PROMPT_SHA256S = {
     **{step: digest(dict(base=_LEGACY_PROMPT_SHA256S[step], evidence=_CREATIVE_EVIDENCE_GUIDANCE,
                          stage_guidance=guidance))
        for step, guidance in _CREATIVE_STAGE_EVIDENCE_GUIDANCE.items()},
@@ -160,23 +220,35 @@ PROMPT_SHA256S = {
                              evidence=_TECHNICAL_EVIDENCE_GUIDANCE)),
 }
 
+PROMPT_SHA256S = dict(_EVIDENCE_PROMPT_SHA256S,
+    storyboard=digest(dict(prompt=_STORYBOARD_SHOT_PROMPT, prefix=_CREATIVE_PROMPT_PREFIX,
+        prior=_PREVIOUS_STEPS_PROMPT, evidence=_CREATIVE_EVIDENCE_GUIDANCE,
+        stage_guidance=_CREATIVE_STAGE_EVIDENCE_GUIDANCE['storyboard'])),
+    technical=digest(dict(prompt=_TECHNICAL_SHOT_PROMPT, rendering=mixed_foundation_guidance())))
+
+_PROMPT_SHA256S_BY_REVISION = {
+    _LEGACY_INSTRUCTION_REVISION: _LEGACY_PROMPT_SHA256S,
+    CREATIVE_EVIDENCE_INSTRUCTION_REVISION: _EVIDENCE_PROMPT_SHA256S,
+    MULTI_SHOT_INSTRUCTION_REVISION: PROMPT_SHA256S,
+}
+
 
 def _verify_instruction_binding(creative_input, task):
     binding = creative_input['binding']
     revision = task.get('instruction_revision', _LEGACY_INSTRUCTION_REVISION)
-    expected = PROMPT_SHA256S if revision == STAGED_INSTRUCTION_REVISION else _LEGACY_PROMPT_SHA256S
+    expected = _PROMPT_SHA256S_BY_REVISION[revision]
     require(binding.get('instruction_revision') == revision
         and binding.get('prompt_sha256s') == expected, 'joint_plan_instruction_binding_mismatch')
 
 
 def _scoped_wikiskills(task):
-    return task.get('instruction_revision') == STAGED_INSTRUCTION_REVISION
+    return task.get('instruction_revision') in EVIDENCE_INSTRUCTION_REVISIONS
 
 
 def _validate_task_fields(task, checksums):
     require(type(task) is dict and checksums <= set(task) <= checksums | {'instruction_revision'}
         and all(type(task[key]) is str and re.fullmatch('[0-9a-f]{64}', task[key]) for key in checksums)
-        and task.get('instruction_revision', STAGED_INSTRUCTION_REVISION) == STAGED_INSTRUCTION_REVISION,
+        and task.get('instruction_revision', CREATIVE_EVIDENCE_INSTRUCTION_REVISION) in EVIDENCE_INSTRUCTION_REVISIONS,
         'joint_plan_staged_task_invalid')
 
 
@@ -185,12 +257,15 @@ def _validate_task(task):
 
 
 def _add_instruction_revision(task, binding):
-    if binding.get('instruction_revision') == STAGED_INSTRUCTION_REVISION:
-        task['instruction_revision'] = STAGED_INSTRUCTION_REVISION
+    revision = binding.get('instruction_revision')
+    if revision in EVIDENCE_INSTRUCTION_REVISIONS:
+        task['instruction_revision'] = revision
 
 
 def _creative_prompt(stage, task):
-    prompt = _CREATIVE_PROMPT_PREFIX + '\n' + _CREATIVE_PROMPTS[stage]
+    body = (_STORYBOARD_SHOT_PROMPT if stage == 'storyboard'
+            and task.get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION else _CREATIVE_PROMPTS[stage])
+    prompt = _CREATIVE_PROMPT_PREFIX + '\n' + body
     if _scoped_wikiskills(task):
         prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
     return prompt
@@ -478,6 +553,10 @@ class VideoJointPlanTechnicalProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
+        if task.get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+            return (_TECHNICAL_SHOT_PROMPT + '\nTechnical task SHA-256: ' + task['input_sha256']
+                + '\n\nFrozen rendering capabilities:\n'
+                + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         bundle = verified_bundle(self.bundle_revision)
         prompt = (_TECHNICAL_PROMPT + '\nOriginal v2 SHA-256: ' + task['planning_input_sha256']
             + '\nTechnical task SHA-256: ' + task['input_sha256']
@@ -506,5 +585,6 @@ class VideoJointPlanTechnicalProfile:
                  if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         validated = validate_technical_result(result, document, read_package_sha256s=reads,
             tool_evidence_sha256=evidence['sha256'])
-        return [InlineFile.from_bytes(TECHNICAL_RESULT_NAME, canonical_bytes(validated)),
+        artifact = validated.get('technical_result', validated)
+        return [InlineFile.from_bytes(TECHNICAL_RESULT_NAME, canonical_bytes(artifact)),
                 InlineFile.from_bytes(TECHNICAL_EVIDENCE_NAME, canonical_bytes(evidence))]

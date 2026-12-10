@@ -235,13 +235,15 @@ class ToolEnvironment(_Record):
                     or self.revision != compilation_input_environment_revision(self.model_dump(mode='json'))):
                 raise ValueError('Compilation reader requires its fixed extension identity and tool scope')
         elif {'skill_search', 'skill_read'} & set(self.tools):
-            from .skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME,
-                                      TOOL_SCOPE, skill_tools_environment_revision)
-            if (self.name not in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME}
+            from .skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
+                                      SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE, skill_tools_environment_revision)
+            if (self.name not in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
+                                  JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME}
                     or set(self.tools) != TOOL_SCOPE
                     or self.revision != skill_tools_environment_revision(self.model_dump(mode='json'))
                     or self.name == FILM_REVISION_ENVIRONMENT_NAME
-                    and self.capabilities != ('video-animation-film-module-output.v2',)):
+                    and self.capabilities != ('video-animation-film-module-output.v2',)
+                    or self.name == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME and len(self.capabilities) != 1):
                 raise ValueError('Skill tools require their fixed extensions and exact tool scope')
         elif 'read_inputs' in self.tools:
             from .input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
@@ -299,7 +301,10 @@ def _identity(contract, bundle, environment, binding):
     c, b, e, x = (_parse(cls, value) for cls, value in
                   ((TaskContract, contract), (CapabilityBundle, bundle),
                    (ToolEnvironment, environment), (ExecutionBinding, binding)))
-    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
+    if (e.name == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
+            and (c.name != 'video.joint-plan-technical.v1' or x.engine != 'pi')):
+        raise ValueError('Bounded Skill tools require the Pi technical joint planner')
     if e.name in CHECKED_AUTHOR_ENVIRONMENTS and (c.name != CHECKED_AUTHOR_PROFILE or x.engine != 'pi'):
         raise ValueError('Animation method output checker requires the Pi author profile')
     if (e.name == FILM_REVISION_ENVIRONMENT_NAME
@@ -325,7 +330,16 @@ def _identity(contract, bundle, environment, binding):
 
 
 def _bound_task_validator(contract, pins):
-    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME
+    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
+    if (contract.name == 'video.joint-plan-technical.v1'
+            and pins.tool_environment_name != JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME):
+        from .contracts import ServiceError
+        validate = contract.task_validator
+        def validate_legacy_technical_task(task):
+            validate(task)
+            if task.get('instruction_revision') not in (None, 'joint-plan-staged-instructions-2'):
+                raise ServiceError('joint_plan_technical_tool_environment_required', 422)
+        return validate_legacy_technical_task
     if pins.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME:
         from .profiles.video_animation_film_module_mixed import VideoAnimationFilmModuleMixedProfile
         return VideoAnimationFilmModuleMixedProfile(pins.bundle_revision, revision_vision=True).validate_task

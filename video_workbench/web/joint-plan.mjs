@@ -26,6 +26,9 @@ const ERRORS = {
   joint_plan_disabled: '整片方案尚未启用，已有项目仍可查看。',
   joint_plan_editorial_unavailable: '剧本与分镜评审暂未就绪。',
   joint_plan_editorial_review_required: '草案通过剧本与分镜评审后才能采用。',
+  joint_plan_production_adaptation_pending: '方案待制作适配。请微调分镜，或等待共享录音区间映射可用。',
+  joint_plan_staged_draft_changed: '策划稿已变化，请重新读取后确认。',
+  joint_plan_staged_objective_refinement_required: '请通过方案微调修改分镜提示点和表达目标。',
   joint_plan_editorial_revision_required: '请根据评审意见修改后重新统筹。',
   joint_plan_preflight_unavailable: '暂时无法确认方案服务是否可用，请稍后重试。',
   joint_plan_profile_unavailable: '方案服务暂未准备就绪，请稍后重试。',
@@ -307,7 +310,23 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const result = version.result ?? {}, estimate = jointPlanEstimate(version);
     const editorial = version.editorial_review;
     const passed = !editorial || editorial.status === 'approved';
-    target.append(text('h3', passed ? '整片方案' : '联合策划草案'));
+    const adaptation = version.staged_adaptation;
+    const adaptationPending = adaptation?.mapping?.status === 'pending_adaptation';
+    target.append(text('h3', passed && !adaptationPending ? '整片方案' : '联合策划草案'));
+    if (adaptationPending) {
+      const section = text('section', undefined, 'joint-plan-method');
+      section.append(text('strong', '待制作适配'),
+        text('p', '拆开的镜头需要共享同一条录音。可微调分镜让场景独立制作，或等待共享录音区间映射可用。'));
+      if (adaptation.confirmation) {
+        section.append(text('p', '策划稿已确认'));
+      } else if (!current().readOnly) {
+        const button = text('button', '确认策划稿');
+        button.type = 'button';
+        button.addEventListener('click', () => confirmDraft(version));
+        section.append(button);
+      }
+      target.append(section);
+    }
     if (version.refinement?.notes?.length) {
       const receipt = text('details', undefined, 'joint-plan-method');
       receipt.append(text('summary', '本版收到的微调意见'));
@@ -555,6 +574,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const options = versions.map((version, index) => {
       const stage = version.editorial_review;
       const state = version.id === data.head_version_id ? '已采用'
+        : version.staged_adaptation?.mapping?.status === 'pending_adaptation' ? '待制作适配'
         : !stage || stage.status === 'approved' ? '候选'
         : stage.status === 'revision_required' ? '草案待修改' : stage.status === 'pending' ? '草案评审中' : '草案评审未完成';
       const option = text('option', `方案 ${index + 1} · ${state}${version.stale ? ' · 内容已变化' : ''}`);
@@ -589,14 +609,17 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const eligible = !context.readOnly && context.configured && fresh && selected?.adoptable === true
       && !selected.stale && !adopted && !incompatible;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
-      selected?.whole_script_references,
+      selected?.whole_script_references, selected?.staged_adaptation?.draft_sha256,
+      selected?.staged_adaptation?.confirmation?.confirmed_at,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
-      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
+      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible && !selected?.staged_adaptation);
     renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
     $('joint-plan-adoption-note').textContent = !context.configured ? '当前仅能查看已有方案。'
       : context.unsaved ? '先处理未保存的项目修改，再采用方案。你的输入不会被覆盖。'
+      : selected?.staged_adaptation?.mapping?.status === 'pending_adaptation'
+        ? '制作适配通过后，才可正式采用方案并继续制作。'
       : incompatible ? '这份方案缺少可执行的镜头选型，请重新规划。'
       : adopted && (selected?.stale || data?.head_stale) ? '这份方案曾被采用，项目之后已有变化；可生成新的整片方案。'
       : adopted ? '这份方案已采用。段落已保存，可继续制作画面与配音。'
@@ -720,6 +743,17 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       refinementSubmissions.set(project.id, { operationId: operation.id, sourceId: version.id });
       onSuccess('微调已提交。新候选生成后可以切换版本对照审阅。');
     });
+  }
+
+  async function confirmDraft(version) {
+    const context = current(), project = context.project, data = dataFor(context.project?.id);
+    if (!project || context.readOnly || context.unsaved || context.projectBusy
+        || revisions.get(project.id) !== project.revision || selectedPlan(context, data)?.id !== version.id
+        || version.stale || version.staged_adaptation?.mapping?.status !== 'pending_adaptation') return;
+    const path = `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan/${encodeURIComponent(version.id)}/confirm-draft`;
+    await mutate(context, () => request(path, { method: 'POST', body: {
+      expected_revision: project.revision, draft_sha256: version.staged_adaptation.draft_sha256,
+    } }), () => onSuccess('策划稿已确认。制作适配通过后可正式采用。'));
   }
 
   async function adopt() {

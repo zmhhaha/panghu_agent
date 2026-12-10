@@ -382,6 +382,10 @@ class JointPlanRequest(ExplanationRequest):
     refinement: JointPlanRefinement | None = None
 
 
+class JointPlanDraftConfirmation(Revision):
+    draft_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class JointPlanResourceRecovery(Revision):
     source_version_id: str = Field(min_length=1, max_length=100)
     expected_head_version_id: str | None = Field(max_length=100)
@@ -1757,6 +1761,16 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_brief_unconfirmed', 409)
         return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key),
             freeze_editorial_skill=joint_plan_workflow.freeze_editorial_skill if editorial_gate else None)
+
+    @app.post('/api/projects/{project_id}/joint-plan/{version_id}/confirm-draft')
+    @app.post('/api/v1/projects/{project_id}/joint-plan/{version_id}/confirm-draft')
+    def confirm_joint_plan_draft(project_id: str, version_id: str, body: JointPlanDraftConfirmation,
+                                 request: Request, owner=Depends(mutation)):
+        require_workflow_human(request)
+        with store.transaction() as db:
+            require_workflow_available(store._project(db, owner, project_id))
+        return joint_plan_store.confirm_staged_draft(
+            owner, project_id, version_id, body.expected_revision, body.draft_sha256)
 
     @app.post('/api/projects/{project_id}/joint-plan/adopt')
     @app.post('/api/v1/projects/{project_id}/joint-plan/adopt')

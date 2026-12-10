@@ -7,6 +7,7 @@ import pytest
 
 from agent_service.build_image import ANIMATION_RUNTIME_BUNDLES
 from agent_service.catalog import CATALOG_KEYS
+from agent_service.contracts import ServiceError
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_worker_host import project_animation_worker_host
 from agent_service.deploy.mixed_rendering_catalog import (
@@ -23,6 +24,8 @@ from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
 )
 from agent_service.registry import TaskContract, required_model_capabilities
+from agent_service.skill_tools import (JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
+    SKILL_TOOLS_ENVIRONMENT_NAME, skill_tools_environment_revision)
 from test_animation_review_catalog import IMAGE, public_config
 
 
@@ -68,6 +71,32 @@ def test_staged_planning_prepares_two_independently_admitted_roles(profile):
     assert host['profile']['max_timeout_seconds'] == JOINT_PLAN_TIMEOUT_SECONDS
     assert merged['routes'][:-1] == current['routes']
     assert report['combinations'][0]['max_model_calls_per_attempt'] == (24 if 'creative' in profile else 8)
+    environment = host['execution_catalog']['tool_environments'][0]
+    if profile == 'video.joint-plan-technical.v1':
+        assert environment['name'] == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
+
+
+def test_legacy_technical_tool_binding_keeps_historical_tasks_only():
+    from agent_service.profiles.video_joint_plan_staged_contract import MULTI_SHOT_INSTRUCTION_REVISION
+
+    profile = 'video.joint-plan-technical.v1'
+    manifests, _ = measure_mixed_rendering_bundle(profile)
+    merged, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
+        resource_manifests=manifests, source_pool_id='existing-pool')
+    task = dict(input_sha256='a' * 64, planning_input_sha256='b' * 64)
+    current = dict(task, instruction_revision=MULTI_SHOT_INSTRUCTION_REVISION)
+    registry(merged).profiles().policy(profile, '1').task_validator(current)
+
+    environment = merged['tool_environments'][-1]
+    environment['name'] = SKILL_TOOLS_ENVIRONMENT_NAME
+    environment['revision'] = skill_tools_environment_revision(environment)
+    merged['execution_bindings'][-1]['tool_environment'] = {
+        key: environment[key] for key in ('name', 'revision')}
+    validate = registry(merged).profiles().policy(profile, '1').task_validator
+    validate(task)
+    validate(dict(task, instruction_revision='joint-plan-staged-instructions-2'))
+    with pytest.raises(ServiceError, match='technical_tool_environment_required'):
+        validate(current)
 
 
 def test_historical_bundles_and_actual_baseline_prompts_retain_exact_identities():

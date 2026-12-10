@@ -344,6 +344,12 @@ class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAge
                  'joint_plan_staged_input_changed', 409)
         return validate_technical_result(result, document, **evidence_options)
 
+    def collect(self, job_id, input_sha256, document, **evidence_options):
+        collected = super().collect(job_id, input_sha256, document, **evidence_options)
+        if 'scene_adaptation' in collected['result']:
+            collected.update(collected['result'])
+        return collected
+
 
 class HistoricalJointPlanAgentGateway(JointPlanAgentGateway):
     profile = 'video.joint-plan.v1'

@@ -24,7 +24,8 @@ from test_joint_plan_profile import document
 
 @pytest.mark.parametrize('interruption',
     [None, 'invalid', 'timed_out', 'cancelled', *MODEL_REQUEST_BUDGET_CODES])
-def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, interruption):
+@pytest.mark.parametrize('revision', [profile.CREATIVE_EVIDENCE_INSTRUCTION_REVISION, profile.STAGED_INSTRUCTION_REVISION])
+def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, interruption, revision):
     trace = []
     attempt_id = str(uuid4())
     source = document()
@@ -35,8 +36,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     sound = dict(id='test-pause', library='sound_narration', title='停顿', technique='在变化前停顿',
                  evidence={'state': 'source_observation'})
     sound['sha256'] = digest(sound)
-    input_doc = make_creative_input(source, dict(instruction_revision=profile.STAGED_INSTRUCTION_REVISION,
-        prompt_sha256s=profile.PROMPT_SHA256S, use_wikiskill=True, whole_script_guidance='先讲水滴。',
+    input_doc = make_creative_input(source, dict(instruction_revision=revision,
+        prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[revision], use_wikiskill=True, whole_script_guidance='先讲水滴。',
         sound_references=[sound], narrative_reference_versions=[
             dict(id='order', library='script', sha256='a' * 64),
         ]))
@@ -52,10 +53,17 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
                                    duration_seconds=8)],
         wikiskill_uses=[dict(id='test-pause', library='sound_narration', segment_id='s1',
                            excerpt='先看水滴。', reason='给听众留出观察时间。')])
-    storyboard = dict(scenes=[dict(segment_id='s1', visual_description='水滴落下，圆形波纹扩散。',
+    visual = dict(segment_id='s1', visual_description='水滴落下，圆形波纹扩散。',
         visual_steps=['水滴落下', '波纹向外扩散'], visual_relation='波纹由水滴落点向外扩散',
-        narration_excerpt='先看水滴。', spatial_review=None, expression='用连续的波纹表现扩散',
-        delivery_note='')])
+        spatial_review=None, expression='用连续的波纹表现扩散', delivery_note='')
+    if revision == profile.STAGED_INSTRUCTION_REVISION:
+        storyboard = dict(shots=[dict(visual, shot_id='drop', start_seconds=0, end_seconds=8,
+            narration_start=0, narration_end=5, cue=dict(id='drop-cue', start=0, end=5, excerpt='先看水滴。', at_seconds=2),
+            technique_priority='ordinary', technique_reason='')])
+    else:
+        storyboard = dict(scenes=[dict(visual, narration_excerpt='先看水滴。')])
+    storyboard['wikiskill_uses'] = [dict(id='visual', library='storyboard', segment_id='s1',
+        excerpt='圆形波纹扩散', reason='先保持落点位置，再展示扩散。')]
     outputs = dict(zip(CREATIVE_STAGES, (script, narration, storyboard)))
     if interruption == 'invalid':
         outputs['narration'] = {'segments': []}
@@ -162,7 +170,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         assert [row['output_sha256'] for row in result['stages']] == [digest(outputs[name]) for name in expected_stages]
         uses = creative_wikiskill_uses(input_doc, result)
         assert [(row['step'], row['source_sha256']) for row in uses] == [
-            ('script', 'a' * 64), ('narration', sound['sha256'])]
+            ('script', 'a' * 64), ('narration', sound['sha256']),
+            ('storyboard', digest(source['narrative_wikiskill_sources'][1]))]
         script['wikiskill_uses'][0]['excerpt'] = '先看水滴。'
         with pytest.raises(ServiceError, match='use_excerpt_mismatch'):
             make_creative_result(input_doc, outputs)

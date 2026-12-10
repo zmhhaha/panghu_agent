@@ -16,8 +16,8 @@ from agent_service.profiles import implementation
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
 )
-from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME,
-    skill_tools_environment_revision)
+from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
+    SKILL_TOOLS_ENVIRONMENT_NAME, skill_tools_environment_revision)
 from agent_service.registry import (CapabilityBundle, ExecutionBinding, TaskContract,
     ToolEnvironment, binding_fingerprint, required_model_capabilities)
 from agent_service.worker_entry import HostConfig, PI_ADAPTER_REVISION, host_policy
@@ -105,6 +105,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     environment_name = SKILL_TOOLS_ENVIRONMENT_NAME if skills else READ_INPUTS_ENVIRONMENT_NAME
     if revision_vision:
         environment_name = FILM_REVISION_ENVIRONMENT_NAME
+    elif profile == 'video.joint-plan-technical.v1':
+        environment_name = JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
     environment_data = dict(name=environment_name,
         tools=list(handler.required_tools), capabilities=[handler.output_schema],
         image_digest=worker_image.rsplit('@', 1)[1],
@@ -231,6 +233,10 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
         # The shared joint-input validator changes in the worker source. The
         # resource role continues to use its existing prompt and task contract.
         source_bundle_valid = old_bundle == role_module.BUNDLE_REVISION
+    elif profile == 'video.joint-plan-technical.v1':
+        source_bundle_valid = (old_bundle == role_module.BUNDLE_REVISION
+            and old_binding.tool_environment.name in {
+                SKILL_TOOLS_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME})
     else:
         source_bundle_valid = old_bundle in role_module.HISTORICAL_BUNDLES and (
             old_bundle != role_module.BUNDLE_REVISION

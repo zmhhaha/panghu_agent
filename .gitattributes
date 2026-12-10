@@ -12,6 +12,7 @@ agent_service/read_film_revision_extension.mjs text eol=lf
 agent_service/read_inputs_extension.mjs text eol=lf
 agent_service/animation_method_output_write_extension.mjs text eol=lf
 agent_service/skill_tools_extension.mjs text eol=lf
+agent_service/joint_plan_skill_tools_extension.mjs text eol=lf
 agent_service/read_compilation_input_extension.mjs text eol=lf
 agent_service/read_compilation_evidence_extension.mjs text eol=lf
 agent_service/checked_compilation_extension.mjs text eol=lf

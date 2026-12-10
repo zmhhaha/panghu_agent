@@ -21,7 +21,8 @@ from agent_service.skill_tool_evidence import (
     SkillToolObserver, load_skill_bundle, validate_tool_evidence,
 )
 from agent_service.skill_tools import (
-    SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE, skill_tools_environment_revision,
+    JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE,
+    skill_tools_environment_revision,
     verified_skill_tools_extensions,
 )
 
@@ -194,6 +195,44 @@ def test_registered_node_tools_feed_exact_host_observer_without_bulk_skill_promp
     evidence = observer.finish(str(uuid4()))
     assert [row['tool_name'] for row in evidence['events']] == ['skill_search', 'skill_read']
     assert evidence['events'][1]['receipt']['package_sha256'] == package_sha
+
+
+def test_technical_skill_environment_limits_failed_and_concurrent_calls(tmp_path):
+    binary = shutil.which('node')
+    if not binary:
+        pytest.skip('Node required for the real technical Skill tool registration')
+    snapshot, packages, package_sha = fixture()
+    for file in bundle_files(snapshot, packages):
+        path = tmp_path / 'inputs' / file.name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(file.content())
+    inputs_extension, technical_extension = verified_skill_tools_extensions(JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME)
+    assert inputs_extension.name == 'read_skill_task_extension.mjs'
+    assert technical_extension.name == 'joint_plan_skill_tools_extension.mjs'
+    assert 'skill_tools_extension.mjs' in {path.name for path in verified_skill_tools_extensions()}
+    script = r'''
+      const tools = new Map();
+      (await import(process.argv[1])).default({ registerTool: tool => tools.set(tool.name, tool) });
+      const signal = new AbortController().signal;
+      const call = (name, id, args) => tools.get(name).execute(id, args, signal);
+      const results = await Promise.allSettled([
+        call('skill_search', 'search-1', {query: 'grouping'}),
+        call('skill_search', 'search-2', {query: 'grouping'}),
+        call('skill_read', 'read-bad', {package_sha256: 'f'.repeat(64)}),
+        call('skill_read', 'read-2', {package_sha256: process.argv[2]}),
+        call('skill_read', 'read-3', {package_sha256: process.argv[2]}),
+        call('skill_read', 'read-4', {package_sha256: process.argv[2]}),
+      ]);
+      process.stdout.write(JSON.stringify(results.map(row =>
+        row.status === 'fulfilled' ? row.value.details.receipt : row.reason.message)));
+    '''
+    result = subprocess.run([binary, '--input-type=module', '-e', script, technical_extension.as_uri(),
+        package_sha], cwd=tmp_path, encoding='utf-8', capture_output=True, check=True, timeout=20)
+    search, search_blocked, read_bad, read_a, read_b, read_blocked = json.loads(result.stdout)
+    assert search['schema'] == 'video.animation-skill-search.v1'
+    assert search_blocked == read_blocked == 'joint_plan_skill_lookup_budget_exhausted'
+    assert read_bad == 'animation_skill_tool_invalid'
+    assert read_a == read_b and read_a['package_sha256'] == package_sha
 
 
 @pytest.mark.parametrize('mode', ['native', 'self-report', 'tampered-native', 'pending-native'])

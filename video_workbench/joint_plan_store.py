@@ -214,7 +214,7 @@ class JointPlanStore:
     @staticmethod
     def _public_staged(staged):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
-            'creative_result_sha256', 'technical_input_sha256', 'technical_job_id') if key in staged}
+            'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id') if key in staged}
         if 'creative_partial' in staged:
             partial = staged['creative_partial']
             result = partial['result']
@@ -318,7 +318,13 @@ class JointPlanStore:
             version['rendering_admission'] = admission
         version['adoptable'] = (not version['stale'] and (admission is None or admission['compatible'])
             and self._editorial_approved(version)
+            and self._production_adapted(version)
             and version.get('resource_planning', {}).get('status', 'completed') == 'completed')
+
+    @staticmethod
+    def _production_adapted(version):
+        adaptation = version.get('staged_adaptation')
+        return adaptation is None or adaptation['mapping']['status'] == 'ready'
 
     @staticmethod
     def _editorial_approved(version):
@@ -486,7 +492,7 @@ class JointPlanStore:
             if refinement is not None:
                 document['refinement'] = dict(refinement,
                     previous_plan={key: base_version['result'][key] for key in PLAN_CONTENT_FIELDS})
-            staged = self.staged_enabled and refinement is None
+            staged = self.staged_enabled and (refinement is None or 'staged_adaptation' in base_version)
             domains = ('script', 'storyboard')
             library = self.store.narrative_library
             snapshots = (library.narrative_snapshots(self.store.narrative_publisher or owner, domains)
@@ -638,6 +644,7 @@ class JointPlanStore:
                             (owner, project_id)).fetchone()
         _require(latest is not None and latest['id'] == version['id']
             and not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+        _require(self._production_adapted(version), 'joint_plan_production_adaptation_pending', 409)
         _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
         stage = source.get('resource_planning')
         _require(request['expected_joint_input_sha256'] == source['input_sha256']
@@ -1008,13 +1015,23 @@ class JointPlanStore:
                         event['receipt']['package_sha256'] for event in evidence['events']
                         if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'})
                 if delivered is not None:
-                    result = delivered['result']
+                    result = delivered.get('technical_result', delivered['result'])
+                adaptation = None
                 if staged:
                     from agent_service.profiles.video_joint_plan_staged_contract import (
                         creative_wikiskill_uses, validate_technical_result,
                     )
                     technical_input, _ = self.staged_input(op)
-                    result = validate_technical_result(result, technical_input, **evidence_options)
+                    checked = validate_technical_result(result, technical_input, **evidence_options)
+                    if 'scene_adaptation' in checked:
+                        adaptation = checked['scene_adaptation']
+                        result = checked['result']
+                        if delivered is not None:
+                            _require(delivered.get('scene_adaptation') == adaptation and delivered['result'] == result,
+                                'joint_plan_staged_adaptation_changed', 409)
+                        staged['technical_result_sha256'] = digest(checked['technical_result'])
+                    else:
+                        result = checked
                     staged['technical_job_id'] = op['job_id']
                 else:
                     result = validate_joint_plan_result(result, op['input_sha256'], op['document'], **evidence_options)
@@ -1025,6 +1042,10 @@ class JointPlanStore:
                     version['refinement'] = op['refinement']
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    if adaptation is not None:
+                        version['staged_adaptation'] = dict(mapping=adaptation,
+                            draft_sha256=digest(dict(result=result, mapping=adaptation,
+                                technical_result_sha256=staged['technical_result_sha256'])))
                     sound_references = staged['binding'].get('sound_references')
                     if sound_references:
                         version['offered_staged_sound_references'] = sound_references
@@ -1047,6 +1068,9 @@ class JointPlanStore:
                 if delivered is not None:
                     version['skill_tool_evidence'] = delivered['evidence']
                 admission = self._rendering_admission(version, op.get('rendering_capabilities'))
+                if resource_planning and not self._production_adapted(version):
+                    resource_planning = False
+                    version['resource_planning'] = dict(status='blocked', error='joint_plan_production_adaptation_pending')
                 if resource_planning and admission is not None and not admission['compatible']:
                     resource_planning = False
                     version['resource_planning'] = dict(status='blocked', error=admission['error'])
@@ -1161,6 +1185,25 @@ class JointPlanStore:
                    (edited['id'], owner, project_id, edited['operation_id'], encoded))
         return edited
 
+    def confirm_staged_draft(self, owner, project_id, version_id, expected_revision, draft_sha256):
+        with self.store.transaction() as db:
+            project = self.store._project(db, owner, project_id)
+            self.store._revision(project, expected_revision)
+            version = self._version(db, owner, version_id)
+            _require(version['project_id'] == project_id, 'not_found', 404)
+            head = self._head(db, owner, project_id)
+            _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+            adaptation = version.get('staged_adaptation')
+            _require(adaptation is not None and adaptation['draft_sha256'] == draft_sha256,
+                'joint_plan_staged_draft_changed', 409)
+            _require(not self._production_adapted(version), 'joint_plan_staged_draft_already_adapted', 409)
+            if 'confirmation' not in adaptation:
+                previous_size = _size(version)
+                adaptation['confirmation'] = dict(draft_sha256=draft_sha256, confirmed_at=time.time())
+                self._capacity(db, project_id, extra_bytes=_size(version) - previous_size)
+                db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version_id))
+            return adaptation['confirmation']
+
     def adopt(self, owner, project_id, request):
         fields = {'expected_revision', 'version_id', 'expected_head_version_id'}
         _require(type(request) is dict and fields <= set(request) <= fields | {'communication_objectives'}
@@ -1176,6 +1219,7 @@ class JointPlanStore:
             head = self._head(db, owner, project_id)
             _require(head['version_id'] == request['expected_head_version_id'], 'joint_plan_head_conflict', 409)
             _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+            _require(self._production_adapted(version), 'joint_plan_production_adaptation_pending', 409)
             _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
             admission = self._rendering_admission(version, capabilities)
             if version['id'] != head['version_id'] and admission is not None and not admission['compatible']:
@@ -1198,6 +1242,7 @@ class JointPlanStore:
             _require(type(edits) is dict, 'joint_plan_shot_objective_invalid')
             editing_adopted = version['id'] == head['version_id']
             if edits:
+                _require('staged_adaptation' not in version, 'joint_plan_staged_objective_refinement_required', 409)
                 version = self._with_edited_objectives(db, owner, project_id, version, edits)
             if version['id'] != head['version_id']:
                 result = version['result']
@@ -1236,6 +1281,12 @@ class JointPlanStore:
                 project['joint_plan'] = dict(version_id=version['id'],
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
+                if 'staged_adaptation' in version:
+                    mapping = version['staged_adaptation']['mapping']
+                    scene_ids = {scene['joint_plan']['segment_id']: scene['id'] for scene in scenes}
+                    project['joint_plan']['scene_adaptation'] = dict(mapping, scenes=[
+                        dict(row, project_scene_id=scene_ids[row['scene_segment_id']]) for row in mapping['scenes']
+                    ])
                 project.pop('workflow_needs_plan', None)
                 if 'rendering_intent' in result:
                     project['joint_plan']['rendering_intent'] = deepcopy(result['rendering_intent'])

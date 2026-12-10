@@ -11,6 +11,7 @@ from .video_explanation_contract import _fields, _number, _pronunciation, _requi
 from .video_joint_plan_mixed_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, validate_joint_plan_input, validate_joint_plan_result,
 )
+from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots
 from .video_references import preserve_project_references
 
 CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
@@ -18,8 +19,11 @@ CREATIVE_RESULT_SCHEMA = 'video-joint-plan-creative-result.v1'
 CREATIVE_PARTIAL_SCHEMA = 'video-joint-plan-creative-partial.v1'
 CREATIVE_PARTIAL_REASONS = (*MODEL_REQUEST_BUDGET_CODES, 'creative_step_timed_out')
 TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
+TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-technical-result.v1'
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
 CREATIVE_EVIDENCE_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-2'
+MULTI_SHOT_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-3'
+EVIDENCE_INSTRUCTION_REVISIONS = (CREATIVE_EVIDENCE_INSTRUCTION_REVISION, MULTI_SHOT_INSTRUCTION_REVISION)
 _STAGE_WIKISKILL_LIBRARIES = {
     'script': {'script', 'whole_script'},
     'narration': {'sound_narration'},
@@ -209,7 +213,10 @@ def _validate_stage_wikiskill_uses(stage, value, planning_input, binding):
     rows = value['wikiskill_uses']
     _require(type(rows) is list and len(rows) <= 24, 'joint_plan_wikiskill_uses_invalid')
     offered = _wikiskill_sources(planning_input, binding)
-    segments = {row['segment_id']: row for row in value['scenes' if stage == 'storyboard' else 'segments']}
+    rows_by_segment = {}
+    stage_rows = value.get('shots', value.get('scenes')) if stage == 'storyboard' else value['segments']
+    for entry in stage_rows:
+        rows_by_segment.setdefault(entry['segment_id'], []).extend(_segment_prose(stage, entry))
     seen = set()
     for row in rows:
         _fields(row, {'id', 'library', 'segment_id', 'excerpt', 'reason'})
@@ -218,9 +225,9 @@ def _validate_stage_wikiskill_uses(stage, value, planning_input, binding):
         library, identity, segment = row['library'], row['id'], row['segment_id']
         key = (library, identity, segment)
         _require(library in _STAGE_WIKISKILL_LIBRARIES[stage] and (library, identity) in offered
-                 and segment in segments and key not in seen, 'joint_plan_wikiskill_use_unbound')
+                 and segment in rows_by_segment and key not in seen, 'joint_plan_wikiskill_use_unbound')
         seen.add(key)
-        _require(any(row['excerpt'] in text for text in _segment_prose(stage, segments[segment])),
+        _require(any(row['excerpt'] in text for text in rows_by_segment[segment]),
                  'joint_plan_wikiskill_use_excerpt_mismatch')
 
 
@@ -232,6 +239,9 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
         _validate_script(value, planning_input)
     elif stage == 'narration':
         _validate_narration(value, prior['script'])
+    elif (binding or {}).get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+        _stage_fields(value, {'shots'})
+        validate_storyboard_shots(value['shots'], prior['script'], prior['narration'])
     else:
         _validate_storyboard(value, prior['script'], prior['narration'])
     if 'wikiskill_uses' in value:
@@ -347,11 +357,68 @@ def creative_projection(technical_input):
     return {**{key: script[key] for key in SCRIPT_FIELDS}, 'scenes': scenes}
 
 
+def _staged_skill_decisions(raw, storyboard, adaptation):
+    _require(type(raw) is list and len(raw) <= 256, 'joint_plan_skill_targets_invalid')
+    key_shots = {shot['shot_id'] for shot in storyboard['shots'] if shot['technique_priority'] == 'key'}
+    targets_by_package = {}
+    decisions = []
+    for row in raw:
+        _fields(row, {'package_sha256', 'action', 'reason', 'shot_ids'})
+        package, shot_ids = row['package_sha256'], row['shot_ids']
+        _require(type(package) is str and re.fullmatch('[0-9a-f]{64}', package)
+                 and package not in targets_by_package and row['action'] in ('apply', 'adapt', 'reject')
+                 and type(shot_ids) is list and len(shot_ids) <= len(key_shots)
+                 and all(type(shot_id) is str and shot_id in key_shots for shot_id in shot_ids)
+                 and len(shot_ids) == len(set(shot_ids))
+                 and bool(shot_ids) == (row['action'] != 'reject'), 'joint_plan_skill_targets_invalid')
+        targets = set(shot_ids)
+        targets_by_package[package] = targets
+        scene_ids = [scene['scene_segment_id'] for scene in adaptation['scenes'] if targets.intersection(scene['shot_ids'])]
+        decisions.append(dict(package_sha256=package, action=row['action'], reason=row['reason'],
+                              segment_ids=scene_ids))
+    for scene in adaptation['scenes']:
+        for option in scene['options']:
+            package = option['case_package_sha256']
+            _require(package is None or set(scene['shot_ids']) & targets_by_package.get(package, set()),
+                     'joint_plan_scene_option_evidence_invalid')
+    return decisions
+
+
+def _validate_multishot_result(result, document, *, read_package_sha256s=None, tool_evidence_sha256=None):
+    _fields(result, {'schema_version', 'input_sha256', 'shot_selections', 'scene_groups',
+        'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'})
+    evidence_sha = result['skill_tool_evidence_sha256']
+    _require(result['schema_version'] == TECHNICAL_RESULT_SCHEMA and result['input_sha256'] == digest(document),
+             'joint_plan_input_binding_mismatch')
+    _require(type(evidence_sha) is str and re.fullmatch('[0-9a-f]{64}', evidence_sha)
+             and (tool_evidence_sha256 is None or tool_evidence_sha256 == evidence_sha),
+             'joint_plan_skill_evidence_mismatch')
+    _require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    script, narration, storyboard = (row['result'] for row in document['creative_result']['stages'])
+    planning = document['creative_input']['planning_input']
+    scenes, adaptation = adapt_production_scenes(script, narration, storyboard, result['shot_selections'],
+        result['scene_groups'], allowed_engines=planning['allowed_engines'],
+        read_package_sha256s=set(read_package_sha256s or ()))
+    decisions = _staged_skill_decisions(result['skill_decisions'], storyboard, adaptation)
+    projection = dict(schema_version='video-joint-plan-result.v2', input_sha256=digest(planning),
+        **{key: script[key] for key in SCRIPT_FIELDS}, scenes=scenes, method_decision=None, warnings=result['warnings'])
+    if planning.get('skill_catalog') is not None:
+        projection.update(skill_decisions=decisions, skill_tool_evidence_sha256=evidence_sha)
+    else:
+        _require(not decisions, 'joint_plan_skill_not_offered')
+    checked = validate_joint_plan_result(projection, digest(planning), planning, require_spatial_review=True,
+        read_package_sha256s=read_package_sha256s, tool_evidence_sha256=tool_evidence_sha256)
+    return dict(result=checked, scene_adaptation=adaptation, technical_result=deepcopy(result))
+
+
 def validate_technical_result(result, technical_input, **evidence_options):
     document = validate_technical_input(technical_input)
     creative_input = document['creative_input']
     planning = creative_input['planning_input']
-    if creative_input['binding'].get('instruction_revision') == CREATIVE_EVIDENCE_INSTRUCTION_REVISION:
+    revision = creative_input['binding'].get('instruction_revision')
+    if revision == MULTI_SHOT_INSTRUCTION_REVISION:
+        return _validate_multishot_result(result, document, **evidence_options)
+    if revision == CREATIVE_EVIDENCE_INSTRUCTION_REVISION:
         _require(type(result) is dict and result.get('narrative_wikiskill_uses', []) == [],
                  'joint_plan_technical_creative_attribution_forbidden')
     checked = validate_joint_plan_result(result, digest(planning), planning,
