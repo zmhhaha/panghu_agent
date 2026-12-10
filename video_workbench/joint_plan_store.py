@@ -40,6 +40,7 @@ MAX_TOTAL_JSON_BYTES = 128 * 1024 * 1024
 # These limits measure stored JSON, not SQLite/WAL disk usage.
 OUTPUT_RESERVE_BYTES = 1024 * 1024 + 16384
 SKILL_OUTPUT_RESERVE_BYTES = OUTPUT_RESERVE_BYTES + 2 * 1024 * 1024
+STAGED_CREATIVE_RESERVE_BYTES = 1024 * 1024 + 16384
 RENDERING_CAPABILITIES_CACHE_SECONDS = 15
 RENDERING_CAPABILITIES_CACHE_SIZE = 64
 PLANNING_WIKISKILL_GUIDANCE = (
@@ -91,12 +92,14 @@ def _read_skill_references(version, segment_id):
 
 class JointPlanStore:
     def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False,
-                 narrative_attribution=False):
+                 narrative_attribution=False, staged_enabled=False):
         self.store = store
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
         self.rendering_foundation = rendering_foundation
         self.narrative_attribution = narrative_attribution
+        _require(type(staged_enabled) is bool)
+        self.staged_enabled = staged_enabled
         self.rendering_capabilities = None
         self.resource_producer_catalog = None
         self._rendering_capabilities_cache = OrderedDict()
@@ -203,7 +206,14 @@ class JointPlanStore:
             value['whole_script_references'] = op['whole_script_references']
         if 'editorial_review' in op:
             value['editorial_review'] = {key: op['editorial_review'].get(key) for key in ('status', 'error', 'job_id')}
+        if 'staged' in op:
+            value['staged'] = JointPlanStore._public_staged(op['staged'])
         return value
+
+    @staticmethod
+    def _public_staged(staged):
+        return {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
+            'creative_result_sha256', 'technical_input_sha256', 'technical_job_id') if key in staged}
 
     @staticmethod
     def _op(db, operation_id, owner=None):
@@ -526,6 +536,12 @@ class JointPlanStore:
                 op['output_reserve_bytes'] = SKILL_OUTPUT_RESERVE_BYTES
             if editorial_skill is not None:
                 op['editorial_skill'] = editorial_skill
+            if self.staged_enabled and refinement is None:
+                op['staged'] = dict(phase='creative', binding=dict(project_id=project_id,
+                    project_revision=request['expected_revision'], project_input_sha256=op['input_binding_sha256'],
+                    workflow_brief_generation=project.get('workflow_brief_generation'),
+                    rendering_capabilities=capabilities, library_binding=library_binding))
+                op['output_reserve_bytes'] = op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) + STAGED_CREATIVE_RESERVE_BYTES
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
             db.execute('INSERT INTO joint_plan_operations VALUES (?, ?, ?, ?, ?, ?)',
@@ -672,11 +688,19 @@ class JointPlanStore:
                 joint_result_sha256=digest(version['result']), extra_resource_job_budget=1, maximum_recoveries=1)
             proof_fields = ('job_id', 'state', 'pins', 'attempt', 'stop_proof', 'stop_proven')
             if stage is None:
+                planner_profiles = [('video.joint-plan.v3', revision) for revision in ('1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION)]
+                planner_ref = 'video-joint-plan:' + operation_id
+                staged = source.get('staged')
+                if staged is not None:
+                    planner_route = staged['binding']['agent_routes']['technical']
+                    planner_profiles = [(planner_route['profile'], planner_route['profile_revision'])]
+                    planner_ref = 'video-joint-plan-technical:' + operation_id
+                    _require(source_job.get('pins', {}).get('execution_binding') == planner_route['execution_binding'],
+                        'joint_plan_resource_recovery_stop_unproven', 409)
                 _require(source_job.get('job_id') == source['job_id']
-                    and source_job.get('business_ref') == 'video-joint-plan:' + operation_id
+                    and source_job.get('business_ref') == planner_ref
                     and source_job.get('state') == 'completed'
-                    and any(stopped(source_job, 'video.joint-plan.v3', revision)
-                            for revision in ('1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION)),
+                    and any(stopped(source_job, profile, revision) for profile, revision in planner_profiles),
                     'joint_plan_resource_recovery_stop_unproven', 409)
                 observed = {key: deepcopy(source_job[key]) for key in proof_fields}
                 lineage.update(mode='blocked_rendering_admission', source_planner_stop=observed,
@@ -751,6 +775,68 @@ class JointPlanStore:
     def _content_from_document(document):
         return {key: value for key, value in document.items() if key not in {'method_delivery', 'skill_catalog'}}
 
+    def freeze_staged(self, operation_id, route_bindings):
+        from agent_service.profiles.video_joint_plan_staged import STAGED_INSTRUCTION_REVISION, PROMPT_SHA256S
+        from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
+
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id)
+            staged = op['staged']
+            if op['status'] not in ACTIVE or op['cancel_requested'] or 'creative_input_sha256' in staged:
+                return op
+            _require(op['method_prepared'] and staged['phase'] == 'creative', 'joint_plan_staged_input_not_ready', 409)
+            old_size = _size(op)
+            staged['binding'].update(agent_routes=deepcopy(route_bindings),
+                instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S))
+            creative_input = make_creative_input(op['document'], staged['binding'])
+            staged['creative_input_sha256'] = digest(creative_input)
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size)
+            self._write_op(db, op)
+            return op
+
+    @staticmethod
+    def staged_input(op):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, make_technical_input
+
+        staged = op['staged']
+        creative_input = make_creative_input(op['document'], staged['binding'])
+        creative_sha = staged['creative_input_sha256']
+        _require(digest(creative_input) == creative_sha, 'joint_plan_staged_input_changed', 409)
+        if staged['phase'] == 'creative':
+            return creative_input, creative_sha
+        creative_result = staged['creative_result']
+        _require(digest(creative_result) == staged['creative_result_sha256'], 'joint_plan_staged_result_changed', 409)
+        technical_input = make_technical_input(creative_input, creative_result)
+        technical_sha = staged['technical_input_sha256']
+        _require(digest(technical_input) == technical_sha, 'joint_plan_staged_input_changed', 409)
+        return technical_input, technical_sha
+
+    def complete_creative(self, operation_id, job_id, result):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_technical_input, validate_creative_result
+
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id)
+            staged = op['staged']
+            if op['status'] not in ACTIVE or staged['phase'] != 'creative' or op['job_id'] != job_id:
+                return self._public(op)
+            old_size = _size(op)
+            if op['cancel_requested']:
+                op.update(status='cancelled', error=None)
+            elif time.time() >= op['deadline_at']:
+                op.update(status='timed_out', error='joint_plan_result_after_deadline')
+            else:
+                document, _ = self.staged_input(op)
+                validate_creative_result(result, document)
+                _require(_size(result) <= STAGED_CREATIVE_RESERVE_BYTES - 8192, 'joint_plan_creative_result_too_large', 413)
+                technical_input = make_technical_input(document, result)
+                staged.update(phase='technical', creative_job_id=job_id, creative_result=deepcopy(result),
+                    creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
+                op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
+                    cancel_attempts=0, next_cancel_at=0.0, output_reserve_bytes=op['output_reserve_bytes'] - STAGED_CREATIVE_RESERVE_BYTES)
+                self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size - STAGED_CREATIVE_RESERVE_BYTES)
+            self._write_op(db, op)
+            return self._public(op)
+
     def operation(self, operation_id, owner=None):
         with self.store.transaction() as db:
             op = self._op(db, operation_id, owner)
@@ -766,22 +852,23 @@ class JointPlanStore:
             return [op for row in db.execute('SELECT document FROM joint_plan_operations')
                     if (op := json.loads(row['document']))['status'] in ACTIVE]
 
-    def update_operation(self, operation_id, **fields):
+    def update_operation(self, operation_id, *, expected_stage=None, **fields):
         _require(set(fields) <= {'status', 'error', 'job_id', 'input_ref'})
         if 'status' in fields:
             _require(type(fields['status']) is str and fields['status'] in ACTIVE | TERMINAL)
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] in TERMINAL:
+            if op['status'] in TERMINAL or expected_stage is not None and op['staged']['phase'] != expected_stage:
                 return op
             op.update(fields)
             self._write_op(db, op)
             return op
 
-    def claim_submission(self, operation_id):
+    def claim_submission(self, operation_id, *, expected_stage=None):
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] not in ACTIVE or op['submit_attempted']:
+            if (op['status'] not in ACTIVE or op['submit_attempted']
+                    or expected_stage is not None and op['staged']['phase'] != expected_stage):
                 return None
             if op['cancel_requested'] or time.time() >= op['deadline_at']:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
@@ -792,13 +879,14 @@ class JointPlanStore:
             self._write_op(db, op)
             return claimed
 
-    def claim_cancellation(self, operation_id, *, now, retry_delays):
+    def claim_cancellation(self, operation_id, *, now, retry_delays, expected_stage=None):
         _require(type(now) in (int, float) and 0 <= now <= 10 ** 12
                  and type(retry_delays) in (tuple, list) and 1 <= len(retry_delays) <= 4
                  and all(type(delay) in (int, float) and 1 <= delay <= 60 for delay in retry_delays))
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] not in ACTIVE or not (op['cancel_requested'] or now >= op['deadline_at']):
+            if (op['status'] not in ACTIVE or not (op['cancel_requested'] or now >= op['deadline_at'])
+                    or expected_stage is not None and op['staged']['phase'] != expected_stage):
                 return None
             attempts = op['cancel_attempts']
             if attempts >= len(retry_delays):
@@ -821,10 +909,11 @@ class JointPlanStore:
                 self._write_op(db, op)
             return self._public(op)
 
-    def complete(self, operation_id, result, *, resource_planning=False):
+    def complete(self, operation_id, result, *, resource_planning=False, expected_stage=None):
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] not in ACTIVE or op['version_id'] is not None:
+            if (op['status'] not in ACTIVE or op['version_id'] is not None
+                    or expected_stage is not None and op['staged']['phase'] != expected_stage):
                 return self._public(op)
             old_size = _size(op)
             project = self.store._project(db, op['owner'], op['project_id'])
@@ -835,6 +924,8 @@ class JointPlanStore:
             else:
                 delivered = result if type(result) is dict and 'skill_delivery' in result else None
                 evidence_options = {}
+                staged = op.get('staged')
+                evidence_input_sha256 = staged['technical_input_sha256'] if staged else op['input_sha256']
                 if op['document'].get('skill_catalog') is not None:
                     from .animation_skill_production import validate_delivery
                     from agent_service.skill_tool_evidence import validate_tool_evidence
@@ -843,18 +934,26 @@ class JointPlanStore:
                     _require(delivery['catalog'] == op['document']['skill_catalog'],
                         'joint_plan_skill_catalog_mismatch', 409)
                     evidence = validate_tool_evidence(delivered['evidence'], delivery['catalog'], delivery['packages'],
-                        attempt_id=delivered['evidence']['attempt_id'], input_sha256=op['input_sha256'])
+                        attempt_id=delivered['evidence']['attempt_id'], input_sha256=evidence_input_sha256)
                     evidence_options = dict(tool_evidence_sha256=evidence['sha256'], read_package_sha256s={
                         event['receipt']['package_sha256'] for event in evidence['events']
                         if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'})
                 if delivered is not None:
                     result = delivered['result']
-                result = validate_joint_plan_result(result, op['input_sha256'], op['document'], **evidence_options)
+                if staged:
+                    from agent_service.profiles.video_joint_plan_staged_contract import validate_technical_result
+                    technical_input, _ = self.staged_input(op)
+                    result = validate_technical_result(result, technical_input, **evidence_options)
+                    staged['technical_job_id'] = op['job_id']
+                else:
+                    result = validate_joint_plan_result(result, op['input_sha256'], op['document'], **evidence_options)
                 version = dict(id=str(uuid4()), project_id=op['project_id'], operation_id=op['id'],
                     created_at=time.time(), input_sha256=op['input_sha256'],
                     input_binding_sha256=op['input_binding_sha256'], result=result)
                 if 'refinement' in op:
                     version['refinement'] = op['refinement']
+                if staged:
+                    version['staged'] = self._public_staged(staged)
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')

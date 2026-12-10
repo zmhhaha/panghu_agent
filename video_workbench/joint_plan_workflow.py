@@ -16,21 +16,28 @@ CANCEL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
 
 class JointPlanWorkflow:
     def __init__(self, store, gateway=None, *, enabled=False, method_adapter=None, resource_planner=None,
-                 editorial_gateway=None):
+                 editorial_gateway=None, staged_creative_gateway=None, staged_technical_gateway=None):
         if type(enabled) is not bool:
             raise ValueError('An explicit boolean joint_plan feature gate is required')
         self.store, self.gateway, self.enabled = store, gateway, enabled
         self.method_adapter = method_adapter
         self.resource_planner = resource_planner
+        self.staged_gateways = {'creative': staged_creative_gateway, 'technical': staged_technical_gateway}
         self.editorial_review = (JointPlanEditorialReview(store, editorial_gateway)
                                  if editorial_gateway is not None else None)
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.thread = None
 
-    def require_gateway(self):
+    @property
+    def configured(self):
+        return self.gateway is not None and (not self.store.staged_enabled or all(self.staged_gateways.values()))
+
+    def require_gateway(self, *, legacy=False):
         if not self.enabled:
             raise ServiceError('joint_plan_disabled', 503)
+        if self.store.staged_enabled and not legacy and not all(self.staged_gateways.values()):
+            raise ServiceError('staged_joint_plan_agent_not_configured', 503)
         if self.gateway is None:
             raise ServiceError('agent_not_configured', 503)
         return self.gateway
@@ -42,7 +49,7 @@ class JointPlanWorkflow:
 
     def start(self):
         # Disabling new admission must still drain already admitted jobs.
-        if self.gateway is not None and self.thread is None:
+        if (self.gateway is not None or any(self.staged_gateways.values())) and self.thread is None:
             self.thread = threading.Thread(target=self._run, name='video-joint-plan-reconcile', daemon=True)
             self.thread.start()
 
@@ -57,7 +64,7 @@ class JointPlanWorkflow:
             self.stopping.wait(2)
 
     def tick(self):
-        if self.gateway is None or not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(blocking=False):
             return
         try:
             for op in self.store.active_operations():
@@ -65,6 +72,9 @@ class JointPlanWorkflow:
                     self._step(op)
                 except ServiceError as exc:
                     current = self.store.operation(op['id'])
+                    expected_stage = op.get('staged', {}).get('phase')
+                    if expected_stage != current.get('staged', {}).get('phase'):
+                        continue
                     resource = current.get('resource_planning')
                     editorial = current.get('editorial_review')
                     if editorial and resource is None:
@@ -72,21 +82,21 @@ class JointPlanWorkflow:
                         self.store.update_editorial(op['id'], dict(error=exc.code),
                             terminal=None if editorial['submit_attempted'] or transient else 'failed')
                     elif resource and resource.get('submit_attempted') and not resource.get('stop_proven'):
-                        self.store.update_operation(op['id'], error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage, error=exc.code)
                     elif resource and self.resource_planner is not None:
                         self.resource_planner._update(op['id'], dict(stop_proven=True, error=exc.code), terminal='failed')
                     elif exc.status >= 500 and exc.code.startswith(('service_', 'http_')):
-                        self.store.update_operation(op['id'], error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage, error=exc.code)
                     else:
-                        self.store.update_operation(op['id'], status='failed', error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage, status='failed', error=exc.code)
                 except Exception:
                     LOG.exception('JointPlan reconciliation failed: %s', op['id'])
-                    self.store.update_operation(op['id'], error='reconciliation_failed')
+                    self.store.update_operation(op['id'], expected_stage=op.get('staged', {}).get('phase'),
+                                                error='reconciliation_failed')
         finally:
             self.lock.release()
 
     def _step(self, op):
-        gateway = self.gateway
         op = self.store.operation(op['id'])
         if op['status'] not in ACTIVE:
             return
@@ -103,27 +113,59 @@ class JointPlanWorkflow:
             else:
                 self.editorial_review.advance(op, enabled=self.enabled)
             return
+        stage = op.get('staged', {}).get('phase')
+        gateway = self.staged_gateways[stage] if stage else self.gateway
+        if gateway is None:
+            self.store.update_operation(op['id'], expected_stage=stage, error='joint_plan_agent_unavailable')
+            return
+
+        def update(**fields):
+            return self.store.update_operation(op['id'], expected_stage=stage, **fields)
+
         if not self.enabled and not op['submit_attempted'] and not op['job_id']:
-            self.store.update_operation(op['id'], status='cancelled', error='joint_plan_disabled')
+            update(status='cancelled', error='joint_plan_disabled')
             return
         if not op['job_id']:
             if not op['submit_attempted']:
                 if op['cancel_requested'] or time.time() >= op['deadline_at']:
-                    self.store.update_operation(op['id'], status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
+                    update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
                     return
                 if op['input_ref'] is None:
                     op = self.store.prepare(op['id'], self.method_adapter)
                     if op['cancel_requested'] or op['status'] not in ACTIVE:
                         return
-                    op = self.store.update_operation(op['id'], input_ref=gateway.upload(op['document']))
-                op = self.store.claim_submission(op['id'])
+                    if stage:
+                        staged = op['staged']
+                        if staged['phase'] != stage:
+                            return
+                        if 'creative_input_sha256' not in staged:
+                            if not all(self.staged_gateways.values()):
+                                raise ServiceError('staged_joint_plan_agent_not_configured', 503)
+                            routes = {phase: planner.binding(op['deadline_at'])
+                                      for phase, planner in self.staged_gateways.items()}
+                            op = self.store.freeze_staged(op['id'], routes)
+                            if op['cancel_requested'] or op['status'] not in ACTIVE or op['staged']['phase'] != stage:
+                                return
+                        document, _ = self.store.staged_input(op)
+                    else:
+                        document = op['document']
+                    op = update(input_ref=gateway.upload(document))
+                if stage:
+                    if op['staged']['phase'] != stage:
+                        return
+                    document, _ = self.store.staged_input(op)
+                    if gateway.binding(op['deadline_at']) != op['staged']['binding']['agent_routes'][stage]:
+                        raise ServiceError('joint_plan_staged_route_changed', 409)
+                else:
+                    document = op['document']
+                op = self.store.claim_submission(op['id'], expected_stage=stage)
                 if op is None:
                     return
                 try:
-                    job = gateway.submit(op['id'], op['document'], op['deadline_at'], input_ref=op['input_ref'])
+                    job = gateway.submit(op['id'], document, op['deadline_at'], input_ref=op['input_ref'])
                 except ServiceError as exc:
                     if exc.status >= 500 and exc.code.startswith(('service_', 'http_')):
-                        self.store.update_operation(op['id'], error='submission_uncertain')
+                        update(error='submission_uncertain')
                         return
                     raise
             else:
@@ -132,36 +174,46 @@ class JointPlanWorkflow:
                 except ServiceError as exc:
                     if exc.status == 404:
                         if time.time() >= op['deadline_at']:
-                            self.store.update_operation(op['id'], status='cancelled' if op['cancel_requested'] else 'timed_out',
-                                                        error='submission_unconfirmed')
+                            update(status='cancelled' if op['cancel_requested'] else 'timed_out', error='submission_unconfirmed')
                         return
                     raise
-            op = self.store.update_operation(op['id'], job_id=job['job_id'], error=None)
+            op = update(job_id=job['job_id'], error=None)
+        if op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase'):
+            return
         job = gateway.poll(op['job_id'])
         op = self.store.operation(op['id'])
-        if op['status'] not in ACTIVE:
+        if op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase'):
             return
         state = job['state']
         if state == 'completed':
             # No artifact fetch is needed for results the user discarded, or
             # whose local deadline has passed. complete() records the race.
-            result = None if op['cancel_requested'] or time.time() >= op['deadline_at'] else gateway.collect(
-                op['job_id'], op['input_sha256'], op['document'])
-            self.store.complete(op['id'], result, resource_planning=self.resource_planner is not None)
+            result = None
+            if not op['cancel_requested'] and time.time() < op['deadline_at']:
+                if stage and callable(getattr(gateway, 'verify_binding', None)):
+                    gateway.verify_binding(job, op['staged']['binding']['agent_routes'][stage])
+                document, checksum = self.store.staged_input(op) if stage else (op['document'], op['input_sha256'])
+                result = gateway.collect(op['job_id'], checksum, document)
+            if stage == 'creative':
+                self.store.complete_creative(op['id'], op['job_id'], result)
+            else:
+                self.store.complete(op['id'], result, resource_planning=self.resource_planner is not None,
+                                    expected_stage=stage)
         elif state in {'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
-            self.store.update_operation(op['id'], status='failed' if state == 'quarantined' else state,
-                error=None if state == 'cancelled' else 'agent_' + state)
+            update(status='failed' if state == 'quarantined' else state,
+                   error=None if state == 'cancelled' else 'agent_' + state)
         elif state == 'cancelling':
-            self.store.update_operation(op['id'], status='cancelling')
+            update(status='cancelling')
         elif state in {'queued', 'starting', 'running'} and (op['cancel_requested'] or time.time() >= op['deadline_at']):
-            claimed = self.store.claim_cancellation(op['id'], now=time.time(), retry_delays=CANCEL_RETRY_DELAYS)
+            claimed = self.store.claim_cancellation(op['id'], now=time.time(), retry_delays=CANCEL_RETRY_DELAYS,
+                                                    expected_stage=stage)
             if claimed is not None:
                 try:
                     gateway.cancel(op['job_id'])
                 except ServiceError as exc:
                     if exc.status >= 500:
-                        self.store.update_operation(op['id'], error='cancellation_uncertain')
+                        update(error='cancellation_uncertain')
                         return
                     raise
         else:
-            self.store.update_operation(op['id'], status='running', error=None)
+            update(status='running', error=None)

@@ -14,6 +14,14 @@ from agent_service.profiles.video_joint_plan import (INPUT_MAX_BYTES, OUTPUT_MAX
     planner_task)
 from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_SECONDS,
     VideoJointPlanMixedProfile)
+from agent_service.profiles.video_joint_plan_staged import (
+    CREATIVE_INPUT_MAX_BYTES, CREATIVE_INPUT_NAME, CREATIVE_PROFILE, CREATIVE_RESULT_MAX_BYTES,
+    CREATIVE_RESULT_NAME, PROFILE_REVISION as STAGED_PROFILE_REVISION, TECHNICAL_INPUT_MAX_BYTES,
+    TECHNICAL_INPUT_NAME, TECHNICAL_PROFILE, VideoJointPlanTechnicalProfile, creative_task, technical_task,
+)
+from agent_service.profiles.video_joint_plan_staged_contract import (
+    validate_creative_input, validate_creative_result, validate_technical_input, validate_technical_result,
+)
 from .mixed_rendering import validate_joint_plan_input, validate_joint_plan_result
 from .agent import VideoAgentGateway, _decode, _finite_number, _operation, _sha, _uuid
 from .skill_production_gateway import SkillProductionAgentGateway
@@ -237,6 +245,72 @@ class JointPlanMixedAgentGateway(JointPlanSkillAgentGateway):
     def _task(self, document, input_sha256):
         from agent_service.profiles.video_joint_plan_mixed import planner_task as task
         return task(document, input_sha256)
+
+
+class _StagedJointPlanBinding:
+    """Freeze the concrete advertised route rather than just a task profile name."""
+    _pin_fields = ('profile', 'profile_revision', 'engine', 'runtime_revision', 'image_digest', 'execution_binding')
+
+    def binding(self, deadline_at):
+        _require(_finite_number(deadline_at) and deadline_at > time.time(), 'joint_plan_deadline_expired', 409)
+        capabilities = self.capabilities()
+        rows = capabilities.get('profiles') if type(capabilities) is dict else None
+        matches = [row for row in (rows or []) if type(row) is dict and row.get('profile') == self.profile
+                   and row.get('profile_revision') == self.profile_revision] if type(rows) is list else []
+        _require(len(matches) == 1, 'service_staged_joint_plan_profile_unavailable', 503)
+        route = matches[0]
+        binding = route.get('execution_binding')
+        _require(route.get('configured') is True and route.get('ready') is True and route.get('supports_inputs') is True
+                 and all(key in route for key in self._pin_fields) and type(binding) is dict
+                 and _sha(binding.get('sha256')) and _sha(binding.get('model_policy_sha256')),
+                 'service_staged_joint_plan_profile_unavailable', 503)
+        return {key: route[key] for key in self._pin_fields}
+
+    def verify_binding(self, job, frozen):
+        pins = job.get('pins')
+        _require(type(pins) is dict and all(pins.get(key) == frozen[key] for key in self._pin_fields),
+                 'joint_plan_staged_route_changed', 409)
+
+
+class StagedJointPlanCreativeGateway(_StagedJointPlanBinding, JointPlanAgentGateway):
+    profile = CREATIVE_PROFILE
+    input_name, input_role, result_name = CREATIVE_INPUT_NAME, 'joint_plan_creative_input', CREATIVE_RESULT_NAME
+    input_limit, output_limit = CREATIVE_INPUT_MAX_BYTES, CREATIVE_RESULT_MAX_BYTES
+    business_prefix, key_prefix = 'video-joint-plan-creative:', 'joint-plan-creative-'
+    input_validator = staticmethod(validate_creative_input)
+    _task = staticmethod(creative_task)
+
+    def __init__(self, client):
+        super().__init__(client, STAGED_PROFILE_REVISION)
+
+    @staticmethod
+    def result_validator(result, input_sha256, document):
+        _require(input_sha256 == hashlib.sha256(canonical_bytes(document)).hexdigest(),
+                 'joint_plan_staged_input_changed', 409)
+        return validate_creative_result(result, document)
+
+
+class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAgentGateway):
+    profile = TECHNICAL_PROFILE
+    input_name, input_role = TECHNICAL_INPUT_NAME, 'joint_plan_technical_input'
+    input_limit = TECHNICAL_INPUT_MAX_BYTES
+    previous_profile_revisions = ()
+    business_prefix, idempotency_prefix = 'video-joint-plan-technical:', 'joint-plan-technical-'
+    validate_input = staticmethod(validate_technical_input)
+    profile_implementation = VideoJointPlanTechnicalProfile
+    _task = staticmethod(technical_task)
+
+    def __init__(self, client, skill_adapter):
+        super().__init__(client, skill_adapter, STAGED_PROFILE_REVISION)
+
+    def _delivery(self, document):
+        return super()._delivery(document['creative_input']['planning_input'])
+
+    @staticmethod
+    def validate_result(result, input_sha256, document, **evidence_options):
+        _require(input_sha256 == hashlib.sha256(canonical_bytes(document)).hexdigest(),
+                 'joint_plan_staged_input_changed', 409)
+        return validate_technical_result(result, document, **evidence_options)
 
 
 class HistoricalJointPlanAgentGateway(JointPlanAgentGateway):

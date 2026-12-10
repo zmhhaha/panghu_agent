@@ -77,6 +77,13 @@ def measured_package(config, policy, control_root):
         else:
             root = role.BUNDLE_ROOT
             role.verified_bundle()
+    elif policy.name in {'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1'}:
+        from .profiles import video_joint_plan_mixed as role
+        if pins.bundle_revision != role.BUNDLE_REVISION:
+            raise ServiceError('package_bundle_revision_unsupported', 503)
+        role.verified_bundle(pins.bundle_revision)
+        root = role.bundle_root(pins.bundle_revision)
+        mandatory = {'manifest.json', *role.BUNDLE_FILES}
     elif policy.name == 'video.resource-plan.v1':
         from .profiles.video_resource_plan import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
         root = BUNDLE_ROOT

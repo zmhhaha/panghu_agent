@@ -255,8 +255,18 @@ class PiDriver(_BaseDriver):
                         "tool_execution_start", "tool_execution_end"}:
                     self._emit(emit, "engine_progress", event=event["event"])
 
+            def execute_one(native_wire, native_workspace):
+                self._check(cancel, end)
+                self.runtime.execute(native_wire, native_workspace, forward, cancel)
+                self._check(cancel, end)
+
             diagnostic_stage = 'execute_native'
-            self.runtime.execute(wire, Path(workspace), forward, cancel)
+            profile = getattr(self.runtime, 'profile', None)
+            staged = getattr(profile, 'execute_native_stages', None)
+            if callable(staged):
+                staged(execute_one, wire, Path(workspace))
+            else:
+                self.runtime.execute(wire, Path(workspace), forward, cancel)
             diagnostic_stage = 'validate_completion'
             self._check(cancel, end)
             # PiRuntime supplies files, not a trusted return payload or billing.

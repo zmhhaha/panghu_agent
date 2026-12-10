@@ -372,6 +372,10 @@ def profile_model_call_limit(profile, configured):
         # Skill discovery/reads and writing the module each need a model turn;
         # the write's tool result also needs a final assistant turn.
         return min(configured, 16)
+    if profile == 'video.joint-plan-creative.v1':
+        return min(configured, 24)
+    if profile == 'video.joint-plan-technical.v1':
+        return min(configured, 8)
     if profile == 'video.joint-plan-editorial-review.v1':
         return min(configured, 6)
     if profile == 'video.animation-collaboration.v1':

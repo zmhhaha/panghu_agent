@@ -710,7 +710,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
                sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None,
-               refinement_timeline_review=None):
+               refinement_timeline_review=None, staged_joint_plan_enabled=None,
+               staged_creative_gateway=None, staged_technical_gateway=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -723,6 +724,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     joint_gate = joint_setting == '1' if joint_plan_enabled is None else joint_plan_enabled
     if type(joint_gate) is not bool:
         raise ValueError('An explicit boolean joint plan feature gate is required')
+    staged_setting = os.environ.get('VIDEO_STAGED_JOINT_PLAN_ENABLED', '0')
+    if staged_joint_plan_enabled is None and staged_setting not in {'0', '1'}:
+        raise ValueError('Invalid staged joint plan feature settings')
+    staged_gate = staged_setting == '1' if staged_joint_plan_enabled is None else staged_joint_plan_enabled
+    if type(staged_gate) is not bool:
+        raise ValueError('An explicit boolean staged joint plan feature gate is required')
     editorial_setting = os.environ.get('VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED', '0')
     if joint_plan_editorial_enabled is None and editorial_setting not in {'0', '1'}:
         raise ValueError('Invalid joint plan editorial review feature settings')
@@ -869,11 +876,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if joint_client is not None:
             joint_plan_gateway = JointPlanAgentGateway(joint_client,
                 os.environ.get('VIDEO_JOINT_PLAN_PROFILE_REVISION', '1'), skill_adapter=skill_adapter)
+    if isinstance(joint_plan_gateway, JointPlanAgentGateway):
+        from .joint_plan_gateway import StagedJointPlanCreativeGateway, StagedJointPlanTechnicalGateway
+
+        if staged_creative_gateway is None:
+            staged_creative_gateway = StagedJointPlanCreativeGateway(joint_plan_gateway.client)
+        if staged_technical_gateway is None and callable(getattr(skill_adapter, 'get_bundle', None)):
+            staged_technical_gateway = StagedJointPlanTechnicalGateway(joint_plan_gateway.client, skill_adapter)
     if rendering_foundation_enabled is None:
         rendering_foundation_enabled = os.environ.get('VIDEO_SPATIAL_FOUNDATION_PLANNING_ENABLED', '0') == '1'
     joint_plan_store = JointPlanStore(store, runtime_capabilities=creative_capabilities, skill_adapter=skill_adapter,
         rendering_foundation=rendering_foundation_enabled,
-        narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1')
+        narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1',
+        staged_enabled=staged_gate)
     if resource_planning_gateway is None:
         resource_settings = ResourcePlanningAgentSettings.from_env()
         if resource_settings is not None:
@@ -895,7 +910,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 editorial_settings.revision, skill_repository=evaluation_skills)
     joint_plan_workflow = JointPlanWorkflow(joint_plan_store, joint_plan_gateway, enabled=joint_gate,
         method_adapter=skill_adapter if callable(getattr(skill_adapter, 'pin', None)) else method_adapter,
-        resource_planner=resource_planner, editorial_gateway=joint_plan_editorial_gateway)
+        resource_planner=resource_planner, editorial_gateway=joint_plan_editorial_gateway,
+        staged_creative_gateway=staged_creative_gateway, staged_technical_gateway=staged_technical_gateway)
     motion_workflow = MotionWorkflow(motion_store, motion_gateway, enabled=motion_gate,
                                     process_gateway=process_gateway, process_enabled=process_gate,
                                     creative_gateway=creative_gateway, creative_enabled=creative_gate,
@@ -1322,7 +1338,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     speech_voices=speech_client.voice_catalog if speech_client else [],
                     media_configured=production.enabled,
                     explanation_configured=enabled and explanation_gateway is not None,
-                    joint_plan_configured=joint_gate and joint_plan_gateway is not None,
+                    joint_plan_configured=joint_gate and joint_plan_workflow.configured,
                     production_runs_enabled=production_run_workflow.enabled,
                     production_refinement_enabled=refinement_workflow.enabled,
                     production_run_max_seconds=MAX_FILM_SECONDS if film_creation is not None or scene_space_adapter is not None else None,
@@ -1728,7 +1744,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/projects/{project_id}/joint-plan', status_code=202)
     def generate_joint_plan(project_id: str, body: JointPlanRequest, owner=Depends(mutation),
                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
-        joint_plan_workflow.require_gateway()
+        joint_plan_workflow.require_gateway(legacy=body.refinement is not None)
         with store.transaction() as db:
             project = store._project(db, owner, project_id)
             require_workflow_available(project)
@@ -1754,7 +1770,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def recover_joint_plan_resources(project_id: str, operation_id: str, body: JointPlanResourceRecovery,
                                      owner=Depends(mutation),
                                      idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
-        planner_gateway = joint_plan_workflow.require_gateway()
+        planner_gateway = joint_plan_workflow.require_gateway(legacy=True)
         if resource_planner is None:
             raise ServiceError('resource_planning_unavailable', 503)
         return resource_planner.recover(owner, project_id, operation_id, body.model_dump(exclude_unset=True),

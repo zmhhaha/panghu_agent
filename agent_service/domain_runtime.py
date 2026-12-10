@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 import os
 from pathlib import Path
 import shlex
@@ -46,6 +47,10 @@ class DomainExecutionProfile(ExecutionProfile):
         self.shared_project = policy.name.startswith('ppt.')
         self.agent_uid = self.preview_uid = self.control_root = None
         self._tool_observer = None
+        self._stage_prompt = None
+        self._collection_mounts = None
+        if callable(getattr(self.impl, 'execute_native_stages', None)):
+            self.execute_native_stages = partial(self.impl.execute_native_stages, self)
 
     @contextmanager
     def execution_context(self, context):
@@ -62,6 +67,10 @@ class DomainExecutionProfile(ExecutionProfile):
         if self._mounts is not None:
             self._mounts.close()
             self._mounts = None
+        if self._collection_mounts is not None:
+            self._collection_mounts.close()
+            self._collection_mounts = None
+        self._stage_prompt = None
         # Never remove backing files before the kernel confirms that their view
         # was unmounted. A failed release retains references and remains busy.
         if self._context_view is not None:
@@ -171,6 +180,8 @@ class DomainExecutionProfile(ExecutionProfile):
 
     def build_prompt(self, wire):
         self.validate(wire)
+        if self._stage_prompt is not None:
+            return self._stage_prompt
         text = self.impl.build_prompt(wire['task'])
         from .animation_method_output_tools import CHECKED_AUTHOR_ENVIRONMENTS
         if (self.policy.execution_binding is not None

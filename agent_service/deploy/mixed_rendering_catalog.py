@@ -11,6 +11,7 @@ from agent_service.contracts import digest
 from agent_service.deploy.animation_review_catalog import _model, _pool
 from agent_service.deploy.video_catalog import append_row, registry, require
 from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
+from agent_service.model_proxy import profile_model_call_limit
 from agent_service.profiles import implementation
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
@@ -23,14 +24,17 @@ from agent_service.worker_entry import HostConfig, PI_ADAPTER_REVISION, host_pol
 
 
 PROFILES = ('video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2')
-SUITES = {'video.joint-plan.v3': 'video.joint-plan-contract.v3',
+STAGED_PROFILES = ('video.joint-plan-creative.v1', 'video.joint-plan-technical.v1')
+SUITES = {'video.joint-plan-creative.v1': 'video.joint-plan-creative-contract.v1',
+    'video.joint-plan-technical.v1': 'video.joint-plan-technical-contract.v1',
+    'video.joint-plan.v3': 'video.joint-plan-contract.v3',
     'video.animation-film-module.v2': 'video.animation-film-module-contract.v2',
     'video.resource-plan.v2': 'video.resource-plan-contract.v2'}
 
 
 def role(profile):
-    require(profile in PROFILES, 'mixed_rendering_profile_invalid')
-    if profile == 'video.joint-plan.v3':
+    require(profile in PROFILES or profile in STAGED_PROFILES, 'mixed_rendering_profile_invalid')
+    if profile == JOINT_PLAN_PROFILE or profile in STAGED_PROFILES:
         from agent_service.profiles import video_joint_plan_mixed as module
     elif profile == 'video.animation-film-module.v2':
         from agent_service.profiles import video_animation_film_module_mixed as module
@@ -85,7 +89,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     model = _model(source_binding.model_policy if model_policy is None else model_policy,
                    model_capabilities, 'animation_production_model_policy_required')
     max_timeout_seconds = 1200 if profile == 'video.animation-film-module.v2' else 600
-    if profile == JOINT_PLAN_PROFILE and profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION:
+    if profile in STAGED_PROFILES or (profile == JOINT_PLAN_PROFILE
+            and profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         max_timeout_seconds = JOINT_PLAN_TIMEOUT_SECONDS
     contract = TaskContract.model_validate(dict(name=profile, revision=profile_revision,
         task_schema=handler.task_schema, output_schema=handler.output_schema,
@@ -158,7 +163,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
             worker_host_config_map=host_name, worker_pool_id=host_name,
             model_policy_sha256=digest(model.model_dump(mode='json')),
             required_model_capabilities=sorted(model_capabilities),
-            max_model_calls_per_attempt=16 if profile == 'video.animation-film-module.v2' else 8, route_enabled=False, pool_enabled=False,
+            max_model_calls_per_attempt=profile_model_call_limit(profile, 128),
+            route_enabled=False, pool_enabled=False,
             acceptance_created=False, uid_reserved=False)],
         bundles=[dict(bundle_revision=bundle_revision,
                       manifest_sha256=bundle_manifest_sha)],

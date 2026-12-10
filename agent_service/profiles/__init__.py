@@ -19,6 +19,12 @@ def implementation_for_binding(policy):
 
 
 def implementation(name, revision='1'):
+    if name in {'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1'}:
+        if revision != '1':
+            raise ValueError('No reviewed profile implementation')
+        from .video_joint_plan_staged import VideoJointPlanCreativeProfile, VideoJointPlanTechnicalProfile
+        return (VideoJointPlanCreativeProfile() if name == 'video.joint-plan-creative.v1'
+                else VideoJointPlanTechnicalProfile())
     if name == 'video.joint-plan.v3':
         from .video_joint_plan_mixed import JOINT_PLAN_TIMEOUT_PROFILE_REVISION, VideoJointPlanMixedProfile
         if revision not in {'1', JOINT_PLAN_TIMEOUT_PROFILE_REVISION}:

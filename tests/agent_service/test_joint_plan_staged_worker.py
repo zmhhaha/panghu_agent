@@ -1,0 +1,114 @@
+"""Exercise the staged Pi dispatch and stopped-worker handoff with a fixture runtime."""
+
+from datetime import datetime, timedelta, timezone
+from threading import Event
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from agent_service.contracts import InlineFile, canonical_bytes, digest
+from agent_service.domain_runtime import DomainExecutionProfile
+from agent_service.engines import EngineRequest, PiDriver, StopEvidence
+from agent_service.profiles import video_joint_plan_staged as profile
+from agent_service.profiles.video_joint_plan_staged_contract import (
+    CREATIVE_STAGES, make_creative_input, validate_creative_result,
+)
+from test_joint_plan_profile import document
+
+
+@pytest.mark.parametrize('broken_stage', [None, 'narration'])
+def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, broken_stage):
+    trace = []
+    attempt_id = str(uuid4())
+    source = document()
+    source['schema_version'] = 'video-joint-plan-input.v2'
+    input_doc = make_creative_input(source, dict(instruction_revision=profile.STAGED_INSTRUCTION_REVISION,
+        prompt_sha256s=profile.PROMPT_SHA256S))
+    input_file = InlineFile.from_bytes(profile.CREATIVE_INPUT_NAME, canonical_bytes(input_doc))
+    task = profile.creative_task(input_doc, input_file.sha256)
+    script = dict(summary='水滴扩散', understanding_goal='理解扩散', visual_style='蓝色水面',
+        continuity='同一滴水', segments=[dict(segment_id='s1', source_scene_ids=[], title='水滴',
+            understanding='理解波纹扩散', key_points=['扩散'], source_quotes=['先看水滴。'],
+            duration_seconds=8)])
+    narration = dict(segments=[dict(segment_id='s1', narration='先看水滴。', pronunciation={},
+                                   duration_seconds=8)])
+    storyboard = dict(scenes=[dict(segment_id='s1', visual_description='水滴落下，圆形波纹扩散。',
+        visual_steps=['水滴落下', '波纹向外扩散'], visual_relation='波纹由水滴落点向外扩散',
+        narration_excerpt='先看水滴。', spatial_review=None, expression='用连续的波纹表现扩散',
+        delivery_note='')])
+    outputs = dict(zip(CREATIVE_STAGES, (script, narration, storyboard)))
+    if broken_stage:
+        outputs[broken_stage] = {'segments': []}
+
+    class FixtureMount:
+        def __init__(self, workspace, _context):
+            self.workspace = workspace
+
+        def prepare(self):
+            root = self.workspace / 'inputs'
+            root.mkdir()
+            (root / input_file.name).write_bytes(input_file.content())
+
+        def close(self):
+            trace.append(('unmount', self.workspace.name))
+
+    monkeypatch.setattr(profile, 'ReadOnlyInputs', FixtureMount)
+    monkeypatch.setattr('agent_service.domain_runtime.ReadOnlyInputs', FixtureMount)
+    monkeypatch.setattr('agent_service.domain_runtime.implementation',
+                        lambda *_args: profile.VideoJointPlanCreativeProfile())
+    domain = DomainExecutionProfile(SimpleNamespace(name=profile.CREATIVE_PROFILE, revision='1',
+        runtime_revision='fixture', max_timeout_seconds=60, execution_binding=None),
+        profile.BUNDLE_REVISION)
+    workspace = tmp_path / attempt_id
+
+    class FixtureRuntime:
+        def __init__(self):
+            self.profile = domain
+
+        def execute(self, wire, workdir, sink, _cancel):
+            workdir.mkdir()
+            stage = workdir.parent.name
+            trace.append(('run', stage, wire['timeout_seconds'], wire['execution_deadline_at']))
+            domain.prepare_workspace(wire, workdir)
+            prompt = domain.build_prompt(wire)
+            for prior in CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]:
+                record = workspace / 'creative-steps' / (prior + '.json')
+                assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
+                assert f'"{prior}":' in prompt
+            (workdir / 'output.json').write_bytes(canonical_bytes(outputs[stage]))
+            sink({'type': 'runtime_finished'})
+
+    class Stopper:
+        def stop(self, identity):
+            assert identity == attempt_id
+            trace.append(('final_stop', identity))
+
+        def prove_stopped(self, identity):
+            return StopEvidence(identity, True, ('fixture',))
+
+    driver = PiDriver(FixtureRuntime(), Stopper(), enabled=True, wire_builder=domain.make_wire)
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=120)
+    request = EngineRequest(attempt_id, profile.CREATIVE_PROFILE, task, 60, deadline)
+    outcome = driver.execute_with_context(request, workspace, lambda _event: None, Event(),
+        context=SimpleNamespace(inputs=object(), checkpoint=None))
+    expected_stages = CREATIVE_STAGES[:2] if broken_stage else CREATIVE_STAGES
+    assert [row for row in trace if row[0] == 'run'] == [
+        ('run', name, 20, deadline.isoformat()) for name in expected_stages]
+    assert trace.count(('final_stop', attempt_id)) == 1
+    assert outcome.stopped is True
+    if broken_stage:
+        assert outcome.status == 'failed'
+        assert not (workspace / 'creative-steps' / 'narration.json').exists()
+        assert (workspace / 'creative-steps' / 'script.json').exists()
+    else:
+        assert outcome.status == 'completed'
+        envelope = SimpleNamespace(attempt_id=attempt_id, profile=profile.CREATIVE_PROFILE,
+            profile_revision='1', task=task, inputs=[input_file], checkpoint_inputs=[],
+            checkpoint_ref=None)
+        result_file, = domain.impl.collect_output(workspace, envelope, Stopper().prove_stopped(attempt_id))
+        assert result_file.name == profile.CREATIVE_RESULT_NAME
+        result = profile.decode_video_json(result_file.content())
+        assert validate_creative_result(result, input_doc) == result
+        assert [row['output_sha256'] for row in result['stages']] == [digest(outputs[name]) for name in expected_stages]
+    driver.release_context(request)

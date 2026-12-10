@@ -10,7 +10,7 @@ from agent_service.catalog import CATALOG_KEYS
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_worker_host import project_animation_worker_host
 from agent_service.deploy.mixed_rendering_catalog import (
-    PROFILES, SUITES, measure_mixed_rendering_bundle, prepare_joint_plan_budget_candidate,
+    PROFILES, STAGED_PROFILES, SUITES, measure_mixed_rendering_bundle, prepare_joint_plan_budget_candidate,
     prepare_mixed_rendering_catalog, role,
 )
 from agent_service.deploy.video_catalog import registry
@@ -54,6 +54,20 @@ def test_distinct_new_task_contract_and_disabled_binding_preserve_all_old_pins(p
     assert pins[role(profile).BUNDLE_REVISION] == role(profile).BUNDLE_MANIFEST_SHA256
     assert profile_model_call_limit(profile, 128) == (16 if 'film-module' in profile else 8)
     assert profile_model_call_limit(profile, 3) == 3
+
+
+@pytest.mark.parametrize('profile', STAGED_PROFILES)
+def test_staged_planning_prepares_two_independently_admitted_roles(profile):
+    current = public_config()
+    manifests, _ = measure_mixed_rendering_bundle(profile)
+    merged, hosts, report = prepare_mixed_rendering_catalog(current, profile=profile,
+        worker_image=IMAGE, resource_manifests=manifests, source_pool_id='existing-pool')
+    host = hosts[profile]
+    assert project_animation_worker_host(host) == host
+    assert host['profile']['enabled'] is False
+    assert host['profile']['max_timeout_seconds'] == JOINT_PLAN_TIMEOUT_SECONDS
+    assert merged['routes'][:-1] == current['routes']
+    assert report['combinations'][0]['max_model_calls_per_attempt'] == (24 if 'creative' in profile else 8)
 
 
 def test_historical_bundles_and_actual_baseline_prompts_retain_exact_identities():

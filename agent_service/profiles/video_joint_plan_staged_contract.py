@@ -1,0 +1,202 @@
+"""First-phase handoff between one creative job and one technical planning job."""
+from __future__ import annotations
+
+from copy import deepcopy
+import re
+
+from ..contracts import canonical_bytes, digest
+from ..video_shot_objective import validate_communication_objective, validate_spatial_review
+from .video_explanation_contract import _fields, _number, _pronunciation, _require, _strings, _text
+from .video_joint_plan_mixed_contract import (
+    INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, validate_joint_plan_input, validate_joint_plan_result,
+)
+from .video_references import preserve_project_references
+
+CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
+CREATIVE_RESULT_SCHEMA = 'video-joint-plan-creative-result.v1'
+TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
+CREATIVE_STAGES = ('script', 'narration', 'storyboard')
+MAX_CREATIVE_INPUT_BYTES = INPUT_MAX_BYTES + 64 * 1024
+MAX_TECHNICAL_INPUT_BYTES = 2 * 1024 * 1024
+SCRIPT_FIELDS = ('summary', 'understanding_goal', 'visual_style', 'continuity')
+
+
+def make_creative_input(planning_input, binding):
+    return validate_creative_input(dict(
+        schema_version=CREATIVE_INPUT_SCHEMA, planning_input=planning_input, binding=binding))
+
+
+def validate_creative_input(document):
+    _fields(document, {'schema_version', 'planning_input', 'binding'})
+    _require(document['schema_version'] == CREATIVE_INPUT_SCHEMA, 'joint_plan_creative_input_invalid')
+    validate_joint_plan_input(document['planning_input'])
+    binding = document['binding']
+    _require(type(binding) is dict and bool(binding)
+             and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    _require(len(canonical_bytes(document)) <= MAX_CREATIVE_INPUT_BYTES, 'joint_plan_input_too_large')
+    return deepcopy(document)
+
+
+def _validate_script(stage, planning_input):
+    _fields(stage, {*SCRIPT_FIELDS, 'segments'})
+    for key in SCRIPT_FIELDS:
+        _text(stage[key], 4000, prose=True)
+    segments = stage['segments']
+    _require(type(segments) is list and 1 <= len(segments) <= 24, 'joint_plan_creative_segments_invalid')
+    project_ids = {scene['scene_id'] for scene in planning_input['scenes']}
+    source_texts = [planning_input['project']['script'], *(scene['narration'] for scene in planning_input['scenes'])]
+    seen = set()
+    for segment in segments:
+        _fields(segment, {'segment_id', 'source_scene_ids', 'title', 'understanding',
+                          'key_points', 'source_quotes', 'duration_seconds'})
+        identifier = segment['segment_id']
+        _require(type(identifier) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', identifier)
+                 and identifier not in seen, 'joint_plan_creative_segment_id_invalid')
+        seen.add(identifier)
+        sources = segment['source_scene_ids']
+        _strings(sources, 0, 24, 100)
+        _require(set(sources) <= project_ids and len(set(sources)) == len(sources),
+                 'joint_plan_creative_source_scene_invalid')
+        _text(segment['title'], 160, prose=True)
+        _text(segment['understanding'], 500, prose=True)
+        _strings(segment['key_points'], 1, 6, 240, prose=True)
+        _strings(segment['source_quotes'], 1, 8, 4000)
+        _require(all(any(quote in source for source in source_texts) for quote in segment['source_quotes']),
+                 'joint_plan_source_quote_not_found')
+        _number(segment['duration_seconds'], 1, 60)
+
+
+def _validate_narration(stage, script):
+    _fields(stage, {'segments'})
+    segments = stage['segments']
+    _require(type(segments) is list and len(segments) == len(script['segments']),
+             'joint_plan_creative_segment_coverage')
+    for row, segment in zip(segments, script['segments']):
+        _fields(row, {'segment_id', 'narration', 'pronunciation', 'duration_seconds'})
+        _require(row['segment_id'] == segment['segment_id'], 'joint_plan_creative_segment_coverage')
+        _text(row['narration'], 2000, prose=True)
+        _number(row['duration_seconds'], 1, 60)
+        _pronunciation(row['pronunciation'], row['narration'], prose=True)
+        rules = row['pronunciation']
+        spoken = row['narration']
+        if rules:
+            pattern = '|'.join(re.escape(key) for key in sorted(rules, key=len, reverse=True))
+            spoken = re.sub(pattern, lambda match: rules[match.group()], spoken)
+        _require(len(spoken) <= 2000 and len(spoken.encode('utf-8')) <= 16 * 1024,
+                 'joint_plan_narration_requires_split')
+
+
+def _validate_storyboard(stage, script, narration):
+    _fields(stage, {'scenes'})
+    scenes = stage['scenes']
+    _require(type(scenes) is list and len(scenes) == len(script['segments']),
+             'joint_plan_creative_segment_coverage')
+    for scene, segment, recording in zip(scenes, script['segments'], narration['segments']):
+        _fields(scene, {'segment_id', 'visual_description', 'visual_steps', 'visual_relation',
+                        'narration_excerpt', 'spatial_review', 'expression', 'delivery_note'})
+        _require(scene['segment_id'] == segment['segment_id'], 'joint_plan_creative_segment_coverage')
+        _text(scene['visual_description'], 8000, prose=True)
+        _strings(scene['visual_steps'], 1, 10, 500, prose=True)
+        _text(scene['expression'], 2000, prose=True)
+        _text(scene['delivery_note'], 400, empty=True, prose=True)
+        if scene['spatial_review'] is not None:
+            validate_spatial_review(scene['spatial_review'])
+        validate_communication_objective(dict(understanding=segment['understanding'],
+            narration_excerpt=scene['narration_excerpt'], visual_relation=scene['visual_relation']),
+            recording['narration'])
+
+
+def validate_creative_stage(stage, value, planning_input, prior):
+    _require(stage in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
+    _require(type(prior) is dict and set(prior) == set(CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]),
+             'joint_plan_creative_step_order')
+    if stage == 'script':
+        _validate_script(value, planning_input)
+    elif stage == 'narration':
+        _validate_narration(value, prior['script'])
+    else:
+        _validate_storyboard(value, prior['script'], prior['narration'])
+    _require(len(canonical_bytes(value)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    return deepcopy(value)
+
+
+def creative_stage_input_sha256(creative_input, stage, prior):
+    return digest(dict(creative_input_sha256=digest(creative_input), step=stage,
+                       prior={name: digest(value) for name, value in prior.items()}))
+
+
+def make_creative_result(creative_input, outputs):
+    creative_input = validate_creative_input(creative_input)
+    _fields(outputs, CREATIVE_STAGES)
+    validated = {}
+    rows = []
+    for step in CREATIVE_STAGES:
+        value = validate_creative_stage(step, outputs[step], creative_input['planning_input'], validated)
+        rows.append(dict(step=step, input_sha256=creative_stage_input_sha256(creative_input, step, validated),
+                         output_sha256=digest(value), result=value))
+        validated[step] = value
+    result = dict(schema_version=CREATIVE_RESULT_SCHEMA, input_sha256=digest(creative_input), stages=rows)
+    _require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    return result
+
+
+def validate_creative_result(result, creative_input):
+    _fields(result, {'schema_version', 'input_sha256', 'stages'})
+    rows = result['stages']
+    _require(type(rows) is list and len(rows) == len(CREATIVE_STAGES), 'joint_plan_creative_step_order')
+    outputs = {}
+    for step, row in zip(CREATIVE_STAGES, rows):
+        _fields(row, {'step', 'input_sha256', 'output_sha256', 'result'})
+        _require(row['step'] == step, 'joint_plan_creative_step_order')
+        outputs[step] = row['result']
+    checked = make_creative_result(creative_input, outputs)
+    _require(checked == result, 'joint_plan_creative_result_binding_mismatch')
+    return checked
+
+
+def make_technical_input(creative_input, creative_result):
+    return validate_technical_input(dict(schema_version=TECHNICAL_INPUT_SCHEMA,
+        creative_input=creative_input, creative_result=creative_result))
+
+
+def validate_technical_input(document):
+    _fields(document, {'schema_version', 'creative_input', 'creative_result'})
+    _require(document['schema_version'] == TECHNICAL_INPUT_SCHEMA, 'joint_plan_technical_input_invalid')
+    validate_creative_result(document['creative_result'], document['creative_input'])
+    _require(len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, 'joint_plan_input_too_large')
+    return deepcopy(document)
+
+
+def creative_projection(technical_input):
+    script, narration, storyboard = (row['result'] for row in technical_input['creative_result']['stages'])
+    scenes = []
+    for segment, recording, board in zip(script['segments'], narration['segments'], storyboard['scenes']):
+        scene = {key: segment[key] for key in ('segment_id', 'source_scene_ids', 'title', 'key_points', 'source_quotes')}
+        scene.update({key: recording[key] for key in ('narration', 'pronunciation', 'duration_seconds')})
+        scene.update({key: board[key] for key in
+                      ('visual_description', 'visual_steps', 'spatial_review', 'expression', 'delivery_note')})
+        scene['communication_objective'] = dict(understanding=segment['understanding'],
+            narration_excerpt=board['narration_excerpt'], visual_relation=board['visual_relation'])
+        scenes.append(scene)
+    return {**{key: script[key] for key in SCRIPT_FIELDS}, 'scenes': scenes}
+
+
+def validate_technical_result(result, technical_input, **evidence_options):
+    document = validate_technical_input(technical_input)
+    planning = document['creative_input']['planning_input']
+    checked = validate_joint_plan_result(result, digest(planning), planning,
+                                         require_spatial_review=True, **evidence_options)
+    projection = creative_projection(document)
+    inputs = [planning['project']['script'], *(row['narration'] for row in planning['scenes']),
+              planning['instruction'], *(row['visual_description'] for row in planning['scenes'])]
+    projected_scenes = preserve_project_references(projection['scenes'], *inputs)
+    code = 'joint_plan_technical_changed_creative'
+    _require(all(checked[key] == projection[key] for key in SCRIPT_FIELDS)
+             and len(checked['scenes']) == len(projected_scenes), code)
+    for actual, expected in zip(checked['scenes'], projected_scenes):
+        for key, value in expected.items():
+            if key in {'expression', 'delivery_note'}:
+                _require(not value or actual[key] == value or actual[key].startswith(value + '\n'), code)
+            else:
+                _require(actual[key] == value, code)
+    return checked
