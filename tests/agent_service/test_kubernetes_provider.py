@@ -19,10 +19,11 @@ import httpx
 import pytest
 
 from agent_service.api import ApiSettings, create_app
-from agent_service.contracts import (ExecutionControl, ExecutionEnvelope, InlineFile, ProfilePolicy, ServiceError,
+from agent_service.contracts import (ExecutionControl, ExecutionEnvelope, InlineFile, ModelPolicy, ProfilePolicy, ServiceError,
     Principal, ProfileRegistry, WorkerResult, canonical_bytes, sign_receipt, validate_workspace_task)
 from agent_service.dispatcher import Dispatcher
 from agent_service.kubernetes_provider import FINALIZER, PREFIX, KubernetesPool, KubernetesWorkerAdapter
+from agent_service.model_proxy import CREATIVE_PLANNER_PROFILE, ModelGrantIssuer
 from agent_service.store import Store
 from agent_service.transport import RemoteWorkerAdapter
 
@@ -244,9 +245,10 @@ class WorkerHTTPFixture:
 
 
 class Harness:
-    def __init__(self, root, *, engine='pi', cold=False, auto_terminate=True):
+    def __init__(self, root, *, engine='pi', cold=False, auto_terminate=True, creative=False):
         self.clock, self.url = Clock(), 'sqlite:///' + str(root / 'queue.db')
-        policy = ProfilePolicy('workspace-task.v1', 'v1', engine, 'r1', 'sha256:' + 'a' * 64,
+        profile = CREATIVE_PLANNER_PROFILE if creative else 'workspace-task.v1'
+        policy = ProfilePolicy(profile, 'v1', engine, 'r1', 'sha256:' + 'a' * 64,
                                enabled=True, task_validator=validate_workspace_task)
         self.pool = KubernetesPool('workspace-' + engine, policy, 'agent-workers',
             'registry.internal/agent-worker@' + policy.image_digest, 'agent-host', ('10.244.0.0/16',), enabled=True,
@@ -262,15 +264,22 @@ class Harness:
         if reopen:
             self.store.close()
             self.store = Store(self.url, allow_sqlite=True, clock=self.clock)
+        options = {}
+        if self.pool.policy.name == CREATIVE_PLANNER_PROFILE:
+            options = dict(model_grant_issuer=ModelGrantIssuer(b'k' * 32),
+                model_policy=ModelPolicy(revision='r1', api_mode='openai-responses', provider='trusted',
+                    model='test-model', capabilities=('text', 'tool_calls')))
         self.adapter = KubernetesWorkerAdapter(self.store, self.pool, self.kube, MASTER_TOKEN, MASTER_RECEIPT,
-                                              client_factory=self.worker.factory, clock=self.clock)
+                                              client_factory=self.worker.factory, clock=self.clock, **options)
         self.dispatcher = Dispatcher(self.store, {self.pool.policy.engine: self.adapter}, clock=self.clock)
 
-    def submit(self, key='one', *, timeout_seconds=600):
+    def submit(self, key='one', *, timeout_seconds=600, step=None):
         policy = self.pool.policy
         request = {'api_version': '1', 'profile': policy.name, 'profile_revision': policy.revision,
             'business_ref': 'business-' + key, 'task': {'prompt': 'offline protocol fixture'},
             'inputs': [], 'timeout_seconds': timeout_seconds}
+        if step is not None:
+            request['task']['step'] = step
         return self.store.submit('tenant', 'ppt', key, request, policy.pins())[0]
 
     def current(self, job):
@@ -321,6 +330,40 @@ def test_admitted_control_survives_restart_without_reloading_inputs(make_harness
     assert len(h.progress(job)) == 2
     h.worker.complete(running['attempt_id'])
     assert h.dispatcher.tick()['state'] == 'completed'
+    assert len(h.worker.puts()) == 1
+
+
+@pytest.mark.parametrize(('step', 'expected_steps'), [
+    (None, ('script', 'narration', 'storyboard')),
+    ('narration', ('narration',)),
+])
+def test_creative_control_recreates_original_grants_after_restart(make_harness, monkeypatch, step, expected_steps):
+    h = make_harness(creative=True, auto_terminate=False)
+    job = h.submit(step=step)
+    running = h.dispatcher.dispatch_once()
+    assert running['state'] == 'running'
+    attempt = running['attempt_id']
+    original = h.worker.executions[attempt]['envelope']
+    issued = h.adapter._credentials(original)
+    assert tuple(issued['model_proxy_step_tokens']) == expected_steps
+    h.rebuild_control(reopen=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Creative control rebuilt the native envelope')
+
+    monkeypatch.setattr(h.store, '_worker_envelope', forbidden)
+    control = h.store.worker_control(job['job_id'], attempt, running['fence'])
+    assert control.creative_steps == expected_steps
+    assert h.adapter._credentials(control) == issued
+    h.clock.now += 30
+    assert h.dispatcher.reconcile()['state'] == 'running'
+    assert h.current(job)['lease_expires_at'] == h.clock.now + h.dispatcher.lease_seconds
+
+    h.clock.now = h.current(job)['lease_expires_at'] + 1
+    assert h.dispatcher.tick()['state'] == 'quarantined'
+    h.kube.terminate_pod(h.allocation(job)['pod_name'])
+    assert h.dispatcher.tick()['outcome']['error_code'] == 'quarantine_stopped'
+    assert h.allocation(job)['retired'] is True
     assert len(h.worker.puts()) == 1
 
 

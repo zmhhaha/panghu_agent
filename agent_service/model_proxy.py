@@ -25,7 +25,7 @@ from sqlalchemy import (Column, Float, ForeignKey, Integer, LargeBinary, String,
 from .contracts import JobModelLimits, ServiceError, canonical_bytes, digest
 from .diagnostics import log_execution_failure
 from .model_timeouts import MODEL_PROXY_IO_TIMEOUT_SECONDS
-from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES, creative_task_steps
+from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES, creative_execution_steps, creative_task_steps
 from .store import metadata, jobs, attempts, worker_allocations
 
 
@@ -426,7 +426,7 @@ class ModelGrantIssuer:
 
     def issue(self, envelope, model_policy, *, step=None):
         if step is not None and (envelope.profile != CREATIVE_PLANNER_PROFILE
-                                 or step not in creative_task_steps(envelope.task)):
+                                 or step not in creative_execution_steps(envelope)):
             raise ValueError('Creative step grants require a staged creative attempt with the matching step')
         # Every field is frozen: reloading an allocation yields identical Secret
         # bytes. No provider token or caller-selected upstream enters the grant.

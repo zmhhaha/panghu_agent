@@ -824,13 +824,19 @@ class Store(FileStoreMixin):
                 or allocation['engine'] != row['pins']['engine']
                 or not allocation['create_claimed'] or not allocation['pod_uid']):
             raise ServiceError('stale_attempt', 409)
+        request = row['request']
+        creative_steps = ()
+        if request['profile'] == 'video.joint-plan-creative.v1':
+            from .profiles.video_joint_plan_staged_contract import creative_task_steps
+            creative_steps = creative_task_steps(request['task'])
         return ExecutionControl(job_id=row['id'], attempt_id=row['attempt_id'], fence=row['fence'],
-            engine=row['pins']['engine'], profile=row['request']['profile'],
+            engine=row['pins']['engine'], profile=request['profile'],
             profile_revision=row['request']['profile_revision'], runtime_revision=row['pins']['runtime_revision'],
             image_digest=row['pins']['image_digest'], execution_binding=row['pins'].get('execution_binding'),
             request_sha256=allocation['request_sha256'], deadline_at=float(row['deadline_at']),
             lease_expires_at=float(row['lease_expires_at']),
-            has_inputs=bool(row['request'].get('inputs') or row['request'].get('checkpoint_ref')),
+            has_inputs=bool(request.get('inputs') or request.get('checkpoint_ref')),
+            creative_steps=creative_steps,
             **execution_fields(row['pins']))
 
     def worker_control(self, job_id, attempt_id, fence):

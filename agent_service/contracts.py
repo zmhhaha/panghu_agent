@@ -380,6 +380,7 @@ class ExecutionControl(WireModel):
     deadline_at: float
     lease_expires_at: float
     has_inputs: bool
+    creative_steps: tuple[Literal['script', 'narration', 'storyboard'], ...] = Field(default=(), max_length=3)
     execution_binding: ExecutionBindingPins | None = None
     task_schema: str = 'workspace-text.v1'
     output_schema: str = 'text-output.v1'

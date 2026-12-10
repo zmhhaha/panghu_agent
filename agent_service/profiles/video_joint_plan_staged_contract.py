@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from ..contracts import canonical_bytes, digest
+from ..contracts import ExecutionControl, canonical_bytes, digest
 from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from .video_explanation_contract import _fields, _number, _pronunciation, _require, _strings, _text
@@ -48,6 +48,12 @@ def creative_task_steps(task):
     step = task['step']
     _require(type(step) is str and step in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
     return (step,)
+
+
+def creative_execution_steps(envelope):
+    if isinstance(envelope, ExecutionControl):
+        return envelope.creative_steps
+    return creative_task_steps(envelope.task)
 
 
 def make_creative_input(planning_input, binding):
