@@ -1,0 +1,99 @@
+"""Run admission copies only matching stopped WAVs to the new adopted scene IDs."""
+from copy import deepcopy
+from uuid import uuid4
+
+import pytest
+
+from agent_service.contracts import ServiceError
+from agent_service.profiles.video_joint_plan_staged_scenes import ADAPTATION_SCHEMA
+from video_workbench.staged_production_reuse import verify_receipt
+
+from test_production_run_audio_reuse import completed_source, snapshot
+from test_production_runs import OWNER, children, wav
+from test_production_film_runs import env, finish_module, finish_render
+
+
+def adopt_fixture(env, version_id, *, remap=False, change_narration=False):
+    """Install the production projection saved by the staged adoption path."""
+    project_id = env.project['id']
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, project_id)
+        if remap:
+            for scene in project['scenes']:
+                scene.update(id=str(uuid4()), versions=[], head_audio_version_id=None, head_version_id=None)
+            project['scenes'][0]['visual_description'] = '调整由相邻镜头承接的画面。'
+            project['scenes'][0]['leading_seconds'] = 0.5
+        if change_narration:
+            project['scenes'][1]['narration'] = '第二段  改稿。'
+        rows = []
+        for index, scene in enumerate(project['scenes']):
+            segment_id = f'segment-{index}'
+            scene['joint_plan'].update(version_id=version_id, segment_id=segment_id)
+            rows.append(dict(project_scene_id=scene['id'], scene_segment_id=segment_id,
+                segment_id=segment_id, order=index, shot_ids=[f'shot-{index}'],
+                narration_start=0, narration_end=len(scene['narration'])))
+        project['joint_plan'] = dict(version_id=version_id, visual_style='连续水杯',
+            scene_adaptation=dict(schema_version=ADAPTATION_SCHEMA, status='ready', scenes=rows))
+        db.execute('UPDATE joint_plan_heads SET version_id=?,applied_binding_sha256=? WHERE project_id=?',
+            (version_id, env.joint._binding(project), project_id))
+        env.store._save(db, project)
+    return env.store.project(OWNER, project_id)
+
+
+@pytest.mark.parametrize('change', ['none', 'narration', 'wav'])
+def test_new_adopted_batch_reuses_matching_recording_versions(env, change):
+    adopt_fixture(env, 'adopted-plan-1')
+    source = completed_source(env)
+    old = source['items']
+    if change == 'wav':
+        with env.store.transaction() as db:
+            db.execute('UPDATE audio_versions SET data=? WHERE id=?', (wav(seconds=7), old[1]['audio_version_id']))
+    project = adopt_fixture(env, 'adopted-plan-2', remap=True, change_narration=change == 'narration')
+    original = snapshot(env)
+    payload = dict(expected_revision=project['revision'], joint_plan_version_id='adopted-plan-2',
+                   reuse_staged_recordings_from_run_id=source['id'])
+    run = env.runs.start(OWNER, project['id'], payload, 'staged-recording-reuse')
+    assert env.runs.start(OWNER, project['id'], payload, 'staged-recording-reuse')['id'] == run['id']
+    receipt = run['staged_recording_reuse']
+    assert receipt['source_version_id'] == 'adopted-plan-1' and receipt['target_version_id'] == 'adopted-plan-2'
+    assert receipt['module_reauthor_reason'] == 'production_run_scene_package_context_changed'
+    records = receipt['recordings']
+    assert len(records) == (2 if change == 'none' else 1)
+    for record, before, after in zip(records, old, run['items']):
+        assert record['source_audio_version_id'] == before['audio_version_id']
+        assert record['target_audio_version_id'] == after['audio_version_id'] != before['audio_version_id']
+        assert record['target_scene_id'] == after['scene_id'] != before['scene_id']
+        assert after['audio_sha256'] == before['audio_sha256'] and after['audio_operation_id'] is None
+        source_audio = env.store.audio_version(OWNER, before['audio_version_id'])
+        target_audio = env.store.audio_version(OWNER, after['audio_version_id'])
+        assert target_audio['data'] == source_audio['data']
+        assert target_audio['settings'] == source_audio['settings'] and target_audio['origin'] == 'reused'
+    if change != 'none':
+        assert run['items'][1]['audio_version_id'] is None
+
+    with env.store.transaction() as db:
+        checked = env.runs._read(db, run['id'])
+        verify_receipt(checked)
+        tampered = deepcopy(checked)
+        tampered['items'][0]['audio_sha256'] = '0' * 64
+        with pytest.raises(ServiceError, match='production_run_staged_recording_reuse_invalid'):
+            verify_receipt(tampered)
+    env.runs.tick()
+    operations = children(env, 'audio_operations')
+    assert len([op for op in operations if op['kind'] == 'speech']) == (2 if change == 'none' else 3)
+    if change != 'none':
+        assert operations[-1]['scene_id'] == project['scenes'][1]['id']
+    else:
+        for index in range(2):
+            child = children(env, 'film_module_operations')[-1]
+            assert child['request_key'] == f"production-run:{run['id']}:module:{index}"
+            finish_module(env, child['id'])
+            env.runs.tick()
+        render = children(env, 'film_render_operations')[-1]
+        assert render['request_key'] == f"production-run:{run['id']}:draft"
+        finish_render(env, render['id'])
+        env.runs.tick()
+        assert env.runs.get(OWNER, run['id'])['status'] == 'completed'
+    after = snapshot(env)
+    for table, rows in original.items():
+        assert after[table][:len(rows)] == rows
