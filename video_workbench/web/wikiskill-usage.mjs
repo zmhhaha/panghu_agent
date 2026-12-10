@@ -5,6 +5,9 @@ const POSITIONS = {
 };
 const MODES = { as_is: '原样采用', parameter_adaptation: '参数改编', technique_switch: '换用技法' };
 const STAGES = { script: '剧本', storyboard: '分镜与剪辑' };
+const CREATIVE_STEPS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
+const STAGED_LIBRARIES = { script: '剧本技法', storyboard: '分镜与剪辑技法', whole_script: '整剧本案例',
+  sound_narration: '旁白技法', sound_music: '音乐技法', sound_effects: '音效技法' };
 const VERDICTS = { supported: '成立', partial: '部分成立', unsupported: '不成立', insufficient: '证据不足' };
 const ERRORS = {
   wikiskill_usage_excerpt_not_in_version: '请核对改前和改后的摘录能在对应版本中逐字找到。',
@@ -81,9 +84,31 @@ export function createWikiSkillUsage({ document, request }) {
     });
   }
 
+  function soundEvidenceLabel(source) {
+    const state = source?.evidence?.state;
+    if (state === 'approved_pause_study') return '已通过对照';
+    if (state === 'source_observation') return '试验参考 · 原片观察';
+    return '';
+  }
+
+  function stagedDecisions(version) {
+    const shotNames = new Map(sceneOptions(version));
+    return (version.staged_wikiskill_uses ?? []).map(use => {
+      const item = node('li');
+      const caption = `${CREATIVE_STEPS[use.step]} · ${STAGED_LIBRARIES[use.library]} · ${use.title}`;
+      const location = use.step === 'storyboard' ? '镜头' : '段落';
+      item.append(node('strong', caption), node('p', `${location} ${shotNames.get(use.segment_id) ?? use.segment_id}`),
+        node('blockquote', use.excerpt), node('p', use.reason));
+      const evidence = soundEvidenceLabel(use.source);
+      if (evidence) item.append(node('p', evidence));
+      return item;
+    });
+  }
+
   function providedReferences(version, offered) {
     const cases = version.whole_script_references?.cases ?? [];
-    if (!offered.length && !cases.length) return null;
+    const soundReferences = version.offered_staged_sound_references ?? [];
+    if (!offered.length && !cases.length && !soundReferences.length) return null;
     const details = node('details');
     details.append(node('summary', '本次策划收到的 WikiSkill 参考'));
     const items = node('ul');
@@ -91,6 +116,12 @@ export function createWikiSkillUsage({ document, request }) {
       const item = node('li');
       item.append(node('strong', `${STAGES[technique.library]} · ${technique.title}`));
       if (technique.technique) item.append(node('p', technique.technique));
+      items.append(item);
+    }
+    for (const reference of soundReferences) {
+      const item = node('li');
+      item.append(node('strong', `${STAGED_LIBRARIES[reference.library]} · ${reference.title}`),
+        node('p', reference.technique), node('p', soundEvidenceLabel(reference)));
       items.append(item);
     }
     for (const example of cases) {
@@ -302,7 +333,8 @@ export function createWikiSkillUsage({ document, request }) {
   function mount(context) {
     mounted = context;
     const offered = context.version.offered_narrative_wikiskills ?? [];
-    const decisions = [...narrativeDecisions(context.version, offered), ...animationDecisions(context.version)];
+    const decisions = [...narrativeDecisions(context.version, offered), ...stagedDecisions(context.version),
+      ...animationDecisions(context.version)];
     const references = providedReferences(context.version, offered);
     const registration = node('details');
     registration.append(node('summary', '手动登记采用'));

@@ -885,10 +885,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             staged_technical_gateway = StagedJointPlanTechnicalGateway(joint_plan_gateway.client, skill_adapter)
     if rendering_foundation_enabled is None:
         rendering_foundation_enabled = os.environ.get('VIDEO_SPATIAL_FOUNDATION_PLANNING_ENABLED', '0') == '1'
+    from .staged_plan_sound_references import freeze_staged_sound_references
+
+    def staged_sound_references(owner, planning_input):
+        return freeze_staged_sound_references(owner, sound_learning, pause_studies, planning_input)
+
     joint_plan_store = JointPlanStore(store, runtime_capabilities=creative_capabilities, skill_adapter=skill_adapter,
         rendering_foundation=rendering_foundation_enabled,
         narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1',
-        staged_enabled=staged_gate)
+        staged_enabled=staged_gate, staged_sound_references=staged_sound_references)
     if resource_planning_gateway is None:
         resource_settings = ResourcePlanningAgentSettings.from_env()
         if resource_settings is not None:

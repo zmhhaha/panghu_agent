@@ -124,6 +124,33 @@ test('WikiSkill usage shows located planner uses before references and keeps man
   assert.equal(posts(h).length, 0);
 });
 
+test('WikiSkill usage shows staged evidence with the creative step, source and location', async () => {
+  const h = harness(), candidate = h.state.data.versions[0];
+  candidate.staged_wikiskill_uses = [
+    { id: 'whole-a', step: 'script', library: 'whole_script', segment_id: 'task-enters',
+      title: '计算过程案例', excerpt: '先让任务进入队列。', reason: '先交代任务从哪里来。', source_sha256: 'a'.repeat(64) },
+    { id: 'narration-a', step: 'narration', library: 'sound_narration', segment_id: 'task-enters',
+      title: '在关键句前留白', excerpt: '<先停一拍>', reason: '让观众听清进入队列这个动作。', source_sha256: 'b'.repeat(64) },
+    { id: 'effects-a', step: 'storyboard', library: 'sound_effects', segment_id: 'worker-takes',
+      title: '动作落点提示音', excerpt: '执行器接走任务。', reason: '将提示音对齐到任务离开队列。', source_sha256: 'c'.repeat(64) },
+  ];
+  h.state.transport = (path) => path.endsWith('/wikiskill-usage') ? { records: [] } : structuredClone(h.state.data);
+  await h.load();
+  const panel = h.$('joint-plan-wikiskill-usage');
+  panel.open = true;
+  await panel.emit('toggle');
+  const content = h.$('joint-plan-wikiskill-usage-content');
+  const rows = content.children[1].children;
+  assert.equal(rows.length, 3);
+  assert.match(rows[0].textContent, /剧本 · 整剧本案例 · 计算过程案例\n段落 1 · 任务进入/);
+  assert.match(rows[1].textContent, /旁白稿 · 旁白技法 · 在关键句前留白\n段落 1 · 任务进入/);
+  assert.equal(rows[1].children[2].tagName, 'blockquote');
+  assert.equal(rows[1].children[2].textContent, '<先停一拍>');
+  assert.match(rows[2].textContent, /创意分镜 · 音效技法 · 动作落点提示音\n镜头 2 · 执行器接走/);
+  assert.match(rows[2].textContent, /将提示音对齐到任务离开队列/);
+  assert.equal(content.children.at(-1).hidden, true);
+});
+
 test('a mismatched rendering plan cannot be adopted and replanning chooses per shot',async()=>{
   const h=harness(),chosen=h.state.data.versions[0];
   chosen.result.rendering_intent={engine:'html-svg'};

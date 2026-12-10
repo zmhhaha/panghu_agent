@@ -92,7 +92,7 @@ def _read_skill_references(version, segment_id):
 
 class JointPlanStore:
     def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False,
-                 narrative_attribution=False, staged_enabled=False):
+                 narrative_attribution=False, staged_enabled=False, staged_sound_references=None):
         self.store = store
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
@@ -100,6 +100,7 @@ class JointPlanStore:
         self.narrative_attribution = narrative_attribution
         _require(type(staged_enabled) is bool)
         self.staged_enabled = staged_enabled
+        self.staged_sound_references = staged_sound_references
         self.rendering_capabilities = None
         self.resource_producer_catalog = None
         self._rendering_capabilities_cache = OrderedDict()
@@ -485,11 +486,13 @@ class JointPlanStore:
             if refinement is not None:
                 document['refinement'] = dict(refinement,
                     previous_plan={key: base_version['result'][key] for key in PLAN_CONTENT_FIELDS})
+            staged = self.staged_enabled and refinement is None
             domains = ('script', 'storyboard')
             library = self.store.narrative_library
             snapshots = (library.narrative_snapshots(self.store.narrative_publisher or owner, domains)
                          if use_wikiskill and library is not None else None)
-            offered = (self.store.add_narrative_references(document, owner, domains, snapshots=snapshots)
+            offered = (self.store.add_narrative_references(document, owner, domains, snapshots=snapshots,
+                           input_mode='structured' if staged else None)
                        if use_wikiskill else [])
             document = validate_joint_plan_input(document)
             has_wikiskill_guidance = False
@@ -503,12 +506,17 @@ class JointPlanStore:
                         document = guided
                         has_wikiskill_guidance = True
             whole_script_references = None
+            whole_script_guidance = ''
             if snapshots:
+                previous_instruction = document['instruction']
                 whole_script_references = attach_whole_script_references(document, snapshots['script'][0],
                     user_instruction=user_instruction)
                 if whole_script_references:
+                    if staged:
+                        whole_script_guidance = document['instruction'][len(previous_instruction):].strip()
+                        document['instruction'] = previous_instruction
                     document = validate_joint_plan_input(document)
-            if self.narrative_attribution:
+            if self.narrative_attribution or staged:
                 sources = narrative_attribution_sources(offered, whole_script_references)
                 with_sources = dict(document, narrative_wikiskill_sources=sources)
                 if sources and _size(with_sources) <= INPUT_MAX_BYTES:
@@ -543,11 +551,27 @@ class JointPlanStore:
                 op['output_reserve_bytes'] = SKILL_OUTPUT_RESERVE_BYTES
             if editorial_skill is not None:
                 op['editorial_skill'] = editorial_skill
-            if self.staged_enabled and refinement is None:
+            if staged:
+                reference_versions = []
+                for skill in document.get('narrative_wikiskills', ()):
+                    receipt = dict(id=skill['id'], library=skill['library'],
+                        sha256=skill.get('skill_md_sha256', skill['sha256']))
+                    release = snapshots[skill['library']][0] if snapshots else None
+                    if release is not None:
+                        receipt.update(release_id=release['id'], release_sha256=release['sha256'])
+                    reference_versions.append(receipt)
+                if whole_script_references:
+                    reference_versions.extend(
+                        dict(id=case['analysis_id'], library='whole_script', sha256=case['analysis_sha256'],
+                             release_id=whole_script_references['release_id'],
+                             release_sha256=whole_script_references['release_sha256'])
+                        for case in whole_script_references['cases'])
                 op['staged'] = dict(phase='creative', binding=dict(project_id=project_id,
                     project_revision=request['expected_revision'], project_input_sha256=op['input_binding_sha256'],
                     workflow_brief_generation=project.get('workflow_brief_generation'),
-                    rendering_capabilities=capabilities, library_binding=library_binding))
+                    rendering_capabilities=capabilities, library_binding=library_binding,
+                    use_wikiskill=use_wikiskill, whole_script_guidance=whole_script_guidance,
+                    narrative_reference_versions=reference_versions))
                 op['output_reserve_bytes'] = op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) + STAGED_CREATIVE_RESERVE_BYTES
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
@@ -786,6 +810,13 @@ class JointPlanStore:
         from agent_service.profiles.video_joint_plan_staged import STAGED_INSTRUCTION_REVISION, PROMPT_SHA256S
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
 
+        source = self.operation(operation_id)
+        sound_references = []
+        if (self.staged_sound_references is not None and source['status'] in ACTIVE
+                and not source['cancel_requested']
+                and 'creative_input_sha256' not in source['staged']
+                and source['staged']['binding'].get('use_wikiskill', True)):
+            sound_references = self.staged_sound_references(source['owner'], source['document'])
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
             staged = op['staged']
@@ -794,7 +825,8 @@ class JointPlanStore:
             _require(op['method_prepared'] and staged['phase'] == 'creative', 'joint_plan_staged_input_not_ready', 409)
             old_size = _size(op)
             staged['binding'].update(agent_routes=deepcopy(route_bindings),
-                instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S))
+                instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S),
+                sound_references=sound_references)
             creative_input = make_creative_input(op['document'], staged['binding'])
             staged['creative_input_sha256'] = digest(creative_input)
             self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size)
@@ -978,7 +1010,9 @@ class JointPlanStore:
                 if delivered is not None:
                     result = delivered['result']
                 if staged:
-                    from agent_service.profiles.video_joint_plan_staged_contract import validate_technical_result
+                    from agent_service.profiles.video_joint_plan_staged_contract import (
+                        creative_wikiskill_uses, validate_technical_result,
+                    )
                     technical_input, _ = self.staged_input(op)
                     result = validate_technical_result(result, technical_input, **evidence_options)
                     staged['technical_job_id'] = op['job_id']
@@ -991,6 +1025,18 @@ class JointPlanStore:
                     version['refinement'] = op['refinement']
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    sound_references = staged['binding'].get('sound_references')
+                    if sound_references:
+                        version['offered_staged_sound_references'] = sound_references
+                    uses = creative_wikiskill_uses(technical_input['creative_input'],
+                                                  technical_input['creative_result'])
+                    if uses:
+                        stage_digests = {stage['step']: stage['output_sha256']
+                                         for stage in technical_input['creative_result']['stages']}
+                        version['staged_wikiskill_uses'] = [
+                            dict(use, title=use['source']['title'],
+                                 stage_output_sha256=stage_digests[use['step']]) for use in uses
+                        ]
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')

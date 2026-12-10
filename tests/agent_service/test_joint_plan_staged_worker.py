@@ -1,6 +1,7 @@
 """Exercise the staged Pi dispatch and stopped-worker handoff with a fixture runtime."""
 
 from datetime import datetime, timedelta, timezone
+from shutil import copytree
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,8 +13,10 @@ from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.engines import EngineRequest, PiDriver, StopEvidence
 from agent_service.execution_budget import MODEL_REQUEST_BUDGET_CODES
 from agent_service.profiles import video_joint_plan_staged as profile
+from agent_service.staging import stage_inputs
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, make_creative_input, validate_creative_partial_result, validate_creative_result,
+    CREATIVE_STAGES, creative_step_input, creative_wikiskill_uses, make_creative_input,
+    make_creative_result, validate_creative_partial_result, validate_creative_result,
 )
 from agent_service.runtime.adapter import PiRuntime, RuntimeExecutionError, RuntimeSettings
 from test_joint_plan_profile import document
@@ -26,16 +29,29 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     attempt_id = str(uuid4())
     source = document()
     source['schema_version'] = 'video-joint-plan-input.v2'
+    source['narrative_wikiskill_sources'] = [
+        dict(id='order', library='script', title='排序'), dict(id='visual', library='storyboard', title='画面'),
+    ]
+    sound = dict(id='test-pause', library='sound_narration', title='停顿', technique='在变化前停顿',
+                 evidence={'state': 'source_observation'})
+    sound['sha256'] = digest(sound)
     input_doc = make_creative_input(source, dict(instruction_revision=profile.STAGED_INSTRUCTION_REVISION,
-        prompt_sha256s=profile.PROMPT_SHA256S))
+        prompt_sha256s=profile.PROMPT_SHA256S, use_wikiskill=True, whole_script_guidance='先讲水滴。',
+        sound_references=[sound], narrative_reference_versions=[
+            dict(id='order', library='script', sha256='a' * 64),
+        ]))
     input_file = InlineFile.from_bytes(profile.CREATIVE_INPUT_NAME, canonical_bytes(input_doc))
     task = profile.creative_task(input_doc, input_file.sha256)
     script = dict(summary='水滴扩散', understanding_goal='理解扩散', visual_style='蓝色水面',
         continuity='同一滴水', segments=[dict(segment_id='s1', source_scene_ids=[], title='水滴',
             understanding='理解波纹扩散', key_points=['扩散'], source_quotes=['先看水滴。'],
             duration_seconds=8)])
+    script['wikiskill_uses'] = [dict(id='order', library='script', segment_id='s1', excerpt='理解波纹扩散',
+                                     reason='先用水滴让听众理解变化对象。')]
     narration = dict(segments=[dict(segment_id='s1', narration='先看水滴。', pronunciation={},
-                                   duration_seconds=8)])
+                                   duration_seconds=8)],
+        wikiskill_uses=[dict(id='test-pause', library='sound_narration', segment_id='s1',
+                           excerpt='先看水滴。', reason='给听众留出观察时间。')])
     storyboard = dict(scenes=[dict(segment_id='s1', visual_description='水滴落下，圆形波纹扩散。',
         visual_steps=['水滴落下', '波纹向外扩散'], visual_relation='波纹由水滴落点向外扩散',
         narration_excerpt='先看水滴。', spatial_review=None, expression='用连续的波纹表现扩散',
@@ -45,18 +61,24 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         outputs['narration'] = {'segments': []}
 
     class FixtureMount:
-        def __init__(self, workspace, _context):
+        def __init__(self, workspace, context):
             self.workspace = workspace
+            self.context = context
 
         def prepare(self):
             root = self.workspace / 'inputs'
-            root.mkdir()
-            (root / input_file.name).write_bytes(input_file.content())
+            if hasattr(self.context.inputs, 'root'):
+                copytree(self.context.inputs.root / 'inputs', root)
+            else:
+                root.mkdir()
+                (root / input_file.name).write_bytes(input_file.content())
 
         def close(self):
             trace.append(('unmount', self.workspace.name))
 
     monkeypatch.setattr(profile, 'ReadOnlyInputs', FixtureMount)
+    monkeypatch.setattr(profile, 'stage_inputs',
+        lambda *args, **kwargs: stage_inputs(*args, require_root=False, **kwargs))
     monkeypatch.setattr('agent_service.domain_runtime.ReadOnlyInputs', FixtureMount)
     monkeypatch.setattr('agent_service.domain_runtime.implementation',
                         lambda *_args: profile.VideoJointPlanCreativeProfile())
@@ -76,6 +98,11 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
             trace.append(('run', stage, wire['timeout_seconds'], wire['execution_deadline_at']))
             domain.prepare_workspace(wire, workdir)
             prompt = domain.build_prompt(wire)
+            view = profile.decode_video_json((workdir / 'inputs' / input_file.name).read_bytes())
+            assert view == creative_step_input(input_doc, stage)
+            assert ('sound_references' in view['binding']) == (stage == 'narration')
+            assert ('whole_script_guidance' in view['binding']) == (stage == 'script')
+            assert 'wikiskill_uses' in prompt
             for prior in CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]:
                 record = workspace / 'creative-steps' / (prior + '.json')
                 assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
@@ -133,6 +160,12 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         result = profile.decode_video_json(result_file.content())
         assert validate_creative_result(result, input_doc) == result
         assert [row['output_sha256'] for row in result['stages']] == [digest(outputs[name]) for name in expected_stages]
+        uses = creative_wikiskill_uses(input_doc, result)
+        assert [(row['step'], row['source_sha256']) for row in uses] == [
+            ('script', 'a' * 64), ('narration', sound['sha256'])]
+        script['wikiskill_uses'][0]['excerpt'] = '先看水滴。'
+        with pytest.raises(ServiceError, match='use_excerpt_mismatch'):
+            make_creative_result(input_doc, outputs)
     driver.release_context(request)
 
 

@@ -19,6 +19,13 @@ CREATIVE_PARTIAL_SCHEMA = 'video-joint-plan-creative-partial.v1'
 CREATIVE_PARTIAL_REASONS = (*MODEL_REQUEST_BUDGET_CODES, 'creative_step_timed_out')
 TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
+CREATIVE_EVIDENCE_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-2'
+_STAGE_WIKISKILL_LIBRARIES = {
+    'script': {'script', 'whole_script'},
+    'narration': {'sound_narration'},
+    'storyboard': {'storyboard', 'sound_music', 'sound_effects'},
+}
+_SOUND_WIKISKILL_LIBRARIES = {'sound_narration', 'sound_music', 'sound_effects'}
 MAX_CREATIVE_INPUT_BYTES = INPUT_MAX_BYTES + 64 * 1024
 MAX_TECHNICAL_INPUT_BYTES = 2 * 1024 * 1024
 SCRIPT_FIELDS = ('summary', 'understanding_goal', 'visual_style', 'continuity')
@@ -36,12 +43,63 @@ def validate_creative_input(document):
     binding = document['binding']
     _require(type(binding) is dict and bool(binding)
              and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    if 'sound_references' in binding:
+        _validate_sound_references(binding['sound_references'])
+    if 'narrative_reference_versions' in binding:
+        _validate_narrative_reference_versions(binding['narrative_reference_versions'], document['planning_input'])
+    if 'whole_script_guidance' in binding:
+        _text(binding['whole_script_guidance'], 24000, empty=True)
+    if 'use_wikiskill' in binding:
+        _require(type(binding['use_wikiskill']) is bool, 'joint_plan_creative_binding_invalid')
     _require(len(canonical_bytes(document)) <= MAX_CREATIVE_INPUT_BYTES, 'joint_plan_input_too_large')
     return deepcopy(document)
 
 
+def _validate_sound_references(references):
+    code = 'joint_plan_sound_references_invalid'
+    _require(type(references) is list and len(references) <= 6, code)
+    seen = set()
+    for reference in references:
+        _fields(reference, {'id', 'library', 'title', 'technique', 'sha256', 'evidence'})
+        _text(reference['id'], 100)
+        _text(reference['title'], 160, prose=True)
+        _text(reference['technique'], 1200, prose=True)
+        library, version = reference['library'], reference['sha256']
+        _require(type(library) is str and library in _SOUND_WIKISKILL_LIBRARIES
+                 and type(version) is str and re.fullmatch('[0-9a-f]{64}', version), code)
+        _require(type(reference['evidence']) is dict and version == digest({
+            key: value for key, value in reference.items() if key != 'sha256'}), code)
+        identity = (library, reference['id'])
+        _require(identity not in seen, code)
+        seen.add(identity)
+
+
+def _validate_narrative_reference_versions(versions, planning_input):
+    code = 'joint_plan_narrative_reference_version_invalid'
+    _require(type(versions) is list and len(versions) <= 8, code)
+    offered = {(row['library'], row['id']) for row in planning_input.get('narrative_wikiskill_sources', [])}
+    seen = set()
+    required = {'id', 'library', 'sha256'}
+    for row in versions:
+        _require(type(row) is dict and required <= set(row) <= required | {'release_id', 'release_sha256'}, code)
+        _text(row['id'], 100)
+        _text(row['library'], 20)
+        identity = (row['library'], row['id'])
+        _require(identity in offered and identity not in seen, code)
+        seen.add(identity)
+        if 'release_id' in row:
+            _text(row['release_id'], 100)
+        for key in ('sha256', 'release_sha256'):
+            if key in row:
+                _require(type(row[key]) is str and re.fullmatch('[0-9a-f]{64}', row[key]), code)
+
+
+def _stage_fields(stage, required):
+    _require(type(stage) is dict and required <= set(stage) <= required | {'wikiskill_uses'})
+
+
 def _validate_script(stage, planning_input):
-    _fields(stage, {*SCRIPT_FIELDS, 'segments'})
+    _stage_fields(stage, {*SCRIPT_FIELDS, 'segments'})
     for key in SCRIPT_FIELDS:
         _text(stage[key], 4000, prose=True)
     segments = stage['segments']
@@ -70,7 +128,7 @@ def _validate_script(stage, planning_input):
 
 
 def _validate_narration(stage, script):
-    _fields(stage, {'segments'})
+    _stage_fields(stage, {'segments'})
     segments = stage['segments']
     _require(type(segments) is list and len(segments) == len(script['segments']),
              'joint_plan_creative_segment_coverage')
@@ -90,7 +148,7 @@ def _validate_narration(stage, script):
 
 
 def _validate_storyboard(stage, script, narration):
-    _fields(stage, {'scenes'})
+    _stage_fields(stage, {'scenes'})
     scenes = stage['scenes']
     _require(type(scenes) is list and len(scenes) == len(script['segments']),
              'joint_plan_creative_segment_coverage')
@@ -109,7 +167,64 @@ def _validate_storyboard(stage, script, narration):
             recording['narration'])
 
 
-def validate_creative_stage(stage, value, planning_input, prior):
+def _wikiskill_sources(planning_input, binding):
+    if binding.get('use_wikiskill') is False:
+        return {}
+    sources = {(source['library'], source['id']): source for source in (
+        *planning_input.get('narrative_wikiskill_sources', []), *binding.get('sound_references', []))}
+    for version in binding.get('narrative_reference_versions', []):
+        identity = (version['library'], version['id'])
+        sources[identity] = {**sources[identity], **version}
+    return sources
+
+
+def creative_step_input(creative_input, step):
+    """Project the frozen brief down to the exact knowledge each model call uses."""
+    planning = dict(creative_input['planning_input'])
+    binding = dict(creative_input['binding'])
+    libraries = _STAGE_WIKISKILL_LIBRARIES.get(step, set()) if binding.get('use_wikiskill') is not False else set()
+    for section, key in ((planning, 'narrative_wikiskills'), (planning, 'narrative_wikiskill_sources'),
+                         (binding, 'narrative_reference_versions'), (binding, 'sound_references')):
+        rows = [row for row in section.pop(key, []) if row['library'] in libraries]
+        if rows:
+            section[key] = rows
+    if 'whole_script' not in libraries:
+        binding.pop('whole_script_guidance', None)
+    if step != 'technical':
+        planning.pop('skill_catalog', None)
+    return {**creative_input, 'planning_input': planning, 'binding': binding}
+
+
+def _segment_prose(stage, row):
+    if stage == 'script':
+        return [row['title'], row['understanding'], *row['key_points']]
+    if stage == 'narration':
+        return [row['narration']]
+    return [row['visual_description'], row['visual_relation'], row['expression'],
+            row['delivery_note'], *row['visual_steps'],
+            *(check['description'] for check in row['spatial_review'] or [])]
+
+
+def _validate_stage_wikiskill_uses(stage, value, planning_input, binding):
+    rows = value['wikiskill_uses']
+    _require(type(rows) is list and len(rows) <= 24, 'joint_plan_wikiskill_uses_invalid')
+    offered = _wikiskill_sources(planning_input, binding)
+    segments = {row['segment_id']: row for row in value['scenes' if stage == 'storyboard' else 'segments']}
+    seen = set()
+    for row in rows:
+        _fields(row, {'id', 'library', 'segment_id', 'excerpt', 'reason'})
+        for key, limit in [('id', 100), ('library', 20), ('segment_id', 40), ('excerpt', 500), ('reason', 500)]:
+            _text(row[key], limit, prose=True)
+        library, identity, segment = row['library'], row['id'], row['segment_id']
+        key = (library, identity, segment)
+        _require(library in _STAGE_WIKISKILL_LIBRARIES[stage] and (library, identity) in offered
+                 and segment in segments and key not in seen, 'joint_plan_wikiskill_use_unbound')
+        seen.add(key)
+        _require(any(row['excerpt'] in text for text in _segment_prose(stage, segments[segment])),
+                 'joint_plan_wikiskill_use_excerpt_mismatch')
+
+
+def validate_creative_stage(stage, value, planning_input, prior, *, binding=None):
     _require(stage in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
     _require(type(prior) is dict and set(prior) == set(CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]),
              'joint_plan_creative_step_order')
@@ -119,6 +234,8 @@ def validate_creative_stage(stage, value, planning_input, prior):
         _validate_narration(value, prior['script'])
     else:
         _validate_storyboard(value, prior['script'], prior['narration'])
+    if 'wikiskill_uses' in value:
+        _validate_stage_wikiskill_uses(stage, value, planning_input, binding or {})
     _require(len(canonical_bytes(value)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
     return deepcopy(value)
 
@@ -133,7 +250,8 @@ def _creative_stage_rows(creative_input, outputs, steps):
     validated = {}
     rows = []
     for step in steps:
-        value = validate_creative_stage(step, outputs[step], creative_input['planning_input'], validated)
+        value = validate_creative_stage(step, outputs[step], creative_input['planning_input'],
+            validated, binding=creative_input['binding'])
         rows.append(dict(step=step, input_sha256=creative_stage_input_sha256(creative_input, step, validated),
                          output_sha256=digest(value), result=value))
         validated[step] = value
@@ -164,6 +282,18 @@ def validate_creative_result(result, creative_input):
     checked = make_creative_result(creative_input, outputs)
     _require(checked == result, 'joint_plan_creative_result_binding_mismatch')
     return checked
+
+
+def creative_wikiskill_uses(creative_input, creative_result):
+    checked = validate_creative_result(creative_result, creative_input)
+    sources = _wikiskill_sources(creative_input['planning_input'], creative_input['binding'])
+    uses = []
+    for stage in checked['stages']:
+        for row in stage['result'].get('wikiskill_uses', []):
+            source = sources[(row['library'], row['id'])]
+            uses.append(dict(**row, step=stage['step'], source=deepcopy(source),
+                source_sha256=source.get('sha256') or digest(source)))
+    return uses
 
 
 def _steps_before_block(blocked_step, reason):
@@ -219,7 +349,11 @@ def creative_projection(technical_input):
 
 def validate_technical_result(result, technical_input, **evidence_options):
     document = validate_technical_input(technical_input)
-    planning = document['creative_input']['planning_input']
+    creative_input = document['creative_input']
+    planning = creative_input['planning_input']
+    if creative_input['binding'].get('instruction_revision') == CREATIVE_EVIDENCE_INSTRUCTION_REVISION:
+        _require(type(result) is dict and result.get('narrative_wikiskill_uses', []) == [],
+                 'joint_plan_technical_creative_attribution_forbidden')
     checked = validate_joint_plan_result(result, digest(planning), planning,
                                          require_spatial_review=True, **evidence_options)
     projection = creative_projection(document)

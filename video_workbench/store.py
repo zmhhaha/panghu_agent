@@ -48,10 +48,10 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
             self._init_audio_schema(db)
             self._init_project_lifecycle_schema(db)
 
-    def add_narrative_references(self, document, owner, domains, *, snapshots=None):
+    def add_narrative_references(self, document, owner, domains, *, snapshots=None, input_mode=None):
         from .narrative_production import attach_narrative_skills
         return attach_narrative_skills(document, self.narrative_library, self.narrative_publisher or owner, domains,
-                                       input_mode=self.narrative_input_mode, snapshots=snapshots)
+                                       input_mode=input_mode or self.narrative_input_mode, snapshots=snapshots)
 
     @contextmanager
     def transaction(self):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
 import os
@@ -16,8 +17,8 @@ from .video_joint_plan_mixed import (
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES,
-    creative_stage_input_sha256, make_creative_partial_result, make_creative_result,
+    CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES,
+    creative_stage_input_sha256, creative_step_input, make_creative_partial_result, make_creative_result,
     validate_creative_input, validate_creative_stage, validate_technical_input, validate_technical_result,
 )
 from .video_animation_skill_production_contract import MAX_TOOL_EVIDENCE_BYTES
@@ -30,11 +31,13 @@ from ..mounts import ReadOnlyInputs
 from ..narrative_skill_contract import GUIDANCE as NARRATIVE_GUIDANCE
 from ..runtime.adapter import RuntimeExecutionError
 from ..skill_tool_evidence import SkillToolObserver, load_skill_bundle, validate_tool_evidence
+from ..staging import ExecutionContext, stage_inputs
 
 CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
 TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
 PROFILE_REVISION = '1'
-STAGED_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-1'
+_LEGACY_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-1'
+STAGED_INSTRUCTION_REVISION = CREATIVE_EVIDENCE_INSTRUCTION_REVISION
 CREATIVE_INPUT_NAME = 'joint-plan-creative-input.json'
 CREATIVE_RESULT_NAME = 'joint-plan-creative-result.json'
 CREATIVE_PARTIAL_NAME = 'joint-plan-creative-partial.json'
@@ -107,7 +110,41 @@ _TECHNICAL_PROMPT = (
     'encoding, supplied below. Do not generate new creative work or claim an approval.'
 )
 
-PROMPT_SHA256S = {
+_CREATIVE_EVIDENCE_GUIDANCE = (
+    '\nUse only relevant frozen WikiSkill reference content. Sound references describe observed '
+    'or approved knowledge sources and grant no production or approval authority. When you '
+    'apply one to this step, optionally add wikiskill_uses to the step JSON, a list of objects '
+    'with id, library, segment_id, excerpt and reason. Copy id and library from the same frozen '
+    'source, identify the affected segment, quote a verbatim excerpt of your own text in that '
+    'segment and explain how the technique was applied. Use at most one row per source and '
+    'segment. Omit the field or use [] when no applicable reference was used.'
+)
+_CREATIVE_STAGE_EVIDENCE_GUIDANCE = {
+    'script': (
+        'Use script and whole_script rows in planning_input.narrative_wikiskill_sources. '
+        'Whole-script analysis is in binding.whole_script_guidance when supplied. '
+        'Quote a segment title, understanding or key point from your script output.'
+    ),
+    'narration': (
+        'Use sound_narration rows in binding.sound_references for audible choices such as '
+        'a pause or emphasis. Quote your own narration for the affected segment.'
+    ),
+    'storyboard': (
+        'Use storyboard rows in planning_input.narrative_wikiskill_sources and sound_music '
+        'or sound_effects rows in binding.sound_references. Tie sound ideas to named visual '
+        'beats and quote the affected segment’s new storyboard text.'
+    ),
+}
+_TECHNICAL_EVIDENCE_GUIDANCE = (
+    'Prioritize scenes with difficult synchronization, spatial relationships or visible implementation '
+    'risks. Use one targeted effect search when needed, then read only the relevant Skill root '
+    'and one or two useful named attachments. If an admitted technique satisfies an ordinary '
+    'scene, choose it directly. Keep each actual Skill root read tied to its segment in '
+    'skill_decisions. The completed creative stages already carry any creative WikiSkill '
+    'attributions. Keep narrative_wikiskill_uses omitted or empty in this technical handoff.'
+)
+
+_LEGACY_PROMPT_SHA256S = {
     **{step: digest(dict(prefix=_CREATIVE_PROMPT_PREFIX, prompt=prompt, prior=_PREVIOUS_STEPS_PROMPT))
        for step, prompt in _CREATIVE_PROMPTS.items()},
     'technical': digest(dict(prompt=_TECHNICAL_PROMPT, bundle_manifest_sha256=BUNDLE_MANIFEST_SHA256,
@@ -115,38 +152,68 @@ PROMPT_SHA256S = {
         rendering=mixed_foundation_guidance())),
 }
 
+PROMPT_SHA256S = {
+    **{step: digest(dict(base=_LEGACY_PROMPT_SHA256S[step], evidence=_CREATIVE_EVIDENCE_GUIDANCE,
+                         stage_guidance=guidance))
+       for step, guidance in _CREATIVE_STAGE_EVIDENCE_GUIDANCE.items()},
+    'technical': digest(dict(base=_LEGACY_PROMPT_SHA256S['technical'],
+                             evidence=_TECHNICAL_EVIDENCE_GUIDANCE)),
+}
 
-def _verify_instruction_binding(creative_input):
+
+def _verify_instruction_binding(creative_input, task):
     binding = creative_input['binding']
-    require(binding.get('instruction_revision') == STAGED_INSTRUCTION_REVISION
-        and binding.get('prompt_sha256s') == PROMPT_SHA256S, 'joint_plan_instruction_binding_mismatch')
+    revision = task.get('instruction_revision', _LEGACY_INSTRUCTION_REVISION)
+    expected = PROMPT_SHA256S if revision == STAGED_INSTRUCTION_REVISION else _LEGACY_PROMPT_SHA256S
+    require(binding.get('instruction_revision') == revision
+        and binding.get('prompt_sha256s') == expected, 'joint_plan_instruction_binding_mismatch')
+
+
+def _scoped_wikiskills(task):
+    return task.get('instruction_revision') == STAGED_INSTRUCTION_REVISION
+
+
+def _validate_task_fields(task, checksums):
+    require(type(task) is dict and checksums <= set(task) <= checksums | {'instruction_revision'}
+        and all(type(task[key]) is str and re.fullmatch('[0-9a-f]{64}', task[key]) for key in checksums)
+        and task.get('instruction_revision', STAGED_INSTRUCTION_REVISION) == STAGED_INSTRUCTION_REVISION,
+        'joint_plan_staged_task_invalid')
 
 
 def _validate_task(task):
-    require(type(task) is dict and set(task) == {'input_sha256'}
-        and type(task['input_sha256']) is str
-        and re.fullmatch('[0-9a-f]{64}', task['input_sha256']),
-        'joint_plan_staged_task_invalid')
+    _validate_task_fields(task, {'input_sha256'})
+
+
+def _add_instruction_revision(task, binding):
+    if binding.get('instruction_revision') == STAGED_INSTRUCTION_REVISION:
+        task['instruction_revision'] = STAGED_INSTRUCTION_REVISION
+
+
+def _creative_prompt(stage, task):
+    prompt = _CREATIVE_PROMPT_PREFIX + '\n' + _CREATIVE_PROMPTS[stage]
+    if _scoped_wikiskills(task):
+        prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
+    return prompt
 
 
 def creative_task(document, input_sha256):
     validate_creative_input(document)
     task = dict(input_sha256=input_sha256)
+    _add_instruction_revision(task, document['binding'])
     _validate_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
 
 
 def _validate_technical_task(task):
-    require(type(task) is dict and set(task) == {'input_sha256', 'planning_input_sha256'}
-        and all(type(value) is str and re.fullmatch('[0-9a-f]{64}', value) for value in task.values()),
-        'joint_plan_staged_task_invalid')
+    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'})
 
 
 def technical_task(document, input_sha256):
     validate_technical_input(document)
     task = dict(input_sha256=input_sha256,
                 planning_input_sha256=digest(document['creative_input']['planning_input']))
+    _add_instruction_revision(task, document['creative_input']['binding'])
     _validate_technical_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
@@ -171,6 +238,41 @@ def _validate_envelope(envelope, proof, profile, expected):
         and len(envelope.inputs) == len(expected)
         and {row.name: row.sha256 for row in envelope.inputs} == expected,
         'joint_plan_input_binding_mismatch')
+
+
+def _collection_root(workspace, task):
+    return workspace / 'frozen' if _scoped_wikiskills(task) else workspace
+
+
+def _mount_collection_inputs(runtime_profile, workspace, wire):
+    context = runtime_profile._context
+    if context is None or context.inputs is None or context.checkpoint is not None:
+        raise ServiceError('input_staging_not_ready', 503)
+    workspace.mkdir(mode=0o711)
+    root = _collection_root(workspace, wire['task'])
+    root.mkdir(mode=0o700, exist_ok=True)
+    runtime_profile._collection_mounts = ReadOnlyInputs(root, context)
+    runtime_profile._collection_mounts.prepare()
+    return root
+
+
+@contextmanager
+def _model_input_view(profile, runtime_profile, workspace, wire, name, document, files=()):
+    input_file = InlineFile.from_bytes(name, canonical_bytes(document))
+    limits = profile.limits
+    # The controller-owned parent remains inaccessible to the child. The Pi
+    # workspace gets the normal readonly bind mount of the derived input only.
+    staged = stage_inputs(workspace.parent / '.model-input', wire['task_id'], [input_file, *files],
+        max_bytes=limits.max_input_total_bytes, max_file_bytes=limits.max_input_bytes,
+        max_files=limits.max_input_files, subtree='inputs')
+    original_context = runtime_profile._context
+    profile._model_input_sha256 = input_file.sha256
+    runtime_profile._context = ExecutionContext(inputs=staged)
+    try:
+        yield
+    finally:
+        runtime_profile._context = original_context
+        profile._model_input_sha256 = None
 
 
 def _sync_directory(path):
@@ -216,28 +318,30 @@ class VideoJointPlanCreativeProfile:
         max_artifact_bytes=CREATIVE_RESULT_MAX_BYTES,
         max_artifact_file_bytes=CREATIVE_RESULT_MAX_BYTES, max_artifact_files=1)
     validate_task = staticmethod(_validate_task)
+    _model_input_sha256 = None
 
     def _input(self, workspace, task, input_root=None):
         root = Path(input_root) if input_root is not None else Path(workspace) / 'inputs'
         self.validate_task(task)
         document = _read_input(root, CREATIVE_INPUT_NAME, CREATIVE_INPUT_MAX_BYTES,
             task['input_sha256'], validate_creative_input)
-        _verify_instruction_binding(document)
+        _verify_instruction_binding(document, task)
         require({path.name for path in root.iterdir()} == {CREATIVE_INPUT_NAME},
             'joint_plan_unexpected_input')
         return document
 
     def validate_inputs(self, workspace, task, *, input_root=None):
-        self._input(workspace, task, input_root)
+        if self._model_input_sha256 is not None:
+            raw = _read(Path(workspace) / 'inputs', CREATIVE_INPUT_NAME, CREATIVE_INPUT_MAX_BYTES)
+            require(hashlib.sha256(raw).hexdigest() == self._model_input_sha256, 'joint_plan_input_binding_mismatch')
+        else:
+            self._input(workspace, task, input_root)
 
     def build_prompt(self, task):
         self.validate_task(task)
-        return _CREATIVE_PROMPT_PREFIX + '\n' + _CREATIVE_PROMPTS[CREATIVE_STAGES[0]]
+        return _creative_prompt(CREATIVE_STAGES[0], task)
 
     def execute_native_stages(self, runtime_profile, execute, wire, workspace):
-        context = runtime_profile._context
-        if context is None or context.inputs is None or context.checkpoint is not None:
-            raise ServiceError('input_staging_not_ready', 503)
         total_seconds = wire['timeout_seconds']
         settlement_headroom = min(MAX_SETTLEMENT_HEADROOM_SECONDS, max(1, total_seconds // 6))
         per_step, remainder = divmod(total_seconds - settlement_headroom, len(CREATIVE_STAGES))
@@ -245,10 +349,8 @@ class VideoJointPlanCreativeProfile:
         native_cutoff = (deadline - timedelta(seconds=settlement_headroom)).isoformat()
         # The host owns the root, the mounted original input and the validated
         # stage files. Each Pi command owns only its freshly prepared workdir.
-        workspace.mkdir(mode=0o711)
-        runtime_profile._collection_mounts = ReadOnlyInputs(workspace, context)
-        runtime_profile._collection_mounts.prepare()
-        creative_input = self._input(workspace, wire['task'])
+        root = _mount_collection_inputs(runtime_profile, workspace, wire)
+        creative_input = self._input(root, wire['task'])
         archive = workspace / 'creative-steps'
         archive.mkdir(mode=0o700)
         _sync_directory(workspace)
@@ -258,13 +360,19 @@ class VideoJointPlanCreativeProfile:
             stage_parent.mkdir(mode=0o711)
             stage_workspace = stage_parent / 'run'
             runtime_profile._stage_prompt = (
-                _CREATIVE_PROMPT_PREFIX + '\n' + _CREATIVE_PROMPTS[stage]
+                _creative_prompt(stage, wire['task'])
                 + _PREVIOUS_STEPS_PROMPT + canonical_bytes(prior).decode('utf-8'))
             try:
                 if not per_step:
                     raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')
-                execute({**wire, '_model_step': stage, 'execution_deadline_at': native_cutoff,
-                         'timeout_seconds': per_step + (index < remainder)}, stage_workspace)
+                stage_wire = {**wire, '_model_step': stage, 'execution_deadline_at': native_cutoff,
+                              'timeout_seconds': per_step + (index < remainder)}
+                if _scoped_wikiskills(wire['task']):
+                    view = creative_step_input(creative_input, stage)
+                    with _model_input_view(self, runtime_profile, stage_workspace, wire, CREATIVE_INPUT_NAME, view):
+                        execute(stage_wire, stage_workspace)
+                else:
+                    execute(stage_wire, stage_workspace)
             except RuntimeExecutionError as error:
                 if error.code not in (*MODEL_REQUEST_BUDGET_CODES, 'timed_out'):
                     raise
@@ -277,7 +385,8 @@ class VideoJointPlanCreativeProfile:
             runtime_profile._mounts.close()
             runtime_profile._mounts = None
             raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
-            output = validate_creative_stage(stage, raw, creative_input['planning_input'], prior)
+            output = validate_creative_stage(stage, raw, creative_input['planning_input'],
+                prior, binding=creative_input['binding'])
             record = dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
                 output_sha256=digest(output), result=output)
             _save_record(archive / (stage + '.json'), record)
@@ -285,7 +394,7 @@ class VideoJointPlanCreativeProfile:
     def collect_output(self, workspace, envelope, proof):
         _validate_envelope(envelope, proof, self.name,
             {CREATIVE_INPUT_NAME: envelope.task['input_sha256']})
-        source = self._input(workspace, envelope.task)
+        source = self._input(_collection_root(Path(workspace), envelope.task), envelope.task)
         archive = Path(workspace) / 'creative-steps'
         if (archive / 'blocked.json').exists():
             blocked = decode_video_json(_read(archive, 'blocked.json', 1024))
@@ -313,13 +422,15 @@ class VideoJointPlanTechnicalProfile:
         max_input_files=1 + MAX_BUNDLE_FILES, max_artifact_bytes=OUTPUT_MAX_BYTES + MAX_TOOL_EVIDENCE_BYTES,
         max_artifact_file_bytes=max(OUTPUT_MAX_BYTES, MAX_TOOL_EVIDENCE_BYTES), max_artifact_files=2)
     validate_task = staticmethod(_validate_technical_task)
+    _model_input_sha256 = None
+    _native_observer = None
 
     def _input(self, workspace, task, input_root=None):
         root = Path(input_root) if input_root is not None else Path(workspace) / 'inputs'
         self.validate_task(task)
         document = _read_input(root, TECHNICAL_INPUT_NAME, TECHNICAL_INPUT_MAX_BYTES,
             task['input_sha256'], validate_technical_input)
-        _verify_instruction_binding(document['creative_input'])
+        _verify_instruction_binding(document['creative_input'], task)
         planning_input = document['creative_input']['planning_input']
         require(digest(planning_input) == task['planning_input_sha256'], 'joint_plan_input_binding_mismatch')
         snapshot, packages = load_skill_bundle(root)
@@ -333,31 +444,61 @@ class VideoJointPlanTechnicalProfile:
             'joint_plan_unexpected_input')
         return document, snapshot, packages, expected
 
+    def execute_native_stages(self, runtime_profile, execute, wire, workspace):
+        task = wire['task']
+        if not _scoped_wikiskills(task):
+            execute(wire, workspace)
+            return
+        root = _mount_collection_inputs(runtime_profile, workspace, wire)
+        document, snapshot, packages, _ = self._input(root, task)
+        view = {**document, 'creative_input': creative_step_input(document['creative_input'], 'technical')}
+        stage_parent = workspace / 'technical'
+        stage_parent.mkdir(mode=0o711)
+        stage_workspace = stage_parent / 'run'
+        self._native_observer = SkillToolObserver(snapshot, packages, input_sha256=task['input_sha256'])
+        try:
+            with _model_input_view(self, runtime_profile, stage_workspace, wire, TECHNICAL_INPUT_NAME, view,
+                                  files=bundle_files(snapshot, packages)):
+                execute(wire, stage_workspace)
+        finally:
+            self._native_observer = None
+
     def validate_inputs(self, workspace, task, *, input_root=None):
-        self._input(workspace, task, input_root)
+        if self._model_input_sha256 is not None:
+            raw = _read(Path(workspace) / 'inputs', TECHNICAL_INPUT_NAME, TECHNICAL_INPUT_MAX_BYTES)
+            require(hashlib.sha256(raw).hexdigest() == self._model_input_sha256, 'joint_plan_input_binding_mismatch')
+        else:
+            self._input(workspace, task, input_root)
 
     def create_tool_observer(self, workspace, task, *, input_root=None):
+        if self._native_observer is not None:
+            return self._native_observer
         _, snapshot, packages, _ = self._input(workspace, task, input_root)
         return SkillToolObserver(snapshot, packages, input_sha256=task['input_sha256'])
 
     def build_prompt(self, task):
         self.validate_task(task)
         bundle = verified_bundle(self.bundle_revision)
-        return (_TECHNICAL_PROMPT + '\nOriginal v2 SHA-256: ' + task['planning_input_sha256']
+        prompt = (_TECHNICAL_PROMPT + '\nOriginal v2 SHA-256: ' + task['planning_input_sha256']
             + '\nTechnical task SHA-256: ' + task['input_sha256']
             + '\n\nLegacy result contract:\n' + bundle['CONTRACT.md']
             + '\n\nFrozen rendering capabilities:\n'
             + canonical_bytes(mixed_foundation_guidance()).decode('utf-8')
-            + '\n\n' + OBJECTIVE_PROMPT + '\n' + NARRATIVE_GUIDANCE)
+            + '\n\n' + OBJECTIVE_PROMPT)
+        guidance = (_TECHNICAL_EVIDENCE_GUIDANCE if _scoped_wikiskills(task) else NARRATIVE_GUIDANCE)
+        return prompt + '\n' + guidance
 
     def collect_output_with_host_evidence(self, workspace, envelope, proof, evidence):
-        document, snapshot, packages, expected = self._input(workspace, envelope.task)
+        workspace = Path(workspace)
+        root = _collection_root(workspace, envelope.task)
+        document, snapshot, packages, expected = self._input(root, envelope.task)
         _validate_envelope(envelope, proof, self.name, expected)
         evidence = validate_tool_evidence(evidence, snapshot, packages,
             attempt_id=envelope.attempt_id, input_sha256=envelope.task['input_sha256'])
         require(len(canonical_bytes(evidence)) <= MAX_TOOL_EVIDENCE_BYTES,
             'joint_plan_evidence_too_large')
-        result = decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES))
+        output_workspace = workspace / 'technical' / 'run' if _scoped_wikiskills(envelope.task) else workspace
+        result = decode_video_json(_read(output_workspace, 'output.json', OUTPUT_MAX_BYTES))
         require(type(result) is dict and 'skill_tool_evidence_sha256' not in result,
             'joint_plan_agent_evidence_forbidden')
         result['skill_tool_evidence_sha256'] = evidence['sha256']

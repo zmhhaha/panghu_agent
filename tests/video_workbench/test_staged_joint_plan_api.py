@@ -142,6 +142,69 @@ def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite, lost_technic
         assert creative.submits == technical.submits == 1
 
 
+
+@pytest.mark.parametrize('wiki_enabled, wrong_excerpt', [(True, False), (True, True), (False, False)])
+def test_staged_candidate_binds_wikiskill_to_validated_step(tmp_path, wiki_enabled, wrong_excerpt):
+    from test_staged_plan_sound_references import SoundEngine
+    from video_workbench.sound_learning_service import SoundLearningService
+
+    sound = SoundLearningService(tmp_path / 'sound.db', SoundEngine())
+    sound.submit_source('local-developer', 'source', 'https://www.bilibili.com/video/BV1xx411c7mD/',
+                        ['narration', 'sound_effects'])
+    assert sound.advance()
+
+    class CreativeGateway(StagedGateway):
+        def collect(self, job_id, input_sha256, input_document):
+            saved = super().collect(job_id, input_sha256, input_document)
+            outputs = {row['step']: row['result'] for row in saved['stages']}
+            for step, library in [('narration', 'sound_narration'), ('storyboard', 'sound_effects')]:
+                sources = input_document['binding']['sound_references']
+                if not sources:
+                    continue
+                source = next(row for row in sources if row['library'] == library)
+                excerpt = (outputs['narration']['segments'][0]['narration'] if step == 'narration'
+                           else outputs['storyboard']['scenes'][0]['visual_steps'][0])
+                outputs[step]['wikiskill_uses'] = [dict(id=source['id'], library=library, segment_id='task',
+                    excerpt='Changed after adoption.' if wrong_excerpt else excerpt,
+                    reason='Place the transition at the visible change.')]
+            return make_creative_result(input_document, outputs)
+
+    creative, technical = CreativeGateway('creative'), StagedGateway('technical')
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False, sound_learning=sound,
+        joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=creative, staged_technical_gateway=technical, trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='Task queue',
+            script='A worker accepts a task.', style='Clean diagrams')).json()
+        started = start(client, project, use_wikiskill=wiki_enabled)
+        assert started.status_code == 202, started.text
+        workflow = app.state.joint_plan_workflow
+        workflow.tick()
+        workflow.tick()
+        document, = creative.inputs.values()
+        binding = document['binding']
+        assert binding['use_wikiskill'] is wiki_enabled
+        assert bool(binding['sound_references']) is wiki_enabled
+        state = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
+        if wrong_excerpt:
+            assert state['operation']['error'] == 'joint_plan_wikiskill_use_excerpt_mismatch'
+            assert state['versions'] == [] and technical.submits == 0
+            return
+        version, = state['versions']
+        uses = version.get('staged_wikiskill_uses', [])
+        if wiki_enabled:
+            assert [row['step'] for row in uses] == ['narration', 'storyboard']
+            frozen = {row['id']: row for row in binding['sound_references']}
+            submitted, = technical.inputs.values()
+            stage_digests = {row['step']: row['output_sha256'] for row in submitted['creative_result']['stages']}
+            for use in uses:
+                assert use['source_sha256'] == frozen[use['id']]['sha256']
+                assert use['stage_output_sha256'] == stage_digests[use['step']]
+                assert use['source']['evidence']['state'] == 'source_observation'
+        else:
+            assert uses == []
+
 def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',
         image_digest='sha256:' + 'a' * 64, execution_binding=dict(sha256='b' * 64, model_policy_sha256='c' * 64),
