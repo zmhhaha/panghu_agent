@@ -302,3 +302,21 @@ def test_invalid_storyboard_or_adaptation_cannot_enter_production(staged_shots, 
         groups[0]['options'][0]['case_package_sha256'] = 'a' * 64
     with pytest.raises(ServiceError, match=code):
         adapt(staged_shots)
+
+def test_storyboard_worker_anchors_only_unique_frozen_excerpts():
+    from agent_service.profiles.video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
+
+    text = '🌀折纸桥。折纸桥。硬币更多。'
+    narration = {'segments': [{'segment_id': 'bridge', 'narration': text}]}
+    samples = [
+        (0, len(text), '硬币更多', (9, 13)),
+        (0, len(text), '折纸桥', (0, 1)),
+        (5, 9, '折纸桥', (5, 8)),
+        (0, 9, '硬币更多', (0, 1)),
+    ]
+    shots = [dict(segment_id='bridge', narration_start=start, narration_end=end,
+                  cue=dict(excerpt=excerpt, start=0, end=1))
+             for start, end, excerpt, _ in samples]
+    result = pin_storyboard_cue_offsets(dict(shots=shots), narration)
+    assert [(row['cue']['start'], row['cue']['end']) for row in result['shots']] == [
+        ranges for _, _, _, ranges in samples]

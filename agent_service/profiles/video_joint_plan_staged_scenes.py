@@ -47,6 +47,30 @@ def _validate_visual_transition(shot, previous_exit):
     _require(bool(reason.strip()) if changed else reason == '', 'joint_plan_storyboard_visual_transition_invalid')
 
 
+def pin_storyboard_cue_offsets(storyboard, narration):
+    # The model supplies the exact excerpt and its intended shot. Resolve a
+    # unique match within that window using the frozen Unicode text.
+    if type(storyboard) is not dict or type(storyboard.get('shots')) is not list:
+        return storyboard
+    text_by_segment = {row['segment_id']: row['narration'] for row in narration['segments']}
+    for shot in storyboard['shots']:
+        if type(shot) is not dict or type(shot.get('segment_id')) is not str:
+            continue
+        cue = shot.get('cue')
+        text = text_by_segment.get(shot['segment_id'])
+        start, end = shot.get('narration_start'), shot.get('narration_end')
+        if (text is None or type(cue) is not dict or type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= len(text) or not {'start', 'end', 'excerpt'} <= set(cue)):
+            continue
+        excerpt = cue['excerpt']
+        if type(excerpt) is not str or not excerpt:
+            continue
+        match = text.find(excerpt, start, end)
+        if match >= 0 and text.find(excerpt, match + 1, end) == -1:
+            cue.update(start=match, end=match + len(excerpt))
+    return storyboard
+
+
 def validate_storyboard_shots(shots, script, narration, *, visual_continuity=False):
     _require(type(shots) is list and 1 <= len(shots) <= MAX_STORYBOARD_SHOTS,
              'joint_plan_storyboard_shot_count_invalid')

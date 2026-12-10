@@ -17,6 +17,7 @@ from .video_joint_plan_mixed import (
     BUNDLE_MANIFEST_SHA256, BUNDLE_REVISION, RESULT_NAME as TECHNICAL_RESULT_NAME, verified_bundle,
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
+from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
     EVIDENCE_INSTRUCTION_REVISIONS,
@@ -527,6 +528,8 @@ class VideoJointPlanCreativeProfile:
             # workspace under the private attempt root before starting another.
             stage_workspace = _archive_stage_workspace(runtime_profile, workspace, stage)
             raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
+            if stage == 'storyboard' and wire['task'].get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+                raw = pin_storyboard_cue_offsets(raw, prior['narration'])
             output = validate_creative_stage(stage, raw, creative_input['planning_input'],
                 prior, binding=creative_input['binding'])
             record = dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
