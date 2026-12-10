@@ -2,6 +2,8 @@
 import math
 
 DEFAULT_MAX_SECONDS = 3600
+MODEL_REQUEST_BUDGET_CODES = ('model_step_budget_exhausted', 'model_budget_exhausted',
+                              'model_job_budget_exhausted')
 WIKISKILL_PROFILE = 'video.animation-wikiskill-compile.v4'
 WIKISKILL_BUDGET_REVISION = '5'
 WIKISKILL_PREPARATION_SECONDS = 3600

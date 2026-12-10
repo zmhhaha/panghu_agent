@@ -53,6 +53,10 @@ const ERRORS = {
   agent_failed: '本次方案生成未完成，请检查要求后重新提交。',
   agent_timed_out: '本次方案生成超时，没有保存候选。',
   agent_needs_input: '请检查主题、参考资料和制作要求，补充缺少的信息。',
+  model_step_budget_exhausted: '本步骤已用完模型请求额度，已保存通过校验的产物。',
+  model_job_budget_exhausted: '本次作业已用完模型请求额度，已保存通过校验的产物。',
+  model_budget_exhausted: '已达到 Agent 请求上限，已保存通过校验的产物。',
+  creative_step_timed_out: '本步骤已达到处理时限，已保存通过校验的产物。',
   reconciliation_failed: '任务状态暂时无法更新，正在继续查询。',
 };
 
@@ -525,8 +529,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     banner.classList.toggle('active', active);
     banner.classList.toggle('failed', ['failed', 'rejected', 'timed_out', 'needs_input'].includes(operation?.status));
     const elapsed = operationElapsedLabel(operation);
-    const stageLabel = operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
-      ? '正在评审剧本与分镜' : statusLabel(operation?.status);
+    const blockedStep = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' }[
+      operation?.staged?.creative_partial?.blocked_step];
+    const stageLabel = blockedStep ? blockedStep + '暂停'
+      : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
+        ? '正在评审剧本与分镜' : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
     $('joint-plan-status-text').textContent = operation ? `${operationLabel} · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
     $('cancel-joint-plan').hidden = !active;

@@ -6,6 +6,7 @@ import threading
 import time
 
 from agent_service.contracts import ServiceError
+from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_PARTIAL_REASONS
 from .joint_plan_store import ACTIVE
 from .joint_plan_editorial_review import JointPlanEditorialReview, EDITORIAL_TRANSPORT_ERRORS
 
@@ -150,11 +151,17 @@ class JointPlanWorkflow:
                     else:
                         document = op['document']
                     op = update(input_ref=gateway.upload(document))
+                admit = None
                 if stage:
                     if op['staged']['phase'] != stage:
                         return
                     document, _ = self.store.staged_input(op)
-                    if gateway.binding(op['deadline_at']) != op['staged']['binding']['agent_routes'][stage]:
+                    frozen = op['staged']['binding']['agent_routes'][stage]
+                    prepare_submission = getattr(gateway, 'prepare_submission', None)
+                    if callable(prepare_submission):
+                        admit = prepare_submission(op['id'], document, op['deadline_at'], input_ref=op['input_ref'],
+                                                   expected_binding=frozen)
+                    elif gateway.binding(op['deadline_at']) != frozen:
                         raise ServiceError('joint_plan_staged_route_changed', 409)
                 else:
                     document = op['document']
@@ -162,8 +169,12 @@ class JointPlanWorkflow:
                 if op is None:
                     return
                 try:
-                    job = gateway.submit(op['id'], document, op['deadline_at'], input_ref=op['input_ref'])
+                    job = (admit() if admit is not None else
+                           gateway.submit(op['id'], document, op['deadline_at'], input_ref=op['input_ref']))
                 except ServiceError as exc:
+                    if stage and exc.code in {'joint_plan_deadline_expired', 'skill_production_deadline_expired'}:
+                        update(status='timed_out', error=None)
+                        return
                     if exc.status >= 500 and exc.code.startswith(('service_', 'http_')):
                         update(error='submission_uncertain')
                         return
@@ -199,6 +210,13 @@ class JointPlanWorkflow:
             else:
                 self.store.complete(op['id'], result, resource_planning=self.resource_planner is not None,
                                     expected_stage=stage)
+        elif state == 'needs_input' and stage == 'creative' and job.get('error_code') in CREATIVE_PARTIAL_REASONS:
+            result = receipt = None
+            if not op['cancel_requested'] and time.time() < op['deadline_at']:
+                gateway.verify_binding(job, op['staged']['binding']['agent_routes'][stage])
+                document, checksum = self.store.staged_input(op)
+                result, receipt = gateway.collect_partial(job, checksum, document)
+            self.store.complete_creative_partial(op['id'], op['job_id'], result, receipt)
         elif state in {'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
             update(status='failed' if state == 'quarantined' else state,
                    error=None if state == 'cancelled' else 'agent_' + state)

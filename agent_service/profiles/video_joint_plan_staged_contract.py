@@ -5,6 +5,7 @@ from copy import deepcopy
 import re
 
 from ..contracts import canonical_bytes, digest
+from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from .video_explanation_contract import _fields, _number, _pronunciation, _require, _strings, _text
 from .video_joint_plan_mixed_contract import (
@@ -14,6 +15,8 @@ from .video_references import preserve_project_references
 
 CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
 CREATIVE_RESULT_SCHEMA = 'video-joint-plan-creative-result.v1'
+CREATIVE_PARTIAL_SCHEMA = 'video-joint-plan-creative-partial.v1'
+CREATIVE_PARTIAL_REASONS = (*MODEL_REQUEST_BUDGET_CODES, 'creative_step_timed_out')
 TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
 MAX_CREATIVE_INPUT_BYTES = INPUT_MAX_BYTES + 64 * 1024
@@ -125,31 +128,64 @@ def creative_stage_input_sha256(creative_input, stage, prior):
                        prior={name: digest(value) for name, value in prior.items()}))
 
 
-def make_creative_result(creative_input, outputs):
-    creative_input = validate_creative_input(creative_input)
-    _fields(outputs, CREATIVE_STAGES)
+def _creative_stage_rows(creative_input, outputs, steps):
+    _fields(outputs, steps)
     validated = {}
     rows = []
-    for step in CREATIVE_STAGES:
+    for step in steps:
         value = validate_creative_stage(step, outputs[step], creative_input['planning_input'], validated)
         rows.append(dict(step=step, input_sha256=creative_stage_input_sha256(creative_input, step, validated),
                          output_sha256=digest(value), result=value))
         validated[step] = value
+    return rows
+
+
+def make_creative_result(creative_input, outputs):
+    creative_input = validate_creative_input(creative_input)
+    rows = _creative_stage_rows(creative_input, outputs, CREATIVE_STAGES)
     result = dict(schema_version=CREATIVE_RESULT_SCHEMA, input_sha256=digest(creative_input), stages=rows)
     _require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
     return result
 
 
-def validate_creative_result(result, creative_input):
-    _fields(result, {'schema_version', 'input_sha256', 'stages'})
-    rows = result['stages']
-    _require(type(rows) is list and len(rows) == len(CREATIVE_STAGES), 'joint_plan_creative_step_order')
+def _creative_outputs_from_rows(rows, steps):
+    _require(type(rows) is list and len(rows) == len(steps), 'joint_plan_creative_step_order')
     outputs = {}
-    for step, row in zip(CREATIVE_STAGES, rows):
+    for step, row in zip(steps, rows):
         _fields(row, {'step', 'input_sha256', 'output_sha256', 'result'})
         _require(row['step'] == step, 'joint_plan_creative_step_order')
         outputs[step] = row['result']
+    return outputs
+
+
+def validate_creative_result(result, creative_input):
+    _fields(result, {'schema_version', 'input_sha256', 'stages'})
+    outputs = _creative_outputs_from_rows(result['stages'], CREATIVE_STAGES)
     checked = make_creative_result(creative_input, outputs)
+    _require(checked == result, 'joint_plan_creative_result_binding_mismatch')
+    return checked
+
+
+def _steps_before_block(blocked_step, reason):
+    _require(blocked_step in CREATIVE_STAGES and reason in CREATIVE_PARTIAL_REASONS,
+             'joint_plan_creative_partial_invalid')
+    return CREATIVE_STAGES[:CREATIVE_STAGES.index(blocked_step)]
+
+
+def make_creative_partial_result(creative_input, outputs, blocked_step, reason):
+    creative_input = validate_creative_input(creative_input)
+    steps = _steps_before_block(blocked_step, reason)
+    result = dict(schema_version=CREATIVE_PARTIAL_SCHEMA, input_sha256=digest(creative_input),
+        blocked_step=blocked_step, reason=reason, stages=_creative_stage_rows(creative_input, outputs, steps))
+    _require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    return result
+
+
+def validate_creative_partial_result(result, creative_input):
+    _fields(result, {'schema_version', 'input_sha256', 'blocked_step', 'reason', 'stages'})
+    steps = _steps_before_block(result['blocked_step'], result['reason'])
+    outputs = _creative_outputs_from_rows(result['stages'], steps)
+    checked = make_creative_partial_result(creative_input, outputs, result['blocked_step'], result['reason'])
     _require(checked == result, 'joint_plan_creative_result_binding_mismatch')
     return checked
 

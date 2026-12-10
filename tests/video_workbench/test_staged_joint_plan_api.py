@@ -1,17 +1,30 @@
 """The normal joint-plan API keeps the validated creative handoff across jobs."""
 from copy import deepcopy
+import json
+import time
+from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_service.contracts import digest
+from agent_service.artifacts import frozen_manifest
+from agent_service.client import AgentClient
+from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.profiles.video_joint_plan_staged import CREATIVE_PARTIAL_NAME
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, creative_projection, make_creative_result,
+    CREATIVE_STAGES, creative_projection, make_creative_input, make_creative_partial_result,
+    make_creative_result, make_technical_input,
 )
+from video_workbench.animation_skill_production import SkillProductionAdapter
 from video_workbench.app import create_app
-from video_workbench.mixed_rendering import default_choices
+from video_workbench.joint_plan_gateway import StagedJointPlanCreativeGateway, StagedJointPlanTechnicalGateway
+from video_workbench.mixed_rendering import default_choices, planning_method_task
+from video_workbench.scene_review_continuation import MODEL_LIMIT_CAPABILITY
 
 from test_joint_plan_api import Gateway, start
+from test_joint_plan_gateway import document as planning_fixture
+from test_skill_production_gateway import Peer, TOKEN
 
 
 def creative_result(document):
@@ -66,7 +79,8 @@ class StagedGateway(Gateway):
 
 
 @pytest.mark.parametrize('rewrite', [False, True])
-def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite):
+@pytest.mark.parametrize('lost_technical_response', [False, True])
+def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite, lost_technical_response):
     legacy = Gateway()
     creative = StagedGateway('creative')
     technical = StagedGateway('technical', rewrite=rewrite)
@@ -96,7 +110,14 @@ def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite):
         assert [row['step'] for row in saved['stages']] == list(CREATIVE_STAGES)
         assert digest(saved) == after_creative['staged']['creative_result_sha256']
 
+        technical.lose_response = lost_technical_response
         workflow.tick()
+        if lost_technical_response:
+            uncertain = store.operation(operation_id)
+            assert uncertain['status'] == 'submitting' and uncertain['job_id'] is None
+            assert uncertain['error'] == 'submission_uncertain'
+            assert uncertain['staged']['phase'] == 'technical'
+            workflow.tick()
         operation = store.operation(operation_id)
         assert len(creative.inputs) == len(technical.inputs) == 1
         assert next(iter(technical.inputs.values()))['creative_result'] == saved
@@ -119,3 +140,103 @@ def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite):
         replay = start(client, project, **fields)
         assert replay.status_code == 202 and replay.json()['id'] == operation_id
         assert creative.submits == technical.submits == 1
+
+
+def staged_profile(peer, gateway_class):
+    peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',
+        image_digest='sha256:' + 'a' * 64, execution_binding=dict(sha256='b' * 64, model_policy_sha256='c' * 64),
+        model_request_limits=deepcopy(MODEL_LIMIT_CAPABILITY))
+
+
+@pytest.mark.parametrize('outcome', ['budget', 'timeout', 'unproven', 'wrong_reason', 'cancelled'])
+def test_staged_workbench_commits_only_verified_partial_result(tmp_path, outcome):
+    peer = Peer()
+    staged_profile(peer, StagedJointPlanCreativeGateway)
+    technical = StagedGateway('technical')
+    with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as agent:
+        creative = StagedJointPlanCreativeGateway(agent)
+        app = create_app(db_path=tmp_path / 'db', local_mode=True, background=False,
+            joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+            staged_creative_gateway=creative, staged_technical_gateway=technical, trusted_hosts={'testserver'})
+        with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+            client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+            project = client.post('/api/projects', json=dict(title='Task queue',
+                script='A worker accepts a task.', style='Clean diagrams')).json()
+            started = start(client, project)
+            assert started.status_code == 202, started.text
+            operation_id = started.json()['id']
+            workflow, store = app.state.joint_plan_workflow, app.state.joint_plan_store
+
+            workflow.tick()
+            op = store.operation(operation_id)
+            assert peer.request['model_limits'] == dict(max_requests=24, max_output_tokens=8192)
+            creative_input = json.loads(peer.uploads[creative.input_name])
+            stopped_code = 'creative_step_timed_out' if outcome == 'timeout' else 'model_step_budget_exhausted'
+            blocked_step = 'script' if outcome == 'timeout' else 'narration'
+            outputs = {} if outcome == 'timeout' else {'script': creative_result(creative_input)['stages'][0]['result']}
+            artifact_reason = 'creative_step_timed_out' if outcome == 'wrong_reason' else stopped_code
+            partial = make_creative_partial_result(creative_input, outputs, blocked_step, artifact_reason)
+            artifact_id, attempt_id = str(uuid4()), str(uuid4())
+            raw = canonical_bytes(partial)
+            peer.contents[artifact_id] = raw
+            peer.manifest = frozen_manifest(op['job_id'], attempt_id, [
+                dict(artifact_id=artifact_id, name=CREATIVE_PARTIAL_NAME, size=len(raw), sha256=digest(partial)),
+            ])
+            peer.job.update(state='needs_input', error_code=stopped_code, attempt=dict(attempt_id=attempt_id, fence=1),
+                pins=op['staged']['binding']['agent_routes']['creative'],
+                artifact_manifest_sha256=peer.manifest['sha256'], stop_proven=outcome != 'unproven',
+                stop_proof=dict(stop_proven=True, attempt_id=attempt_id, fence=1, request_sha256='d' * 64,
+                    result_sha256='e' * 64, resource_ids=['fixture-writer'], observed_at=1000.0))
+            if outcome == 'cancelled':
+                assert client.post(f'/api/joint-plan-operations/{operation_id}/cancel').status_code == 200
+
+            workflow.tick()
+            saved = store.operation(operation_id)
+            public = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
+            assert public['versions'] == [] and saved['version_id'] is None
+            assert saved['staged']['phase'] == 'creative' and 'technical_input_sha256' not in saved['staged']
+            if outcome in {'budget', 'timeout'}:
+                assert saved['status'] == 'needs_input' and saved['error'] == stopped_code
+                receipt = dict(job_id=op['job_id'], attempt_id=attempt_id,
+                    manifest_sha256=peer.manifest['sha256'], artifact_sha256=digest(partial))
+                assert saved['staged']['creative_partial'] == dict(
+                    result=partial, result_sha256=digest(partial), receipt=receipt)
+                assert public['operation']['staged']['creative_partial'] == dict(blocked_step=blocked_step,
+                    reason=stopped_code, completed_steps=list(outputs), result_sha256=digest(partial), receipt=receipt)
+            else:
+                assert saved['status'] == ('cancelled' if outcome == 'cancelled' else 'failed')
+                assert 'creative_partial' not in saved['staged']
+            if outcome in {'cancelled', 'unproven'}:
+                assert peer.count('GET', f'/v1/jobs/{op["job_id"]}/artifact-manifest') == 0
+
+            assert start(client, project).json()['id'] == operation_id
+            workflow.tick()
+            assert store.operation(operation_id) == saved
+            assert peer.count('POST', '/v1/jobs') == 1 and technical.submits == 0
+
+
+@pytest.mark.parametrize('stage, max_requests', [('creative', 24), ('technical', 8)])
+def test_staged_admission_requires_job_model_limit_capability(tmp_path, stage, max_requests):
+    planning = dict(planning_fixture(), schema_version='video-joint-plan-input.v2')
+    adapter = SkillProductionAdapter(lambda owner: [], None, tmp_path / 'skill-freezes.db')
+    if stage == 'technical':
+        delivery = adapter.freeze('alice', 'operation-1', planning_method_task(planning), planning['allowed_engines'])
+        planning['skill_catalog'] = delivery['catalog']
+    creative_input = make_creative_input(planning, {'project_id': 'fixture'})
+    peer = Peer()
+    with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as agent:
+        if stage == 'creative':
+            gateway, document = StagedJointPlanCreativeGateway(agent), creative_input
+        else:
+            gateway = StagedJointPlanTechnicalGateway(agent, adapter)
+            document = make_technical_input(creative_input, creative_result(creative_input))
+        staged_profile(peer, type(gateway))
+        uploaded = gateway.upload(document)
+        deadline = time.time() + 600
+        peer.profile.pop('model_request_limits')
+        with pytest.raises(ServiceError, match='joint_plan_model_request_limits_unavailable'):
+            gateway.submit('operation-1', document, deadline, uploaded)
+        assert peer.count('POST', '/v1/jobs') == 0
+        peer.profile['model_request_limits'] = deepcopy(MODEL_LIMIT_CAPABILITY)
+        gateway.submit('operation-1', document, deadline, uploaded)
+    assert peer.request['model_limits'] == dict(max_requests=max_requests, max_output_tokens=8192)

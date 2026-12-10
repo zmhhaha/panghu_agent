@@ -263,14 +263,16 @@ class PiDriver(_BaseDriver):
             diagnostic_stage = 'execute_native'
             profile = getattr(self.runtime, 'profile', None)
             staged = getattr(profile, 'execute_native_stages', None)
+            partial_reason = None
             if callable(staged):
-                staged(execute_one, wire, Path(workspace))
+                partial_reason = staged(execute_one, wire, Path(workspace))
             else:
                 self.runtime.execute(wire, Path(workspace), forward, cancel)
             diagnostic_stage = 'validate_completion'
             self._check(cancel, end)
-            # PiRuntime supplies files, not a trusted return payload or billing.
-            outcome = NativeOutcome("completed")
+            # Domain collectors still verify all files after final writer stop.
+            outcome = (NativeOutcome("needs_input", error_code=partial_reason) if partial_reason
+                       else NativeOutcome("completed"))
         except _DriverError as exc:
             log_execution_failure('pi_driver', diagnostic_stage, exc)
             status = exc.code if exc.code in {"cancelled", "timed_out"} else "failed"

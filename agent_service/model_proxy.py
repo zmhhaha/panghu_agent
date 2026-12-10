@@ -25,6 +25,7 @@ from sqlalchemy import (Column, Float, ForeignKey, Integer, LargeBinary, String,
 from .contracts import JobModelLimits, ServiceError, canonical_bytes, digest
 from .diagnostics import log_execution_failure
 from .model_timeouts import MODEL_PROXY_IO_TIMEOUT_SECONDS
+from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
 from .store import metadata, jobs, attempts, worker_allocations
 
 
@@ -32,6 +33,8 @@ from .store import metadata, jobs, attempts, worker_allocations
 # This controller-only read limit must accommodate a long model turn without
 # changing the shared Pi idle policy or extending a signed attempt's deadline.
 MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS = 3600.0
+CREATIVE_PLANNER_PROFILE = 'video.joint-plan-creative.v1'
+CREATIVE_STEP_REQUEST_LIMIT = 8
 
 
 requests = Table('agent_model_requests', metadata,
@@ -49,6 +52,12 @@ request_limits = Table('agent_model_request_limits', metadata,
     Column('body_sha256', String(64), primary_key=True),
     Column('max_requests', Integer, nullable=False),
     Column('max_output_tokens', Integer, nullable=False))
+
+creative_step_requests = Table('agent_creative_step_requests', metadata,
+    Column('attempt_id', String(36), ForeignKey('agent_attempts.id'), primary_key=True),
+    Column('body_sha256', String(64), primary_key=True),
+    Column('step', String(16), nullable=False))
+
 
 observations = Table('agent_tool_observations', metadata,
     Column('attempt_id', String(36), ForeignKey('agent_attempts.id'), primary_key=True),
@@ -188,6 +197,13 @@ def usage_evidence_for_job(store, job):
                     request_limits.c.attempt_id == attempts.c.id).where(attempts.c.job_id == job_id)
                     .limit(1025)).mappings():
                 limit_rows[(item['attempt_id'], item['body_sha256'])] = dict(item)
+        stage_rows = {}
+        staged_creative = current['request'].get('profile') == CREATIVE_PLANNER_PROFILE
+        if staged_creative:
+            for item in db.execute(select(creative_step_requests).join(attempts,
+                    creative_step_requests.c.attempt_id == attempts.c.id).where(attempts.c.job_id == job_id)
+                    .limit(1025)).mappings():
+                stage_rows[(item['attempt_id'], item['body_sha256'])] = item['step']
         allocations = {}
         for row in db.execute(select(worker_allocations.c.attempt_id, worker_allocations.c.job_id,
                 worker_allocations.c.fence, worker_allocations.c.request_sha256,
@@ -225,6 +241,8 @@ def usage_evidence_for_job(store, job):
                     measured_limit = limit_rows.get((row['attempt_id'], row['body_sha256']))
                     records[-1]['enforced_model_limits'] = ({key: measured_limit[key]
                         for key in ('max_requests', 'max_output_tokens')} if measured_limit else None)
+                if staged_creative:
+                    records[-1]['creative_step'] = stage_rows.get((row['attempt_id'], row['body_sha256']))
     request_attempts = {row['attempt_id'] for row in records}
     attempt_proofs = []
     for attempt in attempts_seen[:1024]:
@@ -267,6 +285,12 @@ def usage_evidence_for_job(store, job):
                 and (row.get('output_tokens') is None
                      or row['output_tokens'] <= row['enforced_model_limits']['max_output_tokens'])
                 for row in records))
+    if staged_creative:
+        stage_counts = {step: sum(value == step for value in stage_rows.values()) for step in CREATIVE_STAGES}
+        evidence['creative_step_requests'] = stage_counts
+        evidence['creative_step_limits_verified'] = (custody and bounded
+            and sum(stage_counts.values()) == request_count
+            and all(value <= CREATIVE_STEP_REQUEST_LIMIT for value in stage_counts.values()))
     if len(models) == 1 and None not in models:
         evidence['model'] = next(iter(models))
     return dict(evidence, sha256=digest(evidence))
@@ -372,8 +396,8 @@ def profile_model_call_limit(profile, configured):
         # Skill discovery/reads and writing the module each need a model turn;
         # the write's tool result also needs a final assistant turn.
         return min(configured, 16)
-    if profile == 'video.joint-plan-creative.v1':
-        return min(configured, 24)
+    if profile == CREATIVE_PLANNER_PROFILE:
+        return min(configured, len(CREATIVE_STAGES) * CREATIVE_STEP_REQUEST_LIMIT)
     if profile == 'video.joint-plan-technical.v1':
         return min(configured, 8)
     if profile == 'video.joint-plan-editorial-review.v1':
@@ -400,7 +424,9 @@ class ModelGrantIssuer:
             raise ValueError('A dedicated grant signing key is required')
         self._key = signing_key
 
-    def issue(self, envelope, model_policy):
+    def issue(self, envelope, model_policy, *, step=None):
+        if step is not None and (step not in CREATIVE_STAGES or envelope.profile != CREATIVE_PLANNER_PROFILE):
+            raise ValueError('Creative step grants require a staged creative attempt')
         # Every field is frozen: reloading an allocation yields identical Secret
         # bytes. No provider token or caller-selected upstream enters the grant.
         body = dict(v=1, job=envelope.job_id, attempt=envelope.attempt_id,
@@ -408,6 +434,8 @@ class ModelGrantIssuer:
             binding=envelope.execution_binding.sha256 if envelope.execution_binding else None,
             model=model_policy.model, provider=model_policy.provider,
             policy=digest(model_policy.model_dump(mode='json')), exp=envelope.deadline_at)
+        if step is not None:
+            body['step'] = step
         payload = _b64(canonical_bytes(body))
         signature = _b64(hmac.new(self._key, payload.encode(), hashlib.sha256).digest())
         return payload + '.' + signature
@@ -421,8 +449,10 @@ class ModelGrantIssuer:
             if not hmac.compare_digest(expected, signature):
                 raise ValueError()
             body = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
-            if (set(body) != {'v', 'job', 'attempt', 'fence', 'request', 'binding',
-                              'model', 'provider', 'policy', 'exp'} or body['v'] != 1
+            core = {'v', 'job', 'attempt', 'fence', 'request', 'binding',
+                    'model', 'provider', 'policy', 'exp'}
+            if (type(body) is not dict or not core <= set(body) <= core | {'step'} or body['v'] != 1
+                    or ('step' in body and body['step'] not in CREATIVE_STAGES)
                     or type(body['exp']) not in (float, int) or not time.time() < body['exp']):
                 raise ValueError()
             return body
@@ -458,6 +488,11 @@ class ModelProxy:
             raise ServiceError('model_grant_revoked', 401)
         if job['pins'].get('execution_binding', {}).get('model_policy_sha256') != grant['policy']:
             raise ServiceError('model_grant_scope_mismatch', 401)
+        staged_creative = job['request'].get('profile') == CREATIVE_PLANNER_PROFILE
+        if 'step' in grant and not staged_creative:
+            raise ServiceError('model_grant_scope_mismatch', 401)
+        if staged_creative:
+            grant = dict(grant, staged_creative=True)
         if job['request'].get('model_limits') is not None:
             try:
                 limits = JobModelLimits.model_validate(job['request']['model_limits'])
@@ -706,10 +741,13 @@ class ModelProxy:
 
     def respond(self, token, value):
         grant = self.authorize(token)
+        step = grant.get('step')
+        if grant.get('staged_creative') and step is None:
+            raise ServiceError('model_grant_scope_mismatch', 401)
         body = self._body(value, grant)
         images = _image_inputs(body['input'])
         try:
-            identity = digest(body)
+            identity = digest(body if step is None else dict(step=step, body=body))
             if len(canonical_bytes(body)) > self.settings.max_request_bytes:
                 raise ServiceError('request_too_large', 413)
         except (ValueError, TypeError, UnicodeError, RecursionError):
@@ -718,10 +756,11 @@ class ModelProxy:
         # SQLite ignores FOR UPDATE. Reserve its writer before reading limited
         # job counts so independent proxies cannot both admit the final slot.
         # PostgreSQL and unmarked legacy jobs retain their existing row locks.
-        admission = (self.store._tx() if self.store.dialect == 'sqlite' and grant.get('model_limits')
+        job_budget = bool(step is not None or grant.get('model_limits'))
+        admission = (self.store._tx() if self.store.dialect == 'sqlite' and job_budget
             else self.store.engine.begin())
         with admission as db:
-            if grant.get('model_limits'):
+            if job_budget:
                 # Serialize all attempts of this job, including uncertain
                 # admissions. A restarted attempt never receives eight more.
                 db.execute(select(jobs.c.id).where(jobs.c.id == grant['job']).with_for_update()).first()
@@ -731,6 +770,12 @@ class ModelProxy:
                 if old['state'] != 'complete':
                     raise ServiceError('model_admission_uncertain', 409)
                 return old['status'], old['media_type'], old['response']
+            if step is not None:
+                step_count = db.execute(select(func.count()).select_from(creative_step_requests).join(
+                    attempts, creative_step_requests.c.attempt_id == attempts.c.id).where(
+                    attempts.c.job_id == grant['job'], creative_step_requests.c.step == step)).scalar_one()
+                if step_count >= CREATIVE_STEP_REQUEST_LIMIT:
+                    raise ServiceError('model_step_budget_exhausted', 429)
             count = db.execute(select(func.count()).select_from(requests).where(
                 requests.c.attempt_id == grant['attempt'])).scalar_one()
             request = db.execute(select(jobs.c.request).where(jobs.c.id == grant['job'])).scalar_one()
@@ -768,6 +813,9 @@ class ModelProxy:
                             raise ServiceError('model_job_output_limit_exceeded', 429)
             db.execute(insert(requests).values(attempt_id=grant['attempt'], body_sha256=identity,
                 state='admitted', created_at=time.time()))
+            if step is not None:
+                db.execute(insert(creative_step_requests).values(attempt_id=grant['attempt'],
+                    body_sha256=identity, step=step))
             if grant.get('model_limits'):
                 db.execute(insert(request_limits).values(attempt_id=grant['attempt'], body_sha256=identity,
                     max_requests=grant['model_limits']['max_requests'], max_output_tokens=body['max_output_tokens']))

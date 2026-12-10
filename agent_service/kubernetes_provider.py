@@ -128,6 +128,11 @@ class KubernetesWorkerAdapter:
                 model_proxy_attempt_id=envelope.attempt_id,
                 model_proxy_request_sha256=envelope.request_sha256,
                 model_proxy_expires_at=envelope.deadline_at)
+            if envelope.profile == 'video.joint-plan-creative.v1':
+                from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+                value['model_proxy_step_tokens'] = {
+                    step: self.model_grant_issuer.issue(envelope, self.model_policy, step=step)
+                    for step in CREATIVE_STAGES}
         return value
 
     def _path(self, kind, name=''):

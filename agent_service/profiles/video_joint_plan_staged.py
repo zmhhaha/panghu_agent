@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import hashlib
 import os
 from pathlib import Path
@@ -16,13 +17,14 @@ from .video_joint_plan_mixed import (
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_staged_contract import (
     CREATIVE_STAGES, MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES,
-    creative_stage_input_sha256, make_creative_result, validate_creative_input, validate_creative_stage,
-    validate_technical_input, validate_technical_result,
+    creative_stage_input_sha256, make_creative_partial_result, make_creative_result,
+    validate_creative_input, validate_creative_stage, validate_technical_input, validate_technical_result,
 )
 from .video_animation_skill_production_contract import MAX_TOOL_EVIDENCE_BYTES
 from ..animation_skills_contract import MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, bundle_files
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
 from ..engines import StopEvidence
+from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..mixed_rendering_contract import mixed_foundation_guidance
 from ..mounts import ReadOnlyInputs
 from ..narrative_skill_contract import GUIDANCE as NARRATIVE_GUIDANCE
@@ -35,6 +37,8 @@ PROFILE_REVISION = '1'
 STAGED_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-1'
 CREATIVE_INPUT_NAME = 'joint-plan-creative-input.json'
 CREATIVE_RESULT_NAME = 'joint-plan-creative-result.json'
+CREATIVE_PARTIAL_NAME = 'joint-plan-creative-partial.json'
+MAX_SETTLEMENT_HEADROOM_SECONDS = 30
 TECHNICAL_INPUT_NAME = 'joint-plan-technical-input.json'
 TECHNICAL_EVIDENCE_NAME = 'animation-skill-tool-evidence.json'
 CREATIVE_INPUT_MAX_BYTES = MAX_CREATIVE_INPUT_BYTES
@@ -178,6 +182,16 @@ def _sync_directory(path):
             os.close(descriptor)
 
 
+def _save_record(path, record):
+    pending = path.with_suffix(path.suffix + '.pending')
+    with pending.open('xb') as handle:
+        handle.write(canonical_bytes(record))
+        handle.flush()
+        os.fsync(handle.fileno())
+    pending.rename(path)
+    _sync_directory(path.parent)
+
+
 def _load_stage_outputs(archive, creative_input, steps):
     outputs = {}
     for step in steps:
@@ -224,9 +238,11 @@ class VideoJointPlanCreativeProfile:
         context = runtime_profile._context
         if context is None or context.inputs is None or context.checkpoint is not None:
             raise ServiceError('input_staging_not_ready', 503)
-        per_step, remainder = divmod(wire['timeout_seconds'], len(CREATIVE_STAGES))
-        if not per_step:
-            raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')
+        total_seconds = wire['timeout_seconds']
+        settlement_headroom = min(MAX_SETTLEMENT_HEADROOM_SECONDS, max(1, total_seconds // 6))
+        per_step, remainder = divmod(total_seconds - settlement_headroom, len(CREATIVE_STAGES))
+        deadline = datetime.fromisoformat(wire['execution_deadline_at'].replace('Z', '+00:00'))
+        native_cutoff = (deadline - timedelta(seconds=settlement_headroom)).isoformat()
         # The host owns the root, the mounted original input and the validated
         # stage files. Each Pi command owns only its freshly prepared workdir.
         workspace.mkdir(mode=0o711)
@@ -244,7 +260,17 @@ class VideoJointPlanCreativeProfile:
             runtime_profile._stage_prompt = (
                 _CREATIVE_PROMPT_PREFIX + '\n' + _CREATIVE_PROMPTS[stage]
                 + _PREVIOUS_STEPS_PROMPT + canonical_bytes(prior).decode('utf-8'))
-            execute({**wire, 'timeout_seconds': per_step + (index < remainder)}, stage_workspace)
+            try:
+                if not per_step:
+                    raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')
+                execute({**wire, '_model_step': stage, 'execution_deadline_at': native_cutoff,
+                         'timeout_seconds': per_step + (index < remainder)}, stage_workspace)
+            except RuntimeExecutionError as error:
+                if error.code not in (*MODEL_REQUEST_BUDGET_CODES, 'timed_out'):
+                    raise
+                reason = 'creative_step_timed_out' if error.code == 'timed_out' else error.code
+                _save_record(archive / 'blocked.json', dict(step=stage, reason=reason))
+                return reason
             # PiRuntime has confirmed that all step writers stopped. Keep
             # earlier workdirs inaccessible when the next Pi process starts.
             stage_parent.chmod(0o700)
@@ -254,24 +280,24 @@ class VideoJointPlanCreativeProfile:
             output = validate_creative_stage(stage, raw, creative_input['planning_input'], prior)
             record = dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
                 output_sha256=digest(output), result=output)
-            pending = archive / (stage + '.json.pending')
-            with pending.open('xb') as handle:
-                handle.write(canonical_bytes(record))
-                handle.flush()
-                os.fsync(handle.fileno())
-            pending.rename(archive / (stage + '.json'))
-            _sync_directory(archive)
+            _save_record(archive / (stage + '.json'), record)
 
     def collect_output(self, workspace, envelope, proof):
         _validate_envelope(envelope, proof, self.name,
             {CREATIVE_INPUT_NAME: envelope.task['input_sha256']})
         source = self._input(workspace, envelope.task)
         archive = Path(workspace) / 'creative-steps'
+        if (archive / 'blocked.json').exists():
+            blocked = decode_video_json(_read(archive, 'blocked.json', 1024))
+            require(type(blocked) is dict and set(blocked) == {'step', 'reason'}
+                and blocked['step'] in CREATIVE_STAGES, 'joint_plan_creative_partial_invalid')
+            prefix = CREATIVE_STAGES[:CREATIVE_STAGES.index(blocked['step'])]
+            outputs = _load_stage_outputs(archive, source, prefix)
+            result = make_creative_partial_result(source, outputs, blocked['step'], blocked['reason'])
+            return [InlineFile.from_bytes(CREATIVE_PARTIAL_NAME, canonical_bytes(result))]
         outputs = _load_stage_outputs(archive, source, CREATIVE_STAGES)
         result = make_creative_result(source, outputs)
-        data = canonical_bytes(result)
-        require(len(data) <= CREATIVE_RESULT_MAX_BYTES, 'joint_plan_output_too_large')
-        return [InlineFile.from_bytes(CREATIVE_RESULT_NAME, data)]
+        return [InlineFile.from_bytes(CREATIVE_RESULT_NAME, canonical_bytes(result))]
 
 
 class VideoJointPlanTechnicalProfile:

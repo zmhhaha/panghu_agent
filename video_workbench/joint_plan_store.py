@@ -212,8 +212,15 @@ class JointPlanStore:
 
     @staticmethod
     def _public_staged(staged):
-        return {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
+        value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
             'creative_result_sha256', 'technical_input_sha256', 'technical_job_id') if key in staged}
+        if 'creative_partial' in staged:
+            partial = staged['creative_partial']
+            result = partial['result']
+            value['creative_partial'] = dict(blocked_step=result['blocked_step'], reason=result['reason'],
+                completed_steps=[row['step'] for row in result['stages']],
+                result_sha256=partial['result_sha256'], receipt=partial['receipt'])
+        return value
 
     @staticmethod
     def _op(db, operation_id, owner=None):
@@ -834,6 +841,36 @@ class JointPlanStore:
                 op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
                     cancel_attempts=0, next_cancel_at=0.0, output_reserve_bytes=op['output_reserve_bytes'] - STAGED_CREATIVE_RESERVE_BYTES)
                 self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size - STAGED_CREATIVE_RESERVE_BYTES)
+            self._write_op(db, op)
+            return self._public(op)
+
+    def complete_creative_partial(self, operation_id, job_id, result, receipt):
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_partial_result
+
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id)
+            staged = op['staged']
+            if op['status'] not in ACTIVE or staged['phase'] != 'creative' or op['job_id'] != job_id:
+                return self._public(op)
+            if op['cancel_requested']:
+                op.update(status='cancelled', error=None)
+            elif time.time() >= op['deadline_at']:
+                op.update(status='timed_out', error='joint_plan_result_after_deadline')
+            else:
+                old_size = _size(op)
+                document, _ = self.staged_input(op)
+                checked = validate_creative_partial_result(result, document)
+                _require(type(receipt) is dict and set(receipt) == {
+                    'job_id', 'attempt_id', 'manifest_sha256', 'artifact_sha256'}
+                    and receipt['job_id'] == job_id and _uuid(receipt['attempt_id'])
+                    and _sha(receipt['manifest_sha256']) and _sha(receipt['artifact_sha256']),
+                    'joint_plan_agent_protocol_invalid', 502)
+                _require(_size(checked) <= STAGED_CREATIVE_RESERVE_BYTES - 8192,
+                         'joint_plan_creative_result_too_large', 413)
+                staged.update(creative_job_id=job_id, creative_partial=dict(
+                    result=checked, result_sha256=digest(checked), receipt=deepcopy(receipt)))
+                op.update(status='needs_input', error=checked['reason'])
+                self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size - op['output_reserve_bytes'])
             self._write_op(db, op)
             return self._public(op)
 

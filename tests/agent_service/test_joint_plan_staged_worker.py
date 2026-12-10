@@ -7,18 +7,21 @@ from uuid import uuid4
 
 import pytest
 
-from agent_service.contracts import InlineFile, canonical_bytes, digest
+from agent_service.contracts import InlineFile, ServiceError, canonical_bytes, digest
 from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.engines import EngineRequest, PiDriver, StopEvidence
+from agent_service.execution_budget import MODEL_REQUEST_BUDGET_CODES
 from agent_service.profiles import video_joint_plan_staged as profile
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, make_creative_input, validate_creative_result,
+    CREATIVE_STAGES, make_creative_input, validate_creative_partial_result, validate_creative_result,
 )
+from agent_service.runtime.adapter import PiRuntime, RuntimeExecutionError, RuntimeSettings
 from test_joint_plan_profile import document
 
 
-@pytest.mark.parametrize('broken_stage', [None, 'narration'])
-def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, broken_stage):
+@pytest.mark.parametrize('interruption',
+    [None, 'invalid', 'timed_out', 'cancelled', *MODEL_REQUEST_BUDGET_CODES])
+def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, interruption):
     trace = []
     attempt_id = str(uuid4())
     source = document()
@@ -38,8 +41,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         narration_excerpt='先看水滴。', spatial_review=None, expression='用连续的波纹表现扩散',
         delivery_note='')])
     outputs = dict(zip(CREATIVE_STAGES, (script, narration, storyboard)))
-    if broken_stage:
-        outputs[broken_stage] = {'segments': []}
+    if interruption == 'invalid':
+        outputs['narration'] = {'segments': []}
 
     class FixtureMount:
         def __init__(self, workspace, _context):
@@ -69,6 +72,7 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         def execute(self, wire, workdir, sink, _cancel):
             workdir.mkdir()
             stage = workdir.parent.name
+            assert wire.pop('_model_step') == stage
             trace.append(('run', stage, wire['timeout_seconds'], wire['execution_deadline_at']))
             domain.prepare_workspace(wire, workdir)
             prompt = domain.build_prompt(wire)
@@ -77,6 +81,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
                 assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
                 assert f'"{prior}":' in prompt
             (workdir / 'output.json').write_bytes(canonical_bytes(outputs[stage]))
+            if stage == 'narration' and interruption not in {None, 'invalid'}:
+                raise RuntimeExecutionError(interruption, 'fixture interruption after unvalidated write')
             sink({'type': 'runtime_finished'})
 
     class Stopper:
@@ -92,23 +98,69 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     request = EngineRequest(attempt_id, profile.CREATIVE_PROFILE, task, 60, deadline)
     outcome = driver.execute_with_context(request, workspace, lambda _event: None, Event(),
         context=SimpleNamespace(inputs=object(), checkpoint=None))
-    expected_stages = CREATIVE_STAGES[:2] if broken_stage else CREATIVE_STAGES
+    expected_stages = CREATIVE_STAGES[:2] if interruption else CREATIVE_STAGES
     assert [row for row in trace if row[0] == 'run'] == [
-        ('run', name, 20, deadline.isoformat()) for name in expected_stages]
+        ('run', name, seconds, (deadline - timedelta(seconds=10)).isoformat())
+        for name, seconds in zip(expected_stages, (17, 17, 16))]
     assert trace.count(('final_stop', attempt_id)) == 1
     assert outcome.stopped is True
-    if broken_stage:
-        assert outcome.status == 'failed'
+    assert (workspace / 'creative-steps' / 'script.json').exists()
+    if interruption:
         assert not (workspace / 'creative-steps' / 'narration.json').exists()
-        assert (workspace / 'creative-steps' / 'script.json').exists()
+    envelope = SimpleNamespace(attempt_id=attempt_id, profile=profile.CREATIVE_PROFILE,
+        profile_revision='1', task=task, inputs=[input_file], checkpoint_inputs=[],
+        checkpoint_ref=None)
+    if interruption in ('timed_out', *MODEL_REQUEST_BUDGET_CODES):
+        assert outcome.status == 'needs_input'
+        assert outcome.error_code == ('creative_step_timed_out' if interruption == 'timed_out' else interruption)
+        result_file, = domain.impl.collect_output(workspace, envelope, Stopper().prove_stopped(attempt_id))
+        assert result_file.name == profile.CREATIVE_PARTIAL_NAME
+        result = profile.decode_video_json(result_file.content())
+        assert validate_creative_partial_result(result, input_doc) == result
+        assert result['reason'] == outcome.error_code
+        assert result['blocked_step'] == 'narration'
+        assert [row['output_sha256'] for row in result['stages']] == [digest(script)]
+        result['stages'][0]['output_sha256'] = 'f' * 64
+        with pytest.raises(ServiceError, match='result_binding_mismatch'):
+            validate_creative_partial_result(result, input_doc)
+    elif interruption:
+        assert outcome.status == ('cancelled' if interruption == 'cancelled' else 'failed')
+        assert not (workspace / 'creative-steps' / 'blocked.json').exists()
     else:
         assert outcome.status == 'completed'
-        envelope = SimpleNamespace(attempt_id=attempt_id, profile=profile.CREATIVE_PROFILE,
-            profile_revision='1', task=task, inputs=[input_file], checkpoint_inputs=[],
-            checkpoint_ref=None)
         result_file, = domain.impl.collect_output(workspace, envelope, Stopper().prove_stopped(attempt_id))
         assert result_file.name == profile.CREATIVE_RESULT_NAME
         result = profile.decode_video_json(result_file.content())
         assert validate_creative_result(result, input_doc) == result
         assert [row['output_sha256'] for row in result['stages']] == [digest(outputs[name]) for name in expected_stages]
     driver.release_context(request)
+
+
+@pytest.mark.parametrize('prefix', ['429 ', 'task-model API error (429): ', 'task-model API error (429): 429 '])
+@pytest.mark.parametrize('code', MODEL_REQUEST_BUDGET_CODES)
+@pytest.mark.parametrize('nested', [False, True])
+def test_staged_runtime_classifies_fixed_budget_exhaustion(prefix, code, nested):
+    error_body = dict(code=code)
+    body = dict(error=error_body) if nested else error_body
+    message = dict(provider='task-model', stopReason='error',
+        errorMessage=prefix + canonical_bytes(body).decode('utf-8'))
+    error = PiRuntime._model_request_error(message, staged=True)
+    assert (error.code, error.retryable) == (code, False)
+    assert PiRuntime._model_request_error(message).code != error.code
+    message['errorMessage'] += ' unexpected text'
+    assert PiRuntime._model_request_error(message, staged=True).code != error.code
+
+
+def test_only_current_step_proxy_token_enters_environment(tmp_path):
+    from agent_service.engine_profiles import WorkspaceTaskProfile
+
+    tokens = {name: name + '-fixture-token' for name in CREATIVE_STAGES}
+    settings = RuntimeSettings(model_step_tokens=tokens)
+    runtime = PiRuntime(settings, profile=WorkspaceTaskProfile(runtime_revision='fixture',
+        skill_bundle_revision='fixture'))
+    assert 'AGENT_MODEL_API_KEY' not in runtime._environment(tmp_path, tmp_path, tmp_path)
+    for step, token in tokens.items():
+        env = runtime._environment(tmp_path, tmp_path, tmp_path, model_step=step)
+        assert env['AGENT_MODEL_API_KEY'] == token
+        assert set(tokens.values()) & set(env.values()) == {token}
+    assert 'fixture-token' not in repr(settings)

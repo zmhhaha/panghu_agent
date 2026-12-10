@@ -111,6 +111,36 @@ def test_both_engines_use_scoped_responses_and_replay_without_spending_again(exe
     assert 'offline-provider-token' not in run.token
 
 
+def test_creative_stage_counts_are_independent_and_replay_does_not_consume_budget(execution):
+    run = execution(profile='video.joint-plan-creative.v1', complete_usage=True)
+    issuer = run.proxy.issuer
+    script = issuer.issue(run.envelope, run.model_policy, step='script')
+    narration = issuer.issue(run.envelope, run.model_policy, step='narration')
+    assert issuer.decode(script)['step'] == 'script'
+    assert script != narration and script != run.token
+    error('model_grant_scope_mismatch', lambda: run.proxy.respond(run.token, run.body), 401)
+
+    replies = []
+    for number in range(8):
+        replies.append(run.proxy.respond(script, dict(run.body, input=f'Script turn {number}')))
+    assert run.proxy.respond(script, dict(run.body, input='Script turn 0')) == replies[0]
+    error('model_step_budget_exhausted',
+          lambda: run.proxy.respond(script, dict(run.body, input='Extra script turn')), 429)
+    run.proxy.respond(narration, dict(run.body, input='Script turn 0'))
+    assert len(run.calls) == 9
+
+    with run.store.engine.connect() as db:
+        job = dict(db.execute(select(jobs).where(jobs.c.id == run.envelope.job_id)).mappings().one())
+    evidence = usage_evidence_for_job(run.store, job)
+    assert evidence['creative_step_requests'] == dict(script=8, narration=1, storyboard=0)
+
+
+def test_legacy_job_cannot_receive_a_creative_stage_grant(execution):
+    run = execution()
+    with pytest.raises(ValueError, match='staged creative attempt'):
+        run.proxy.issuer.issue(run.envelope, run.model_policy, step='script')
+
+
 def test_ephemeral_native_cache_hint_is_not_forwarded_or_a_new_paid_admission(execution):
     run = execution()
     body = dict(run.body, stream=True, max_output_tokens=8192,

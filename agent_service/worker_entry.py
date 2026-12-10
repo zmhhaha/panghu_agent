@@ -164,6 +164,7 @@ class HostSecrets(WireModel):
     worker_token: SecretStr
     receipt_key_hex: SecretStr
     model_proxy_token: SecretStr | None = None
+    model_proxy_step_tokens: dict[str, SecretStr] | None = None
     model_proxy_attempt_id: str | None = None
     model_proxy_request_sha256: str | None = None
     model_proxy_expires_at: float | None = None
@@ -185,6 +186,16 @@ class HostSecrets(WireModel):
                     or not re.fullmatch(r'[0-9a-f]{64}', self.model_proxy_request_sha256)
                     or not math.isfinite(self.model_proxy_expires_at)):
                 raise ValueError('Incomplete scoped proxy grant')
+        if self.model_proxy_step_tokens is not None:
+            from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+            step_tokens = [token.get_secret_value() for token in self.model_proxy_step_tokens.values()]
+            if (self.model_proxy_token is None or set(self.model_proxy_step_tokens) != set(CREATIVE_STAGES)
+                    or len(set(step_tokens)) != len(CREATIVE_STAGES)
+                    or self.model_proxy_token.get_secret_value() in step_tokens
+                    or any(not 32 <= len(value) <= 2048
+                           or any(ord(char) < 33 or ord(char) > 126 for char in value)
+                           for value in step_tokens)):
+                raise ValueError('Incomplete scoped step grants')
         return self
 
 
@@ -410,7 +421,9 @@ def build_pi_runtime_settings(policy: ProfilePolicy, **values) -> RuntimeSetting
 def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScope,
                     stop_controller, *, acceptance=False, now=time.time):
     policy = host_policy(config)
+    staged_creative = policy.name == 'video.joint-plan-creative.v1'
     grant_ok = (secrets.model_proxy_token is not None
+                and staged_creative == (secrets.model_proxy_step_tokens is not None)
                 and secrets.model_proxy_attempt_id == scope.attempt_id
                 and secrets.model_proxy_request_sha256 == scope.request_sha256
                 and valid_model_grant_expiry(policy, secrets.model_proxy_expires_at, now()))
@@ -494,7 +507,10 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
         model_base_url=config.model.proxy_base_url, model_api=config.model.api,
         model_max_tokens=32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
             'video.picture-learning-author.v1', 'video.reference-learning-author.v1'} else 8192,
-        model_env={'AGENT_MODEL_API_KEY': secrets.model_proxy_token.get_secret_value()},
+        model_env={} if staged_creative else
+            {'AGENT_MODEL_API_KEY': secrets.model_proxy_token.get_secret_value()},
+        model_step_tokens={step: token.get_secret_value()
+                           for step, token in (secrets.model_proxy_step_tokens or {}).items()},
         tool_proxy_base_url=config.model.proxy_base_url,
         model_input=('text', 'image') if 'vision' in (
             _host_registry(config).binding(policy.execution_binding.binding_id,

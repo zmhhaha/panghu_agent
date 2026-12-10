@@ -27,6 +27,7 @@ import uuid
 from .contracts import ContractError, parse_timestamp, utc_now
 from .profiles import ExecutionProfile, ProfileError, bounded_provenance
 from ..diagnostics import log_execution_failure, log_pi_model_failure
+from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..pi_cage import PI_PACKAGE, PI_VERSION, PI_CLI, verify_runtime
 
 COMPACTOR_PATH = Path(__file__).with_name("jsonl_compactor.mjs")
@@ -65,6 +66,7 @@ class RuntimeSettings:
     runtime_revision: str = ""
     image_digest: str | None = None
     model_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    model_step_tokens: Mapping[str, str] = field(default_factory=dict, repr=False)
     tool_pythonpath: Path | None = None
     tool_proxy_base_url: str | None = None
     fixture_mode: bool = False
@@ -158,8 +160,13 @@ class PiRuntime:
                 raise RuntimeExecutionError("configuration_missing", "Custom model endpoint must be an explicit HTTP(S) URL without embedded credentials")
             if s.model_api not in ("openai-completions", "openai-responses"):
                 raise RuntimeExecutionError("configuration_missing", "Custom model API must be explicitly verified OpenAI completions or responses")
-            if not s.model_env.get("AGENT_MODEL_API_KEY"):
+            if not (s.model_env.get("AGENT_MODEL_API_KEY") or s.model_step_tokens):
                 raise RuntimeExecutionError("configuration_missing", "Custom model endpoint requires its dedicated worker API key")
+        if (not isinstance(s.model_step_tokens, Mapping)
+                or s.model_step_tokens and (not s.model_base_url or s.model_env
+                    or any(type(key) is not str or type(value) is not str or not value
+                           for key, value in s.model_step_tokens.items()))):
+            raise RuntimeExecutionError("configuration_missing", "Step credentials require their own model scope")
         if not isinstance(s.model_compat, Mapping):
             raise RuntimeExecutionError("configuration_missing", "Model compatibility must be a trusted mapping")
         for key, value in s.model_compat.items():
@@ -231,7 +238,7 @@ class PiRuntime:
         return model
 
     @staticmethod
-    def _model_request_error(message):
+    def _model_request_error(message, *, staged=False):
         log_pi_model_failure(message)
         # Only the explicit OpenAI APIError.message shape "<status> <body>"
         # is eligible for the scheduler's existing bounded retry. Never search an
@@ -239,6 +246,22 @@ class PiRuntime:
         raw = message.get("errorMessage")
         status = (re.match(r"\A(429|500|502|503|504) (?=\S)", raw)
                   if message.get("stopReason") == "error" and isinstance(raw, str) else None)
+        if staged and message.get("stopReason") == "error" and isinstance(raw, str) and len(raw) <= 512:
+            # The pinned Pi cage wraps OpenAI APIError, which can present
+            # either the proxy JSON body or its extracted error member.
+            provider = message.get("provider")
+            prefix = "OpenAI" if provider == "openai" else provider
+            wrapped = f"{prefix} API error (429): "
+            text = raw.removeprefix(wrapped) if isinstance(prefix, str) else raw
+            if text.startswith("429 ") or text != raw:
+                try:
+                    body = json.loads(text.removeprefix("429 "))
+                except (ValueError, RecursionError):
+                    body = None
+                for code in MODEL_REQUEST_BUDGET_CODES:
+                    error = {"code": code}
+                    if body in (error, {"error": error}):
+                        return RuntimeExecutionError(code, "Model request budget exhausted")
         if status:
             return RuntimeExecutionError("model_http_transient",
                                          "Pi provider returned retryable HTTP " + status.group(1), True)
@@ -417,7 +440,7 @@ class PiRuntime:
             time.sleep(0.02)
         raise RuntimeExecutionError("process_safety_unverified", "Dedicated attempt UID still has live processes")
 
-    def _environment(self, home: Path, agent: Path, tmp: Path) -> dict[str, str]:
+    def _environment(self, home: Path, agent: Path, tmp: Path, *, model_step=None) -> dict[str, str]:
         # PATH is necessary for reviewed tools. Production supplies an immutable
         # image PATH; no arbitrary controller environment entries survive.
         env = {"PATH": "/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin" if os.name != "nt" else os.environ.get("PATH", ""),
@@ -437,6 +460,8 @@ class PiRuntime:
             env['PLAYWRIGHT_BROWSERS_PATH'] = '/opt/ms-playwright'
             env['PPT_MASTER_SKILL_DIR'] = '/opt/ppt-master/skills/ppt-master'
         env.update(self.settings.model_env)
+        if model_step is not None:
+            env["AGENT_MODEL_API_KEY"] = self.settings.model_step_tokens[model_step]
         return env
 
     @staticmethod
@@ -571,9 +596,13 @@ class PiRuntime:
         self._check_settings()
         # B may include attempt in the internal dispatch object, but the shared
         # wire schema remains strict and is validated without this local field.
-        wire = {k: v for k, v in job.items() if k not in {"attempt", "_runtime_uid"}}
+        wire = {k: v for k, v in job.items() if k not in {"attempt", "_runtime_uid", "_model_step"}}
         profile = self.profile
         self._diagnostic_stage = 'validate_request'
+        model_step = job.get("_model_step")
+        if (s.model_step_tokens and (type(model_step) is not str or model_step not in s.model_step_tokens)
+                or not s.model_step_tokens and "_model_step" in job):
+            raise RuntimeExecutionError("invalid_native_request", "Missing or invalid model step scope")
         uid = job.get("_runtime_uid")
         if not s.fixture_mode and (type(uid) is not int or not 10000 <= uid <= 2**31 - 1):
             raise RuntimeExecutionError("runtime_not_ready", "Worker must persist a unique never-reused attempt UID")
@@ -602,7 +631,7 @@ class PiRuntime:
             prepare(wire, workspace)
         self._diagnostic_stage = 'verify_resources'
         self._verify_resources()
-        env = self._environment(home, agent, tmp)
+        env = self._environment(home, agent, tmp, model_step=model_step)
         # One retry owner: disable both Pi's session retry and the underlying
         # provider SDK retry in this fresh task-only settings file. Otherwise a
         # single scheduler attempt can silently make several HTTP requests.
@@ -799,7 +828,7 @@ class PiRuntime:
                         if (provider, model) != (s.provider, s.model):
                             raise RuntimeExecutionError("model_mismatch", "Pi selected a different provider or model")
                         if message.get("stopReason") in ("error", "aborted"):
-                            raise self._model_request_error(message)
+                            raise self._model_request_error(message, staged=model_step is not None)
                 if event_type == "agent_end":
                     completed = True
                 # Emit metadata only, never prompts, args, message bodies, tool

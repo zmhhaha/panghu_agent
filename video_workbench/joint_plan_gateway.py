@@ -9,22 +9,23 @@ import hashlib
 import math
 import time
 
-from agent_service.contracts import ServiceError, canonical_bytes
+from agent_service.contracts import JobModelLimits, ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_joint_plan import (INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     planner_task)
 from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_SECONDS,
     VideoJointPlanMixedProfile)
 from agent_service.profiles.video_joint_plan_staged import (
-    CREATIVE_INPUT_MAX_BYTES, CREATIVE_INPUT_NAME, CREATIVE_PROFILE, CREATIVE_RESULT_MAX_BYTES,
+    CREATIVE_INPUT_MAX_BYTES, CREATIVE_INPUT_NAME, CREATIVE_PARTIAL_NAME, CREATIVE_PROFILE, CREATIVE_RESULT_MAX_BYTES,
     CREATIVE_RESULT_NAME, PROFILE_REVISION as STAGED_PROFILE_REVISION, TECHNICAL_INPUT_MAX_BYTES,
     TECHNICAL_INPUT_NAME, TECHNICAL_PROFILE, VideoJointPlanTechnicalProfile, creative_task, technical_task,
 )
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    validate_creative_input, validate_creative_result, validate_technical_input, validate_technical_result,
+    validate_creative_input, validate_creative_partial_result, validate_creative_result,
+    validate_technical_input, validate_technical_result,
 )
 from .mixed_rendering import validate_joint_plan_input, validate_joint_plan_result
 from .agent import VideoAgentGateway, _decode, _finite_number, _operation, _sha, _uuid
-from .skill_production_gateway import SkillProductionAgentGateway
+from .skill_production_gateway import SkillProductionAgentGateway, model_limit_fields
 from agent_service.profiles.video_joint_plan_skills import VideoJointPlanSkillsProfile
 
 
@@ -68,6 +69,7 @@ class JointPlanAgentGateway(VideoAgentGateway):
     business_prefix, key_prefix = 'video-joint-plan:', 'joint_plan-'
     input_validator = staticmethod(validate_joint_plan_input)
     result_validator = staticmethod(validate_joint_plan_result)
+    model_limits = None
 
     def __init__(self, client, profile_revision='1', *, skill_adapter=None):
         super().__init__(client, profile_revision=profile_revision)
@@ -120,6 +122,9 @@ class JointPlanAgentGateway(VideoAgentGateway):
             return self._skills(document).submit(operation_id, document, deadline_at, input_ref)
         if document.get('schema_version') == 'video-joint-plan-input.v1' and self.profile == PROFILE:
             return HistoricalJointPlanAgentGateway(self.client).submit(operation_id, document, deadline_at, input_ref)
+        return self.prepare_submission(operation_id, document, deadline_at, input_ref)()
+
+    def prepare_submission(self, operation_id, document, deadline_at, input_ref=None, *, expected_binding=None):
         key = self._key(operation_id)
         checksum = hashlib.sha256(self._document_bytes(document)).hexdigest()
         _require(type(input_ref) is dict and set(input_ref) == {'input_id', 'sha256', 'path', 'role'}
@@ -140,19 +145,26 @@ class JointPlanAgentGateway(VideoAgentGateway):
         _require(route.get('configured') is True and route.get('ready') is True
                  and route.get('supports_inputs') is True and type(route.get('max_timeout_seconds')) is int
                  and 1 <= route['max_timeout_seconds'] <= 3600, 'joint_plan_profile_unavailable', 503)
+        if expected_binding is not None:
+            self.verify_preflight_binding(route, expected_binding)
         remaining = deadline_at - time.time()
         _require(remaining > 0, 'joint_plan_deadline_expired', 409)
         request = dict(api_version='1', profile=self.profile, profile_revision=self.profile_revision,
             business_ref=self.business_prefix + operation_id, task=self._task(document, checksum),
             inputs=[dict(input_ref)], execution_deadline_at=deadline_at,
-            timeout_seconds=min(600, route['max_timeout_seconds'], math.ceil(remaining)))
-        response = self._remote(self.client.submit, request, idempotency_key=key)
-        try:
-            return self._job(response, operation_id=operation_id)
-        except ServiceError:
-            # Admission may have succeeded even when its response is malformed.
-            # The durable coordinator must query the original key, not resubmit.
-            raise ServiceError('service_protocol_invalid', 502) from None
+            timeout_seconds=min(600, route['max_timeout_seconds'], math.ceil(remaining)),
+            **model_limit_fields(route, self.model_limits))
+
+        def admit():
+            _require(deadline_at > time.time(), 'joint_plan_deadline_expired', 409)
+            response = self._remote(self.client.submit, request, idempotency_key=key)
+            try:
+                return self._job(response, operation_id=operation_id)
+            except ServiceError:
+                # Admission may have succeeded even when its response is malformed.
+                # The durable coordinator must query the original key, not resubmit.
+                raise ServiceError('service_protocol_invalid', 502) from None
+        return admit
 
     def lookup(self, operation_id):
         response = self._remote(self.client.lookup_job, self._key(operation_id))
@@ -182,8 +194,12 @@ class JointPlanAgentGateway(VideoAgentGateway):
         if input_document.get('schema_version') == 'video-joint-plan-input.v1' and self.profile == PROFILE:
             return HistoricalJointPlanAgentGateway(self.client).collect(job_id, input_sha256, input_document)
         _require(_sha(input_sha256), 'invalid_joint_plan_input_ref', 422)
-        job = self.poll(job_id)
-        _require(job.get('state') == 'completed', 'joint_plan_result_not_ready', 409)
+        result, _ = self._collect_artifact(self.poll(job_id), state='completed', name=self.result_name)
+        return self.result_validator(result, input_sha256, input_document)
+
+    def _collect_artifact(self, job, *, state, name):
+        job_id = job['job_id']
+        _require(job.get('state') == state, 'joint_plan_result_not_ready', 409)
         attempt, proof, pins = job.get('attempt'), job.get('stop_proof'), job.get('pins')
         _require(type(attempt) is dict and _uuid(attempt.get('attempt_id'))
                  and type(attempt.get('fence')) is int and attempt['fence'] >= 1
@@ -212,14 +228,16 @@ class JointPlanAgentGateway(VideoAgentGateway):
                  and type(entries) is list and len(entries) == 1)
         item = entries[0]
         _require(type(item) is dict and set(item) == {'artifact_id', 'name', 'sha256', 'size'}
-                 and _uuid(item.get('artifact_id')) and item.get('name') == self.result_name
+                 and _uuid(item.get('artifact_id')) and item.get('name') == name
                  and _sha(item.get('sha256')) and type(item.get('size')) is int
                  and 1 <= item['size'] <= self.output_limit and type(manifest['total_bytes']) is int
                  and manifest['total_bytes'] == item['size'])
         raw = self._remote(self.client.download_artifact, item['artifact_id'])
         _require(type(raw) is bytes and len(raw) == item['size']
                  and hashlib.sha256(raw).hexdigest() == item['sha256'], 'joint_plan_artifact_digest_mismatch')
-        return self.result_validator(_decode(raw), input_sha256, input_document)
+        receipt = dict(job_id=job_id, attempt_id=attempt['attempt_id'],
+            manifest_sha256=checksum, artifact_sha256=item['sha256'])
+        return _decode(raw), receipt
 
 
 class JointPlanSkillAgentGateway(SkillProductionAgentGateway):
@@ -264,11 +282,16 @@ class _StagedJointPlanBinding:
                  and all(key in route for key in self._pin_fields) and type(binding) is dict
                  and _sha(binding.get('sha256')) and _sha(binding.get('model_policy_sha256')),
                  'service_staged_joint_plan_profile_unavailable', 503)
+        model_limit_fields(route, self.model_limits)
         return {key: route[key] for key in self._pin_fields}
 
     def verify_binding(self, job, frozen):
         pins = job.get('pins')
         _require(type(pins) is dict and all(pins.get(key) == frozen[key] for key in self._pin_fields),
+                 'joint_plan_staged_route_changed', 409)
+
+    def verify_preflight_binding(self, route, frozen):
+        _require(all(key in route and route[key] == frozen[key] for key in self._pin_fields),
                  'joint_plan_staged_route_changed', 409)
 
 
@@ -278,6 +301,7 @@ class StagedJointPlanCreativeGateway(_StagedJointPlanBinding, JointPlanAgentGate
     input_limit, output_limit = CREATIVE_INPUT_MAX_BYTES, CREATIVE_RESULT_MAX_BYTES
     business_prefix, key_prefix = 'video-joint-plan-creative:', 'joint-plan-creative-'
     input_validator = staticmethod(validate_creative_input)
+    model_limits = JobModelLimits(max_requests=24, max_output_tokens=8192)
     _task = staticmethod(creative_task)
 
     def __init__(self, client):
@@ -289,6 +313,13 @@ class StagedJointPlanCreativeGateway(_StagedJointPlanBinding, JointPlanAgentGate
                  'joint_plan_staged_input_changed', 409)
         return validate_creative_result(result, document)
 
+    def collect_partial(self, job, input_sha256, document):
+        _require(input_sha256 == digest(document), 'joint_plan_staged_input_changed', 409)
+        result, receipt = self._collect_artifact(job, state='needs_input', name=CREATIVE_PARTIAL_NAME)
+        checked = validate_creative_partial_result(result, document)
+        _require(job.get('error_code') == checked['reason'])
+        return checked, receipt
+
 
 class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAgentGateway):
     profile = TECHNICAL_PROFILE
@@ -298,6 +329,7 @@ class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAge
     business_prefix, idempotency_prefix = 'video-joint-plan-technical:', 'joint-plan-technical-'
     validate_input = staticmethod(validate_technical_input)
     profile_implementation = VideoJointPlanTechnicalProfile
+    model_limits = JobModelLimits(max_requests=8, max_output_tokens=8192)
     _task = staticmethod(technical_task)
 
     def __init__(self, client, skill_adapter):

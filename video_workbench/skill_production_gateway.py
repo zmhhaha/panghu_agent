@@ -24,6 +24,7 @@ from .agent import _decode, _finite_number, _sha, _uuid
 from .animation_skill_production import validate_delivery
 from .creative_skill_contract import validate_scene_input
 from .motion_gateway import MotionAgentGateway
+from .scene_review_continuation import MODEL_LIMIT_CAPABILITY
 
 
 UPLOAD_SCHEMA = 'video.skill-production-input-upload.v1'
@@ -37,6 +38,14 @@ def _require(condition, code='skill_production_agent_protocol_invalid', status=5
         raise ServiceError(code, status)
 
 
+def model_limit_fields(route, model_limits):
+    if model_limits is None:
+        return {}
+    _require(route.get('model_request_limits') == MODEL_LIMIT_CAPABILITY,
+             'joint_plan_model_request_limits_unavailable', 503)
+    return {'model_limits': model_limits.model_dump()}
+
+
 class SkillProductionAgentGateway(MotionAgentGateway):
     """Only the separately admitted Skill author, with exact normal input refs."""
     profile = PROFILE
@@ -48,6 +57,7 @@ class SkillProductionAgentGateway(MotionAgentGateway):
     validate_input = staticmethod(validate_scene_input)
     validate_result = staticmethod(validate_result)
     profile_implementation = VideoAnimationSkillProductionProfile
+    model_limits = None
 
     def __init__(self, client, skill_adapter, profile_revision='1'):
         super().__init__(client, profile_revision=profile_revision)
@@ -143,17 +153,20 @@ class SkillProductionAgentGateway(MotionAgentGateway):
     def _task(self, document, input_sha256):
         return dict(input_sha256=input_sha256)
 
-    def prepare_submission(self, operation_id, document, deadline_at, input_ref=None):
+    def prepare_submission(self, operation_id, document, deadline_at, input_ref=None, *, expected_binding=None):
         """Validate resources/readiness before a durable admission claim."""
         key = self._operation_key(operation_id)
         refs, input_sha256 = self._refs(document, input_ref)
         route = self.preflight(deadline_at)
+        if expected_binding is not None:
+            self.verify_preflight_binding(route, expected_binding)
         remaining = deadline_at - time.time()
         _require(remaining > 0, 'skill_production_deadline_expired', 409)
         request = dict(api_version='1', profile=self.profile, profile_revision=self.profile_revision,
             business_ref=self.business_prefix + operation_id, task=self._task(document, input_sha256),
             inputs=refs, execution_deadline_at=deadline_at,
-            timeout_seconds=min(self.max_timeout_seconds, route['max_timeout_seconds'], math.ceil(remaining)))
+            timeout_seconds=min(self.max_timeout_seconds, route['max_timeout_seconds'], math.ceil(remaining)),
+            **model_limit_fields(route, self.model_limits))
 
         def admit():
             _require(deadline_at > time.time(), 'skill_production_deadline_expired', 409)
