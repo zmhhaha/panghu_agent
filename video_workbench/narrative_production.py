@@ -320,3 +320,11 @@ def attach_whole_script_references(document, release, *, user_instruction=''):
         return dict(release_id=release['id'], release_sequence=release['sequence'],
                     release_sha256=release['sha256'], cases=references)
     return None
+
+
+def narrative_attribution_sources(offered, whole_script_references):
+    """Identify references the current joint planner actually received."""
+    sources = [dict(id=row['id'], library=row['library'], title=row['title']) for row in offered]
+    for case in (whole_script_references or {}).get('cases', ()):
+        sources.append(dict(id=case['analysis_id'], library='whole_script', title=case['source_title']))
+    return sources

@@ -15,6 +15,7 @@ from agent_service.mixed_rendering_contract import (
 )
 from agent_service.spatial_rendering_contract import resolve_quality
 from agent_service.profiles import video_joint_plan_mixed_contract as J
+from agent_service.profiles import video_joint_plan_mixed as JOINT_PROFILE
 from agent_service.profiles import video_animation_film_module_mixed_contract as C
 from agent_service.profiles import video_animation_film_module_mixed as P
 from agent_service.profiles import video_joint_plan_contract as OLD_J
@@ -100,6 +101,30 @@ def test_planner_can_choose_distinct_scenes_and_rejects_old_top_level_singleton(
         J.validate_joint_plan_result(output, digest(context), context)
     with pytest.raises(ServiceError):
         OLD_J.validate_joint_plan_input(context)
+
+
+def test_refinement_guidance_requires_a_task_marker_bound_to_the_frozen_plan(tmp_path):
+    context, previous = plan()
+    context['refinement'] = dict(version_id='prior-candidate', notes=['Keep the visual layout.'],
+        previous_plan={key: previous[key] for key in J.PLAN_CONTENT_FIELDS})
+    context['skill_catalog'] = freeze_skill_catalog([], recipient_owner='planner',
+        consumer_id='refinement', task_sha256=digest(J.planning_method_task(context)),
+        allowed_engines=context['allowed_engines'])
+    task = JOINT_PROFILE.planner_task(context, digest(context))
+    assert task['refinement_requested'] is True
+    handler = JOINT_PROFILE.VideoJointPlanMixedProfile()
+    files = [InlineFile.from_bytes(JOINT_PROFILE.INPUT_NAME, canonical_bytes(context)),
+             *bundle_files(context['skill_catalog'], [])]
+    for item in files:
+        target = tmp_path / 'inputs' / item.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(item.content())
+    assert 'Refine refinement.previous_plan' in handler.build_prompt(task)
+    legacy_task = dict(input_sha256=task['input_sha256'])
+    assert 'Refine refinement.previous_plan' not in handler.build_prompt(legacy_task)
+    handler.validate_inputs(tmp_path, task)
+    with pytest.raises(ServiceError, match='joint_plan_input_binding_mismatch'):
+        handler.validate_inputs(tmp_path, legacy_task)
 
 
 @pytest.mark.parametrize('change', ['duplicate', 'too-many', 'unoffered', 'preference'])

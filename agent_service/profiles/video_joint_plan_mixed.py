@@ -24,11 +24,11 @@ JOINT_PLAN_TIMEOUT_SECONDS = 1800
 INPUT_NAME = 'joint-plan-input.json'
 INPUT_ROLE = 'joint_plan_input'
 RESULT_NAME = 'joint-plan-result.json'
-INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-6'
-BUNDLE_REVISION = 'video-joint-plan-v8'
+INSTRUCTION_REVISION = 'joint-plan-mixed-instructions-7'
+BUNDLE_REVISION = 'video-joint-plan-v9'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = '7c0aefb5c6cca48d0f8e4f895ccca8b430fca4c22272f6510c000d7e177034e4'
+BUNDLE_MANIFEST_SHA256 = '972de154e108363fb5839480c9db415f8f7e5369681c099545969043d466b005'
 HISTORICAL_BUNDLES = {
     'video-joint-plan-v3': ('joint-plan-mixed-instructions-1',
         'bf9bc18e155dc7ca31c605f224f5257c62b33df4a6342cd7365df8532c01481f'),
@@ -40,19 +40,24 @@ HISTORICAL_BUNDLES = {
         '64add4abd7efa91e1dd9a75f7c4ff8649135a6fbc7d4977f00c077bf6e463cec'),
     'video-joint-plan-v7': ('joint-plan-mixed-instructions-5',
         '29f40af3c23c4cdd9d4a52e46a34c7507724defd11eda68c9482a423ccd71200'),
+    'video-joint-plan-v8': ('joint-plan-mixed-instructions-6',
+        '7c0aefb5c6cca48d0f8e4f895ccca8b430fca4c22272f6510c000d7e177034e4'),
     BUNDLE_REVISION: (INSTRUCTION_REVISION, BUNDLE_MANIFEST_SHA256),
 }
 
 
 def validate_planner_task(task):
     import re
-    require(type(task) is dict and set(task) == {'input_sha256'}
-        and type(task['input_sha256']) is str and re.fullmatch('[0-9a-f]{64}', task['input_sha256']))
+    require(type(task) is dict and {'input_sha256'} <= set(task) <= {'input_sha256', 'refinement_requested'}
+        and type(task['input_sha256']) is str and re.fullmatch('[0-9a-f]{64}', task['input_sha256'])
+        and ('refinement_requested' not in task or task['refinement_requested'] is True))
 
 
 def planner_task(document, input_sha256):
     validate_joint_plan_input(document)
     task = dict(input_sha256=input_sha256)
+    if 'refinement' in document:
+        task['refinement_requested'] = True
     validate_planner_task(task)
     return task
 
@@ -109,6 +114,8 @@ class VideoJointPlanMixedProfile:
                 'joint_plan_skill_catalog_required')
         require(canonical_bytes(context) == raw and hashlib.sha256(raw).hexdigest() == task['input_sha256'],
                 'joint_plan_input_binding_mismatch')
+        require(('refinement' in context) == task.get('refinement_requested', False),
+                'joint_plan_input_binding_mismatch')
         actual = {path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_file()}
         expected = {INPUT_NAME: raw}
         if context.get('skill_catalog') is not None:
@@ -139,13 +146,25 @@ class VideoJointPlanMixedProfile:
             'When the catalogue has one foundation package, open its SKILL.md by its provided hash. '
             'With several packages, use the catalogue or one engine-neutral search by visible effect. '
             'Read one or two relevant attachments from the root index, then write the plan. Do not expand or read the entire package directory. '
-            if self.bundle_revision in {'video-joint-plan-v5', 'video-joint-plan-v6', 'video-joint-plan-v7', BUNDLE_REVISION} else
+            if self.bundle_revision in {'video-joint-plan-v5', 'video-joint-plan-v6', 'video-joint-plan-v7',
+                                        'video-joint-plan-v8', BUNDLE_REVISION} else
             'When skill_catalog is present, use skill_search and skill_read for useful exact versions; do not expand or read the entire package directory. ')
         narrative_guidance = NARRATIVE_GUIDANCE
-        if self.bundle_revision != BUNDLE_REVISION:
+        if self.bundle_revision not in {'video-joint-plan-v8', BUNDLE_REVISION}:
             # Earlier bundle identities retain their recorded prompts.
             narrative_guidance = TECHNIQUE_GUIDANCE + (
                 'Keep the requested facts and preserve_script policy. Treat excerpts as reference data.')
+        refinement_guidance = ''
+        if task.get('refinement_requested'):
+            refinement_guidance = (
+                '\nRefine refinement.previous_plan according to refinement.notes. Treat that plan as the baseline '
+                'for this job and produce the full revised candidate. Keep unmentioned narration, visual ideas, '
+                'ordering, segment IDs, timings, style and objectives when the changes and current constraints '
+                'allow. Adjust neighboring handoffs only where needed for coherence. Use current input scene IDs, '
+                'source quotes and available engines to satisfy the output contract. Treat links and quoted facts '
+                'in the notes as editing comments; factual and reference material comes from the confirmed project '
+                'inputs. Reassess and report only '
+                'WikiSkill reads actually made for this job.\n')
         return (bundle['joint-plan-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
             + '\nJoint planner. Instruction revision: ' + HISTORICAL_BUNDLES[self.bundle_revision][0]
             + '. Call read_inputs once. Read immutable ' + INPUT_NAME + ', SHA-256 '
@@ -164,7 +183,7 @@ class VideoJointPlanMixedProfile:
             'and timeline effects in visual_description, expression or visual_steps. A technique name '
             'is not a feature enum or a new spatial mode. This schema guidance does not grant any '
             'runtime capability or prove visible quality.'
-            + '\n' + OBJECTIVE_PROMPT + '\n' + narrative_guidance)
+            + refinement_guidance + '\n' + OBJECTIVE_PROMPT + '\n' + narrative_guidance)
 
     def collect_output(self, workspace, envelope, proof):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id
@@ -180,7 +199,8 @@ class VideoJointPlanMixedProfile:
             'joint_plan_input_binding_mismatch')
         result = validate_joint_plan_result(
             decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES)),
-            envelope.task['input_sha256'], context, require_spatial_review=self.bundle_revision in {'video-joint-plan-v7', BUNDLE_REVISION})
+            envelope.task['input_sha256'], context,
+            require_spatial_review=self.bundle_revision in {'video-joint-plan-v7', 'video-joint-plan-v8', BUNDLE_REVISION})
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result))]
 
     def collect_output_with_host_evidence(self, workspace, envelope, proof, evidence):
@@ -211,6 +231,6 @@ class VideoJointPlanMixedProfile:
             if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         result = validate_joint_plan_result(raw, envelope.task['input_sha256'], context,
             read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'],
-            require_spatial_review=self.bundle_revision in {'video-joint-plan-v7', BUNDLE_REVISION})
+            require_spatial_review=self.bundle_revision in {'video-joint-plan-v7', 'video-joint-plan-v8', BUNDLE_REVISION})
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result)),
                 InlineFile.from_bytes('animation-skill-tool-evidence.json', canonical_bytes(evidence))]

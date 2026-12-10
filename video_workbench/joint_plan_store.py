@@ -16,13 +16,14 @@ from agent_service.contracts import ServiceError, digest
 from agent_service.evaluation_skills import receipt as evaluation_skill_receipt
 from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_PROFILE_REVISION,
     JOINT_PLAN_TIMEOUT_SECONDS)
+from agent_service.profiles.video_joint_plan_mixed_contract import PLAN_CONTENT_FIELDS, validate_refinement_request
 from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from .mixed_rendering import (
     validate_joint_plan_input, validate_joint_plan_result, planning_method_task,
 )
 from .audio_store import speech_options
 from .explanation_store import scene_visual_binding, visual_generation_description
-from .narrative_production import attach_whole_script_references
+from .narrative_production import attach_whole_script_references, narrative_attribution_sources
 from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
@@ -89,11 +90,13 @@ def _read_skill_references(version, segment_id):
 
 
 class JointPlanStore:
-    def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False):
+    def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False,
+                 narrative_attribution=False):
         self.store = store
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
         self.rendering_foundation = rendering_foundation
+        self.narrative_attribution = narrative_attribution
         self.rendering_capabilities = None
         self.resource_producer_catalog = None
         self._rendering_capabilities_cache = OrderedDict()
@@ -194,6 +197,8 @@ class JointPlanStore:
     @staticmethod
     def _public(op):
         value = {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
+        if 'refinement' in op:
+            value['refinement'] = op['refinement']
         if 'whole_script_references' in op:
             value['whole_script_references'] = op['whole_script_references']
         if 'editorial_review' in op:
@@ -233,6 +238,14 @@ class JointPlanStore:
         expected = (head['applied_binding_sha256'] if version['id'] == head['version_id']
                     else version['input_binding_sha256'])
         return expected != binding
+
+    def _refinement_base(self, db, owner, project, version_id):
+        version = self._version(db, owner, version_id)
+        _require(version['project_id'] == project['id'], 'not_found', 404)
+        head = self._head(db, owner, project['id'])
+        _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+        operation = self._op(db, version.get('source_operation_id', version['operation_id']), owner)
+        return version, operation
 
     def _rendering_capabilities(self, owner, project_id, *, cached=False):
         if self.rendering_capabilities is None:
@@ -352,7 +365,7 @@ class JointPlanStore:
     def start(self, owner, project_id, request, idem, *, timeout=None, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction',
-                     'library_release_id', 'use_wikiskill', 'rendering_engine'}
+                     'library_release_id', 'use_wikiskill', 'rendering_engine', 'refinement'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1)
         use_wikiskill = request.get('use_wikiskill', True)
         _require(type(use_wikiskill) is bool, 'production_skill_loading_policy_invalid')
@@ -361,6 +374,9 @@ class JointPlanStore:
         # Explicit true and omission have identical meaning, and older HTTP
         # requests retain their original fingerprint when replayed after deploy.
         request = dict(request)
+        refinement = validate_refinement_request(request['refinement']) if 'refinement' in request else None
+        if refinement is not None:
+            request['refinement'] = refinement
         if use_wikiskill:
             request.pop('use_wikiskill', None)
         _require(type(idem) is str and 1 <= len(idem) <= 128 and all(33 <= ord(c) <= 126 for c in idem))
@@ -376,7 +392,10 @@ class JointPlanStore:
             replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
                                 (owner, idem)).fetchone()
             if replay is None:
-                self.store._revision(self.store._project(db, owner, project_id), request['expected_revision'])
+                project = self.store._project(db, owner, project_id)
+                self.store._revision(project, request['expected_revision'])
+                if refinement is not None:
+                    base_version, base_operation = self._refinement_base(db, owner, project, refinement['version_id'])
         if replay is not None:
             _require(replay['request_hash'] in replay_fingerprints, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
@@ -388,7 +407,11 @@ class JointPlanStore:
         if 'rendering_engine' in request:
             _require(request['rendering_engine'] in engines, 'spatial_rendering_engine_unavailable', 409)
             engines = [request['rendering_engine']]
-        instruction = request.get('instruction', '')
+        brief, user_instruction = request['brief'], request.get('instruction', '')
+        if refinement is not None:
+            brief = base_operation['document']['brief']
+            user_instruction = base_operation.get('user_instruction', base_operation['document']['instruction'])
+        instruction = user_instruction
         if capabilities is not None and type(instruction) is str:
             lines = [f"{row['engine']} ({row['route']}, {'/'.join(row['audio_modes'])}): {', '.join(row['features'])}"
                      for row in capabilities['routes'] if row['engine'] in engines]
@@ -433,9 +456,12 @@ class JointPlanStore:
             _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
                      .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
             document = dict(schema_version='video-joint-plan-input.v2', **self._content(project),
-                            brief=request['brief'], instruction=instruction,
+                            brief=brief, instruction=instruction,
                             method_delivery=None, allowed_engines=engines,
                             require_communication_objectives=True)
+            if refinement is not None:
+                document['refinement'] = dict(refinement,
+                    previous_plan={key: base_version['result'][key] for key in PLAN_CONTENT_FIELDS})
             domains = ('script', 'storyboard')
             library = self.store.narrative_library
             snapshots = (library.narrative_snapshots(self.store.narrative_publisher or owner, domains)
@@ -456,14 +482,19 @@ class JointPlanStore:
             whole_script_references = None
             if snapshots:
                 whole_script_references = attach_whole_script_references(document, snapshots['script'][0],
-                    user_instruction=request.get('instruction', ''))
+                    user_instruction=user_instruction)
                 if whole_script_references:
                     document = validate_joint_plan_input(document)
+            if self.narrative_attribution:
+                sources = narrative_attribution_sources(offered, whole_script_references)
+                with_sources = dict(document, narrative_wikiskill_sources=sources)
+                if sources and _size(with_sources) <= INPUT_MAX_BYTES:
+                    document = validate_joint_plan_input(with_sources)
             target_hints = getattr(self.skill_adapter, 'append_planning_target_hints', None)
             has_target_hints = False
             if use_wikiskill and library_binding is not None and callable(target_hints):
                 hinted = dict(document)
-                if (target_hints(owner, library_binding, hinted, request.get('instruction', ''))
+                if (target_hints(owner, library_binding, hinted, user_instruction)
                         and _size(hinted) <= INPUT_MAX_BYTES):
                     document = validate_joint_plan_input(hinted)
                     has_target_hints = True
@@ -474,12 +505,14 @@ class JointPlanStore:
                 method_prepared=False,
                 cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
                 deadline_at=now + timeout, created_at=now, version_id=None)
+            if refinement is not None:
+                op['refinement'] = refinement
             if offered and 'narrative_wikiskills' not in document:
                 op['offered_narrative_wikiskills'] = offered
             if whole_script_references:
                 op['whole_script_references'] = whole_script_references
             if has_wikiskill_guidance or has_target_hints or capabilities is not None or whole_script_references:
-                op['user_instruction'] = request.get('instruction', '')
+                op['user_instruction'] = user_instruction
             if capabilities is not None:
                 op['rendering_capabilities'] = capabilities
             if library_binding is not None:
@@ -814,6 +847,8 @@ class JointPlanStore:
                 version = dict(id=str(uuid4()), project_id=op['project_id'], operation_id=op['id'],
                     created_at=time.time(), input_sha256=op['input_sha256'],
                     input_binding_sha256=op['input_binding_sha256'], result=result)
+                if 'refinement' in op:
+                    version['refinement'] = op['refinement']
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')

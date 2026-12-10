@@ -139,6 +139,19 @@
 .joint-plan-rendering-options select { max-width: 320px; }
 .joint-plan-rendering-review { border: 1px solid #dce7e1; padding: 10px 12px; margin: 12px 0; border-radius: 8px; }
 .joint-plan-rendering-review[data-blocked="true"] { border-color: #efd3c4; background: #fff7f2; }
+.joint-plan-refinement { margin-block: 16px; padding: 12px 14px; border: 1px solid #dce7e1; border-radius: 8px; }
+.joint-plan-refinement h3 { margin: 0 0 6px; font-size: 13px; }
+.joint-plan-refinement-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 12px; }
+.joint-plan-refinement-row label { margin-block: 6px; min-width: 0; }
+.joint-plan-refinement-row button { margin-bottom: 8px; }
+.wikiskill-usage-editor { margin-block: 10px; padding: 10px 12px; border: 1px solid #dce7e1; border-radius: 8px; }
+.wikiskill-usage-row, .wikiskill-usage-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 8px 12px;
+}
+.wikiskill-usage-editor > details { margin-block: 8px; }
+.wikiskill-usage-editor > .field-note:empty { display: none; }
 .production-run-controls > label { display: block; margin-top: 16px; }
 .production-git-previews { margin-top: 16px; padding: 14px 0; border-block: 1px solid #d9e5de; }
 .production-git-previews summary { cursor: pointer; color: #254d3d; font-weight: 650; }

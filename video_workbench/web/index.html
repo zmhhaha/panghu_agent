@@ -117,6 +117,15 @@
             <p class="field-note" id="joint-plan-empty">方案完成后，可查看整体目标、视觉方向、旁白和各段落的画面展开。全片统一使用项目音色。</p>
             <div id="joint-plan-rendering-admission" class="joint-plan-rendering-review" aria-live="polite" hidden></div>
             <div id="joint-plan-review" class="explanation-review" aria-live="polite"></div>
+            <form class="joint-plan-refinement" id="joint-plan-refinement" aria-labelledby="joint-plan-refinement-heading" hidden>
+              <h3 id="joint-plan-refinement-heading">方案微调</h3>
+              <p class="field-note">对上方所选方案逐条填写意见。提交后生成一个供审阅的新候选。</p>
+              <div id="joint-plan-refinement-notes"></div>
+              <div class="explanation-actions">
+                <button class="button secondary" id="joint-plan-refinement-add" type="button">+ 添加一条意见</button>
+                <button class="button secondary" id="joint-plan-refinement-submit" type="submit" disabled>提交微调</button>
+              </div>
+            </form>
             <details id="joint-plan-wikiskill-usage" hidden><summary>WikiSkill 采用记录</summary><div id="joint-plan-wikiskill-usage-content"></div></details>
             <div class="explanation-adoption" id="joint-plan-adoption" hidden><p id="joint-plan-adoption-note" class="field-note"></p><label class="checkbox-label"><input id="confirm-joint-plan-adoption" type="checkbox">我已审阅完整方案，确认采用全部段落</label><button class="button primary" id="adopt-joint-plan" type="button" disabled>采用整份方案</button></div>
           </div>

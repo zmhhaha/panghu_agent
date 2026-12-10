@@ -11,7 +11,7 @@ import sqlite3
 import zipfile
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Query
 from fastapi.exception_handlers import http_exception_handler
@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError
+from agent_service.profiles.video_joint_plan_mixed_contract import REFINEMENT_MAX_NOTES, REFINEMENT_MAX_NOTE_LENGTH
 from service_auth import authenticate, issue_csrf, require_write
 from .agent import VideoAgentGateway
 from .config import (AgentSettings, ExplanationSettings, MotionSettings,
@@ -368,10 +369,17 @@ class JointPlanAdoption(ExplanationAdoption):
     communication_objectives: dict[str, dict[str, str]] = Field(default_factory=dict, max_length=24)
 
 
+class JointPlanRefinement(Fields):
+    version_id: str = Field(min_length=1, max_length=100)
+    notes: list[Annotated[str, Field(min_length=1, max_length=REFINEMENT_MAX_NOTE_LENGTH)]] = Field(
+        min_length=1, max_length=REFINEMENT_MAX_NOTES)
+
+
 class JointPlanRequest(ExplanationRequest):
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
+    refinement: JointPlanRefinement | None = None
 
 
 class JointPlanResourceRecovery(Revision):
@@ -864,7 +872,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     if rendering_foundation_enabled is None:
         rendering_foundation_enabled = os.environ.get('VIDEO_SPATIAL_FOUNDATION_PLANNING_ENABLED', '0') == '1'
     joint_plan_store = JointPlanStore(store, runtime_capabilities=creative_capabilities, skill_adapter=skill_adapter,
-        rendering_foundation=rendering_foundation_enabled)
+        rendering_foundation=rendering_foundation_enabled,
+        narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1')
     if resource_planning_gateway is None:
         resource_settings = ResourcePlanningAgentSettings.from_env()
         if resource_settings is not None:

@@ -14,8 +14,20 @@ class Element {
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join('\n'); }
   set innerHTML(value) { throw new Error(`Unsafe HTML assignment: ${value}`); }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.content = ''; this.children = [...children]; }
+  append(...children) {
+    for (const child of children) {
+      if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(row => row !== child);
+      child.parentElement = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children) { this.content = ''; this.children = []; this.append(...children); }
+  remove() {
+    if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(row => row !== this);
+    this.parentElement = null;
+  }
+  focus() {}
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(name, callback) {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(callback);
@@ -67,6 +79,51 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
+test('WikiSkill usage shows located planner uses before references and keeps manual registration collapsed', async () => {
+  const h = harness(), candidate = h.state.data.versions[0];
+  candidate.offered_narrative_wikiskills = [
+    { id: 'script-a', library: 'script', title: '先观察再解释' },
+    { id: 'script-b', library: 'script', title: '纵向叙事构图' },
+  ];
+  candidate.whole_script_references = { release_sequence: 5, cases: [
+    { analysis_id: 'whole-a', source_id: 'a'.repeat(32), source_title: '计算过程案例' },
+  ] };
+  candidate.result.narrative_wikiskill_uses = [
+    { id: 'script-a', library: 'script', segment_id: 'task-enters',
+      excerpt: '不要执行', reason: '先让观众观察，再交代解释。' },
+  ];
+  h.state.transport = (path) => path.endsWith('/wikiskill-usage') ? { records: [] } : structuredClone(h.state.data);
+  await h.load();
+  const panel = h.$('joint-plan-wikiskill-usage');
+  panel.open = true;
+  await panel.emit('toggle');
+  const content = h.$('joint-plan-wikiskill-usage-content');
+  const planned = content.children[1].textContent;
+  assert.match(planned, /先观察再解释/);
+  assert.match(planned, /任务进入/);
+  assert.match(planned, /先让观众观察，再交代解释/);
+  assert.equal(planned.includes('纵向叙事构图'), false);
+  const [references, registration] = content.children.slice(-2);
+  assert.match(references.textContent, /本次策划收到的 WikiSkill 参考/);
+  assert.match(references.textContent, /纵向叙事构图/);
+  assert.match(references.textContent, /计算过程案例/);
+  assert.equal(registration.children[0].textContent, '手动登记采用');
+  assert.equal(Boolean(registration.open), false);
+  assert.equal(registration.hidden, false);
+  const drafts = registration.children[1];
+  const add = registration.children.find(child => child.textContent === '+ 添加一条采用记录');
+  assert.equal(drafts.children.length, 0);
+  await add.emit('click');
+  await add.emit('click');
+  const [first, second] = drafts.children;
+  assert.equal(first['aria-label'], '采用记录草稿');
+  assert.equal(Boolean(first.children[1].open), false);
+  const discard = first.children.find(child => child.children.some(button => button.textContent === '移除草稿'));
+  await discard.children[1].emit('click');
+  assert.deepEqual(drafts.children, [second]);
+  assert.equal(posts(h).length, 0);
+});
+
 test('a mismatched rendering plan cannot be adopted and choosing an available alternative only fills replanning',async()=>{
   const h=harness(),chosen=h.state.data.versions[0];
   chosen.result.rendering_intent={engine:'html-svg'};
@@ -103,6 +160,57 @@ test('auto planning shows each shot preference and alternatives without pinning 
   assert.match(review, /首选主引擎\nHTML \/ SVG/);
   assert.equal(review.match(/可切换的主引擎/g)?.length, 1);
   assert.equal(Object.hasOwn(createJointPlanRequest(project(), jointPlanDraft()).body, 'rendering_engine'), false);
+});
+
+test('refinement submits ordered notes against the selected version and opens the new candidate', async () => {
+  const h = harness();
+  const original = version('v1', 1), other = version('v2', 2);
+  h.state.data = response([original, other]);
+  await h.load();
+  const picker = h.$('joint-plan-version');
+  picker.value = original.id;
+  await picker.emit('change');
+  const add = h.$('joint-plan-refinement-add'), submit = h.$('joint-plan-refinement-submit');
+  const list = h.$('joint-plan-refinement-notes');
+  const first = '开场让观众先看到两个相反的答案';
+  const second = '把最后一镜缩短到 15 秒';
+  for (const [index, note] of [first, second].entries()) {
+    await add.emit('click');
+    const input = list.children[index].children[0].children[0];
+    input.value = note;
+    await input.emit('input');
+  }
+  await add.emit('click');
+  assert.equal(list.children.length, 3);
+  await list.children[2].children[1].emit('click');
+  assert.equal(list.children.length, 2);
+  assert.equal(posts(h).length, 0);
+
+  picker.value = other.id;
+  await picker.emit('change');
+  assert.equal(list.children.length, 0);
+  picker.value = original.id;
+  await picker.emit('change');
+  assert.equal(list.children[1].children[0].children[0].value, second);
+  const refinement = { version_id: original.id, notes: [first, second] };
+  const queued = { id: 'refine-op', status: 'queued', refinement };
+  h.state.transport = (path, options) => options.method === 'POST' ? queued : structuredClone(h.state.data);
+  assert.equal(submit.disabled, false);
+  await h.$('joint-plan-refinement').emit('submit');
+  assert.deepEqual(posts(h).map(call => call.options.body.refinement), [refinement]);
+  assert.equal(submit.disabled, true);
+  assert.match(h.$('joint-plan-status-text').textContent, /方案微调/);
+
+  const revised = { ...version('v3', 3), refinement };
+  h.state.data = response([original, other, revised], { ...queued, status: 'completed', version_id: revised.id });
+  await h.load();
+  assert.equal(picker.value, revised.id);
+  assert.match(h.$('joint-plan-review').textContent, /本版收到的微调意见/);
+  assert.match(h.$('joint-plan-review').textContent, /把最后一镜缩短到 15 秒/);
+  assert.equal(list.children.length, 0);
+  h.state.context.readOnly = true;
+  h.panel.render();
+  assert.equal(h.$('joint-plan-refinement').hidden, true);
 });
 
 test('a frozen proposal displays only the admitted engine as usable', async () => {

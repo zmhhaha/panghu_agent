@@ -112,6 +112,71 @@ def start(client, project, key='joint-plan-intent-1', **fields):
         json=dict(expected_revision=project['revision'], **fields), headers={'Idempotency-Key': key})
 
 
+def test_joint_plan_refinement_freezes_selected_candidate_and_keeps_an_independent_version(env):
+    client, app, gateway, project = env
+    owner, project_id = 'local-developer', project['id']
+    store = app.state.joint_plan_store
+    current_project = lambda: app.state.store.project(owner, project_id)
+    original = start(client, project, brief=dict(goal='保留原有目标'), instruction='保持术语一致').json()
+    app.state.joint_plan_workflow.tick()
+    base = store.project(owner, project_id)['versions'][0]
+    start(client, current_project(), 'other-plan', brief=dict(goal='另一个目标'), instruction='另一条创作指令')
+    app.state.joint_plan_workflow.tick()
+
+    refinement = dict(version_id=base['id'], notes=[' 缩短第二段的旁白。 ', '保留画面衔接。'])
+    expected = dict(refinement, notes=[note.strip() for note in refinement['notes']])
+    submission = current_project()
+    changed_forms = dict(brief=dict(goal='表单里未提交的目标'), instruction='表单里未提交的指令')
+    response = start(client, submission, 'refine-plan', refinement=refinement, **changed_forms)
+    assert response.status_code == 202, response.text
+    operation = response.json()
+    assert operation['refinement'] == expected
+    frozen = store.operation(operation['id'])
+    assert frozen['document']['brief']['goal'] == '保留原有目标'
+    assert frozen['user_instruction'] == '保持术语一致'
+    assert frozen['document']['refinement']['previous_plan']['scenes'] == base['result']['scenes']
+    assert frozen['input_sha256'] == digest(frozen['document'])
+    assert start(client, submission, 'refine-plan', refinement=expected, **changed_forms).json()['id'] == operation['id']
+    conflict = start(client, submission, 'refine-plan', refinement=dict(refinement, notes=['另一项修改']))
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'idempotency_conflict'
+
+    app.state.joint_plan_workflow.tick()
+    state = store.project(owner, project_id)
+    assert len(state['versions']) == 3
+    assert state['versions'][0] == base
+    assert state['versions'][-1]['id'] != base['id']
+    assert state['versions'][-1]['refinement'] == expected
+    assert state['operation']['refinement'] == expected
+    assert state['head_version_id'] is None and current_project()['scenes'] == []
+    assert gateway.submits == 3 and original['id'] != operation['id']
+
+
+def test_joint_plan_refinement_rejects_a_foreign_or_stale_candidate(env):
+    client, app, gateway, project = env
+    owner, project_id = 'local-developer', project['id']
+    store = app.state.joint_plan_store
+    assert start(client, project).status_code == 202
+    app.state.joint_plan_workflow.tick()
+    base = store.project(owner, project_id)['versions'][0]
+    request = dict(version_id=base['id'], notes=['缩短第二段。'])
+    other_project = client.post('/api/projects', json=dict(title='另一部视频', script='另一段旁白。')).json()
+    response = start(client, other_project, 'wrong-project', refinement=request)
+    assert response.status_code == 404
+
+    with app.state.store.transaction() as db:
+        changed = app.state.store._project(db, owner, project_id)
+        changed['script'] = '项目的原稿已改变。'
+        app.state.store._save(db, changed)
+    assert start(client, project, 'old-revision', refinement=request).json()['detail']['code'] == 'revision_conflict'
+    response = start(client, changed, 'stale-source', refinement=request)
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'joint_plan_stale'
+    invalid = start(client, changed, 'blank-note', refinement=dict(request, notes=['   ']))
+    assert invalid.status_code == 422 and invalid.json()['detail']['code'] == 'invalid_request'
+    assert gateway.submits == 1 and len(store.project(owner, project_id)['versions']) == 1
+
+
 @pytest.mark.parametrize('prefix', ('/api', '/api/v1'))
 @pytest.mark.parametrize('value', (True, False))
 def test_joint_plan_request_rejects_removed_field(env, prefix, value):
@@ -232,6 +297,7 @@ class EditorialGateway:
         return JointPlanEditorialAgentGateway.document(brief, draft, skill)
 
     def upload(self, document):
+        self.uploaded_document = document
         return dict(input_id=str(uuid4()), sha256=digest({
             key: value for key, value in document.items() if key != 'evaluation_skill_binding'}))
 
@@ -263,6 +329,59 @@ class EditorialGateway:
         result = dict(schema_version=OUTPUT_SCHEMA, input_sha256=checksum, skill_sha256=document['skill_sha256'],
                       review=dict(verdict=self.verdict, summary='评审意见', findings=findings))
         return JointPlanEditorialAgentGateway.result_validator(result, checksum, document)
+
+
+def test_joint_plan_refinement_runs_editorial_and_resource_contracts(tmp_path):
+    from test_resource_planning import ResourceGateway
+    from video_workbench.resource_planning_gateway import ResourcePlanningAgentGateway
+
+    editorial = EditorialGateway('approve')
+    resources = ResourceGateway()
+    resources.with_node = False
+    app = create_app(db_path=tmp_path / 'refinement-review.db', local_mode=True, background=False,
+        joint_plan_gateway=Gateway(), joint_plan_enabled=True, trusted_hosts={'testserver'},
+        joint_plan_editorial_gateway=editorial, joint_plan_editorial_enabled=True,
+        resource_planning_gateway=resources, resource_producer_catalog=lambda owner: [])
+    workflow = app.state.joint_plan_workflow
+    owner = 'local-developer'
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='任务旅程',
+            script='任务先进入队列。执行器再处理任务。')).json()
+        initial = start(client, project, brief=dict(goal='理解队列'), use_wikiskill=False)
+        assert initial.status_code == 202, initial.text
+        for _ in range(3):
+            workflow.tick()
+        source = workflow.store.project(owner, project['id'])['versions'][0]
+        assert source['adoptable']
+
+        notes = ['压缩第二段。 https://example.test/comment']
+        project = app.state.store.project(owner, project['id'])
+        metadata = dict(version_id=source['id'], notes=notes)
+        refined = start(client, project, 'refine-with-sidecars', refinement=metadata, use_wikiskill=False)
+        assert refined.status_code == 202, refined.text
+        operation_id = refined.json()['id']
+        workflow.tick()
+        pending = workflow.store.operation(operation_id)
+        assert pending['editorial_review']['status'] == 'pending' and 'resource_planning' not in pending
+        workflow.tick()
+        assert editorial.uploaded_document['brief']['refinement_notes'] == notes
+        assert workflow.store.operation(operation_id)['resource_planning']['status'] == 'pending'
+        workflow.tick()
+
+        completed = workflow.store.operation(operation_id)
+        child_input = completed['resource_planning']['document']
+        assert child_input == resources.document
+        assert ResourcePlanningAgentGateway.input_validator(child_input) == child_input
+        assert child_input['joint_input']['refinement']['previous_plan']['scenes'] == source['result']['scenes']
+        assert all('https://example.test/comment' not in scene['visual_description']
+                   for scene in child_input['joint_result']['scenes'])
+        candidate = workflow.store.version(owner, completed['version_id'])
+        assert completed['status'] == 'completed' and candidate['adoptable']
+        assert candidate['refinement'] == metadata and candidate['library_binding']['use_wikiskill'] is False
+        assert candidate['editorial_review']['status'] == 'approved'
+        assert candidate['resource_planning']['status'] == 'completed'
+        assert editorial.submits == resources.submissions == 2
 
 
 @pytest.mark.parametrize('verdict,resource,lose_response', [
@@ -382,6 +501,7 @@ def test_rag_joint_plan_pins_relevant_whole_script_case(env, monkeypatch):
 
     library = Library()
     monkeypatch.setattr(app.state.store, 'narrative_library', library)
+    monkeypatch.setattr(app.state.joint_plan_store, 'narrative_attribution', True)
     brief = dict(goal='同一个问题怎样随证据改变，如何核对答案。')
     instruction = '用同一问题和两份版本资料做视觉对照。'
     submitted = start(client, project, brief=brief, instruction=instruction)
@@ -399,6 +519,8 @@ def test_rag_joint_plan_pins_relevant_whole_script_case(env, monkeypatch):
     assert '第1章「先给速度反差」→第2章「走完一次生成」→第3章「拆解读写耗时」' in frozen['document']['instruction']
     assert case['source_url'] not in frozen['document']['instruction']
     assert unrelated['source_title'] not in frozen['document']['instruction']
+    assert frozen['document']['narrative_wikiskill_sources'] == [
+        dict(id=case['analysis_id'], library='whole_script', title=case['source_title'])]
     assert frozen['input_sha256'] == digest(frozen['document'])
 
     # Advance the active release before upload. The request must still use the recorded edition.

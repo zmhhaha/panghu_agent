@@ -2,6 +2,8 @@ import pytest
 
 from fastapi.testclient import TestClient
 
+from agent_service.contracts import ServiceError
+from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
 from test_joint_plan_api import Gateway, proposal, start
 from test_narrative_learning_service import Engine, learn
 from video_workbench.app import create_app
@@ -14,12 +16,17 @@ class RewriteGateway(Gateway):
         scene = result['scenes'][0]
         scene['narration'] = '先观察现象，再提出解释。'
         scene['communication_objective']['narration_excerpt'] = scene['narration']
+        source = next(row for row in input_document['narrative_wikiskill_sources'] if row['library'] == 'script')
+        result['narrative_wikiskill_uses'] = [dict(id=source['id'], library=source['library'],
+            segment_id=scene['segment_id'], excerpt=scene['narration'], reason='先让观众观察，再交代解释。')]
         return result
 
 
 @pytest.mark.parametrize('api_prefix', ['/api', '/api/v1'])
 def test_usage_is_scoped_to_actual_version_and_frozen_techniques(tmp_path, monkeypatch, api_prefix):
     monkeypatch.setenv('SERVICE_AUTH_ISSUER', 'https://issuer.test')
+    monkeypatch.setenv('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '1')
+    monkeypatch.setenv('VIDEO_NARRATIVE_AGENT_INPUT_MODE', 'style')
     owner = 'example/producer'
     library = NarrativeLearningService(tmp_path / 'learning.db', Engine(), publication_mode='automatic')
     learn(library, 'script', 0, owner=owner)
@@ -31,11 +38,28 @@ def test_usage_is_scoped_to_actual_version_and_frozen_techniques(tmp_path, monke
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(
             title='科普开场', script='先判断。再揭晓。', style='清晰图解')).json()
-        assert start(client, project).status_code == 202
+        started = start(client, project)
+        assert started.status_code == 202
         app.state.joint_plan_workflow.tick()
         prefix = f"{api_prefix}/projects/{project['id']}"
         version, = client.get(prefix + '/joint-plan').json()['versions']
         techniques = {row['library']: row for row in version['offered_narrative_wikiskills']}
+        result = version['result']
+        use, = result['narrative_wikiskill_uses']
+        assert use['id'] == techniques['script']['id']
+        assert use['excerpt'] == result['scenes'][0]['narration']
+        operation = app.state.joint_plan_store.operation(started.json()['id'])
+        frozen = operation['document']
+        assert 'narrative_wikiskills' not in frozen
+        assert {row['id'] for row in frozen['narrative_wikiskill_sources']} == {
+            row['id'] for row in techniques.values()}
+        for updated, code in [(dict(use, id='missing'), 'joint_plan_wikiskill_use_unbound'),
+                              (dict(use, segment_id='missing'), 'joint_plan_wikiskill_use_unbound'),
+                              (dict(use, excerpt='不在成稿中。'), 'joint_plan_wikiskill_use_excerpt_mismatch')]:
+            with pytest.raises(ServiceError) as invalid:
+                validate_joint_plan_result(dict(result, narrative_wikiskill_uses=[updated]),
+                                           operation['input_sha256'], frozen)
+            assert invalid.value.code == code
         path = prefix + f"/joint-plan-versions/{version['id']}/wikiskill-usage"
         assert client.get(path).json()['records'] == []
         script = dict(stage='script', technique_id=techniques['script']['id'], mode='as_is',

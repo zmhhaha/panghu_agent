@@ -4,6 +4,8 @@ import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefre
 import { createWikiSkillUsage } from './wikiskill-usage.mjs';
 
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
+const MAX_REFINEMENT_NOTES = 12;
+const MAX_REFINEMENT_NOTE_LENGTH = 600;
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
 const FEATURES = { form: '立体形态', scale: '尺度关系', coverage: '画面覆盖', perspective_camera: '透视镜头',
   viewpoint_change: '视角变化', lighting: '光照', texture: '纹理', atmosphere: '氛围' };
@@ -39,6 +41,7 @@ const ERRORS = {
   joint_plan_candidate_limit: '此项目的候选方案已达到保存上限。',
   joint_plan_storage_limit: '方案存储空间已达到上限，暂时无法新增候选。',
   joint_plan_candidate_too_large: '返回的方案内容过大，本次没有保存候选。',
+  joint_plan_refinement_invalid: '请检查微调意见的内容和长度。',
   joint_plan_shot_objective_invalid: '请检查镜头表达目标及对应旁白摘录。',
   spatial_rendering_engine_unavailable: '所选渲染引擎当前不可用，请重新读取方案并选择可用引擎。',
   spatial_rendering_required_features_unavailable: '当前渲染引擎缺少方案要求的能力，请按可用引擎重新规划。',
@@ -63,7 +66,7 @@ export function jointPlanDraft() {
     use_wikiskill: true, library_release_id: '', rendering_engine: '', dirty: false };
 }
 
-export function createJointPlanRequest(project, draft) {
+export function createJointPlanRequest(project, draft, refinement) {
   if (!project?.id || !Number.isInteger(project.revision)) throw new Error('请先读取项目。');
   if (typeof project.script !== 'string' || !project.script.trim()) throw new Error('请先保存想讲清的主题。');
   for (const [field, maximum] of [['audience', 300], ['goal', 1200], ['instruction', 2000]]) {
@@ -74,12 +77,22 @@ export function createJointPlanRequest(project, draft) {
   if (draft.use_wikiskill !== undefined && typeof draft.use_wikiskill !== 'boolean') throw new Error('请明确是否加载 WikiSkill。');
   if (draft.use_wikiskill === false && draft.library_release_id) throw new Error('关闭 WikiSkill 时不能同时指定动效库版本。');
   if (draft.rendering_engine && !Object.hasOwn(ENGINES,draft.rendering_engine)) throw new Error('请选择可用的渲染引擎。');
+  if (refinement) {
+    const { version_id, notes } = refinement;
+    if (typeof version_id !== 'string' || !version_id || !Array.isArray(notes)
+        || !notes.length || notes.length > MAX_REFINEMENT_NOTES
+        || notes.some(note => typeof note !== 'string' || !note.trim() || [...note].length > MAX_REFINEMENT_NOTE_LENGTH)) {
+      throw new Error(jointPlanErrorLabel('joint_plan_refinement_invalid'));
+    }
+    refinement = Object.freeze({ version_id, notes: Object.freeze([...notes]) });
+  }
   return Object.freeze({ path: `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan`,
     body: Object.freeze({ expected_revision: project.revision,
       brief: Object.freeze({ audience: draft.audience.trim(), goal: draft.goal.trim(), tone: draft.tone }),
       instruction: draft.instruction.trim(), use_wikiskill: draft.use_wikiskill !== false,
       ...(draft.library_release_id ? { library_release_id: draft.library_release_id } : {}),
-      ...(draft.rendering_engine ? { rendering_engine: draft.rendering_engine } : {}) }) });
+      ...(draft.rendering_engine ? { rendering_engine: draft.rendering_engine } : {}),
+      ...(refinement ? { refinement } : {}) }) });
 }
 
 export function createJointPlanAdoption(project, data, version, { unsaved = false, communicationObjectives } = {}) {
@@ -131,6 +144,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const cache = new Map(), drafts = new Map(), selections = new Map(), archiveSelections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
+  const refinementDrafts = new Map(), refinementSubmissions = new Map();
+  let refinementEditor = null;
   let library = null, libraryUnavailable = false;
   let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null, operationCasesKey = null;
   let objectiveEditors = [];
@@ -157,7 +172,55 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     choices.set(project.id, { id, generation, explicit });
   }
   const draftFor = id => { if (!drafts.has(id)) drafts.set(id, jointPlanDraft()); return drafts.get(id); };
-  const objectiveKey = (project, version) => JSON.stringify([project.id, version.id]);
+  const versionKey = (project, version) => JSON.stringify([project.id, version.id]);
+
+  function renderRefinement(context, version, enabled) {
+    const form = $('joint-plan-refinement');
+    form.hidden = !version || context.readOnly || !context.configured || version.stale;
+    if (form.hidden) return;
+    const project = context.project;
+    const key = versionKey(project, version);
+    const notes = refinementDrafts.get(key);
+    const list = $('joint-plan-refinement-notes');
+    const add = $('joint-plan-refinement-add');
+    const submit = $('joint-plan-refinement-submit');
+    const updateSubmit = () => {
+      submit.disabled = !enabled || !notes?.some(note => note.trim());
+    };
+    add.disabled = !enabled || (notes?.length ?? 0) >= MAX_REFINEMENT_NOTES;
+    updateSubmit();
+    if (refinementEditor?.key !== key || refinementEditor.epoch !== context.epoch
+        || refinementEditor.notes !== notes || refinementEditor.length !== (notes?.length ?? 0)) {
+      const controls = (notes ?? []).map((note, index) => {
+        const row = text('div', undefined, 'joint-plan-refinement-row');
+        const label = text('label', '微调意见 ' + (index + 1));
+        const input = text('textarea');
+        input.value = note;
+        input.rows = 2;
+        input.maxLength = MAX_REFINEMENT_NOTE_LENGTH;
+        input.placeholder = '写明要调整的位置和希望达到的效果';
+        label.append(input);
+        const remove = text('button', '删除', 'text-button');
+        remove.type = 'button';
+        remove.setAttribute?.('aria-label', '删除微调意见 ' + (index + 1));
+        input.addEventListener('input', () => {
+          notes[index] = input.value;
+          submit.disabled = input.disabled || !notes.some(note => note.trim());
+        });
+        remove.addEventListener('click', () => {
+          if (!same(context) || remove.disabled) return;
+          notes.splice(index, 1);
+          render();
+          (refinementEditor?.controls[index]?.input ?? add).focus?.();
+        });
+        row.append(label, remove);
+        return { row, input, remove };
+      });
+      list.replaceChildren(...controls.map(({ row }) => row));
+      refinementEditor = { key, epoch: context.epoch, notes, length: notes?.length ?? 0, controls };
+    }
+    for (const { input, remove } of refinementEditor.controls) input.disabled = remove.disabled = !enabled;
+  }
   const text = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -207,7 +270,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       }
       return;
     }
-    const key = objectiveKey(project, version);
+    const key = versionKey(project, version);
     const group = text('section');
     group.append(text('h5', '镜头表达目标'));
     group.append(text('p', '旁白摘录须逐字对应本镜头的旁白。', 'field-note'));
@@ -243,6 +306,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const editorial = version.editorial_review;
     const passed = !editorial || editorial.status === 'approved';
     target.append(text('h3', passed ? '整片方案' : '联合策划草案'));
+    if (version.refinement?.notes?.length) {
+      const receipt = text('details', undefined, 'joint-plan-method');
+      receipt.append(text('summary', '本版收到的微调意见'));
+      const notes = text('ol');
+      notes.append(...version.refinement.notes.map(note => text('li', note, 'preserve-whitespace')));
+      receipt.append(notes);
+      target.append(receipt);
+    }
     const scriptCases = wholeScriptDetails(version.whole_script_references, '本方案');
     if (scriptCases) target.append(scriptCases);
     if (editorial) {
@@ -471,7 +542,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const elapsed = operationElapsedLabel(operation);
     const stageLabel = operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
       ? '正在评审剧本与分镜' : statusLabel(operation?.status);
-    $('joint-plan-status-text').textContent = operation ? `整片方案 · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
+    const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
+    $('joint-plan-status-text').textContent = operation ? `${operationLabel} · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
@@ -545,6 +617,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       selected?.whole_script_references,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
+    renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
     $('joint-plan-adoption-note').textContent = !context.configured ? '当前仅能查看已有方案。'
@@ -570,6 +643,16 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const result = await request(`/api/v1/projects/${encodeURIComponent(projectId)}/joint-plan`);
       if (!same(context) || readSequences.get(projectId) !== read) return;
       cache.set(projectId, result); revisions.set(projectId, context.project.revision); readErrors.delete(projectId);
+      const refined = refinementSubmissions.get(projectId);
+      if (refined && refined.operationId === result.operation?.id && !isUnresolvedProductionOperation(result.operation)) {
+        if (result.versions?.some(row => row.id === result.operation.version_id)) {
+          refinementDrafts.delete(versionKey(context.project, { id: refined.sourceId }));
+          if (!context.readOnly && selectedPlan(context, result)?.id === refined.sourceId) {
+            choosePlan(context, result.operation.version_id);
+          }
+        }
+        refinementSubmissions.delete(projectId);
+      }
       const saved = savedSelections.get(projectId);
       if (saved && saved === result.head_version_id) {
         choosePlan({ project: context.project, readOnly: false }, saved, false);
@@ -645,12 +728,33 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     });
   }
 
+  async function refine() {
+    const context = current(), project = context.project, data = dataFor(project?.id);
+    if (!project || $('joint-plan-refinement').hidden || $('joint-plan-refinement-submit').disabled) return;
+    const version = selectedPlan(context, data);
+    const key = versionKey(project, version);
+    const notes = refinementDrafts.get(key).map(note => note.trim()).filter(Boolean);
+    let intent;
+    try {
+      const draft = { ...jointPlanDraft(), use_wikiskill: version.library_binding?.use_wikiskill !== false };
+      intent = createJointPlanRequest(project, draft, { version_id: version.id, notes });
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    await mutate(context, () => request(intent.path, { method: 'POST', body: intent.body }), operation => {
+      cache.set(project.id, { ...dataFor(project.id), operation });
+      refinementSubmissions.set(project.id, { operationId: operation.id, sourceId: version.id });
+      onSuccess('微调已提交。新候选生成后可以切换版本对照审阅。');
+    });
+  }
+
   async function adopt() {
     const context = current(), project = context.project, data = dataFor(project?.id);
     if (!project || context.readOnly || !context.configured || context.projectBusy || busy.has(project.id) || revisions.get(project.id) !== project.revision
         || isUnresolvedProductionOperation(data?.operation) || !$('confirm-joint-plan-adoption').checked) return;
     const version = selectedPlan(context, data);
-    const key = version && objectiveKey(project, version);
+    const key = version && versionKey(project, version);
     const changes = objectiveDrafts.get(key)?.updates;
     let intent;
     try {
@@ -713,6 +817,19 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     render();
   });
   $('joint-plan-form').addEventListener('submit', event => { event.preventDefault(); generate(); });
+  $('joint-plan-refinement-add').addEventListener('click', () => {
+    if ($('joint-plan-refinement').hidden || $('joint-plan-refinement-add').disabled) return;
+    const context = current(), { project } = context;
+    const key = versionKey(project, selectedPlan(context, dataFor(project.id)));
+    if (!refinementDrafts.has(key)) refinementDrafts.set(key, []);
+    refinementDrafts.get(key).push('');
+    render();
+    refinementEditor.controls.at(-1)?.input.focus?.();
+  });
+  $('joint-plan-refinement').addEventListener('submit', event => {
+    event.preventDefault();
+    return refine();
+  });
   $('adopt-joint-plan').addEventListener('click', adopt);
   $('cancel-joint-plan').addEventListener('click', cancel);
   $('confirm-joint-plan-adoption').addEventListener('change', render);

@@ -27,6 +27,8 @@ class JointPlanEditorialReview:
         rules = op['document']
         brief = dict(**rules['brief'], title=rules['project']['title'],
                      instruction=op.get('user_instruction', rules['instruction']))
+        if 'refinement' in op:
+            brief['refinement_notes'] = op['refinement']['notes']
         draft = dict(sha256=version['editorial_review']['draft_sha256'], summary=draft['summary'],
                      understanding_goal=draft['understanding_goal'], continuity=draft['continuity'],
                      visual_style=draft['visual_style'], shots=shots)

@@ -5,7 +5,8 @@ from copy import deepcopy
 import hashlib
 import re
 
-from ..contracts import canonical_bytes
+from ..contracts import ServiceError, canonical_bytes
+from ..mixed_rendering_contract import validate_rendering_choices
 from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from ..animation_skills_contract import validate_skill_catalog
 from .video_explanation_contract import (
@@ -24,6 +25,104 @@ OBJECTIVE_PROMPT = (
     "observable on-screen relationship that conveys it. Keep adjacent scene goals distinct."
 )
 
+NARRATIVE_SOURCE_LIBRARIES = frozenset({'script', 'storyboard', 'whole_script'})
+
+
+def validate_narrative_wikiskill_sources(rows):
+    _require(type(rows) is list and 1 <= len(rows) <= 8, 'joint_plan_wikiskill_sources_invalid')
+    seen = set()
+    for row in rows:
+        _fields(row, {'id', 'library', 'title'})
+        _text(row['id'], 100)
+        _text(row['title'], 400)
+        _require(type(row['library']) is str and row['library'] in NARRATIVE_SOURCE_LIBRARIES,
+                 'joint_plan_wikiskill_sources_invalid')
+        key = (row['library'], row['id'])
+        _require(key not in seen, 'joint_plan_wikiskill_sources_invalid')
+        seen.add(key)
+
+
+def validate_narrative_wikiskill_uses(rows, sources, scenes):
+    _require(type(rows) is list and len(rows) <= 24, 'joint_plan_wikiskill_uses_invalid')
+    offered = {(source['library'], source['id']) for source in sources}
+    shots = {scene['segment_id']: scene for scene in scenes}
+    seen = set()
+    for row in rows:
+        _fields(row, {'id', 'library', 'segment_id', 'excerpt', 'reason'})
+        for key, limit in [('id', 100), ('library', 20), ('segment_id', 40), ('excerpt', 500), ('reason', 500)]:
+            _text(row[key], limit, prose=True)
+        library, identity, segment_id = row['library'], row['id'], row['segment_id']
+        key = (library, identity, segment_id)
+        _require((library, identity) in offered and segment_id in shots and key not in seen,
+                 'joint_plan_wikiskill_use_unbound')
+        seen.add(key)
+        shot = shots[segment_id]
+        evidence = [shot['narration']] if library != 'storyboard' else [
+            shot['visual_description'], shot['expression'], shot['delivery_note'], *shot['visual_steps']]
+        _require(any(row['excerpt'] in text for text in evidence), 'joint_plan_wikiskill_use_excerpt_mismatch')
+
+REFINEMENT_MAX_NOTES = 12
+REFINEMENT_MAX_NOTE_LENGTH = 600
+PLAN_CONTENT_FIELDS = ('summary', 'understanding_goal', 'visual_style', 'continuity', 'scenes')
+SCENE_CONTENT_FIELDS = {'segment_id', 'source_scene_ids', 'title', 'narration', 'visual_description',
+                        'duration_seconds', 'pronunciation', 'key_points', 'expression',
+                        'visual_steps', 'delivery_note', 'source_quotes'}
+
+
+def validate_refinement_request(value):
+    try:
+        _fields(value, {'version_id', 'notes'})
+        _text(value['version_id'], 100)
+        _strings(value['notes'], 1, REFINEMENT_MAX_NOTES, REFINEMENT_MAX_NOTE_LENGTH)
+    except ServiceError as error:
+        raise ServiceError('joint_plan_refinement_invalid', 422) from error
+    reference_urls(*value['notes'])
+    return dict(version_id=value['version_id'], notes=[note.strip() for note in value['notes']])
+
+
+def _validate_scene_content(scene, seen, *, require_objective=False):
+    identity = scene['segment_id']
+    _require(type(identity) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', identity) and identity not in seen)
+    seen.add(identity)
+    sources = scene['source_scene_ids']
+    _require(type(sources) is list and len(sources) <= 24 and all(type(source) is str and 1 <= len(source) <= 100
+                 for source in sources) and len(sources) == len(set(sources)))
+    if scene.get('spatial_review') is not None:
+        validate_spatial_review(scene['spatial_review'])
+    for key, maximum in [('title', 160), ('narration', 2000), ('visual_description', 8000),
+                         ('expression', 2000), ('delivery_note', 400)]:
+        _text(scene[key], maximum, empty=key == 'delivery_note', prose=True)
+    if require_objective or 'communication_objective' in scene:
+        validate_communication_objective(scene.get('communication_objective'), scene['narration'])
+    _number(scene['duration_seconds'], 1, 60)
+    _pronunciation(scene['pronunciation'], scene['narration'], prose=True)
+    rules, narration = scene['pronunciation'], scene['narration']
+    spoken = re.sub('|'.join(re.escape(key) for key in sorted(rules, key=len, reverse=True)),
+                    lambda m: rules[m.group()], narration) if rules else narration
+    _require(len(spoken) <= 2000 and len(spoken.encode('utf-8')) <= 16 * 1024,
+             'joint_plan_narration_requires_split')
+    _strings(scene['key_points'], 1, 6, 240, prose=True)
+    _strings(scene['visual_steps'], 1, 10, 500, prose=True)
+    _strings(scene['source_quotes'], 1, 8, 4000)
+
+
+def _validate_refinement(value):
+    _fields(value, {'version_id', 'notes', 'previous_plan'})
+    validate_refinement_request(dict(version_id=value['version_id'], notes=value['notes']))
+    plan = value['previous_plan']
+    _fields(plan, PLAN_CONTENT_FIELDS)
+    for key in ('summary', 'understanding_goal', 'visual_style', 'continuity'):
+        _text(plan[key], 4000, prose=True)
+    scenes = plan['scenes']
+    _require(type(scenes) is list and 1 <= len(scenes) <= 24)
+    seen = set()
+    for scene in scenes:
+        _require(type(scene) is dict and SCENE_CONTENT_FIELDS <= set(scene)
+                 <= SCENE_CONTENT_FIELDS | {'communication_objective', 'spatial_review', 'rendering_choices'})
+        _validate_scene_content(scene, seen)
+        if 'rendering_choices' in scene:
+            validate_rendering_choices(scene['rendering_choices'])
+
 
 def planning_method_task(document):
     content = {key: value for key, value in document.items() if key not in {'method_delivery', 'skill_catalog'}}
@@ -34,11 +133,16 @@ def planning_method_task(document):
 def validate_joint_plan_input(document):
     fields = {'schema_version', 'project', 'scenes', 'brief', 'instruction',
               'method_delivery', 'allowed_engines'}
-    optional = {'skill_catalog', 'require_communication_objectives', 'narrative_wikiskills'}
+    optional = {'skill_catalog', 'require_communication_objectives', 'narrative_wikiskills',
+                'narrative_wikiskill_sources', 'refinement'}
     _require(type(document) is dict and fields <= set(document) <= fields | optional)
+    if 'refinement' in document:
+        _validate_refinement(document['refinement'])
     if 'narrative_wikiskills' in document:
         from ..narrative_skill_contract import validate_narrative_skills
         validate_narrative_skills(document['narrative_wikiskills'], ('script', 'storyboard'))
+    if 'narrative_wikiskill_sources' in document:
+        validate_narrative_wikiskill_sources(document['narrative_wikiskill_sources'])
     _require('require_communication_objectives' not in document
              or document['require_communication_objectives'] is True)
     _require(document['schema_version'] == 'video-joint-plan-input.v2')
@@ -126,6 +230,9 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
               'visual_style', 'continuity', 'scenes', 'method_decision', 'warnings'}
     if context.get('skill_catalog') is not None:
         fields |= {'skill_decisions', 'skill_tool_evidence_sha256'}
+    if ('narrative_wikiskill_sources' in context and type(result) is dict
+            and 'narrative_wikiskill_uses' in result):
+        fields.add('narrative_wikiskill_uses')
     _fields(result, fields)
     _require(result['schema_version'] == 'video-joint-plan-result.v2'
              and result['input_sha256'] == input_sha256, 'joint_plan_input_binding_mismatch')
@@ -137,45 +244,22 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
     original_ids = {row['scene_id'] for row in context['scenes']}
     source_texts = [context['project']['script'], *(row['narration'] for row in context['scenes'])]
     for scene in scenes:
-        scene_fields = {'segment_id', 'source_scene_ids', 'title', 'narration', 'visual_description',
-                        'duration_seconds', 'pronunciation', 'key_points', 'expression',
-                        'visual_steps', 'delivery_note', 'source_quotes', 'rendering_choices'}
+        scene_fields = SCENE_CONTENT_FIELDS | {'rendering_choices'}
         _require(type(scene) is dict
                  and scene_fields <= set(scene) <= scene_fields | {'communication_objective', 'spatial_review'})
         if require_spatial_review:
             _require('spatial_review' in scene, 'joint_plan_spatial_review_decision_missing')
-        if scene.get('spatial_review') is not None:
-            validate_spatial_review(scene['spatial_review'])
-        from ..mixed_rendering_contract import validate_rendering_choices
         validate_rendering_choices(scene['rendering_choices'], allowed_engines=context['allowed_engines'])
-        if context.get('require_communication_objectives') or 'communication_objective' in scene:
-            validate_communication_objective(scene.get('communication_objective'), scene['narration'])
-        identity = scene['segment_id']
-        _require(type(identity) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', identity)
-                 and identity not in seen)
-        seen.add(identity)
-        sources = scene['source_scene_ids']
-        _require(type(sources) is list and all(type(x) is str for x in sources)
-                 and len(sources) == len(set(sources)) and set(sources) <= original_ids)
-        for key, maximum in [('title', 160), ('narration', 2000), ('visual_description', 8000),
-                             ('expression', 2000), ('delivery_note', 400)]:
-            _text(scene[key], maximum, empty=key == 'delivery_note', prose=True)
-        _number(scene['duration_seconds'], 1, 60)
-        _pronunciation(scene['pronunciation'], scene['narration'], prose=True)
-        rules, narration = scene['pronunciation'], scene['narration']
-        spoken = re.sub('|'.join(re.escape(key) for key in sorted(rules, key=len, reverse=True)),
-                        lambda m: rules[m.group()], narration) if rules else narration
-        _require(len(spoken) <= 2000 and len(spoken.encode('utf-8')) <= 16 * 1024,
-                 'joint_plan_narration_requires_split')
-        _strings(scene['key_points'], 1, 6, 240, prose=True)
-        _strings(scene['visual_steps'], 1, 10, 500, prose=True)
-        _strings(scene['source_quotes'], 1, 8, 4000)
+        _validate_scene_content(scene, seen, require_objective=context.get('require_communication_objectives', False))
+        _require(set(scene['source_scene_ids']) <= original_ids)
         _require(all(any(quote in text for text in source_texts) for quote in scene['source_quotes']),
                  'joint_plan_source_quote_not_found')
     validate_planning_method_decision(context['method_delivery'], result['method_decision'], seen)
     if context.get('skill_catalog') is not None:
         validate_planning_skill_decisions(result, context['skill_catalog'], seen,
             read_package_sha256s=read_package_sha256s, tool_evidence_sha256=tool_evidence_sha256)
+    uses = result.get('narrative_wikiskill_uses', [])
+    validate_narrative_wikiskill_uses(uses, context.get('narrative_wikiskill_sources', []), scenes)
     _strings(result['warnings'], 0, 16, 1000, prose=True)
     # Preserve supplied provenance in visuals and reject invented links anywhere.
     inputs = [*source_texts, context['instruction'],
@@ -192,6 +276,7 @@ def validate_joint_plan_result(result, input_sha256, input_document, *, read_pac
         outputs.extend(check['description'] for check in row.get('spatial_review') or ())
     if result['method_decision'] is not None:
         outputs.extend(row['reason'] for row in result['method_decision']['decisions'])
+    outputs.extend(row['reason'] for row in uses)
     outputs.extend(result['warnings'])
     _require(set(reference_urls(*outputs)) <= supplied, 'video_reference_not_in_input')
     checked = deepcopy(result)
