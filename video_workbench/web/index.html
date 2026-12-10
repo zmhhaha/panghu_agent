@@ -98,7 +98,16 @@
                 <label>主引擎限制 <span class="optional">选填</span><select id="joint-plan-rendering-engine"></select></label>
                 <p class="field-note" id="joint-plan-rendering-note"></p>
               </div>
-              <details id="joint-plan-library-options"><summary>高级：动效 WikiSkill</summary><label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载动效 WikiSkill</label><label>本次统筹使用<select id="joint-plan-library-release"><option value="">当前正式版（默认）</option></select></label><p class="field-note" id="joint-plan-library-note">从统筹到画面制作、打磨固定本次选择。关闭知识仍提供平台工具和 HyperFrames 运行规范。</p></details>
+              <details id="joint-plan-library-options">
+                <summary>高级设置 · WikiSkill</summary>
+                <label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载剧本、分镜和动效 WikiSkill</label>
+                <dl class="joint-plan-narrative-releases field-note" aria-label="供新任务自动匹配的发布版">
+                  <div><dt>剧本库</dt><dd id="joint-plan-script-release">正在读取发布版</dd></div>
+                  <div><dt>分镜和剪辑库</dt><dd id="joint-plan-storyboard-release">正在读取发布版</dd></div>
+                </dl>
+                <label>动效 WikiSkill 版本<select id="joint-plan-library-release"><option value="">当前正式版（默认）</option></select></label>
+                <p class="field-note" id="joint-plan-library-note">新任务按表达目标从剧本和分镜的当前发布版匹配。动效版本从统筹固定到画面制作和打磨。</p>
+              </details>
               <div class="explanation-actions"><p class="field-note" id="joint-plan-form-note"></p><button class="text-button" id="reload-joint-plan" type="button">重新读取方案</button><button class="button primary" id="generate-joint-plan" type="submit" disabled>生成整片方案</button></div>
             </form>
             <p class="explanation-read-error" id="joint-plan-read-error" role="alert" hidden></p>

@@ -317,7 +317,10 @@ class JointPlanStore:
                     (adopted is None or adopted['stale'])), versions=versions)
             if capabilities is not None:
                 result['rendering_capabilities'] = capabilities
-            return result
+        library = self.store.narrative_library
+        result['planning_narrative_releases'] = (library.planning_release_metadata(self.store.narrative_publisher or owner)
+                                                 if library is not None else None)
+        return result
 
     def version(self, owner, version_id):
         with self.store.transaction() as db:

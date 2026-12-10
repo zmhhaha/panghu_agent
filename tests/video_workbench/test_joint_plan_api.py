@@ -376,6 +376,10 @@ def test_rag_joint_plan_pins_relevant_whole_script_case(env, monkeypatch):
         def search_skills(self, *args, **kwargs):
             return []
 
+        def planning_release_metadata(self, owner):
+            return {'script': dict(sequence=release['sequence'], id=release['id'],
+                                   technique_count=0, whole_script_count=2), 'storyboard': None}
+
     library = Library()
     monkeypatch.setattr(app.state.store, 'narrative_library', library)
     brief = dict(goal='同一个问题怎样随证据改变，如何核对答案。')
@@ -406,6 +410,10 @@ def test_rag_joint_plan_pins_relevant_whole_script_case(env, monkeypatch):
     response = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
     assert gateway.submits == 1
     assert response['instruction'] == instruction
+    assert response['planning_narrative_releases'] == {
+        'script': dict(sequence=6, id='script-v6', technique_count=0, whole_script_count=2),
+        'storyboard': None,
+    }
     assert response['operation']['whole_script_references'] == expected
     assert response['versions'][0]['whole_script_references'] == expected
 

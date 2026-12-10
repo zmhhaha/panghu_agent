@@ -71,8 +71,8 @@ export function createJointPlanRequest(project, draft) {
   }
   if (!TONES.has(draft.tone)) throw new Error('请选择有效的讲述方式。');
   if (draft.library_release_id != null && (typeof draft.library_release_id !== 'string' || draft.library_release_id.length > 200)) throw new Error('请选择有效的技能版本。');
-  if (draft.use_wikiskill !== undefined && typeof draft.use_wikiskill !== 'boolean') throw new Error('请明确是否加载动效 WikiSkill。');
-  if (draft.use_wikiskill === false && draft.library_release_id) throw new Error('关闭动效 WikiSkill 时不能同时指定技能版本。');
+  if (draft.use_wikiskill !== undefined && typeof draft.use_wikiskill !== 'boolean') throw new Error('请明确是否加载 WikiSkill。');
+  if (draft.use_wikiskill === false && draft.library_release_id) throw new Error('关闭 WikiSkill 时不能同时指定动效库版本。');
   if (draft.rendering_engine && !Object.hasOwn(ENGINES,draft.rendering_engine)) throw new Error('请选择可用的渲染引擎。');
   return Object.freeze({ path: `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan`,
     body: Object.freeze({ expected_revision: project.revision,
@@ -278,10 +278,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     target.append(text('p', result.summary ?? '', 'preserve-whitespace'));
     if (version.library_binding) target.append(text('p', version.library_binding.use_wikiskill === false
-      ? '本次统筹及后续制作关闭动效 WikiSkill，平台运行规范仍提供。'
+      ? '本方案关闭剧本、分镜和动效 WikiSkill。平台运行规范仍提供。'
       : version.library_binding.release_id
-      ? `本次统筹及后续制作固定使用技能版本 ${version.library_binding.release_sequence}。`
-      : '本次统筹及后续制作固定使用空技能目录，可自由创作。', 'field-note'));
+      ? `本方案及后续制作固定使用动效 WikiSkill V${version.library_binding.release_sequence}。`
+      : '本方案及后续制作使用空动效 WikiSkill 目录。', 'field-note'));
     if (result.skill_decisions?.length) {
       const details = text('details'), list = text('ul');
       details.append(text('summary', '查看统筹的技能选择'));
@@ -411,11 +411,32 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       input.disabled = !context.configured;
     }
     const releaseSelect = $('joint-plan-library-release');
-    $('joint-plan-use-wikiskill').checked = draft.use_wikiskill !== false;
+    const useWikiSkill = draft.use_wikiskill !== false;
+    $('joint-plan-use-wikiskill').checked = useWikiSkill;
     $('joint-plan-use-wikiskill').disabled = !context.configured || unresolved || submitting;
-    const retiredSelection = Boolean(draft.use_wikiskill !== false && library && draft.library_release_id
+    const narrativeReleases = fresh ? data.planning_narrative_releases : undefined;
+    for (const domain of ['script', 'storyboard']) {
+      const release = narrativeReleases?.[domain];
+      const display = $('joint-plan-' + domain + '-release');
+      if (!useWikiSkill) {
+        display.textContent = '本次关闭';
+      } else if (narrativeReleases === null) {
+        display.textContent = '学习库暂不可用';
+      } else if (release === undefined) {
+        display.textContent = '发布版信息待读取';
+      } else if (release === null) {
+        display.textContent = '暂无发布版';
+      } else {
+        const counts = [`当前发布版 V${release.sequence}`, `${release.technique_count} 条技法`];
+        if (domain === 'script' && Number.isInteger(release.whole_script_count)) {
+          counts.push(`${release.whole_script_count} 部整剧本案例`);
+        }
+        display.textContent = counts.join(' · ');
+      }
+    }
+    const retiredSelection = Boolean(useWikiSkill && library && draft.library_release_id
       && !(library.releases ?? []).some(row => row.id === draft.library_release_id));
-    const releaseOptions = [text('option', '当前正式版（默认）'), ...(library?.releases ?? []).map(release => {
+    const releaseOptions = [text('option', useWikiSkill ? '当前正式版（默认）' : '本次关闭'), ...(library?.releases ?? []).map(release => {
       const option = text('option', `版本 ${release.sequence}${release.id === library.active_release_id ? ' · 当前正式版' : ''}${release.summary ? ` · ${release.summary}` : ''}`);
       option.value = release.id; return option;
     })];
@@ -425,12 +446,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       retired.value = draft.library_release_id; retired.disabled = true; releaseOptions.push(retired);
     }
     releaseSelect.replaceChildren(...releaseOptions); releaseSelect.value = draft.library_release_id;
-    releaseSelect.disabled = draft.use_wikiskill === false || !context.configured || unresolved || submitting || libraryUnavailable;
-    $('joint-plan-library-note').textContent = draft.use_wikiskill === false
-      ? '本次不加载动效 WikiSkill；平台工具和 HyperFrames 运行规范仍提供。统筹、资源、画面与打磨保持关闭，采用旧方案继续制作仍沿用旧方案的选择。'
+    releaseSelect.disabled = !useWikiSkill || !context.configured || unresolved || submitting || libraryUnavailable;
+    $('joint-plan-library-note').textContent = !useWikiSkill
+      ? '平台工具和 HyperFrames 运行规范仍提供。'
       : libraryUnavailable
-      ? '暂时无法读取可选技能版本；已有方案与制作保留。可重新读取方案后再选择。'
-      : '从统筹到画面制作、打磨始终使用同一版；重试不会更新版本。重新统筹默认使用当前正式版，可选最近五版。';
+      ? '暂时无法读取动效 WikiSkill 的可选版本，可重新读取方案。'
+      : '新任务按表达目标从剧本和分镜的当前发布版匹配。动效版本从统筹固定到画面制作和打磨。';
     $('generate-joint-plan').disabled = !context.configured || !fresh || !project.script?.trim() || unresolved || submitting
       || blocked || retiredSelection || retiredEngine || noEngines;
     $('generate-joint-plan').textContent = active || submitting ? '正在规划整片…' : unresolved ? '正在确认任务状态…'

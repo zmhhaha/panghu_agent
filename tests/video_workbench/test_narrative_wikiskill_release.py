@@ -20,6 +20,9 @@ def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
     with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         csrf = client.get('/api/session').json()['csrf_token']
         client.headers['X-CSRF-Token'] = csrf
+        project = client.post('/api/projects', json={'title': '山脉', 'script': '先看现象。'}).json()
+        planning = f"/api/v1/projects/{project['id']}/joint-plan"
+        assert client.get(planning).json()['planning_narrative_releases'] == dict(script=None, storyboard=None)
         paths = {domain: prefix + domain + '/wikiskill/releases' for domain in ('script', 'storyboard')}
         releases = {}
         for domain, path in paths.items():
@@ -52,6 +55,16 @@ def test_full_releases_frozen_by_library_and_consumed_by_planning(tmp_path):
         assert client.get(paths['script'] + '/active').json()['release']['technique_count'] == count_before
         newer = client.post(paths['script'], json={'request_id': 'second-full'}).json()
         assert newer['sequence'] == 2 and newer['previous_id'] == script['id']
+        expected_planning = {
+            domain: dict(id=release['id'], sequence=release['sequence'],
+                         technique_count=release['technique_count'], whole_script_count=0)
+            for domain, release in {'script': newer, 'storyboard': releases['storyboard']}.items()
+        }
+        assert client.get(planning).json()['planning_narrative_releases'] == expected_planning
+        app.state.store.narrative_publisher = 'other-publisher'
+        assert client.get(planning).json()['planning_narrative_releases'] == dict(script=None, storyboard=None)
+        app.state.store.narrative_publisher = owner
+        assert client.get(planning).json()['planning_narrative_releases'] == expected_planning
         assert client.get(paths['script'] + '/' + script['id']).json() == script
         assert client.get(prefix + 'script/skills/targets', params={'release_id':script['id']}).json()['release']['id'] == script['id']
         doc = {'project': {'title': '山脉', 'script': '先看现象。', 'style': '科普'},

@@ -524,3 +524,23 @@
     flex-basis: 72px;
   }
 }
+
+.joint-plan-narrative-releases {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 12px;
+}
+
+.joint-plan-narrative-releases > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.joint-plan-narrative-releases dt {
+  font-weight: 600;
+}
+
+.joint-plan-narrative-releases dd {
+  margin: 0;
+}

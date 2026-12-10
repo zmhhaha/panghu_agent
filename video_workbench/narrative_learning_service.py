@@ -1124,6 +1124,27 @@ class NarrativeLearningService:
             db.execute('BEGIN')
             return {domain: self._frozen_skill_rows_in(db, owner, domain, None) for domain in domains}
 
+    def planning_release_metadata(self, owner):
+        self._scope(owner, 'script')
+        releases = {}
+        try:
+            with self._db() as db:
+                db.execute('PRAGMA busy_timeout=100')
+                db.execute('BEGIN')
+                for domain in ('script', 'storyboard'):
+                    release = db.execute("""
+                        SELECT id, sequence,
+                               json_extract(document,'$.technique_count') AS technique_count,
+                               coalesce(json_extract(document,'$.whole_script_count'),0) AS whole_script_count
+                        FROM narrative_wikiskill_releases WHERE owner=? AND domain=?
+                        ORDER BY sequence DESC LIMIT 1
+                    """, (owner, domain)).fetchone()
+                    releases[domain] = dict(release) if release else None
+        except sqlite3.Error as exc:
+            LOGGER.debug('Narrative release metadata temporarily unavailable: %s', type(exc).__name__)
+            return None
+        return releases
+
     def _whole_script_release_cases(self, db, owner):
         from .narrative_release_content import freeze_whole_script_case
 

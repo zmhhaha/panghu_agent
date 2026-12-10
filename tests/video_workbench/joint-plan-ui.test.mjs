@@ -122,6 +122,10 @@ test('a frozen proposal displays only the admitted engine as usable', async () =
 test('advanced release selection is made once at planning and never publishes or starts media', async () => {
   const h = harness();
   h.state.data.versions[0].library_binding = { release_id: 'release-1', release_sequence: 1 };
+  h.state.data.planning_narrative_releases = {
+    script: {id: 'script-5', sequence: 5, technique_count: 121, whole_script_count: 2},
+    storyboard: {id: 'storyboard-4', sequence: 4, technique_count: 79, whole_script_count: 0},
+  };
   h.state.transport = (path, options) => path === '/api/v1/wikiskill/releases'
     ? { active_release_id: 'release-2', releases: [
       { id: 'release-2', sequence: 2, summary: 'Current knowledge' },
@@ -129,7 +133,9 @@ test('advanced release selection is made once at planning and never publishes or
     : options.method === 'POST' ? { id: 'operation', status: 'queued' } : structuredClone(h.state.data);
   await h.load();
   assert.equal(h.state.calls.some(call => call.path === '/api/v1/wikiskill/releases'), false);
-  assert.match(h.$('joint-plan-review').textContent, /固定使用技能版本 1/);
+  assert.match(h.$('joint-plan-review').textContent, /固定使用动效 WikiSkill V1/);
+  assert.equal(h.$('joint-plan-script-release').textContent, '当前发布版 V5 · 121 条技法 · 2 部整剧本案例');
+  assert.equal(h.$('joint-plan-storyboard-release').textContent, '当前发布版 V4 · 79 条技法');
   h.$('joint-plan-library-options').open = true;
   await h.$('joint-plan-library-options').emit('toggle');
   assert.equal(posts(h).length, 0);
@@ -185,6 +191,9 @@ test('WikiSkill is on for each new planning draft and explicit off never carries
   h.$('joint-plan-use-wikiskill').checked = false; await h.$('joint-plan-use-wikiskill').emit('change');
   assert.equal(h.$('joint-plan-library-release').value, '');
   assert.equal(h.$('joint-plan-library-release').disabled, true);
+  assert.equal(h.$('joint-plan-library-release').children[0].textContent, '本次关闭');
+  assert.equal(h.$('joint-plan-script-release').textContent, '本次关闭');
+  assert.equal(h.$('joint-plan-storyboard-release').textContent, '本次关闭');
   assert.match(h.$('joint-plan-library-note').textContent, /平台工具和 HyperFrames 运行规范仍提供/);
   await h.load(); assert.equal(h.$('joint-plan-use-wikiskill').checked, false, 'polling preserves the explicit choice');
   await h.panel.generate();
@@ -202,7 +211,7 @@ test('disabled knowledge can plan despite catalogue failure and adopted versions
   };
   await h.load();
   assert.equal(h.$('joint-plan-use-wikiskill').checked, true, 'a new plan does not silently inherit the adopted off choice');
-  assert.match(h.$('joint-plan-review').textContent, /本次统筹及后续制作关闭动效 WikiSkill/);
+  assert.match(h.$('joint-plan-review').textContent, /本方案关闭剧本、分镜和动效 WikiSkill/);
   h.$('joint-plan-library-options').open = true; await h.$('joint-plan-library-options').emit('toggle');
   h.$('joint-plan-use-wikiskill').checked = false; await h.$('joint-plan-use-wikiskill').emit('change');
   assert.equal(h.$('generate-joint-plan').disabled, false);
@@ -211,8 +220,8 @@ test('disabled knowledge can plan despite catalogue failure and adopted versions
   const empty = harness();
   empty.state.data.versions[0].library_binding = { use_wikiskill: true, release_id: null };
   await empty.load();
-  assert.match(empty.$('joint-plan-review').textContent, /固定使用空技能目录/);
-  assert.doesNotMatch(empty.$('joint-plan-review').textContent, /关闭动效 WikiSkill/);
+  assert.match(empty.$('joint-plan-review').textContent, /使用空动效 WikiSkill 目录/);
+  assert.doesNotMatch(empty.$('joint-plan-review').textContent, /本方案关闭/);
 });
 
 test('a saved topic can plan with bounded inputs and omits a legacy verbatim preference', () => {
