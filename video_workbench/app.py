@@ -402,6 +402,15 @@ class JointPlanRequest(ExplanationRequest):
     refinement: JointPlanRefinement | None = None
 
 
+class JointPlanStepReview(Fields):
+    action: Literal['confirm', 'revise']
+    expected_output_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    notes: list[Annotated[str, Field(min_length=1, max_length=REFINEMENT_MAX_NOTE_LENGTH)]] | None = Field(
+        default=None, min_length=1, max_length=REFINEMENT_MAX_NOTES)
+    segment_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    shot_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+
+
 class JointPlanFactConfirmation(Revision):
     review_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     fact_ids: list[Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(min_length=1, max_length=192)
@@ -740,7 +749,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
                sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None,
                refinement_timeline_review=None, staged_joint_plan_enabled=None,
-               staged_creative_gateway=None, staged_technical_gateway=None):
+               staged_creative_gateway=None, staged_technical_gateway=None,
+               staged_independent_enabled=None, staged_independent_gateway=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -759,6 +769,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     staged_gate = staged_setting == '1' if staged_joint_plan_enabled is None else staged_joint_plan_enabled
     if type(staged_gate) is not bool:
         raise ValueError('An explicit boolean staged joint plan feature gate is required')
+    independent_setting = os.environ.get('VIDEO_STAGED_INDEPENDENT_JOINT_PLAN_ENABLED', '0')
+    if staged_independent_enabled is None and independent_setting not in {'0', '1'}:
+        raise ValueError('Invalid independent joint plan feature settings')
+    independent_gate = independent_setting == '1' if staged_independent_enabled is None else staged_independent_enabled
+    if type(independent_gate) is not bool or independent_gate and not staged_gate:
+        raise ValueError('Independent joint planning requires staged joint planning')
     editorial_setting = os.environ.get('VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED', '0')
     if joint_plan_editorial_enabled is None and editorial_setting not in {'0', '1'}:
         raise ValueError('Invalid joint plan editorial review feature settings')
@@ -906,10 +922,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             joint_plan_gateway = JointPlanAgentGateway(joint_client,
                 os.environ.get('VIDEO_JOINT_PLAN_PROFILE_REVISION', '1'), skill_adapter=skill_adapter)
     if isinstance(joint_plan_gateway, JointPlanAgentGateway):
-        from .joint_plan_gateway import StagedJointPlanCreativeGateway, StagedJointPlanTechnicalGateway
+        from .joint_plan_gateway import (
+            StagedJointPlanCreativeGateway, StagedJointPlanCreativeStepGateway, StagedJointPlanTechnicalGateway,
+        )
 
         if staged_creative_gateway is None:
             staged_creative_gateway = StagedJointPlanCreativeGateway(joint_plan_gateway.client)
+        if staged_independent_gateway is None:
+            staged_independent_gateway = StagedJointPlanCreativeStepGateway(joint_plan_gateway.client)
         if staged_technical_gateway is None and callable(getattr(skill_adapter, 'get_bundle', None)):
             staged_technical_gateway = StagedJointPlanTechnicalGateway(joint_plan_gateway.client, skill_adapter)
     if rendering_foundation_enabled is None:
@@ -922,7 +942,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     joint_plan_store = JointPlanStore(store, runtime_capabilities=creative_capabilities, skill_adapter=skill_adapter,
         rendering_foundation=rendering_foundation_enabled,
         narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1',
-        staged_enabled=staged_gate, staged_sound_references=staged_sound_references)
+        staged_enabled=staged_gate, staged_sound_references=staged_sound_references,
+        staged_independent_enabled=independent_gate)
     if resource_planning_gateway is None:
         resource_settings = ResourcePlanningAgentSettings.from_env()
         if resource_settings is not None:
@@ -945,7 +966,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     joint_plan_workflow = JointPlanWorkflow(joint_plan_store, joint_plan_gateway, enabled=joint_gate,
         method_adapter=skill_adapter if callable(getattr(skill_adapter, 'pin', None)) else method_adapter,
         resource_planner=resource_planner, editorial_gateway=joint_plan_editorial_gateway,
-        staged_creative_gateway=staged_creative_gateway, staged_technical_gateway=staged_technical_gateway)
+        staged_creative_gateway=staged_creative_gateway, staged_technical_gateway=staged_technical_gateway,
+        staged_independent_gateway=staged_independent_gateway)
     motion_workflow = MotionWorkflow(motion_store, motion_gateway, enabled=motion_gate,
                                     process_gateway=process_gateway, process_enabled=process_gate,
                                     creative_gateway=creative_gateway, creative_enabled=creative_gate,
@@ -1842,6 +1864,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return resource_planner.recover(owner, project_id, operation_id, body.model_dump(exclude_unset=True),
                                         idempotency(idempotency_key), planner_gateway=planner_gateway,
                                         staged_technical_gateway=staged_technical_gateway)
+
+    @app.post('/api/joint-plan-operations/{operation_id}/creative-step/{step}')
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/creative-step/{step}')
+    def review_joint_plan_step(operation_id: str, step: Literal['script', 'narration', 'storyboard'],
+                               body: JointPlanStepReview, owner=Depends(human_mutation)):
+        return joint_plan_store.review_creative_step(owner, operation_id, step, body.model_dump(exclude_none=True))
 
     @app.post('/api/joint-plan-operations/{operation_id}/cancel')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/cancel')

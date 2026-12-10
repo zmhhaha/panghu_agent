@@ -247,8 +247,8 @@ class ProbeAuthority:
         implementation_for_binding(self.policy).validate_task(task)
         model_limits = None
         if self.bounded_review_candidate or self.policy.name in STAGED_JOINT_PLAN_PROFILES:
-            model_limits = dict(max_requests=24 if self.policy.name == STAGED_CREATIVE_PROFILE else 8,
-                                max_output_tokens=8192)
+            grouped_creative = self.policy.name == STAGED_CREATIVE_PROFILE and 'step' not in task
+            model_limits = dict(max_requests=24 if grouped_creative else 8, max_output_tokens=8192)
         refs = []
         for name, raw in sorted(files.items()):
             item = self.store.put_input('candidate-probe', 'administrator', name, raw)
@@ -279,9 +279,9 @@ class ProbeAuthority:
         self.grant = self.proxy.issuer.issue(self.envelope, self.binding.model_policy)
         self.step_grants = {}
         if self.policy.name == STAGED_CREATIVE_PROFILE:
-            from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+            from agent_service.profiles.video_joint_plan_staged_contract import creative_task_steps
             self.step_grants = {step: self.proxy.issuer.issue(self.envelope, self.binding.model_policy, step=step)
-                                for step in CREATIVE_STAGES}
+                                for step in creative_task_steps(self.envelope.task)}
         self.registered = self.recorded = None
         self.staged_input_indices = set()
         self.worker_token = secrets.token_hex(24)
@@ -1172,14 +1172,20 @@ def run_worker(origin):
     staged_creative = policy.name == STAGED_CREATIVE_PROFILE
     require(staged_creative == (credentials.model_proxy_step_tokens is not None),
         'candidate_model_scope_mismatch')
-    connectivity_token = (credentials.model_proxy_step_tokens['script'] if staged_creative
+    connectivity_step = None
+    if staged_creative:
+        from agent_service.profiles.video_joint_plan_staged_contract import creative_task_steps
+        steps = creative_task_steps(envelope.task)
+        require(set(credentials.model_proxy_step_tokens) == set(steps), 'candidate_model_scope_mismatch')
+        connectivity_step = steps[0]
+    connectivity_token = (credentials.model_proxy_step_tokens[connectivity_step] if connectivity_step
                           else credentials.model_proxy_token)
     model_headers = {'Authorization': 'Bearer ' + connectivity_token.get_secret_value()}
     def round_trip(driver=None):
         response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
         _record_candidate_round_trip(driver, observations, response)
         if staged_creative:
-            observations['model_round_trip']['creative_step'] = 'script'
+            observations['model_round_trip']['creative_step'] = connectivity_step
     staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
     native_first = _native_readiness_before_model(policy)
     if not staged and not native_first:

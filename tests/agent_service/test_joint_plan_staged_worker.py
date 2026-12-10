@@ -16,7 +16,8 @@ from agent_service.profiles import video_joint_plan_staged as profile
 from agent_service.staging import ExecutionContext, stage_inputs
 from agent_service.profiles.video_joint_plan_staged_contract import (
     CREATIVE_STAGES, creative_step_input, creative_wikiskill_uses, make_creative_input,
-    make_creative_result, validate_creative_partial_result, validate_creative_result,
+    make_creative_result, make_creative_step_input, validate_creative_partial_result,
+    validate_creative_result, validate_creative_step_result,
 )
 from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from agent_service.runtime.adapter import PiRuntime, RuntimeExecutionError, RuntimeSettings
@@ -25,9 +26,11 @@ from test_joint_plan_profile import document
 
 @pytest.mark.parametrize('interruption',
     [None, 'invalid', 'timed_out', 'cancelled', *MODEL_REQUEST_BUDGET_CODES])
-@pytest.mark.parametrize('revision', [profile.CREATIVE_EVIDENCE_INSTRUCTION_REVISION,
-    *profile.MULTI_SHOT_INSTRUCTION_REVISIONS])
-def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, interruption, revision):
+@pytest.mark.parametrize('revision', [profile._LEGACY_INSTRUCTION_REVISION,
+    profile.CREATIVE_EVIDENCE_INSTRUCTION_REVISION, *profile.MULTI_SHOT_INSTRUCTION_REVISIONS])
+@pytest.mark.parametrize('selected_step', [None, 'narration'])
+def test_creative_job_launches_only_steps_with_validated_upstream(
+        tmp_path, monkeypatch, interruption, revision, selected_step):
     trace = []
     attempt_id = str(uuid4())
     source = document()
@@ -43,8 +46,6 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         sound_references=[sound], narrative_reference_versions=[
             dict(id='order', library='script', sha256='a' * 64),
         ]))
-    input_file = InlineFile.from_bytes(profile.CREATIVE_INPUT_NAME, canonical_bytes(input_doc))
-    task = profile.creative_task(input_doc, input_file.sha256)
     script = dict(summary='水滴扩散', understanding_goal='理解扩散', visual_style='蓝色水面',
         continuity='同一滴水', segments=[dict(segment_id='s1', source_scene_ids=[], title='水滴',
             understanding='理解波纹扩散', key_points=['扩散'], source_quotes=['先看水滴。'],
@@ -71,6 +72,14 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     storyboard['wikiskill_uses'] = [dict(id='visual', library='storyboard', segment_id='s1',
         excerpt='圆形波纹扩散', reason='先保持落点位置，再展示扩散。')]
     outputs = dict(zip(CREATIVE_STAGES, (script, narration, storyboard)))
+    if selected_step:
+        step_input = make_creative_step_input(input_doc, selected_step, {'script': script},
+            feedback=dict(notes=['前半段更自然。'], previous_result=narration, segment_id='s1'))
+        input_file = InlineFile.from_bytes(profile.CREATIVE_INPUT_NAME, canonical_bytes(step_input))
+        task = profile.creative_step_task(step_input, input_file.sha256)
+    else:
+        input_file = InlineFile.from_bytes(profile.CREATIVE_INPUT_NAME, canonical_bytes(input_doc))
+        task = profile.creative_task(input_doc, input_file.sha256)
     if interruption == 'invalid':
         outputs['narration'] = {'segments': []}
 
@@ -101,7 +110,7 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     control_dir = tmp_path / 'agent-control'
     domain.control_root = control_dir
     original = stage_inputs(control_dir / 'input-sources', attempt_id, [input_file],
-                            max_bytes=profile.CREATIVE_INPUT_MAX_BYTES, max_files=1,
+                            max_bytes=profile.CREATIVE_STEP_INPUT_MAX_BYTES, max_files=1,
                             require_root=False, subtree='inputs')
 
     class FixtureRuntime:
@@ -116,17 +125,25 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
             domain.prepare_workspace(wire, workdir)
             prompt = domain.build_prompt(wire)
             view = profile.decode_video_json((workdir / 'inputs' / input_file.name).read_bytes())
-            assert view == creative_step_input(input_doc, stage)
-            assert ('sound_references' in view['binding']) == (stage == 'narration')
-            assert ('whole_script_guidance' in view['binding']) == (stage == 'script')
-            assert 'wikiskill_uses' in prompt
+            if revision == profile._LEGACY_INSTRUCTION_REVISION:
+                assert view == input_doc
+            else:
+                assert view == creative_step_input(input_doc, stage)
+                assert ('sound_references' in view['binding']) == (stage == 'narration')
+                assert ('whole_script_guidance' in view['binding']) == (stage == 'script')
+                assert 'wikiskill_uses' in prompt
+            if selected_step:
+                assert '前半段更自然。' in prompt and 'previous_result' in prompt
             if stage == 'storyboard' and revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION:
                 assert storyboard['visual_setting_sha256'] in prompt
                 assert 'entry_state' in prompt and 'exit_state' in prompt
             for prior in CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]:
                 assert not workspace.with_name(f'{attempt_id}-{prior}').exists()
                 record = workspace / 'creative-steps' / (prior + '.json')
-                assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
+                if selected_step:
+                    assert not record.exists()
+                else:
+                    assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
                 assert f'"{prior}":' in prompt
             (workdir / 'output.json').write_bytes(canonical_bytes(outputs[stage]))
             if stage == 'narration' and interruption not in {None, 'invalid'}:
@@ -146,13 +163,14 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     request = EngineRequest(attempt_id, profile.CREATIVE_PROFILE, task, 60, deadline)
     outcome = driver.execute_with_context(request, workspace, lambda _event: None, Event(),
         context=ExecutionContext(inputs=original))
-    expected_stages = CREATIVE_STAGES[:2] if interruption else CREATIVE_STAGES
+    expected_stages = (selected_step,) if selected_step else (CREATIVE_STAGES[:2] if interruption else CREATIVE_STAGES)
+    stage_seconds = (50,) if selected_step else (17, 17, 16)
     assert [row for row in trace if row[0] == 'run'] == [
         ('run', name, seconds, (deadline - timedelta(seconds=10)).isoformat())
-        for name, seconds in zip(expected_stages, (17, 17, 16))]
+        for name, seconds in zip(expected_stages, stage_seconds)]
     assert trace.count(('final_stop', attempt_id)) == 1
     assert outcome.stopped is True
-    assert (workspace / 'creative-steps' / 'script.json').exists()
+    assert (workspace / 'creative-steps' / 'script.json').exists() == (selected_step is None)
     if interruption:
         assert not (workspace / 'creative-steps' / 'narration.json').exists()
     envelope = SimpleNamespace(attempt_id=attempt_id, profile=profile.CREATIVE_PROFILE,
@@ -174,6 +192,17 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     elif interruption:
         assert outcome.status == ('cancelled' if interruption == 'cancelled' else 'failed')
         assert not (workspace / 'creative-steps' / 'blocked.json').exists()
+    elif selected_step:
+        assert outcome.status == 'completed'
+        result_file, = domain.impl.collect_output(workspace, envelope, Stopper().prove_stopped(attempt_id))
+        assert result_file.name == profile.CREATIVE_STEP_RESULT_NAME
+        result = profile.decode_video_json(result_file.content())
+        assert validate_creative_step_result(result, step_input) == result
+        assert result['stage'] == make_creative_result(input_doc, outputs)['stages'][1]
+        rebound = make_creative_step_input(input_doc, selected_step, {'script': script},
+            feedback=dict(notes=['不要改某个片段。'], previous_result=narration, segment_id='s1'))
+        with pytest.raises(ServiceError, match='step_result_binding_mismatch'):
+            validate_creative_step_result(result, rebound)
     else:
         assert outcome.status == 'completed'
         result_file, = domain.impl.collect_output(workspace, envelope, Stopper().prove_stopped(attempt_id))

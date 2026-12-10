@@ -79,6 +79,68 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
+test('independent creative review confirms the current digest and revises a selected shot', async () => {
+  const h = harness();
+  const script = { step: 'script', status: 'validated', output_sha256: 'a'.repeat(64),
+    result: { summary: '先提出问题', understanding_goal: '理解队列', visual_style: '扁平图形',
+      continuity: '同一张卡片', segments: [{ segment_id: 'queue', title: '任务入队',
+        understanding: '理解等待过程', key_points: ['先入队'], source_quotes: ['原始总文稿'] }] } };
+  const narration = { step: 'narration', status: 'confirmed', output_sha256: 'b'.repeat(64),
+    result: { segments: [{ segment_id: 'queue', narration: '任务先加入队列。', duration_seconds: 5 }] } };
+  const storyboard = { step: 'storyboard', status: 'validated', output_sha256: 'c'.repeat(64),
+    result: { shots: [{ shot_id: 'queue-closeup', segment_id: 'queue',
+      visual_description: '<卡片进入队列>', visual_steps: ['卡片停在队尾'], cue: { excerpt: '任务先加入队列。' } }] } };
+  const operation = { id: 'op-1', status: 'running',
+    staged: { mode: 'independent', phase: 'script', awaiting_step: 'script', creative_steps: [script] } };
+  h.state.data.operation = operation;
+  h.state.transport = (path, options) => {
+    if (options.method === 'POST') {
+      if (options.body.action === 'confirm') {
+        operation.staged = { mode: 'independent', phase: 'storyboard', awaiting_step: 'storyboard',
+          creative_steps: [{ ...script, status: 'confirmed' }, narration, storyboard] };
+      } else {
+        operation.staged = { mode: 'independent', phase: 'storyboard',
+          creative_steps: [{ ...script, status: 'confirmed' }, narration, { step: 'storyboard', status: 'running' }] };
+      }
+      return structuredClone(operation);
+    }
+    return structuredClone(h.state.data);
+  };
+  await h.load();
+  const panel = h.$('joint-plan-creative-steps');
+  assert.equal(panel.hidden, false);
+  assert.equal(h.$('generate-joint-plan').disabled, true);
+  assert.match(h.$('joint-plan-status-text').textContent, /剧本待确认/);
+  assert.match(panel.textContent, /任务入队/);
+  assert.equal(panel.children[0].open, true);
+  const confirm = panel.children[0].children.find(child => child.textContent === '确认并继续');
+  await confirm.emit('click');
+  await confirm.emit('click');
+  assert.deepEqual(posts(h).map(row => [row.path, row.options.body]), [
+    ['/api/v1/joint-plan-operations/op-1/creative-step/script',
+      { expected_output_sha256: script.output_sha256, action: 'confirm' }],
+  ]);
+  assert.match(panel.textContent, /剧本 · 已确认/);
+  assert.match(panel.textContent, /旁白稿 · 已确认/);
+  const shotCard = panel.children[2];
+  assert.equal(shotCard.open, true);
+  assert.match(shotCard.textContent, /<卡片进入队列>/);
+  const form = shotCard.children.at(-1).children[1];
+  const [select, note] = form.children.slice(0, 2).map(label => label.children[0]);
+  select.value = 'shot:queue-closeup';
+  await select.emit('change');
+  note.value = '  卡片在队尾停留一秒。  ';
+  await note.emit('input');
+  await form.emit('submit');
+  assert.deepEqual(posts(h).at(-1), {
+    path: '/api/v1/joint-plan-operations/op-1/creative-step/storyboard',
+    options: { method: 'POST', body: { expected_output_sha256: storyboard.output_sha256,
+      action: 'revise', notes: ['卡片在队尾停留一秒。'], shot_id: 'queue-closeup' } },
+  });
+  assert.match(panel.textContent, /创意分镜 · 正在生成/);
+  assert.doesNotMatch(panel.children[2].textContent, /确认并继续/);
+});
+
 test('fact confirmation shows source locations and all production scenes mapped to the script segment', async () => {
   const h = harness(), candidate = h.state.data.versions[0];
   const [first, second] = candidate.result.scenes;

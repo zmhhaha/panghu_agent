@@ -6,6 +6,8 @@ import { createWikiSkillUsage } from './wikiskill-usage.mjs';
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const MAX_REFINEMENT_NOTES = 12;
 const MAX_REFINEMENT_NOTE_LENGTH = 600;
+const CREATIVE_STEP_LABELS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
+const CREATIVE_STEP_STATUS = { running: '正在生成', validated: '待确认', confirmed: '已确认', failed: '生成失败' };
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
 const FEATURES = { form: '立体形态', scale: '尺度关系', coverage: '画面覆盖', perspective_camera: '透视镜头',
   viewpoint_change: '视角变化', lighting: '光照', texture: '纹理', atmosphere: '氛围' };
@@ -62,6 +64,10 @@ const ERRORS = {
   model_step_budget_exhausted: '本步骤已用完模型请求额度，已保存通过校验的产物。',
   model_job_budget_exhausted: '本次作业已用完模型请求额度，已保存通过校验的产物。',
   model_budget_exhausted: '已达到 Agent 请求上限，已保存通过校验的产物。',
+  joint_plan_creative_review_expired: '本次策划已超过确认时限，已生成的步骤可以继续查看。',
+  joint_plan_creative_job_budget_exhausted: '本次策划的步骤作业额度已用完。',
+  joint_plan_creative_step_conflict: '步骤产物已变化，请重新读取后核对。',
+  joint_plan_refinement_outside_target: '回改超出了所选段落或镜头，请核对修改范围。',
   creative_step_timed_out: '本步骤已达到处理时限，已保存通过校验的产物。',
   reconciliation_failed: '任务状态暂时无法更新，正在继续查询。',
 };
@@ -153,9 +159,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
   const refinementDrafts = new Map(), refinementSubmissions = new Map();
+  const creativeStepDrafts = new Map();
   let refinementEditor = null;
   let library = null, libraryUnavailable = false;
   let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null, operationCasesKey = null;
+  let creativeReviewKey = null;
   let objectiveEditors = [];
   const current = () => getContext();
   const same = context => current().project?.id === context.project?.id && current().epoch === context.epoch;
@@ -326,6 +334,141 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       details.append(section);
     }
     return details;
+  }
+
+  function appendCreativeStepResult(panel, step, result, titles) {
+    if (step === 'script') {
+      panel.append(text('p', result.summary, 'preserve-whitespace'));
+      addText(panel, '理解目标', result.understanding_goal);
+      addText(panel, '视觉方向', result.visual_style);
+      addText(panel, '段落衔接', result.continuity);
+    }
+    const rows = step === 'storyboard' ? result.shots ?? result.scenes : result.segments;
+    for (const [index, row] of (rows ?? []).entries()) {
+      const section = text('section');
+      const title = row.title ?? titles.get(row.segment_id) ?? row.segment_id;
+      const label = step === 'storyboard' ? `镜头 ${index + 1} · ${title}` : title;
+      section.append(text('h5', label));
+      if (step === 'script') {
+        section.append(text('p', row.understanding, 'preserve-whitespace'));
+        addList(section, '关键点', row.key_points);
+        addList(section, '来源摘录', row.source_quotes);
+      } else if (step === 'narration') {
+        section.append(text('p', row.narration, 'preserve-whitespace'));
+        if (Number.isFinite(row.duration_seconds)) section.append(text('p', `预计 ${row.duration_seconds} 秒`, 'field-note'));
+        for (const [word, reading] of Object.entries(row.pronunciation ?? {})) {
+          section.append(text('p', `${word} · ${reading}`, 'field-note'));
+        }
+      } else {
+        section.append(text('p', row.visual_description, 'preserve-whitespace'));
+        addList(section, '画面展开', row.visual_steps, true);
+        const excerpt = row.cue?.excerpt ?? row.narration_excerpt;
+        if (excerpt) addText(section, '旁白提示点', excerpt);
+        if (row.expression) addText(section, '表达方式', row.expression);
+        if (row.change_reason) addText(section, '衔接调整', row.change_reason);
+      }
+      panel.append(section);
+    }
+  }
+
+  function creativeStepActions(panel, operation, step, titles, enabled) {
+    const key = JSON.stringify([current().project.id, operation.id, step.step, step.output_sha256]);
+    const draft = creativeStepDrafts.get(key) ?? { target: '', note: '', revising: false };
+    const apply = (action, extra) => updateCreativeStep(operation, step, action, extra, key);
+    const confirm = text('button', '确认并继续', 'button primary');
+    confirm.type = 'button';
+    confirm.disabled = !enabled;
+    confirm.addEventListener('click', () => apply('confirm'));
+    const revise = text('details', undefined, 'joint-plan-method');
+    revise.open = draft.revising;
+    revise.append(text('summary', '打回修改'));
+    revise.addEventListener('toggle', () => {
+      draft.revising = revise.open;
+      creativeStepDrafts.set(key, draft);
+    });
+    const form = text('form');
+    const targetLabel = text('label', '修改范围'), select = text('select');
+    const targets = new Map([['', {}]]);
+    const wholeStep = text('option', '整个步骤');
+    wholeStep.value = '';
+    select.append(wholeStep);
+    const rows = step.result.segments ?? step.result.shots ?? step.result.scenes ?? [];
+    const segmentIds = [...new Set(rows.map(row => row.segment_id))];
+    const addTarget = (value, label, fields) => {
+      const option = text('option', label);
+      option.value = value;
+      select.append(option);
+      targets.set(value, fields);
+    };
+    for (const segment_id of segmentIds) {
+      addTarget('segment:' + segment_id, `段落 · ${titles.get(segment_id) ?? segment_id}`, { segment_id });
+    }
+    for (const [index, row] of (step.result.shots ?? []).entries()) {
+      addTarget('shot:' + row.shot_id, `镜头 ${index + 1} · ${titles.get(row.segment_id) ?? row.segment_id}`,
+        { shot_id: row.shot_id });
+    }
+    select.value = targets.has(draft.target) ? draft.target : '';
+    select.disabled = !enabled;
+    select.addEventListener('change', () => {
+      draft.target = select.value;
+      creativeStepDrafts.set(key, draft);
+    });
+    targetLabel.append(select);
+    const noteLabel = text('label', '修改意见'), note = text('textarea');
+    note.rows = 3;
+    note.required = true;
+    note.value = draft.note;
+    note.disabled = !enabled;
+    noteLabel.append(note);
+    const send = text('button', '提交修改意见', 'button secondary');
+    send.type = 'submit';
+    const update = () => {
+      send.disabled = !enabled || !note.value.trim() || [...note.value.trim()].length > MAX_REFINEMENT_NOTE_LENGTH;
+    };
+    update();
+    note.addEventListener('input', () => {
+      draft.note = note.value;
+      creativeStepDrafts.set(key, draft);
+      update();
+    });
+    form.append(targetLabel, noteLabel, send);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (send.disabled || !targets.has(select.value)) return;
+      return apply('revise', { notes: [note.value.trim()], ...targets.get(select.value) });
+    });
+    revise.append(form);
+    panel.append(confirm, revise);
+  }
+
+  function renderCreativeSteps(context, operation, enabled) {
+    const target = $('joint-plan-creative-steps');
+    const staged = operation?.staged;
+    const rows = staged?.mode === 'independent' ? staged.creative_steps ?? [] : [];
+    const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, context.readOnly, enabled,
+      rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
+    if (creativeReviewKey === key) return;
+    creativeReviewKey = key;
+    target.replaceChildren();
+    target.hidden = !rows.length;
+    const script = rows.find(row => row.step === 'script')?.result;
+    const titles = new Map((script?.segments ?? []).map(row => [row.segment_id, row.title]));
+    for (const row of rows) {
+      const label = CREATIVE_STEP_LABELS[row.step];
+      if (!label) continue;
+      const awaiting = row.step === staged.awaiting_step && row.status === 'validated';
+      const detail = text('details', undefined, 'joint-plan-method');
+      detail.open = awaiting;
+      detail.append(text('summary', `${label} · ${CREATIVE_STEP_STATUS[row.status] ?? statusLabel(row.status)}`));
+      if (row.error) detail.append(text('p', jointPlanErrorLabel(row.error), 'field-note'));
+      if (row.result) {
+        appendCreativeStepResult(detail, row.step, row.result, titles);
+        if (awaiting && row.output_sha256 && !context.readOnly) {
+          creativeStepActions(detail, operation, row, titles, enabled);
+        }
+      }
+      target.append(detail);
+    }
   }
 
   function review(project, version, key, editable) {
@@ -619,9 +762,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     banner.classList.toggle('active', active);
     banner.classList.toggle('failed', ['failed', 'rejected', 'timed_out', 'needs_input'].includes(operation?.status));
     const elapsed = operationElapsedLabel(operation);
-    const blockedStep = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' }[
-      operation?.staged?.creative_partial?.blocked_step];
+    const blockedStep = CREATIVE_STEP_LABELS[operation?.staged?.creative_partial?.blocked_step];
+    const awaitingStep = CREATIVE_STEP_LABELS[operation?.staged?.awaiting_step];
     const stageLabel = blockedStep ? blockedStep + '暂停'
+      : awaitingStep ? awaitingStep + '待确认'
       : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
         ? '正在评审剧本与分镜' : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
@@ -629,6 +773,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
+    renderCreativeSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running');
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
     const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
       ? null : operation?.whole_script_references;
@@ -828,6 +973,26 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     await mutate(context, () => request(path, { method: 'POST', body: {
       expected_revision: project.revision, review_sha256: version.fact_review.review_sha256, fact_ids: factIds,
     } }), () => onSuccess('已保存所选事实的确认记录。'));
+  }
+
+  async function updateCreativeStep(operation, step, action, extra, draftKey) {
+    const context = current(), project = context.project;
+    const latest = dataFor(project?.id)?.operation, staged = latest?.staged;
+    if (!project || context.readOnly || context.unsaved || context.projectBusy || busy.has(project.id)
+        || revisions.get(project.id) !== project.revision || latest?.id !== operation.id || latest.status !== 'running'
+        || staged?.mode !== 'independent' || staged.awaiting_step !== step.step
+        || !staged.creative_steps?.some(row => row.step === step.step && row.status === 'validated'
+          && row.output_sha256 === step.output_sha256)) return;
+    const path = `/api/v1/joint-plan-operations/${encodeURIComponent(operation.id)}/creative-step/${encodeURIComponent(step.step)}`;
+    await mutate(context, () => request(path, { method: 'POST', body: {
+      expected_output_sha256: step.output_sha256, action, ...extra,
+    } }), updated => {
+      if (updated?.id === operation.id && dataFor(project.id)?.operation?.id === operation.id) {
+        cache.set(project.id, { ...dataFor(project.id), operation: updated });
+      }
+      creativeStepDrafts.delete(draftKey);
+      onSuccess(action === 'confirm' ? '已确认此步骤。' : '已提交此步骤的修改意见。');
+    });
   }
 
   async function confirmDraft(version) {

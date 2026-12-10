@@ -19,7 +19,7 @@ def adapter():
     return importlib.import_module('agent_service.runtime.adapter')
 
 
-def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=True):
+def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=True, step=None):
     """Only the local workflow boundary is doubled; actual echo gating is used."""
     from agent_service import linux_stop
     from agent_service.runtime import RuntimeExecutionError
@@ -27,8 +27,10 @@ def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=
     events, drivers = [], []
     scope = SimpleNamespace(pod_uid='offline-pod',request_sha256='a'*64,
         execution_binding_sha256='b'*64,attempt_id='offline-attempt',agent_uid=2100000000,preview_uid=2100000001)
-    envelope = SimpleNamespace(request_sha256='a'*64,execution_binding=SimpleNamespace(sha256='b'*64),inputs=[])
-    step_tokens = ({step: SecretStr('offline-' + step) for step in ('script', 'narration', 'storyboard')}
+    envelope = SimpleNamespace(request_sha256='a' * 64, execution_binding=SimpleNamespace(sha256='b' * 64),
+        inputs=[], task={} if step is None else {'step': step})
+    steps = ('script', 'narration', 'storyboard') if step is None else (step,)
+    step_tokens = ({name: SecretStr('offline-' + name) for name in steps}
                    if profile == 'video.joint-plan-creative.v1' else None)
     secrets = SimpleNamespace(model_proxy_token=SecretStr('offline-unusable'),
         model_proxy_step_tokens=step_tokens, receipt_key_hex=SecretStr('c' * 64))
@@ -61,7 +63,7 @@ def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=
             if url.endswith('/probe/register'):
                 return SimpleNamespace(raise_for_status=lambda:None,json=lambda:package)
             assert url.endswith('/v1/responses')
-            expected_token = 'offline-script' if step_tokens else 'offline-unusable'
+            expected_token = 'offline-' + steps[0] if step_tokens else 'offline-unusable'
             assert kwargs['headers']['Authorization'] == 'Bearer ' + expected_token
             events.append('connectivity')
             return httpx.Response(200,json=dict(status='completed' if echo_complete else 'incomplete',
@@ -126,6 +128,26 @@ def test_completed_echo_upgrades_model_only_after_native_checks(probe,monkeypatc
     assert events[:4] == ['native_readiness','host_initialized','connectivity','host_start']
     assert drivers[0].runtime.settings.model_verified is True
     assert events.count('stop') == 2 and 'host_closed' in events and 'client_closed' in events
+
+
+def test_independent_creative_echo_uses_only_the_selected_grant(probe, monkeypatch):
+    from dataclasses import make_dataclass
+
+    origin, events, drivers, reached = worker_boundary(probe, monkeypatch, 'video.joint-plan-creative.v1',
+        step='narration')
+    settings = make_dataclass('OfflineSettings', [('model_verified', bool)])
+    original = probe.build_candidate_driver
+
+    def construct(*args):
+        driver = original(*args)
+        driver.runtime.settings = settings(False)
+        return driver
+
+    monkeypatch.setattr(probe, 'build_candidate_driver', construct)
+    with pytest.raises(reached):
+        probe.run_worker(origin)
+    assert events[:4] == ['native_readiness', 'host_initialized', 'connectivity', 'host_start']
+    assert drivers[0].runtime.settings.model_verified is True
 
 
 def test_incomplete_echo_cannot_start_or_mark_model_verified(probe,monkeypatch):

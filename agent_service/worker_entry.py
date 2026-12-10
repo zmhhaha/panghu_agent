@@ -189,8 +189,9 @@ class HostSecrets(WireModel):
         if self.model_proxy_step_tokens is not None:
             from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
             step_tokens = [token.get_secret_value() for token in self.model_proxy_step_tokens.values()]
-            if (self.model_proxy_token is None or set(self.model_proxy_step_tokens) != set(CREATIVE_STAGES)
-                    or len(set(step_tokens)) != len(CREATIVE_STAGES)
+            if (self.model_proxy_token is None or not set(self.model_proxy_step_tokens) <= set(CREATIVE_STAGES)
+                    or len(step_tokens) not in (1, len(CREATIVE_STAGES))
+                    or len(set(step_tokens)) != len(step_tokens)
                     or self.model_proxy_token.get_secret_value() in step_tokens
                     or any(not 32 <= len(value) <= 2048
                            or any(ord(char) < 33 or ord(char) > 126 for char in value)
@@ -530,6 +531,10 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
         if (request.execution_id != scope.attempt_id or request.deadline_at.timestamp() > secrets.model_proxy_expires_at
                 or now() >= secrets.model_proxy_expires_at or stop_controller.consumed):
             raise ServiceError('model_proxy_grant_invalid', 503)
+        if staged_creative:
+            from .profiles.video_joint_plan_staged_contract import creative_task_steps
+            if set(secrets.model_proxy_step_tokens) != set(creative_task_steps(request.payload)):
+                raise ServiceError('model_proxy_grant_invalid', 503)
         return {**profile.make_wire(request), '_runtime_uid': scope.agent_uid}
     driver = PiDriver(runtime, stop_controller, wire_builder=wire, enabled=True)
     if policy.name in {'research.generate.v1', 'research.retrieve.v1'}:

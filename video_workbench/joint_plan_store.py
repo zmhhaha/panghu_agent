@@ -45,6 +45,7 @@ MAX_TOTAL_JSON_BYTES = 128 * 1024 * 1024
 OUTPUT_RESERVE_BYTES = 1024 * 1024 + 16384
 SKILL_OUTPUT_RESERVE_BYTES = OUTPUT_RESERVE_BYTES + 2 * 1024 * 1024
 STAGED_CREATIVE_RESERVE_BYTES = 1024 * 1024 + 16384
+INDEPENDENT_CREATIVE_JOB_LIMIT = 4
 RENDERING_CAPABILITIES_CACHE_SECONDS = 15
 RENDERING_CAPABILITIES_CACHE_SIZE = 64
 PLANNING_WIKISKILL_GUIDANCE = (
@@ -96,7 +97,8 @@ def _read_skill_references(version, segment_id):
 
 class JointPlanStore:
     def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False,
-                 narrative_attribution=False, staged_enabled=False, staged_sound_references=None):
+                 narrative_attribution=False, staged_enabled=False, staged_sound_references=None,
+                 staged_independent_enabled=False):
         self.store = store
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
@@ -104,6 +106,8 @@ class JointPlanStore:
         self.narrative_attribution = narrative_attribution
         _require(type(staged_enabled) is bool)
         self.staged_enabled = staged_enabled
+        _require(type(staged_independent_enabled) is bool and (staged_enabled or not staged_independent_enabled))
+        self.staged_independent_enabled = staged_independent_enabled
         self.staged_sound_references = staged_sound_references
         self.rendering_capabilities = None
         self.resource_producer_catalog = None
@@ -215,13 +219,33 @@ class JointPlanStore:
         if 'editorial_review' in op:
             value['editorial_review'] = {key: op['editorial_review'].get(key) for key in ('status', 'error', 'job_id')}
         if 'staged' in op:
-            value['staged'] = JointPlanStore._public_staged(op['staged'])
+            value['staged'] = JointPlanStore._public_staged(op['staged'], operation=op)
         return value
 
     @staticmethod
-    def _public_staged(staged):
+    def _public_staged(staged, *, operation=None):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
             'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id') if key in staged}
+        independent = staged.get('independent')
+        if independent is not None:
+            value['mode'] = 'independent'
+            if operation is not None:
+                from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+                steps = []
+                for step in CREATIVE_STAGES:
+                    record = independent['steps'].get(step)
+                    if record:
+                        result = record['stage'].get('result')
+                        if result is None:
+                            result = staged['creative_result']['stages'][CREATIVE_STAGES.index(step)]['result']
+                        steps.append(dict(step=step, status=record['status'], job_id=record['job_id'],
+                            result=result, output_sha256=record['stage']['output_sha256']))
+                    elif step == independent['current_step'] and staged['phase'] == 'creative':
+                        status = ('failed' if operation['status'] in TERMINAL else 'running')
+                        steps.append(dict(step=step, status=status, job_id=operation['job_id']))
+                value['creative_steps'] = steps
+                if independent.get('awaiting_step') and operation['status'] in ACTIVE:
+                    value['awaiting_step'] = independent['awaiting_step']
         if 'creative_partial' in staged:
             partial = staged['creative_partial']
             result = partial['result']
@@ -602,6 +626,10 @@ class JointPlanStore:
                     op['staged']['binding']['locked_facts'] = deepcopy(locked_facts)
                 if duration_range:
                     op['staged']['binding']['duration_range_seconds'] = deepcopy(duration_range)
+                if self.staged_independent_enabled:
+                    op['staged']['independent'] = dict(
+                        current_step='script', dispatch_id=str(uuid4()), jobs=1, steps={}, reviews=[],
+                        manual=project.get('workflow_mode') != 'automatic')
                 op['output_reserve_bytes'] = op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) + STAGED_CREATIVE_RESERVE_BYTES
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
@@ -874,7 +902,16 @@ class JointPlanStore:
         creative_sha = staged['creative_input_sha256']
         _require(digest(creative_input) == creative_sha, 'joint_plan_staged_input_changed', 409)
         if staged['phase'] == 'creative':
-            return creative_input, creative_sha
+            independent = staged.get('independent')
+            if independent is None:
+                return creative_input, creative_sha
+            from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_input
+
+            prior = {step: record['stage']['result'] for step, record in independent['steps'].items()
+                     if record['status'] == 'confirmed' and step != independent['current_step']}
+            step_input = make_creative_step_input(creative_input, independent['current_step'], prior,
+                                                   feedback=independent.get('feedback'))
+            return step_input, digest(step_input)
         creative_result = staged['creative_result']
         _require(digest(creative_result) == staged['creative_result_sha256'], 'joint_plan_staged_result_changed', 409)
         technical_input = make_technical_input(creative_input, creative_result)
@@ -882,8 +919,133 @@ class JointPlanStore:
         _require(digest(technical_input) == technical_sha, 'joint_plan_staged_input_changed', 409)
         return technical_input, technical_sha
 
+    @staticmethod
+    def _reset_staged_job(op):
+        op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
+                  cancel_attempts=0, next_cancel_at=0.0)
+
+    @staticmethod
+    def _finish_staged_creation(op, creative_input, result):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_technical_input
+
+        _require(_size(result) <= STAGED_CREATIVE_RESERVE_BYTES - 8192, 'joint_plan_creative_result_too_large', 413)
+        technical_input = make_technical_input(creative_input, result)
+        op['staged'].update(phase='technical', creative_job_id=op['job_id'], creative_result=deepcopy(result),
+            creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
+        op['output_reserve_bytes'] -= STAGED_CREATIVE_RESERVE_BYTES
+        JointPlanStore._reset_staged_job(op)
+
+    def _advance_independent_step(self, op, creative_input):
+        from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES, make_creative_result
+
+        independent = op['staged']['independent']
+        step = independent['current_step']
+        index = CREATIVE_STAGES.index(step)
+        independent['steps'][step]['status'] = 'confirmed'
+        independent.pop('awaiting_step', None)
+        independent.pop('feedback', None)
+        if index + 1 == len(CREATIVE_STAGES):
+            outputs = {name: independent['steps'][name]['stage']['result'] for name in CREATIVE_STAGES}
+            result = make_creative_result(creative_input, outputs)
+            self._finish_staged_creation(op, creative_input, result)
+            # The final creative receipt holds the same results.
+            for record in independent['steps'].values():
+                record['stage'].pop('result')
+        else:
+            _require(independent['jobs'] < INDEPENDENT_CREATIVE_JOB_LIMIT, 'joint_plan_creative_job_budget_exhausted', 409)
+            independent.update(current_step=CREATIVE_STAGES[index + 1], dispatch_id=str(uuid4()),
+                               jobs=independent['jobs'] + 1)
+            self._reset_staged_job(op)
+
+    def _complete_independent_step(self, op, result):
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_step_result
+
+        independent = op['staged']['independent']
+        step_input, _ = self.staged_input(op)
+        checked = validate_creative_step_result(result, step_input)
+        step = independent['current_step']
+        if 'feedback' in independent:
+            self._validate_targeted_step_revision(step, checked['stage']['result'], independent['feedback'])
+        independent['steps'][step] = dict(status='validated', job_id=op['job_id'], stage=checked['stage'])
+        if independent['manual']:
+            independent['awaiting_step'] = step
+            op['status'] = 'running'
+        else:
+            self._advance_independent_step(op, step_input['creative_input'])
+
+    @staticmethod
+    def _validate_targeted_step_revision(step, result, feedback):
+        target = feedback.get('shot_id') or feedback.get('segment_id')
+        if target is None:
+            return
+        previous = feedback['previous_result']
+        rows_key = 'shots' if step == 'storyboard' else 'segments'
+        id_key = 'shot_id' if feedback.get('shot_id') else 'segment_id'
+        # Freeze rows outside the selected segment or shot and preserve ordered identities.
+        identity = 'shot_id' if step == 'storyboard' else 'segment_id'
+        before, after = previous[rows_key], result[rows_key]
+        _require([row[identity] for row in before] == [row[identity] for row in after]
+            and all(old.get(id_key) == new.get(id_key) and (old[id_key] == target or old == new)
+                    for old, new in zip(before, after, strict=True)), 'joint_plan_refinement_outside_target', 409)
+        other_fields = set(previous) | set(result)
+        _require(all(previous.get(key) == result.get(key) for key in other_fields - {rows_key, 'wikiskill_uses'}),
+                 'joint_plan_refinement_outside_target', 409)
+        segment = feedback.get('segment_id')
+        if segment is None:
+            segment = next(row['segment_id'] for row in before if row['shot_id'] == target)
+        _require([row for row in previous.get('wikiskill_uses', ()) if row['segment_id'] != segment]
+            == [row for row in result.get('wikiskill_uses', ()) if row['segment_id'] != segment],
+            'joint_plan_refinement_outside_target', 409)
+
+    def review_creative_step(self, owner, operation_id, step, request):
+        from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            project = self.store._project(db, owner, op['project_id'])
+            independent = op.get('staged', {}).get('independent')
+            _require(independent is not None, 'joint_plan_creative_step_not_available', 409)
+            fingerprint = digest(dict(step=step, request=request))
+            if fingerprint in independent['reviews']:
+                return self._public(op)
+            _require(op['status'] in ACTIVE and not op['cancel_requested'] and time.time() < op['deadline_at']
+                and independent.get('awaiting_step') == step, 'joint_plan_creative_step_not_available', 409)
+            _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+            record = independent['steps'][step]['stage']
+            _require(record['output_sha256'] == request['expected_output_sha256'],
+                     'joint_plan_creative_step_conflict', 409)
+            previous_size = _size(op) + op['output_reserve_bytes']
+            if request['action'] == 'confirm':
+                _require(set(request) == {'action', 'expected_output_sha256'},
+                         'joint_plan_creative_step_feedback_invalid')
+                document, _ = self.staged_input(op)
+                self._advance_independent_step(op, document['creative_input'])
+            else:
+                _require(request['action'] == 'revise' and request.get('notes'),
+                         'joint_plan_creative_step_feedback_invalid')
+                remaining = len(CREATIVE_STAGES) - CREATIVE_STAGES.index(step)
+                _require(independent['jobs'] + remaining <= INDEPENDENT_CREATIVE_JOB_LIMIT,
+                         'joint_plan_creative_job_budget_exhausted', 409)
+                feedback = {key: request[key] for key in ('notes', 'segment_id', 'shot_id') if key in request}
+                segment = feedback.get('segment_id')
+                shot = feedback.get('shot_id')
+                result = record['result']
+                rows = result['shots' if step == 'storyboard' else 'segments']
+                _require(any((segment is None or row['segment_id'] == segment)
+                             and (shot is None or row.get('shot_id') == shot) for row in rows),
+                         'joint_plan_creative_step_feedback_invalid')
+                feedback['previous_result'] = result
+                independent.pop('awaiting_step', None)
+                independent['steps'].pop(step)
+                independent.update(feedback=feedback, dispatch_id=str(uuid4()), jobs=independent['jobs'] + 1)
+                self._reset_staged_job(op)
+            independent['reviews'].append(fingerprint)
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) + op['output_reserve_bytes'] - previous_size)
+            self._write_op(db, op)
+            return self._public(op)
+
     def complete_creative(self, operation_id, job_id, result):
-        from agent_service.profiles.video_joint_plan_staged_contract import make_technical_input, validate_creative_result
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_result
 
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
@@ -896,15 +1058,18 @@ class JointPlanStore:
             elif time.time() >= op['deadline_at']:
                 op.update(status='timed_out', error='joint_plan_result_after_deadline')
             else:
-                document, _ = self.staged_input(op)
-                validate_creative_result(result, document)
-                _require(_size(result) <= STAGED_CREATIVE_RESERVE_BYTES - 8192, 'joint_plan_creative_result_too_large', 413)
-                technical_input = make_technical_input(document, result)
-                staged.update(phase='technical', creative_job_id=job_id, creative_result=deepcopy(result),
-                    creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
-                op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
-                    cancel_attempts=0, next_cancel_at=0.0, output_reserve_bytes=op['output_reserve_bytes'] - STAGED_CREATIVE_RESERVE_BYTES)
-                self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size - STAGED_CREATIVE_RESERVE_BYTES)
+                reserve = op['output_reserve_bytes']
+                independent = staged.get('independent')
+                if independent is not None:
+                    if independent.get('awaiting_step'):
+                        return self._public(op)
+                    self._complete_independent_step(op, result)
+                else:
+                    document, _ = self.staged_input(op)
+                    validate_creative_result(result, document)
+                    self._finish_staged_creation(op, document, result)
+                self._capacity(db, op['project_id'],
+                    extra_bytes=_size(op) - old_size + op['output_reserve_bytes'] - reserve)
             self._write_op(db, op)
             return self._public(op)
 
@@ -923,7 +1088,11 @@ class JointPlanStore:
             else:
                 old_size = _size(op)
                 document, _ = self.staged_input(op)
-                checked = validate_creative_partial_result(result, document)
+                creative_input = document.get('creative_input', document)
+                checked = validate_creative_partial_result(result, creative_input)
+                if document is not creative_input:
+                    _require(checked['blocked_step'] == document['step'] and checked['stages'] == document['prior'],
+                             'joint_plan_creative_result_binding_mismatch', 409)
                 _require(type(receipt) is dict and set(receipt) == {
                     'job_id', 'attempt_id', 'manifest_sha256', 'artifact_sha256'}
                     and receipt['job_id'] == job_id and _uuid(receipt['attempt_id'])
@@ -953,23 +1122,27 @@ class JointPlanStore:
             return [op for row in db.execute('SELECT document FROM joint_plan_operations')
                     if (op := json.loads(row['document']))['status'] in ACTIVE]
 
-    def update_operation(self, operation_id, *, expected_stage=None, **fields):
+    def update_operation(self, operation_id, *, expected_stage=None, expected_dispatch_id=None, **fields):
         _require(set(fields) <= {'status', 'error', 'job_id', 'input_ref'})
         if 'status' in fields:
             _require(type(fields['status']) is str and fields['status'] in ACTIVE | TERMINAL)
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
-            if op['status'] in TERMINAL or expected_stage is not None and op['staged']['phase'] != expected_stage:
+            if (op['status'] in TERMINAL or expected_stage is not None and op['staged']['phase'] != expected_stage
+                    or expected_dispatch_id is not None
+                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
                 return op
             op.update(fields)
             self._write_op(db, op)
             return op
 
-    def claim_submission(self, operation_id, *, expected_stage=None):
+    def claim_submission(self, operation_id, *, expected_stage=None, expected_dispatch_id=None):
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
             if (op['status'] not in ACTIVE or op['submit_attempted']
-                    or expected_stage is not None and op['staged']['phase'] != expected_stage):
+                    or expected_stage is not None and op['staged']['phase'] != expected_stage
+                    or expected_dispatch_id is not None
+                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
                 return None
             if op['cancel_requested'] or time.time() >= op['deadline_at']:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
@@ -980,14 +1153,16 @@ class JointPlanStore:
             self._write_op(db, op)
             return claimed
 
-    def claim_cancellation(self, operation_id, *, now, retry_delays, expected_stage=None):
+    def claim_cancellation(self, operation_id, *, now, retry_delays, expected_stage=None, expected_dispatch_id=None):
         _require(type(now) in (int, float) and 0 <= now <= 10 ** 12
                  and type(retry_delays) in (tuple, list) and 1 <= len(retry_delays) <= 4
                  and all(type(delay) in (int, float) and 1 <= delay <= 60 for delay in retry_delays))
         with self.store.transaction() as db:
             op = self._op(db, operation_id)
             if (op['status'] not in ACTIVE or not (op['cancel_requested'] or now >= op['deadline_at'])
-                    or expected_stage is not None and op['staged']['phase'] != expected_stage):
+                    or expected_stage is not None and op['staged']['phase'] != expected_stage
+                    or expected_dispatch_id is not None
+                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
                 return None
             attempts = op['cancel_attempts']
             if attempts >= len(retry_delays):

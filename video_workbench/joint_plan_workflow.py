@@ -17,13 +17,15 @@ CANCEL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
 
 class JointPlanWorkflow:
     def __init__(self, store, gateway=None, *, enabled=False, method_adapter=None, resource_planner=None,
-                 editorial_gateway=None, staged_creative_gateway=None, staged_technical_gateway=None):
+                 editorial_gateway=None, staged_creative_gateway=None, staged_technical_gateway=None,
+                 staged_independent_gateway=None):
         if type(enabled) is not bool:
             raise ValueError('An explicit boolean joint_plan feature gate is required')
         self.store, self.gateway, self.enabled = store, gateway, enabled
         self.method_adapter = method_adapter
         self.resource_planner = resource_planner
         self.staged_gateways = {'creative': staged_creative_gateway, 'technical': staged_technical_gateway}
+        self.staged_independent_gateway = staged_independent_gateway
         self.editorial_review = (JointPlanEditorialReview(store, editorial_gateway)
                                  if editorial_gateway is not None else None)
         self.lock = threading.Lock()
@@ -32,12 +34,15 @@ class JointPlanWorkflow:
 
     @property
     def configured(self):
-        return self.gateway is not None and (not self.store.staged_enabled or all(self.staged_gateways.values()))
+        return (self.gateway is not None and (not self.store.staged_enabled or all(self.staged_gateways.values()))
+                and (not self.store.staged_independent_enabled or self.staged_independent_gateway is not None))
 
     def require_gateway(self, *, legacy=False):
         if not self.enabled:
             raise ServiceError('joint_plan_disabled', 503)
         if self.store.staged_enabled and not legacy and not all(self.staged_gateways.values()):
+            raise ServiceError('staged_joint_plan_agent_not_configured', 503)
+        if self.store.staged_independent_enabled and not legacy and self.staged_independent_gateway is None:
             raise ServiceError('staged_joint_plan_agent_not_configured', 503)
         if self.gateway is None:
             raise ServiceError('agent_not_configured', 503)
@@ -74,7 +79,9 @@ class JointPlanWorkflow:
                 except ServiceError as exc:
                     current = self.store.operation(op['id'])
                     expected_stage = op.get('staged', {}).get('phase')
-                    if expected_stage != current.get('staged', {}).get('phase'):
+                    expected_dispatch = op.get('staged', {}).get('independent', {}).get('dispatch_id')
+                    if (expected_stage != current.get('staged', {}).get('phase')
+                            or expected_dispatch != current.get('staged', {}).get('independent', {}).get('dispatch_id')):
                         continue
                     resource = current.get('resource_planning')
                     editorial = current.get('editorial_review')
@@ -114,14 +121,26 @@ class JointPlanWorkflow:
             else:
                 self.editorial_review.advance(op, enabled=self.enabled)
             return
-        stage = op.get('staged', {}).get('phase')
-        gateway = self.staged_gateways[stage] if stage else self.gateway
+        staged = op.get('staged', {})
+        stage = staged.get('phase')
+        independent = staged.get('independent') if stage == 'creative' else None
+        dispatch_id = independent['dispatch_id'] if independent else None
+        gateway = (self.staged_independent_gateway if independent else
+                   self.staged_gateways[stage] if stage else self.gateway)
         if gateway is None:
             self.store.update_operation(op['id'], expected_stage=stage, error='joint_plan_agent_unavailable')
             return
 
         def update(**fields):
-            return self.store.update_operation(op['id'], expected_stage=stage, **fields)
+            return self.store.update_operation(
+                op['id'], expected_stage=stage, expected_dispatch_id=dispatch_id, **fields)
+
+        if independent and independent.get('awaiting_step'):
+            if op['cancel_requested'] or not self.enabled:
+                update(status='cancelled', error=None)
+            elif time.time() >= op['deadline_at']:
+                update(status='timed_out', error='joint_plan_creative_review_expired')
+            return
 
         if not self.enabled and not op['submit_attempted'] and not op['job_id']:
             update(status='cancelled', error='joint_plan_disabled')
@@ -142,8 +161,9 @@ class JointPlanWorkflow:
                         if 'creative_input_sha256' not in staged:
                             if not all(self.staged_gateways.values()):
                                 raise ServiceError('staged_joint_plan_agent_not_configured', 503)
+                            route_gateways = dict(self.staged_gateways, creative=gateway)
                             routes = {phase: planner.binding(op['deadline_at'])
-                                      for phase, planner in self.staged_gateways.items()}
+                                      for phase, planner in route_gateways.items()}
                             op = self.store.freeze_staged(op['id'], routes)
                             if op['cancel_requested'] or op['status'] not in ACTIVE or op['staged']['phase'] != stage:
                                 return
@@ -159,18 +179,19 @@ class JointPlanWorkflow:
                     frozen = op['staged']['binding']['agent_routes'][stage]
                     prepare_submission = getattr(gateway, 'prepare_submission', None)
                     if callable(prepare_submission):
-                        admit = prepare_submission(op['id'], document, op['deadline_at'], input_ref=op['input_ref'],
+                        admit = prepare_submission(dispatch_id or op['id'], document, op['deadline_at'],
+                                                   input_ref=op['input_ref'],
                                                    expected_binding=frozen)
                     elif gateway.binding(op['deadline_at']) != frozen:
                         raise ServiceError('joint_plan_staged_route_changed', 409)
                 else:
                     document = op['document']
-                op = self.store.claim_submission(op['id'], expected_stage=stage)
+                op = self.store.claim_submission(op['id'], expected_stage=stage, expected_dispatch_id=dispatch_id)
                 if op is None:
                     return
                 try:
                     job = (admit() if admit is not None else
-                           gateway.submit(op['id'], document, op['deadline_at'], input_ref=op['input_ref']))
+                           gateway.submit(dispatch_id or op['id'], document, op['deadline_at'], input_ref=op['input_ref']))
                 except ServiceError as exc:
                     if stage and exc.code in {'joint_plan_deadline_expired', 'skill_production_deadline_expired'}:
                         update(status='timed_out', error=None)
@@ -181,7 +202,7 @@ class JointPlanWorkflow:
                     raise
             else:
                 try:
-                    job = gateway.lookup(op['id'])
+                    job = gateway.lookup(dispatch_id or op['id'])
                 except ServiceError as exc:
                     if exc.status == 404:
                         if time.time() >= op['deadline_at']:
@@ -189,11 +210,13 @@ class JointPlanWorkflow:
                         return
                     raise
             op = update(job_id=job['job_id'], error=None)
-        if op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase'):
+        if (op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase')
+                or dispatch_id and dispatch_id != op['staged']['independent']['dispatch_id']):
             return
         job = gateway.poll(op['job_id'])
         op = self.store.operation(op['id'])
-        if op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase'):
+        if (op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase')
+                or dispatch_id and dispatch_id != op['staged']['independent']['dispatch_id']):
             return
         state = job['state']
         if state == 'completed':
@@ -224,7 +247,7 @@ class JointPlanWorkflow:
             update(status='cancelling')
         elif state in {'queued', 'starting', 'running'} and (op['cancel_requested'] or time.time() >= op['deadline_at']):
             claimed = self.store.claim_cancellation(op['id'], now=time.time(), retry_delays=CANCEL_RETRY_DELAYS,
-                                                    expected_stage=stage)
+                                                    expected_stage=stage, expected_dispatch_id=dispatch_id)
             if claimed is not None:
                 try:
                     gateway.cancel(op['job_id'])

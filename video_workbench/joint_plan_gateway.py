@@ -321,6 +321,40 @@ class StagedJointPlanCreativeGateway(_StagedJointPlanBinding, JointPlanAgentGate
         return checked, receipt
 
 
+class StagedJointPlanCreativeStepGateway(StagedJointPlanCreativeGateway):
+    business_prefix, key_prefix = 'video-joint-plan-creative-step:', 'joint-plan-creative-step-'
+    input_limit = 2 * 1024 * 1024
+    result_name = 'joint-plan-creative-step-result.json'
+    model_limits = JobModelLimits(max_requests=8, max_output_tokens=8192)
+
+    @staticmethod
+    def input_validator(document):
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_step_input
+
+        return validate_creative_step_input(document)
+
+    @staticmethod
+    def _task(document, input_sha256):
+        from agent_service.profiles.video_joint_plan_staged import creative_step_task
+
+        return creative_step_task(document, input_sha256)
+
+    @staticmethod
+    def result_validator(result, input_sha256, document):
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_step_result
+
+        _require(input_sha256 == digest(document), 'joint_plan_staged_input_changed', 409)
+        return validate_creative_step_result(result, document)
+
+    def collect_partial(self, job, input_sha256, document):
+        _require(input_sha256 == digest(document), 'joint_plan_staged_input_changed', 409)
+        result, receipt = self._collect_artifact(job, state='needs_input', name=CREATIVE_PARTIAL_NAME)
+        checked = validate_creative_partial_result(result, document['creative_input'])
+        _require(job.get('error_code') == checked['reason'] and checked['blocked_step'] == document['step']
+            and checked['stages'] == document['prior'])
+        return checked, receipt
+
+
 class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAgentGateway):
     profile = TECHNICAL_PROFILE
     input_name, input_role = TECHNICAL_INPUT_NAME, 'joint_plan_technical_input'

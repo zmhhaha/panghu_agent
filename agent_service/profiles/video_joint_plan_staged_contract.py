@@ -16,6 +16,8 @@ from .video_references import preserve_project_references
 
 CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
 CREATIVE_RESULT_SCHEMA = 'video-joint-plan-creative-result.v1'
+CREATIVE_STEP_INPUT_SCHEMA = 'video-joint-plan-creative-step-input.v1'
+CREATIVE_STEP_RESULT_SCHEMA = 'video-joint-plan-creative-step-result.v1'
 CREATIVE_PARTIAL_SCHEMA = 'video-joint-plan-creative-partial.v1'
 CREATIVE_PARTIAL_REASONS = (*MODEL_REQUEST_BUDGET_CODES, 'creative_step_timed_out')
 TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
@@ -33,8 +35,17 @@ _STAGE_WIKISKILL_LIBRARIES = {
 }
 _SOUND_WIKISKILL_LIBRARIES = {'sound_narration', 'sound_music', 'sound_effects'}
 MAX_CREATIVE_INPUT_BYTES = INPUT_MAX_BYTES + 64 * 1024
+CREATIVE_STEP_INPUT_MAX_BYTES = 2 * 1024 * 1024
 MAX_TECHNICAL_INPUT_BYTES = 2 * 1024 * 1024
 SCRIPT_FIELDS = ('summary', 'understanding_goal', 'visual_style', 'continuity')
+
+
+def creative_task_steps(task):
+    if 'step' not in task:
+        return CREATIVE_STAGES
+    step = task['step']
+    _require(type(step) is str and step in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
+    return (step,)
 
 
 def make_creative_input(planning_input, binding):
@@ -299,6 +310,70 @@ def validate_creative_result(result, creative_input):
     outputs = _creative_outputs_from_rows(result['stages'], CREATIVE_STAGES)
     checked = make_creative_result(creative_input, outputs)
     _require(checked == result, 'joint_plan_creative_result_binding_mismatch')
+    return checked
+
+
+def _validate_step_feedback(step, feedback, prior, creative_input):
+    fields = {'notes', 'previous_result'}
+    code = 'joint_plan_creative_step_feedback_invalid'
+    _require(type(feedback) is dict and fields <= set(feedback) <= fields | {'segment_id', 'shot_id'}, code)
+    validate_creative_stage(step, feedback['previous_result'], creative_input['planning_input'],
+        prior, binding=creative_input['binding'])
+    _strings(feedback['notes'], 1, 12, 600)
+    for field in ('segment_id', 'shot_id'):
+        if field in feedback:
+            value = feedback[field]
+            _require(type(value) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', value), code)
+    if 'segment_id' in feedback and step != 'script':
+        _require(feedback['segment_id'] in {row['segment_id'] for row in prior['script']['segments']}, code)
+    _require('shot_id' not in feedback or step == 'storyboard', code)
+
+
+def make_creative_step_input(creative_input, step, prior, feedback=None):
+    creative_input = validate_creative_input(creative_input)
+    creative_task_steps({'step': step})
+    steps = CREATIVE_STAGES[:CREATIVE_STAGES.index(step)]
+    document = dict(schema_version=CREATIVE_STEP_INPUT_SCHEMA, creative_input=creative_input, step=step,
+                    prior=_creative_stage_rows(creative_input, prior, steps))
+    if feedback is not None:
+        _validate_step_feedback(step, feedback, prior, creative_input)
+        document['feedback'] = deepcopy(feedback)
+    _require(len(canonical_bytes(document)) <= CREATIVE_STEP_INPUT_MAX_BYTES, 'joint_plan_input_too_large')
+    return document
+
+
+def validate_creative_step_input(document):
+    fields = {'schema_version', 'creative_input', 'step', 'prior'}
+    _require(type(document) is dict and fields <= set(document) <= fields | {'feedback'},
+             'joint_plan_creative_step_input_invalid')
+    step, = creative_task_steps({'step': document['step']})
+    steps = CREATIVE_STAGES[:CREATIVE_STAGES.index(step)]
+    prior = _creative_outputs_from_rows(document['prior'], steps)
+    if 'feedback' in document:
+        _require(document['feedback'] is not None, 'joint_plan_creative_step_feedback_invalid')
+    checked = make_creative_step_input(document['creative_input'], step, prior, document.get('feedback'))
+    _require(checked == document, 'joint_plan_creative_step_input_binding_mismatch')
+    return checked
+
+
+def make_creative_step_result(step_input, output):
+    document = validate_creative_step_input(step_input)
+    source, step = document['creative_input'], document['step']
+    prior = {row['step']: row['result'] for row in document['prior']}
+    result = validate_creative_stage(step, output, source['planning_input'], prior, binding=source['binding'])
+    row = dict(step=step, input_sha256=creative_stage_input_sha256(source, step, prior),
+               output_sha256=digest(result), result=result)
+    record = dict(schema_version=CREATIVE_STEP_RESULT_SCHEMA, input_sha256=digest(document),
+                  step=step, stage=row)
+    _require(len(canonical_bytes(record)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    return record
+
+
+def validate_creative_step_result(result, step_input):
+    _fields(result, {'schema_version', 'input_sha256', 'step', 'stage'})
+    _fields(result['stage'], {'step', 'input_sha256', 'output_sha256', 'result'})
+    checked = make_creative_step_result(step_input, result['stage']['result'])
+    _require(checked == result, 'joint_plan_creative_step_result_binding_mismatch')
     return checked
 
 

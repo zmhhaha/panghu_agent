@@ -135,6 +135,35 @@ def test_creative_stage_counts_are_independent_and_replay_does_not_consume_budge
     assert evidence['creative_step_requests'] == dict(script=8, narration=1, storyboard=0)
 
 
+def test_independent_creative_grant_matches_immutable_job_step(execution):
+    from agent_service.kubernetes_provider import KubernetesWorkerAdapter
+    from agent_service.worker_entry import HostSecrets
+
+    run = execution(profile='video.joint-plan-creative.v1', task_document={'step': 'narration'},
+                    complete_usage=True)
+    issuer = run.proxy.issuer
+    with pytest.raises(ValueError, match='matching step'):
+        issuer.issue(run.envelope, run.model_policy, step='script')
+
+    # Simulate a token issued by an older authority that knew the attempt
+    # identity but did not constrain the requested stage.
+    old_scope = SimpleNamespace(**run.envelope.model_dump(exclude={'task', 'execution_binding'}),
+        task={}, execution_binding=run.envelope.execution_binding, request_sha256=run.envelope.request_sha256)
+    wrong = issuer.issue(old_scope, run.model_policy, step='script')
+    error('model_grant_scope_mismatch', lambda: run.proxy.respond(wrong, run.body), 401)
+    error('model_grant_scope_mismatch', lambda: run.proxy.respond(run.token, run.body), 401)
+    assert not run.calls
+
+    adapter = object.__new__(KubernetesWorkerAdapter)
+    adapter._token_key, adapter._receipt_key = b't' * 32, b'r' * 32
+    adapter.model_grant_issuer, adapter.model_policy = issuer, run.model_policy
+    secrets = HostSecrets.model_validate(adapter._credentials(run.envelope))
+    assert set(secrets.model_proxy_step_tokens) == {'narration'}
+    token = secrets.model_proxy_step_tokens['narration'].get_secret_value()
+    run.proxy.respond(token, run.body)
+    assert len(run.calls) == 1
+
+
 def test_legacy_job_cannot_receive_a_creative_stage_grant(execution):
     run = execution()
     with pytest.raises(ValueError, match='staged creative attempt'):
