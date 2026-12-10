@@ -18,6 +18,8 @@ _SPACE_LEVEL = {'planar': 0, 'layered': 1, 'geometric': 2}
 _SHOT_FIELDS = {'segment_id', 'shot_id', 'start_seconds', 'end_seconds', 'narration_start',
     'narration_end', 'cue', 'visual_description', 'visual_steps', 'visual_relation',
     'spatial_review', 'expression', 'delivery_note', 'technique_priority', 'technique_reason'}
+_CONTINUITY_FIELDS = ('entry_state', 'exit_state', 'change_reason')
+_VISUAL_STATE_FIELDS = ('objects', 'lighting', 'palette', 'typography')
 _SELECTION_FIELDS = {'shot_id', 'rendering_choices', 'layers', 'resource_needs', 'implementation'}
 _GROUP_FIELDS = {'shot_ids', 'narration_start', 'narration_end', 'recording_mode', 'rendering_choices', 'options'}
 
@@ -28,15 +30,34 @@ def _narration_range(narration, start, end):
     return narration[start:end]
 
 
-def validate_storyboard_shots(shots, script, narration):
+def visual_setting_sha256(planning_input, script):
+    return digest(dict(project_style=planning_input['project']['style'],
+                       visual_style=script['visual_style'], continuity=script['continuity']))
+
+
+def _validate_visual_transition(shot, previous_exit):
+    for key in ('entry_state', 'exit_state'):
+        state = shot[key]
+        _fields(state, _VISUAL_STATE_FIELDS)
+        for description in state.values():
+            _text(description, 160, prose=True)
+    reason = shot['change_reason']
+    _text(reason, 240, empty=True, prose=True)
+    changed = previous_exit is not None and previous_exit != shot['entry_state']
+    _require(bool(reason.strip()) if changed else reason == '', 'joint_plan_storyboard_visual_transition_invalid')
+
+
+def validate_storyboard_shots(shots, script, narration, *, visual_continuity=False):
     _require(type(shots) is list and 1 <= len(shots) <= MAX_STORYBOARD_SHOTS,
              'joint_plan_storyboard_shot_count_invalid')
+    shot_fields = _SHOT_FIELDS.union(_CONTINUITY_FIELDS) if visual_continuity else _SHOT_FIELDS
     for shot in shots:
-        _fields(shot, _SHOT_FIELDS)
+        _fields(shot, shot_fields)
     groups = [(key, list(group)) for key, group in groupby(shots, key=lambda shot: shot['segment_id'])]
     _require([segment_id for segment_id, _ in groups] == [row['segment_id'] for row in script['segments']],
              'joint_plan_storyboard_segment_order')
     shot_ids, cue_ids = set(), set()
+    previous_exit = None
     for (_, rows), segment, recording in zip(groups, script['segments'], narration['segments']):
         text = recording['narration']
         duration = recording['duration_seconds']
@@ -78,6 +99,9 @@ def validate_storyboard_shots(shots, script, narration):
             _text(shot['technique_reason'], 400, empty=priority == 'ordinary', prose=True)
             if shot['spatial_review'] is not None:
                 validate_spatial_review(shot['spatial_review'])
+            if visual_continuity:
+                _validate_visual_transition(shot, previous_exit)
+                previous_exit = shot['exit_state']
         _require(previous_time == duration, 'joint_plan_storyboard_shot_time_invalid')
 
 
@@ -165,8 +189,12 @@ def _project_scene(scene_id, segment, recording, shots, selections, start, end, 
     expressions = []
     for shot, selection in zip(shots, selections):
         layers = [f"{layer['engine']} — {layer['purpose']}" for layer in selection['layers']]
-        expressions.append('\n'.join([shot['expression'], selection['implementation'],
-                                      *layers, *selection['resource_needs']]))
+        expression_parts = [shot['expression']]
+        transition = shot.get('change_reason')
+        if transition:
+            expression_parts.append(f"{shot['shot_id']} · {transition}")
+        expression_parts.extend([selection['implementation'], *layers, *selection['resource_needs']])
+        expressions.append('\n'.join(expression_parts))
     expression = '\n'.join(expressions)
     delivery = '\n'.join(shot['delivery_note'] for shot in shots if shot['delivery_note'])
     for text, maximum in ((description, 8000), (relation, 800), (expression, 2000), (delivery, 400)):
@@ -194,7 +222,12 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
                             allowed_engines, read_package_sha256s):
     """Project exactly the frozen creative shots and retain their validated mapping."""
     shots = storyboard['shots']
-    validate_storyboard_shots(shots, script, narration)
+    setting_sha256 = storyboard.get('visual_setting_sha256')
+    visual_continuity = 'visual_setting_sha256' in storyboard
+    if visual_continuity:
+        _require(type(setting_sha256) is str and re.fullmatch('[0-9a-f]{64}', setting_sha256),
+                 'joint_plan_storyboard_visual_setting_mismatch')
+    validate_storyboard_shots(shots, script, narration, visual_continuity=visual_continuity)
     selections = _shot_selections(shot_selections, shots, set(allowed_engines))
     _require(type(scene_groups) is list and 1 <= len(scene_groups) <= MAX_PRODUCTION_SCENES,
              'joint_plan_production_scene_count_invalid')
@@ -252,4 +285,9 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
     adaptation = dict(schema_version=ADAPTATION_SCHEMA, status='pending_adaptation' if pending else 'ready',
         reason='shared_recording_mapping_required' if pending else None, scenes=mapping,
         shot_selections=shot_selections)
+    if visual_continuity:
+        adaptation['visual_setting_sha256'] = setting_sha256
+        states = {shot['shot_id']: {key: shot[key] for key in _CONTINUITY_FIELDS} for shot in shots}
+        for scene in mapping:
+            scene['shot_continuity'] = [dict(shot_id=shot_id, **states[shot_id]) for shot_id in scene['shot_ids']]
     return deepcopy(scenes), deepcopy(adaptation)

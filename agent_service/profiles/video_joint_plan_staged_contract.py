@@ -11,7 +11,7 @@ from .video_explanation_contract import _fields, _number, _pronunciation, _requi
 from .video_joint_plan_mixed_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, validate_joint_plan_input, validate_joint_plan_result,
 )
-from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots
+from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256
 from .video_references import preserve_project_references
 
 CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
@@ -23,7 +23,9 @@ TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-technical-result.v1'
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
 CREATIVE_EVIDENCE_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-2'
 MULTI_SHOT_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-3'
-EVIDENCE_INSTRUCTION_REVISIONS = (CREATIVE_EVIDENCE_INSTRUCTION_REVISION, MULTI_SHOT_INSTRUCTION_REVISION)
+VISUAL_CONTINUITY_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-4'
+MULTI_SHOT_INSTRUCTION_REVISIONS = (MULTI_SHOT_INSTRUCTION_REVISION, VISUAL_CONTINUITY_INSTRUCTION_REVISION)
+EVIDENCE_INSTRUCTION_REVISIONS = (CREATIVE_EVIDENCE_INSTRUCTION_REVISION, *MULTI_SHOT_INSTRUCTION_REVISIONS)
 _STAGE_WIKISKILL_LIBRARIES = {
     'script': {'script', 'whole_script'},
     'narration': {'sound_narration'},
@@ -239,9 +241,15 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
         _validate_script(value, planning_input)
     elif stage == 'narration':
         _validate_narration(value, prior['script'])
-    elif (binding or {}).get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
-        _stage_fields(value, {'shots'})
-        validate_storyboard_shots(value['shots'], prior['script'], prior['narration'])
+    elif (binding or {}).get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS:
+        has_continuity = binding['instruction_revision'] == VISUAL_CONTINUITY_INSTRUCTION_REVISION
+        if has_continuity:
+            _stage_fields(value, {'shots', 'visual_setting_sha256'})
+            _require(value['visual_setting_sha256'] == visual_setting_sha256(planning_input, prior['script']),
+                     'joint_plan_storyboard_visual_setting_mismatch')
+        else:
+            _stage_fields(value, {'shots'})
+        validate_storyboard_shots(value['shots'], prior['script'], prior['narration'], visual_continuity=has_continuity)
     else:
         _validate_storyboard(value, prior['script'], prior['narration'])
     if 'wikiskill_uses' in value:
@@ -416,7 +424,7 @@ def validate_technical_result(result, technical_input, **evidence_options):
     creative_input = document['creative_input']
     planning = creative_input['planning_input']
     revision = creative_input['binding'].get('instruction_revision')
-    if revision == MULTI_SHOT_INSTRUCTION_REVISION:
+    if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
         return _validate_multishot_result(result, document, **evidence_options)
     if revision == CREATIVE_EVIDENCE_INSTRUCTION_REVISION:
         _require(type(result) is dict and result.get('narrative_wikiskill_uses', []) == [],

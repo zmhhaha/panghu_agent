@@ -142,6 +142,10 @@ def _segment_content_sha256(segment_id, scenes):
                    for scene, content in zip(scenes, contents, strict=True)])
 
 
+def validate_staged_fact_locks(planning_input, locked_facts):
+    _locked_facts_by_quote(locked_facts, _frozen_sources(planning_input))
+
+
 def build_staged_fact_review(planning_input, creative_result, result, *, previous=None, locked_facts=None,
                              scene_adaptation=None):
     """Derive fact review items from the already validated creative and final draft."""

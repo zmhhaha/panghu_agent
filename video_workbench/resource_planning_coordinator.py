@@ -51,15 +51,17 @@ class ResourcePlanningCoordinator:
         require(gateway is not None and callable(producer_catalog), 'resource_planning_configuration_invalid')
         self.store, self.gateway, self.producer_catalog = joint_store, gateway, producer_catalog
 
-    def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None):
+    def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None,
+                staged_technical_gateway=None):
         """Read authentic prior custody before appending one resource-only child."""
         recovery = self.store.resource_recovery_source(owner, project_id, operation_id, request, idem)
         if 'replay' in recovery:
             return recovery['replay']
         source = recovery['source']
         if request.get('recovery_mode') == 'blocked_rendering_admission':
-            require(planner_gateway is not None, 'joint_plan_planner_unavailable', 503)
-            job = planner_gateway.poll(source['job_id'])
+            gateway = staged_technical_gateway if source.get('staged') is not None else planner_gateway
+            require(gateway is not None, 'joint_plan_planner_unavailable', 503)
+            job = gateway.poll(source['job_id'])
         else:
             job = self.gateway.poll(source['resource_planning']['job_id'])
         return self.store.recover_resources(owner, project_id, operation_id, request, idem, job,

@@ -1,5 +1,6 @@
 """Coverage, independent narration and compositing in staged v2 adaptation."""
 from copy import deepcopy
+from shutil import copytree
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ import pytest
 
 from agent_service.animation_skills_contract import bundle_files, freeze_skill_catalog
 from agent_service.contracts import InlineFile, ServiceError, canonical_bytes, digest
+from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.engines import StopEvidence
 from agent_service.profiles import video_joint_plan_staged as profile
 from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
@@ -14,8 +16,10 @@ from agent_service.profiles.video_joint_plan_staged_contract import (
     TECHNICAL_RESULT_SCHEMA, make_creative_input, make_creative_result, make_technical_input,
     validate_technical_result,
 )
-from agent_service.profiles.video_joint_plan_staged_scenes import adapt_production_scenes
-from agent_service.skill_tool_evidence import SkillToolObserver
+from agent_service.profiles.video_joint_plan_staged_scenes import (
+    adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256,
+)
+from agent_service.staging import ExecutionContext, stage_inputs
 
 from test_joint_plan_profile import document
 
@@ -119,7 +123,8 @@ def test_shared_recording_keeps_checked_draft_with_no_production_permission(stag
 
 
 @pytest.mark.parametrize('mode', ['merged', 'independent', 'shared'])
-def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, staged_shots, mode):
+@pytest.mark.parametrize('revision', profile.MULTI_SHOT_INSTRUCTION_REVISIONS)
+def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch, staged_shots, mode, revision):
     script, narration, storyboard, selections, groups = staged_shots
     recording = narration['segments'][0]
     if mode == 'merged':
@@ -133,32 +138,76 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, staged_shots
     catalog = freeze_skill_catalog([], recipient_owner='owner', consumer_id='plan',
         task_sha256=digest(planning_method_task(planning)), allowed_engines=planning['allowed_engines'])
     planning['skill_catalog'] = catalog
-    creative = make_creative_input(planning, dict(instruction_revision=profile.STAGED_INSTRUCTION_REVISION,
-        prompt_sha256s=profile.PROMPT_SHA256S))
-    result = make_creative_result(creative, dict(script=script, narration=narration, storyboard=storyboard))
+    creative = make_creative_input(planning, dict(instruction_revision=revision,
+        prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[revision]))
+    uses_visual_continuity = revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION
+    if uses_visual_continuity:
+        storyboard['visual_setting_sha256'] = visual_setting_sha256(planning, script)
+        first = dict(objects='蓝色任务卡在队尾', lighting='漫射灯', palette='蓝白', typography='无衬线黑字')
+        second = dict(first, objects='同一张卡位于队头')
+        storyboard['shots'][0].update(entry_state=first, exit_state=first, change_reason='')
+        storyboard['shots'][1].update(entry_state=second, exit_state=second, change_reason='切到队头展示被取走的卡片。')
+    outputs = dict(script=script, narration=narration, storyboard=storyboard)
+    result = make_creative_result(creative, outputs)
+    if uses_visual_continuity:
+        changed = deepcopy(outputs)
+        changed['script']['visual_style'] = '手绘风格'
+        with pytest.raises(ServiceError, match='joint_plan_storyboard_visual_setting_mismatch'):
+            make_creative_result(creative, changed)
     technical = make_technical_input(creative, result)
     main = InlineFile.from_bytes(profile.TECHNICAL_INPUT_NAME, canonical_bytes(technical))
     files = [main, *bundle_files(catalog, {})]
-    for file in files:
-        target = tmp_path / 'frozen' / 'inputs' / file.name
-        target.parent.mkdir(exist_ok=True, parents=True)
-        target.write_bytes(file.content())
     task = profile.technical_task(technical, main.sha256)
     attempt_id = str(uuid4())
     envelope = SimpleNamespace(attempt_id=attempt_id, profile=profile.TECHNICAL_PROFILE,
         profile_revision='1', task=task, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
     raw = dict(schema_version=TECHNICAL_RESULT_SCHEMA, input_sha256=main.sha256, shot_selections=selections,
         scene_groups=groups, skill_decisions=[], warnings=[])
-    output_dir = tmp_path / 'technical' / 'run'
-    output_dir.mkdir(parents=True)
-    (output_dir / 'output.json').write_bytes(canonical_bytes(raw))
-    observer = SkillToolObserver(catalog, {}, input_sha256=main.sha256)
-    evidence = observer.finish(attempt_id)
     proof = StopEvidence(attempt_id, True, ('fixture-writer',))
-    worker = profile.VideoJointPlanTechnicalProfile()
+    control = tmp_path / 'agent-control'
+    source_parent = control / 'input-sources'
+    workspace = tmp_path / attempt_id
+    original = stage_inputs(source_parent, attempt_id, files, max_bytes=profile.TECHNICAL_INPUT_MAX_BYTES,
+                            max_files=len(files), require_root=False, subtree='inputs')
+
+    class FixtureMount:
+        def __init__(self, target, context):
+            self.target, self.context = target, context
+
+        def prepare(self):
+            assert self.target.parent == tmp_path and self.context.inputs.root.parent == source_parent
+            copytree(self.context.inputs.root / 'inputs', self.target / 'inputs')
+
+        def close(self):
+            assert self.context.inputs.root.exists()
+
+    monkeypatch.setattr(profile, 'ReadOnlyInputs', FixtureMount)
+    monkeypatch.setattr(profile, 'stage_inputs', lambda *args, **kwargs: stage_inputs(*args, require_root=False, **kwargs))
+    monkeypatch.setattr('agent_service.domain_runtime.ReadOnlyInputs', FixtureMount)
+    domain = DomainExecutionProfile(SimpleNamespace(name=profile.TECHNICAL_PROFILE, revision='1',
+        runtime_revision='fixture', max_timeout_seconds=60, execution_binding=None), profile.BUNDLE_REVISION)
+    domain.control_root = control
+    wire = dict(schema_version='1', task_id=attempt_id, runtime_revision='fixture',
+        skill_bundle_revision=profile.BUNDLE_REVISION, timeout_seconds=60,
+        execution_deadline_at='2030-01-02T00:00:00Z', task=task)
+
+    def execute(native_wire, directory):
+        assert directory == workspace.with_name(f'{attempt_id}-technical')
+        directory.mkdir()
+        domain.prepare_workspace(native_wire, directory)
+        assert (workspace / 'inputs' / main.name).read_bytes() == main.content()
+        (directory / 'output.json').write_bytes(canonical_bytes(raw))
+
+    with domain.execution_context(ExecutionContext(inputs=original)):
+        domain.execute_native_stages(execute, wire, workspace)
+        assert not workspace.with_name(f'{attempt_id}-technical').exists()
+        assert (workspace / 'technical' / 'run' / 'output.json').is_file()
+        assert list(source_parent.iterdir()) == [original.root]
+        evidence = domain.collect_tool_evidence(attempt_id)
+        output, output_evidence = domain.impl.collect_output_with_host_evidence(workspace, envelope, proof, evidence)
+    worker = domain.impl
     prompt = worker.build_prompt(task)
     assert 'scene_groups' in prompt and 'Legacy result contract' not in prompt
-    output, output_evidence = worker.collect_output_with_host_evidence(tmp_path, envelope, proof, evidence)
     assert output.name == profile.TECHNICAL_RESULT_NAME and output_evidence.name == profile.TECHNICAL_EVIDENCE_NAME
     artifact = profile.decode_video_json(output.content())
     assert artifact == dict(raw, skill_tool_evidence_sha256=evidence['sha256'])
@@ -169,10 +218,41 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, staged_shots
     assert checked['result']['input_sha256'] == digest(planning)
     assert len(checked['result']['scenes']) == (1 if mode == 'merged' else 2)
     assert checked['scene_adaptation']['status'] == ('pending_adaptation' if mode == 'shared' else 'ready')
+    if uses_visual_continuity:
+        assert checked['scene_adaptation']['visual_setting_sha256'] == storyboard['visual_setting_sha256']
+        final_scene = checked['scene_adaptation']['scenes'][-1]
+        assert final_scene['shot_continuity'][-1] == dict(shot_id='take', entry_state=second, exit_state=second,
+            change_reason='切到队头展示被取走的卡片。')
+        assert '切到队头展示被取走的卡片。' in checked['result']['scenes'][-1]['expression']
     artifact['input_sha256'] = 'f' * 64
     with pytest.raises(ServiceError, match='joint_plan_input_binding_mismatch'):
         validate_technical_result(artifact, technical, read_package_sha256s=set(),
             tool_evidence_sha256=evidence['sha256'])
+
+
+def test_visual_transition_is_checked_across_script_segments(staged_shots):
+    script, narration, storyboard, _, _ = staged_shots
+    script['segments'].append(dict(script['segments'][0], segment_id='next'))
+    recordings = []
+    for shot, segment in zip(storyboard['shots'], script['segments']):
+        excerpt = shot['cue']['excerpt']
+        shot.update(segment_id=segment['segment_id'], start_seconds=0, end_seconds=4,
+            narration_start=0, narration_end=len(excerpt))
+        shot['cue'].update(start=0, end=len(excerpt), at_seconds=1)
+        recordings.append(dict(segment_id=segment['segment_id'], narration=excerpt, duration_seconds=4))
+    narration['segments'] = recordings
+    first, second = storyboard['shots']
+    state = dict(objects='任务卡', lighting='正面光', palette='深蓝底', typography='白色细体')
+    altered = dict(state, lighting='侧光')
+    first.update(entry_state=state, exit_state=state, change_reason='')
+    second.update(entry_state=altered, exit_state=altered, change_reason='')
+    with pytest.raises(ServiceError, match='joint_plan_storyboard_visual_transition_invalid'):
+        validate_storyboard_shots(storyboard['shots'], script, narration, visual_continuity=True)
+    second['change_reason'] = '切到队列侧面，让观众看见卡片的排列。'
+    validate_storyboard_shots(storyboard['shots'], script, narration, visual_continuity=True)
+    second['entry_state'] = state
+    with pytest.raises(ServiceError, match='joint_plan_storyboard_visual_transition_invalid'):
+        validate_storyboard_shots(storyboard['shots'], script, narration, visual_continuity=True)
 
 
 @pytest.mark.parametrize('change, code', [

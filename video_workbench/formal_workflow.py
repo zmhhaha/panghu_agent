@@ -113,6 +113,21 @@ class FormalWorkflow:
                 return
             plan = db.execute('SELECT document FROM joint_plan_operations '
                               'WHERE owner=? AND project_id=? AND idem=?', (owner, project_id, plan_key)).fetchone()
+            automation = project.get('workflow_automation') or {}
+            if automation.get('state') == 'waiting' and automation.get('version_id'):
+                # Follow a user-submitted revision or explicit resource recovery of
+                # the paused candidate, keeping the same automatic production intent.
+                paused_id = automation['version_id']
+                revision = db.execute(
+                    "SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? AND "
+                    "(json_extract(document,'$.refinement.version_id')=? OR "
+                    "json_extract(document,'$.resource_recovery.source_version_id')=?) ORDER BY rowid DESC LIMIT 1",
+                    (owner, project_id, paused_id, paused_id)).fetchone()
+                paused = db.execute(
+                    "SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? AND "
+                    "json_extract(document,'$.version_id')=? ORDER BY rowid DESC LIMIT 1",
+                    (owner, project_id, paused_id)).fetchone()
+                plan = revision or paused or plan
             run = db.execute('SELECT document FROM production_runs '
                              'WHERE owner=? AND project_id=? AND idem=?', (owner, project_id, run_key)).fetchone()
         if run:
@@ -148,6 +163,12 @@ class FormalWorkflow:
             if not self.plans._fact_review_passed(version):
                 self._status(owner, project_id, state='waiting', phase='plan', version_id=version_id,
                              error='joint_plan_fact_confirmation_pending')
+                return
+            admission = version.get('rendering_admission')
+            resources = version.get('resource_planning') or {}
+            if (admission and not admission['compatible']) or resources.get('status') == 'blocked':
+                self._status(owner, project_id, state='waiting', phase='plan', version_id=version_id,
+                             error='joint_plan_rendering_admission_pending')
                 return
             self.plans.adopt(owner, project_id, dict(expected_revision=project['revision'],
                 version_id=version_id, expected_head_version_id=None))

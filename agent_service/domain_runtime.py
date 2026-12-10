@@ -49,6 +49,7 @@ class DomainExecutionProfile(ExecutionProfile):
         self._tool_observer = None
         self._stage_prompt = None
         self._collection_mounts = None
+        self._staged_model_inputs = None
         if callable(getattr(self.impl, 'execute_native_stages', None)):
             self.execute_native_stages = partial(self.impl.execute_native_stages, self)
 
@@ -62,11 +63,18 @@ class DomainExecutionProfile(ExecutionProfile):
         finally:
             self.release_inputs()
 
-    def release_inputs(self):
-        """Shared by contextual Pi/Hermes release, after proven writer stop."""
+    def release_native_inputs(self):
+        """Release the current workspace mount after its writers have stopped."""
         if self._mounts is not None:
             self._mounts.close()
             self._mounts = None
+        if self._staged_model_inputs is not None:
+            self._staged_model_inputs.cleanup()
+            self._staged_model_inputs = None
+
+    def release_inputs(self):
+        """Shared by contextual Pi/Hermes release, after proven writer stop."""
+        self.release_native_inputs()
         if self._collection_mounts is not None:
             self._collection_mounts.close()
             self._collection_mounts = None

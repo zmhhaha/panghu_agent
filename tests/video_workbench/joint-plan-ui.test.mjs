@@ -79,6 +79,44 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
+test('fact confirmation shows source locations and all production scenes mapped to the script segment', async () => {
+  const h = harness(), candidate = h.state.data.versions[0];
+  const [first, second] = candidate.result.scenes;
+  candidate.result.scenes.push({ ...second, segment_id: 'unrelated', title: '其他段落' });
+  h.state.context.project.scenes = [{ id: 'source-queue', title: '原始队列镜头' }];
+  candidate.adoptable = false;
+  candidate.staged_adaptation = { draft_sha256: 'b'.repeat(64), mapping: { status: 'ready', scenes: [
+    { scene_segment_id: first.segment_id, segment_id: 'queue' },
+    { scene_segment_id: second.segment_id, segment_id: 'queue' },
+    { scene_segment_id: 'unrelated', segment_id: 'other' },
+  ] } };
+  candidate.fact_review = { status: 'pending', review_sha256: 'c'.repeat(64), facts: [
+    { id: 'fact-1', segment_id: 'queue', quote: '原始总文稿', sources: [
+      { kind: 'project_script', start: 0, end: 5 },
+      { kind: 'source_scene_narration', scene_id: 'source-queue', start: 3, end: 8 },
+    ] },
+  ] };
+  await h.load();
+  const panel = h.$('joint-plan-review').children.find(element => element.children[0]?.textContent === '待人工确认的事实');
+  const form = panel.children[1];
+  const [label, details] = form.children[0].children;
+  assert.equal(label.children[1].textContent, '原始总文稿');
+  assert.equal(details.tagName, 'details');
+  assert.equal(Boolean(details.open), false);
+  assert.match(details.textContent, /项目原稿 · 字符 1–5/);
+  assert.match(details.textContent, /原场景旁白 · 原始队列镜头 · 字符 4–8/);
+  assert.match(details.textContent, /任务进入\n旁白\n<script>不要执行<\/script>/);
+  assert.match(details.textContent, /执行器接走\n旁白\n再由空闲执行器取走任务/);
+  assert.match(details.textContent, /画面\n执行器从队头接走同一个任务/);
+  assert.match(details.textContent, /表达方式\n运动揭示对象关系/);
+  assert.doesNotMatch(details.textContent, /其他段落/);
+  label.children[0].checked = true;
+  await form.emit('submit');
+  assert.deepEqual(posts(h).map(call => [call.path, call.options.body.fact_ids]), [
+    ['/api/v1/projects/p1/joint-plan/v1/confirm-facts', ['fact-1']],
+  ]);
+});
+
 test('WikiSkill usage shows located planner uses before references and keeps manual registration collapsed', async () => {
   const h = harness(), candidate = h.state.data.versions[0];
   candidate.offered_narrative_wikiskills = [

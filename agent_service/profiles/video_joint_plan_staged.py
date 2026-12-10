@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+from uuid import uuid4
 
 from .base import ProfileLimits
 from .video import _read, decode_video_json
@@ -18,10 +19,12 @@ from .video_joint_plan_mixed import (
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, EVIDENCE_INSTRUCTION_REVISIONS,
-    MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES, MULTI_SHOT_INSTRUCTION_REVISION, TECHNICAL_RESULT_SCHEMA,
+    MAX_CREATIVE_INPUT_BYTES, MAX_TECHNICAL_INPUT_BYTES, MULTI_SHOT_INSTRUCTION_REVISION,
+    MULTI_SHOT_INSTRUCTION_REVISIONS, TECHNICAL_RESULT_SCHEMA, VISUAL_CONTINUITY_INSTRUCTION_REVISION,
     creative_stage_input_sha256, creative_step_input, make_creative_partial_result, make_creative_result,
     validate_creative_input, validate_creative_stage, validate_technical_input, validate_technical_result,
 )
+from .video_joint_plan_staged_scenes import visual_setting_sha256
 from .video_animation_skill_production_contract import MAX_TOOL_EVIDENCE_BYTES
 from ..animation_skills_contract import MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, bundle_files
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
@@ -38,7 +41,7 @@ CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
 TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
 PROFILE_REVISION = '1'
 _LEGACY_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-1'
-STAGED_INSTRUCTION_REVISION = MULTI_SHOT_INSTRUCTION_REVISION
+STAGED_INSTRUCTION_REVISION = VISUAL_CONTINUITY_INSTRUCTION_REVISION
 CREATIVE_INPUT_NAME = 'joint-plan-creative-input.json'
 CREATIVE_RESULT_NAME = 'joint-plan-creative-result.json'
 CREATIVE_PARTIAL_NAME = 'joint-plan-creative-partial.json'
@@ -167,6 +170,22 @@ _STORYBOARD_SHOT_PROMPT = (
     'lighting or visual_readability. Preserve supplied source URLs, versions and date markers in visuals.'
 )
 
+_VISUAL_CONTINUITY_GUIDANCE = (
+    'Bind the storyboard to the frozen project style and the script visual_style and continuity. '
+    'Add visual_setting_sha256 to the storyboard object by copying the value supplied below. '
+    'Add entry_state, exit_state and change_reason to each shot. Each state is an object with exactly '
+    'objects, lighting, palette and typography, all concise concrete descriptions up to 160 characters. '
+    'Carry the preceding shot’s exact exit_state into the next entry_state across segment boundaries. '
+    'For an intended cut or visual reset, write the changed entry_state and explain the reason in '
+    'change_reason in up to 240 characters. Use an empty change_reason for the first shot and '
+    'when the adjacent states match.'
+)
+
+_TECHNICAL_CONTINUITY_GUIDANCE = (
+    'Preserve the frozen visual setting, shot entry and exit states and intentional changes across '
+    'groups and across segments. Describe technical choices that carry the transitions forward.'
+)
+
 _TECHNICAL_SHOT_PROMPT = (
     'Call read_inputs to read the frozen technical input with creative_input.planning_input and '
     'creative_result.stages[].result. Write one JSON object to output.json using the project language. '
@@ -220,16 +239,21 @@ _EVIDENCE_PROMPT_SHA256S = {
                              evidence=_TECHNICAL_EVIDENCE_GUIDANCE)),
 }
 
-PROMPT_SHA256S = dict(_EVIDENCE_PROMPT_SHA256S,
+_MULTI_SHOT_PROMPT_SHA256S = dict(_EVIDENCE_PROMPT_SHA256S,
     storyboard=digest(dict(prompt=_STORYBOARD_SHOT_PROMPT, prefix=_CREATIVE_PROMPT_PREFIX,
         prior=_PREVIOUS_STEPS_PROMPT, evidence=_CREATIVE_EVIDENCE_GUIDANCE,
         stage_guidance=_CREATIVE_STAGE_EVIDENCE_GUIDANCE['storyboard'])),
     technical=digest(dict(prompt=_TECHNICAL_SHOT_PROMPT, rendering=mixed_foundation_guidance())))
 
+PROMPT_SHA256S = dict(_MULTI_SHOT_PROMPT_SHA256S,
+    storyboard=digest(dict(base=_MULTI_SHOT_PROMPT_SHA256S['storyboard'], guidance=_VISUAL_CONTINUITY_GUIDANCE)),
+    technical=digest(dict(base=_MULTI_SHOT_PROMPT_SHA256S['technical'], guidance=_TECHNICAL_CONTINUITY_GUIDANCE)))
+
 _PROMPT_SHA256S_BY_REVISION = {
     _LEGACY_INSTRUCTION_REVISION: _LEGACY_PROMPT_SHA256S,
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION: _EVIDENCE_PROMPT_SHA256S,
-    MULTI_SHOT_INSTRUCTION_REVISION: PROMPT_SHA256S,
+    MULTI_SHOT_INSTRUCTION_REVISION: _MULTI_SHOT_PROMPT_SHA256S,
+    VISUAL_CONTINUITY_INSTRUCTION_REVISION: PROMPT_SHA256S,
 }
 
 
@@ -263,11 +287,14 @@ def _add_instruction_revision(task, binding):
 
 
 def _creative_prompt(stage, task):
+    revision = task.get('instruction_revision')
     body = (_STORYBOARD_SHOT_PROMPT if stage == 'storyboard'
-            and task.get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION else _CREATIVE_PROMPTS[stage])
+            and revision in MULTI_SHOT_INSTRUCTION_REVISIONS else _CREATIVE_PROMPTS[stage])
     prompt = _CREATIVE_PROMPT_PREFIX + '\n' + body
     if _scoped_wikiskills(task):
         prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
+    if stage == 'storyboard' and revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+        prompt += '\n' + _VISUAL_CONTINUITY_GUIDANCE
     return prompt
 
 
@@ -315,31 +342,40 @@ def _validate_envelope(envelope, proof, profile, expected):
         'joint_plan_input_binding_mismatch')
 
 
-def _collection_root(workspace, task):
-    return workspace / 'frozen' if _scoped_wikiskills(task) else workspace
-
-
-def _mount_collection_inputs(runtime_profile, workspace, wire):
+def _mount_collection_inputs(runtime_profile, workspace):
     context = runtime_profile._context
     if context is None or context.inputs is None or context.checkpoint is not None:
         raise ServiceError('input_staging_not_ready', 503)
-    workspace.mkdir(mode=0o711)
-    root = _collection_root(workspace, wire['task'])
-    root.mkdir(mode=0o700, exist_ok=True)
-    runtime_profile._collection_mounts = ReadOnlyInputs(root, context)
+    workspace.mkdir(mode=0o700)
+    runtime_profile._collection_mounts = ReadOnlyInputs(workspace, context)
     runtime_profile._collection_mounts.prepare()
-    return root
+
+
+def _stage_workspace(workspace, stage):
+    # ReadOnlyInputs admits only flat /work/<workspace>/inputs mounts.
+    return workspace.with_name(f'{workspace.name}-{stage}')
+
+
+def _archive_stage_workspace(runtime_profile, workspace, stage):
+    runtime_profile.release_native_inputs()
+    parent = workspace / stage
+    parent.mkdir(mode=0o700)
+    archived = parent / 'run'
+    _stage_workspace(workspace, stage).rename(archived)
+    return archived
 
 
 @contextmanager
-def _model_input_view(profile, runtime_profile, workspace, wire, name, document, files=()):
+def _model_input_view(profile, runtime_profile, name, document, files=()):
+    if runtime_profile.control_root is None or runtime_profile._staged_model_inputs is not None:
+        raise ServiceError('input_staging_not_ready', 503)
     input_file = InlineFile.from_bytes(name, canonical_bytes(document))
     limits = profile.limits
-    # The controller-owned parent remains inaccessible to the child. The Pi
-    # workspace gets the normal readonly bind mount of the derived input only.
-    staged = stage_inputs(workspace.parent / '.model-input', wire['task_id'], [input_file, *files],
+    # Derived sources use the same protected parent as original task inputs.
+    staged = stage_inputs(Path(runtime_profile.control_root) / 'input-sources', str(uuid4()), [input_file, *files],
         max_bytes=limits.max_input_total_bytes, max_file_bytes=limits.max_input_bytes,
         max_files=limits.max_input_files, subtree='inputs')
+    runtime_profile._staged_model_inputs = staged
     original_context = runtime_profile._context
     profile._model_input_sha256 = input_file.sha256
     runtime_profile._context = ExecutionContext(inputs=staged)
@@ -424,19 +460,20 @@ class VideoJointPlanCreativeProfile:
         native_cutoff = (deadline - timedelta(seconds=settlement_headroom)).isoformat()
         # The host owns the root, the mounted original input and the validated
         # stage files. Each Pi command owns only its freshly prepared workdir.
-        root = _mount_collection_inputs(runtime_profile, workspace, wire)
-        creative_input = self._input(root, wire['task'])
+        _mount_collection_inputs(runtime_profile, workspace)
+        creative_input = self._input(workspace, wire['task'])
         archive = workspace / 'creative-steps'
         archive.mkdir(mode=0o700)
         _sync_directory(workspace)
         for index, stage in enumerate(CREATIVE_STAGES):
             prior = _load_stage_outputs(archive, creative_input, CREATIVE_STAGES[:index])
-            stage_parent = workspace / stage
-            stage_parent.mkdir(mode=0o711)
-            stage_workspace = stage_parent / 'run'
+            stage_workspace = _stage_workspace(workspace, stage)
             runtime_profile._stage_prompt = (
                 _creative_prompt(stage, wire['task'])
                 + _PREVIOUS_STEPS_PROMPT + canonical_bytes(prior).decode('utf-8'))
+            if stage == 'storyboard' and wire['task'].get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+                setting = visual_setting_sha256(creative_input['planning_input'], prior['script'])
+                runtime_profile._stage_prompt += '\nFrozen visual_setting_sha256: ' + setting
             try:
                 if not per_step:
                     raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')
@@ -444,7 +481,7 @@ class VideoJointPlanCreativeProfile:
                               'timeout_seconds': per_step + (index < remainder)}
                 if _scoped_wikiskills(wire['task']):
                     view = creative_step_input(creative_input, stage)
-                    with _model_input_view(self, runtime_profile, stage_workspace, wire, CREATIVE_INPUT_NAME, view):
+                    with _model_input_view(self, runtime_profile, CREATIVE_INPUT_NAME, view):
                         execute(stage_wire, stage_workspace)
                 else:
                     execute(stage_wire, stage_workspace)
@@ -454,11 +491,9 @@ class VideoJointPlanCreativeProfile:
                 reason = 'creative_step_timed_out' if error.code == 'timed_out' else error.code
                 _save_record(archive / 'blocked.json', dict(step=stage, reason=reason))
                 return reason
-            # PiRuntime has confirmed that all step writers stopped. Keep
-            # earlier workdirs inaccessible when the next Pi process starts.
-            stage_parent.chmod(0o700)
-            runtime_profile._mounts.close()
-            runtime_profile._mounts = None
+            # PiRuntime has stopped the step's writers. Move the unmounted
+            # workspace under the private attempt root before starting another.
+            stage_workspace = _archive_stage_workspace(runtime_profile, workspace, stage)
             raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
             output = validate_creative_stage(stage, raw, creative_input['planning_input'],
                 prior, binding=creative_input['binding'])
@@ -469,7 +504,7 @@ class VideoJointPlanCreativeProfile:
     def collect_output(self, workspace, envelope, proof):
         _validate_envelope(envelope, proof, self.name,
             {CREATIVE_INPUT_NAME: envelope.task['input_sha256']})
-        source = self._input(_collection_root(Path(workspace), envelope.task), envelope.task)
+        source = self._input(workspace, envelope.task)
         archive = Path(workspace) / 'creative-steps'
         if (archive / 'blocked.json').exists():
             blocked = decode_video_json(_read(archive, 'blocked.json', 1024))
@@ -524,19 +559,17 @@ class VideoJointPlanTechnicalProfile:
         if not _scoped_wikiskills(task):
             execute(wire, workspace)
             return
-        root = _mount_collection_inputs(runtime_profile, workspace, wire)
-        document, snapshot, packages, _ = self._input(root, task)
+        _mount_collection_inputs(runtime_profile, workspace)
+        document, snapshot, packages, _ = self._input(workspace, task)
         view = {**document, 'creative_input': creative_step_input(document['creative_input'], 'technical')}
-        stage_parent = workspace / 'technical'
-        stage_parent.mkdir(mode=0o711)
-        stage_workspace = stage_parent / 'run'
         self._native_observer = SkillToolObserver(snapshot, packages, input_sha256=task['input_sha256'])
         try:
-            with _model_input_view(self, runtime_profile, stage_workspace, wire, TECHNICAL_INPUT_NAME, view,
+            with _model_input_view(self, runtime_profile, TECHNICAL_INPUT_NAME, view,
                                   files=bundle_files(snapshot, packages)):
-                execute(wire, stage_workspace)
+                execute(wire, _stage_workspace(workspace, 'technical'))
         finally:
             self._native_observer = None
+        _archive_stage_workspace(runtime_profile, workspace, 'technical')
 
     def validate_inputs(self, workspace, task, *, input_root=None):
         if self._model_input_sha256 is not None:
@@ -553,8 +586,12 @@ class VideoJointPlanTechnicalProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
-        if task.get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
-            return (_TECHNICAL_SHOT_PROMPT + '\nTechnical task SHA-256: ' + task['input_sha256']
+        revision = task.get('instruction_revision')
+        if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
+            prompt = _TECHNICAL_SHOT_PROMPT
+            if revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+                prompt += '\n' + _TECHNICAL_CONTINUITY_GUIDANCE
+            return (prompt + '\nTechnical task SHA-256: ' + task['input_sha256']
                 + '\n\nFrozen rendering capabilities:\n'
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         bundle = verified_bundle(self.bundle_revision)
@@ -569,8 +606,7 @@ class VideoJointPlanTechnicalProfile:
 
     def collect_output_with_host_evidence(self, workspace, envelope, proof, evidence):
         workspace = Path(workspace)
-        root = _collection_root(workspace, envelope.task)
-        document, snapshot, packages, expected = self._input(root, envelope.task)
+        document, snapshot, packages, expected = self._input(workspace, envelope.task)
         _validate_envelope(envelope, proof, self.name, expected)
         evidence = validate_tool_evidence(evidence, snapshot, packages,
             attempt_id=envelope.attempt_id, input_sha256=envelope.task['input_sha256'])

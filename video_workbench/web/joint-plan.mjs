@@ -52,6 +52,7 @@ const ERRORS = {
   spatial_rendering_required_features_unavailable: '当前渲染引擎缺少方案要求的能力，请重新规划。',
   spatial_rendering_route_unavailable: '当前暂无可用渲染路径，请重新读取渲染能力。',
   joint_plan_input_too_large: '主题或参考资料过长，请精简后再规划。',
+  joint_plan_staged_duration_outside_brief: '分镜计划总时长超出已确认范围，请调整段落与镜头时长。',
   joint_plan_narration_requires_split: '方案中的个别段落过长，请补充拆分要求后重新规划。',
   joint_plan_visual_requires_split: '方案中的个别画面过于复杂，请补充拆分或简化要求后重新规划。',
   joint_plan_script_not_preserved: '该历史任务的结果与提交时的原稿不一致，请核对历史任务记录。',
@@ -303,6 +304,30 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     parent.append(group);
   }
 
+  function factDetails(fact, scenes, sourceTitles) {
+    const details = text('details');
+    details.append(text('summary', '核对依据'));
+    const statement = fact.locked_fact?.statement;
+    if (statement && statement !== fact.quote) details.append(text('p', statement, 'preserve-whitespace'));
+    for (const source of fact.sources ?? []) {
+      const location = source.kind === 'source_scene_narration'
+        ? `原场景旁白 · ${sourceTitles.get(source.scene_id) ?? source.scene_id}`
+        : '项目原稿';
+      details.append(text('p', `来源 · ${location} · 字符 ${source.start + 1}–${source.end}`, 'field-note'));
+    }
+    if (!scenes.length) details.append(text('p', `剧本段落 · ${fact.segment_id}`, 'field-note'));
+    for (const { scene, index } of scenes) {
+      const section = text('section');
+      section.append(text('h5', `第 ${index + 1} 段 · ${scene.title ?? scene.segment_id}`));
+      if (scene.narration) addText(section, '旁白', scene.narration);
+      const visual = [scene.visual_description, ...(scene.visual_steps ?? [])].filter(Boolean).join('\n');
+      if (visual) addText(section, '画面', visual);
+      if (scene.expression) addText(section, '表达方式', scene.expression);
+      details.append(section);
+    }
+    return details;
+  }
+
   function review(project, version, key, editable) {
     if (reviewKey === key) return;
     reviewKey = key;
@@ -336,17 +361,29 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       panel.append(text('summary', facts.status === 'pending' ? '待人工确认的事实' : '事实已确认'));
       const form = text('form');
       const inputs = [];
+      const sourceTitles = new Map((project.scenes ?? []).map(scene => [scene.id, scene.title]));
+      const scriptSegments = new Map((adaptation?.mapping?.scenes ?? [])
+        .map(row => [row.scene_segment_id, row.segment_id]));
+      const scenesBySegment = new Map();
+      for (const [index, scene] of (result.scenes ?? []).entries()) {
+        const segmentId = scriptSegments.get(scene.segment_id) ?? scene.segment_id;
+        const scenes = scenesBySegment.get(segmentId) ?? [];
+        scenes.push({ scene, index });
+        scenesBySegment.set(segmentId, scenes);
+      }
       for (const fact of facts.facts) {
-        const row = text('label');
+        const row = text('div');
+        const label = text('label');
         if (!fact.confirmation && !current().readOnly && passed && !version.stale) {
           const input = text('input');
           input.type = 'checkbox';
           input.value = fact.id;
           inputs.push(input);
-          row.append(input);
+          label.append(input);
         }
-        row.append(text('span', fact.quote));
-        if (fact.confirmation) row.append(text('small', fact.confirmation.basis === 'editorial' ? '编审已确认' : '人工已确认'));
+        label.append(text('span', fact.quote));
+        if (fact.confirmation) label.append(text('small', fact.confirmation.basis === 'editorial' ? '编审已确认' : '人工已确认'));
+        row.append(label, factDetails(fact, scenesBySegment.get(fact.segment_id) ?? [], sourceTitles));
         form.append(row);
       }
       if (inputs.length) {

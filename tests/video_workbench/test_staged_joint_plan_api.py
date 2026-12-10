@@ -13,10 +13,11 @@ from agent_service.client import AgentClient
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_joint_plan_staged import CREATIVE_PARTIAL_NAME
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    CREATIVE_STAGES, MULTI_SHOT_INSTRUCTION_REVISION, TECHNICAL_RESULT_SCHEMA,
+    CREATIVE_STAGES, MULTI_SHOT_INSTRUCTION_REVISIONS, TECHNICAL_RESULT_SCHEMA, VISUAL_CONTINUITY_INSTRUCTION_REVISION,
     creative_projection, make_creative_input, make_creative_partial_result,
     make_creative_result, make_technical_input,
 )
+from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from video_workbench.animation_skill_production import SkillProductionAdapter
 from video_workbench.app import create_app
 from video_workbench.joint_plan_gateway import StagedJointPlanCreativeGateway, StagedJointPlanTechnicalGateway
@@ -43,7 +44,8 @@ def creative_result(document, *, split=False):
         visual_relation='The card cannot enter until the worker becomes free.',
         narration_excerpt=source, spatial_review=None,
         expression='Keep the worker and queue visible together.', delivery_note='')])
-    if document['binding'].get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+    revision = document['binding'].get('instruction_revision')
+    if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
         boundaries = [0, source.index('. ') + 2, len(source)] if split else [0, len(source)]
         board = {key: value for key, value in storyboard['scenes'][0].items() if key != 'narration_excerpt'}
         shots = []
@@ -55,6 +57,12 @@ def creative_result(document, *, split=False):
                 cue=dict(id=f'cue-{index}', start=start, end=end,
                          excerpt=source[start:end], at_seconds=shot_start + 1)))
         storyboard = dict(shots=shots)
+        if revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+            storyboard['visual_setting_sha256'] = visual_setting_sha256(document['planning_input'], script)
+            state = dict(objects='Blue task card', lighting='Even desk light', palette='Blue and white',
+                         typography='Plain black labels')
+            for shot in shots:
+                shot.update(entry_state=state, exit_state=state, change_reason='')
     return make_creative_result(document, dict(script=script, narration=narration, storyboard=storyboard))
 
 
@@ -82,7 +90,7 @@ class StagedGateway(Gateway):
         if self.step == 'creative':
             return creative_result(input_document, split=self.recording != 'single')
         planning = input_document['creative_input']['planning_input']
-        if input_document['creative_input']['binding'].get('instruction_revision') == MULTI_SHOT_INSTRUCTION_REVISION:
+        if input_document['creative_input']['binding'].get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS:
             stages = {row['step']: row['result'] for row in input_document['creative_result']['stages']}
             shots = stages['storyboard']['shots']
             recording = stages['narration']['segments'][0]['narration']
@@ -357,6 +365,49 @@ def test_staged_fact_gate_holds_resources_until_confirmation(tmp_path, editorial
         finished = workflow.store.version('local-developer', candidate['id'])
         assert resources.submissions == 1 and finished['adoptable']
         assert finished['resource_planning']['status'] == 'completed'
+
+
+@pytest.mark.parametrize('bounds', [[8, 10], [10, 12]])
+def test_confirmed_brief_locks_and_duration_apply_to_staged_candidate(tmp_path, bounds):
+    creative, technical = StagedGateway('creative'), StagedGateway('technical')
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=creative, staged_technical_gateway=technical, trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        script = 'A task enters the queue.'
+        project = client.post('/api/projects', json=dict(title='Task queue', script=script)).json()
+        path = f'/api/projects/{project["id"]}/workflow'
+        locked = dict(id='queue-first', kind='quote', quote=script,
+                      source=dict(kind='project_script', start=0, end=len(script)))
+        payload = dict(expected_revision=project['revision'], script=script, style='',
+                       locked_facts=[locked], duration_range_seconds=bounds)
+        rejected = client.patch(path + '/brief', json=dict(payload,
+            locked_facts=[dict(locked, source=dict(locked['source'], end=len(script) - 1))]))
+        assert rejected.status_code == 422
+        assert rejected.json()['detail']['code'] == 'joint_plan_locked_fact_source_mismatch'
+        updated = client.patch(path + '/brief', json=payload)
+        assert updated.status_code == 200, updated.text
+        draft = updated.json()['project']
+        assert draft['workflow_brief_confirmed'] is False
+        confirmed = client.post(path + '/confirm-brief', json=dict(expected_revision=draft['revision']))
+        assert confirmed.status_code == 200, confirmed.text
+        started = start(client, confirmed.json()['project'])
+        assert started.status_code == 202, started.text
+        app.state.joint_plan_workflow.tick()
+        app.state.joint_plan_workflow.tick()
+        document, = creative.inputs.values()
+        assert document['binding']['locked_facts'] == [locked]
+        assert document['binding']['duration_range_seconds'] == bounds
+        result = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
+        if bounds[0] > 9:
+            assert result['operation']['error'] == 'joint_plan_staged_duration_outside_brief'
+            assert not result['versions']
+            return
+        version, = result['versions']
+        fact, = version['fact_review']['facts']
+        assert fact['locked_fact'] == dict(id='queue-first', kind='quote')
+        assert fact['carrier'] == 'narration'
 
 def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',

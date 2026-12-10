@@ -253,7 +253,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     $('workflow-status').textContent = project.workflow_automation?.state === 'failed'
       ? '自动制作未完成，可查看本阶段的记录。'
       : project.workflow_automation?.state === 'waiting'
-        ? (project.workflow_automation.error === 'joint_plan_production_adaptation_pending' ? '待制作适配。' : '待人工确认策划事实。')
+        ? (project.workflow_automation.error === 'joint_plan_fact_confirmation_pending' ? '待人工确认策划事实。' : '待制作适配。')
       : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '';
     $('workflow-status').hidden = !($('workflow-status').textContent);
     $('workflow-mode').textContent = historical ? '已有制作记录' : manual ? '逐步确认' : '全程自动';

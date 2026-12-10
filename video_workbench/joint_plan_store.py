@@ -28,7 +28,10 @@ from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
-from .staged_plan_facts import build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed
+from .hyperframes_film_limits import MAX_SECONDS
+from .staged_plan_facts import (
+    build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
+)
 
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -175,6 +178,9 @@ class JointPlanStore:
         if 'workflow_brief_generation' in project:
             # Restoring old wording still starts a new production cycle.
             content['workflow_brief_generation'] = project['workflow_brief_generation']
+        for key in ('workflow_brief_locked_facts', 'workflow_brief_duration_range_seconds'):
+            if key in project:
+                content[key] = project[key]
         return digest(content)
 
     @staticmethod
@@ -503,8 +509,9 @@ class JointPlanStore:
             library = self.store.narrative_library
             snapshots = (library.narrative_snapshots(self.store.narrative_publisher or owner, domains)
                          if use_wikiskill and library is not None else None)
+            narrative_options = {'input_mode': 'structured'} if staged else {}
             offered = (self.store.add_narrative_references(document, owner, domains, snapshots=snapshots,
-                           input_mode='structured' if staged else None)
+                                                            **narrative_options)
                        if use_wikiskill else [])
             document = validate_joint_plan_input(document)
             has_wikiskill_guidance = False
@@ -564,6 +571,13 @@ class JointPlanStore:
             if editorial_skill is not None:
                 op['editorial_skill'] = editorial_skill
             if staged:
+                locked_facts = project.get('workflow_brief_locked_facts')
+                duration_range = project.get('workflow_brief_duration_range_seconds')
+                if locked_facts or duration_range:
+                    _require(project.get('workflow_brief_confirmed') is True,
+                             'production_workflow_brief_unconfirmed', 409)
+                if locked_facts:
+                    validate_staged_fact_locks(document, locked_facts)
                 reference_versions = []
                 for skill in document.get('narrative_wikiskills', ()):
                     receipt = dict(id=skill['id'], library=skill['library'],
@@ -584,6 +598,10 @@ class JointPlanStore:
                     rendering_capabilities=capabilities, library_binding=library_binding,
                     use_wikiskill=use_wikiskill, whole_script_guidance=whole_script_guidance,
                     narrative_reference_versions=reference_versions))
+                if locked_facts:
+                    op['staged']['binding']['locked_facts'] = deepcopy(locked_facts)
+                if duration_range:
+                    op['staged']['binding']['duration_range_seconds'] = deepcopy(duration_range)
                 op['output_reserve_bytes'] = op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) + STAGED_CREATIVE_RESERVE_BYTES
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
@@ -1033,6 +1051,13 @@ class JointPlanStore:
                     if 'scene_adaptation' in checked:
                         adaptation = checked['scene_adaptation']
                         result = checked['result']
+                        planned_seconds = sum(scene['duration_seconds'] for scene in result['scenes'])
+                        low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
+                        if not low - 1e-6 <= planned_seconds <= high + 1e-6:
+                            error = ServiceError('joint_plan_staged_duration_outside_brief', 422)
+                            error.details = dict(step='storyboard', planned_seconds=planned_seconds,
+                                                 duration_range_seconds=[low, high])
+                            raise error
                         if delivered is not None:
                             _require(delivered.get('scene_adaptation') == adaptation and delivered['result'] == result,
                                 'joint_plan_staged_adaptation_changed', 409)
@@ -1069,7 +1094,8 @@ class JointPlanStore:
                     previous = (self._version(db, op['owner'], op['refinement']['version_id']).get('fact_review')
                                 if 'refinement' in op else None)
                     version['fact_review'] = build_staged_fact_review(
-                        op['document'], staged['creative_result'], result, previous=previous, scene_adaptation=adaptation)
+                        op['document'], staged['creative_result'], result, previous=previous,
+                        locked_facts=staged['binding'].get('locked_facts'), scene_adaptation=adaptation)
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')

@@ -272,10 +272,30 @@ class WorkflowBriefConfirmation(Fields):
     expected_revision: int | None = Field(default=None, strict=True, ge=1)
 
 
+class WorkflowFactSource(Fields):
+    kind: Literal['project_script', 'source_scene_narration']
+    scene_id: str | None = Field(default=None, min_length=1, max_length=100)
+    start: int = Field(ge=0, strict=True)
+    end: int = Field(ge=1, strict=True)
+
+
+class WorkflowLockedFact(Fields):
+    id: str = Field(min_length=1, max_length=100)
+    quote: str = Field(min_length=1, max_length=4000)
+    source: WorkflowFactSource
+    kind: Literal['fact', 'term', 'quote'] = 'fact'
+    statement: str | None = Field(default=None, min_length=1, max_length=1200)
+
+
 class WorkflowBriefEdit(WorkflowBriefConfirmation):
     expected_revision: int = Field(strict=True, ge=1)
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(max_length=4000)
+    locked_facts: list[WorkflowLockedFact] | None = Field(default=None, max_length=192)
+    duration_range_seconds: tuple[
+        Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        Annotated[float, Field(gt=0, allow_inf_nan=False)],
+    ] | None = None
 
 
 class SceneFields(Fields):
@@ -1418,6 +1438,22 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_requires_motion', 409)
             store._revision(project, body.expected_revision)
             values = dict(script=body.script, style=body.style)
+            existing_facts = project.get('workflow_brief_locked_facts', [])
+            locked_facts = (existing_facts if body.locked_facts is None else
+                            [fact.model_dump(exclude_none=True) for fact in body.locked_facts])
+            if locked_facts:
+                from .staged_plan_facts import validate_staged_fact_locks
+                frozen = joint_plan_store._content(dict(project, **values))
+                validate_staged_fact_locks(frozen, locked_facts)
+            if locked_facts != existing_facts:
+                values['workflow_brief_locked_facts'] = locked_facts
+            if 'duration_range_seconds' in body.model_fields_set:
+                from .hyperframes_film_limits import MAX_SECONDS
+                bounds = body.duration_range_seconds
+                if bounds is not None and not 0 < bounds[0] <= bounds[1] <= MAX_SECONDS:
+                    raise ServiceError('joint_plan_brief_duration_range_invalid', 422)
+                if bounds is not None or 'workflow_brief_duration_range_seconds' in project:
+                    values['workflow_brief_duration_range_seconds'] = list(bounds) if bounds is not None else None
             changed = any(project.get(key, '') != value for key, value in values.items())
             if changed:
                 if not brief_can_apply(db, owner, project_id):
@@ -1804,7 +1840,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if resource_planner is None:
             raise ServiceError('resource_planning_unavailable', 503)
         return resource_planner.recover(owner, project_id, operation_id, body.model_dump(exclude_unset=True),
-                                        idempotency(idempotency_key), planner_gateway=planner_gateway)
+                                        idempotency(idempotency_key), planner_gateway=planner_gateway,
+                                        staged_technical_gateway=staged_technical_gateway)
 
     @app.post('/api/joint-plan-operations/{operation_id}/cancel')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/cancel')

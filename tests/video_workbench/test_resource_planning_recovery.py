@@ -233,7 +233,8 @@ def test_http_recovery_has_shared_auth_csrf_owner_and_strict_body(tmp_path):
         assert client.post(url,json=request,headers={'Idempotency-Key':'http-recovery'}).json()==response.json()
 
 
-def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admission(tmp_path):
+@pytest.mark.parametrize('staged', [False, True])
+def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admission(tmp_path, staged):
     business = Store(tmp_path / 'blocked.sqlite3')
     project = business.create_project(OWNER, dict(title='Requests',
         script='A request waits in a queue before execution.', style='Clear'))
@@ -250,6 +251,14 @@ def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admissio
         brief=dict(audience='', goal='', tone='precise')), 'blocked-original')
     workflow.tick()
     source = store.operation(original['id'])
+    technical = JointGateway()
+    binding = {'binding_id': 'technical-caller-pin'}
+    profile = 'video.joint-plan-technical.v1' if staged else 'video.joint-plan.v3'
+    if staged:
+        with business.transaction() as db:
+            source['staged'] = dict(phase='technical', binding=dict(agent_routes=dict(technical=dict(
+                profile=profile, profile_revision='1', execution_binding=binding))))
+            store._write_op(db, source)
     version = store.version(OWNER, source['version_id'])
     assert source['status'] == 'completed' and 'resource_planning' not in source
     assert not version['adoptable'] and version['resource_planning']['status'] == 'blocked'
@@ -259,8 +268,9 @@ def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admissio
         recovery_mode='blocked_rendering_admission', timeout_seconds=120, execution_deadline_at=time.time() + 180)
     before = saved_rows(store, source['id'], version['id'])
     attempt_id = str(uuid4())
-    proof = dict(job_id=source['job_id'], state='completed', business_ref='video-joint-plan:' + source['id'],
-        pins=dict(profile='video.joint-plan.v3', profile_revision='1'),
+    business_prefix = 'video-joint-plan-technical:' if staged else 'video-joint-plan:'
+    proof = dict(job_id=source['job_id'], state='completed', business_ref=business_prefix + source['id'],
+        pins=dict(profile=profile, profile_revision='1', execution_binding=binding),
         attempt=dict(attempt_id=attempt_id, fence=1), stop_proven=True,
         stop_proof=dict(stop_proven=True, attempt_id=attempt_id, fence=1,
             request_sha256='a' * 64, result_sha256='b' * 64,
@@ -271,9 +281,14 @@ def test_never_started_resource_child_reuses_raw_plan_and_requires_live_admissio
         polls.append(job_id)
         return deepcopy(proof)
 
-    joint.poll = read_planner
+    def wrong_caller(_):
+        raise ServiceError('job_not_found', 404)
+
+    joint.poll = wrong_caller if staged else read_planner
+    technical.poll = read_planner if staged else wrong_caller
     def recover(body, key='blocked-recovery'):
-        return coordinator.recover(OWNER, project['id'], source['id'], body, key, planner_gateway=joint)
+        return coordinator.recover(OWNER, project['id'], source['id'], body, key, planner_gateway=joint,
+                                   staged_technical_gateway=technical)
 
     with pytest.raises(ServiceError, match='rendering_still_blocked'):
         recover(request)

@@ -13,18 +13,20 @@ from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.engines import EngineRequest, PiDriver, StopEvidence
 from agent_service.execution_budget import MODEL_REQUEST_BUDGET_CODES
 from agent_service.profiles import video_joint_plan_staged as profile
-from agent_service.staging import stage_inputs
+from agent_service.staging import ExecutionContext, stage_inputs
 from agent_service.profiles.video_joint_plan_staged_contract import (
     CREATIVE_STAGES, creative_step_input, creative_wikiskill_uses, make_creative_input,
     make_creative_result, validate_creative_partial_result, validate_creative_result,
 )
+from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from agent_service.runtime.adapter import PiRuntime, RuntimeExecutionError, RuntimeSettings
 from test_joint_plan_profile import document
 
 
 @pytest.mark.parametrize('interruption',
     [None, 'invalid', 'timed_out', 'cancelled', *MODEL_REQUEST_BUDGET_CODES])
-@pytest.mark.parametrize('revision', [profile.CREATIVE_EVIDENCE_INSTRUCTION_REVISION, profile.STAGED_INSTRUCTION_REVISION])
+@pytest.mark.parametrize('revision', [profile.CREATIVE_EVIDENCE_INSTRUCTION_REVISION,
+    *profile.MULTI_SHOT_INSTRUCTION_REVISIONS])
 def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monkeypatch, interruption, revision):
     trace = []
     attempt_id = str(uuid4())
@@ -56,10 +58,14 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     visual = dict(segment_id='s1', visual_description='水滴落下，圆形波纹扩散。',
         visual_steps=['水滴落下', '波纹向外扩散'], visual_relation='波纹由水滴落点向外扩散',
         spatial_review=None, expression='用连续的波纹表现扩散', delivery_note='')
-    if revision == profile.STAGED_INSTRUCTION_REVISION:
+    if revision in profile.MULTI_SHOT_INSTRUCTION_REVISIONS:
         storyboard = dict(shots=[dict(visual, shot_id='drop', start_seconds=0, end_seconds=8,
             narration_start=0, narration_end=5, cue=dict(id='drop-cue', start=0, end=5, excerpt='先看水滴。', at_seconds=2),
             technique_priority='ordinary', technique_reason='')])
+        if revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+            storyboard['visual_setting_sha256'] = visual_setting_sha256(source, script)
+            state = dict(objects='一滴水', lighting='漫射光', palette='蓝色水面', typography='白色无衬线标签')
+            storyboard['shots'][0].update(entry_state=state, exit_state=state, change_reason='')
     else:
         storyboard = dict(scenes=[dict(visual, narration_excerpt='先看水滴。')])
     storyboard['wikiskill_uses'] = [dict(id='visual', library='storyboard', segment_id='s1',
@@ -74,12 +80,10 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
             self.context = context
 
         def prepare(self):
+            assert self.workspace.parent == tmp_path
+            assert self.context.inputs.root.parent == control_dir / 'input-sources'
             root = self.workspace / 'inputs'
-            if hasattr(self.context.inputs, 'root'):
-                copytree(self.context.inputs.root / 'inputs', root)
-            else:
-                root.mkdir()
-                (root / input_file.name).write_bytes(input_file.content())
+            copytree(self.context.inputs.root / 'inputs', root)
 
         def close(self):
             trace.append(('unmount', self.workspace.name))
@@ -94,6 +98,11 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         runtime_revision='fixture', max_timeout_seconds=60, execution_binding=None),
         profile.BUNDLE_REVISION)
     workspace = tmp_path / attempt_id
+    control_dir = tmp_path / 'agent-control'
+    domain.control_root = control_dir
+    original = stage_inputs(control_dir / 'input-sources', attempt_id, [input_file],
+                            max_bytes=profile.CREATIVE_INPUT_MAX_BYTES, max_files=1,
+                            require_root=False, subtree='inputs')
 
     class FixtureRuntime:
         def __init__(self):
@@ -101,8 +110,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
 
         def execute(self, wire, workdir, sink, _cancel):
             workdir.mkdir()
-            stage = workdir.parent.name
-            assert wire.pop('_model_step') == stage
+            stage = wire.pop('_model_step')
+            assert workdir == workspace.with_name(f'{attempt_id}-{stage}')
             trace.append(('run', stage, wire['timeout_seconds'], wire['execution_deadline_at']))
             domain.prepare_workspace(wire, workdir)
             prompt = domain.build_prompt(wire)
@@ -111,7 +120,11 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
             assert ('sound_references' in view['binding']) == (stage == 'narration')
             assert ('whole_script_guidance' in view['binding']) == (stage == 'script')
             assert 'wikiskill_uses' in prompt
+            if stage == 'storyboard' and revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+                assert storyboard['visual_setting_sha256'] in prompt
+                assert 'entry_state' in prompt and 'exit_state' in prompt
             for prior in CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]:
+                assert not workspace.with_name(f'{attempt_id}-{prior}').exists()
                 record = workspace / 'creative-steps' / (prior + '.json')
                 assert profile.decode_video_json(record.read_bytes())['result'] == outputs[prior]
                 assert f'"{prior}":' in prompt
@@ -132,7 +145,7 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
     deadline = datetime.now(timezone.utc) + timedelta(seconds=120)
     request = EngineRequest(attempt_id, profile.CREATIVE_PROFILE, task, 60, deadline)
     outcome = driver.execute_with_context(request, workspace, lambda _event: None, Event(),
-        context=SimpleNamespace(inputs=object(), checkpoint=None))
+        context=ExecutionContext(inputs=original))
     expected_stages = CREATIVE_STAGES[:2] if interruption else CREATIVE_STAGES
     assert [row for row in trace if row[0] == 'run'] == [
         ('run', name, seconds, (deadline - timedelta(seconds=10)).isoformat())
@@ -176,6 +189,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(tmp_path, monk
         with pytest.raises(ServiceError, match='use_excerpt_mismatch'):
             make_creative_result(input_doc, outputs)
     driver.release_context(request)
+    assert list((control_dir / 'input-sources').iterdir()) == [original.root]
+    assert trace[-1] == ('unmount', attempt_id)
 
 
 @pytest.mark.parametrize('prefix', ['429 ', 'task-model API error (429): ', 'task-model API error (429): 429 '])
