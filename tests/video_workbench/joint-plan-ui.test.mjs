@@ -147,17 +147,20 @@ test('a mismatched rendering plan cannot be adopted and replanning chooses per s
   assert.equal(chosen.result.rendering_intent.engine,'html-svg');
 });
 
-test('auto planning shows each shot preference and alternatives without pinning a project engine', async () => {
+test('auto planning keeps each shot selection in a collapsed disclosure', async () => {
   const h = harness();
   const [first, second] = h.state.data.versions[0].result.scenes;
   first.rendering_choices = { preferred_engine: 'three', options: [{engine: 'three'}, {engine: 'canvas'}] };
   first.expression = '用立体几何表现遮挡，Canvas 补充表面纹理';
   second.rendering_choices = { preferred_engine: 'html-svg', options: [{engine: 'html-svg'}] };
   await h.load();
-  const review = h.$('joint-plan-review').textContent;
-  assert.match(review, /首选主引擎\nThree\.js\n可切换的主引擎\nCanvas\n表现技法与选型依据\n用立体几何表现遮挡/);
-  assert.match(review, /首选主引擎\nHTML \/ SVG/);
-  assert.equal(review.match(/可切换的主引擎/g)?.length, 1);
+  const shots = h.$('joint-plan-review').children.filter(row => row.className === 'explanation-scene');
+  const selections = shots.map(shot => shot.children[1].children.at(-1));
+  assert.deepEqual(selections.map(row => [row.tagName, row.children[0].textContent, Boolean(row.open)]),
+    [['details', '制作选型', false], ['details', '制作选型', false]]);
+  assert.match(selections[0].textContent, /绘制引擎\nThree\.js\n备选引擎\nCanvas\n画面技法与选型理由\n用立体几何表现遮挡/);
+  assert.match(selections[1].textContent, /绘制引擎\nHTML \/ SVG/);
+  assert.doesNotMatch(h.$('joint-plan-review').textContent, /首选主引擎/);
   assert.equal(Object.hasOwn(createJointPlanRequest(project(), jointPlanDraft()).body, 'rendering_engine'), false);
 });
 
@@ -221,8 +224,8 @@ test('a frozen proposal displays only the admitted engine as usable', async () =
   } };
   await h.load();
   const review = h.$('joint-plan-review').textContent;
-  assert.match(review, /首选主引擎\nThree\.js\n当前无法制作的候选引擎\nCanvas/);
-  assert.doesNotMatch(review, /可切换的主引擎/);
+  assert.match(review, /绘制引擎\nThree\.js\n暂不可用的引擎\nCanvas/);
+  assert.doesNotMatch(review, /备选引擎/);
   assert.equal(first.rendering_choices.preferred_engine, 'canvas');
 });
 

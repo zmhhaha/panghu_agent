@@ -424,21 +424,28 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const admittedChoices = version.rendering_admission?.scene_choices;
       const choices = admittedChoices?.[scene.segment_id]
         ?? (version.rendering_admission?.compatible === false ? null : proposedChoices);
-      if (choices?.preferred_engine) {
-        addText(content, '首选主引擎', engineLabel(choices.preferred_engine));
-        const engines = (choices.options ?? []).map(option => option.engine);
-        const alternatives = engines.filter(engine => engine !== choices.preferred_engine);
-        if (alternatives.length) addText(content, '可切换的主引擎', alternatives.map(engineLabel).join('、'));
-        const unavailable = (proposedChoices?.options ?? []).map(option => option.engine)
-          .filter(engine => !engines.includes(engine));
-        if (unavailable.length) addText(content, '当前无法制作的候选引擎', unavailable.map(engineLabel).join('、'));
-      }
-      addText(content, proposedChoices?.preferred_engine ? '表现技法与选型依据' : '表达方式', scene.expression);
+      const hasRenderingChoices = choices?.preferred_engine || proposedChoices?.preferred_engine;
+      if (!hasRenderingChoices) addText(content, '表达方式', scene.expression);
       addList(content, '关键点', scene.key_points);
       addList(content, '画面如何展开', scene.visual_steps, true);
       if (scene.delivery_note) addText(content, '讲述建议', scene.delivery_note);
       if (Object.keys(scene.pronunciation ?? {}).length) addText(content, '读音修正', Object.entries(scene.pronunciation).map(([word, spoken]) => `${word} = ${spoken}`).join('\n'));
       addList(content, '来源摘录', scene.source_quotes);
+      if (hasRenderingChoices) {
+        const rendering = text('details', undefined, 'joint-plan-method');
+        rendering.append(text('summary', '制作选型'));
+        if (choices?.preferred_engine) {
+          addText(rendering, '绘制引擎', engineLabel(choices.preferred_engine));
+          const engines = (choices.options ?? []).map(option => option.engine);
+          const alternatives = engines.filter(engine => engine !== choices.preferred_engine);
+          if (alternatives.length) addText(rendering, '备选引擎', alternatives.map(engineLabel).join('、'));
+          const unavailable = (proposedChoices?.options ?? []).map(option => option.engine)
+            .filter(engine => !engines.includes(engine));
+          if (unavailable.length) addText(rendering, '暂不可用的引擎', unavailable.map(engineLabel).join('、'));
+        }
+        addText(rendering, '画面技法与选型理由', scene.expression);
+        content.append(rendering);
+      }
       details.append(content); target.append(details);
     }
   }
