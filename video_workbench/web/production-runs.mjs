@@ -97,6 +97,7 @@ export function productionRunErrorLabel(code) {
     production_run_cancellation_pending: '已申请取消，正在等待制作任务确认停止；请继续读取状态。',
     production_run_stale: '项目内容或音色已变化，请核对并采用匹配当前内容的整片方案。',
     joint_plan_stale: '整片方案与当前内容不匹配，请重新核对方案。',
+    speech_upstream_unavailable: '配音服务暂时不可用，本次配音未完成。',
     missing_current_audio: '旁白录音暂未准备好，后续动画尚未开始。',
   };
   if (uncertain(code)) return '上游任务的真实结果尚未确认，已停止后续制作；请读取原任务状态，不要重复生成。';
@@ -286,6 +287,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering;
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
+      : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').hidden = history;
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
@@ -332,7 +334,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : total ? `${run.items.filter(item => animationReady(run, item)).length}/${total} 段动画` : '';
     const status = run.workflow_checkpoint ? '等待阶段确认' : STATUS[run.status] ?? '状态待确认';
     const labels = [status];
-    if (!TERMINAL.has(run.status) && PHASE[run.phase] && PHASE[run.phase] !== status) labels.push(PHASE[run.phase]);
+    const showPhase = !TERMINAL.has(run.status) || run.status === 'failed' || run.status === 'cancelled';
+    if (showPhase && PHASE[run.phase] && PHASE[run.phase] !== status) labels.push(PHASE[run.phase]);
     if (progress) labels.push(progress);
     const resources = productionResourceProgress(run);
     if (resources) labels.push(resources);
@@ -345,11 +348,18 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       ? ` 本批次固定使用技能版本 ${run.library_binding.release_sequence}。`
       : ' 本批次使用空技能目录，可自由创作。';
     const deliveryBlocked = run.sequence_registration?.status === 'blocked';
-    $('production-run-problem').hidden = !run.error && !run.blocked_reason && !deliveryBlocked;
-    $('production-run-problem').textContent = run.blocked_reason
-      ? '本次制作仍在等待上游停止或结果确认，已暂停后续任务；请继续读取状态，不要重复制作。'
-      : deliveryBlocked ? '正式版本登记遇到问题，暂时无法确认审阅。已生成的草稿仍可查看，请重新读取制作状态。'
-      : run.error ? productionRunErrorLabel(run.error) : '';
+    const reason = run.error || run.blocked_reason;
+    const awaitingUpstream = run.blocked_reason || run.draining;
+    const problems = [];
+    if (reason && (!awaitingUpstream || reason !== 'production_run_cancellation_pending')) {
+      problems.push(productionRunErrorLabel(reason));
+    }
+    if (awaitingUpstream && !uncertain(reason)) {
+      problems.push('本次制作仍在等待上游停止或结果确认，后续任务已暂停。请重新读取制作状态。');
+    }
+    if (deliveryBlocked) problems.push('正式版本登记遇到问题，暂时无法确认审阅。已生成的草稿仍可查看，请重新读取制作状态。');
+    $('production-run-problem').hidden = problems.length === 0;
+    $('production-run-problem').textContent = problems.join(' ');
     const publicPrefix=`/api/v1/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const storedPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const publicPreview=item=>{

@@ -312,6 +312,29 @@ test('unknown upstream stop remains fenced even with a failed status and read er
   assert.equal(h.$('start-production-run').disabled,true);await h.panel.start();assert.equal(posts(h).length,0);
 });
 
+test('staged narration failure shows the cause and phase while an upstream block fences the original run', async () => {
+  const h = harness();
+  h.state.context.project.workflow_mode = 'manual';
+  h.state.context.workflowView = 'audio';
+  h.state.context.workflowLabel = '全片配音';
+  const failure = run({ current: true, status: 'failed', phase: 'audio', progress: { done: 0, total: 15 },
+    error: 'speech_upstream_unavailable', blocked_reason: 'speech_upstream_unavailable' });
+  h.state.data = { runs: [failure] };
+  await h.load();
+  assert.match(h.$('production-run-status').textContent, /制作未完成 · 制作全片配音 · 0\/15 步/);
+  assert.match(h.$('production-run-problem').textContent, /配音服务暂时不可用.*等待上游停止或结果确认/);
+  assert.equal(h.$('start-production-run').textContent, '等待原任务状态确认');
+  assert.equal(h.$('start-production-run').disabled, true);
+  await h.panel.start();
+  assert.equal(posts(h).length, 0);
+
+  h.state.data = { runs: [{ ...failure, blocked_reason: null }] };
+  await h.load();
+  assert.match(h.$('production-run-problem').textContent, /配音服务暂时不可用/);
+  assert.doesNotMatch(h.$('production-run-problem').textContent, /等待上游停止或结果确认/);
+  assert.equal(h.$('start-production-run').disabled, false);
+});
+
 test('new reads use project revision and the feature gate allows historical review only',async()=>{
   const h=harness();await h.load();h.state.context.project.revision++;h.panel.render();
   assert.equal(h.$('start-production-run').disabled,true);
@@ -323,6 +346,7 @@ test('new reads use project revision and the feature gate allows historical revi
 test('step progress uses its own denominator and terminal draining or blocked runs still fence new work',async()=>{
   const h=harness();h.state.data={runs:[run({status:'cancelled',phase:'audio',progress:{done:2,total:7},
     blocked_reason:'production_run_cancellation_pending',draining:true})]};await h.load();
+  assert.match(h.$('production-run-status').textContent,/已取消 · 制作全片配音/);
   assert.match(h.$('production-run-status').textContent,/2\/7 步/);
   assert.doesNotMatch(h.$('production-run-status').textContent,/2\/1 段/);
   assert.equal(h.$('start-production-run').disabled,true);assert.equal(h.panel.hasUnresolvedOperation(),true);
