@@ -438,9 +438,10 @@ class NarrativeLearningService:
         source = self._source_public(row, details=True, transcript=transcript)
         if row['domain'] == 'script':
             source['whole_script'] = None
+            source['previous_whole_script'] = None
             if transcript and transcript['segments']:
                 analysis = db.execute("""
-                    SELECT * FROM narrative_whole_scripts
+                    SELECT rowid AS sequence, * FROM narrative_whole_scripts
                     WHERE source_id=? AND transcript_revision=?
                     AND transcript_revision=coalesce(
                         (SELECT max(revision) FROM narrative_transcripts WHERE source_id=?), 1)
@@ -448,6 +449,15 @@ class NarrativeLearningService:
                 """, (row['id'], transcript['revision'], row['id'])).fetchone()
                 if analysis and analysis['transcript_sha256'] == digest(transcript['segments']):
                     source['whole_script'] = self._whole_script_public(analysis)
+                    previous = db.execute("""
+                        SELECT * FROM narrative_whole_scripts
+                        WHERE source_id=? AND transcript_revision=? AND transcript_sha256=?
+                          AND state IN ('completed', 'superseded') AND rowid<?
+                        ORDER BY rowid DESC LIMIT 1
+                    """, (row['id'], analysis['transcript_revision'],
+                          analysis['transcript_sha256'], analysis['sequence'])).fetchone()
+                    if previous is not None:
+                        source['previous_whole_script'] = self._whole_script_public(previous)
         if source.get('candidates'):
             skills = {skill['candidate_id']: skill['id'] for skill in self._source_skills(db, row)}
             for candidate in source['candidates']:
@@ -488,14 +498,17 @@ class NarrativeLearningService:
 
     @staticmethod
     def _whole_script_public(row):
+        status = 'completed' if row['state'] == 'superseded' else row['state']
         return {**{key: row[key] for key in ('id', 'transcript_revision', 'created_at', 'updated_at',
                                             'deadline_at', 'error')},
-                'status': row['state'], 'result': json.loads(row['result']) if row['result'] else None}
+                'status': status, 'result': json.loads(row['result']) if row['result'] else None}
 
-    def submit_whole_script(self, owner, domain, request_id, source_id):
+    def submit_whole_script(self, owner, domain, request_id, source_id, *, rerun=False):
         self._scope(owner, domain)
         _require(domain == 'script', 'narrative_learning_library_not_found', 404)
         payload = {'source_id': source_id}
+        if rerun:
+            payload['rerun'] = True
         with self._db(write=True) as db:
             entity = self._request(db, owner, domain, 'whole-script', request_id, payload)
             source = self._row(db, 'sources', owner, domain, source_id)
@@ -505,12 +518,19 @@ class NarrativeLearningService:
             checksum = digest(transcript['segments'])
             if entity is None:
                 existing = db.execute("""
-                    SELECT id FROM narrative_whole_scripts WHERE source_id=? AND transcript_revision=?
-                    AND state IN ('queued', 'running', 'completed')
+                    SELECT id,state FROM narrative_whole_scripts WHERE source_id=? AND transcript_revision=?
+                    ORDER BY rowid DESC LIMIT 1
                 """, (source_id, revision)).fetchone()
-                if existing is None:
+                reuse = existing is not None and (existing['state'] in ('queued', 'running')
+                    or existing['state'] == 'completed' and not rerun)
+                if reuse:
+                    entity = existing['id']
+                else:
                     _require(callable(getattr(self.engine, 'analyze_whole_script', None)),
                              'narrative_whole_script_unavailable', 503)
+                    if existing is not None and existing['state'] == 'completed':
+                        db.execute("UPDATE narrative_whole_scripts SET state='superseded' WHERE id=?",
+                                   (existing['id'],))
                     entity, now = uuid4().hex, self.clock()
                     db.execute("""
                         INSERT INTO narrative_whole_scripts(
@@ -518,8 +538,6 @@ class NarrativeLearningService:
                             state,stage,created_at,updated_at
                         ) VALUES (?,?,?,?,?,?,'queued','queued',?,?)
                     """, (entity, owner, domain, source_id, revision, checksum, now, now))
-                else:
-                    entity = existing['id']
                 self._bind(db, owner, domain, 'whole-script', request_id, payload, entity)
             row = self._row(db, 'whole_scripts', owner, domain, entity)
             _require(row['transcript_revision'] == revision and row['transcript_sha256'] == checksum,

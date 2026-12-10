@@ -466,21 +466,43 @@ function mount(doc) {
 
   function renderWholeScript(source, sourceUrl) {
     const analysis = source.whole_script;
+    const previous = source.previous_whole_script;
     const panel = element('section', null, 'learning-card learning-whole-script');
     const heading = element('header', null, 'panel-heading');
     heading.append(element('h3', '整剧本解析'));
     if (analysis) heading.append(statusBadge(analysis.status));
     panel.append(heading);
 
+    function submitButton(label, body = {}) {
+      const submit = button(label, async () => {
+        if (current.busy) return;
+        submit.disabled = true;
+        await mutate(
+          () => request(root + '/sources/' + encodeURIComponent(source.id) + '/whole-script', body),
+          async result => {
+            if (current.view === 'sources' && current.id === source.id) {
+              const lastResult = analysis?.status === 'completed' && result.id !== analysis.id ? analysis : previous;
+              current.detail = {...source, whole_script: result, previous_whole_script: lastResult};
+              renderDetail();
+            }
+            await refresh();
+          },
+        );
+        if (submit.isConnected) submit.disabled = form.querySelector('button').disabled;
+      });
+      submit.disabled = form.querySelector('button').disabled;
+      return submit;
+    }
+
     if (wholeScriptActive(analysis)) {
       const status = element('p', analysis.status === 'queued' ? '已排队，开始后会分析整份转写。'
         : '正在分析章节结构、段落衔接和可复用的写法。', 'learning-muted');
       status.setAttribute('role', 'status');
       panel.append(status);
-      return panel;
-    }
-
-    if (analysis?.status !== 'completed' || !analysis.result) {
+    } else if (analysis?.status === 'completed' && analysis.result) {
+      panel.append(submitButton('重新解析', {rerun: true}));
+      renderWholeScriptResult(panel, analysis.result, source, sourceUrl);
+    } else {
       if (analysis?.status === 'failed') {
         const code = analysis.error?.code || analysis.error;
         const message = wholeScriptIssues[code] || '解析未完成，可以重新解析。';
@@ -490,27 +512,19 @@ function mount(doc) {
       } else {
         panel.append(element('p', '按原片转写查看叙述主线、章节推进和有原片依据的写法。', 'learning-muted'));
       }
-      const submit = button(analysis?.status === 'failed' ? '重新解析' : '开始整剧本解析', async () => {
-        if (current.busy) return;
-        submit.disabled = true;
-        await mutate(
-          () => request(root + '/sources/' + encodeURIComponent(source.id) + '/whole-script', {}),
-          async result => {
-            if (current.view === 'sources' && current.id === source.id) {
-              current.detail = {...source, whole_script: result};
-              renderDetail();
-            }
-            await refresh();
-          },
-        );
-        if (submit.isConnected) submit.disabled = form.querySelector('button').disabled;
-      });
-      submit.disabled = form.querySelector('button').disabled;
-      panel.append(submit);
-      return panel;
+      panel.append(submitButton(analysis?.status === 'failed' ? '重新解析' : '开始整剧本解析'));
     }
 
-    const result = analysis.result;
+    if (previous?.result && previous.id !== analysis?.id) {
+      const history = element('details', null, 'technical-details learning-explanation');
+      history.append(element('summary', '上次完成的解析'));
+      renderWholeScriptResult(history, previous.result, source, sourceUrl);
+      panel.append(history);
+    }
+    return panel;
+  }
+
+  function renderWholeScriptResult(panel, result, source, sourceUrl) {
     const chapters = rows(result.chapters);
     const chapterById = new Map(chapters.map(chapter => [chapter.id, chapter]));
     const transcriptById = new Map(rows(source.transcript?.segments).map(segment => [segment.id, segment.text]));
@@ -569,7 +583,6 @@ function mount(doc) {
       techniques.append(item);
     }
     if (techniques.hasChildNodes()) panel.append(element('h4', '可复用的写法'), techniques);
-    return panel;
   }
 
   function renderSource(source) {

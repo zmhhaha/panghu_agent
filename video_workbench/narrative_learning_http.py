@@ -20,6 +20,7 @@ class SubmitSource(LibraryRequest):
 
 class SubmitWholeScript(LibraryRequest):
     request_id: str = Field(min_length=1, max_length=96)
+    rerun: bool = Field(default=False, strict=True)
 
 
 class BeginValidation(LibraryRequest):
@@ -99,7 +100,7 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
 
     @router.post('/sources/{source_id}/whole-script', status_code=202)
     def submit_whole_script(library: str, source_id: str, body: SubmitWholeScript, owner=Depends(mutation)):
-        return service().submit_whole_script(owner, library, body.request_id, source_id)
+        return service().submit_whole_script(owner, library, body.request_id, source_id, rerun=body.rerun)
 
     @router.get('/sources/{source_id}/transcript')
     def get_transcript(library: str, source_id: str, revision: int | None = Query(default=None, ge=1),

@@ -96,6 +96,44 @@ def test_whole_script_queue_uses_current_transcript_and_reuses_completed_analysi
     assert not service.advance()
 
 
+def test_completed_whole_script_reruns_once_and_retains_previous_result(service):
+    source_id = learn(service, 'script', 0)['id']
+    first = service.submit_whole_script('alice', 'script', 'whole-start', source_id)
+    assert service.advance()
+    previous = service.get_source('alice', 'script', source_id)['whole_script']
+    assert previous['id'] == first['id'] and previous['status'] == 'completed'
+
+    assert service.submit_whole_script('alice', 'script', 'whole-start', source_id, rerun=False) == previous
+    with pytest.raises(ServiceError, match='narrative_learning_request_conflict'):
+        service.submit_whole_script('alice', 'script', 'whole-start', source_id, rerun=True)
+
+    def rerun(number):
+        return service.submit_whole_script('alice', 'script', f'whole-rerun-{number}', source_id, rerun=True)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        attempts = list(executor.map(rerun, range(4)))
+    second, = {item['id'] for item in attempts}
+    assert second != first['id']
+    pending = service.get_source('alice', 'script', source_id)
+    assert pending['whole_script']['id'] == second and pending['whole_script']['status'] == 'queued'
+    assert pending['previous_whole_script'] == previous
+    assert service.advance()
+    assert not service.advance()
+    detail = service.get_source('alice', 'script', source_id)
+    assert detail['whole_script']['id'] == second and detail['whole_script']['status'] == 'completed'
+    assert detail['previous_whole_script'] == previous
+    assert service.submit_whole_script('alice', 'script', 'whole-start', source_id) == previous
+    assert service.submit_whole_script('alice', 'script', 'whole-latest', source_id) == detail['whole_script']
+    assert len(service.engine.analyzed) == 1 and len(service.engine.whole_scripts) == 2
+    with service._db(write=True) as db:
+        assert db.execute('SELECT state FROM narrative_whole_scripts WHERE id=?',
+                          (first['id'],)).fetchone()['state'] == 'superseded'
+        db.execute('DROP INDEX narrative_live_whole_script')
+        db.execute("CREATE UNIQUE INDEX narrative_live_whole_script "
+                   "ON narrative_whole_scripts(source_id, transcript_revision) "
+                   "WHERE state IN ('queued', 'running', 'completed')")
+
+
 def test_failed_whole_script_attempt_can_be_retried_without_relearning_source(service, monkeypatch):
     source = learn(service, 'script', 0)
     source_id = source['id']
