@@ -1,3 +1,5 @@
+import pytest
+
 from fastapi.testclient import TestClient
 
 from test_joint_plan_api import Gateway, proposal, start
@@ -15,7 +17,8 @@ class RewriteGateway(Gateway):
         return result
 
 
-def test_usage_is_scoped_to_actual_version_and_frozen_techniques(tmp_path, monkeypatch):
+@pytest.mark.parametrize('api_prefix', ['/api', '/api/v1'])
+def test_usage_is_scoped_to_actual_version_and_frozen_techniques(tmp_path, monkeypatch, api_prefix):
     monkeypatch.setenv('SERVICE_AUTH_ISSUER', 'https://issuer.test')
     owner = 'example/producer'
     library = NarrativeLearningService(tmp_path / 'learning.db', Engine(), publication_mode='automatic')
@@ -30,7 +33,7 @@ def test_usage_is_scoped_to_actual_version_and_frozen_techniques(tmp_path, monke
             title='科普开场', script='先判断。再揭晓。', style='清晰图解')).json()
         assert start(client, project).status_code == 202
         app.state.joint_plan_workflow.tick()
-        prefix = f"/api/v1/projects/{project['id']}"
+        prefix = f"{api_prefix}/projects/{project['id']}"
         version, = client.get(prefix + '/joint-plan').json()['versions']
         techniques = {row['library']: row for row in version['offered_narrative_wikiskills']}
         path = prefix + f"/joint-plan-versions/{version['id']}/wikiskill-usage"

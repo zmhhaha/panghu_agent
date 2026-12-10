@@ -1542,16 +1542,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     wikiskill_usage = WikiSkillUsageStore(joint_plan_store)
 
+    @app.get('/api/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage')
     @app.get('/api/v1/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage')
     def read_wikiskill_usage(project_id: str, version_id: str, owner=Depends(identity)):
         return wikiskill_usage.read(owner, project_id, version_id)
 
+    @app.post('/api/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage')
     @app.post('/api/v1/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage')
     def record_wikiskill_usage(project_id: str, version_id: str, body: UsageRequest,
                                owner=Depends(mutation),
                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         return wikiskill_usage.record(owner, project_id, version_id, body, idempotency(idempotency_key))
 
+    @app.post('/api/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage/{record_id}/evidence')
     @app.post('/api/v1/projects/{project_id}/joint-plan-versions/{version_id}/wikiskill-usage/{record_id}/evidence')
     def add_wikiskill_usage_evidence(project_id: str, version_id: str, record_id: str,
                                     body: UsageEvidenceUpdate, owner=Depends(mutation),
