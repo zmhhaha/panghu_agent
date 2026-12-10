@@ -1124,6 +1124,43 @@ class NarrativeLearningService:
             db.execute('BEGIN')
             return {domain: self._frozen_skill_rows_in(db, owner, domain, None) for domain in domains}
 
+    def _whole_script_release_cases(self, db, owner):
+        from .narrative_release_content import freeze_whole_script_case
+
+        sources = db.execute("""
+            WITH latest AS (
+                SELECT rowid AS source_rowid, row_number() OVER (
+                    PARTITION BY coalesce(json_extract(study,'$.source.url'),url)
+                    ORDER BY completed_sequence DESC, rowid DESC
+                ) AS rank
+                FROM narrative_sources WHERE owner=? AND domain='script' AND state='completed' AND study IS NOT NULL
+            )
+            SELECT s.* FROM latest JOIN narrative_sources s ON s.rowid=latest.source_rowid
+            WHERE latest.rank=1 AND EXISTS (
+                SELECT 1 FROM narrative_whole_scripts WHERE source_id=s.id
+                    AND state IN ('completed', 'superseded') AND result IS NOT NULL
+            )
+            ORDER BY s.completed_sequence DESC, s.rowid DESC
+        """, (owner,)).fetchall()
+        cases = []
+        for source in sources:
+            transcript = self._transcript(db, source, allow_visual=True)
+            if not transcript or not transcript['segments']:
+                continue
+            analysis = db.execute("""
+                SELECT id,transcript_revision,transcript_sha256,result
+                FROM narrative_whole_scripts
+                WHERE source_id=? AND transcript_revision=? AND transcript_sha256=?
+                    AND state IN ('completed', 'superseded') AND result IS NOT NULL
+                ORDER BY rowid DESC LIMIT 1
+            """, (source['id'], transcript['revision'], digest(transcript['segments']))).fetchone()
+            if analysis is not None:
+                result = json.loads(analysis['result'])
+                case = freeze_whole_script_case(source['id'], json.loads(source['study'])['source'], analysis, result)
+                if case is not None:
+                    cases.append(case)
+        return cases
+
     def publish_wikiskill(self, owner, domain, request_id):
         from .narrative_release_content import (
             build_narrative_content, narrative_production_scope, source_evidence_kind, validate_narrative_content,
@@ -1165,7 +1202,8 @@ class NarrativeLearningService:
                 eligible.append((dict(skill, _release_source=context), review))
                 frozen.append([skill, review])
                 cards.append(card)
-            _require(bool(frozen), 'narrative_wikiskill_no_eligible_skills', 409)
+            whole_scripts = self._whole_script_release_cases(db, owner) if domain == 'script' else []
+            _require(bool(frozen or whole_scripts), 'narrative_wikiskill_no_eligible_skills', 409)
             content = build_narrative_content(domain, eligible, cards)
             validate_narrative_content(domain, content, frozen)
             release_id = uuid4().hex
@@ -1178,6 +1216,9 @@ class NarrativeLearningService:
                                     for objective in content['objectives']],
                            content=content, excluded=excluded,
                            sources_sha256=digest(frozen), frozen_skills=frozen)
+            if domain == 'script':
+                content['whole_scripts'] = whole_scripts
+                release['whole_script_count'] = len(whole_scripts)
             release['sha256'] = digest(self._release_public(release))
             db.execute('INSERT INTO narrative_wikiskill_releases VALUES (?,?,?,?,?)',
                        (release_id, owner, domain, sequence, _pack(release)))

@@ -214,8 +214,11 @@ export function mountTargetBrowser(container, {read, openEvidence, canOpenEviden
       activeRelease = result.release ?? null;
       releaseInfo.replaceChildren();
       if (activeRelease && Number.isInteger(activeRelease.sequence)) {
-        releaseInfo.append(element('p', `发布版 ${activeRelease.sequence} · ${activeRelease.technique_count} 条技法`,
-          'muted small'));
+        const parts = [`发布版 ${activeRelease.sequence}`, `${activeRelease.technique_count} 条技法`];
+        if (scope === 'script' && Number.isInteger(activeRelease.whole_script_count)) {
+          parts.push(`${activeRelease.whole_script_count} 部整剧本案例`);
+        }
+        releaseInfo.append(element('p', parts.join(' · '), 'muted small'));
         const guide = result.entrypoint;
         if (guide) {
           const details = element('details');

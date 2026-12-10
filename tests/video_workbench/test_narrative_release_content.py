@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 
 from test_narrative_learning_service import Engine, learn
 from video_workbench.narrative_learning_service import NarrativeLearningService
@@ -77,6 +77,51 @@ def test_release_projects_stable_cards_and_preserves_provenance(tmp_path):
     altered['comparison'].pop()
     with pytest.raises(ServiceError, match='narrative_wikiskill_release_content_invalid'):
         validate_narrative_content('script', altered, [(skill, None)])
+
+
+def test_script_release_freezes_latest_success_for_current_transcript(tmp_path):
+    class WholeEngine(DecisionEngine):
+        def analyze_whole_script(self, study, transcript, *, deadline_at, stopping):
+            result = super().analyze_whole_script(study, transcript, deadline_at=deadline_at, stopping=stopping)
+            result['throughline'] = '追问证据如何改变答案' + str(len(self.whole_scripts))
+            segment = transcript['segments'][0]
+            result['chapters'] = [dict(id='chapter-1', title='带着问题看结果', purpose='先说明要判断什么',
+                start_seconds=0, end_seconds=8, development='从旧结果看新条件', transition='回收开场问题',
+                pacing='先看再解释', evidence=[dict(segment, text='不应随发布携带的转写文本')])]
+            return result
+
+    owner, domain = 'alice', 'script'
+    library = NarrativeLearningService(tmp_path / 'learning.db', WholeEngine(), publication_mode='automatic')
+    source_id = learn(library, domain, 0)['id']
+    legacy = library.publish_wikiskill(owner, domain, 'before-analysis')
+    assert legacy['whole_script_count'] == 0
+    first = library.submit_whole_script(owner, domain, 'whole-first', source_id)
+    assert library.advance()
+    detail = library.get_source(owner, domain, source_id)
+
+    first_release = library.publish_wikiskill(owner, domain, 'after-first-analysis')
+    assert first_release['whole_script_count'] == 1
+    saved = library.get_wikiskill_release(owner, domain, first_release['id'])
+    case, = saved['content']['whole_scripts']
+    assert case['analysis_id'] == first['id']
+    assert case['transcript_sha256'] == digest(detail['transcript']['segments'])
+    assert case['analysis_sha256'] == digest(detail['whole_script']['result'])
+    assert case['chapters'][0]['evidence'] == [dict(id='speech-1', start_seconds=0, end_seconds=2)]
+    assert case['source_id'] == source_id and case['source_title'] == '山脉'
+
+    second = library.submit_whole_script(owner, domain, 'whole-second', source_id, rerun=True)
+    pending = library.publish_wikiskill(owner, domain, 'pending-second-analysis')
+    assert library.get_wikiskill_release(owner, domain, pending['id'])['content']['whole_scripts'] == [case]
+    assert library.advance()
+    latest = library.publish_wikiskill(owner, domain, 'after-second-analysis')
+    latest_case, = library.get_wikiskill_release(owner, domain, latest['id'])['content']['whole_scripts']
+    assert latest_case['analysis_id'] == second['id'] and latest_case['throughline'] != case['throughline']
+
+    library.correct_transcript(owner, domain, 'revise', source_id, 1, 'speech-1', '山地', impact='wording')
+    corrected = library.publish_wikiskill(owner, domain, 'after-transcript-correction')
+    assert corrected['whole_script_count'] == 0
+    assert library.get_wikiskill_release(owner, domain, first_release['id']) == saved
+    assert library.publish_wikiskill(owner, domain, 'after-first-analysis') == first_release
 
 
 

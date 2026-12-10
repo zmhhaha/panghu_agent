@@ -317,7 +317,7 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(
     client, app, _, project = env
     matched = []
 
-    def record_matching(document, owner, domains):
+    def record_matching(document, owner, domains, *, snapshots=None):
         matched.append(document['instruction'])
         return []
 
@@ -345,6 +345,69 @@ def test_planner_freezes_optional_guidance_after_knowledge_matching(
     assert replay.status_code == 202 and replay.json()['id'] == operation_id
     assert store.operation(operation_id)['document']['instruction'] == frozen
     assert matched == [instruction]
+
+
+def test_rag_joint_plan_pins_relevant_whole_script_case(env, monkeypatch):
+    client, app, gateway, project = env
+    case = dict(source_id='gpu-explainer', source_title='GPU 和 CPU 到底哪里不一样',
+        source_url='https://www.bilibili.com/video/BV1abc12345A/',
+        source_href='/dev/scripts/?view=sources&id=gpu-explainer',
+        analysis_id='gpu-analysis', analysis_sha256='a' * 64, transcript_revision=2,
+        chapters=[dict(id='chapter-1', title='先给速度反差'), dict(id='chapter-2', title='走完一次生成'),
+                  dict(id='chapter-3', title='拆解读写耗时')], setup_payoffs=[],
+        reuse=[dict(principle='先给出同一任务的反差，再固定任务规模、拆开各环节的耗时。',
+            how_to_apply='用同一个模型的同一个字作为共同参照，检验哪一步解释了差距。',
+            limitations='如果两条路径的内容不同，单个比例不能归因。',
+            chapter_ids=['chapter-1', 'chapter-3'])])
+    unrelated = dict(case, source_id='unrelated', source_title='用色温组织画面',
+        reuse=[dict(principle='用冷暖色突出材质。', how_to_apply='用柔和的光线区分背景。',
+                    limitations='只有具备统一布光时适用。')])
+    release = dict(id='script-v5', sequence=5, sha256='b' * 64, targets=[],
+        content=dict(whole_scripts=[unrelated, case]))
+
+    class Library:
+        snapshots = 0
+
+        def narrative_snapshots(self, owner, domains):
+            self.snapshots += 1
+            assert domains == ('script', 'storyboard')
+            return {'script': (release, ()), 'storyboard': (None, ())}
+
+        def search_skills(self, *args, **kwargs):
+            return []
+
+    library = Library()
+    monkeypatch.setattr(app.state.store, 'narrative_library', library)
+    brief = dict(goal='同一个问题怎样随证据改变，如何核对答案。')
+    instruction = '用同一问题和两份版本资料做视觉对照。'
+    submitted = start(client, project, brief=brief, instruction=instruction)
+    assert submitted.status_code == 202, submitted.text
+    operation_id = submitted.json()['id']
+    expected = dict(release_id='script-v5', release_sequence=5, release_sha256='b' * 64,
+        cases=[{key: value for key, value in case.items() if key not in {'chapters', 'setup_payoffs', 'reuse'}}])
+    expected['cases'][0]['matched_goals'] = ['围绕同一参照比较差异', '逐步讲清作用机制', '检验证据与结论的适用范围']
+    assert submitted.json()['whole_script_references'] == expected
+    frozen = app.state.joint_plan_store.operation(operation_id)
+    assert frozen['document']['project']['script'] == project['script']
+    assert frozen['document']['project']['style'] == project['style']
+    assert frozen['document']['instruction'].startswith(instruction)
+    assert case['reuse'][0]['principle'] in frozen['document']['instruction']
+    assert '第1章「先给速度反差」→第2章「走完一次生成」→第3章「拆解读写耗时」' in frozen['document']['instruction']
+    assert case['source_url'] not in frozen['document']['instruction']
+    assert unrelated['source_title'] not in frozen['document']['instruction']
+    assert frozen['input_sha256'] == digest(frozen['document'])
+
+    # Advance the active release before upload. The request must still use the recorded edition.
+    release['id'] = 'script-v6'
+    release['sequence'] = 6
+    assert start(client, project, brief=brief, instruction=instruction).json()['whole_script_references'] == expected
+    assert library.snapshots == 1
+    app.state.joint_plan_workflow.tick()
+    response = client.get(f'/api/projects/{project["id"]}/joint-plan').json()
+    assert gateway.submits == 1
+    assert response['instruction'] == instruction
+    assert response['operation']['whole_script_references'] == expected
+    assert response['versions'][0]['whole_script_references'] == expected
 
 
 def test_empty_project_can_plan_before_any_storyboard_then_explicitly_adopt(env):

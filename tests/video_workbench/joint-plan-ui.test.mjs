@@ -144,6 +144,29 @@ test('advanced release selection is made once at planning and never publishes or
   assert.equal(Object.hasOwn(defaultIntent.body, 'library_release_id'), false);
 });
 
+test('readable case receipts follow the latest operation or its displayed version', async () => {
+  const h = harness(), sourceId = 'b'.repeat(32);
+  const references = { release_sequence: 5, cases: [
+    { source_id: sourceId, source_title: '用同一问题贯穿全片', matched_goals: ['首尾呼应'] },
+  ] };
+  h.state.data.operation = { id: 'op-1', status: 'failed', whole_script_references: references };
+  await h.load();
+  const operationCases = h.$('joint-plan-operation-script-cases');
+  assert.equal(operationCases.hidden, false);
+  assert.match(operationCases.textContent, /最近一次任务已提供 1 部整剧本案例 · 剧本 WikiSkill V5/);
+  const link = operationCases.children[0].children[1].children[0].children[0];
+  assert.equal(link.href, '/dev/scripts/?view=sources&id=' + sourceId);
+  assert.match(operationCases.textContent, /匹配目标 · 首尾呼应/);
+  assert.doesNotMatch(h.$('joint-plan-review').textContent, /整剧本案例/);
+
+  const [proposal] = h.state.data.versions;
+  proposal.whole_script_references = references;
+  h.state.data.operation = { ...h.state.data.operation, status: 'completed', version_id: proposal.id };
+  await h.load();
+  assert.equal(operationCases.hidden, true);
+  assert.match(h.$('joint-plan-review').textContent, /本方案已提供 1 部整剧本案例 · 剧本 WikiSkill V5/);
+});
+
 test('WikiSkill is on for each new planning draft and explicit off never carries a release selection', async () => {
   assert.equal(jointPlanDraft().use_wikiskill, true);
   const disabled = createJointPlanRequest(project(), { ...jointPlanDraft(), use_wikiskill: false });

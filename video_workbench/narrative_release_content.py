@@ -31,6 +31,46 @@ _ENTRYPOINTS = {
 _LIBRARY_PAGES = {'script': '/dev/scripts/', 'storyboard': '/dev/storyboards/'}
 
 
+def freeze_whole_script_case(source_id, source, analysis, result):
+    """Project the learned structure into a release without storing transcript text."""
+    if result.get('schema_version') != 'video.whole-script-study.v1' or not result.get('chapters'):
+        return None
+
+    def compact(text, limit=240):
+        text = text.strip()
+        return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
+
+    def evidence(row):
+        return {key: row[key] for key in ('id', 'start_seconds', 'end_seconds')}
+
+    chapters = [
+        dict(id=row['id'], title=compact(row['title']), start_seconds=row['start_seconds'],
+             end_seconds=row['end_seconds'], purpose=compact(row['purpose']),
+             development=compact(row['development']), transition=compact(row['transition']),
+             pacing=compact(row['pacing']), evidence=[evidence(item) for item in row['evidence']])
+        for row in result['chapters']
+    ]
+    setup_payoffs = [
+        dict(setup_chapter_id=row['setup_chapter_id'], payoff_chapter_id=row['payoff_chapter_id'],
+             setup=compact(row['setup']), payoff=compact(row['payoff']),
+             setup_evidence=evidence(row['setup_evidence']), payoff_evidence=evidence(row['payoff_evidence']))
+        for row in result['setup_payoffs']
+    ]
+    reuse = [
+        dict(principle=compact(row['principle']), how_to_apply=compact(row['how_to_apply']),
+             limitations=compact(row['limitations']), chapter_ids=list(row['chapter_ids']))
+        for row in result['reuse']
+    ]
+    return dict(
+        source_id=source_id, source_title=source['title'], source_url=source['url'],
+        source_href=f"{_LIBRARY_PAGES['script']}?view=sources&id={source_id}",
+        duration_seconds=source['duration_seconds'], analysis_id=analysis['id'],
+        transcript_revision=analysis['transcript_revision'], transcript_sha256=analysis['transcript_sha256'],
+        analysis_sha256=digest(result), throughline=compact(result['throughline'], 480),
+        chapters=chapters, setup_payoffs=setup_payoffs, reuse=reuse,
+    )
+
+
 def source_evidence_kind(domain, source, coverage):
     if source.get('evidence_kind'):
         return source['evidence_kind']

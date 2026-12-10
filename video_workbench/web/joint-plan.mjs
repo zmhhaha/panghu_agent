@@ -132,7 +132,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
   let library = null, libraryUnavailable = false;
-  let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null;
+  let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null, operationCasesKey = null;
   let objectiveEditors = [];
   const current = () => getContext();
   const same = context => current().project?.id === context.project?.id && current().epoch === context.epoch;
@@ -174,6 +174,30 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (!list.children.length) list.append(text('li', fallback));
     parent.append(list);
   };
+
+  function wholeScriptDetails(references, label) {
+    if (!Array.isArray(references?.cases) || !references.cases.length) return null;
+    const details = text('details'), list = text('ul');
+    const version = Number.isInteger(references.release_sequence) ? ` · 剧本 WikiSkill V${references.release_sequence}` : '';
+    details.append(text('summary', `${label}已提供 ${references.cases.length} 部整剧本案例${version}`));
+    for (const entry of references.cases) {
+      const name = entry.source_title || '原片剧本';
+      const item = text('li');
+      if (/^[a-f0-9]{32}$/.test(entry.source_id)) {
+        const link = text('a', name, 'text-button');
+        link.href = '/dev/scripts/?view=sources&id=' + entry.source_id;
+        item.append(link);
+      } else {
+        item.append(text('span', name));
+      }
+      if (Array.isArray(entry.matched_goals) && entry.matched_goals.length) {
+        item.append(text('p', '匹配目标 · ' + entry.matched_goals.join('、'), 'field-note'));
+      }
+      list.append(item);
+    }
+    details.append(list);
+    return details;
+  }
 
   function reviewObjective(parent, project, version, scene, editable) {
     const original = objectiveValues(scene.communication_objective);
@@ -219,6 +243,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const editorial = version.editorial_review;
     const passed = !editorial || editorial.status === 'approved';
     target.append(text('h3', passed ? '整片方案' : '联合策划草案'));
+    const scriptCases = wholeScriptDetails(version.whole_script_references, '本方案');
+    if (scriptCases) target.append(scriptCases);
     if (editorial) {
       const section = text('section');
       section.append(text('h4', '剧本与分镜评审'));
@@ -429,6 +455,16 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
+    const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
+      ? null : operation?.whole_script_references;
+    const caseKey = JSON.stringify([operation?.id, operationReferences]);
+    if (operationCasesKey !== caseKey) {
+      operationCasesKey = caseKey;
+      const container = $('joint-plan-operation-script-cases');
+      const details = wholeScriptDetails(operationReferences, '最近一次任务');
+      container.replaceChildren(...(details ? [details] : []));
+      container.hidden = !details;
+    }
     wikiskillUsage.render(project, selected, versions);
     if (selected && !prefersCurrentPlan(context, data)) choosePlan(context, selected.id, false);
     const options = versions.map((version, index) => {
@@ -485,6 +521,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const eligible = !context.readOnly && context.configured && fresh && selected?.adoptable === true
       && !selected.stale && !adopted && !incompatible;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
+      selected?.whole_script_references,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;

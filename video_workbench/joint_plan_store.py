@@ -22,6 +22,7 @@ from .mixed_rendering import (
 )
 from .audio_store import speech_options
 from .explanation_store import scene_visual_binding, visual_generation_description
+from .narrative_production import attach_whole_script_references
 from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
@@ -193,6 +194,8 @@ class JointPlanStore:
     @staticmethod
     def _public(op):
         value = {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
+        if 'whole_script_references' in op:
+            value['whole_script_references'] = op['whole_script_references']
         if 'editorial_review' in op:
             value['editorial_review'] = {key: op['editorial_review'].get(key) for key in ('status', 'error', 'job_id')}
         return value
@@ -430,7 +433,12 @@ class JointPlanStore:
                             brief=request['brief'], instruction=instruction,
                             method_delivery=None, allowed_engines=engines,
                             require_communication_objectives=True)
-            offered = self.store.add_narrative_references(document, owner, ('script', 'storyboard')) if use_wikiskill else []
+            domains = ('script', 'storyboard')
+            library = self.store.narrative_library
+            snapshots = (library.narrative_snapshots(self.store.narrative_publisher or owner, domains)
+                         if use_wikiskill and library is not None else None)
+            offered = (self.store.add_narrative_references(document, owner, domains, snapshots=snapshots)
+                       if use_wikiskill else [])
             document = validate_joint_plan_input(document)
             has_wikiskill_guidance = False
             if use_wikiskill:
@@ -442,6 +450,12 @@ class JointPlanStore:
                     if len(guided_instruction) <= 2000 and _size(guided) <= INPUT_MAX_BYTES:
                         document = guided
                         has_wikiskill_guidance = True
+            whole_script_references = None
+            if snapshots:
+                whole_script_references = attach_whole_script_references(document, snapshots['script'][0],
+                    user_instruction=request.get('instruction', ''))
+                if whole_script_references:
+                    document = validate_joint_plan_input(document)
             target_hints = getattr(self.skill_adapter, 'append_planning_target_hints', None)
             has_target_hints = False
             if use_wikiskill and library_binding is not None and callable(target_hints):
@@ -459,7 +473,9 @@ class JointPlanStore:
                 deadline_at=now + timeout, created_at=now, version_id=None)
             if offered and 'narrative_wikiskills' not in document:
                 op['offered_narrative_wikiskills'] = offered
-            if has_wikiskill_guidance or has_target_hints or capabilities is not None:
+            if whole_script_references:
+                op['whole_script_references'] = whole_script_references
+            if has_wikiskill_guidance or has_target_hints or capabilities is not None or whole_script_references:
                 op['user_instruction'] = request.get('instruction', '')
             if capabilities is not None:
                 op['rendering_capabilities'] = capabilities
@@ -800,6 +816,8 @@ class JointPlanStore:
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')
                 if offered:
                     version['offered_narrative_wikiskills'] = offered
+                if 'whole_script_references' in op:
+                    version['whole_script_references'] = op['whole_script_references']
                 if delivered is not None:
                     version['skill_tool_evidence'] = delivered['evidence']
                 admission = self._rendering_admission(version, op.get('rendering_capabilities'))
