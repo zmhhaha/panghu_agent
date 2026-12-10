@@ -135,7 +135,8 @@ def _role_capture(root, envelope, result, raw):
         require(raw[name] == value, 'mixed_rendering_admission_input_mismatch')
     document = (module.validate_joint_plan_input(decode_video_json(raw[module.INPUT_NAME]))
         if envelope.profile == 'video.joint-plan.v3' else module.validate_input(decode_video_json(raw[module.INPUT_NAME])))
-    expected_task = {'input_sha256': digest(document)}
+    expected_task = (module.planner_task(document, digest(document))
+        if envelope.profile == JOINT_PLAN_PROFILE else {'input_sha256': digest(document)})
     revision_manifest = None
     if 'revision_evidence_sha256' in envelope.task:
         require(envelope.profile == 'video.animation-film-module.v2' and REVISION_MANIFEST_NAME in inputs)

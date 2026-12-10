@@ -108,11 +108,13 @@ def test_extended_joint_plan_budget_adds_a_binding_without_changing_the_current_
     assert not policy.enabled and new_binding.revision != selector[1] and new_binding.acceptance is None
 
 
-@pytest.mark.parametrize(('profile', 'archived'), [
-    ('video.joint-plan.v3', 'video-joint-plan-v3'),
-    ('video.animation-film-module.v2', 'animation-film-module-v6'),
+@pytest.mark.parametrize(('profile', 'profile_revision', 'archived'), [
+    ('video.joint-plan.v3', '1', 'video-joint-plan-v3'),
+    ('video.joint-plan.v3', '2', 'video-joint-plan-v8'),
+    ('video.animation-film-module.v2', '1', 'animation-film-module-v6'),
+    ('video.resource-plan.v2', '1', None),
 ])
-def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_pool(monkeypatch, profile, archived):
+def test_staging_upgrade_preserves_old_pins_and_pool(monkeypatch, profile, profile_revision, archived):
     from agent_service.deploy.mixed_rendering_catalog import (
         prepare_joint_plan_upgrade_candidate, prepare_mixed_rendering_upgrade_candidate,
     )
@@ -120,14 +122,15 @@ def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_poo
 
     module = role(profile)
     with monkeypatch.context() as patch:
-        verify = module.verified_bundle
-        patch.setattr(module, 'BUNDLE_REVISION', archived)
-        patch.setattr(module, 'BUNDLE_ROOT', module.BUNDLE_ROOT.parent / archived)
-        patch.setattr(module, 'BUNDLE_MANIFEST_SHA256', module.HISTORICAL_BUNDLES[archived][1])
-        patch.setattr(module, 'verified_bundle', lambda: verify(archived))
+        if archived is not None:
+            verify = module.verified_bundle
+            patch.setattr(module, 'BUNDLE_REVISION', archived)
+            patch.setattr(module, 'BUNDLE_ROOT', module.BUNDLE_ROOT.parent / archived)
+            patch.setattr(module, 'BUNDLE_MANIFEST_SHA256', module.HISTORICAL_BUNDLES[archived][1])
+            patch.setattr(module, 'verified_bundle', lambda: verify(archived))
         manifests, _ = measure_mixed_rendering_bundle(profile)
         live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile, worker_image=IMAGE,
-            resource_manifests=manifests, source_pool_id='existing-pool')
+            resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=profile_revision)
     route = live['routes'][-1]
     binding = live['execution_bindings'][-1]
     selector = (binding['id'], binding['revision'])
@@ -138,7 +141,9 @@ def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_poo
     pool = live['kubernetes_workers'][-1]
     pool.update(enabled=True, uid_start=12000000, uid_count=65536)
     before = deepcopy(live)
-    args = dict(worker_image=IMAGE, resource_manifests=measure_mixed_rendering_bundle(profile)[0])
+    new_image = IMAGE.split('@', 1)[0] + '@sha256:' + 'd' * 64
+    args = dict(worker_image=new_image, resource_manifests=measure_mixed_rendering_bundle(profile)[0],
+                profile_revision=profile_revision)
     with pytest.raises(VideoCatalogError, match='existing_catalog_identity_conflict'):
         prepare_mixed_rendering_catalog(live, profile=profile, source_pool_id=pool['pool_id'], **args)
     if profile == 'video.joint-plan.v3':
@@ -161,6 +166,12 @@ def test_staging_upgrade_from_real_previous_bundle_keeps_old_pins_and_active_poo
     host, candidate_policy, candidate_binding = candidate_config(hosts[profile])
     assert not candidate_policy.enabled and candidate_binding.acceptance is None
     assert candidate_policy.execution_binding.bundle_revision == module.BUNDLE_REVISION
+    assert candidate_policy.revision == profile_revision
+    if profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION:
+        assert candidate_policy.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS
+    if profile == 'video.resource-plan.v2':
+        assert staged['capability_bundles'] == live['capability_bundles']
+        assert candidate_policy.image_digest == new_image.split('@', 1)[1]
 
 
 def test_vision_upgrade_keeps_v7_prompt_bundle_and_previous_environment():

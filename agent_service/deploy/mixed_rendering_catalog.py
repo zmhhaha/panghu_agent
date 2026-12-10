@@ -194,31 +194,42 @@ def prepare_joint_plan_budget_candidate(current, *, expected_binding_id, expecte
 
 
 def prepare_joint_plan_upgrade_candidate(current, *, expected_binding_id, expected_binding_revision,
-                                        worker_image, resource_manifests, runtime_revision=None,
+                                        worker_image, resource_manifests, runtime_revision=None, profile_revision='1',
                                         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     return prepare_mixed_rendering_upgrade_candidate(
         current, profile='video.joint-plan.v3', expected_binding_id=expected_binding_id,
         expected_binding_revision=expected_binding_revision, worker_image=worker_image,
-        resource_manifests=resource_manifests, runtime_revision=runtime_revision, model_proxy_url=model_proxy_url)
+        resource_manifests=resource_manifests, runtime_revision=runtime_revision,
+        profile_revision=profile_revision, model_proxy_url=model_proxy_url)
 
 
 def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_binding_id,
         expected_binding_revision, worker_image, resource_manifests, runtime_revision=None, revision_vision=False,
+        profile_revision='1',
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
-    """Prepare a disabled replacement for one active planner or author binding."""
-    require(profile in {'video.joint-plan.v3', 'video.animation-film-module.v2'}, 'mixed_rendering_profile_invalid')
+    """Prepare a disabled replacement and retain the active binding's immutable records."""
     role_module = role(profile)
+    require(profile_revision == '1'
+        or (profile, profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION),
+        'mixed_rendering_profile_revision_invalid')
     previous = registry(current)
     selector = (expected_binding_id, expected_binding_revision)
     original = next((row for row in current['routes']
-                     if (row['profile'], row['profile_revision']) == (profile, '1')), None)
+                     if (row['profile'], row['profile_revision']) == (profile, profile_revision)), None)
     require(original is not None and original['enabled']
             and (original['binding_id'], original['binding_revision']) == selector,
             'joint_plan_upgrade_active_binding_mismatch')
     old_binding = previous.binding(*selector)
-    require(old_binding.bundle.revision in role_module.HISTORICAL_BUNDLES
-        and (old_binding.bundle.revision != role_module.BUNDLE_REVISION
-            or revision_vision and old_binding.tool_environment.name == SKILL_TOOLS_ENVIRONMENT_NAME),
+    old_bundle = old_binding.bundle.revision
+    if profile == 'video.resource-plan.v2':
+        # The shared joint-input validator changes in the worker source. The
+        # resource role continues to use its existing prompt and task contract.
+        source_bundle_valid = old_bundle == role_module.BUNDLE_REVISION
+    else:
+        source_bundle_valid = old_bundle in role_module.HISTORICAL_BUNDLES and (
+            old_bundle != role_module.BUNDLE_REVISION
+            or revision_vision and old_binding.tool_environment.name == SKILL_TOOLS_ENVIRONMENT_NAME)
+    require(source_bundle_valid,
         'joint_plan_upgrade_source_bundle_invalid')
     pools = [pool for pool in current['kubernetes_workers'] if pool['enabled']
              and (pool.get('binding_id'), pool.get('binding_revision')) == selector]
@@ -232,7 +243,7 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
     candidate, hosts, report = prepare_mixed_rendering_catalog(
         staged, profile=profile, worker_image=worker_image, resource_manifests=resource_manifests,
         source_pool_id=pools[0]['pool_id'], runtime_revision=runtime_revision,
-        revision_vision=revision_vision, model_proxy_url=model_proxy_url)
+        revision_vision=revision_vision, profile_revision=profile_revision, model_proxy_url=model_proxy_url)
     replacement = candidate['routes'].pop()
     require(replacement['profile'] == profile and not replacement['enabled']
             and replacement['binding_revision'] != expected_binding_revision, 'joint_plan_upgrade_new_binding_required')

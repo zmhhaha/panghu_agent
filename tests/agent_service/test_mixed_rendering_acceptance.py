@@ -18,7 +18,7 @@ from agent_service.profiles import implementation
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
 )
-from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
+from agent_service.profiles.video_joint_plan_mixed_contract import PLAN_CONTENT_FIELDS, planning_method_task
 from agent_service.worker_entry import HostConfig, accepted_host
 from test_animation_review_catalog import IMAGE, public_config
 from test_candidate_scenario import synthetic_source_root_owner
@@ -32,7 +32,7 @@ def prepare(profile, profile_revision='1'):
         resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=profile_revision)
 
 
-def role_source(tmp_path, profile, *, profile_revision='1', **unused):
+def role_source(tmp_path, profile, *, profile_revision='1', refine=False, **unused):
     module = role(profile)
     if profile == 'video.animation-film-module.v2':
         context = module_document('three')
@@ -40,6 +40,9 @@ def role_source(tmp_path, profile, *, profile_revision='1', **unused):
     else:
         context, raw = plan()
         if profile == 'video.joint-plan.v3':
+            if refine:
+                context['refinement'] = dict(version_id='prior-candidate', notes=['Keep the visual layout.'],
+                    previous_plan={field: deepcopy(raw[field]) for field in PLAN_CONTENT_FIELDS})
             context['skill_catalog'] = freeze_skill_catalog([], recipient_owner='author', consumer_id='planner',
                 task_sha256=digest(planning_method_task(context)), allowed_engines=context['allowed_engines'])
             raw.update(input_sha256=digest(context), skill_decisions=[])
@@ -62,8 +65,10 @@ def role_source(tmp_path, profile, *, profile_revision='1', **unused):
         target.write_bytes(item.content())
     captures.save(workspace / 'output.json', raw)
     attempt = str(uuid4())
+    task = (module.planner_task(context, digest(context)) if profile == JOINT_PLAN_PROFILE
+        else dict(input_sha256=digest(context)))
     envelope = SimpleNamespace(profile=profile, profile_revision=profile_revision, attempt_id=attempt,
-        task=dict(input_sha256=digest(context)), inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
+        task=task, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
     handler = implementation(profile, profile_revision)
     proof = StopEvidence(attempt, True, ('synthetic-writer',))
     if profile == 'video.resource-plan.v2':
@@ -113,6 +118,25 @@ def test_extended_joint_plan_capture_can_be_technically_accepted(tmp_path, monke
     deadlines = {row['metadata']['name'].rsplit('-', 1)[-1]: row['spec']['activeDeadlineSeconds']
         for row in captures.read(root / 'manifest.json')['items'] if row['kind'] == 'Pod'}
     assert deadlines == {'proxy': JOINT_PLAN_TIMEOUT_SECONDS + 180, 'worker': JOINT_PLAN_TIMEOUT_SECONDS + 90}
+
+
+def test_refinement_admission_binds_task_marker_to_the_frozen_plan(tmp_path):
+    profile = JOINT_PLAN_PROFILE
+    revision = JOINT_PLAN_TIMEOUT_PROFILE_REVISION
+    (context, files, artifacts), attempt = role_source(tmp_path, profile, profile_revision=revision, refine=True)
+    root = tmp_path / 'candidate-output'
+    for name, raw in files.items():
+        captures.save(root / name, raw)
+    for item in artifacts:
+        captures.save(root / item.name, item.content())
+    task = role(profile).planner_task(context, digest(context))
+    envelope = SimpleNamespace(profile=profile, profile_revision=revision, attempt_id=attempt,
+        task=task, inputs=[InlineFile.from_bytes(name, raw) for name, raw in files.items()])
+    result = SimpleNamespace(artifacts=artifacts)
+    assert admission._role_capture(root, envelope, result, {})[0] == context
+    envelope.task = dict(input_sha256=task['input_sha256'])
+    with pytest.raises(ServiceError, match='mixed_rendering_admission_input_mismatch'):
+        admission._role_capture(root, envelope, result, {})
 
 
 @pytest.mark.parametrize('profile', PROFILES)
