@@ -1,0 +1,147 @@
+"""The silent candidate has its own frozen clock and carries no narration."""
+from copy import deepcopy
+import json
+
+import pytest
+
+from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
+from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
+from video_workbench.hyperframes_film_project import _film
+from video_workbench.mixed_rendering import default_choices
+from video_workbench.staged_silent_candidate import (
+    CANDIDATE_SCHEMA, INPUT_SCHEMA, SKIPPED_NARRATION, main, make_silent_candidate, validate_silent_candidate,
+)
+
+from test_joint_plan_gateway import document
+
+
+@pytest.fixture
+def staged():
+    planning = dict(document(), schema_version='video-joint-plan-input.v2')
+    source_text = planning['project']['script']
+    content = dict(schema_version=INPUT_SCHEMA, project_id='project', candidate_id='candidate',
+        planning_input=planning, brief=dict(audio_mode='silent', duration_range_frames=[90, 100]),
+        rendering_capabilities=dict(available_engines=['html-svg'], routes=[
+            dict(engine='html-svg', route='hyperframes-film', features=['scale', 'coverage'], audio_modes=['silent']),
+        ]))
+    segments = [dict(segment_id=segment_id, title=title, source_scene_ids=[], source_quotes=[source_text],
+        understanding='理解任务如何转入执行阶段。', key_points=['保持同一张任务卡。'], duration_seconds=2)
+        for segment_id, title in [('wait', '排队'), ('work', '处理')]]
+    script = dict(summary='显示任务经历的两个阶段。', understanding_goal='理解信息流。',
+        visual_style='蓝白线描。', continuity='使用同一张任务卡。', segments=segments)
+    state = dict(objects='蓝色任务卡', lighting='无阴影', palette='蓝白', typography='中文标签')
+    shots = []
+    for segment_id, shot_id, start, end in [('wait', 'enter', 0, 24), ('wait', 'hold', 24, 48),
+                                            ('work', 'take', 0, 48)]:
+        shots.append(dict(segment_id=segment_id, shot_id=shot_id, start_frame=start, end_frame=end,
+            visual_description='显示不同状态的任务卡。', visual_steps=['先画出任务卡，再标记状态。'],
+            visual_relation='同一张卡片按时间顺序移动。', expression='保持标签清楚。', delivery_note='',
+            spatial_review=None, technique_priority='ordinary', technique_reason='', entry_state=state,
+            exit_state=state, change_reason='', visual_beats=[
+                dict(id='change', start_frame=4, end_frame=end - start, description='卡片移动到指定位置。')],
+            cues=[dict(id=f'{shot_id}-cue', beat_id='change', frame=4)]))
+    choices = default_choices(['html-svg'])
+    selections = [dict(shot_id=shot['shot_id'], rendering_choices=choices,
+        layers=[], resource_needs=[], implementation='在指定帧更新位置。') for shot in shots]
+    groups = [dict(shot_ids=shot_ids, rendering_choices=choices,
+        options=[dict(engine='html-svg', reason='位置和字幕共用 SVG 时钟。', case_package_sha256=None)])
+        for shot_ids in [('enter', 'hold'), ('take',)]]
+    for group in groups:
+        group['shot_ids'] = list(group['shot_ids'])
+    outputs = dict(script=script, narration=dict(SKIPPED_NARRATION),
+        storyboard=dict(visual_setting_sha256=visual_setting_sha256(planning, script), shots=shots),
+        technical=dict(shot_selections=selections, scene_groups=groups,
+            resource_placements=[dict(resource_id='card', shot_id='hold', start_frame=4, frame_count=9)]))
+    return content, outputs
+
+
+def test_explicit_silent_handoff_keeps_visual_clock_and_actual_frame_range(staged):
+    content, outputs = staged
+    candidate = make_silent_candidate(content, outputs)
+    assert candidate['schema_version'] == CANDIDATE_SCHEMA
+    assert [row['step'] for row in candidate['stages']] == ['script', 'narration', 'storyboard', 'technical']
+    assert candidate['stages'][1]['result'] == SKIPPED_NARRATION
+    handoff = candidate['handoff']
+    assert handoff['fps'] == 24 and handoff['frame_count'] == 96
+    film = _film(handoff['film'], handoff['film_sha256'])
+    assert [row['clock_source'] for row in film['scenes']] == ['silent', 'silent']
+    assert [row['end_seconds'] for row in film['scenes']] == [2, 4]
+    assert all(row['narration'] == '' and row['audio_version_id'] is None for row in film['scenes'])
+    expected = dict(resource_id='card', shot_id='hold', start_frame=4, frame_count=9,
+        scene_id=film['scenes'][0]['scene_id'], scene_start_frame=28, global_start_frame=28)
+    assert handoff['resource_placements'] == [expected]
+    assert handoff['shot_clock']['hold']['cues'][0]['frame'] == 4
+    assert handoff['fact_review']['status'] == 'pending'
+    assert validate_silent_candidate(candidate, content) == candidate
+    with pytest.raises(ServiceError):
+        validate_joint_plan_result(candidate, digest(content['planning_input']), content['planning_input'])
+
+
+@pytest.mark.parametrize(('change', 'code'), [
+    ('narration', 'joint_plan_silent_narration_must_skip'),
+    ('brief', 'joint_plan_silent_brief_required'),
+    ('bad_quote', 'joint_plan_source_quote_not_found'),
+    ('bad_scene_order', 'joint_plan_scene_shot_coverage'),
+    ('duration', 'joint_plan_silent_duration_outside_brief'),
+    ('wrong_shot_beat', 'joint_plan_silent_cue_invalid'),
+    ('beat_edge', 'joint_plan_silent_cue_invalid'),
+    ('shot_gap', 'joint_plan_silent_shot_clock_invalid'),
+    ('vision_revision', 'joint_plan_storyboard_visual_setting_mismatch'),
+    ('resource_crosses_shot', 'joint_plan_silent_resource_placement_invalid'),
+    ('renderer', 'joint_plan_silent_rendering_unavailable'),
+    ('unread_case', 'joint_plan_scene_option_evidence_invalid'),
+])
+def test_silent_input_rejects_missing_or_changed_dependencies(staged, change, code):
+    content, outputs = staged
+    shots = outputs['storyboard']['shots']
+    if change == 'narration':
+        outputs['narration']['segments'] = []
+    elif change == 'brief':
+        content['brief']['audio_mode'] = 'narration'
+    elif change == 'bad_quote':
+        outputs['script']['segments'][0]['source_quotes'] = ['项目原稿没有这句话。']
+    elif change == 'bad_scene_order':
+        outputs['technical']['scene_groups'].reverse()
+    elif change == 'duration':
+        content['brief']['duration_range_frames'] = [101, 105]
+    elif change == 'wrong_shot_beat':
+        shots[0]['cues'][0]['beat_id'] = 'unbound'
+    elif change == 'beat_edge':
+        shots[0]['cues'][0]['frame'] = 24
+    elif change == 'shot_gap':
+        shots[1]['start_frame'] += 1
+    elif change == 'vision_revision':
+        outputs['script']['visual_style'] = '已改版。'
+    elif change == 'resource_crosses_shot':
+        outputs['technical']['resource_placements'][0]['frame_count'] = 21
+    elif change == 'renderer':
+        content['rendering_capabilities']['routes'][0]['audio_modes'] = ['narration']
+    else:
+        outputs['technical']['scene_groups'][0]['options'][0]['case_package_sha256'] = 'a' * 64
+    with pytest.raises(ServiceError, match=code):
+        make_silent_candidate(content, outputs)
+
+
+def test_changed_predecessor_or_handoff_receipt_cannot_validate(staged):
+    content, outputs = staged
+    candidate = make_silent_candidate(content, outputs)
+    altered = deepcopy(candidate)
+    altered['stages'][2]['input_sha256'] = '0' * 64
+    with pytest.raises(ServiceError, match='joint_plan_silent_stage_chain_invalid'):
+        validate_silent_candidate(altered, content)
+    altered = deepcopy(candidate)
+    altered['handoff']['resource_placements'][0]['global_start_frame'] = 27
+    with pytest.raises(ServiceError, match='joint_plan_silent_stage_chain_invalid'):
+        validate_silent_candidate(altered, content)
+
+
+def test_local_cli_validates_and_emits_the_candidate(staged, tmp_path, monkeypatch, capsys):
+    content, outputs = staged
+    frozen_input, stage_outputs = tmp_path / 'input.json', tmp_path / 'outputs.json'
+    frozen_input.write_bytes(canonical_bytes(content))
+    stage_outputs.write_bytes(canonical_bytes(outputs))
+    monkeypatch.setattr('sys.argv', ['staged_silent_candidate', str(frozen_input), str(stage_outputs)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert validate_silent_candidate(result, content) == result
