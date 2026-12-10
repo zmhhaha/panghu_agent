@@ -128,6 +128,9 @@ class ProductionRunStore:
                 audio_reuse_sha256=run['audio_reuse_sha256'], work_budget=deepcopy(run['work_budget']))
         if 'staged_recording_reuse' in run:
             result['staged_recording_reuse'] = deepcopy(run['staged_recording_reuse'])
+        if staged_review := run.get('staged_review'):
+            result['staged_preview_review'] = dict(candidate_version_id=staged_review['candidate_version_id'],
+                outstanding=deepcopy(staged_review.get('outstanding', [])))
         if 'narration_resumes' in run:
             result['narration_resumes'] = deepcopy(run['narration_resumes'])
         if 'export_retries' in run:
@@ -572,6 +575,47 @@ class ProductionRunStore:
 
     def _freeze(self, project, *, film_aware=False):
         return freeze_production_inputs(self.store, project, film_aware=film_aware)
+
+    def _freeze_staged_preview_review(self, db, run):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, validate_creative_result
+        from .staged_preview_evidence import freeze_preview_beats
+
+        adaptation = (run['frozen'].get('joint_plan') or {}).get('scene_adaptation')
+        if not adaptation or not run.get('rendering_route', {}).get('scenes'):
+            return
+        row = db.execute('SELECT document FROM joint_plan_versions WHERE id=? AND owner=? AND project_id=?',
+            (run['joint_plan_version_id'], run['owner'], run['project_id'])).fetchone()
+        if row is None:
+            return
+        version = json.loads(row['document'])
+        binding = version.get('staged')
+        mapping = (version.get('staged_adaptation') or {}).get('mapping')
+        if not binding or not mapping or 'creative_result_sha256' not in binding:
+            return
+        operation_id = version.get('source_operation_id', version['operation_id'])
+        row = db.execute('SELECT document FROM joint_plan_operations WHERE id=? AND owner=? AND project_id=?',
+            (operation_id, run['owner'], run['project_id'])).fetchone()
+        if row is None:
+            return
+        operation = json.loads(row['document'])
+        staged = operation.get('staged') or {}
+        creative = staged.get('creative_result')
+        if creative is None:
+            return
+        code = 'staged_preview_binding_invalid'
+        original_mapping = dict(adaptation, scenes=[{key: value for key, value in scene.items()
+            if key != 'project_scene_id'} for scene in adaptation['scenes']])
+        creative_input = make_creative_input(operation['document'], staged['binding'])
+        require(original_mapping == mapping
+                and digest(creative_input) == staged['creative_input_sha256'] == binding['creative_input_sha256']
+                and digest(creative) == staged['creative_result_sha256'] == binding['creative_result_sha256'], code, 409)
+        checked = validate_creative_result(creative, creative_input)
+        storyboard = next(step['result'] for step in checked['stages'] if step['step'] == 'storyboard')
+        if 'shots' in storyboard:
+            beats = freeze_preview_beats(adaptation, storyboard)
+            run['staged_review'] = dict(candidate_version_id=run['joint_plan_version_id'],
+                beats=beats, outstanding=[dict(scene_id=scene_id, beat_id=beat['beat_id'], shot_id=beat['shot_id'])
+                    for scene_id, scene_beats in beats.items() for beat in scene_beats])
 
     def _staged_scene_evidence(self, db, run, project, frozen, item, clock, mapping, shots):
         audio_version_id = item['audio_version_id']
@@ -1224,6 +1268,8 @@ class ProductionRunStore:
             requires_shot_review = any(scene.get('spatial_review') for scene in run['frozen']['scenes'])
             shot_review_ready = (self.shot_previews is not None and self.shot_previews.available
                                  and self._uses_film(run))
+            if shot_review_ready:
+                self._freeze_staged_preview_review(db, run)
             if requires_shot_review:
                 require(shot_review_ready, 'production_shot_spatial_review_unavailable', 503)
             if shot_review_ready and 'module_reuse' in run and requires_shot_review:

@@ -48,6 +48,35 @@ function harness() {
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
 
+test('production displays beat evidence for the current module and keeps unsampled beats outstanding', async () => {
+  const h = harness();
+  const assessment = { candidate_version_id: 'approved-plan', scene_id: 'p1-scene',
+    module_version_id: 'selected-module', status: 'insufficient_evidence', beats: [
+    { shot_id: 'drop', beat_status: 'passed', sampled: true },
+    { shot_id: 'spread', beat_status: 'insufficient_evidence', sampled: false },
+  ] };
+  const production = run({ status: 'running', phase: 'shot_preview', current: true, renderer_mode: 'hyperframes-film',
+    staged_preview_review: { candidate_version_id: 'approved-plan',
+      outstanding: [{ scene_id: 'p1-scene', beat_id: 'spread-cue', shot_id: 'spread' }] },
+    items: [{ scene_id: 'p1-scene', title: '示例段落', module_version_id: 'selected-module',
+      shot_preview: { staged_review: assessment } }],
+  });
+  h.state.data.runs = [production];
+  await h.load();
+  const items = h.$('production-run-items');
+  assert.match(items.textContent, /分镜节拍 · 待补验/);
+  assert.match(items.textContent, /drop · 已核对/);
+  assert.match(items.textContent, /spread · 未取样/);
+  production.items[0].module_version_id = 'new-module';
+  await h.load();
+  assert.match(items.textContent, /分镜节拍 · 1 项待补验/);
+  assert.doesNotMatch(items.textContent, /drop · 已核对/);
+  production.items[0].module_version_id = 'selected-module';
+  production.joint_plan_version_id = 'new-plan';
+  await h.load();
+  assert.doesNotMatch(items.textContent, /分镜节拍/);
+});
+
 test('live compatibility blocks an adopted mismatch and permits the available silent draft path',async()=>{
   const h=harness();
   h.state.context.renderingAdmission={compatible:false,audio_modes:[]};

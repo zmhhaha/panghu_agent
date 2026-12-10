@@ -402,7 +402,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   }
 
   function renderItems(run, history) {
-    const key = history ? JSON.stringify([run.project_id, run.id, run.status, run.audio_mode, run.renderer_mode, run.items]) : null;
+    const key = history ? JSON.stringify([run.project_id, run.id, run.joint_plan_version_id, run.status, run.audio_mode, run.renderer_mode,
+      run.items, run.staged_preview_review]) : null;
     if (key !== null && key === historyItemsKey) return;
     historyItemsKey = key;
     pauseArchivedAudio();
@@ -417,6 +418,25 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       const motion = animationReady(run, item) ? run.renderer_mode==='scene-space' ? '共用场景已准备' : '动画候选已生成'
         : stopped ? '动画尚未完成' : operation ? '正在制作动画' : '动画待制作';
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
+      const stagedReview = run.staged_preview_review;
+      const outstanding = stagedReview && stagedReview.candidate_version_id === run.joint_plan_version_id
+        ? stagedReview.outstanding?.filter(beat => beat.scene_id === item.scene_id) ?? [] : [];
+      const assessment = item.shot_preview?.staged_review;
+      if (assessment && item.module_version_id && assessment.module_version_id === item.module_version_id
+          && assessment.candidate_version_id === run.joint_plan_version_id && assessment.scene_id === item.scene_id) {
+        const labels = { pending: '评审中', cancelled: '已取消', environment_failure: '预演环境异常',
+          insufficient_evidence: '待补验', needs_revision: '需修改镜头', technique_infeasible: '需调整制作选型',
+          passed: '已核对' };
+        node.append(text('span', `分镜节拍 · ${labels[assessment.status] ?? '待核对'}`));
+        for (const beat of assessment.beats ?? []) {
+          if (assessment.status === 'pending' || assessment.status === 'cancelled') break;
+          const outcome = beat.beat_status === 'insufficient_evidence' && !beat.sampled
+            ? '未取样' : labels[beat.beat_status];
+          node.append(text('p', `${beat.shot_id} · ${outcome ?? '待核对'}${beat.reason ? ` · ${beat.reason}` : ''}`));
+        }
+      } else if (outstanding.length) {
+        node.append(text('span', `分镜节拍 · ${outstanding.length} 项待补验`));
+      }
       if (history && item.audio_version_id) {
         const audio = text('audio');
         audio.controls = true;
