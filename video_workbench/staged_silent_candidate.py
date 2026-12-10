@@ -24,6 +24,7 @@ from agent_service.profiles.video_references import reference_urls
 from agent_service.video_shot_objective import validate_spatial_review
 
 from .hyperframes_film_limits import FPS, MAX_FRAMES
+from .production_resource_stage import production_plan
 from .spatial_rendering_route import planning_admission
 from .staged_plan_facts import build_staged_fact_review
 
@@ -269,15 +270,49 @@ def validate_silent_candidate(candidate, content, *, read_package_sha256s=()):
     return checked
 
 
+def plan_silent_resources(candidate, content, definitions, *, deadline_at, read_package_sha256s=()):
+    """Bind resource definitions to the validated shot clock before scheduling."""
+    checked = validate_silent_candidate(candidate, content, read_package_sha256s=read_package_sha256s)
+    handoff = checked['handoff']
+    placements = {row['resource_id']: row for row in handoff['resource_placements']}
+    code = 'joint_plan_silent_resource_plan_mismatch'
+    _fields(definitions, {'nodes', 'budget'})
+    nodes = definitions['nodes']
+    _require(type(nodes) is list and len(nodes) == len(placements), code)
+    bound_nodes, seen = [], set()
+    for node in nodes:
+        _require(type(node) is dict and type(node.get('id')) is str, code)
+        node_id = node['id']
+        placement = placements.get(node_id)
+        _require(placement is not None and node_id not in seen, code)
+        seen.add(node_id)
+        location = dict(scene_id=placement['scene_id'], start_frame=placement['scene_start_frame'])
+        timing = dict(fps=handoff['fps'], frame_count=placement['frame_count'])
+        _require(node.get('placement', location) == location
+                 and node.get('local_timing', timing) == timing, code)
+        bound_nodes.append(dict(node, placement=location, local_timing=timing))
+    frozen = dict(scenes=[dict(id=row['scene_segment_id']) for row in handoff['scene_mapping']])
+    return production_plan(dict(nodes=bound_nodes, budget=definitions['budget']), frozen,
+                           deadline_at=deadline_at, audio_mode='silent')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Validate an explicit silent candidate and emit its 24 fps handoff.')
     parser.add_argument('input', type=Path, help='Frozen silent candidate input JSON')
     parser.add_argument('outputs', type=Path, help='The four silent candidate stage outputs as JSON')
+    parser.add_argument('--resources', type=Path, help='Resource definitions to bind to the silent shot clock')
+    parser.add_argument('--deadline-at', type=float, help='Resource plan deadline in Unix seconds')
     args = parser.parse_args()
+    if (args.resources is None) != (args.deadline_at is None):
+        parser.error('--resources and --deadline-at must be supplied together')
     try:
         content = decode_video_json(args.input.read_bytes())
         outputs = decode_video_json(args.outputs.read_bytes())
         candidate = make_silent_candidate(content, outputs)
+        if args.resources is not None:
+            definitions = decode_video_json(args.resources.read_bytes())
+            resources = plan_silent_resources(candidate, content, definitions, deadline_at=args.deadline_at)
+            candidate = dict(candidate=candidate, resource_plan=resources)
     except (ServiceError, ValueError, OSError) as error:
         parser.exit(2, str(error) + '\n')
     print(canonical_bytes(candidate).decode('utf-8'))

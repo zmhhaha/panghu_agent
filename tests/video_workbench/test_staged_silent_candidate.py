@@ -10,7 +10,8 @@ from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting
 from video_workbench.hyperframes_film_project import _film
 from video_workbench.mixed_rendering import default_choices
 from video_workbench.staged_silent_candidate import (
-    CANDIDATE_SCHEMA, INPUT_SCHEMA, SKIPPED_NARRATION, main, make_silent_candidate, validate_silent_candidate,
+    CANDIDATE_SCHEMA, INPUT_SCHEMA, SKIPPED_NARRATION, main, make_silent_candidate,
+    plan_silent_resources, validate_silent_candidate,
 )
 
 from test_joint_plan_gateway import document
@@ -134,6 +135,31 @@ def test_changed_predecessor_or_handoff_receipt_cannot_validate(staged):
     altered['handoff']['resource_placements'][0]['global_start_frame'] = 27
     with pytest.raises(ServiceError, match='joint_plan_silent_stage_chain_invalid'):
         validate_silent_candidate(altered, content)
+
+
+def test_silent_resource_graph_uses_the_frozen_shot_interval(staged):
+    content, outputs = staged
+    candidate = make_silent_candidate(content, outputs)
+    node = dict(id='card', kind='animation', producer='manim', objective='Move the task card.',
+        inputs=dict(resource_authoring=dict(kind='manim', width=320, height=180,
+            frame_count=9, global_start_frame=0, seed=7)),
+        dependencies=[], required_capabilities=['manim'], key_effects=[])
+    definitions = dict(nodes=[node], budget=dict(max_attempts=1, max_attempts_per_node=1))
+    plan = plan_silent_resources(candidate, content, definitions, deadline_at=300)
+    planned, = plan['nodes']
+    assert planned['placement'] == dict(scene_id=candidate['handoff']['film']['scenes'][0]['scene_id'],
+                                         start_frame=28)
+    assert planned['local_timing'] == dict(fps=24, frame_count=9)
+    assert planned['inputs']['resource_authoring']['global_start_frame'] == 0
+    assert planned['dependencies'] == []
+
+    node['placement'] = dict(planned['placement'], start_frame=29)
+    with pytest.raises(ServiceError, match='joint_plan_silent_resource_plan_mismatch'):
+        plan_silent_resources(candidate, content, definitions, deadline_at=300)
+    del node['placement']
+    node['inputs']['resource_authoring']['frame_count'] = 10
+    with pytest.raises(ServiceError, match='production_resource_local_clock_required'):
+        plan_silent_resources(candidate, content, definitions, deadline_at=300)
 
 
 def test_local_cli_validates_and_emits_the_candidate(staged, tmp_path, monkeypatch, capsys):
