@@ -28,7 +28,10 @@ def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=
     scope = SimpleNamespace(pod_uid='offline-pod',request_sha256='a'*64,
         execution_binding_sha256='b'*64,attempt_id='offline-attempt',agent_uid=2100000000,preview_uid=2100000001)
     envelope = SimpleNamespace(request_sha256='a'*64,execution_binding=SimpleNamespace(sha256='b'*64),inputs=[])
-    secrets = SimpleNamespace(model_proxy_token=SecretStr('offline-unusable'),receipt_key_hex=SecretStr('c'*64))
+    step_tokens = ({step: SecretStr('offline-' + step) for step in ('script', 'narration', 'storyboard')}
+                   if profile == 'video.joint-plan-creative.v1' else None)
+    secrets = SimpleNamespace(model_proxy_token=SecretStr('offline-unusable'),
+        model_proxy_step_tokens=step_tokens, receipt_key_hex=SecretStr('c' * 64))
     policy = SimpleNamespace(name=profile,revision='1',engine='pi')
     config = SimpleNamespace(model=SimpleNamespace(model='offline',proxy_base_url=origin+'/v1'),engine='pi')
     package = dict(config={},scope=scope,envelope=envelope,secrets=secrets,harness_sha256='d'*64)
@@ -58,6 +61,8 @@ def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=
             if url.endswith('/probe/register'):
                 return SimpleNamespace(raise_for_status=lambda:None,json=lambda:package)
             assert url.endswith('/v1/responses')
+            expected_token = 'offline-script' if step_tokens else 'offline-unusable'
+            assert kwargs['headers']['Authorization'] == 'Bearer ' + expected_token
             events.append('connectivity')
             return httpx.Response(200,json=dict(status='completed' if echo_complete else 'incomplete',
                 output=[dict(type='message',content=[dict(type='output_text',text='CANDIDATE_MODEL_OK')])]))
@@ -90,7 +95,8 @@ def worker_boundary(probe, monkeypatch, profile, *, failure=None, echo_complete=
     return origin, events, drivers, ReachedStart
 
 
-@pytest.mark.parametrize('profile',['video.joint-plan.v3','video.animation-film-module.v2','video.resource-plan.v2'])
+@pytest.mark.parametrize('profile', ['video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2',
+                                     'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1'])
 @pytest.mark.parametrize('failure',['resource_integrity_failed','version_probe_failed'])
 def test_local_readiness_failure_spends_zero_connectivity_calls(probe,monkeypatch,profile,failure):
     from agent_service.runtime import RuntimeExecutionError
@@ -101,7 +107,8 @@ def test_local_readiness_failure_spends_zero_connectivity_calls(probe,monkeypatc
     assert drivers == []
 
 
-@pytest.mark.parametrize('profile',['video.joint-plan.v3','video.animation-film-module.v2','video.resource-plan.v2'])
+@pytest.mark.parametrize('profile', ['video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2',
+                                     'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1'])
 def test_completed_echo_upgrades_model_only_after_native_checks(probe,monkeypatch,profile):
     origin,events,drivers,reached=worker_boundary(probe,monkeypatch,profile)
     # _record_candidate_round_trip uses dataclasses.replace on real settings.
@@ -147,7 +154,7 @@ def test_runtime_diagnostic_exposes_only_reviewed_code(probe):
     assert 'runtime_error_code' not in unknown and 'arbitrary' not in json.dumps(unknown)
 
 
-@pytest.mark.parametrize('role',['joint','film','resource'])
+@pytest.mark.parametrize('role', ['joint', 'film', 'resource', 'creative', 'technical'])
 def test_real_new_factory_remains_unready_until_completed_echo(probe,monkeypatch,tmp_path,role):
     from dataclasses import replace
     from agent_service import resources, skill_tools
@@ -156,24 +163,34 @@ def test_real_new_factory_remains_unready_until_completed_echo(probe,monkeypatch
     from agent_service.worker_api import WorkerHost
     from agent_service.worker_entry import HostConfig, host_policy
     from test_mixed_rendering_acceptance import prepare
-    profile={'joint':'video.joint-plan.v3','film':'video.animation-film-module.v2',
-        'resource':'video.resource-plan.v2'}[role]
+    profile = {'joint': 'video.joint-plan.v3', 'film': 'video.animation-film-module.v2',
+        'resource': 'video.resource-plan.v2', 'creative': 'video.joint-plan-creative.v1',
+        'technical': 'video.joint-plan-technical.v1'}[role]
     _, hosts, _=prepare(profile)
     config=HostConfig.model_validate(hosts[profile])
     policy=host_policy(config)
     monkeypatch.setattr(probe,'CONTROL',tmp_path)
     monkeypatch.setattr(resources,'measured_package',lambda *args:(tmp_path,tmp_path/'manifest.json','a'*64,
         (tmp_path/'SKILL.md',),('b'*64,)))
-    monkeypatch.setattr(skill_tools,'verified_skill_tools_extensions',lambda:())
+    monkeypatch.setattr(skill_tools, 'verified_skill_tools_extensions', lambda _environment: ())
     monkeypatch.setattr(PiRuntime,'_verify_resources',lambda self:None)
     monkeypatch.setattr(PiRuntime,'_readiness_versions',lambda self:('0.99.2','24.22.1'))
     scope=SimpleNamespace(agent_uid=2100000000,preview_uid=2100000001)
-    credentials=SimpleNamespace(model_proxy_token=SecretStr('offline-unusable'))
+    tokens = ({step: SecretStr('offline-' + step) for step in ('script', 'narration', 'storyboard')}
+              if role == 'creative' else None)
+    credentials = SimpleNamespace(model_proxy_token=SecretStr('offline-unusable'), model_proxy_step_tokens=tokens)
     measured=dict(isolation=dict.fromkeys(('control_unreadable','input_write_denied','caps_empty',
         'no_new_privileges','read_only_mount_measured','arbitrary_mount_denied',
         'detached_writers_stopped','private_kernel_scope'),True))
     driver=probe.build_candidate_driver(config,credentials,scope,SimpleNamespace(consumed=False),measured)
     assert type(driver.runtime) is PiRuntime
+    if role == 'creative':
+        assert not driver.runtime.settings.model_env
+        assert driver.runtime.settings.model_step_tokens == {
+            step: token.get_secret_value() for step, token in tokens.items()}
+    else:
+        assert driver.runtime.settings.model_env == {'AGENT_MODEL_API_KEY': 'offline-unusable'}
+        assert not driver.runtime.settings.model_step_tokens
     assert driver.runtime.settings.model_verified is False and not driver.ready
     host=WorkerHost(replace(policy,enabled=True),driver,tmp_path/'control',tmp_path/'work',b'x'*32)
     with pytest.raises(ServiceError,match='worker_not_ready'):

@@ -33,6 +33,10 @@ from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
     _read_operator_json, build_pi_runtime_settings, host_policy, PI_ADAPTER_REVISION)
 
 
+STAGED_CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
+STAGED_TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
+STAGED_JOINT_PLAN_PROFILES = {STAGED_CREATIVE_PROFILE, STAGED_TECHNICAL_PROFILE}
+
 PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'plan_initial', 'plan_options', 'prepare', 'generate', 'revise')} | {
     'research.generate.v1', 'research.revise.v1', 'research.plan.v1',
@@ -51,7 +55,7 @@ PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'video.resource-plan.v1', 'video.resource-plan.v2', 'video.joint-plan.v3', 'video.animation-wikiskill-compile.v1',
     'video.joint-plan.v2', 'video.joint-plan-editorial-review.v1',
     'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4', 'video.animation-collaboration.v1',
-    'video.animation-manim-recipe.v1'}
+    'video.animation-manim-recipe.v1'} | STAGED_JOINT_PLAN_PROFILES
 FIXTURE_PROFILES = {'ppt.plan_initial.v1', 'research.revise.v1'}
 CONTROL = Path('/run/agent-control')
 WORK = Path('/work')
@@ -200,6 +204,8 @@ class ProbeAuthority:
                 model_route_revision, reader=model_route_reader)
             self.model_route_preflight['phase'] = 'before_job_and_grant'
         require(type(uid) is int and 65536 <= uid <= 2**31 - 4)
+        if self.policy.name in STAGED_JOINT_PLAN_PROFILES:
+            require(scenario is not None, 'candidate_scenario_required')
         self.bootstrap, self.uid, self.scenario = bootstrap, uid, scenario
         if scenario is not None:
             require(scenario.document['profile'] == self.policy.name)
@@ -239,6 +245,10 @@ class ProbeAuthority:
                        (scenario.document['task'], scenario.files))
         from agent_service.profiles import implementation_for_binding
         implementation_for_binding(self.policy).validate_task(task)
+        model_limits = None
+        if self.bounded_review_candidate or self.policy.name in STAGED_JOINT_PLAN_PROFILES:
+            model_limits = dict(max_requests=24 if self.policy.name == STAGED_CREATIVE_PROFILE else 8,
+                                max_output_tokens=8192)
         refs = []
         for name, raw in sorted(files.items()):
             item = self.store.put_input('candidate-probe', 'administrator', name, raw)
@@ -251,8 +261,7 @@ class ProbeAuthority:
         request = JobRequest(profile=self.policy.name, profile_revision=self.policy.revision,
             business_ref='candidate-only:' + str(uuid4()), task=task, inputs=refs,
             timeout_seconds=timeout, execution_deadline_at=absolute,
-            **({'model_limits': dict(max_requests=8, max_output_tokens=8192)}
-                if self.bounded_review_candidate else {}))
+            **({'model_limits': model_limits} if model_limits is not None else {}))
         self.store.submit('candidate-probe', 'administrator', 'single-candidate-probe',
             request.model_dump(mode='json'), self.policy.pins())
         claimed = self.store.claim(lease_seconds=300, provisioning={self.policy.engine: 'kubernetes_per_attempt'})
@@ -268,6 +277,11 @@ class ProbeAuthority:
             agent_uid=uid, aux_uid=uid + 1)
         require(self.store.claim_worker_create(self.envelope.attempt_id, self.envelope.request_sha256))
         self.grant = self.proxy.issuer.issue(self.envelope, self.binding.model_policy)
+        self.step_grants = {}
+        if self.policy.name == STAGED_CREATIVE_PROFILE:
+            from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
+            self.step_grants = {step: self.proxy.issuer.issue(self.envelope, self.binding.model_policy, step=step)
+                                for step in CREATIVE_STAGES}
         self.registered = self.recorded = None
         self.staged_input_indices = set()
         self.worker_token = secrets.token_hex(24)
@@ -297,7 +311,8 @@ class ProbeAuthority:
                 secrets=dict(worker_token=self.worker_token, receipt_key_hex=self.receipt_key.hex(),
                     model_proxy_token=self.grant, model_proxy_attempt_id=self.envelope.attempt_id,
                     model_proxy_request_sha256=self.envelope.request_sha256,
-                    model_proxy_expires_at=self.envelope.deadline_at))
+                    model_proxy_expires_at=self.envelope.deadline_at,
+                    **({'model_proxy_step_tokens': dict(self.step_grants)} if self.step_grants else {})))
 
     def _staged_inputs(self):
         return bool(self.envelope.inputs and isinstance(self.envelope.inputs[0], StagedInputFile))
@@ -483,6 +498,10 @@ class ProbeAuthority:
                 pod_termination='external_operator_observation_required',
                 unverified=['external_actual_pod_image_and_security_context', 'external_pod_termination',
                     'other_profiles_and_engines', 'full_production_acceptance_suite'])
+            if self.policy.name in STAGED_JOINT_PLAN_PROFILES or self.policy.name == 'video.joint-plan.v3':
+                from agent_service.model_proxy import usage_evidence_for_job
+                current = self.store.get_job('candidate-probe', 'administrator', self.envelope.job_id)
+                self.recorded['model_usage_evidence'] = usage_evidence_for_job(self.store, current)
             if self.bounded_review_candidate:
                 self.recorded['model_budget_evidence'] = self.model_budget_evidence()
             if self.model_route_preflight is not None:
@@ -679,7 +698,8 @@ def _record_learning_source_check(event, observations):
 
 def _native_readiness_before_model(policy):
     return (policy.engine == 'pi' and policy.revision == '1' and policy.name in {
-        'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2'})
+        'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2',
+        *STAGED_JOINT_PLAN_PROFILES})
 
 
 def _candidate_failure(error):
@@ -786,12 +806,18 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
         profile_class = CandidateCheckedLearningProfile
     profile = profile_class(policy, policy.execution_binding.bundle_revision, extensions=extensions)
     profile.agent_uid, profile.preview_uid, profile.control_root = scope.agent_uid, scope.preview_uid, CONTROL
+    staged_creative = policy.name == STAGED_CREATIVE_PROFILE
+    require(staged_creative == (credentials.model_proxy_step_tokens is not None),
+        'candidate_model_scope_mismatch')
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,), provider=config.model.provider,
         model=config.model.model, model_base_url=config.model.proxy_base_url, model_api=config.model.api,
         model_max_tokens=8192 if large_staging else 32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
             'video.picture-learning-author.v1', 'video.reference-learning-author.v1'} else 8192,
         model_input=('text', 'image') if 'vision' in binding.model_policy.capabilities else ('text',),
-        model_env={'AGENT_MODEL_API_KEY': credentials.model_proxy_token.get_secret_value()},
+        model_env={} if staged_creative else
+            {'AGENT_MODEL_API_KEY': credentials.model_proxy_token.get_secret_value()},
+        model_step_tokens={step: token.get_secret_value()
+                           for step, token in (credentials.model_proxy_step_tokens or {}).items()},
         tool_proxy_base_url=config.model.proxy_base_url, runtime_revision=policy.runtime_revision,
         skill_bundle_revision=policy.execution_binding.bundle_revision, image_digest=policy.image_digest,
         skill_paths=skills, skill_hashes=hashes, bundle_manifest=manifest,
@@ -973,7 +999,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
     # Longer candidates need time for their full budget and handoff in both Pods.
     from agent_service.profiles.video_joint_plan_mixed import PROFILE as joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION
     extended_budget = ((policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'})
-        or (policy.name, policy.revision) == (joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION))
+        or (policy.name, policy.revision) == (joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION)
+        or policy.name in STAGED_JOINT_PLAN_PROFILES)
     items.append(obj('Pod', 'agent-service', name + '-proxy', spec={**base_spec,
         'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if extended_budget else 1200,
         'containers': [dict(name='proxy', image=worker_image, imagePullPolicy='IfNotPresent',
@@ -1142,10 +1169,17 @@ def run_worker(origin):
         observations['scenario'] = package['scenario']
     model_body = dict(model=config.model.model, store=False, max_output_tokens=2048,
         input='Return the exact text CANDIDATE_MODEL_OK as plain text. This is a connectivity probe.')
-    model_headers = {'Authorization': 'Bearer ' + credentials.model_proxy_token.get_secret_value()}
+    staged_creative = policy.name == STAGED_CREATIVE_PROFILE
+    require(staged_creative == (credentials.model_proxy_step_tokens is not None),
+        'candidate_model_scope_mismatch')
+    connectivity_token = (credentials.model_proxy_step_tokens['script'] if staged_creative
+                          else credentials.model_proxy_token)
+    model_headers = {'Authorization': 'Bearer ' + connectivity_token.get_secret_value()}
     def round_trip(driver=None):
         response = client.post(origin + '/v1/responses', headers=model_headers, json=model_body, timeout=120)
         _record_candidate_round_trip(driver, observations, response)
+        if staged_creative:
+            observations['model_round_trip']['creative_step'] = 'script'
     staged = any(isinstance(item, StagedInputFile) for item in envelope.inputs)
     native_first = _native_readiness_before_model(policy)
     if not staged and not native_first:
@@ -1167,6 +1201,7 @@ def run_worker(origin):
             round_trip(driver)
         # This local WorkerHost admission is confined to the administrative
         # process. The operator registry and all production routes stay disabled.
+        execution_started = time.monotonic()
         host.start(envelope)
 
         def renew_lease():
@@ -1175,6 +1210,8 @@ def run_worker(origin):
             return response.json()
 
         result = _await_candidate_result(host, envelope, renew_lease)
+        if policy.name in STAGED_JOINT_PLAN_PROFILES or policy.name == 'video.joint-plan.v3':
+            observations['worker_execution_seconds'] = time.monotonic() - execution_started
         require(len(canonical_bytes({'result': result, 'observations': observations})) <= MAX_WIRE,
             'candidate_probe_scale_exceeded')
         response = client.post(origin + '/probe/result', headers=headers,

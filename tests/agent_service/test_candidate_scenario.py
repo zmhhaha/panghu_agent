@@ -21,9 +21,10 @@ import pytest
 from agent_service.contracts import InlineFile, ServiceError, WorkerResult, canonical_bytes, digest, sign_receipt
 from agent_service.deploy import acceptance_probe as probe, candidate_scenario as scenario
 from agent_service.profiles.ppt import CHECKPOINT_SCHEMA, PPT_MASTER_REVISION, checkpoint_descriptor
-from agent_service.worker_entry import host_policy
+from agent_service.worker_entry import HostConfig, HostSecrets, host_policy
 from test_acceptance_probe import authority, config
 from test_catalog import image_packages
+from test_joint_plan_staged_scenes import staged_shots
 
 
 class _OwnerStat:
@@ -236,7 +237,7 @@ def test_explanation_scenario_refuses_changed_project_material(image_packages, t
 
 def record_stopped_parent(run, artifacts):
     """Synthetic signed result/Pod evidence; never real execution or publication."""
-    pod_uid = str(uuid4())
+    pod_uid = run.registered or str(uuid4())
     run.register(pod_uid)
     result = WorkerResult(state='completed', artifacts=[InlineFile.from_bytes(name, raw)
         for name, raw in artifacts.items()])
@@ -257,6 +258,113 @@ def record_stopped_parent(run, artifacts):
     documents = {name: json.loads((run.directory / name).read_bytes()) for name in scenario.PARENT_FILES.values()}
     hashes = {key: hashlib.sha256((run.directory / name).read_bytes()).hexdigest() for key, name in scenario.PARENT_FILES.items()}
     return documents, hashes
+
+
+def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(tmp_path, staged_shots):
+    from agent_service.animation_skills_contract import bundle_files, freeze_skill_catalog
+    from agent_service.deploy.mixed_rendering_catalog import (
+        measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog,
+    )
+    from agent_service.profiles import video_joint_plan_staged as staged
+    from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
+    from agent_service.profiles.video_joint_plan_staged_contract import (
+        MULTI_SHOT_INSTRUCTION_REVISION, make_creative_input, make_creative_result, make_technical_input,
+    )
+    from test_animation_review_catalog import IMAGE, public_config
+    from test_joint_plan_profile import document
+
+    def staged_config(profile):
+        manifests, _ = measure_mixed_rendering_bundle(profile)
+        _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=profile,
+            worker_image=IMAGE, resource_manifests=manifests, source_pool_id='existing-pool')
+        return HostConfig.model_validate(hosts[profile])
+
+    planning = dict(document(), schema_version='video-joint-plan-input.v2')
+    catalog = freeze_skill_catalog([], recipient_owner='owner', consumer_id='candidate',
+        task_sha256=digest(planning_method_task(planning)), allowed_engines=planning['allowed_engines'])
+    planning['skill_catalog'] = catalog
+    creative = make_creative_input(planning, dict(instruction_revision=MULTI_SHOT_INSTRUCTION_REVISION,
+        prompt_sha256s=staged._PROMPT_SHA256S_BY_REVISION[MULTI_SHOT_INSTRUCTION_REVISION]))
+    creative_task = staged.creative_task(creative, digest(creative))
+    creative_path, creative_sources, _ = write_scenario(tmp_path / 'creative', staged.CREATIVE_PROFILE,
+        creative_task, {staged.CREATIVE_INPUT_NAME: canonical_bytes(creative)})
+    creative_config = staged_config(staged.CREATIVE_PROFILE)
+    loaded = scenario.load_scenario(creative_path, creative_sources, None, host_policy(creative_config))
+    manifest = probe.render_probe(creative_config, name='offline-creative-check', worker_image=IMAGE,
+        node='offline-node', uid_start=2100000000, bootstrap_secret='offline-bootstrap',
+        upstream_secret='offline-upstream', scenario=creative_path, source_dir=creative_sources)
+    budgets = {item['metadata']['namespace']: item['spec']['activeDeadlineSeconds']
+               for item in manifest['items'] if item['kind'] == 'Pod'}
+    assert budgets == {'agent-workers': 1890, 'agent-service': 1980}
+    assert not any(item['kind'] == 'Secret' for item in manifest['items'])
+
+    run = probe.ProbeAuthority(creative_config, tmp_path / 'authority',
+        'offline-upstream', 'offline-bootstrap', 'offline-worker', 'agent-workers', 2100000000, scenario=loaded)
+    run.proxy.client.close()
+    upstream_calls = []
+    def respond(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, json=dict(
+            object='response', status='completed', model=creative_config.model.model, output=[],
+            usage=dict(input_tokens=10, output_tokens=2, total_tokens=12)))
+    run.proxy.client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        credentials = HostSecrets.model_validate(run.register(str(uuid4()))['secrets'])
+        tokens = credentials.model_proxy_step_tokens
+        assert set(tokens) == {'script', 'narration', 'storyboard'}
+        for step, token in tokens.items():
+            assert run.proxy.authorize(token.get_secret_value())['step'] == step
+        body = dict(model=creative_config.model.model, input='Offline probe.')
+        with pytest.raises(ServiceError, match='model_grant_scope_mismatch'):
+            run.proxy.respond(credentials.model_proxy_token.get_secret_value(), body)
+        run.proxy.respond(tokens['script'].get_secret_value(), body)
+        assert len(upstream_calls) == 1
+
+        script, narration, storyboard, _, _ = staged_shots
+        script.update(summary='队列说明', understanding_goal='理解先后', visual_style='清晰标注', continuity='同一张卡片')
+        script['segments'][0].update(source_scene_ids=[], source_quotes=['先看水滴。'], duration_seconds=8)
+        result = make_creative_result(creative, dict(script=script, narration=narration, storyboard=storyboard))
+        _, parent_hashes = record_stopped_parent(run, {staged.CREATIVE_RESULT_NAME: canonical_bytes(result)})
+        usage = run.recorded['model_usage_evidence']
+        assert usage['creative_step_requests'] == {'script': 1, 'narration': 0, 'storyboard': 0}
+        assert usage['requests'][0]['creative_step'] == 'script'
+        assert usage['authoritative'] is False
+        for token in tokens.values():
+            with pytest.raises(ServiceError, match='model_grant_revoked'):
+                run.proxy.authorize(token.get_secret_value())
+    finally:
+        run.proxy.client.close()
+        run.store.close()
+
+    technical_config = staged_config(staged.TECHNICAL_PROFILE)
+    technical_policy = host_policy(technical_config)
+
+    def tech_scenario(root, source_result, parent):
+        document = make_technical_input(creative, source_result)
+        task = staged.technical_task(document, digest(document))
+        files = {staged.TECHNICAL_INPUT_NAME: canonical_bytes(document),
+                 **{row.name: row.content() for row in bundle_files(catalog, {})}}
+        return write_scenario(root, staged.TECHNICAL_PROFILE, task, files, parent=parent)[:2]
+
+    missing = tech_scenario(tmp_path / 'missing-parent', result, None)
+    with pytest.raises(ServiceError, match='candidate_parent_required'):
+        scenario.load_scenario(*missing, None, technical_policy)
+    path, sources = tech_scenario(tmp_path / 'technical', result, parent_hashes)
+    technical = scenario.load_scenario(path, sources, run.directory, technical_policy)
+    assert technical.metadata['parent']['creative_result_sha256'] == digest(result)
+    assert technical.checkpoint_files == ()
+    with pytest.raises(ServiceError, match='candidate_parent_uid_reuse'):
+        technical.reserve_uid(2100000001)
+    manifest = probe.render_probe(technical_config, name='offline-technical-check', worker_image=IMAGE,
+        node='offline-node', uid_start=2100000003, bootstrap_secret='offline-bootstrap',
+        upstream_secret='offline-upstream', scenario=path, source_dir=sources, parent_evidence_dir=run.directory)
+    assert len([item for item in manifest['items'] if item['kind'] == 'Pod']) == 2
+
+    script['summary'] += ' 改过的摘要。'
+    substituted = make_creative_result(creative, dict(script=script, narration=narration, storyboard=storyboard))
+    changed = tech_scenario(tmp_path / 'technical-changed', substituted, parent_hashes)
+    with pytest.raises(ServiceError, match='candidate_parent_lineage_invalid'):
+        scenario.load_scenario(*changed, run.directory, technical_policy)
 
 
 @pytest.fixture

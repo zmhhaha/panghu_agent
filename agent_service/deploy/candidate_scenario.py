@@ -230,11 +230,12 @@ def load_scenario(path, source_dir, parent_dir, policy):
     _source_members(source_dir, expected)
     task, parent = value['task'], value['parent']
     continuation = policy.name.startswith('ppt.') and policy.name != 'ppt.plan_initial.v1'
+    staged_technical = policy.name == 'video.joint-plan-technical.v1'
     workflow = policy.name in {'research.plan.v1', 'research.retrieve.v1',
                               'research.outline.v1', 'research.draft.v1'}
     require(not (continuation or policy.name == 'research.revise.v1' or workflow) or export is not None,
         'candidate_business_export_required')
-    require((parent is not None) == (continuation or policy.name == 'research.revise.v1'),
+    require((parent is not None) == (continuation or policy.name == 'research.revise.v1' or staged_technical),
         'candidate_parent_required')
     require((parent_dir is not None) == (parent is not None), 'candidate_parent_required')
     checkpoint_files, reference, parent_uids = (), None, set()
@@ -288,6 +289,23 @@ def load_scenario(path, source_dir, parent_dir, policy):
             checkpoint_files = tuple(result.artifacts)
             total += sum(map(len, data.values()))
             checked_parent['portable_checkpoint_sha256'] = manifest['sha256']
+        elif staged_technical:
+            from agent_service.profiles.video_joint_plan_staged import (
+                CREATIVE_INPUT_NAME, CREATIVE_PROFILE, CREATIVE_RESULT_NAME, TECHNICAL_INPUT_NAME,
+            )
+            from agent_service.profiles.video_joint_plan_staged_contract import validate_technical_input
+
+            require(TECHNICAL_INPUT_NAME in files, 'candidate_parent_lineage_invalid')
+            technical = validate_technical_input(_json(files[TECHNICAL_INPUT_NAME]))
+            source = technical['creative_input']
+            require(original.profile == CREATIVE_PROFILE
+                and original.task.get('input_sha256') == digest(source)
+                and len(original.inputs) == 1 and original.inputs[0].name == CREATIVE_INPUT_NAME
+                and original.inputs[0].sha256 == digest(source)
+                and list(data) == [CREATIVE_RESULT_NAME]
+                and data[CREATIVE_RESULT_NAME] == canonical_bytes(technical['creative_result']),
+                'candidate_parent_lineage_invalid')
+            checked_parent['creative_result_sha256'] = digest(technical['creative_result'])
         else:
             # A revision is a new business task. This candidate export carries
             # no published version-to-source mapping for a previous revision,
@@ -349,11 +367,14 @@ def load_scenario(path, source_dir, parent_dir, policy):
                          'video.animation-production.v3', 'video.animation-film-module.v1', 'video.animation-film-module.v2',
                          'video.animation-manim-recipe.v1',
                          'video.joint-plan.v1', 'video.joint-plan.v3', 'video.joint-plan-editorial-review.v1',
+                         'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1',
                          'video.resource-plan.v1', 'video.resource-plan.v2', 'video.animation-collaboration.v1',
                          'video.animation-wikiskill-compile.v1', 'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4', 'video.joint-plan.v2'}:
         # Validate the exact root-owned, explicitly projected JSON/frame files.
         # No temporary workspace, renamed inputs, or implicit source is created.
         require(export is None, 'candidate_animation_role_business_export_not_supported')
+        if staged_technical:
+            policy.task_validator(task)
         implementation_for_binding(policy).validate_inputs(None, task, input_root=source_dir)
     elif policy.name == 'video.motion-plan.v1':
         require(set(files) == {'motion-input.json'}, 'candidate_motion_input_required')
