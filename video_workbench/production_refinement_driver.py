@@ -24,6 +24,7 @@ from .production_sequence_store import require
 from .production_timeline_review import TimelineReview
 from .production_refinement_service import time_range_intersects
 from .production_review_findings import bind_findings, verification_coverage, verification_results
+from .staged_draft_evidence import freeze_draft_beats
 from . import production_review_geometry
 
 
@@ -137,6 +138,11 @@ class ProductionRefinementDriver:
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         if self.timeline_review:
             result['review_timeline'] = self._freeze_timeline(result['film'], snapshot)
+            if not overlays:
+                with self.store.transaction() as db:
+                    staged_draft = freeze_draft_beats(db, result, snapshot)
+                if staged_draft:
+                    result['staged_draft_beats'] = staged_draft
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
@@ -451,6 +457,7 @@ class ProductionRefinementDriver:
         if scope:
             frozen['verification_scope'] = scope
         frozen.pop('review_timeline', None)
+        frozen.pop('staged_draft_beats', None)
         return frozen
 
     def review_frame(self, state, frame_id, expected_sha256, *, verification=False):

@@ -11,6 +11,7 @@ from .animation_observation import validate_model_frame_receipt
 from .production_film_context import frozen_shot_objectives
 from .production_review_findings import bind_findings
 from .production_sequence_store import require
+from .staged_draft_evidence import adjudicate_draft_batch, draft_beat_result, draft_checks
 
 
 ACTIVE = {'queued', 'starting', 'running', 'cancelling'}
@@ -48,7 +49,7 @@ class TimelineReview:
         goals = context.get('shot_objectives') or frozen_shot_objectives(context['film'])
         viewport = context['review_viewport']
         duration = context['film']['total_seconds']
-        batches = []
+        batches, scheduled = [], set()
         for number, batch in enumerate(_batches(rows), 1):
             frames, files = [], {}
             start, end = batch[0]['timestamp_seconds'], batch[-1]['timestamp_seconds']
@@ -70,6 +71,9 @@ class TimelineReview:
             if relevant:
                 document['shot_objectives'] = dict(joint_plan_version_id=context['film']['joint_plan_version_id'],
                                                     shots=relevant)
+            required, _ = draft_checks(context, frames, scheduled)
+            if required:
+                document['required_visual_checks'] = required
             document = visual.validate_review_input(document)
             files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
             identity = 'formal-review-' + digest(dict(key=self.key, source=context['source'], batch=number))[:48]
@@ -159,22 +163,25 @@ class TimelineReview:
             receipt['error'] = 'production_timeline_review_incomplete'
         if status is None:
             try:
-                receipt['output'] = self._collect(batches)
+                receipt['output'] = self._collect(batches, plan['sampling_sha256'])
             except ServiceError as error:
                 if error.status >= 500 and not expired:
                     raise
                 receipt.update(state='failed', error=error.code)
         return receipt
 
-    def _collect(self, batches):
+    def _collect(self, batches, sampling_sha256):
         summaries, issues, observations, controls = [], {}, [], []
         limitations = list(LIMITATIONS)
-        frames = {}
+        frames, scheduled, staged_evidence = {}, set(), []
         for identity, document, files in batches:
             result = self.reviewer.collect(identity, digest(document), document)
             control = self.reviewer.model_frame_receipt(identity)
             observations.append(validate_model_frame_receipt(document, control, files=files))
-            controls.append(digest(control))
+            model_evidence = digest(control)
+            controls.append(model_evidence)
+            staged_evidence.extend(adjudicate_draft_batch(self.context, document, result,
+                sampling_sha256, model_evidence, scheduled))
             summaries.append(result['summary'])
             limitations.extend(result['limitations'])
             frames.update({row['frame_id']: row for row in document['observation']['frames']})
@@ -191,12 +198,15 @@ class TimelineReview:
                                                   shots=goals)
         associated = self.driver._associate_findings(list(issues.values()), observation)
         findings, checks = bind_findings(associated, self.context, observation, self.state['id'])
-        return dict(issues=findings, checks=checks, summary='\n'.join(summaries),
+        output = dict(issues=findings, checks=checks, summary='\n'.join(summaries),
                     limitations=list(dict.fromkeys(limitations)), evidence_scope='visual_only',
                     observation=dict(coverage='sampled_frames', observed_frame_ids=list(frames),
                                      batch_observations=observations),
                     model_frame_receipt_sha256=digest(controls), audio_reviewed=False,
                     continuous_playback_reviewed=False)
+        if 'staged_draft_beats' in self.context:
+            output['staged_draft_review'] = draft_beat_result(self.context, staged_evidence)
+        return output
 
     def cancel(self):
         self.root.mkdir(parents=True, exist_ok=True)

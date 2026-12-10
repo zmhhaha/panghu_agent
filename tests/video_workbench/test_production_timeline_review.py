@@ -1,6 +1,8 @@
 """Formal timeline batches retain their exact review evidence and stop custody."""
 from copy import deepcopy
 import hashlib
+import json
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -11,6 +13,8 @@ from agent_service.profiles import video_animation_review as visual
 from test_animation_observation import transport_receipt
 from video_workbench.production_refinement_driver import ProductionRefinementDriver
 from video_workbench.production_timeline_review import TimelineReview
+from video_workbench import staged_draft_evidence
+from video_workbench.staged_preview_evidence import _sealed
 
 
 class ReviewFacade:
@@ -67,8 +71,13 @@ class ReviewFacade:
             problem='Marker is hard to read.', change_target='Raise marker contrast.',
             frame_ids=['timeline-000023'])
         ids = {frame['frame_id'] for frame in document['observation']['frames']}
-        return dict(summary='Observed batch ' + str(self.posted.index(identity) + 1),
-                    limitations=['Still frames.'], issues=[issue] if 'timeline-000023' in ids else [])
+        result = dict(summary='Observed batch ' + str(self.posted.index(identity) + 1),
+                      limitations=['Still frames.'], issues=[issue] if 'timeline-000023' in ids else [])
+        if document.get('required_visual_checks'):
+            result['visual_checks'] = [dict(id=check['id'], status='passed',
+                frame_ids=['timeline-000023'], reason='The independent shot frame supports this beat.')
+                for check in document['required_visual_checks']]
+        return result
 
     def model_frame_receipt(self, identity):
         document, files, _ = self.payloads[identity]
@@ -143,6 +152,69 @@ def test_timeline_batch_inputs_bind_source_objectives_and_shared_cut_evidence(se
     assert [s['scene_id'] for s in batches[-1][1]['shot_objectives']['shots']] == ['shot-2', 'shot-3']
     assert restart(review).inputs() == (plan, batches)
     assert facade.posted == []
+
+
+def test_timeline_review_supplements_pending_beats_from_current_draft_samples(setup_review):
+    review, facade, _ = setup_review
+    binding = _sealed(dict(candidate_version_id='plan-version', run_id='run', scene_id='shot-2',
+        selected_engine='svg', selected_option_sha256='d' * 64, module_version_id='module-two',
+        start_frame=22 * 24, end_frame=45 * 24, beats=[
+            dict(beat_id='observed', shot_id='second-a', start_fraction=0, end_fraction=3 / 23,
+                 cue_excerpt='The marker points right.'),
+            dict(beat_id='unsampled', shot_id='second-b', start_fraction=22 / 23, end_fraction=1,
+                 cue_excerpt='Stay with the marker.'),
+        ]))
+    review.context.update(snapshot_sha256='e' * 64, staged_draft_beats=dict(candidate_version_id='plan-version',
+        scopes=[dict(binding=binding, pending=['observed', 'unsampled'], first_frame=23 * 24, end_frame=44 * 24)]))
+    _, authorize = review.prepare()
+    authorize()
+    assert review.lookup()['state'] == 'running'
+    for identity in facade.posted:
+        facade.stop(identity)
+    result = restart(review).lookup()
+    assert result['state'] == 'completed' and result['stop_proven']
+    evidence = result['output']['staged_draft_review']
+    assert evidence['candidate_version_id'] == 'plan-version' and evidence['source']['version_id'] == 'render'
+    assert evidence['outstanding'] == [dict(scene_id='shot-2', beat_id='unsampled')]
+    observed, = evidence['evidence']
+    assert observed['module_version_id'] == 'module-two' and observed['selected_option_sha256'] == 'd' * 64
+    assert observed['beat']['beat_status'] == 'passed'
+    assert observed['beat']['evidence_frame_ids'] == ['timeline-000023']
+    assert observed['receipt']['snapshot_sha256'] == 'e' * 64
+    assert observed['receipt']['frames'][0]['absolute_seconds'] == 23
+
+
+def test_freeze_draft_beats_checks_the_stopped_author_package_and_rendered_module(monkeypatch):
+    film = dict(scenes=[dict(scene_id='scene', start_seconds=0, end_seconds=2)])
+    targets = [dict(module_id='target')]
+    choices = dict(options=[dict(engine='svg')])
+    item = dict(scene_id='scene', module_sha256='a' * 64, module_package_sha256='b' * 64,
+                module_version_id='module', module_engine='svg')
+    beat = dict(beat_id='beat', shot_id='shot', start_fraction=0, end_fraction=1)
+    run = dict(id='run', status='completed', draft_render_id='draft', film_sha256=digest(film),
+        film=film, render_snapshot_sha256='c' * 64, module_targets=targets, items=[item],
+        joint_plan_version_id='candidate', rendering_route=dict(scenes=[dict(scene_id='scene',
+            choices=choices, choices_sha256=digest(choices))]),
+        staged_review=dict(candidate_version_id='candidate', beats=dict(scene=[beat]),
+            outstanding=[dict(scene_id='scene', beat_id='beat')]))
+    context = dict(source=dict(run_id='run', version_id='draft'), owner='owner', project_id='project',
+        snapshot_sha256='c' * 64, film_sha256=digest(film), film=film, module_version_ids=['module'],
+        module_targets=targets, modules=[dict(package_sha256='b' * 64)])
+    snapshot = dict(clock=dict(fps=24), sha256='c' * 64, module_sha256=dict(target='a' * 64),
+                    runtime_fingerprint='runtime', trusted_host_sha256={}, image='image')
+    monkeypatch.setattr(staged_draft_evidence, 'decode_film_execution_snapshot',
+        lambda *args, **kwargs: {'project/manifest.json': json.dumps({'boundaries': []})})
+    with sqlite3.connect(':memory:') as db:
+        db.execute('CREATE TABLE production_runs(id, owner, project_id, document)')
+        db.execute('INSERT INTO production_runs VALUES(?,?,?,?)', ('run', 'owner', 'project', json.dumps(run)))
+        frozen = staged_draft_evidence.freeze_draft_beats(db, context, snapshot)
+        scope, = frozen['scopes']
+        assert scope['binding']['module_sha256'] == item['module_sha256']
+        assert scope['binding']['selected_option_sha256'] == digest(choices['options'][0])
+        assert scope['pending'] == ['beat'] and scope['end_frame'] == 48
+        snapshot['module_sha256']['target'] = 'd' * 64
+        with pytest.raises(ServiceError, match='staged_draft_binding_invalid'):
+            staged_draft_evidence.freeze_draft_beats(db, context, snapshot)
 
 
 def test_timeline_resume_after_lost_acknowledgement_and_merge_terminal_evidence(setup_review):
