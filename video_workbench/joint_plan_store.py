@@ -424,6 +424,12 @@ class JointPlanStore:
                 layer_note = self._manim_planning_note(owner, engines)
                 if layer_note and len(instruction) + 1 + len(layer_note) <= 2000:
                     instruction += '\n' + layer_note
+            if motion_tools := capabilities.get('motion_tools'):
+                motion_note = ('Use ' + ' or '.join(motion_tools)
+                    + ' where useful for browser motion. Keep it synchronized to the HyperFrames timeline.')
+                with_motion_note = '\n\n'.join(filter(None, (instruction, motion_note)))
+                if len(with_motion_note) <= 2000:
+                    instruction = with_motion_note
         library_binding = None
         if callable(getattr(self.skill_adapter, 'pin', None)):
             # The creative batch starts here. A request replay never refreshes

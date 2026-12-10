@@ -47,6 +47,7 @@ def scene_features(cap):
 def planning_capabilities(owner, project_id, film, scene_space):
     """Describe the same renderer releases that production preflights."""
     routes = []
+    motion_tools = []
     if film is not None and film.enabled:
         try:
             frozen = film.freeze_configuration(owner, project_id)
@@ -57,6 +58,10 @@ def planning_capabilities(owner, project_id, film, scene_space):
             routes.extend(dict(engine=engine, route='hyperframes-film', audio_modes=['silent', 'narration'],
                 features=sorted(film_features(caps, engine)))
                 for engine in caps.get('allowed_engines', ()) if engine in FILM_FEATURES)
+            if routes and 'gsap.min.js' in caps.get('assets', {}):
+                motion_tools.append('GSAP')
+            if routes and 'animejs' in caps.get('authoring_libraries', {}):
+                motion_tools.append('Anime.js')
     scene_space_enabled = scene_space is not None and scene_space.enabled
     if scene_space_enabled:
         try:
@@ -69,7 +74,7 @@ def planning_capabilities(owner, project_id, film, scene_space):
             routes.append(dict(engine='canvas', route='scene-space', features=sorted(scene_features(caps)),
                 audio_modes=frozen['audio_modes']))
     return dict(available_engines=sorted({row['engine'] for row in routes}), routes=routes,
-        scene_space_enabled=scene_space_enabled)
+        scene_space_enabled=scene_space_enabled, motion_tools=motion_tools)
 
 
 def planning_admission(intent, capabilities, *, has_resources=False):

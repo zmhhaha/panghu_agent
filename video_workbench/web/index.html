@@ -93,11 +93,7 @@
               <div class="explanation-brief-grid"><label>讲给谁听 <span class="optional">选填</span><input id="joint-plan-audience" maxlength="300" placeholder="例如，听过 GPU，但不了解它与 CPU 如何分工的观众"></label><label>讲述方式<select id="joint-plan-tone"><option value="conversational">自然口语 · 便于理解</option><option value="precise">严谨说明 · 清楚准确</option><option value="storytelling">循序讲述 · 用过程解释</option></select></label></div>
               <label>希望观众看完能理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如，能解释为什么同一项工作会先由 CPU 调度，再交给 GPU 并行处理。"></textarea></label>
               <label>必须遵守的制作要求 <span class="optional">选填</span><textarea id="joint-plan-instruction" rows="3" maxlength="2000" aria-describedby="joint-plan-instruction-note" placeholder="例如，统一使用资料中的产品名称。片长控制在 60 秒以内。"></textarea></label>
-              <p class="field-note" id="joint-plan-instruction-note">仅填写必须保留的事实、单位、术语或交付限制。参考原文可放进项目资料。旁白措辞、镜头数量和主引擎默认由策划决定。</p>
-              <div class="joint-plan-rendering-options" id="joint-plan-rendering-options" hidden>
-                <label>主引擎限制 <span class="optional">选填</span><select id="joint-plan-rendering-engine"></select></label>
-                <p class="field-note" id="joint-plan-rendering-note"></p>
-              </div>
+              <p class="field-note" id="joint-plan-instruction-note">填写必须保留的事实、单位、术语或交付限制。参考原文可放进项目资料。联合策划按每个镜头的表达目标选用可用的绘制引擎，并按需安排 GSAP 或 Anime.js 动作编排、Manim 预制作。</p>
               <details id="joint-plan-library-options">
                 <summary>高级设置 · WikiSkill</summary>
                 <label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载剧本、分镜和动效 WikiSkill</label>

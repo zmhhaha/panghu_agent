@@ -124,7 +124,7 @@ test('WikiSkill usage shows located planner uses before references and keeps man
   assert.equal(posts(h).length, 0);
 });
 
-test('a mismatched rendering plan cannot be adopted and choosing an available alternative only fills replanning',async()=>{
+test('a mismatched rendering plan cannot be adopted and replanning chooses per shot',async()=>{
   const h=harness(),chosen=h.state.data.versions[0];
   chosen.result.rendering_intent={engine:'html-svg'};
   chosen.rendering_admission={compatible:false,missing_features:['form'],compatible_engines:['three'],audio_modes:[]};
@@ -138,13 +138,12 @@ test('a mismatched rendering plan cannot be adopted and choosing an available al
   assert.equal(admission.hidden,false);
   assert.match(admission.textContent,/缺少立体形态/);
   assert.equal(h.$('adopt-joint-plan').disabled,true);
-  await admission.children.find(row=>row.tagName==='button').emit('click');
-  assert.equal(h.$('joint-plan-rendering-engine').value,'three');
-  assert.equal(h.panel.hasDrafts(),true);
+  assert.match(admission.textContent, /按镜头匹配可用能力/);
+  assert.doesNotMatch(html, /id="joint-plan-rendering-engine"/);
   assert.equal(posts(h).length,0);
   await h.panel.generate();
   assert.equal(posts(h).length,1);
-  assert.equal(posts(h)[0].options.body.rendering_engine,'three');
+  assert.equal(Object.hasOwn(posts(h)[0].options.body, 'rendering_engine'), false);
   assert.equal(chosen.result.rendering_intent.engine,'html-svg');
 });
 

@@ -135,8 +135,6 @@
 .refinement-frame-button { display: grid; gap: 4px; padding: 4px; border: 1px solid #d9e5de; border-radius: 6px; background: white; text-align: center; }
 .refinement-frame-button img { width: 96px; aspect-ratio: 16 / 9; object-fit: contain; border-radius: 3px; }
 .refinement-frame-button span { color: #405c50; }
-.joint-plan-rendering-options { margin: 14px 0; }
-.joint-plan-rendering-options select { max-width: 320px; }
 .joint-plan-rendering-review { border: 1px solid #dce7e1; padding: 10px 12px; margin: 12px 0; border-radius: 8px; }
 .joint-plan-rendering-review[data-blocked="true"] { border-color: #efd3c4; background: #fff7f2; }
 .joint-plan-refinement { margin-block: 16px; padding: 12px 14px; border: 1px solid #dce7e1; border-radius: 8px; }

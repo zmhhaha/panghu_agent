@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +9,9 @@ from agent_service.spatial_rendering_contract import foundation_guidance
 from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
 from agent_service.profiles.video_joint_plan_contract import validate_joint_plan_result as validate_historical_result
 from video_workbench.production_film_context import freeze_production_inputs
+from video_workbench.animejs_library import enable_in_capabilities
+from video_workbench.animation_runtime_capabilities import SCHEMA
+from video_workbench.spatial_rendering_route import planning_capabilities
 from test_joint_plan_api import env, start, adopt, proposal
 from test_spatial_rendering_route import intent
 
@@ -134,6 +138,36 @@ def test_planner_learns_only_current_manim_layer_and_keeps_primary_engines(env, 
     assert client.get(endpoint).json()['instruction'] == body['instruction']
     assert client.post(endpoint, json=body, headers=key).json()['id'] == operation['id']
     assert offered == ['local-developer']
+
+
+@pytest.mark.parametrize(('include_anime', 'instruction'), [
+    (True, 'Keep the movement legible.'),
+    (False, 'Keep the movement legible.'),
+    (True, 'a' * 2000),
+])
+def test_planner_freezes_admitted_motion_tools_within_instruction_budget(env, include_anime, instruction):
+    client, app, _, project = env
+    runtime = dict(schema=SCHEMA, allowed_engines=['html-svg', 'canvas'],
+        assets={'gsap.min.js': 'a' * 64},
+        runtime_identity=dict(image_digest='sha256:' + 'b' * 64, host_sha256='c' * 64,
+            engine_runtime_sha256='d' * 64, admission_id='test-motion-tools'))
+    if include_anime:
+        runtime = enable_in_capabilities(runtime)
+    film = SimpleNamespace(enabled=True, configuration=dict(runtime_capabilities=runtime),
+        freeze_configuration=lambda owner, project_id: dict(available=True, renderer_mode='hyperframes-film'))
+    store = app.state.joint_plan_store
+    store.rendering_capabilities = lambda owner, project_id: planning_capabilities(owner, project_id, film, None)
+    response = start(client, project, instruction=instruction)
+    assert response.status_code == 202
+    document = store.operation(response.json()['id'])['document']
+    assert document['allowed_engines'] == ['canvas', 'html-svg']
+    if len(instruction) == 2000:
+        assert document['instruction'] == instruction
+    else:
+        assert document['instruction'].startswith(instruction + '\n\n')
+        assert ('GSAP or Anime.js' if include_anime else 'Use GSAP where useful') in document['instruction']
+        assert 'HyperFrames timeline' in document['instruction']
+        assert ('Anime.js' in document['instruction']) == include_anime
 
 
 def test_incompatible_scene_choice_blocks_adoption_and_allows_regeneration(env):
