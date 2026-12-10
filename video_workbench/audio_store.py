@@ -350,8 +350,9 @@ class AudioStoreMixin:
         return validated
 
     @staticmethod
-    def _alignment_record(db, project, scene_id, audio):
-        return db.execute('SELECT document,document_sha256 FROM audio_word_alignments '
+    def _alignment_record(db, project, scene_id, audio, *, include_document=True):
+        columns = 'document,document_sha256' if include_document else 'document_sha256'
+        return db.execute(f'SELECT {columns} FROM audio_word_alignments '
                           'WHERE audio_version_id=? AND project_id=? AND scene_id=?',
                           (audio['id'], project['id'], scene_id)).fetchone()
 
@@ -363,8 +364,8 @@ class AudioStoreMixin:
         except (ServiceError, ValueError, TypeError, KeyError, RecursionError):
             return None
 
-    def _recording_word_alignment(self, db, project, scene, audio, *, checked=None):
-        record = self._alignment_record(db, project, scene['id'], audio)
+    def _recording_word_alignment(self, db, project, scene, audio, *, checked=None, record=None):
+        record = self._alignment_record(db, project, scene['id'], audio) if record is None else record
         if record is None:
             return None
         try:

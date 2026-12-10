@@ -140,7 +140,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       });
     }
     const signature = ['audio', 'assets', 'shots'].includes(view)
-      ? JSON.stringify([projectId, view, run?.id, entries]) : '';
+      ? JSON.stringify([projectId, view, run?.id, view === 'audio' && run?.current && run?.workflow_checkpoint, entries]) : '';
     if (artifactSignature === signature) return;
     artifactSignature = signature;
     for (const audio of artifactAudio) audio.pause();
@@ -181,9 +181,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
                 : cue.status === 'out_of_range' ? '超出镜头时段' : '待核对';
               row.append(node('p', `${cue.shot_id} · ${status}`, 'field-note'));
             }
-            if (run.workflow_checkpoint === 'audio'
-                && item.evidence.cues.some(cue => cue.reason === 'staged_cue_alignment_missing')) {
-              const label = node('label', '导入逐词对齐（JSON）');
+            if (run.current && run.workflow_checkpoint === 'audio') {
+              const label = node('label', '导入或更新逐词对齐（JSON）');
               const file = node('input');
               file.type = 'file';
               file.accept = '.json,application/json';
@@ -192,12 +191,16 @@ export function createProductionWorkflow({ document, request, refresh, context, 
                 file.disabled = true;
                 try {
                   if (file.files[0].size > 4 * 1024 * 1024) throw new Error('逐词对齐文件过大。');
-                  const body = JSON.parse(await file.files[0].text());
-                  const path = '/api/v1/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/word-alignment';
+                  const alignment = JSON.parse(await file.files[0].text());
+                  const body = { expected_binding_sha256: item.evidence.binding_sha256, alignment };
+                  const path = '/api/v1/production-runs/' + encodeURIComponent(run.id)
+                    + '/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/word-alignment';
                   await request(path, { method: 'POST', body });
-                  await refresh();
                 } catch (error) { onError(error); }
-                finally { file.value = ''; file.disabled = false; }
+                finally {
+                  try { await refresh(); } catch (error) { onError(error); }
+                  file.value = ''; file.disabled = false;
+                }
               });
               label.append(file);
               row.append(label);
@@ -393,6 +396,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     render();
     try {
       const body = view === 'brief' ? { expected_revision: project.revision } : { checkpoint: view };
+      if (view === 'audio' && run.staged_narration?.review_sha256) {
+        body.audio_evidence_sha256 = run.staged_narration.review_sha256;
+      }
       await request(path, { method: 'POST', body });
     } catch (error) {
       onError(error);

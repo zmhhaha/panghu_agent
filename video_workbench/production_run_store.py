@@ -67,7 +67,11 @@ class ProductionRunStore:
                 CREATE INDEX IF NOT EXISTS production_runs_project ON production_runs(project_id);
                 CREATE TABLE IF NOT EXISTS production_run_narration_evidence (
                     run_id TEXT NOT NULL, scene_id TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
-                    document TEXT NOT NULL, PRIMARY KEY(run_id,scene_id));''')
+                    document TEXT NOT NULL, PRIMARY KEY(run_id,scene_id));
+                CREATE TABLE IF NOT EXISTS production_run_word_alignments (
+                    run_id TEXT NOT NULL, scene_id TEXT NOT NULL, audio_version_id TEXT NOT NULL,
+                    document TEXT NOT NULL, document_sha256 TEXT NOT NULL,
+                    PRIMARY KEY(run_id,scene_id));''')
 
     @staticmethod
     def public(run, *, current=False):
@@ -538,7 +542,7 @@ class ProductionRunStore:
             run.update(status='running', error=None, workflow_checkpoint=stage)
         return True
 
-    def approve_checkpoint(self, owner, run_id, checkpoint):
+    def approve_checkpoint(self, owner, run_id, checkpoint, *, audio_evidence_sha256=None):
         """Confirm exactly the current candidate and preserve retries of the same action."""
         with self.store.transaction() as db:
             run = self._read(db, run_id, owner)
@@ -553,7 +557,11 @@ class ProductionRunStore:
                 self._refresh_staged_narration(db, run, project)
                 evidence = run['staged_narration']
                 require(evidence['status'] == 'ready', evidence['reason'], 409)
-                evidence['approved_sha256'] = digest(evidence['scenes'])
+                if audio_evidence_sha256 is not None or db.execute(
+                        'SELECT 1 FROM production_run_word_alignments WHERE run_id=? LIMIT 1', (run_id,)).fetchone():
+                    require(audio_evidence_sha256 == evidence['review_sha256'],
+                            'production_run_narration_evidence_changed', 409)
+                evidence['approved_sha256'] = evidence['review_sha256']
             run.pop('workflow_checkpoint', None)
             run['workflow_approved'].append(checkpoint)
             self._write(db, run)
@@ -617,13 +625,56 @@ class ProductionRunStore:
                 beats=beats, outstanding=[dict(scene_id=scene_id, beat_id=beat['beat_id'], shot_id=beat['shot_id'])
                     for scene_id, scene_beats in beats.items() for beat in scene_beats])
 
+    def _staged_alignment_record(self, db, run, project, item, *, include_document=True):
+        columns = 'document,document_sha256' if include_document else 'document_sha256'
+        selected = db.execute(f'SELECT {columns} FROM production_run_word_alignments '
+            'WHERE run_id=? AND scene_id=? AND audio_version_id=?',
+            (run['id'], item['scene_id'], item['audio_version_id'])).fetchone()
+        return selected if selected is not None else self.store._alignment_record(
+            db, project, item['scene_id'], {'id': item['audio_version_id']}, include_document=include_document)
+
+    def import_staged_word_alignment(self, owner, run_id, version_id, request):
+        """Bind revised timing to the open checkpoint for one exact recording."""
+        require(type(request) is dict and set(request) == {'expected_binding_sha256', 'alignment'}
+                and type(request['expected_binding_sha256']) is str
+                and re.fullmatch(r'[0-9a-f]{64}', request['expected_binding_sha256']),
+                'invalid_word_alignment')
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            require(self._checkpoint(run) == 'audio' and 'staged_narration' in run
+                    and 'approved_sha256' not in run['staged_narration'],
+                    'production_run_narration_alignment_closed', 409)
+            item = next((item for item in run['items'] if item['audio_version_id'] == version_id), None)
+            require(item is not None, 'not_found', 404)
+            scene = self.store._scene(project, item['scene_id'])
+            _, audio = self.store._owned_audio_version(db, owner, version_id)
+            require(audio['project_id'] == project['id'] and audio['scene_id'] == scene['id'], 'not_found', 404)
+            beats, checked = self.store._alignment_beats(db, project, scene, audio)
+            alignment = self.store._validated_alignment(request['alignment'], beats, checked)
+            checksum = digest(alignment)
+            self._refresh_staged_narration(db, run, project)
+            current = next(row for row in run['staged_narration']['scenes'] if row['scene_id'] == scene['id'])
+            previous = self._staged_alignment_record(db, run, project, item)
+            if previous is None or self.store._stored_alignment(previous, beats, checked) != alignment:
+                require(current['binding_sha256'] == request['expected_binding_sha256'],
+                        'production_run_narration_evidence_changed', 409)
+                db.execute('INSERT INTO production_run_word_alignments VALUES (?, ?, ?, ?, ?) '
+                    'ON CONFLICT(run_id,scene_id) DO UPDATE SET audio_version_id=excluded.audio_version_id, '
+                    'document=excluded.document,document_sha256=excluded.document_sha256',
+                    (run['id'], scene['id'], version_id, packed(alignment), checksum))
+                evidence = run['staged_narration']
+                evidence['scenes'] = [row for row in evidence['scenes'] if row['scene_id'] != scene['id']]
+                self._refresh_staged_narration(db, run, project)
+            self._write(db, run)
+            return self.public(run, current=True)
+
     def _staged_scene_evidence(self, db, run, project, frozen, item, clock, mapping, shots):
         audio_version_id = item['audio_version_id']
-        alignment = db.execute('SELECT document_sha256 FROM audio_word_alignments '
-            'WHERE audio_version_id=? AND project_id=? AND scene_id=?',
-            (audio_version_id, run['project_id'], item['scene_id'])).fetchone()
+        alignment = self._staged_alignment_record(db, run, project, item, include_document=False)
         binding = digest(dict(audio_version_id=audio_version_id, audio_sha256=item['audio_sha256'],
-            film_sha256=run['film_sha256'], alignment_sha256=alignment[0] if alignment else None))
+            film_sha256=run['film_sha256'], alignment_sha256=alignment['document_sha256'] if alignment else None))
         previous = next((row for row in run['staged_narration']['scenes']
                          if row['scene_id'] == item['scene_id']), None)
         if previous is not None and previous['binding_sha256'] == binding:
@@ -638,7 +689,9 @@ class ProductionRunStore:
                 and audio['input_sha256'] == narration_binding(frozen['audio_input']),
                 'production_run_audio_binding_mismatch', 409)
         scene = self.store._scene(project, item['scene_id'])
-        word_alignment = self.store._recording_word_alignment(db, project, scene, audio, checked=recording)
+        record = self._staged_alignment_record(db, run, project, item) if alignment else None
+        word_alignment = self.store._recording_word_alignment(db, project, scene, audio,
+            checked=recording, record=record) if record else None
         scene_start = Decimal(str(mapping['start_seconds']))
         cues = []
         for shot_id in mapping['shot_ids']:
@@ -680,7 +733,8 @@ class ProductionRunStore:
             reason = 'production_run_narration_cue_out_of_range'
         elif any(cue['status'] == 'pending' for row in rows for cue in row['cues']):
             reason = 'production_run_narration_alignment_pending'
-        evidence.update(status='pending' if reason else 'ready', reason=reason, scenes=rows)
+        evidence.update(status='pending' if reason else 'ready', reason=reason, scenes=rows,
+                        review_sha256=None if reason else digest(rows))
 
     def _wait_for_staged_narration(self, run, project):
         self._freeze_film(run)

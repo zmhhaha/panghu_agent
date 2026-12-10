@@ -109,6 +109,8 @@ MESSAGES = {
     'production_workflow_replan_required': '需求已有修改，请先确认新版需求并采用重新生成的方案。',
     'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
     'production_workflow_checkpoint_unavailable': '当前阶段还无法确认，请刷新项目查看最新进度。',
+    'production_run_narration_alignment_closed': '本次配音核对已结束。',
+    'production_run_narration_evidence_changed': '配音对齐已更新，请核对最新的提示点时间。',
     'production_workflow_human_required': '请在工作台中确认当前阶段。',
     'production_workflow_manual_required': '只有逐步确认项目需要人工确认。',
     'production_workflow_refinement_active': '整片评审或打磨仍在进行，请等结果就绪后再确认。',
@@ -273,6 +275,7 @@ class ProjectFields(Fields):
 
 class WorkflowConfirmation(Fields):
     checkpoint: Literal['audio', 'assets', 'shots', 'preview', 'draft', 'review']
+    audio_evidence_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
 class WorkflowBriefConfirmation(Fields):
@@ -1327,7 +1330,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         require_workflow_human=require_workflow_human, require_workflow_available=require_workflow_available)
 
     from .audio_word_alignment_http import register_word_alignment_routes
-    register_word_alignment_routes(app, store=store, identity=identity, mutation=mutation)
+    register_word_alignment_routes(app, store=store, runs=production_run_store, identity=identity, mutation=mutation)
 
     from .production_status_http import register_production_status_routes
     register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,
@@ -1731,7 +1734,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                         or refinement_workflow.admits_default_round(run) and not any(
                             row.get('kind') == 'automatic' for row in work)):
                     raise ServiceError('production_workflow_refinement_active', 409)
-        return production_run_store.approve_checkpoint(owner, run_id, body.checkpoint)
+        return production_run_store.approve_checkpoint(owner, run_id, body.checkpoint,
+            audio_evidence_sha256=body.audio_evidence_sha256)
 
     @app.post('/api/production-runs/{run_id}/resume-narration', status_code=202)
     def resume_production_narration(run_id: str, body: ProductionNarrationResume,

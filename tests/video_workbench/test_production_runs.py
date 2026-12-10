@@ -199,16 +199,19 @@ def seed_storyboard(env, *, estimated=2):
     env.project = env.store.project(OWNER, env.project['id'])
 
 
-def import_storyboard_alignment(store, item, words):
+def storyboard_alignment(store, item, words, *, onset=.25):
     from video_workbench.word_alignment import build_word_alignment
 
     version = item['audio_version_id']
     view = store.audio_word_alignment(OWNER, version)
-    document = build_word_alignment(view['beats'], view['audio_sha256'], item['audio_seconds'],
-        [dict(text=word, start_time=.25 + index * .2, end_time=.35 + index * .2)
+    return build_word_alignment(view['beats'], view['audio_sha256'], item['audio_seconds'],
+        [dict(text=word, start_time=onset + index * .2, end_time=onset + .1 + index * .2)
          for index, word in enumerate(words)],
         dict(kind='forced_alignment', provider='fixture', model='alignment', version='1'))
-    return store.import_audio_word_alignment(OWNER, version, document)
+
+
+def import_storyboard_alignment(store, item, words):
+    return store.import_audio_word_alignment(OWNER, item['audio_version_id'], storyboard_alignment(store, item, words))
 
 
 def test_staged_narration_checkpoint_waits_for_exact_current_recordings_and_persists_cues(env):
@@ -259,6 +262,58 @@ def test_staged_recording_duration_deviation_remains_at_audio_checkpoint(env):
     env.runs.cancel(OWNER, run_id)
     env.runs.tick()
     assert env.runs.get(OWNER, run_id)['status'] == 'cancelled'
+
+
+def test_staged_audio_realigns_exact_recording_and_freezes_the_reviewed_result(env):
+    seed_storyboard(env)
+    run_id = begin(env)['id']
+    complete_audio_phase(env)
+    first, second = env.runs.get(OWNER, run_id)['items']
+    import_storyboard_alignment(env.store, first, ['第0段', '原文'])
+    original = import_storyboard_alignment(env.store, second, ['SDK先看和PTY'])
+    env.runs.tick()
+    version = second['audio_version_id']
+    evidence = env.runs.get(OWNER, run_id)['staged_narration']['scenes'][1]
+    assert evidence['cues'][0]['reason'] == 'word_anchor_unit_boundary_unsupported'
+    corrected = storyboard_alignment(env.store, second, ['SDK', '先看', '和PTY'], onset=.4)
+    body = dict(expected_binding_sha256=evidence['binding_sha256'], alignment=corrected)
+    with pytest.raises(ServiceError, match='not_found'):
+        env.runs.import_staged_word_alignment('another-owner', run_id, version, body)
+    with pytest.raises(ServiceError, match='not_found'):
+        env.runs.import_staged_word_alignment(OWNER, run_id, str(uuid4()), body)
+
+    app = create_app(db_path=env.store.path, local_mode=True, background=False)
+    path = f'/api/v1/production-runs/{run_id}/audio-versions/{version}/word-alignment'
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        csrf = client.get('/api/session').json()['csrf_token']
+        headers = {'X-CSRF-Token': csrf, 'Origin': 'http://127.0.0.1'}
+        assert client.post(path, json=body).status_code == 403
+        saved = client.post(path, json=body, headers=headers)
+        assert saved.status_code == 200
+        assert client.post(path, json=body, headers=headers).json() == saved.json()
+        changed = saved.json()['staged_narration']
+        assert changed['status'] == 'ready'
+        assert changed['scenes'][1]['cues'][0]['production_seconds'] == pytest.approx(2.4)
+        assert env.store.audio_word_alignment(OWNER, version) == original
+
+        alternate = storyboard_alignment(env.store, second, ['SDK', '先看', '和PTY'], onset=.5)
+        assert client.post(path, json=dict(body, alignment=alternate), headers=headers).status_code == 409
+        current = dict(expected_binding_sha256=changed['scenes'][1]['binding_sha256'], alignment=alternate)
+        revised = client.post(path, json=current, headers=headers).json()['staged_narration']
+        assert revised['scenes'][1]['cues'][0]['production_seconds'] == pytest.approx(2.5)
+        assert revised['review_sha256'] != changed['review_sha256']
+        approve_path = f'/api/v1/production-runs/{run_id}/workflow/confirm'
+        assert client.post(approve_path, json=dict(checkpoint='audio',
+            audio_evidence_sha256=changed['review_sha256']), headers=headers).status_code == 409
+        accepted = client.post(approve_path, json=dict(checkpoint='audio',
+            audio_evidence_sha256=revised['review_sha256']), headers=headers)
+        assert accepted.status_code == 200
+        assert accepted.json()['staged_narration']['approved_sha256'] == revised['review_sha256']
+        assert client.post(path, json=current, headers=headers).status_code == 409
+
+    assert env.store.audio_word_alignment(OWNER, version) == original
+    env.runs.tick()
+    assert env.runs.get(OWNER, run_id)['staged_narration']['approved_sha256'] == revised['review_sha256']
 
 
 def test_manual_run_waits_for_each_exact_candidate_across_restart(env):
