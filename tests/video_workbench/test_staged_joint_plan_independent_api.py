@@ -1,10 +1,14 @@
 """Separate creative jobs share frozen inputs and use explicit step decisions."""
 from copy import deepcopy
+from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agent_service.contracts import digest
-from agent_service.profiles.video_joint_plan_staged_contract import creative_stage_input_sha256
+from agent_service.profiles.video_joint_plan_staged_contract import creative_stage_input_sha256, validate_technical_result
+from agent_service.skill_tool_evidence import SkillToolObserver
+from test_animation_wikiskill_production import adapter, release
 from test_joint_plan_api import Gateway, start
 from test_staged_joint_plan_api import StagedGateway, creative_result
 from video_workbench.app import create_app
@@ -16,15 +20,43 @@ class IndependentGateway(StagedGateway):
         creative_input = step_input['creative_input']
         step = step_input['step']
         prior = {row['step']: row['result'] for row in step_input['prior']}
-        rows = creative_result(creative_input)['stages']
+        rows = creative_result(creative_input, split=self.recording != 'single')['stages']
         output = deepcopy(next(row['result'] for row in rows if row['step'] == step))
         if feedback := step_input.get('feedback'):
-            assert feedback['segment_id'] == 'task'
             assert feedback['previous_result'] == output
-            output['segments'][0]['title'] = 'Waiting in the queue'
+            if step == 'script':
+                assert feedback['segment_id'] == 'task'
+                output['segments'][0]['title'] = 'Waiting in the queue'
+            else:
+                assert step == 'storyboard' and feedback['shot_id'] == 'shot-1'
+                output['shots'][0]['visual_description'] += ' Keep the card near the left edge.'
         return dict(schema_version='video-joint-plan-creative-step-result.v1', input_sha256=input_sha256, step=step,
             stage=dict(step=step, input_sha256=creative_stage_input_sha256(creative_input, step, prior),
                        output_sha256=digest(output), result=output))
+
+
+class CatalogTechnicalGateway(StagedGateway):
+    def __init__(self, skill_adapter):
+        super().__init__('technical')
+        self.skill_adapter = skill_adapter
+
+    def collect(self, job_id, input_sha256, document):
+        raw = super().collect(job_id, input_sha256, document)
+        catalog = document['creative_input']['planning_input']['skill_catalog']
+        delivery = self.skill_adapter.get_bundle(catalog['recipient_owner'], catalog['consumer_id'], catalog['sha256'])
+        evidence = SkillToolObserver(catalog, delivery['packages'], input_sha256=input_sha256).finish(str(uuid4()))
+        raw['skill_tool_evidence_sha256'] = evidence['sha256']
+        result = validate_technical_result(raw, document, tool_evidence_sha256=evidence['sha256'],
+                                           read_package_sha256s=set())
+        return dict(result, evidence=evidence, skill_delivery=delivery)
+
+
+class OutOfScopeTechnicalGateway(StagedGateway):
+    def collect(self, job_id, input_sha256, document):
+        raw = super().collect(job_id, input_sha256, document)
+        if 'technical_revision_source' in document:
+            raw['shot_selections'][1]['implementation'] = 'Redraw a shot outside the selected scope.'
+        return raw
 
 
 def test_independent_steps_wait_revise_and_resume_using_bound_outputs(tmp_path):
@@ -98,3 +130,121 @@ def test_independent_steps_wait_revise_and_resume_using_bound_outputs(tmp_path):
         result = client.get(f'/api/v1/projects/{project["id"]}/joint-plan').json()
         version, = result['versions']
         assert version['result']['scenes'][0]['title'] == 'Waiting in the queue'
+
+
+@pytest.mark.parametrize('restart_step', ['storyboard', 'technical', 'route_drift', 'adopted', 'outside_target'])
+def test_scoped_revision_reuses_validated_parent_artifacts(tmp_path, restart_step):
+    legacy, combined = Gateway(), StagedGateway('creative')
+    independent, technical = IndependentGateway('creative'), StagedGateway('technical')
+    catalog_calls, catalog_state, library = None, None, None
+    if restart_step == 'adopted':
+        original = release(count=1)
+        catalog_calls, catalog_state = [], dict(active=original, recent={original['id']: original})
+        library = adapter(tmp_path, catalog_state, catalog_calls)
+        technical = CatalogTechnicalGateway(library)
+    elif restart_step == 'outside_target':
+        independent = IndependentGateway('creative', recording='independent')
+        technical = OutOfScopeTechnicalGateway('technical', recording='independent')
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        joint_plan_enabled=True, joint_plan_gateway=legacy, staged_joint_plan_enabled=True,
+        staged_creative_gateway=combined, staged_technical_gateway=technical,
+        staged_independent_enabled=True, staged_independent_gateway=independent, skill_adapter=library,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        script = 'A task waits. A worker accepts it.' if restart_step == 'outside_target' else 'A worker accepts a task.'
+        project = client.post('/api/projects', json=dict(title='Task queue', script=script)).json()
+        started = start(client, project)
+        assert started.status_code == 202, started.text
+        source_id = started.json()['id']
+        workflow = app.state.joint_plan_workflow
+        workflow.tick()
+        for step in ('script', 'narration', 'storyboard'):
+            source = workflow.store.public_operation('local-developer', source_id)
+            row = source['staged']['creative_steps'][-1]
+            assert row['step'] == step
+            confirmed = client.post(f'/api/v1/joint-plan-operations/{source_id}/creative-step/{step}',
+                json=dict(action='confirm', expected_output_sha256=row['output_sha256']))
+            assert confirmed.status_code == 200, confirmed.text
+            workflow.tick()
+        source_op = workflow.store.operation(source_id)
+        assert source_op['status'] == 'completed' and independent.submits == 3 and technical.submits == 1
+        source_version = source_op['version_id']
+        if catalog_state is not None:
+            path = f'/api/v1/projects/{project["id"]}/joint-plan'
+            parent, = client.get(path).json()['versions']
+            facts = parent['fact_review']
+            revision = client.get(f'/api/projects/{project["id"]}').json()['revision']
+            confirmed = client.post(f'{path}/{source_version}/confirm-facts', json=dict(expected_revision=revision,
+                review_sha256=facts['review_sha256'], fact_ids=[fact['id'] for fact in facts['facts']]))
+            assert confirmed.status_code == 200, confirmed.text
+            adopted = client.post(path + '/adopt', json=dict(expected_revision=revision, version_id=source_version,
+                                                           expected_head_version_id=None))
+            assert adopted.status_code == 200, adopted.text
+            assert adopted.json()['scenes']
+            catalog_state['active'] = release(2, count=1)
+        technical_restart = restart_step in {'technical', 'adopted', 'outside_target'}
+        args = dict(refinement=dict(version_id=source_version, notes=['Keep the card near the left edge.']),
+            staged_revision=dict(restart_step='technical' if technical_restart else 'storyboard',
+                                 shot_id='shot-1'))
+        assert start(client, project, key='stale-parent', **args).json()['detail']['code'] == 'revision_conflict'
+        project = client.get(f'/api/projects/{project["id"]}').json()
+        rejected = start(client, project, key='unknown-target', **dict(args,
+            staged_revision=dict(args['staged_revision'], shot_id='unknown')))
+        assert rejected.status_code == 422, rejected.text
+        child = start(client, project, key='scoped-revision', **args)
+        assert child.status_code == 202, child.text
+        child_id = child.json()['id']
+        assert child_id != source_id
+        assert start(client, project, key='scoped-revision', **args).json()['id'] == child_id
+        if restart_step == 'route_drift':
+            independent.binding = lambda deadline_at: dict(profile='creative', model='changed')
+        workflow.tick()
+        operation = workflow.store.operation(child_id)
+        if restart_step == 'route_drift':
+            assert operation['status'] == 'failed'
+            assert operation['error'] == 'joint_plan_staged_route_changed'
+            assert independent.submits == 3 and technical.submits == 1
+            return
+        public = workflow.store.public_operation('local-developer', child_id)
+        source_rows = source_op['staged']['creative_result']['stages']
+        count = 3 if technical_restart else 2
+        for row, original in zip(public['staged']['creative_steps'][:count], source_rows):
+            assert row['status'] == 'confirmed' and row['job_id'] is None
+            assert row['reuse']['parent_version_id'] == source_version
+            assert row['output_sha256'] == original['output_sha256']
+            assert row['reuse']['child_stage_input_sha256'] != original['input_sha256']
+        if restart_step == 'storyboard':
+            assert independent.submits == 4 and technical.submits == 1
+            assert operation['staged']['independent']['awaiting_step'] == restart_step
+            row = public['staged']['creative_steps'][-1]
+            assert 'left edge' in row['result']['shots'][0]['visual_description']
+            confirmed = client.post(f'/api/v1/joint-plan-operations/{child_id}/creative-step/{restart_step}',
+                json=dict(action='confirm', expected_output_sha256=row['output_sha256']))
+            assert confirmed.status_code == 200, confirmed.text
+        else:
+            assert independent.submits == 3 and operation['staged']['phase'] == 'technical'
+        workflow.tick()
+        done = workflow.store.operation(child_id)
+        if restart_step == 'outside_target':
+            assert done['status'] == 'failed' and done['error'] == 'joint_plan_refinement_outside_target'
+            assert done['version_id'] is None
+            assert workflow.store.operation(source_id) == source_op
+            return
+        assert done['status'] == 'completed' and done['version_id'] != source_version
+        assert technical.submits == 2
+        assert workflow.store.operation(source_id) == source_op
+        if technical_restart:
+            source_job, revised_job = list(technical.inputs.values())
+            source_wire = StagedGateway('technical').collect(str(uuid4()), digest(source_job), source_job)
+            previous = revised_job['technical_revision_source']
+            assert previous['shot_selections'] == source_wire['shot_selections']
+            assert previous['scene_groups'] == source_wire['scene_groups']
+        if catalog_calls is not None:
+            assert len(catalog_calls) == 1 and catalog_calls[0][0] == 'active'
+            source_catalog, child_catalog = [job['creative_input']['planning_input']['skill_catalog']
+                                             for job in technical.inputs.values()]
+            assert source_catalog['skills'] == child_catalog['skills']
+            assert source_catalog['task_sha256'] != child_catalog['task_sha256']
+            assert source_op['staged']['binding']['project_input_sha256'] == done['staged']['binding']['project_input_sha256']
+            assert source_op['input_binding_sha256'] != done['input_binding_sha256']

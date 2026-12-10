@@ -22,6 +22,8 @@ CREATIVE_PARTIAL_SCHEMA = 'video-joint-plan-creative-partial.v1'
 CREATIVE_PARTIAL_REASONS = (*MODEL_REQUEST_BUDGET_CODES, 'creative_step_timed_out')
 TECHNICAL_INPUT_SCHEMA = 'video-joint-plan-technical-input.v1'
 TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-technical-result.v1'
+TECHNICAL_REVISION_SOURCE_SCHEMA = 'video-joint-plan-technical-revision-source.v1'
+MAX_TECHNICAL_REVISION_SOURCE_BYTES = 256 * 1024
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
 CREATIVE_EVIDENCE_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-2'
 MULTI_SHOT_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-3'
@@ -413,15 +415,44 @@ def validate_creative_partial_result(result, creative_input):
     return checked
 
 
-def make_technical_input(creative_input, creative_result):
-    return validate_technical_input(dict(schema_version=TECHNICAL_INPUT_SCHEMA,
-        creative_input=creative_input, creative_result=creative_result))
+def make_technical_input(creative_input, creative_result, *, revision_source=None):
+    document = dict(schema_version=TECHNICAL_INPUT_SCHEMA,
+        creative_input=creative_input, creative_result=creative_result)
+    if revision_source is not None:
+        document['technical_revision_source'] = revision_source
+    return validate_technical_input(document)
 
 
 def validate_technical_input(document):
-    _fields(document, {'schema_version', 'creative_input', 'creative_result'})
+    fields = {'schema_version', 'creative_input', 'creative_result'}
+    _require(type(document) is dict and fields <= set(document) <= fields | {'technical_revision_source'},
+             'joint_plan_technical_input_invalid')
     _require(document['schema_version'] == TECHNICAL_INPUT_SCHEMA, 'joint_plan_technical_input_invalid')
-    validate_creative_result(document['creative_result'], document['creative_input'])
+    creative_input = document['creative_input']
+    result = validate_creative_result(document['creative_result'], creative_input)
+    if 'technical_revision_source' in document:
+        source = document['technical_revision_source']
+        revision = creative_input['binding'].get('staged_revision', {})
+        code = 'joint_plan_technical_revision_source_invalid'
+        _fields(source, {'schema_version', 'shot_selections', 'scene_groups'})
+        _require(source['schema_version'] == TECHNICAL_REVISION_SOURCE_SCHEMA
+                 and creative_input['binding'].get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS
+                 and type(revision) is dict and revision.get('restart_step') == 'technical'
+                 and len(canonical_bytes(source)) <= MAX_TECHNICAL_REVISION_SOURCE_BYTES, code)
+        script, narration, storyboard = (row['result'] for row in result['stages'])
+        _require(type(source['scene_groups']) is list, code)
+        cases = set()
+        for group in source['scene_groups']:
+            _require(type(group) is dict and type(group.get('options')) is list, code)
+            for option in group['options']:
+                _require(type(option) is dict and (option.get('case_package_sha256') is None
+                         or type(option['case_package_sha256']) is str and re.fullmatch(
+                             '[0-9a-f]{64}', option['case_package_sha256'])), code)
+                if option.get('case_package_sha256') is not None:
+                    cases.add(option['case_package_sha256'])
+        adapt_production_scenes(script, narration, storyboard, source['shot_selections'],
+            source['scene_groups'], allowed_engines=creative_input['planning_input']['allowed_engines'],
+            read_package_sha256s=cases)
     _require(len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, 'joint_plan_input_too_large')
     return deepcopy(document)
 

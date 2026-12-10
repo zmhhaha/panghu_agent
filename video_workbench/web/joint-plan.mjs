@@ -7,6 +7,7 @@ const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const MAX_REFINEMENT_NOTES = 12;
 const MAX_REFINEMENT_NOTE_LENGTH = 600;
 const CREATIVE_STEP_LABELS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
+const REFINEMENT_STEP_LABELS = { ...CREATIVE_STEP_LABELS, technical: '技术策划' };
 const CREATIVE_STEP_STATUS = { running: '正在生成', validated: '待确认', confirmed: '已确认', failed: '生成失败' };
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
 const FEATURES = { form: '立体形态', scale: '尺度关系', coverage: '画面覆盖', perspective_camera: '透视镜头',
@@ -32,6 +33,10 @@ const ERRORS = {
   joint_plan_fact_confirmation_pending: '请核对并确认方案中的事实。',
   joint_plan_fact_review_conflict: '事实或对应策划内容已变化，请重新读取后核对。',
   joint_plan_staged_draft_changed: '策划稿已变化，请重新读取后确认。',
+  joint_plan_staged_revision_brief_change_required: '修改涉及段落结构或全片视觉设定，请先更新并确认制作需求。',
+  joint_plan_staged_revision_target_unknown: '所选段落或镜头已变化，请重新读取方案。',
+  joint_plan_refinement_outside_target: '返回的修改超出所选范围，请调整意见后重试。',
+  joint_plan_creative_reuse_dependencies_changed: '简报、知识或作业依赖已变化，请重新生成方案。',
   joint_plan_staged_objective_refinement_required: '请通过方案微调修改分镜提示点和表达目标。',
   joint_plan_editorial_revision_required: '请根据评审意见修改后重新统筹。',
   joint_plan_preflight_unavailable: '暂时无法确认方案服务是否可用，请稍后重试。',
@@ -82,7 +87,7 @@ export function jointPlanDraft() {
     use_wikiskill: true, library_release_id: '', dirty: false };
 }
 
-export function createJointPlanRequest(project, draft, refinement) {
+export function createJointPlanRequest(project, draft, refinement, stagedRevision) {
   if (!project?.id || !Number.isInteger(project.revision)) throw new Error('请先读取项目。');
   if (typeof project.script !== 'string' || !project.script.trim()) throw new Error('请先保存想讲清的主题。');
   for (const [field, maximum] of [['audience', 300], ['goal', 1200], ['instruction', 2000]]) {
@@ -106,7 +111,8 @@ export function createJointPlanRequest(project, draft, refinement) {
       brief: Object.freeze({ audience: draft.audience.trim(), goal: draft.goal.trim(), tone: draft.tone }),
       instruction: draft.instruction.trim(), use_wikiskill: draft.use_wikiskill !== false,
       ...(draft.library_release_id ? { library_release_id: draft.library_release_id } : {}),
-      ...(refinement ? { refinement } : {}) }) });
+      ...(refinement ? { refinement } : {}),
+      ...(refinement && stagedRevision ? { staged_revision: Object.freeze({ ...stagedRevision }) } : {}) }) });
 }
 
 export function createJointPlanAdoption(project, data, version, { unsaved = false, communicationObjectives } = {}) {
@@ -159,8 +165,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
   const refinementDrafts = new Map(), refinementSubmissions = new Map();
+  const refinementScopes = new Map();
   const creativeStepDrafts = new Map();
   let refinementEditor = null;
+  let refinementScopeKey = null;
   let library = null, libraryUnavailable = false;
   let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null, operationCasesKey = null;
   let creativeReviewKey = null;
@@ -190,12 +198,49 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   const draftFor = id => { if (!drafts.has(id)) drafts.set(id, jointPlanDraft()); return drafts.get(id); };
   const versionKey = (project, version) => JSON.stringify([project.id, version.id]);
 
+  function renderRefinementScope(version, key, enabled) {
+    const panel = $('joint-plan-refinement-scope');
+    panel.hidden = version.staged_revision_available !== true;
+    if (panel.hidden) {
+      refinementScopeKey = null;
+      return;
+    }
+    const restart = $('joint-plan-refinement-restart'), target = $('joint-plan-refinement-target');
+    const scope = refinementScopes.get(key) ?? { restart_step: 'script', target: '' };
+    const selectionKey = JSON.stringify([key, scope.restart_step]);
+    if (refinementScopeKey !== selectionKey) {
+      refinementScopeKey = selectionKey;
+      const options = (select, entries) => select.replaceChildren(...entries.map(([value, title]) => {
+        const option = text('option', title);
+        option.value = value;
+        return option;
+      }));
+      options(restart, Object.entries(REFINEMENT_STEP_LABELS));
+      const scenes = new Map((version.result?.scenes ?? []).map(scene => [scene.segment_id, scene.title]));
+      const segments = new Map(), shots = [];
+      for (const group of version.staged_adaptation?.mapping?.scenes ?? []) {
+        const title = scenes.get(group.scene_segment_id) ?? group.segment_id;
+        segments.set(group.segment_id, title);
+        for (const shotId of group.shot_ids) {
+          shots.push(['shot:' + shotId, `镜头 ${shots.length + 1} · ${title}`]);
+        }
+      }
+      const optionsForTarget = [['', '整个步骤'], ...[...segments].map(([id, title]) => ['segment:' + id, `段落 · ${title}`])];
+      if (['storyboard', 'technical'].includes(scope.restart_step)) optionsForTarget.push(...shots);
+      options(target, optionsForTarget);
+      restart.value = scope.restart_step;
+      target.value = scope.target;
+    }
+    restart.disabled = target.disabled = !enabled;
+  }
+
   function renderRefinement(context, version, enabled) {
     const form = $('joint-plan-refinement');
     form.hidden = !version || context.readOnly || !context.configured || version.stale;
     if (form.hidden) return;
     const project = context.project;
     const key = versionKey(project, version);
+    renderRefinementScope(version, key, enabled);
     const notes = refinementDrafts.get(key);
     const list = $('joint-plan-refinement-notes');
     const add = $('joint-plan-refinement-add');
@@ -864,6 +909,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (refined && refined.operationId === result.operation?.id && !isUnresolvedProductionOperation(result.operation)) {
         if (result.versions?.some(row => row.id === result.operation.version_id)) {
           refinementDrafts.delete(versionKey(context.project, { id: refined.sourceId }));
+          refinementScopes.delete(versionKey(context.project, { id: refined.sourceId }));
+          refinementScopeKey = null;
           if (!context.readOnly && selectedPlan(context, result)?.id === refined.sourceId) {
             choosePlan(context, result.operation.version_id);
           }
@@ -952,7 +999,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     let intent;
     try {
       const draft = { ...jointPlanDraft(), use_wikiskill: version.library_binding?.use_wikiskill !== false };
-      intent = createJointPlanRequest(project, draft, { version_id: version.id, notes });
+      let stagedRevision;
+      if (version.staged_revision_available === true) {
+        const scope = refinementScopes.get(key) ?? { restart_step: 'script', target: '' };
+        stagedRevision = { restart_step: scope.restart_step };
+        if (scope.target.startsWith('segment:')) stagedRevision.segment_id = scope.target.slice('segment:'.length);
+        if (scope.target.startsWith('shot:')) stagedRevision.shot_id = scope.target.slice('shot:'.length);
+      }
+      intent = createJointPlanRequest(project, draft, { version_id: version.id, notes }, stagedRevision);
     } catch (error) {
       onError(error);
       return;
@@ -1083,6 +1137,20 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     event.preventDefault();
     return refine();
   });
+  for (const [field, element] of [['restart_step', $('joint-plan-refinement-restart')],
+    ['target', $('joint-plan-refinement-target')]]) {
+    element.addEventListener('change', () => {
+      const context = current(), project = context.project;
+      const version = selectedPlan(context, dataFor(project?.id));
+      if (!project || version?.staged_revision_available !== true || element.disabled) return;
+      const key = versionKey(project, version);
+      const scope = refinementScopes.get(key) ?? { restart_step: 'script', target: '' };
+      if (field === 'restart_step') scope.target = '';
+      scope[field] = element.value;
+      refinementScopes.set(key, scope);
+      render();
+    });
+  }
   $('adopt-joint-plan').addEventListener('click', adopt);
   $('cancel-joint-plan').addEventListener('click', cancel);
   $('confirm-joint-plan-adoption').addEventListener('change', render);

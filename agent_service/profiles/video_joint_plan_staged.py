@@ -608,12 +608,20 @@ class VideoJointPlanTechnicalProfile:
         document, snapshot, packages, _ = self._input(workspace, task)
         view = {**document, 'creative_input': creative_step_input(document['creative_input'], 'technical')}
         self._native_observer = SkillToolObserver(snapshot, packages, input_sha256=task['input_sha256'])
+        if 'technical_revision_source' in document:
+            runtime_profile._stage_prompt = self.build_prompt(task) + (
+                '\nApply planning_input.refinement.notes only to the staged_revision target. '
+                'Copy the exact unrelated shot selections and scene groups from technical_revision_source. '
+                'For an affected scene group, preserve unrelated per-shot selections while updating the whole-scene '
+                'choice. Read the Skill roots for any case cited in this new result within the total tool budget.'
+            )
         try:
             with _model_input_view(self, runtime_profile, TECHNICAL_INPUT_NAME, view,
                                   files=bundle_files(snapshot, packages)):
                 execute(wire, _stage_workspace(workspace, 'technical'))
         finally:
             self._native_observer = None
+            runtime_profile._stage_prompt = None
         _archive_stage_workspace(runtime_profile, workspace, 'technical')
 
     def validate_inputs(self, workspace, task, *, input_root=None):

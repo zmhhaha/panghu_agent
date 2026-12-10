@@ -117,6 +117,10 @@
             <form class="joint-plan-refinement" id="joint-plan-refinement" aria-labelledby="joint-plan-refinement-heading" hidden>
               <h3 id="joint-plan-refinement-heading">方案微调</h3>
               <p class="field-note">对上方所选方案逐条填写意见。提交后生成一个供审阅的新候选。</p>
+              <div class="joint-plan-refinement-row" id="joint-plan-refinement-scope" hidden>
+                <label>重新生成的起点<select id="joint-plan-refinement-restart"></select></label>
+                <label>修改范围<select id="joint-plan-refinement-target"></select></label>
+              </div>
               <div id="joint-plan-refinement-notes"></div>
               <div class="explanation-actions">
                 <button class="button secondary" id="joint-plan-refinement-add" type="button">+ 添加一条意见</button>

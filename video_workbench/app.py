@@ -115,6 +115,13 @@ MESSAGES = {
     'production_workflow_review_unconfirmed': '请先确认整片审阅结果，再采用交付版本。',
     'production_workflow_requires_motion': '阶段制作适用于动态视频项目。',
     'joint_plan_editorial_revision_required': '请查看评审意见并修改后重新统筹。',
+    'joint_plan_staged_revision_invalid': '请为所选方案选择有效的修改起点和范围。',
+    'joint_plan_staged_revision_unavailable': '当前未启用按步骤微调整片方案。',
+    'joint_plan_staged_revision_target_unknown': '所选段落或镜头已变化，请重新读取方案。',
+    'joint_plan_staged_revision_brief_change_required': '修改涉及段落结构或全片视觉设定，请先更新并确认制作需求。',
+    'joint_plan_creative_reuse_source_invalid': '无法校验所选方案的原步骤产物。',
+    'joint_plan_creative_reuse_parent_changed': '所选方案已变化，请重新读取后再微调。',
+    'joint_plan_creative_reuse_dependencies_changed': '简报、知识或作业依赖已变化，请重新生成方案。',
     'joint_plan_preflight_unavailable': '未能确认整片规划能力，尚未提交任务，请稍后再试。',
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
     'joint_plan_stale': '文稿、镜头或配音设置已变化，请基于当前项目重新生成方案。',
@@ -395,11 +402,18 @@ class JointPlanRefinement(Fields):
         min_length=1, max_length=REFINEMENT_MAX_NOTES)
 
 
+class JointPlanStagedRevision(Fields):
+    restart_step: Literal['script', 'narration', 'storyboard', 'technical']
+    segment_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    shot_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+
+
 class JointPlanRequest(ExplanationRequest):
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
     refinement: JointPlanRefinement | None = None
+    staged_revision: JointPlanStagedRevision | None = None
 
 
 class JointPlanStepReview(Fields):
@@ -1816,7 +1830,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/projects/{project_id}/joint-plan', status_code=202)
     def generate_joint_plan(project_id: str, body: JointPlanRequest, owner=Depends(mutation),
                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
-        joint_plan_workflow.require_gateway(legacy=body.refinement is not None)
+        joint_plan_workflow.require_gateway(legacy=body.refinement is not None and body.staged_revision is None)
         with store.transaction() as db:
             project = store._project(db, owner, project_id)
             require_workflow_available(project)

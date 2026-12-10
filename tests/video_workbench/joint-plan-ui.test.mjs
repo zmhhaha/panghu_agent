@@ -79,6 +79,39 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
+test('eligible staged candidates offer a restart step and stable scope for refinements', async () => {
+  const h = harness(), candidate = h.state.data.versions[0];
+  await h.load();
+  assert.equal(h.$('joint-plan-refinement-scope').hidden, true);
+  candidate.staged_revision_available = true;
+  candidate.staged_adaptation = { mapping: { scenes: [
+    { segment_id: 'queue', scene_segment_id: 'task-enters', shot_ids: ['enter-queue'] },
+    { segment_id: 'queue', scene_segment_id: 'worker-takes', shot_ids: ['leave-queue'] },
+  ] } };
+  h.state.transport = (path, options) => options.method === 'POST'
+    ? { id: 'scoped-child', status: 'queued' } : structuredClone(h.state.data);
+  await h.load();
+  const scope = h.$('joint-plan-refinement-scope');
+  const restart = h.$('joint-plan-refinement-restart');
+  const target = h.$('joint-plan-refinement-target');
+  assert.equal(scope.hidden, false);
+  assert.deepEqual(target.children.map(option => option.value), ['', 'segment:queue']);
+  restart.value = 'technical';
+  await restart.emit('change');
+  assert.deepEqual(target.children.map(option => option.value),
+    ['', 'segment:queue', 'shot:enter-queue', 'shot:leave-queue']);
+  target.value = 'shot:leave-queue';
+  await target.emit('change');
+  await h.$('joint-plan-refinement-add').emit('click');
+  const field = h.$('joint-plan-refinement-notes').children[0].children[0].children[0];
+  field.value = '用原场景的文字图层。';
+  await field.emit('input');
+  await h.$('joint-plan-refinement').emit('submit');
+  const request = posts(h)[0].options.body;
+  assert.deepEqual(request.refinement, { version_id: candidate.id, notes: ['用原场景的文字图层。'] });
+  assert.deepEqual(request.staged_revision, { restart_step: 'technical', shot_id: 'leave-queue' });
+});
+
 test('independent creative review confirms the current digest and revises a selected shot', async () => {
   const h = harness();
   const script = { step: 'script', status: 'validated', output_sha256: 'a'.repeat(64),

@@ -6,6 +6,7 @@ and speech settings, rather than project revision counters or unrelated jobs.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import OrderedDict
 from copy import deepcopy
@@ -32,6 +33,7 @@ from .hyperframes_film_limits import MAX_SECONDS
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
+from .staged_plan_reuse import rebuild_creative_prefix
 
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -214,6 +216,8 @@ class JointPlanStore:
         value = {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
         if 'refinement' in op:
             value['refinement'] = op['refinement']
+        if 'staged_revision' in op:
+            value['staged_revision'] = op['staged_revision']
         if 'whole_script_references' in op:
             value['whole_script_references'] = op['whole_script_references']
         if 'editorial_review' in op:
@@ -238,8 +242,11 @@ class JointPlanStore:
                         result = record['stage'].get('result')
                         if result is None:
                             result = staged['creative_result']['stages'][CREATIVE_STAGES.index(step)]['result']
-                        steps.append(dict(step=step, status=record['status'], job_id=record['job_id'],
-                            result=result, output_sha256=record['stage']['output_sha256']))
+                        entry = dict(step=step, status=record['status'], job_id=record['job_id'],
+                            result=result, output_sha256=record['stage']['output_sha256'])
+                        if 'reuse' in record:
+                            entry['reuse'] = record['reuse']
+                        steps.append(entry)
                     elif step == independent['current_step'] and staged['phase'] == 'creative':
                         status = ('failed' if operation['status'] in TERMINAL else 'running')
                         steps.append(dict(step=step, status=status, job_id=operation['job_id']))
@@ -344,6 +351,9 @@ class JointPlanStore:
 
     def _version_status(self, version, binding, head, capabilities):
         version['stale'] = self._stale(version, binding, head)
+        if (self.staged_independent_enabled and not version['stale'] and 'staged_adaptation' in version
+                and not version.get('source_operation_id')):
+            version['staged_revision_available'] = True
         admission = self._rendering_admission(version, capabilities)
         if admission is not None:
             version['rendering_admission'] = admission
@@ -425,7 +435,7 @@ class JointPlanStore:
     def start(self, owner, project_id, request, idem, *, timeout=None, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction',
-                     'library_release_id', 'use_wikiskill', 'rendering_engine', 'refinement'}
+                     'library_release_id', 'use_wikiskill', 'rendering_engine', 'refinement', 'staged_revision'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1)
         use_wikiskill = request.get('use_wikiskill', True)
         _require(type(use_wikiskill) is bool, 'production_skill_loading_policy_invalid')
@@ -437,6 +447,8 @@ class JointPlanStore:
         refinement = validate_refinement_request(request['refinement']) if 'refinement' in request else None
         if refinement is not None:
             request['refinement'] = refinement
+        if 'staged_revision' in request:
+            self._validate_staged_revision_request(request)
         if use_wikiskill:
             request.pop('use_wikiskill', None)
         _require(type(idem) is str and 1 <= len(idem) <= 128 and all(33 <= ord(c) <= 126 for c in idem))
@@ -460,6 +472,9 @@ class JointPlanStore:
             _require(replay['request_hash'] in replay_fingerprints, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
         editorial_skill = freeze_editorial_skill() if freeze_editorial_skill is not None else None
+        if 'staged_revision' in request:
+            return self._start_staged_revision(owner, project_id, request, idem, timeout, fingerprint,
+                                               base_version, base_operation, editorial_skill)
         capabilities = self._rendering_capabilities(owner, project_id)
         engines = list(self.allowed_engines if capabilities is None else sorted({
             row['engine'] for row in capabilities['routes'] if row['route'] == 'hyperframes-film'}))
@@ -513,14 +528,7 @@ class JointPlanStore:
                 return self._public(json.loads(existing['document']))
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
-            active = [op for row in db.execute('SELECT document FROM joint_plan_operations WHERE owner=?', (owner,))
-                      if (op := json.loads(row['document']))['status'] in ACTIVE]
-            _require(not any(op['project_id'] == project_id for op in active), 'joint_plan_operation_in_progress', 409)
-            _require(len(active) < 12, 'joint_plan_queue_limit', 409)
-            _require(db.execute('SELECT COUNT(*) FROM joint_plan_operations WHERE project_id=?', (project_id,))
-                     .fetchone()[0] < MAX_PROJECT_OPERATIONS, 'joint_plan_operation_limit', 409)
-            _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
-                     .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
+            self._check_operation_capacity(db, owner, project_id)
             document = dict(schema_version='video-joint-plan-input.v2', **self._content(project),
                             brief=brief, instruction=instruction,
                             method_delivery=None, allowed_engines=engines,
@@ -637,6 +645,113 @@ class JointPlanStore:
                        (op['id'], owner, project_id, idem, fingerprint, _json(op)))
             self.store._save(db, project)
             return self._public(op)
+
+    @staticmethod
+    def _validate_staged_revision_request(request):
+        revision = request['staged_revision']
+        code = 'joint_plan_staged_revision_invalid'
+        _require('refinement' in request and not {'library_release_id', 'rendering_engine'} & set(request)
+                 and type(revision) is dict
+                 and {'restart_step'} <= set(revision) <= {'restart_step', 'segment_id', 'shot_id'}
+                 and revision['restart_step'] in ('script', 'narration', 'storyboard', 'technical'), code)
+        for key in ('segment_id', 'shot_id'):
+            if key in revision:
+                _require(type(revision[key]) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', revision[key]), code)
+        _require('shot_id' not in revision or revision['restart_step'] in ('storyboard', 'technical'), code)
+
+    @staticmethod
+    def _stage_revision_feedback(parent_staged, revision, notes):
+        step = revision['restart_step']
+        source_step = 'storyboard' if step == 'technical' else step
+        previous = next(row['result'] for row in parent_staged['creative_result']['stages']
+                        if row['step'] == source_step)
+        fields = {key: revision[key] for key in ('segment_id', 'shot_id') if key in revision}
+        if fields:
+            rows = previous['shots' if source_step == 'storyboard' else 'segments']
+            _require(any(all(row.get(key) == value for key, value in fields.items()) for row in rows),
+                     'joint_plan_staged_revision_target_unknown', 422)
+        return dict(notes=notes, previous_result=previous, **fields)
+
+    def _start_staged_revision(self, owner, project_id, request, idem, timeout, fingerprint,
+                               base_version, base_operation, editorial_skill):
+        from agent_service.profiles.video_joint_plan_staged_contract import MULTI_SHOT_INSTRUCTION_REVISIONS
+
+        _require(self.staged_enabled and self.staged_independent_enabled,
+                 'joint_plan_staged_revision_unavailable', 409)
+        refinement, revision = request['refinement'], request['staged_revision']
+        parent = base_operation.get('staged')
+        _require(type(parent) is dict and parent.get('phase') == 'technical'
+                 and parent.get('binding', {}).get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS
+                 and type(parent.get('creative_result')) is dict
+                 and type(base_version.get('staged_adaptation')) is dict
+                 and base_operation.get('version_id') == base_version['id']
+                 and base_version['operation_id'] == base_operation['id'],
+                 'joint_plan_creative_reuse_source_invalid', 409)
+        _require(request.get('use_wikiskill', True) or not parent['binding'].get('use_wikiskill', True),
+                 'joint_plan_creative_reuse_dependencies_changed', 409)
+        feedback = self._stage_revision_feedback(parent, revision, refinement['notes'])
+        document = deepcopy(base_operation['document'])
+        document.pop('skill_catalog', None)
+        document['refinement'] = dict(refinement,
+            previous_plan={key: deepcopy(base_version['result'][key]) for key in PLAN_CONTENT_FIELDS})
+        document = validate_joint_plan_input(document)
+        with self.store.transaction() as db:
+            replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
+                                (owner, idem)).fetchone()
+            if replay is not None:
+                _require(replay['request_hash'] == fingerprint, 'idempotency_conflict', 409)
+                return self._public(json.loads(replay['document']))
+            project = self.store._project(db, owner, project_id)
+            self.store._revision(project, request['expected_revision'])
+            current_version, current_parent = self._refinement_base(db, owner, project, refinement['version_id'])
+            _require(current_version['result'] == base_version['result'] and current_parent['id'] == base_operation['id']
+                     and current_parent.get('staged', {}).get('creative_result_sha256') == parent['creative_result_sha256'],
+                     'joint_plan_creative_reuse_parent_changed', 409)
+            _require(parent['binding'].get('workflow_brief_generation') == project.get('workflow_brief_generation'),
+                     'joint_plan_creative_reuse_dependencies_changed', 409)
+            self._check_operation_capacity(db, owner, project_id)
+            now = time.time()
+            step = revision['restart_step']
+            binding = dict(deepcopy(parent['binding']), project_revision=request['expected_revision'],
+                           staged_revision=deepcopy(revision))
+            independent = dict(current_step=step if step != 'technical' else None, dispatch_id=str(uuid4()),
+                jobs=0 if step == 'technical' else 1, steps={}, reviews=[], manual=project.get('workflow_mode') != 'automatic')
+            if step != 'technical':
+                independent['feedback'] = feedback
+            reserve = (SKILL_OUTPUT_RESERVE_BYTES if 'skill_catalog' in base_operation['document']
+                       else OUTPUT_RESERVE_BYTES)
+            op = dict(id=str(uuid4()), owner=owner, project_id=project_id, kind='joint-plan',
+                document=document, input_sha256=digest(document), input_binding_sha256=self._binding(project),
+                status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
+                method_prepared='skill_catalog' not in base_operation['document'],
+                cancel_requested=False, cancel_attempts=0, next_cancel_at=0.0,
+                deadline_at=now + timeout, created_at=now, version_id=None, refinement=refinement,
+                staged_revision=revision, output_reserve_bytes=reserve + STAGED_CREATIVE_RESERVE_BYTES,
+                staged=dict(phase='creative', binding=binding, independent=independent,
+                    parent_operation_id=base_operation['id'], parent_result_sha256=digest(base_version['result']),
+                    parent_draft_sha256=base_version['staged_adaptation']['draft_sha256']))
+            for key in ('library_binding', 'rendering_capabilities', 'offered_narrative_wikiskills',
+                        'whole_script_references', 'user_instruction'):
+                if key in base_operation:
+                    op[key] = deepcopy(base_operation[key])
+            if editorial_skill is not None:
+                op['editorial_skill'] = editorial_skill
+            self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
+                           reserve_bytes=op['output_reserve_bytes'])
+            db.execute('INSERT INTO joint_plan_operations VALUES (?, ?, ?, ?, ?, ?)',
+                       (op['id'], owner, project_id, idem, fingerprint, _json(op)))
+            return self._public(op)
+
+    @staticmethod
+    def _check_operation_capacity(db, owner, project_id):
+        active = [op for row in db.execute('SELECT document FROM joint_plan_operations WHERE owner=?', (owner,))
+                  if (op := json.loads(row['document']))['status'] in ACTIVE]
+        _require(not any(op['project_id'] == project_id for op in active), 'joint_plan_operation_in_progress', 409)
+        _require(len(active) < 12, 'joint_plan_queue_limit', 409)
+        _require(db.execute('SELECT COUNT(*) FROM joint_plan_operations WHERE project_id=?', (project_id,))
+                 .fetchone()[0] < MAX_PROJECT_OPERATIONS, 'joint_plan_operation_limit', 409)
+        _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
+                 .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
 
     @staticmethod
     def _resource_recovery_fingerprint(project_id, operation_id, request, idem):
@@ -874,6 +989,7 @@ class JointPlanStore:
         sound_references = []
         if (self.staged_sound_references is not None and source['status'] in ACTIVE
                 and not source['cancel_requested']
+                and 'staged_revision' not in source
                 and 'creative_input_sha256' not in source['staged']
                 and source['staged']['binding'].get('use_wikiskill', True)):
             sound_references = self.staged_sound_references(source['owner'], source['document'])
@@ -884,14 +1000,64 @@ class JointPlanStore:
                 return op
             _require(op['method_prepared'] and staged['phase'] == 'creative', 'joint_plan_staged_input_not_ready', 409)
             old_size = _size(op)
-            staged['binding'].update(agent_routes=deepcopy(route_bindings),
-                instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S),
-                sound_references=sound_references)
-            creative_input = make_creative_input(op['document'], staged['binding'])
-            staged['creative_input_sha256'] = digest(creative_input)
-            self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size)
+            old_reserve = op['output_reserve_bytes']
+            if 'staged_revision' in op:
+                self._freeze_staged_revision(db, op, route_bindings)
+            else:
+                staged['binding'].update(agent_routes=deepcopy(route_bindings),
+                    instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S),
+                    sound_references=sound_references)
+                creative_input = make_creative_input(op['document'], staged['binding'])
+                staged['creative_input_sha256'] = digest(creative_input)
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size
+                           + op['output_reserve_bytes'] - old_reserve)
             self._write_op(db, op)
             return op
+
+    def _staged_revision_parent(self, db, op):
+        version = self._version(db, op['owner'], op['refinement']['version_id'])
+        staged = op['staged']
+        _require(version['operation_id'] == staged['parent_operation_id']
+                 and digest(version['result']) == staged['parent_result_sha256']
+                 and version.get('staged_adaptation', {}).get('draft_sha256') == staged['parent_draft_sha256'],
+                 'joint_plan_creative_reuse_parent_changed', 409)
+        return version, self._op(db, staged['parent_operation_id'], op['owner'])
+
+    def _freeze_staged_revision(self, db, op, route_bindings):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, make_creative_result
+
+        project = self.store._project(db, op['owner'], op['project_id'])
+        _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+        staged = op['staged']
+        _require(staged['binding']['agent_routes'] == route_bindings, 'joint_plan_staged_route_changed', 409)
+        version, parent = self._staged_revision_parent(db, op)
+        creative_input = make_creative_input(op['document'], staged['binding'])
+        step = op['staged_revision']['restart_step']
+        records = rebuild_creative_prefix(parent, version, creative_input, restart_step=step)
+        staged['independent']['steps'] = records
+        staged['creative_input_sha256'] = digest(creative_input)
+        if step == 'technical':
+            output = make_creative_result(creative_input, {
+                name: record['stage']['result'] for name, record in records.items()})
+            if {'segment_id', 'shot_id'} & set(op['staged_revision']):
+                staged['technical_revision_source'] = self._technical_revision_source(version)
+            self._finish_staged_creation(op, creative_input, output)
+            for record in records.values():
+                record['stage'].pop('result')
+
+    @staticmethod
+    def _technical_revision_source(version):
+        from agent_service.profiles.video_joint_plan_staged_contract import TECHNICAL_REVISION_SOURCE_SCHEMA
+
+        mapping = version['staged_adaptation']['mapping']
+        groups = []
+        fields = ('shot_ids', 'narration_start', 'narration_end', 'recording_mode')
+        for group, scene in zip(mapping['scenes'], version['result']['scenes'], strict=True):
+            groups.append(dict({key: group[key] for key in fields}, rendering_choices=scene['rendering_choices'],
+                options=[{key: value for key, value in option.items() if key != 'preview_status'}
+                         for option in group['options']]))
+        return dict(schema_version=TECHNICAL_REVISION_SOURCE_SCHEMA,
+                    shot_selections=mapping['shot_selections'], scene_groups=groups)
 
     @staticmethod
     def staged_input(op):
@@ -914,7 +1080,8 @@ class JointPlanStore:
             return step_input, digest(step_input)
         creative_result = staged['creative_result']
         _require(digest(creative_result) == staged['creative_result_sha256'], 'joint_plan_staged_result_changed', 409)
-        technical_input = make_technical_input(creative_input, creative_result)
+        technical_input = make_technical_input(creative_input, creative_result,
+            revision_source=staged.get('technical_revision_source'))
         technical_sha = staged['technical_input_sha256']
         _require(digest(technical_input) == technical_sha, 'joint_plan_staged_input_changed', 409)
         return technical_input, technical_sha
@@ -929,7 +1096,8 @@ class JointPlanStore:
         from agent_service.profiles.video_joint_plan_staged_contract import make_technical_input
 
         _require(_size(result) <= STAGED_CREATIVE_RESERVE_BYTES - 8192, 'joint_plan_creative_result_too_large', 413)
-        technical_input = make_technical_input(creative_input, result)
+        technical_input = make_technical_input(creative_input, result,
+            revision_source=op['staged'].get('technical_revision_source'))
         op['staged'].update(phase='technical', creative_job_id=op['job_id'], creative_result=deepcopy(result),
             creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
         op['output_reserve_bytes'] -= STAGED_CREATIVE_RESERVE_BYTES
@@ -965,7 +1133,14 @@ class JointPlanStore:
         checked = validate_creative_step_result(result, step_input)
         step = independent['current_step']
         if 'feedback' in independent:
-            self._validate_targeted_step_revision(step, checked['stage']['result'], independent['feedback'])
+            output, feedback = checked['stage']['result'], independent['feedback']
+            if step == 'script' and 'staged_revision' in op:
+                original = feedback['previous_result']
+                _require([row['segment_id'] for row in original['segments']]
+                         == [row['segment_id'] for row in output['segments']]
+                         and original['visual_style'] == output['visual_style'],
+                         'joint_plan_staged_revision_brief_change_required', 409)
+            self._validate_targeted_step_revision(step, output, feedback)
         independent['steps'][step] = dict(status='validated', job_id=op['job_id'], stage=checked['stage'])
         if independent['manual']:
             independent['awaiting_step'] = step
@@ -1148,6 +1323,9 @@ class JointPlanStore:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
                 claimed = None
             else:
+                if 'staged_revision' in op:
+                    project = self.store._project(db, op['owner'], op['project_id'])
+                    _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
                 op.update(submit_attempted=True, status='submitting', error=None)
                 claimed = op
             self._write_op(db, op)
@@ -1184,6 +1362,30 @@ class JointPlanStore:
                 op.update(cancel_requested=True, status='cancelling')
                 self._write_op(db, op)
             return self._public(op)
+
+    def _validate_targeted_technical_revision(self, db, op, result, adaptation):
+        revision = op['staged_revision']
+        if revision['restart_step'] != 'technical' or not {'segment_id', 'shot_id'} & set(revision):
+            return
+        parent_version, parent = self._staged_revision_parent(db, op)
+        original = parent_version['staged_adaptation']['mapping']
+        storyboard = parent['staged']['creative_result']['stages'][2]['result']['shots']
+        ids = {row['shot_id'] for row in storyboard
+               if ('shot_id' not in revision or revision['shot_id'] == row['shot_id'])
+               and ('segment_id' not in revision or revision['segment_id'] == row['segment_id'])}
+        code = 'joint_plan_refinement_outside_target'
+        _require(ids and [row for row in original['shot_selections'] if row['shot_id'] not in ids]
+                 == [row for row in adaptation['shot_selections'] if row['shot_id'] not in ids], code, 409)
+        affected = {shot_id for group in original['scenes'] if ids.intersection(group['shot_ids'])
+                    for shot_id in group['shot_ids']}
+
+        def unaffected(mapping, scenes):
+            return [({key: value for key, value in group.items() if key != 'order'}, scene)
+                    for group, scene in zip(mapping['scenes'], scenes, strict=True)
+                    if not affected.intersection(group['shot_ids'])]
+
+        _require(unaffected(original, parent_version['result']['scenes'])
+                 == unaffected(adaptation, result['scenes']), code, 409)
 
     def complete(self, operation_id, result, *, resource_planning=False, expected_stage=None):
         with self.store.transaction() as db:
@@ -1226,6 +1428,9 @@ class JointPlanStore:
                     if 'scene_adaptation' in checked:
                         adaptation = checked['scene_adaptation']
                         result = checked['result']
+                        if 'staged_revision' in op:
+                            _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+                            self._validate_targeted_technical_revision(db, op, result, adaptation)
                         planned_seconds = sum(scene['duration_seconds'] for scene in result['scenes'])
                         low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
                         if not low - 1e-6 <= planned_seconds <= high + 1e-6:
@@ -1247,6 +1452,8 @@ class JointPlanStore:
                     input_binding_sha256=op['input_binding_sha256'], result=result)
                 if 'refinement' in op:
                     version['refinement'] = op['refinement']
+                if 'staged_revision' in op:
+                    version['staged_revision'] = op['staged_revision']
                 if staged:
                     version['staged'] = self._public_staged(staged)
                     if adaptation is not None:
