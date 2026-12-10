@@ -6,6 +6,7 @@ before calling existing stores, so a restart finds or replays the same child.
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
 from .hyperframes_film_limits import MAX_SECONDS, ordinary_render_timeout
+from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording_duration, resolve_recording_cues
 
 
 ACTIVE = frozenset({'queued', 'running'})
@@ -62,7 +64,10 @@ class ProductionRunStore:
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                 idem TEXT NOT NULL, request_hash TEXT NOT NULL, document TEXT NOT NULL,
                 UNIQUE(owner, idem));
-                CREATE INDEX IF NOT EXISTS production_runs_project ON production_runs(project_id);''')
+                CREATE INDEX IF NOT EXISTS production_runs_project ON production_runs(project_id);
+                CREATE TABLE IF NOT EXISTS production_run_narration_evidence (
+                    run_id TEXT NOT NULL, scene_id TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
+                    document TEXT NOT NULL, PRIMARY KEY(run_id,scene_id));''')
 
     @staticmethod
     def public(run, *, current=False):
@@ -72,6 +77,8 @@ class ProductionRunStore:
         silent = run.get('audio_mode') == 'silent'
         if 'audio_mode' in run:
             result['audio_mode'] = run['audio_mode']
+        if 'staged_narration' in run:
+            result['staged_narration'] = deepcopy(run['staged_narration'])
         if 'workflow_mode' in run:
             result.update(workflow_mode=run['workflow_mode'],
                 workflow_stages=list(run['workflow_stages']),
@@ -505,6 +512,9 @@ class ProductionRunStore:
 
     @staticmethod
     def _checkpoint(run):
+        if (run.get('staged_narration') and run.get('workflow_checkpoint') == 'audio'
+                and run['status'] in ACTIVE and not (run.get('cancel_requested') or run.get('draining'))):
+            return 'audio'
         if run.get('workflow_mode') != 'manual' or run.get('cancel_requested') or run.get('draining'):
             return None
         if run['status'] in ACTIVE:
@@ -534,6 +544,11 @@ class ProductionRunStore:
                 return self.public(run, current=True)
             require(checkpoint is not None and checkpoint == self._checkpoint(run),
                     'production_workflow_checkpoint_unavailable', 409)
+            if checkpoint == 'audio' and 'staged_narration' in run:
+                self._refresh_staged_narration(db, run, project)
+                evidence = run['staged_narration']
+                require(evidence['status'] == 'ready', evidence['reason'], 409)
+                evidence['approved_sha256'] = digest(evidence['scenes'])
             run.pop('workflow_checkpoint', None)
             run['workflow_approved'].append(checkpoint)
             self._write(db, run)
@@ -555,6 +570,93 @@ class ProductionRunStore:
 
     def _freeze(self, project, *, film_aware=False):
         return freeze_production_inputs(self.store, project, film_aware=film_aware)
+
+    def _staged_scene_evidence(self, db, run, project, frozen, item, clock, mapping, shots):
+        audio_version_id = item['audio_version_id']
+        alignment = db.execute('SELECT document_sha256 FROM audio_word_alignments '
+            'WHERE audio_version_id=? AND project_id=? AND scene_id=?',
+            (audio_version_id, run['project_id'], item['scene_id'])).fetchone()
+        binding = digest(dict(audio_version_id=audio_version_id, audio_sha256=item['audio_sha256'],
+            film_sha256=run['film_sha256'], alignment_sha256=alignment[0] if alignment else None))
+        previous = next((row for row in run['staged_narration']['scenes']
+                         if row['scene_id'] == item['scene_id']), None)
+        if previous is not None and previous['binding_sha256'] == binding:
+            return previous
+
+        _, audio = self.store._owned_audio_version(db, run['owner'], audio_version_id)
+        require(audio['project_id'] == run['project_id'] and audio['scene_id'] == item['scene_id'],
+                'production_run_audio_binding_mismatch', 409)
+        from .motion_snapshot import _audio
+        recording = _audio(audio, include_data=False)
+        require(recording['sha256'] == item['audio_sha256'] and recording['duration_seconds'] == item['audio_seconds']
+                and audio['input_sha256'] == narration_binding(frozen['audio_input']),
+                'production_run_audio_binding_mismatch', 409)
+        scene = self.store._scene(project, item['scene_id'])
+        word_alignment = self.store._recording_word_alignment(db, project, scene, audio, checked=recording)
+        scene_start = Decimal(str(mapping['start_seconds']))
+        cues = []
+        for shot_id in mapping['shot_ids']:
+            shot = shots[shot_id]
+            cue = dict(shot['cue'], segment_id=shot['segment_id'], shot_id=shot_id)
+            if shot['technique_priority'] == 'key':
+                cue['recording_window_seconds'] = [float(Decimal(str(shot[key])) - scene_start)
+                    for key in ('start_seconds', 'end_seconds')]
+            cues.append(cue)
+        result = resolve_recording_cues(cues, audio_input=frozen['audio_input'], recording=recording,
+            word_alignment=word_alignment, scene_start_seconds=clock['start_seconds'],
+            leading_seconds=clock['leading_silence_seconds'], source_start=mapping['narration_start'])
+        duration = compare_recording_duration(frozen['duration_seconds'], recording['duration_seconds'],
+            run['staged_narration']['policy'])
+        document = packed(dict(resolution=result, duration=duration, narration_sha256=mapping['narration_sha256']))
+        require(len(document.encode()) <= 512 * 1024, 'production_run_narration_evidence_too_large', 413)
+        db.execute('INSERT INTO production_run_narration_evidence VALUES (?, ?, ?, ?) '
+            'ON CONFLICT(run_id,scene_id) DO UPDATE SET binding_sha256=excluded.binding_sha256,document=excluded.document',
+            (run['id'], item['scene_id'], binding, document))
+        return dict(scene_id=item['scene_id'], segment_id=mapping['segment_id'],
+            audio_version_id=audio_version_id, binding_sha256=binding, evidence_sha256=result['sha256'],
+            duration=duration, cues=[{key: cue[key] for key in ('id', 'shot_id', 'status', 'reason',
+                'production_seconds', 'recording_start_seconds') if key in cue} for cue in result['cues']])
+
+    def _refresh_staged_narration(self, db, run, project):
+        evidence = run['staged_narration']
+        adaptation = run['frozen']['joint_plan']['scene_adaptation']
+        scenes = {row['project_scene_id']: row for row in adaptation['scenes']}
+        shots = {row['shot_id']: row for row in adaptation['storyboard_shots']}
+        rows = [self._staged_scene_evidence(db, run, project, frozen, item, clock, scenes[item['scene_id']], shots)
+                for frozen, item, clock in zip(run['frozen']['scenes'], run['items'], run['film']['scenes'])]
+        limit = min(MAX_PROJECT_SECONDS, run.get('film_creation_configuration', {}).get('max_seconds', MAX_PROJECT_SECONDS))
+        reason = None
+        if run['film']['total_seconds'] > limit:
+            reason = 'production_run_film_too_long'
+        elif any(row['duration']['status'] == 'out_of_tolerance' for row in rows):
+            reason = 'production_run_narration_out_of_tolerance'
+        elif any(cue['status'] == 'out_of_range' for row in rows for cue in row['cues']):
+            reason = 'production_run_narration_cue_out_of_range'
+        elif any(cue['status'] == 'pending' for row in rows for cue in row['cues']):
+            reason = 'production_run_narration_alignment_pending'
+        evidence.update(status='pending' if reason else 'ready', reason=reason, scenes=rows)
+
+    def _wait_for_staged_narration(self, run, project):
+        self._freeze_film(run)
+        with self.store.transaction() as db:
+            previous = deepcopy(run['staged_narration'])
+            waiting = run.get('workflow_checkpoint') == 'audio'
+            self._refresh_staged_narration(db, run, project)
+            evidence = run['staged_narration']
+            if evidence['reason'] or self._wait_for_checkpoint(run, 'audio'):
+                run.update(status='running', error=None, workflow_checkpoint='audio')
+                if not waiting or evidence != previous:
+                    self._write(db, run)
+                return True
+            if waiting:
+                run.pop('workflow_checkpoint', None)
+            if 'approved_sha256' not in evidence:
+                evidence['approved_sha256'] = digest(evidence['scenes'])
+            require(evidence['approved_sha256'] == digest(evidence['scenes']),
+                    'production_run_narration_evidence_changed', 409)
+            if waiting or evidence != previous:
+                self._write(db, run)
+        return False
 
     def _matches(self, run, project, db):
         try:
@@ -1047,6 +1149,10 @@ class ProductionRunStore:
                     for scene in frozen['scenes']])
             if 'audio_mode' in request:
                 run['audio_mode'] = audio_mode
+            adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}
+            if audio_mode != 'silent' and 'storyboard_shots' in adaptation:
+                run['staged_narration'] = dict(policy=dict(DEFAULT_DURATION_TOLERANCE),
+                    status='pending', reason=None, scenes=[])
             if rendering_route is not None:
                 run['rendering_route'] = rendering_route
             if audio_mode == 'silent':
@@ -1116,6 +1222,8 @@ class ProductionRunStore:
             if project.get('workflow_mode') in {'manual', 'automatic'}:
                 run.update(workflow_mode=project['workflow_mode'], workflow_stages=self._workflow_stages(run),
                            workflow_approved=[])
+            elif 'staged_narration' in run:
+                run.update(workflow_mode='automatic', workflow_stages=self._workflow_stages(run), workflow_approved=[])
             raw = packed(run)
             require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
             # Reserve the full-film copy before paying for recordings. Child
@@ -2190,7 +2298,8 @@ class ProductionRunStore:
             return
         if run['status'] not in ACTIVE:
             return
-        if run.get('workflow_checkpoint'):
+        staged_audio = 'staged_narration' in run and run['phase'] == 'audio' and self._audio_ready(run)
+        if run.get('workflow_checkpoint') and not staged_audio:
             return
         self._require_module_reuse(run)
         self._require_audio_reuse(run)
@@ -2198,10 +2307,13 @@ class ProductionRunStore:
             child = self._lookup(run, intent)
             if child:
                 self._sync(run, intent, child)
-        if (run['status'] not in ACTIVE or run.get('workflow_checkpoint')
+        if (run['status'] not in ACTIVE or run.get('workflow_checkpoint') and not staged_audio
                 or any(i.get('active') for i in run['intents'].values())):
             self._save(run)
             return
+        if 'staged_narration' in run and run['phase'] == 'audio' and self._audio_ready(run):
+            if self._wait_for_staged_narration(run, project):
+                return
         # Reconcile already-paid children before checking admission. Missing
         # sequence metadata must block fresh work, not erase a finished film.
         if admit:
@@ -2258,6 +2370,8 @@ class ProductionRunStore:
         if phase == 'motion':
             request.update(diagram_kind='creative', expected_semantic_binding_sha256=
                            run['frozen']['scenes'][index]['semantic_binding'])
+            if 'staged_narration' in run:
+                request['instruction'] = self._staged_cue_instruction(run, index)
         elif phase == 'draft':
             request['selections'] = [{key: item[key] for key in
                 ('scene_id', 'motion_version_id', 'audio_version_id')} for item in run['items']]
@@ -2325,6 +2439,21 @@ class ProductionRunStore:
         return result
 
     @staticmethod
+    def _staged_cue_instruction(run, index):
+        evidence = run['staged_narration']
+        require(evidence['status'] == 'ready' and evidence['approved_sha256'] == digest(evidence['scenes']),
+                'production_run_narration_evidence_changed', 409)
+        row = evidence['scenes'][index]
+        item = run['items'][index]
+        require(row['scene_id'] == item['scene_id'] and row['audio_version_id'] == item['audio_version_id'],
+                'production_run_narration_evidence_changed', 409)
+        cues = [dict(shot_id=cue['shot_id'], cue_id=cue['id'], recording_seconds=cue['recording_start_seconds'],
+                     film_seconds=cue['production_seconds']) for cue in row['cues']]
+        return ('Use these confirmed narration cues to time the matching shot actions. '
+                'recording_seconds is relative to the recording and film_seconds is relative to the film.\n'
+                + packed(cues))
+
+    @staticmethod
     def _film_module_request(run, index, revision):
         """Pure request bytes shared by admission and read-only recovery checks."""
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
@@ -2335,6 +2464,9 @@ class ProductionRunStore:
                 'shape what the viewer should understand and what the frame must show.'
                 if 'communication_objective' in run['film']['scenes'][index] else ''),
             configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if 'staged_narration' in run:
+            result['instruction'] = '\n\n'.join(filter(None, (
+                result['instruction'], ProductionRunStore._staged_cue_instruction(run, index))))
         if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
             route = run['rendering_route']['scenes'][index]
             require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)

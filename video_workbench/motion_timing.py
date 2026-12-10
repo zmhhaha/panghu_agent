@@ -6,7 +6,7 @@ from copy import deepcopy
 import json
 
 from agent_service.contracts import ServiceError, digest
-from .audio_store import narration_document
+from .audio_store import narration_alignment_beats, narration_document
 from .motion import (estimated_alignment, make_beats, manual_alignment,
                      resolve_timeline, semantic_digest, validate_alignment)
 from .motion_process import resolve_process_timeline
@@ -49,14 +49,15 @@ class MotionTiming:
             audio = self.store.audio_version(owner, audio_version_id)
             _require(audio['project_id'] == project['id'] and audio['scene_id'] == scene['id'], 'not_found', 404)
             _require(audio['input_sha256'] == scene['audio_input_sha256'], 'audio_stale', 409)
-            spoken = narration_document(scene, self.store._project_speech_provider(project))['spoken_text']
-            beats = make_beats(scene['narration'], spoken)
+            document = narration_document(scene, self.store._project_speech_provider(project))
+            creative = plan_diagram_kind(version['plan']) == 'creative'
+            beats = (narration_alignment_beats(project, scene['id'], document) if creative
+                     else make_beats(scene['narration'], document['spoken_text']))
             _require(semantic_digest(beats) == semantic_digest(version['beats']), 'motion_semantics_stale', 409)
             with self.store.transaction() as db:
                 row = db.execute('SELECT document FROM motion_alignments WHERE owner=? '
                                  'AND motion_version_id=? AND audio_version_id=?',
                                  (owner, version_id, audio_version_id)).fetchone()
-            creative = plan_diagram_kind(version['plan']) == 'creative'
             if creative:
                 from .creative_contract import scene_context
                 context = scene_context(version['plan'])

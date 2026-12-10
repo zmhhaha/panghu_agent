@@ -287,6 +287,9 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
         shot_selections=shot_selections)
     if visual_continuity:
         adaptation['visual_setting_sha256'] = setting_sha256
+        adaptation['storyboard_shots'] = [{key: shot[key] for key in (
+            'segment_id', 'shot_id', 'start_seconds', 'end_seconds', 'cue', 'technique_priority')}
+            for shot in shots]
         states = {shot['shot_id']: {key: shot[key] for key in _CONTINUITY_FIELDS} for shot in shots}
         for scene in mapping:
             scene['shot_continuity'] = [dict(shot_id=shot_id, **states[shot_id]) for shot_id in scene['shot_ids']]

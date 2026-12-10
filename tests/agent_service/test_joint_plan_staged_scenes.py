@@ -220,6 +220,9 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch,
     assert checked['scene_adaptation']['status'] == ('pending_adaptation' if mode == 'shared' else 'ready')
     if uses_visual_continuity:
         assert checked['scene_adaptation']['visual_setting_sha256'] == storyboard['visual_setting_sha256']
+        source_shot = storyboard['shots'][-1]
+        assert checked['scene_adaptation']['storyboard_shots'][-1] == {key: source_shot[key] for key in (
+            'segment_id', 'shot_id', 'start_seconds', 'end_seconds', 'cue', 'technique_priority')}
         final_scene = checked['scene_adaptation']['scenes'][-1]
         assert final_scene['shot_continuity'][-1] == dict(shot_id='take', entry_state=second, exit_state=second,
             change_reason='切到队头展示被取走的卡片。')

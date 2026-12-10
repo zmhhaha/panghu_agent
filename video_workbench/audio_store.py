@@ -63,6 +63,18 @@ def narration_binding(document):
     return digest(dict(narration=document['narration'], settings=document['settings']))
 
 
+def narration_alignment_beats(project, scene_id, audio_input):
+    adaptation = (project.get('joint_plan') or {}).get('scene_adaptation') or {}
+    if ('storyboard_shots' in adaptation
+            and any(row['project_scene_id'] == scene_id for row in adaptation['scenes'])):
+        from .staged_narration_cues import staged_recording_alignment_beats
+
+        return staged_recording_alignment_beats(audio_input)
+    from .motion import make_beats
+
+    return make_beats(audio_input['narration'], audio_input['spoken_text'])
+
+
 def _wav(data):
     info = inspect_wav(data)
     with wave.open(io.BytesIO(data), 'rb') as stream:
@@ -307,7 +319,6 @@ class AudioStoreMixin:
             return audio
 
     def _alignment_beats(self, db, project, scene, audio, *, checked=None):
-        from .motion import make_beats
         from .motion_snapshot import _audio
 
         if scene is None:
@@ -326,7 +337,7 @@ class AudioStoreMixin:
         checked = _audio(audio, include_data=False) if checked is None else checked
         if checked['spoken_text'] != current['spoken_text']:
             raise ServiceError('word_alignment_stale', 409)
-        return make_beats(current['narration'], checked['spoken_text']), checked
+        return narration_alignment_beats(project, scene['id'], current), checked
 
     @staticmethod
     def _validated_alignment(document, beats, checked):
@@ -362,7 +373,8 @@ class AudioStoreMixin:
             return None
         alignment = self._stored_alignment(record, beats, checked)
         if alignment is not None:
-            return dict(beats=beats, alignment=alignment)
+            return dict(audio_version_id=audio['id'], audio_sha256=checked['sha256'],
+                        beats=beats, alignment=alignment)
 
     @staticmethod
     def _alignment_view(audio, status, beats=None, alignment=None):

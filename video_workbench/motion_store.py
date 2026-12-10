@@ -13,7 +13,7 @@ from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_motion import validate_motion_input, validate_motion_result
 from agent_service.profiles.video_process import validate_process_input, validate_process_result
 from .motion import make_beats, estimated_alignment
-from .audio_store import narration_document, narration_binding
+from .audio_store import narration_alignment_beats, narration_document, narration_binding
 from .explanation_store import visual_generation_description
 from .animation_runtime_capabilities import validate_runtime_capabilities
 
@@ -423,7 +423,7 @@ class MotionStore:
                 from .creative_contract import scene_source
                 audio, narration, checked = self._creative_audio(db, project, scene,
                     version_id=_draft_audio_version_id)
-                beats = make_beats(scene['narration'], checked['spoken_text'])
+                beats = narration_alignment_beats(project, scene['id'], dict(narration, spoken_text=checked['spoken_text']))
                 alignment = estimated_alignment(beats, checked['sha256'], checked['duration_seconds'])
                 objective = (shot_objective(scene)
                     if _film_context is not None and 'communication_objective' not in film['scenes'][index]

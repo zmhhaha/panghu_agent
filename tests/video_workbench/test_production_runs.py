@@ -172,6 +172,95 @@ def complete_audio_phase(env):
     env.runs.tick()
 
 
+def seed_storyboard(env, *, estimated=2):
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        first, second = project['scenes']
+        first['duration_seconds'] = 1
+        second.update(narration='SDK 和 PTY。', duration_seconds=estimated,
+                      speech_settings=dict(pronunciation={'SDK': 'S D K。先看'}))
+        project['workflow_mode'] = 'manual'
+        offset = len(first['narration'])
+        mapping = []
+        shots = []
+        for index, (scene, start, end, source_start) in enumerate((
+                (first, 0, 1, 0), (second, 1, 1 + estimated, offset))):
+            shot_id = f'shot-{index}'
+            mapping.append(dict(project_scene_id=scene['id'], segment_id='segment-a', shot_ids=[shot_id],
+                narration_sha256='a' * 64, narration_start=source_start,
+                narration_end=source_start + len(scene['narration']), start_seconds=start, end_seconds=end))
+            shots.append(dict(segment_id='segment-a', shot_id=shot_id, start_seconds=start, end_seconds=end,
+                technique_priority='key', cue=dict(id=f'cue-{index}', start=source_start, end=source_start + 3,
+                excerpt=scene['narration'][:3], at_seconds=start + .25)))
+        project['joint_plan']['scene_adaptation'] = dict(scenes=mapping, storyboard_shots=shots)
+        db.execute('UPDATE joint_plan_heads SET applied_binding_sha256=? WHERE owner=? AND project_id=?',
+            (env.joint._binding(project), OWNER, project['id']))
+        env.store._save(db, project)
+    env.project = env.store.project(OWNER, env.project['id'])
+
+
+def import_storyboard_alignment(store, item, words):
+    from video_workbench.word_alignment import build_word_alignment
+
+    version = item['audio_version_id']
+    view = store.audio_word_alignment(OWNER, version)
+    document = build_word_alignment(view['beats'], view['audio_sha256'], item['audio_seconds'],
+        [dict(text=word, start_time=.25 + index * .2, end_time=.35 + index * .2)
+         for index, word in enumerate(words)],
+        dict(kind='forced_alignment', provider='fixture', model='alignment', version='1'))
+    return store.import_audio_word_alignment(OWNER, version, document)
+
+
+def test_staged_narration_checkpoint_waits_for_exact_current_recordings_and_persists_cues(env):
+    seed_storyboard(env)
+    run_id = begin(env)['id']
+    complete_audio_phase(env)
+    pending = env.runs.get(OWNER, run_id)
+    assert pending['workflow_checkpoint'] == 'audio'
+    assert pending['staged_narration']['reason'] == 'production_run_narration_alignment_pending'
+    assert not children(env, 'motion_operations')
+    with pytest.raises(ServiceError, match='production_run_narration_alignment_pending'):
+        env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+
+    for item, words in zip(pending['items'], (['第0段', '原文'], ['SDK', '先看', '和PTY'])):
+        assert import_storyboard_alignment(env.store, item, words)['status'] == 'available'
+    env.runs = ProductionRunStore(env.store, env.joint, env.motion, env.production)
+    env.runs.tick()
+    ready = env.runs.get(OWNER, run_id)['staged_narration']
+    assert ready['status'] == 'ready'
+    assert ready['scenes'][1]['cues'][0]['production_seconds'] == 2.25
+    with env.store.transaction() as db:
+        records = db.execute('SELECT document FROM production_run_narration_evidence WHERE run_id=?',
+                             (run_id,)).fetchall()
+        assert len(records) == 2
+        documents = [json.loads(row['document']) for row in records]
+        assert any(len(row['resolution']['text_map']['spans']) == 2 for row in documents)
+
+    accepted = env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+    assert accepted['staged_narration']['approved_sha256'] == digest(ready['scenes'])
+    env.runs.tick()
+    authored = children(env, 'motion_operations')[0]['request']
+    assert '"recording_seconds":0.25' in authored['instruction']
+    assert '"shot_id":"shot-0"' in authored['instruction']
+
+
+def test_staged_recording_duration_deviation_remains_at_audio_checkpoint(env):
+    seed_storyboard(env, estimated=8)
+    run_id = begin(env)['id']
+    complete_audio_phase(env)
+    pending = env.runs.get(OWNER, run_id)
+    assert pending['status'] == 'running' and pending['workflow_checkpoint'] == 'audio'
+    evidence = pending['staged_narration']
+    assert evidence['reason'] == 'production_run_narration_out_of_tolerance'
+    assert evidence['scenes'][1]['duration']['recorded_seconds'] == 2
+    assert evidence['scenes'][1]['duration']['tolerance_seconds'] == 1.2
+    with pytest.raises(ServiceError, match='production_run_narration_out_of_tolerance'):
+        env.runs.approve_checkpoint(OWNER, run_id, 'audio')
+    env.runs.cancel(OWNER, run_id)
+    env.runs.tick()
+    assert env.runs.get(OWNER, run_id)['status'] == 'cancelled'
+
+
 def test_manual_run_waits_for_each_exact_candidate_across_restart(env):
     with env.store.transaction() as db:
         project = env.store._project(db, OWNER, env.project['id'])

@@ -20,13 +20,13 @@ from agent_service.profiles.video_animation_film_module_contract import (
 from agent_service.profiles.video_animation_production_contract import validate_film_context
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .animation_skill_production import MAX_TASK_BYTES
-from .audio_store import narration_binding, narration_document
+from .audio_store import narration_alignment_beats, narration_binding, narration_document
 from .creative_film_module_contract import (prepare_core_task, build_module_input,
     collect_module_result, validate_module_package, predecessor_from_package)
 from .film_production_assembly import assemble_film_production
 from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
-from .motion import make_beats, estimated_alignment
+from .motion import estimated_alignment
 from .motion_snapshot import _audio
 from .production_film_context import freeze_production_inputs, shot_objective
 from .hyperframes_film_limits import MAX_SECONDS
@@ -767,8 +767,11 @@ class FilmCreationStore:
                     and placement['global_start_frame'] + placement['frame_count'] <= round(row['end_seconds'] * 24),
                     'film_resource_clock_outside_scene', 409)
             silent = row.get('clock_source') == 'silent'
-            beats = None if silent else make_beats(row['narration'], recording['spoken_text'])
             scene = self.store._scene(project, scene_id)
+            beats = None
+            if not silent:
+                audio_input = narration_document(scene, self.store._project_speech_provider(project))
+                beats = narration_alignment_beats(project, scene_id, dict(audio_input, spoken_text=recording['spoken_text']))
             objective = shot_objective(scene) if 'communication_objective' not in row else None
             instruction = request['instruction']
             if objective is not None:

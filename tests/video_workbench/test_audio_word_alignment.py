@@ -85,6 +85,7 @@ def test_frozen_tts_candidate_matches_formal_lookup_without_adoption(audio_envir
     audio = store.audio_version(owner, version)
     with store.transaction() as db:
         assert store._recording_word_alignment(db, project, scene, audio) == dict(
+            audio_version_id=version, audio_sha256=view['audio_sha256'],
             beats=view['beats'], alignment=document)
     updated = store.save_speech_settings(owner, scene_id,
         dict(expected_revision=project['revision'], pronunciation={'SDK': '软件工具包'}))
@@ -92,3 +93,41 @@ def test_frozen_tts_candidate_matches_formal_lookup_without_adoption(audio_envir
         assert store._recording_word_alignment(db, updated, updated['scenes'][0], audio) is None
     stale = store.audio_word_alignment(owner, version)
     assert stale['status'] == 'stale' and stale['beats'] is stale['alignment'] is None
+
+
+def test_adopted_storyboard_alignment_accepts_added_sentence_boundaries(audio_environment):
+    store, project, speech, worker = audio_environment
+    owner = 'alice'
+    scene_id = project['scenes'][0]['id']
+    project = store.save_speech_settings(owner, scene_id,
+        dict(expected_revision=project['revision'], pronunciation={'SDK': 'S D K。先看'}))
+    with store.transaction() as db:
+        project = store._project(db, owner, project['id'])
+        project['joint_plan'] = dict(scene_adaptation=dict(
+            scenes=[dict(project_scene_id=scene_id)], storyboard_shots=[]))
+        store._save(db, project)
+    begin(store, project)
+    worker.tick()
+    project = store.project(owner, project['id'])
+    scene = project['scenes'][0]
+    version = scene['audio_versions'][0]['id']
+    view = store.audio_word_alignment(owner, version)
+    assert view['status'] == 'unavailable'
+    beats = view['beats']
+    assert beats['source_text'] == SCENE['narration']
+    assert beats['spoken_text'] == speech.requests[0]['text'] == 'S D K。先看 和 PTY 的工作原理。'
+    assert len(beats['segments']) == 1
+    assert beats['segments'][0]['spoken_text'] == beats['spoken_text']
+    document = artifact(view)
+    assert store.import_audio_word_alignment(owner, version, document)['status'] == 'available'
+    audio = store.audio_version(owner, version)
+    with store.transaction() as db:
+        assert store._recording_word_alignment(db, project, scene, audio) == dict(
+            audio_version_id=version, audio_sha256=view['audio_sha256'], beats=beats, alignment=document)
+    project = store.upload_audio(owner, scene_id, dict(expected_revision=project['revision']),
+                                 'same-wav-new-version', wav_bytes())
+    replacement = next(candidate['id'] for candidate in project['scenes'][0]['audio_versions']
+                       if candidate['id'] != version)
+    replacement_view = store.audio_word_alignment(owner, replacement)
+    assert replacement_view['audio_sha256'] == view['audio_sha256']
+    assert replacement_view['status'] == 'unavailable' and replacement_view['alignment'] is None

@@ -33,6 +33,14 @@ test('interleaved previews do not advance the stage before the shots checkpoint'
   assert.equal(getProductionWorkflow(planned, paused, null).ready, true);
 });
 
+test('the staged recording checkpoint waits for exact cue evidence', () => {
+  const pending = { ...run, workflow_checkpoint: 'audio', staged_narration: { status: 'pending' } };
+  assert.equal(getProductionWorkflow(planned, pending, null).current, 'audio');
+  assert.equal(getProductionWorkflow(planned, pending, null).ready, false);
+  const ready = { ...pending, staged_narration: { status: 'ready' } };
+  assert.equal(getProductionWorkflow(planned, ready, null).ready, true);
+});
+
 test('draft review waits for active refinements and delivery follows durable approval', () => {
   const completed = { ...run, status: 'completed', phase: 'completed', sequence_id: 'series',
     workflow_checkpoint: 'review', workflow_approved: ['audio', 'shots', 'draft'] };

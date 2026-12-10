@@ -10,6 +10,12 @@ const stages = {
   delivery: { label: '成片交付' },
 };
 const productionStages = ['audio', 'assets', 'shots', 'preview', 'draft'];
+const narrationIssues = {
+  production_run_narration_alignment_pending: '有旁白提示点待核对。请为对应录音导入逐词对齐。',
+  production_run_narration_out_of_tolerance: '实录时长超出容限。请回到联合策划调整旁白或分镜。',
+  production_run_narration_cue_out_of_range: '关键提示点超出镜头时段。请回到联合策划调整分镜。',
+  production_run_film_too_long: '实录和段首尾留白超出全片时长上限。请调整联合策划。',
+};
 const phaseStage = {
   audio: 'audio', resources: 'assets', module: 'shots', motion: 'shots',
   shot_preview: 'preview', draft: 'draft', completed: 'review',
@@ -54,7 +60,8 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false,
     current = 'plan';
   } else if (pending && route.includes(pending)) {
     current = pending;
-    ready = !(pending === 'review' && reviewBusy);
+    ready = !(pending === 'review' && reviewBusy)
+      && !(pending === 'audio' && run.staged_narration && run.staged_narration.status !== 'ready');
   } else if (run?.status === 'completed') {
     const automation = project.workflow_automation;
     const awaitingAutomaticReview = !manual && (reviewBusy
@@ -117,8 +124,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         return { ...item, objective: planned?.objective, scene: scenes.get(planned?.placement?.scene_id)?.title };
       });
     } else if (view === 'audio') {
-      entries = (run?.items ?? []).map(({ title, audio_version_id, audio_seconds }) =>
-        ({ title, audio_version_id, audio_seconds }));
+      const evidence = new Map((run?.staged_narration?.scenes ?? []).map(row => [row.scene_id, row]));
+      entries = (run?.items ?? []).map(({ title, scene_id, audio_version_id, audio_seconds }) =>
+        ({ title, audio_version_id, audio_seconds, evidence: evidence.get(scene_id) }));
     } else if (view === 'shots') {
       const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
       entries = (run?.items ?? []).map(item => {
@@ -164,6 +172,37 @@ export function createProductionWorkflow({ document, request, refresh, context, 
           });
           artifactAudio.push(audio);
           row.append(node('p', duration(item.audio_seconds), 'field-note'), audio);
+          if (item.evidence) {
+            const timing = item.evidence.duration;
+            row.append(node('p', `旁白估时 ${duration(timing.estimated_seconds)}，容限 ±${duration(timing.tolerance_seconds)}`,
+              'field-note'));
+            for (const cue of item.evidence.cues) {
+              const status = cue.status === 'resolved' ? `全片 ${Math.round(cue.production_seconds * 100) / 100} 秒`
+                : cue.status === 'out_of_range' ? '超出镜头时段' : '待核对';
+              row.append(node('p', `${cue.shot_id} · ${status}`, 'field-note'));
+            }
+            if (run.workflow_checkpoint === 'audio'
+                && item.evidence.cues.some(cue => cue.reason === 'staged_cue_alignment_missing')) {
+              const label = node('label', '导入逐词对齐（JSON）');
+              const file = node('input');
+              file.type = 'file';
+              file.accept = '.json,application/json';
+              file.addEventListener('change', async () => {
+                if (!file.files?.length) return;
+                file.disabled = true;
+                try {
+                  if (file.files[0].size > 4 * 1024 * 1024) throw new Error('逐词对齐文件过大。');
+                  const body = JSON.parse(await file.files[0].text());
+                  const path = '/api/v1/audio-versions/' + encodeURIComponent(item.audio_version_id) + '/word-alignment';
+                  await request(path, { method: 'POST', body });
+                  await refresh();
+                } catch (error) { onError(error); }
+                finally { file.value = ''; file.disabled = false; }
+              });
+              label.append(file);
+              row.append(label);
+            }
+          }
         } else if (view === 'audio') {
           row.append(node('p', '待生成录音', 'field-note'));
         } else {
@@ -250,11 +289,12 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       tab.setAttribute('aria-pressed', String(section === shownHistory));
     }
     historyButton.setAttribute('aria-expanded', String(historyOpen));
-    $('workflow-status').textContent = project.workflow_automation?.state === 'failed'
+    $('workflow-status').textContent = narrationIssues[view === 'audio' ? run?.staged_narration?.reason : null]
+      ?? (project.workflow_automation?.state === 'failed'
       ? '自动制作未完成，可查看本阶段的记录。'
       : project.workflow_automation?.state === 'waiting'
         ? (project.workflow_automation.error === 'joint_plan_fact_confirmation_pending' ? '待人工确认策划事实。' : '待制作适配。')
-      : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '';
+      : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '');
     $('workflow-status').hidden = !($('workflow-status').textContent);
     $('workflow-mode').textContent = historical ? '已有制作记录' : manual ? '逐步确认' : '全程自动';
     $('workflow-brief-actions').hidden = view !== 'brief';
