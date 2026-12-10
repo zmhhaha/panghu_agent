@@ -28,6 +28,7 @@ from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
+from .staged_plan_facts import build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed
 
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -319,7 +320,12 @@ class JointPlanStore:
         version['adoptable'] = (not version['stale'] and (admission is None or admission['compatible'])
             and self._editorial_approved(version)
             and self._production_adapted(version)
+            and self._fact_review_passed(version)
             and version.get('resource_planning', {}).get('status', 'completed') == 'completed')
+
+    @staticmethod
+    def _fact_review_passed(version):
+        return 'fact_review' not in version or staged_facts_confirmed(version['fact_review'])
 
     @staticmethod
     def _production_adapted(version):
@@ -645,6 +651,7 @@ class JointPlanStore:
         _require(latest is not None and latest['id'] == version['id']
             and not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
         _require(self._production_adapted(version), 'joint_plan_production_adaptation_pending', 409)
+        _require(self._fact_review_passed(version), 'joint_plan_fact_confirmation_pending', 409)
         _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
         stage = source.get('resource_planning')
         _require(request['expected_joint_input_sha256'] == source['input_sha256']
@@ -1058,6 +1065,11 @@ class JointPlanStore:
                             dict(use, title=use['source']['title'],
                                  stage_output_sha256=stage_digests[use['step']]) for use in uses
                         ]
+                if adaptation is not None:
+                    previous = (self._version(db, op['owner'], op['refinement']['version_id']).get('fact_review')
+                                if 'refinement' in op else None)
+                    version['fact_review'] = build_staged_fact_review(
+                        op['document'], staged['creative_result'], result, previous=previous, scene_adaptation=adaptation)
                 if 'library_binding' in op:
                     version['library_binding'] = op['library_binding']
                 offered = op.get('offered_narrative_wikiskills') or op['document'].get('narrative_wikiskills')
@@ -1086,15 +1098,23 @@ class JointPlanStore:
                     version['editorial_review'] = dict(status='pending', operation_id=op['editorial_review']['operation_id'],
                         draft_sha256=digest(result))
                 elif resource_planning:
-                    self._queue_resources(op, version)
+                    self._queue_or_wait_for_facts(op, version)
                 self._capacity(db, project['id'], extra_bytes=_size(version) + _size(op) - old_size,
-                    active_delta=0 if editorial_pending or resource_planning else -1,
+                    active_delta=0 if op['status'] in ACTIVE else -1,
                     reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
                 db.execute('INSERT INTO joint_plan_versions VALUES (?, ?, ?, ?, ?)',
                            (version['id'], op['owner'], project['id'], op['id'], _json(version)))
             self._write_op(db, op)
             self.store._save(db, project)
             return self._public(op)
+
+    def _queue_or_wait_for_facts(self, op, version):
+        if self._fact_review_passed(version):
+            self._queue_resources(op, version)
+        else:
+            op.update(status='completed', error=None)
+            op['resource_wait_seconds'] = max(1, op['deadline_at'] - time.time())
+            version['resource_planning'] = dict(status='waiting_facts')
 
     @staticmethod
     def _queue_resources(op, version):
@@ -1136,8 +1156,16 @@ class JointPlanStore:
                     skill=evaluation_skill_receipt(op['editorial_skill']), input_sha256=stage.get('input_sha256'))
                 if report is not None:
                     review.update(report=deepcopy(report), report_sha256=digest(report))
+                if terminal == 'approved' and report is not None and report.get('fact_confirmations'):
+                    facts = version['fact_review']
+                    bindings = {fact['id']: fact['binding_sha256'] for fact in facts['facts']}
+                    confirmations = report['fact_confirmations']
+                    _require(all(bindings.get(row['id']) == row['binding_sha256'] for row in confirmations),
+                             'joint_plan_fact_review_conflict', 409)
+                    version['fact_review'] = confirm_staged_facts(facts, facts['review_sha256'],
+                        [row['id'] for row in confirmations], basis='editorial', confirmed_at=now)
                 if terminal == 'approved' and stage['resource_after_approval']:
-                    self._queue_resources(op, version)
+                    self._queue_or_wait_for_facts(op, version)
                 else:
                     state = {'approved': 'completed', 'revision_required': 'needs_input'}.get(terminal, terminal)
                     op.update(status=state, error=stage['error'])
@@ -1185,6 +1213,47 @@ class JointPlanStore:
                    (edited['id'], owner, project_id, edited['operation_id'], encoded))
         return edited
 
+    def confirm_staged_candidate_facts(self, owner, project_id, version_id, request):
+        capabilities = self._rendering_capabilities(owner, project_id)
+        with self.store.transaction() as db:
+            project = self.store._project(db, owner, project_id)
+            self.store._revision(project, request['expected_revision'])
+            version = self._version(db, owner, version_id)
+            _require(version['project_id'] == project_id, 'not_found', 404)
+            head = self._head(db, owner, project_id)
+            _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
+            _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
+            previous_size = _size(version)
+            confirmed = confirm_staged_facts(version.get('fact_review'), request['review_sha256'],
+                request['fact_ids'], basis='human', confirmed_at=time.time())
+            version['fact_review'] = confirmed
+            if (confirmed['status'] == 'confirmed'
+                    and version.get('resource_planning', {}).get('status') == 'waiting_facts'):
+                op = self._op(db, version['operation_id'], owner)
+                _require(op['status'] == 'completed' and not op['cancel_requested']
+                    and op['version_id'] == version_id and 'resource_wait_seconds' in op,
+                    'joint_plan_fact_review_conflict', 409)
+                admission = self._rendering_admission(version, capabilities)
+                if admission is not None and not admission['compatible']:
+                    version['resource_planning'] = dict(status='blocked', error=admission['error'])
+                else:
+                    active = [json.loads(row['document']) for row in db.execute(
+                        'SELECT document FROM joint_plan_operations WHERE owner=?', (owner,))]
+                    active = [operation for operation in active if operation['status'] in ACTIVE]
+                    _require(not any(operation['project_id'] == project_id for operation in active),
+                             'joint_plan_operation_in_progress', 409)
+                    _require(len(active) < 12, 'joint_plan_queue_limit', 409)
+                    previous_size += _size(op)
+                    op.update(status='running', error=None, deadline_at=time.time() + op.pop('resource_wait_seconds'))
+                    self._queue_resources(op, version)
+                    self._capacity(db, project_id, extra_bytes=_size(op) + _size(version) - previous_size,
+                        active_delta=1, reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
+                    self._write_op(db, op)
+                    previous_size = _size(version)
+            self._capacity(db, project_id, extra_bytes=_size(version) - previous_size)
+            db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version_id))
+            return confirmed
+
     def confirm_staged_draft(self, owner, project_id, version_id, expected_revision, draft_sha256):
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
@@ -1220,6 +1289,7 @@ class JointPlanStore:
             _require(head['version_id'] == request['expected_head_version_id'], 'joint_plan_head_conflict', 409)
             _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
             _require(self._production_adapted(version), 'joint_plan_production_adaptation_pending', 409)
+            _require(self._fact_review_passed(version), 'joint_plan_fact_confirmation_pending', 409)
             _require(self._editorial_approved(version), 'joint_plan_editorial_review_required', 409)
             admission = self._rendering_admission(version, capabilities)
             if version['id'] != head['version_id'] and admission is not None and not admission['compatible']:

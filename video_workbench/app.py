@@ -382,6 +382,11 @@ class JointPlanRequest(ExplanationRequest):
     refinement: JointPlanRefinement | None = None
 
 
+class JointPlanFactConfirmation(Revision):
+    review_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    fact_ids: list[Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(min_length=1, max_length=192)
+
+
 class JointPlanDraftConfirmation(Revision):
     draft_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
@@ -1761,6 +1766,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_brief_unconfirmed', 409)
         return joint_plan_store.start(owner, project_id, body.model_dump(exclude_none=True), idempotency(idempotency_key),
             freeze_editorial_skill=joint_plan_workflow.freeze_editorial_skill if editorial_gate else None)
+
+    @app.post('/api/projects/{project_id}/joint-plan/{version_id}/confirm-facts')
+    @app.post('/api/v1/projects/{project_id}/joint-plan/{version_id}/confirm-facts')
+    def confirm_joint_plan_facts(project_id: str, version_id: str, body: JointPlanFactConfirmation,
+                                 owner=Depends(human_mutation)):
+        return joint_plan_store.confirm_staged_candidate_facts(owner, project_id, version_id, body.model_dump())
 
     @app.post('/api/projects/{project_id}/joint-plan/{version_id}/confirm-draft')
     @app.post('/api/v1/projects/{project_id}/joint-plan/{version_id}/confirm-draft')

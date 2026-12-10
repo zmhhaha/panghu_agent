@@ -61,12 +61,37 @@ def validate_input(document):
     require(type(shots) is list and 1 <= len(shots) <= 300
             and all(type(shot) is dict and _text(shot.get('id'), 200) for shot in shots), code)
     require(len({shot['id'] for shot in shots}) == len(shots), code)
+    if 'staged_context' in document['draft']:
+        _validate_staged_context(document['draft']['staged_context'], document['draft'])
     return document
+
+
+def _validate_staged_context(staged, draft):
+    code = 'joint_plan_editorial_staged_context_invalid'
+    fields = {'draft_sha256', 'frozen_brief', 'stages', 'facts', 'wikiskill_uses'}
+    require(type(staged) is dict and set(staged) == fields
+            and _checksum(staged['draft_sha256']) and staged['draft_sha256'] == draft.get('sha256')
+            and type(staged['frozen_brief']) is dict and type(staged['wikiskill_uses']) is list, code)
+    stages = staged['stages']
+    require(type(stages) is list and all(type(row) is dict for row in stages)
+            and [row.get('step') for row in stages] == ['script', 'narration', 'storyboard', 'technical'], code)
+    for stage in stages:
+        require(set(stage) == {'step', 'input_sha256', 'output_sha256', 'evidence'}
+                and _checksum(stage['input_sha256']) and _checksum(stage['output_sha256'])
+                and type(stage['evidence']) is dict, code)
+    facts = staged['facts']
+    require(type(facts) is list and all(type(row) is dict and _checksum(row.get('id'))
+                and _checksum(row.get('binding_sha256')) and _text(row.get('quote'), 4000)
+                and type(row.get('sources')) is list and bool(row['sources']) for row in facts)
+            and len({row['id'] for row in facts}) == len(facts), code)
 
 
 def validate_review(review, input_document):
     code = 'joint_plan_editorial_result_invalid'
-    require(type(review) is dict and set(review) == {'verdict', 'summary', 'findings'}
+    fields = {'verdict', 'summary', 'findings'}
+    staged = input_document['draft'].get('staged_context')
+    allowed = fields | {'fact_confirmations'} if staged is not None else fields
+    require(type(review) is dict and fields <= set(review) <= allowed
             and review['verdict'] in ('approve', 'revise') and _text(review['summary'], 4000)
             and type(review['findings']) is list and len(review['findings']) <= 50, code)
     shot_ids = {shot['id'] for shot in input_document['draft']['shots']}
@@ -79,7 +104,23 @@ def validate_review(review, input_document):
         require(shot_id is None or (type(shot_id) is str and shot_id in shot_ids), code)
     blocking = any(finding['severity'] == 'blocking' for finding in review['findings'])
     require((review['verdict'] == 'revise') == blocking, code)
+    if 'fact_confirmations' in review:
+        _validate_fact_confirmations(review, staged)
     return review
+
+
+def _validate_fact_confirmations(review, staged):
+    code = 'joint_plan_editorial_fact_confirmation_invalid'
+    confirmations = review['fact_confirmations']
+    offered = {row['id']: row['binding_sha256'] for row in staged['facts']}
+    require(type(confirmations) is list and len(confirmations) <= len(offered)
+            and (not confirmations or review['verdict'] == 'approve'), code)
+    seen = set()
+    for row in confirmations:
+        require(type(row) is dict and set(row) == {'id', 'binding_sha256'}
+                and _checksum(row['id']) and row['id'] in offered and row['id'] not in seen
+                and offered[row['id']] == row['binding_sha256'], code)
+        seen.add(row['id'])
 
 
 def validate_result(result, input_sha256, input_document):
@@ -104,9 +145,10 @@ class VideoJointPlanEditorialProfile:
 
     def validate_task(self, task):
         fields = {'input_sha256', 'evaluation_skill_binding'}
-        require(type(task) is dict and fields <= set(task) <= fields | {'check_spatial_review'}
+        optional = {'check_spatial_review', 'check_staged_context'}
+        require(type(task) is dict and fields <= set(task) <= fields | optional
                 and _checksum(task['input_sha256'])
-                and ('check_spatial_review' not in task or task['check_spatial_review'] is True),
+                and all(task[key] is True for key in optional & task.keys()),
                 'joint_plan_editorial_task_invalid')
         validate_binding(task['evaluation_skill_binding'], expected_skill_id=EDITORIAL_SKILL_ID)
 
@@ -118,7 +160,8 @@ class VideoJointPlanEditorialProfile:
         require(canonical_bytes(document) == raw and hashlib.sha256(raw).hexdigest() == task['input_sha256']
                 and document['skill_sha256'] == task['evaluation_skill_binding']['sha256']
                 and task.get('check_spatial_review', False)
-                    == any('spatial_review' in shot for shot in document['draft']['shots']),
+                    == any('spatial_review' in shot for shot in document['draft']['shots'])
+                and task.get('check_staged_context', False) == ('staged_context' in document['draft']),
                 'joint_plan_editorial_input_binding_mismatch')
         entries = list(root.iterdir())
         require(entries == [root / INPUT_NAME], 'joint_plan_editorial_unexpected_input')
@@ -138,6 +181,17 @@ class VideoJointPlanEditorialProfile:
                 'If perspective, relative scale, occlusion or lighting is central to its effect and the draft '
                 'omits an observable check for that relationship, name the gap in a finding. '
                 'Apply the planned visual conventions for diagrams and stylized scenes.'
+            )
+        if task.get('check_staged_context'):
+            prompt += (
+                '\n\nReview draft.staged_context against the frozen brief, source evidence and assembled draft. '
+                'Use the stage evidence and the technical mapping to locate each problem. Name the affected '
+                'step in the finding category. Check factual correctness, completeness of explanation, '
+                'narration and visual relationships, and the reasons for deliberate visual changes. '
+                'On approval you may add fact_confirmations, an array of {id, binding_sha256}, copying '
+                'only current fact IDs and hashes whose exact wording or meaning you checked against their '
+                'frozen sources and provided placement. Leave unconfirmed facts out of this array. '
+                'When requesting revision, omit fact_confirmations or return an empty array.'
             )
         return prompt
 

@@ -9,6 +9,58 @@ from .resource_planning_coordinator import stopped
 
 EDITORIAL_TRANSPORT_ERRORS = ('service_', 'http_')
 
+EDITORIAL_SOURCE_CONTEXT_CHARS = 200
+
+
+def _fact_evidence(planning, review):
+    source_text = {('project_script', None): planning['project']['script']}
+    source_text.update({('source_scene_narration', row['scene_id']): row['narration']
+                        for row in planning['scenes']})
+    source_hashes = {identity: digest(text) for identity, text in source_text.items()}
+    facts = []
+    for fact in review['facts']:
+        evidence = deepcopy({key: value for key, value in fact.items() if key != 'confirmation'})
+        for origin in evidence['sources']:
+            identity = origin['kind'], origin.get('scene_id')
+            source = source_text.get(identity)
+            start, end = origin['start'], origin['end']
+            _require(source is not None and source_hashes[identity] == origin['source_sha256']
+                     and 0 <= start < end <= len(source) and source[start:end] == fact['quote'],
+                     'joint_plan_editorial_fact_source_changed', 409)
+            origin['preceding_context'] = source[max(0, start - EDITORIAL_SOURCE_CONTEXT_CHARS):start]
+            origin['following_context'] = source[end:end + EDITORIAL_SOURCE_CONTEXT_CHARS]
+        facts.append(evidence)
+    return facts
+
+
+def _creative_evidence(step, result):
+    if step == 'script':
+        return dict(segments=[{key: value for key, value in row.items() if key != 'source_quotes'}
+                              for row in result['segments']])
+    if step == 'narration':
+        return dict(segments=[dict(segment_id=row['segment_id'], duration_seconds=row['duration_seconds'],
+                narration_sha256=digest(row['narration']), pronunciation=row['pronunciation'])
+                for row in result['segments']])
+    if 'shots' in result:
+        return dict(shots=result['shots'])
+    return dict(scenes=[{key: row[key] for key in ('segment_id', 'visual_relation', 'narration_excerpt')}
+                        for row in result['scenes']])
+
+
+def _read_animation_evidence(version):
+    decision_by_package = {row['package_sha256']: row for row in version['result'].get('skill_decisions', ())
+                           if row['action'] in {'apply', 'adapt'}}
+    events = (version.get('skill_tool_evidence') or {}).get('events', ())
+    reads = {}
+    for event in events:
+        if event.get('tool_name') != 'skill_read':
+            continue
+        receipt = event['receipt']
+        package = receipt['package_sha256']
+        if package in decision_by_package:
+            reads.setdefault(package, {})[receipt['path']] = receipt['file_sha256']
+    return [dict(decision, read_files=reads.get(package, {})) for package, decision in decision_by_package.items()]
+
 
 class JointPlanEditorialReview:
     def __init__(self, store, gateway):
@@ -38,7 +90,36 @@ class JointPlanEditorialReview:
                 {key: decision[key] for key in ('action', 'reason', 'segment_ids')}
                 for decision in skill_decisions if decision['action'] in {'apply', 'adapt'}
             ]
+        if op.get('staged') is not None and version.get('fact_review') is not None:
+            draft['staged_context'] = self._staged_context(op, version, brief)
         return self.gateway.document(brief, draft, op['editorial_skill'])
+
+    def _staged_context(self, op, version, brief):
+        technical, technical_input_sha256 = self.store.staged_input(op)
+        creative_input = technical['creative_input']
+        planning = creative_input['planning_input']
+        stage_rows = technical['creative_result']['stages']
+        stages = [dict(step=row['step'], input_sha256=row['input_sha256'], output_sha256=row['output_sha256'],
+                       evidence=_creative_evidence(row['step'], row['result'])) for row in stage_rows]
+        result = version['result']
+        mapping = (version.get('staged_adaptation') or {}).get('mapping')
+        selections = [dict(scene_id=row['segment_id'], rendering_choices=row['rendering_choices'])
+                      for row in result['scenes'] if 'rendering_choices' in row]
+        decision = dict(rendering_choices=selections)
+        if mapping is not None:
+            decision['scene_adaptation'] = mapping
+        stages.append(dict(step='technical', input_sha256=technical_input_sha256,
+            output_sha256=op['staged'].get('technical_result_sha256') or digest(result), evidence=decision))
+        uses = [dict(row) for row in version.get('staged_wikiskill_uses', ())]
+        uses.extend(dict(row, step='technical', library='animation') for row in _read_animation_evidence(version))
+        # An approval can arrive while the editorial job runs. Reconciliation
+        # reconstructs its input from the immutable facts and their evidence.
+        return dict(draft_sha256=version['editorial_review']['draft_sha256'],
+            frozen_brief=dict(brief, project_source=planning['project']['script'],
+                project_source_sha256=digest(planning['project']['script']),
+                visual_style=planning['project']['style'], allowed_engines=planning['allowed_engines'],
+                workflow_brief_generation=creative_input['binding'].get('workflow_brief_generation')),
+            stages=stages, facts=_fact_evidence(planning, version['fact_review']), wikiskill_uses=uses)
 
     def advance(self, op, *, enabled=True):
         operation_id = op['id']

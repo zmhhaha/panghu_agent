@@ -279,14 +279,84 @@ def test_staged_candidate_projects_scenes_and_fences_shared_draft(tmp_path, reco
             assert denied.status_code == 409
             assert denied.json()['detail']['code'] == 'joint_plan_production_adaptation_pending'
         else:
-            assert mapping['status'] == 'ready' and version['adoptable'] is True
+            assert mapping['status'] == 'ready' and version['adoptable'] is False
             assert ''.join(row['narration'] for row in version['result']['scenes']) == script
+            denied = client.post(path + '/adopt', json=adoption)
+            assert denied.status_code == 409
+            assert denied.json()['detail']['code'] == 'joint_plan_fact_confirmation_pending'
+            facts = version['fact_review']
+            fact, = facts['facts']
+            assert fact['quote'] == script and fact['segment_id'] == 'task'
+            confirm = f'{path}/{version["id"]}/confirm-facts'
+            body = dict(expected_revision=revision, review_sha256='0' * 64, fact_ids=[fact['id']])
+            assert client.post(confirm, json=body).status_code == 409
+            body['review_sha256'] = facts['review_sha256']
+            confirmed = client.post(confirm, json=body)
+            assert confirmed.status_code == 200, confirmed.text
+            assert confirmed.json()['status'] == 'confirmed'
+            assert client.post(confirm, json=body).json() == confirmed.json()
             adopted = client.post(path + '/adopt', json=adoption)
             assert adopted.status_code == 200, adopted.text
             production = adopted.json()
             adopted_mapping = production['joint_plan']['scene_adaptation']['scenes']
             assert [row['project_scene_id'] for row in adopted_mapping] == [row['id'] for row in production['scenes']]
 
+
+
+@pytest.mark.parametrize('editorial_confirmation', [False, True])
+def test_staged_fact_gate_holds_resources_until_confirmation(tmp_path, editorial_confirmation):
+    from test_joint_plan_api import EditorialGateway
+    from test_resource_planning import ResourceGateway
+
+    class Reviewer(EditorialGateway):
+        def collect(self, job_id, checksum, document):
+            result = super().collect(job_id, checksum, document)
+            if editorial_confirmation:
+                facts = document['draft']['staged_context']['facts']
+                result['fact_confirmations'] = [
+                    {key: row[key] for key in ('id', 'binding_sha256')} for row in facts
+                ]
+            return result
+
+    reviewer = Reviewer('approve')
+    resources = ResourceGateway()
+    resources.with_node = False
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=StagedGateway('creative'), staged_technical_gateway=StagedGateway('technical'),
+        joint_plan_editorial_gateway=reviewer, joint_plan_editorial_enabled=True,
+        resource_planning_gateway=resources, resource_producer_catalog=lambda owner: [], trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='Task queue',
+            script='任务先进入队列。', style='Clean diagrams')).json()
+        started = start(client, project, brief=dict(goal='理解队列'))
+        assert started.status_code == 202, started.text
+        workflow = app.state.joint_plan_workflow
+        for _ in range(3):
+            workflow.tick()
+        current = workflow.store.operation(started.json()['id'])
+        candidate = workflow.store.version('local-developer', current['version_id'])
+        assert candidate['editorial_review']['status'] == 'approved'
+        assert resources.submissions == 0
+        fact, = candidate['fact_review']['facts']
+        if editorial_confirmation:
+            assert fact['confirmation']['basis'] == 'editorial'
+        else:
+            assert candidate['resource_planning']['status'] == 'waiting_facts'
+            assert 'confirmation' not in fact and 'resource_planning' not in current
+            assert candidate['adoptable'] is False
+            path = f'/api/v1/projects/{project["id"]}'
+            revision = client.get(path).json()['revision']
+            request = dict(expected_revision=revision, review_sha256=candidate['fact_review']['review_sha256'],
+                           fact_ids=[fact['id']])
+            result = client.post(f'{path}/joint-plan/{candidate["id"]}/confirm-facts', json=request)
+            assert result.status_code == 200, result.text
+            assert result.json()['facts'][0]['confirmation']['basis'] == 'human'
+        workflow.tick()
+        finished = workflow.store.version('local-developer', candidate['id'])
+        assert resources.submissions == 1 and finished['adoptable']
+        assert finished['resource_planning']['status'] == 'completed'
 
 def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',

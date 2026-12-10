@@ -98,3 +98,80 @@ def test_catalog_prepares_separate_disabled_editorial_route():
     assert merged['callers'][-1]['profiles'] == [editorial.PROFILE]
     assert merged['callers'][-1]['token_ref'] == 'video-joint-plan-editorial'
     assert report['combinations'][0]['max_model_calls_per_attempt'] == 6
+
+
+def test_staged_editorial_context_binds_fact_evidence_and_worker_confirmations(binding, tmp_path):
+    from video_workbench.joint_plan_editorial_review import JointPlanEditorialReview
+    from video_workbench.staged_plan_facts import build_staged_fact_review, confirm_staged_facts
+
+    quote = 'Two sails can help show the direction of the wind.'
+    brief = dict(audience='General audience', goal='Understand how sails react to wind', tone='precise')
+    planned = dict(project=dict(title='Sailing', script=f'Opening. {quote} Closing.', style='Diagrams'),
+                   brief=brief, scenes=[], instruction='Use a fixed viewpoint.', allowed_engines=['html-svg'])
+    segment = dict(segment_id='sails', source_scene_ids=[], source_quotes=[quote])
+    creative = dict(stages=[
+        dict(step=name, input_sha256='a' * 64, output_sha256=digest(value), result=value)
+        for name, value in (
+            ('script', dict(segments=[segment])),
+            ('narration', dict(segments=[dict(segment_id='sails', narration=quote,
+                                             pronunciation={}, duration_seconds=8)])),
+            ('storyboard', dict(scenes=[dict(segment_id='sails', visual_relation='Wind and sails',
+                                            narration_excerpt=quote)]))
+        )
+    ])
+    result = dict(summary='Sails respond to wind', understanding_goal=brief['goal'], continuity='Same boat',
+        visual_style='Diagrams', scenes=[dict(segment, title='Two sails', narration=quote,
+            duration_seconds=8, visual_description='Keep the two sails visible.', visual_steps=['Move the wind arrows'],
+            spatial_review=None, rendering_choices={'preferred_engine': 'html-svg'})])
+    fact_review = build_staged_fact_review(planned, creative, result)
+    version = dict(result=result, editorial_review=dict(draft_sha256=digest(result)), fact_review=fact_review,
+                   staged_wikiskill_uses=[dict(id='example', step='storyboard', title='Stage the reveal')])
+    technical = dict(creative_input=dict(planning_input=planned,
+        binding={'workflow_brief_generation': 2}), creative_result=creative)
+    store = SimpleNamespace(version=lambda *_: version, staged_input=lambda _: (technical, digest(technical)))
+    gateway = JointPlanEditorialAgentGateway(object())
+    workbench = JointPlanEditorialReview(store, gateway)
+    operation = dict(owner='owner', version_id='draft', document=planned, staged={}, editorial_skill=binding)
+
+    document = workbench._document(operation)
+    staged = document['draft']['staged_context']
+    assert staged['draft_sha256'] == digest(result)
+    assert [row['step'] for row in staged['stages']] == ['script', 'narration', 'storyboard', 'technical']
+    assert staged['stages'][-1]['evidence']['rendering_choices'][0]['scene_id'] == 'sails'
+    assert staged['wikiskill_uses'] == version['staged_wikiskill_uses']
+    fact, = staged['facts']
+    assert fact['quote'] == quote
+    origin, = fact['sources']
+    assert origin['preceding_context'] == 'Opening. '
+    assert origin['following_context'] == ' Closing.'
+    version['fact_review'] = confirm_staged_facts(fact_review, fact_review['review_sha256'],
+        [fact['id']], basis='human', confirmed_at=100)
+    assert workbench._document(operation) == document
+
+    worker = implementation(editorial.PROFILE)
+    wire = gateway._document_bytes(document)
+    checksum = hashlib.sha256(wire).hexdigest()
+    task = gateway._task(document, checksum)
+    assert task['check_staged_context'] is True
+    assert 'fact_confirmations' in worker.build_prompt(task)
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    (inputs / editorial.INPUT_NAME).write_bytes(wire)
+    worker.validate_inputs(tmp_path, task)
+    with pytest.raises(ServiceError, match='joint_plan_editorial_input_binding_mismatch'):
+        worker.validate_inputs(tmp_path, {key: value for key, value in task.items() if key != 'check_staged_context'})
+
+    report = dict(verdict='approve', summary='Both wording and diagram match the source.', findings=[],
+                  fact_confirmations=[{key: fact[key] for key in ('id', 'binding_sha256')}])
+    bound = dict(schema_version=editorial.OUTPUT_SCHEMA, input_sha256=checksum,
+                 skill_sha256=binding['sha256'], review=report)
+    assert gateway.result_validator(bound, checksum, document) == report
+    with pytest.raises(ServiceError, match='joint_plan_editorial_fact_confirmation_invalid'):
+        wrong_fact = dict(report, fact_confirmations=[dict(id=fact['id'], binding_sha256='f' * 64)])
+        gateway.result_validator(dict(bound, review=wrong_fact), checksum, document)
+    general = dict(verdict='approve', summary='Readable draft.', findings=[])
+    assert gateway.result_validator(dict(bound, review=general), checksum, document) == general
+
+    legacy = workbench._document({key: value for key, value in operation.items() if key != 'staged'})
+    assert 'staged_context' not in legacy['draft']
+    assert 'check_staged_context' not in gateway._task(legacy, digest(gateway._model_input(legacy)))

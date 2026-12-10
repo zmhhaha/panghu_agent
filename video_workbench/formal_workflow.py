@@ -140,6 +140,15 @@ class FormalWorkflow:
         if adopted != version_id:
             if adopted is not None:
                 raise ServiceError('formal_workflow_plan_changed', 409)
+            version = self.plans.version(owner, version_id)
+            if not self.plans._production_adapted(version):
+                self._status(owner, project_id, state='waiting', phase='plan', version_id=version_id,
+                             error='joint_plan_production_adaptation_pending')
+                return
+            if not self.plans._fact_review_passed(version):
+                self._status(owner, project_id, state='waiting', phase='plan', version_id=version_id,
+                             error='joint_plan_fact_confirmation_pending')
+                return
             self.plans.adopt(owner, project_id, dict(expected_revision=project['revision'],
                 version_id=version_id, expected_head_version_id=None))
             return

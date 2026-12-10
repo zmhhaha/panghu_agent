@@ -27,6 +27,8 @@ const ERRORS = {
   joint_plan_editorial_unavailable: '剧本与分镜评审暂未就绪。',
   joint_plan_editorial_review_required: '草案通过剧本与分镜评审后才能采用。',
   joint_plan_production_adaptation_pending: '方案待制作适配。请微调分镜，或等待共享录音区间映射可用。',
+  joint_plan_fact_confirmation_pending: '请核对并确认方案中的事实。',
+  joint_plan_fact_review_conflict: '事实或对应策划内容已变化，请重新读取后核对。',
   joint_plan_staged_draft_changed: '策划稿已变化，请重新读取后确认。',
   joint_plan_staged_objective_refinement_required: '请通过方案微调修改分镜提示点和表达目标。',
   joint_plan_editorial_revision_required: '请根据评审意见修改后重新统筹。',
@@ -327,6 +329,38 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       }
       target.append(section);
     }
+    if (version.fact_review) {
+      const facts = version.fact_review;
+      const panel = text('details', undefined, 'joint-plan-method');
+      panel.open = facts.status === 'pending';
+      panel.append(text('summary', facts.status === 'pending' ? '待人工确认的事实' : '事实已确认'));
+      const form = text('form');
+      const inputs = [];
+      for (const fact of facts.facts) {
+        const row = text('label');
+        if (!fact.confirmation && !current().readOnly && passed && !version.stale) {
+          const input = text('input');
+          input.type = 'checkbox';
+          input.value = fact.id;
+          inputs.push(input);
+          row.append(input);
+        }
+        row.append(text('span', fact.quote));
+        if (fact.confirmation) row.append(text('small', fact.confirmation.basis === 'editorial' ? '编审已确认' : '人工已确认'));
+        form.append(row);
+      }
+      if (inputs.length) {
+        const submit = text('button', '确认所选事实');
+        submit.type = 'submit';
+        form.append(submit);
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          return confirmFacts(version, inputs.filter(input => input.checked).map(input => input.value));
+        });
+      }
+      panel.append(form);
+      target.append(panel);
+    }
     if (version.refinement?.notes?.length) {
       const receipt = text('details', undefined, 'joint-plan-method');
       receipt.append(text('summary', '本版收到的微调意见'));
@@ -575,6 +609,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const stage = version.editorial_review;
       const state = version.id === data.head_version_id ? '已采用'
         : version.staged_adaptation?.mapping?.status === 'pending_adaptation' ? '待制作适配'
+        : version.fact_review?.status === 'pending' && (!stage || stage.status === 'approved') ? '待人工确认'
         : !stage || stage.status === 'approved' ? '候选'
         : stage.status === 'revision_required' ? '草案待修改' : stage.status === 'pending' ? '草案评审中' : '草案评审未完成';
       const option = text('option', `方案 ${index + 1} · ${state}${version.stale ? ' · 内容已变化' : ''}`);
@@ -610,7 +645,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       && !selected.stale && !adopted && !incompatible;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
       selected?.whole_script_references, selected?.staged_adaptation?.draft_sha256,
-      selected?.staged_adaptation?.confirmation?.confirmed_at,
+      selected?.staged_adaptation?.confirmation?.confirmed_at, selected?.fact_review,
+      context.readOnly,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible && !selected?.staged_adaptation);
     renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
@@ -626,6 +662,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : selected?.stale ? '项目内容已变化，这份历史方案仅供查看。请重新生成。'
       : selected?.editorial_review && selected.editorial_review.status !== 'approved'
         ? '草案通过评审后才可采用。'
+      : selected?.fact_review?.status === 'pending' ? '事实确认完成后，方案才能继续推进。'
       : !eligible ? '这份方案当前不能采用，请重新读取状态。'
       : `一次确认整份方案，将${project.scenes?.length ? '替换现有镜头结构并保存旧镜头备份' : '创建全部表达段落'}。采用后可使用项目统一音色制作画面与配音。`;
     $('confirm-joint-plan-adoption').disabled = !eligible || blocked || unresolved || submitting;
@@ -743,6 +780,17 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       refinementSubmissions.set(project.id, { operationId: operation.id, sourceId: version.id });
       onSuccess('微调已提交。新候选生成后可以切换版本对照审阅。');
     });
+  }
+
+  async function confirmFacts(version, factIds) {
+    const context = current(), project = context.project, data = dataFor(context.project?.id);
+    if (!factIds.length || !project || context.readOnly || context.unsaved || context.projectBusy
+        || revisions.get(project.id) !== project.revision || selectedPlan(context, data)?.id !== version.id
+        || version.stale || version.fact_review?.status !== 'pending') return;
+    const path = `/api/v1/projects/${encodeURIComponent(project.id)}/joint-plan/${encodeURIComponent(version.id)}/confirm-facts`;
+    await mutate(context, () => request(path, { method: 'POST', body: {
+      expected_revision: project.revision, review_sha256: version.fact_review.review_sha256, fact_ids: factIds,
+    } }), () => onSuccess('已保存所选事实的确认记录。'));
   }
 
   async function confirmDraft(version) {

@@ -45,6 +45,8 @@ class JointPlanEditorialAgentGateway(JointPlanAgentGateway):
         task = dict(input_sha256=checksum, evaluation_skill_binding=document['evaluation_skill_binding'])
         if any('spatial_review' in shot for shot in document['draft']['shots']):
             task['check_spatial_review'] = True
+        if 'staged_context' in document['draft']:
+            task['check_staged_context'] = True
         return task
 
     @staticmethod
