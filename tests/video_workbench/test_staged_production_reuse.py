@@ -97,3 +97,37 @@ def test_new_adopted_batch_reuses_matching_recording_versions(env, change):
     after = snapshot(env)
     for table, rows in original.items():
         assert after[table][:len(rows)] == rows
+
+
+def test_prior_candidate_modules_fail_custody_with_identical_visual_inputs_and_clock(env):
+    adopt_fixture(env, 'adopted-plan-1')
+    source = completed_source(env)
+    project = adopt_fixture(env, 'adopted-plan-2')
+    target = env.runs.start(OWNER, project['id'], dict(expected_revision=project['revision'],
+        joint_plan_version_id='adopted-plan-2', reuse_staged_recordings_from_run_id=source['id']),
+        'staged-new-candidate')
+    env.runs.tick()
+    with env.store.transaction() as db:
+        source = env.runs._read(db, source['id'], OWNER)
+        target = env.runs._read(db, target['id'], OWNER)
+
+    assert source['rendering_route'] == target['rendering_route']
+    assert source['film']['total_seconds'] == target['film']['total_seconds']
+    for previous, current in zip(source['film']['scenes'], target['film']['scenes'], strict=True):
+        assert dict(previous, audio_version_id=current['audio_version_id']) == current
+    assert source['film_sha256'] != target['film_sha256']
+    assert source['module_targets'] != target['module_targets']
+
+    before = snapshot(env)
+    old_modules = [item['module_version_id'] for item in source['items']]
+    module_request = env.runs._film_module_request(target, 1, project['revision'])
+    module_request['predecessor_version_id'] = old_modules[0]
+    with pytest.raises(ServiceError, match='film_creation_predecessor_mismatch'):
+        env.creation.start_module(OWNER, project['id'], target['items'][1]['scene_id'],
+            module_request, 'staged-old-predecessor')
+    render_request = dict(children(env, 'film_render_operations')[0]['request'],
+        expected_revision=project['revision'], production_run_id=target['id'], film=target['film'],
+        film_sha256=target['film_sha256'], module_targets=target['module_targets'])
+    with pytest.raises(ServiceError, match='film_creation_render_module_mismatch'):
+        env.creation.start_render(OWNER, project['id'], render_request, 'staged-old-modules')
+    assert snapshot(env) == before
