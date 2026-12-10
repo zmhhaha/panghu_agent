@@ -7,8 +7,11 @@ import threading
 import time
 from uuid import NAMESPACE_URL, uuid5
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 from .film_production_assembly import assemble_film_shot_preview
+from .staged_preview_evidence import (
+    assess_preview, preview_binding, required_beat_checks, staged_beats,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -27,17 +30,18 @@ def _quality(issues):
 
 def _spatial_review(preview, required):
     report = preview.get('review_progress', {}).get('clip') or {}
-    checks = report.get('visual_checks', [])
+    required_ids = {check['id'] for check in required}
+    checks = [check for check in report.get('visual_checks', []) if check.get('id') in required_ids]
     source = report.get('source', {})
     clip = preview.get('clip', {})
     if preview['status'] != 'completed':
         status = 'review_failed'
     elif (not preview.get('snapshot_manifest') or not clip
           or source.get('version_id') != preview['id'] or source.get('sha256') != clip['sha256']
-          or len(checks) != len(required) or {check['id'] for check in required} != {check.get('id') for check in checks}):
+          or len(checks) != len(required) or required_ids != {check.get('id') for check in checks}):
         status = 'insufficient_evidence'
     else:
-        checks = _current_shot_checks(preview['snapshot_manifest'], report)
+        checks = _current_shot_checks(preview['snapshot_manifest'], dict(report, visual_checks=checks))
         if any(check['status'] == 'needs_revision' for check in checks):
             status = 'needs_revision'
         elif all(check['status'] == 'passed' for check in checks):
@@ -89,7 +93,9 @@ class ProductionShotPreviews:
     def select(run):
         """Review all required shots, plus the existing sample of other shots."""
         scenes = run['frozen']['scenes']
-        required = {i for i, scene in enumerate(scenes) if scene.get('spatial_review')}
+        beats = staged_beats(run)
+        required = {i for i, scene in enumerate(scenes) if scene.get('spatial_review')
+                    or any(row['technique_priority'] == 'key' for row in beats.get(scene.get('id'), ()))}
         candidates = [i for i, scene in enumerate(scenes) if scene.get('communication_objective')]
         route = run.get('rendering_route', {}).get('scenes', [])
         def options(index):
@@ -101,11 +107,20 @@ class ProductionShotPreviews:
 
     @staticmethod
     def _save(db, row):
+        if row['status'] in TERMINAL and (binding := row.get('staged_review_binding')):
+            assessment, evidence = assess_preview(binding, row)
+            row.update(staged_review_assessment=assessment, staged_review_evidence=evidence)
         db.execute('UPDATE production_shot_previews SET document=? WHERE id=?',
                    (json.dumps(row, ensure_ascii=False), row['id']))
 
-    def reserve(self, run, index, version_id, *, baseline=None):
-        identity = str(uuid5(NAMESPACE_URL, f'production-shot-preview:{run["id"]}:{index}:{version_id}'))
+    def reserve(self, run, index, version_id, *, baseline=None, module=None):
+        binding = preview_binding(run, index, module=module)
+        identity_key = f'production-shot-preview:{run["id"]}:{index}:{version_id}'
+        if binding:
+            if binding['module_version_id'] != version_id:
+                raise ServiceError('staged_preview_binding_invalid', 409)
+            identity_key += ':' + binding['sha256']
+        identity = str(uuid5(NAMESPACE_URL, identity_key))
         with self.store.transaction() as db:
             existing = db.execute('SELECT document FROM production_shot_previews WHERE id=? AND owner=?',
                                   (identity, run['owner'])).fetchone()
@@ -123,6 +138,8 @@ class ProductionShotPreviews:
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
             if frozen_scene.get('spatial_review'):
                 row['required_visual_checks'] = frozen_scene['spatial_review']
+            if binding:
+                row.update(staged_review_binding=binding, staged_review_binding_sha256=binding['sha256'])
             db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,NULL)',
                        (identity, row['owner'], row['run_id'], json.dumps(row, ensure_ascii=False)))
             return row
@@ -151,6 +168,15 @@ class ProductionShotPreviews:
             return None
 
     def advance(self, runs, run, project):
+        if 'staged_review' not in run:
+            beats = staged_beats(run)
+            if beats:
+                run['staged_review'] = dict(candidate_version_id=run['joint_plan_version_id'], beats=beats)
+        pending = self._advance_selected(runs, run, project)
+        self._update_staged_summary(run)
+        return pending
+
+    def _advance_selected(self, runs, run, project):
         for index in run.get('shot_preview_indices', []):
             item = run['items'][index]
             if not item['module_version_id']:
@@ -162,6 +188,29 @@ class ProductionShotPreviews:
                 return False
         return False
 
+    @staticmethod
+    def _update_staged_summary(run):
+        staged = run.get('staged_review')
+        if staged is None:
+            return
+        outstanding = []
+        for index, item in enumerate(run['items']):
+            assessment = item.get('shot_preview', {}).get('staged_review') or {}
+            binding = preview_binding(run, index) if item.get('module_version_id') else None
+            passed = set()
+            if binding and assessment.get('binding_sha256') == binding['sha256'] and assessment.get('evidence_sha256'):
+                passed = {row['beat_id'] for row in assessment['beats'] if row['beat_status'] == 'passed'}
+            for beat in staged['beats'][item['scene_id']]:
+                if beat['beat_id'] not in passed:
+                    outstanding.append(dict(scene_id=item['scene_id'], beat_id=beat['beat_id'], shot_id=beat['shot_id']))
+        staged['outstanding'] = outstanding
+
+    @staticmethod
+    def _update_staged_assessment(run, index, state, preview):
+        binding = preview_binding(run, index)
+        if binding:
+            state['staged_review'], _ = assess_preview(binding, preview)
+
     def _advance(self, runs, run, project, index, item):
         required = run['frozen']['scenes'][index].get('spatial_review', [])
         state = item.get('shot_preview')
@@ -169,29 +218,43 @@ class ProductionShotPreviews:
             first = self.reserve(run, index, item['module_version_id'])
             item['shot_preview'] = dict(status='reviewing', original_version_id=item['module_version_id'],
                                        preview_id=first['id'], selected_version_id=None)
+            self._update_staged_assessment(run, index, item['shot_preview'], first)
             return True
         if state['selected_version_id'] is not None:
             return False
         first = self.get(run['owner'], run['id'], state['preview_id'])
+        if run.get('staged_review') and 'staged_review_binding' not in first:
+            first = self.reserve(run, index, item['module_version_id'])
+            state['preview_id'] = first['id']
+        self._update_staged_assessment(run, index, state, first)
         if first['status'] not in TERMINAL:
             return True
         state['status'] = first['status']
         state['preview_media_ready'] = 'clip' in first
         observations = _issues(first.get('review_progress', {}))
+        staged = state.get('staged_review') or {}
+        staged_failures = [dict(beat, frame_ids=beat['evidence_frame_ids'])
+                           for beat in staged.get('beats', ()) if beat['beat_status'] == 'needs_revision']
+        if staged.get('action') in {'refine_plan', 'retry_preview'}:
+            state['error'] = first.get('error')
+            return False
         if required:
             decision = _spatial_review(first, required)
             state['spatial_review'] = decision
-            if decision['status'] == 'passed':
+            if decision['status'] == 'passed' and not staged_failures:
                 state['selected_version_id'] = first['version_id']
                 return False
-            if decision['status'] != 'needs_revision' or any(
+            if decision['status'] not in {'passed', 'needs_revision'} or any(
                 following.get('module_version_id') for following in run['items'][index + 1:]
             ):
                 return False
             observations = [check for check in decision['checks'] if check['status'] == 'needs_revision']
-        elif first['status'] != 'completed' or not observations:
+        elif first['status'] != 'completed' or not (observations or staged_failures):
             state.update(selected_version_id=state['original_version_id'], error=first.get('error'))
             return False
+        if staged_failures and any(row.get('module_version_id') for row in run['items'][index + 1:]):
+            return False
+        observations = [*staged_failures, *observations]
         key = 'shot-preview:' + first['id'] + ':correction'
         child = self._module(run['owner'], key)
         if child is None:
@@ -213,11 +276,26 @@ class ProductionShotPreviews:
         new_version = child.get('version_id')
         if child['status'] != 'completed' or not new_version:
             state.update(status='failed' if required else 'completed', error=child.get('error'))
-            if not required:
+            if not (required or staged_failures):
                 state['selected_version_id'] = state['original_version_id']
             return False
-        second = self.reserve(run, index, new_version, baseline=None if required else first['id'])
+        package = None
+        baseline = None if required or staged_failures else first['id']
+        revised_assessment = None
+        if 'staged_review' in run:
+            from .creative_film_module_contract import validate_module_package
+            from .hyperframes_film_project import module_identity
+            package = validate_module_package(self.film.module_package(run['owner'], new_version))
+            module = package['result']['module']
+            second = self.reserve(run, index, new_version, baseline=baseline,
+                module=dict(module_version_id=new_version, module_sha256=module_identity(module),
+                            module_package_sha256=digest(package), module_engine=module['engine']))
+            revised_assessment, _ = assess_preview(second['staged_review_binding'], second)
+        else:
+            second = self.reserve(run, index, new_version, baseline=baseline)
         state.update(status='comparing', revised_preview_id=second['id'])
+        if revised_assessment is not None:
+            state['revised_staged_review'] = revised_assessment
         if second['status'] not in TERMINAL:
             return True
         state['revised_media_ready'] = 'clip' in second
@@ -226,13 +304,21 @@ class ProductionShotPreviews:
             use_revision = state['spatial_review']['status'] == 'passed'
         else:
             use_revision = second['status'] == 'completed' and self._prefer_revision(second)
+        if staged_failures:
+            repaired = {beat['beat_id'] for beat in revised_assessment['beats'] if beat['beat_status'] == 'passed'}
+            use_revision = (second['status'] == 'completed' and (not required or use_revision)
+                and revised_assessment['action'] in {'continue', 'observe_remaining_beats'}
+                and revised_assessment['selected_option_sha256'] == staged['selected_option_sha256']
+                and all(beat['beat_id'] in repaired for beat in staged_failures))
         if use_revision:
             from .creative_film_module_contract import predecessor_from_package, validate_module_package
-            package = validate_module_package(self.film.module_package(run['owner'], new_version))
+            if package is None:
+                package = validate_module_package(self.film.module_package(run['owner'], new_version))
             predecessor = predecessor_from_package(runs._frozen_module_package(run, index - 1)) if index else None
             runs._bind_module_result(run, index, child, package, predecessor)
             item['module_operation_id'] = child['id']
-        if use_revision or not required:
+            self._update_staged_assessment(run, index, state, second)
+        if use_revision or not (required or staged_failures):
             state['selected_version_id'] = item['module_version_id']
         state.update(status=second['status'] if required else 'completed', error=second.get('error'))
         return False
@@ -248,8 +334,12 @@ class ProductionShotPreviews:
     def _start_correction(self, run, item, first, request, key):
         from agent_service.film_revision_evidence import freeze_revision_evidence
         output = first['review_progress']
-        issues = (_current_shot_checks(first['snapshot_manifest'], output['clip'])
+        issues = (_spatial_review(first, first['required_visual_checks'])['checks']
                   if first.get('required_visual_checks') else _issues(output))
+        staged = (item.get('shot_preview') or {}).get('staged_review') or {}
+        beat_issues = [dict(status='needs_revision', frame_ids=row['evidence_frame_ids'])
+                       for row in staged.get('beats', ()) if row['beat_status'] == 'needs_revision']
+        issues = [*beat_issues, *issues]
         frame_ids = list(dict.fromkeys(frame for issue in issues if issue.get('status', 'needs_revision')
                                       == 'needs_revision' for frame in issue['frame_ids']))[:4]
         frames = self.review.author_frames(first['review_intent'], output, frame_ids=frame_ids or None)
@@ -352,7 +442,12 @@ class ProductionShotPreviews:
         if review_deadline <= time.time():
             raise ServiceError('production_shot_preview_timed_out', 409)
         operation_id = row['id'] + '-retry' if retry else row['id']
-        checks = row.get('required_visual_checks')
+        checks = list(row.get('required_visual_checks', ()))
+        if binding := row.get('staged_review_binding'):
+            beat_checks, check_ids = required_beat_checks(binding, row['visual_relation'], 8 - len(checks),
+                clip_start_frame=row['snapshot_manifest']['frame_window']['start_frame'])
+            row['staged_beat_check_ids'] = check_ids
+            checks.extend(beat_checks)
         options = {}
         if checks:
             options['required_visual_checks'] = checks
@@ -381,7 +476,8 @@ class ProductionShotPreviews:
         progress = self.review.advance(row['review_intent'], raw, baseline_media=baseline, submit=True)
         with self.store.transaction() as db:
             row['review_progress'] = progress
-            if (row.get('required_visual_checks') and not row.get('review_retry_error')
+            if ((row.get('required_visual_checks') or row.get('staged_beat_check_ids'))
+                and not row.get('review_retry_error')
                 and progress['state'] in {'failed', 'timed_out'} and progress.get('stop_proven') is True
                 and row['deadline_at'] > time.time()):
                 intent = self._freeze_review(row, row['clip'], prior['clip'] if prior else None, retry=True)

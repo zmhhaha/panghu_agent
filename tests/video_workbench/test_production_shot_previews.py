@@ -9,6 +9,7 @@ import pytest
 from agent_service.contracts import digest
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_shot_previews import ProductionShotPreviews
+from video_workbench.staged_preview_evidence import freeze_preview_beats
 from video_workbench.store import Store
 
 
@@ -16,6 +17,80 @@ REQUIRED_CHECKS = [
     dict(id='spatial_structure', description='The window and floor read as planes in the same room.'),
     dict(id='lighting', description='The four-pane window casts a legible shadow on the floor.'),
 ]
+
+
+@pytest.fixture
+def staged_preview(tmp_path):
+    store = Store(tmp_path / 'workbench.db')
+    choices = {'options': [{'engine': 'canvas2d'}, {'engine': 'svg'}]}
+    beats = freeze_preview_beats(dict(scenes=[dict(project_scene_id='scene', segment_id='part',
+        shot_ids=['first', 'last'], start_seconds=0, end_seconds=4)]), dict(shots=[
+            dict(shot_id='first', segment_id='part', start_seconds=0, end_seconds=2,
+                cue=dict(id='reveal', at_seconds=1, excerpt='Show the turning point'), technique_priority='key',
+                visual_relation='The arrow changes direction.'),
+            dict(shot_id='last', segment_id='part', start_seconds=2, end_seconds=4,
+                cue=dict(id='resolve', at_seconds=3, excerpt='Show the result'), technique_priority='ordinary',
+                visual_relation='The end position remains visible.')]))
+    item = dict(scene_id='scene', module_version_id='module', module_engine='svg',
+                module_sha256='d' * 64, module_package_sha256='e' * 64)
+    film = dict(scenes=[dict(scene_id='scene', start_seconds=1, end_seconds=5,
+                            visual_intent='Show the arrow.', narration='')])
+    run = dict(id='run', owner='owner', project_id='project', joint_plan_version_id='candidate',
+        film=film, film_sha256=digest(film), items=[item], frozen=dict(scenes=[dict(id='scene')]),
+        rendering_route=dict(scenes=[dict(scene_id='scene', choices=choices, choices_sha256=digest(choices))]),
+        staged_review=dict(candidate_version_id='candidate', beats=beats), shot_preview_indices=[0])
+    previews = ProductionShotPreviews(store, None, None)
+    return store, previews, run
+
+
+@pytest.mark.parametrize(('visual', 'technique', 'expected'), [
+    ('passed', 'passed', 'insufficient_evidence'),
+    ('needs_revision', 'passed', 'needs_revision'),
+    ('needs_revision', 'needs_revision', 'technique_infeasible'),
+])
+def test_staged_preview_persists_actual_sample_and_adjudicates_selected_option(staged_preview, visual, technique, expected):
+    store, previews, run = staged_preview
+    preview = previews.reserve(run, 0, 'module')
+    clip = dict(run_id='run', version_id=preview['id'], sha256='a' * 64,
+                source_sha256='b' * 64, offset_seconds=0.75, duration_seconds=4.25)
+    manifest = dict(snapshot_sha256='b' * 64, production_run_id='run', film_sha256=run['film_sha256'],
+        scene_id='scene', shot_start_frame=24, shot_end_frame=120, frame_window=dict(start_frame=18, end_frame=120),
+        incoming_transition=dict(end_frame=31), sources=[dict(scene_id='scene', package_sha256='e' * 64)])
+    checks = [dict(id='staged_beat_1', status=visual, frame_ids=['in-range'], reason='The arrow can be observed.'),
+        dict(id='staged_beat_2', status='passed', frame_ids=['incoming'], reason='Outside the beat.'),
+        dict(id='staged_technique_1', status=technique, frame_ids=['in-range'], reason='Selected method reviewed.')]
+    review = dict(state='completed', stop_proven=True, frames=[
+        dict(frame_id='incoming', absolute_seconds=1.1, sha256='c' * 64),
+        dict(frame_id='in-range', absolute_seconds=1.5, sha256='d' * 64)],
+        visual_checks=checks, source=dict(run_id='run', version_id=preview['id'], sha256=clip['sha256']),
+        input_sha256='f' * 64, sampling_manifest_sha256='1' * 64, model_frame_receipt_sha256='2' * 64)
+    preview.update(status='completed', stop_proven=True, clip=clip, snapshot_sha256='b' * 64,
+        snapshot_manifest=manifest, review_progress=dict(clip=review),
+        staged_beat_check_ids=dict(staged_beat_1='reveal', staged_beat_2='resolve', staged_technique_1='reveal'))
+    with store.transaction() as db:
+        previews._save(db, preview)
+    persisted = ProductionShotPreviews(store, None, None).get('owner', 'run', preview['id'])
+    evidence = persisted['staged_review_evidence']
+    decision = persisted['staged_review_assessment']
+    assert decision['status'] == expected and decision['evidence_sha256'] == evidence['sha256']
+    assert decision['candidate_version_id'] == 'candidate' and decision['scene_id'] == 'scene'
+    assert decision['module_version_id'] == 'module' and decision['selected_engine'] == 'svg'
+    assert decision['selected_option_sha256'] == digest({'engine': 'svg'})
+    assert [frame['frame_id'] for frame in evidence['frames']] == ['in-range']
+    assert [beat['sampled'] for beat in decision['beats']] == [True, False]
+
+
+def test_staged_render_environment_failure_is_persisted_for_retry(staged_preview):
+    store, previews, run = staged_preview
+    preview = previews.reserve(run, 0, 'module')
+    preview.update(status='failed', error='production_workspace_preview_unavailable', stop_proven=True)
+    with store.transaction() as db:
+        previews._save(db, preview)
+    saved = previews.get('owner', 'run', preview['id'])
+    assessment = saved['staged_review_assessment']
+    assert (assessment['status'], assessment['action'], assessment['error']) == (
+        'environment_failure', 'retry_preview', 'production_workspace_preview_unavailable')
+    assert saved['staged_review_evidence'] is None
 
 
 @pytest.mark.parametrize('source', ['frozen', 'legacy_film', 'visual_intent'])
