@@ -91,12 +91,24 @@ class ProductionRefinementDriver:
         request = operation['request']
         require(request['configuration_sha256'] == self.film.readiness().get('configuration_sha256'),
             'production_refinement_configuration_changed', 409)
+        placement = request.get('final_cut_placement')
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
             # Existing validator verifies semantic inputs, narrations and clock.
             current = dict(request, expected_revision=project['revision'])
             creation = self.film.creation if hasattr(self.film, 'creation') else self.film
             creation._film(db, owner, project_id, current)
+            if placement:
+                from .film_cut_placement import admit_final_cut, place_final_cut
+                from .hyperframes_film_project import module_identity
+                _, source_package = admit_final_cut(creation, db, owner, project_id, request)
+                _, predecessor = creation._version(db, owner, placement['target_predecessor_version_id'])
+                placed, _ = place_final_cut(source_package, predecessor, film=request['film'],
+                    film_sha256=request['film_sha256'], target=request['module_targets'][-1],
+                    run_id=request['production_run_id'], receipt=placement)
+                require(operation['assembly_manifest']['sources'][-1].get('cut_placement') == placement
+                    and snapshot['module_sha256'].get(placed['module_id']) == module_identity(placed),
+                    'production_refinement_module_changed', 409)
             revision = project['revision']
             goals = frozen_shot_objectives(request['film'], project)
         modules = []
@@ -111,9 +123,16 @@ class ProductionRefinementDriver:
             require(module_op['status'] == 'completed' and module_op['stop_proven'] is True,
                 'production_refinement_module_not_completed', 409)
             original = module_op['request']
-            require(original['film_sha256'] == request['film_sha256']
-                and package['input_document']['target'] == request['module_targets'][len(modules)],
-                'production_refinement_module_changed', 409)
+            cut_source = placement if len(modules) == len(request['module_version_ids']) - 1 else None
+            if cut_source:
+                require(version_id == cut_source['source_version_id'] and digest(package) == cut_source['source_package_sha256']
+                    and module_op['id'] == cut_source['source_operation_id']
+                    and original['film_sha256'] == cut_source['source_film_sha256'],
+                    'production_refinement_module_changed', 409)
+            else:
+                require(original['film_sha256'] == request['film_sha256']
+                    and package['input_document']['target'] == request['module_targets'][len(modules)],
+                    'production_refinement_module_changed', 409)
             module_binding = module_op.get('library_binding', original.get('library_binding'))
             if not modules:
                 binding = module_binding
@@ -123,6 +142,10 @@ class ProductionRefinementDriver:
                 resource_authoring=deepcopy(original.get('resource_authoring'))))
         result = dict(source=deepcopy(source), owner=owner, project_id=project_id, expected_revision=revision,
             film=deepcopy(request['film']), film_sha256=request['film_sha256'],
+            if cut_source:
+                modules[-1].update(cut_placement=deepcopy(cut_source),
+                    **{key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
+                       if key in original})
             configuration_sha256=request['configuration_sha256'], module_targets=deepcopy(request['module_targets']),
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
@@ -581,6 +604,12 @@ class ProductionRefinementDriver:
             module_targets=deepcopy(context['module_targets']), production_run_id=context['source']['run_id'],
             timeout_seconds=context.get('render_timeout_seconds', 600),
             configuration_sha256=context['configuration_sha256'])
+            if original.get('cut_placement'):
+                # Its base belongs to the source candidate. Re-author this
+                # dependent scene against the new predecessor and review scope.
+                request.pop('base_module_version_id')
+                request.update({key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
+                                if key in original})
 
     def prepare(self, stage, key, context, state):
         if stage == 'review' and 'review_timeline' in context:

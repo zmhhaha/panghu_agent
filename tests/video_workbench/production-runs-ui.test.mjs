@@ -48,6 +48,24 @@ function harness() {
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
 
+test('starting a revised staged plan requests verified artifacts from the last finished matching batch', async () => {
+  const h = harness();
+  h.state.context.project.joint_plan.scene_adaptation = { status: 'ready' };
+  h.state.context.project.scenes.push({ ...h.state.context.project.scenes[0], id: 'p1-last-scene' });
+  const previous = run({ id: 'older-batch', joint_plan_version_id: 'prior-plan', status: 'completed',
+    staged_plan: true, renderer_mode: 'hyperframes-film' });
+  const finished = { ...previous, id: 'source-batch', created_at: 2 };
+  h.state.data.runs = [previous, finished, { ...finished, id: 'legacy', staged_plan: false, created_at: 3 }];
+  h.state.transport = (_, options) => options.method === 'POST' ? run() : h.state.data;
+  await h.load();
+  await h.panel.start();
+  const [{ options }] = posts(h);
+  assert.equal(options.body.reuse_staged_recordings_from_run_id, finished.id);
+  assert.equal(options.body.reuse_staged_final_cut_from_run_id, finished.id);
+  assert.equal(createProductionRunRequest(h.state.context.project,
+    { audioMode:'silent', runs:[finished] }).body.reuse_staged_final_cut_from_run_id, undefined);
+});
+
 test('production displays beat evidence for the current module and keeps unsampled beats outstanding', async () => {
   const h = harness();
   const assessment = { candidate_version_id: 'approved-plan', scene_id: 'p1-scene',

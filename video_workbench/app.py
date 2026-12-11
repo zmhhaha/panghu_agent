@@ -531,6 +531,7 @@ class ProductionRunRequest(Revision):
     reuse_staged_recordings_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     word_keywords: list[ProductionWordKeyword] | None = Field(default=None, min_length=1, max_length=12)
     reuse_completed_prefix_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reuse_staged_final_cut_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     resource_authoring: dict[str, dict] | None = Field(default=None, min_length=1, max_length=8)
     resource_plan: dict | None = Field(default=None)
 

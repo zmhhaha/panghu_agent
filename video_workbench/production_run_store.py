@@ -105,6 +105,8 @@ class ProductionRunStore:
         raw_items = run.get('items') if type(run.get('items')) is list else []
         frozen = run.get('frozen') if type(run.get('frozen')) is dict else {}
         frozen_scenes = frozen.get('scenes') if type(frozen.get('scenes')) is list else []
+        if ((frozen.get('joint_plan') or {}).get('scene_adaptation') or {}).get('status') == 'ready':
+            result['staged_plan'] = True
         items = []
         for item, frozen in zip(raw_items, frozen_scenes):
             seconds = item.get('audio_seconds')
@@ -132,6 +134,8 @@ class ProductionRunStore:
                 audio_reuse_sha256=run['audio_reuse_sha256'], work_budget=deepcopy(run['work_budget']))
         if 'staged_recording_reuse' in run:
             result['staged_recording_reuse'] = deepcopy(run['staged_recording_reuse'])
+        if raw_items and (placement := raw_items[-1].get('cut_placement')):
+            result['final_cut_placement'] = deepcopy(placement)
         if staged_review := run.get('staged_review'):
             result['staged_preview_review'] = dict(candidate_version_id=staged_review['candidate_version_id'],
                 outstanding=deepcopy(staged_review.get('outstanding', [])))
@@ -1010,7 +1014,8 @@ class ProductionRunStore:
         required = {'expected_revision', 'joint_plan_version_id'}
         require(type(request) is dict and required <= set(request) <= required | {
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
-            'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id'}
+            'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
+            'reuse_staged_final_cut_from_run_id'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -1029,6 +1034,11 @@ class ProductionRunStore:
             require(type(source_id) is str and 1 <= len(source_id) <= 100 and audio_mode == 'narration'
                     and not {'reuse_audio_from_run_id', 'reuse_completed_prefix_from_run_id'} & set(request),
                     'production_run_staged_recording_reuse_invalid')
+        if 'reuse_staged_final_cut_from_run_id' in request:
+            source_id = request['reuse_staged_final_cut_from_run_id']
+            require(type(source_id) is str and 1 <= len(source_id) <= 100
+                    and not {'reuse_completed_prefix_from_run_id', 'word_keywords'} & set(request),
+                    'film_final_cut_placement_invalid')
         if 'word_keywords' in request:
             require(audio_mode == 'narration' and 'reuse_audio_from_run_id' in request,
                     'production_word_recording_reuse_required', 422)
@@ -1298,6 +1308,13 @@ class ProductionRunStore:
                 original = self._read(db, request['reuse_staged_recordings_from_run_id'], owner)
                 require(original['project_id'] == project_id, 'not_found', 404)
                 attach_recordings(self.store, db, project, run, original)
+            if 'reuse_staged_final_cut_from_run_id' in request:
+                source = self._read(db, request['reuse_staged_final_cut_from_run_id'], owner)
+                require(source['project_id'] == project_id, 'not_found', 404)
+                require(self._uses_film(run) and source['status'] == 'completed' and len(run['items']) > 1
+                        and source['joint_plan_version_id'] != run['joint_plan_version_id'],
+                        'film_final_cut_placement_invalid', 409)
+                run['reuse_staged_final_cut_from_run_id'] = source['id']
             if 'word_keywords' in request:
                 require(self._uses_film(run), 'production_word_keywords_renderer_unsupported', 409)
                 from .production_word_keywords import freeze_keywords
@@ -2544,6 +2561,8 @@ class ProductionRunStore:
             configuration_sha256=configuration_sha256)
         if 'word_keywords' in run:
             result['word_keywords'] = deepcopy(run['word_keywords'])
+        if placement := run['items'][-1].get('cut_placement'):
+            result['final_cut_placement'] = deepcopy(placement)
         if 'source_runtime_admission_receipt' in run:
             result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
         if exported is not None:
@@ -2601,6 +2620,28 @@ class ProductionRunStore:
         override = ({'provider_speed': intent['provider_speed']} if 'provider_speed' in intent else {})
         self.store.start_audio(run['owner'], run['items'][intent['index']]['scene_id'],
                                request, intent['key'], **override)
+
+    def _try_final_cut(self, run, request):
+        from .film_cut_placement import resolve_final_cut
+        from .hyperframes_film_project import module_identity
+
+        film = self._film_service()
+        creation = getattr(film, 'creation', film)
+        try:
+            with self.store.transaction() as db:
+                receipt, version, package, module = resolve_final_cut(creation, db, run,
+                    source_run_id=run['reuse_staged_final_cut_from_run_id'], author_request=request)
+        except ServiceError as error:
+            if error.code not in {'film_final_cut_placement_invalid',
+                                  'production_run_staged_recording_reuse_invalid', 'not_found'}:
+                raise
+            return False
+        run['items'][-1].update(status='completed', error=None, module_status='completed',
+            module_version_id=version['id'], module_package_sha256=version['package_sha256'],
+            module_input_sha256=package['input_sha256'], module_sha256=module_identity(module),
+            module_engine=module['engine'], cut_placement=receipt)
+        self._save(run)
+        return True
 
     def _step_film(self, run, project, *, admit):
         """New runs author native modules and submit exactly one full project.
@@ -2684,6 +2725,11 @@ class ProductionRunStore:
                 {key: value for key, value in request.items() if key != 'expected_revision'}),
                 'production_run_module_retry_inputs_changed', 409)
         request_sha256 = digest(dict(request=request, provider_speed=intent['provider_speed'])
+        if (phase == 'module' and index == len(run['items']) - 1 and intent is None
+                and 'reuse_staged_final_cut_from_run_id' in run):
+            self._require_film_configuration(run)
+            if self._try_final_cut(run, request):
+                return
                                 if intent and 'provider_speed' in intent else request)
         if intent is None:
             intent = dict(phase=phase, index=index, key='production-run:' + run['id'] + ':' + name,

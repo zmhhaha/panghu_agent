@@ -897,7 +897,7 @@ class FilmCreationStore:
     def start_render(self, owner, project_id, request, idem):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
             'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'},
-            optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords'})
+            optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords', 'final_cut_placement'})
         fingerprint = digest(dict(project_id=project_id, request=request))
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'render', fingerprint):
@@ -920,11 +920,19 @@ class FilmCreationStore:
             require(type(ids) is list and len(ids) == len(film['scenes'])
                 and all(type(value) is str and 1 <= len(value) <= 100 for value in ids)
                 and len(set(ids)) == len(ids))
+            cut = request.get('final_cut_placement')
+            cut_source = None
+            if 'final_cut_placement' in request:
+                from .film_cut_placement import admit_final_cut
+                cut_source = admit_final_cut(self, db, owner, project_id, request)
             packages, source_operations = [], []
             for index, version_id in enumerate(ids):
-                version, package = self._version(db, owner, version_id)
-                require(version['project_id'] == project_id and version['scene_id'] == film['scenes'][index]['scene_id']
-                    and version['film_sha256'] == request['film_sha256'], 'film_creation_render_module_mismatch', 409)
+                if cut_source is not None and index == len(ids) - 1:
+                    version, package = cut_source
+                else:
+                    version, package = self._version(db, owner, version_id)
+                    require(version['project_id'] == project_id and version['scene_id'] == film['scenes'][index]['scene_id']
+                        and version['film_sha256'] == request['film_sha256'], 'film_creation_render_module_mismatch', 409)
                 packages.append(package)
                 source_operations.append(version['operation_id'])
             source_receipt = request.get('source_runtime_admission_receipt')
@@ -956,7 +964,8 @@ class FilmCreationStore:
                 source_runtime_admission_receipt=source_receipt,
                 target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
                 execution_mode=request.get('execution_mode'), word_keywords=keywords,
-                ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None)
+                ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None,
+                final_cut_placement=cut)
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()

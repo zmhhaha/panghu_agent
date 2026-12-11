@@ -104,16 +104,29 @@ export function productionRunErrorLabel(code) {
   return labels[code] ?? '本次制作未完成，已保留生成记录和成功结果；请核对问题后再处理。';
 }
 
-export function createProductionRunRequest(project, { unsaved = false, busy = false, audioMode } = {}) {
+export function createProductionRunRequest(project, { unsaved = false, busy = false, audioMode, runs = [] } = {}) {
   if (!project?.id || !Number.isInteger(project.revision)) throw new Error('请先读取项目。');
   if (unsaved) throw new Error('请先保存或重新载入未保存的修改，再制作整片草稿。');
   if (busy) throw new Error('项目已有制作任务，请等待结束或申请取消。');
   if (!project.joint_plan?.version_id || !project.scenes?.length) throw new Error('请先审阅并采用一份整片制作方案。');
   if (audioMode!==undefined && !['narration','silent'].includes(audioMode)) throw new Error('请选择有效的声音方式。');
-  return { path: pathFor(project.id), body: {
+  const body = {
     expected_revision: project.revision, joint_plan_version_id: project.joint_plan.version_id,
     ...(audioMode===undefined?{}:{audio_mode:audioMode}),
-  } };
+  };
+  if (project.joint_plan.scene_adaptation?.status === 'ready') {
+    const mode = audioMode ?? 'narration';
+    const source = runs.filter(run => run.project_id === project.id && run.staged_plan === true
+      && run.joint_plan_version_id !== project.joint_plan.version_id && run.status === 'completed'
+      && run.renderer_mode === 'hyperframes-film' && (run.audio_mode ?? 'narration') === mode
+      && !run.error && !run.blocked_reason && !run.draining)
+      .sort((left, right) => Number(right.created_at ?? 0) - Number(left.created_at ?? 0))[0];
+    if (source) {
+      if (mode === 'narration') body.reuse_staged_recordings_from_run_id = source.id;
+      if (project.scenes.length > 1) body.reuse_staged_final_cut_from_run_id = source.id;
+    }
+  }
+  return { path: pathFor(project.id), body };
 }
 
 export function createProductionRunsPanel({ document, getContext, request, refresh,
@@ -552,7 +565,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     let intent;
     try { intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
-      audioMode:silent?'silent':undefined }); }
+      audioMode:silent?'silent':undefined, runs:rowsFor(id) }); }
     catch (error) { onError(error); return; }
     const key = makeRequestKey();
     sequences.set(id, ++sequence);
