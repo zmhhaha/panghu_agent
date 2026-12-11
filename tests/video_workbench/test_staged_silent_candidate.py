@@ -7,7 +7,7 @@ import pytest
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_joint_plan_mixed_contract import validate_joint_plan_result
 from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
-from video_workbench.hyperframes_film_project import _film
+from video_workbench import hyperframes_film_project as film_project
 from video_workbench.mixed_rendering import default_choices
 from video_workbench.staged_silent_candidate import (
     CANDIDATE_SCHEMA, INPUT_SCHEMA, SKIPPED_NARRATION, main, make_silent_candidate,
@@ -15,6 +15,7 @@ from video_workbench.staged_silent_candidate import (
 )
 
 from test_joint_plan_gateway import document
+from test_hyperframes_film_project import RUNTIME, module
 
 
 @pytest.fixture
@@ -65,7 +66,7 @@ def test_explicit_silent_handoff_keeps_visual_clock_and_actual_frame_range(stage
     assert candidate['stages'][1]['result'] == SKIPPED_NARRATION
     handoff = candidate['handoff']
     assert handoff['fps'] == 24 and handoff['frame_count'] == 96
-    film = _film(handoff['film'], handoff['film_sha256'])
+    film = film_project._film(handoff['film'], handoff['film_sha256'])
     assert [row['clock_source'] for row in film['scenes']] == ['silent', 'silent']
     assert [row['end_seconds'] for row in film['scenes']] == [2, 4]
     assert all(row['narration'] == '' and row['audio_version_id'] is None for row in film['scenes'])
@@ -171,3 +172,30 @@ def test_local_cli_validates_and_emits_the_candidate(staged, tmp_path, monkeypat
     main()
     result = json.loads(capsys.readouterr().out)
     assert validate_silent_candidate(result, content) == result
+
+
+def test_validated_silent_candidate_compiles_into_a_film_without_recordings(staged):
+    content, outputs = staged
+    candidate = make_silent_candidate(content, outputs)
+    handoff = validate_silent_candidate(candidate, content)['handoff']
+    film, film_sha = handoff['film'], handoff['film_sha256']
+    first, last = [scene['scene_id'] for scene in film['scenes']]
+    before = module('wait', first, film_sha, exit_state={'x': 1})
+    after = module('work', last, film_sha, entry_state={'x': 1})
+    retained = digest(dict(x=1))
+    boundary = dict(schema=film_project.BOUNDARY_SCHEMA, from_scene_id=first, to_scene_id=last,
+        from_module_sha256=film_project.module_identity(before),
+        to_module_sha256=film_project.module_identity(after),
+        at_frame=handoff['scene_mapping'][0]['end_frame'], transition=None,
+        objects=[dict(object_id='subject', outgoing_state_sha256=retained,
+            incoming_state_sha256=retained, mode='retain')])
+    files = film_project.compile_film_project(film=film, film_sha256=film_sha, modules=[before, after],
+        recordings=[], boundaries=[boundary], assets={}, runtime_fingerprint=RUNTIME)
+    manifest = film_project.verify_film_project(files, expected_manifest_sha256=digest(
+        json.loads(files['manifest.json'])))
+    assert manifest['clock']['authority'] == 'explicit_silent_intervals'
+    assert manifest['clock']['frame_count'] == handoff['frame_count']
+    assert manifest['narration_tracks'] == []
+    assert [(row['scene_id'], row['start_frame'], row['end_frame']) for row in manifest['scenes']] == [
+        (row['scene_segment_id'], row['start_frame'], row['end_frame']) for row in handoff['scene_mapping']
+    ]
