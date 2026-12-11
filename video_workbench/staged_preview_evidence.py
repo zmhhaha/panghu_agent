@@ -90,6 +90,30 @@ def freeze_preview_beats(scene_adaptation, storyboard):
     return roster
 
 
+def freeze_silent_preview_beats(handoff, storyboard):
+    """Place visual beats on the exact scene frame clock."""
+    by_shot = {row['shot_id']: row for row in storyboard['shots']}
+    roster = {}
+    for scene in handoff['scenes']:
+        scene_id = scene['project_scene_id']
+        duration = scene['end_frame'] - scene['start_frame']
+        beats = []
+        for shot_id in scene['shot_ids']:
+            shot = by_shot[shot_id]
+            clock = handoff['shot_clock'][shot_id]
+            offset = clock['scene_start_frame']
+            for beat in clock['visual_beats']:
+                cue_frame = min((cue['frame'] for cue in clock['cues'] if cue['beat_id'] == beat['id']),
+                                default=beat['start_frame'])
+                beats.append(dict(beat_id=f"{shot_id}/{beat['id']}", shot_id=shot_id,
+                    segment_id=scene['segment_id'], start_fraction=(offset + beat['start_frame']) / duration,
+                    end_fraction=(offset + beat['end_frame']) / duration, cue_fraction=(offset + cue_frame) / duration,
+                    cue_kind='visual', cue_excerpt=beat['description'][:160],
+                    technique_priority=shot['technique_priority'], visual_relation=shot['visual_relation']))
+        roster[scene_id] = beats
+    return roster
+
+
 def staged_beats(run):
     if 'staged_review' in run:
         return run['staged_review']['beats']
@@ -138,9 +162,10 @@ def required_beat_checks(binding, visual_relation, available, *, clip_start_fram
         end = (binding['start_frame'] + beat['end_fraction'] * duration - clip_start_frame) / FPS
         cue = (binding['start_frame'] + beat['cue_fraction'] * duration - clip_start_frame) / FPS
         relation = beat.get('visual_relation') or visual_relation
+        cue_label = '视觉节拍' if beat.get('cue_kind') == 'visual' else '旁白提示'
         description = (f'核对镜头 {beat["shot_id"]} 的可见变化。只使用当前片段 {first:.6f} 秒起、{end:.6f} 秒前的帧。'
                        f'计划提示点在片段第 {cue:.6f} 秒。'
-                       f'旁白提示为「{beat["cue_excerpt"]}」。画面关系为「{relation[:800]}」。'
+                       f'{cue_label}为「{beat["cue_excerpt"]}」。画面关系为「{relation[:800]}」。'
                        '仅当所引帧足以核对该镜头的变化时确认。')
         checks.append(dict(id=identity, description=description))
         ids[identity] = beat['beat_id']

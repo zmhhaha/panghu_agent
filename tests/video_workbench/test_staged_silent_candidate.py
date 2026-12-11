@@ -16,6 +16,7 @@ from video_workbench.staged_silent_candidate import (
 
 from test_joint_plan_gateway import document
 from test_hyperframes_film_project import RUNTIME, module
+from test_production_film_runs import env, OWNER
 
 
 @pytest.fixture
@@ -199,3 +200,71 @@ def test_validated_silent_candidate_compiles_into_a_film_without_recordings(stag
     assert [(row['scene_id'], row['start_frame'], row['end_frame']) for row in manifest['scenes']] == [
         (row['scene_segment_id'], row['start_frame'], row['end_frame']) for row in handoff['scene_mapping']
     ]
+
+
+def test_confirmed_silent_candidate_adopts_and_admits_the_exact_film_clock(staged, env, tmp_path, monkeypatch, capsys):
+    content, outputs = staged
+    source = content['planning_input']['project']
+    project = env.store.create_project(OWNER, dict(title=source['title'], script=source['script'], style=source['style'],
+        production_mode='motion', workflow_mode='manual', workflow_brief_confirmed=True))
+    content['project_id'] = project['id']
+    content['planning_input'].update(env.joint._content(project))
+    outputs['storyboard']['visual_setting_sha256'] = visual_setting_sha256(
+        content['planning_input'], outputs['script'])
+    env.joint.staged_enabled = True
+    monkeypatch.setattr(env.joint, '_rendering_capabilities', lambda *_, **__: content['rendering_capabilities'])
+    node = dict(id='card', kind='animation', producer='manim', objective='Move the task card.',
+        inputs=dict(resource_authoring=dict(kind='manim', width=320, height=180,
+            frame_count=9, global_start_frame=0, seed=7)), dependencies=[],
+        required_capabilities=['manim'], key_effects=[])
+    definitions = dict(nodes=[node], budget=dict(max_attempts=1, max_attempts_per_node=1))
+    candidate = make_silent_candidate(content, outputs)
+    frozen_input, stage_outputs, resources = [tmp_path / f'{name}.json' for name in ('input', 'outputs', 'resources')]
+    for path, data in zip((frozen_input, stage_outputs, resources), (content, outputs, definitions), strict=True):
+        path.write_bytes(canonical_bytes(data))
+    monkeypatch.setattr('sys.argv', ['staged_silent_candidate', str(frozen_input), str(stage_outputs),
+        '--resources', str(resources), '--register-db', env.store.path, '--owner', OWNER,
+        '--expected-revision', str(project['revision'])])
+    main()
+    saved = json.loads(capsys.readouterr().out)
+    assert saved['silent_candidate'] == candidate
+    assert 'resource_plan' not in saved
+    assert saved['resource_planning']['status'] == 'waiting_facts'
+    adopt = dict(expected_revision=project['revision'], version_id=saved['id'], expected_head_version_id=None)
+    with pytest.raises(ServiceError, match='joint_plan_fact_confirmation_pending'):
+        env.joint.adopt(OWNER, project['id'], adopt)
+    review = saved['fact_review']
+    env.joint.confirm_staged_candidate_facts(OWNER, project['id'], saved['id'],
+        dict(expected_revision=project['revision'], review_sha256=review['review_sha256'],
+             fact_ids=[row['id'] for row in review['facts']]))
+    assert env.joint.version(OWNER, saved['id'])['rendering_admission']['audio_modes'] == ['silent']
+    adopted = env.joint.adopt(OWNER, project['id'], adopt)
+    ids = [scene['id'] for scene in adopted['scenes']]
+    assert len(ids) == 2 and all(scene['narration'] == '' for scene in adopted['scenes'])
+    assert all(scene['audio_input_sha256'] is None for scene in adopted['scenes'])
+    assert not adopted['joint_plan']['library_binding']['use_wikiskill']
+    resource, = adopted['joint_plan']['resource_plan']['nodes']
+    assert resource['placement'] == dict(scene_id=ids[0], start_frame=28)
+    ready = dict(expected_revision=adopted['revision'], joint_plan_version_id=saved['id'])
+    with pytest.raises(ServiceError, match='joint_plan_silent_source_changed'):
+        env.runs.start(OWNER, project['id'], dict(ready, audio_mode='narration'), 'invalid-sound-mode')
+    monkeypatch.setattr(env.runs.resource_stage, 'preflight', lambda *_: None)
+    run = env.runs.start(OWNER, project['id'], ready, 'start-silent-candidate')
+    assert run['audio_mode'] == 'silent' and run['phase'] == 'module'
+    with env.store.transaction() as db:
+        journal = env.runs._read(db, run['id'], OWNER)
+        film = journal['film']
+        request = dict(expected_revision=adopted['revision'], film=film, film_sha256=journal['film_sha256'])
+        env.creation._film(db, OWNER, project['id'], request)
+        assert [row['scene_id'] for row in film['scenes']] == ids
+        assert [row['end_seconds'] for row in film['scenes']] == [2, 4]
+        assert 'hold / change / hold-cue — scene frame 28' in film['scenes'][0]['visual_intent']
+        assert env.creation._recordings(db, adopted, film) == []
+        beats = journal['staged_review']['beats'][ids[0]]
+        assert [(beat['beat_id'], beat['cue_kind'], round(beat['cue_fraction'] * 48)) for beat in beats] == [
+            ('enter/change', 'visual', 4), ('hold/change', 'visual', 28),
+        ]
+        assert len(journal['staged_review']['outstanding']) == 3
+        node, = journal['resource_plan']['nodes']
+        assert node['placement'] == resource['placement']
+        assert node['dependencies'] == [] and node['local_timing']['frame_count'] == 9

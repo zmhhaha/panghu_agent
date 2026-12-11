@@ -152,10 +152,14 @@ class AudioStoreMixin:
         project['speech_settings'] = dict(voice=provider['voice'])
         operations = [json.loads(row[0]) for row in db.execute(
             'SELECT document FROM audio_operations WHERE project_id=? ORDER BY rowid', (project['id'],))]
+        silent = (project.get('joint_plan') or {}).get('silent_handoff') is not None
         for scene in project['scenes']:
-            document = narration_document(scene, provider)
-            binding = narration_binding(document)
-            scene['speech_settings'] = document['settings']
+            if silent and scene['narration'] == '':
+                binding = None
+            else:
+                document = narration_document(scene, provider)
+                binding = narration_binding(document)
+                scene['speech_settings'] = document['settings']
             scene['audio_input_sha256'] = binding
             scene.setdefault('head_audio_version_id', None)
             scene['audio_versions'] = [dict(json.loads(row[0])) for row in db.execute(

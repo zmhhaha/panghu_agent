@@ -29,11 +29,14 @@ from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
-from .hyperframes_film_limits import MAX_SECONDS
+from .hyperframes_film_limits import FPS, MAX_SECONDS
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
 from .staged_plan_reuse import rebuild_creative_prefix
+from .staged_silent_candidate import (
+    VIEW_SCHEMA as SILENT_VIEW_SCHEMA, plan_silent_resources, silent_candidate_view, validate_silent_candidate,
+)
 
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
@@ -298,6 +301,8 @@ class JointPlanStore:
     def _refinement_base(self, db, owner, project, version_id):
         version = self._version(db, owner, version_id)
         _require(version['project_id'] == project['id'], 'not_found', 404)
+        _require(version['result'].get('schema_version') != SILENT_VIEW_SCHEMA,
+                 'joint_plan_silent_refinement_unsupported', 409)
         head = self._head(db, owner, project['id'])
         _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
         operation = self._op(db, version.get('source_operation_id', version['operation_id']), owner)
@@ -326,10 +331,16 @@ class JointPlanStore:
 
     @staticmethod
     def _rendering_admission(version, capabilities):
-        if version['result'].get('schema_version') == 'video-joint-plan-result.v2' and capabilities is not None:
+        schema = version['result'].get('schema_version')
+        silent = schema == SILENT_VIEW_SCHEMA
+        if silent and capabilities is None:
+            return dict(compatible=False, error='joint_plan_silent_rendering_unavailable',
+                        missing_features=[], compatible_engines=[], audio_modes=[])
+        if schema in {'video-joint-plan-result.v2', SILENT_VIEW_SCHEMA} and capabilities is not None:
             from .mixed_rendering import resolve_rendering_offer
             engine_features = {route['engine']: route['features'] for route in capabilities['routes']
-                               if route['route'] == 'hyperframes-film'}
+                               if route['route'] == 'hyperframes-film'
+                               and (not silent or 'silent' in route['audio_modes'])}
             scene_choices, compatible_engines = {}, set()
             for scene in version['result']['scenes']:
                 try:
@@ -340,8 +351,11 @@ class JointPlanStore:
                         compatible_engines=[])
                 scene_choices[scene['segment_id']] = offer['choices']
                 compatible_engines.update(offer['qualities'])
-            return dict(compatible=True, error=None, missing_features=[],
+            result = dict(compatible=True, error=None, missing_features=[],
                 compatible_engines=sorted(compatible_engines), scene_choices=scene_choices)
+            if silent:
+                result['audio_modes'] = ['silent']
+            return result
         intent = version['result'].get('rendering_intent')
         if intent is not None and capabilities is not None:
             resources = version.get('resource_plan')
@@ -414,6 +428,54 @@ class JointPlanStore:
             project = self.store._project(db, owner, version['project_id'])
             head = self._head(db, owner, project['id'])
             self._version_status(version, self._binding(project), head, capabilities)
+            return version
+
+    def register_silent_candidate(self, owner, content, candidate, *, expected_revision, definitions=None):
+        """Record an operator-supplied result against the confirmed, unchanged project."""
+        checked = validate_silent_candidate(candidate, content)
+        project_id, identity = content['project_id'], content['candidate_id']
+        handoff = checked['handoff']
+        view = silent_candidate_view(checked)
+        has_resources = bool(handoff['resource_placements'])
+        _require(has_resources == (definitions is not None), 'joint_plan_silent_resource_plan_mismatch')
+        with self.store.transaction() as db:
+            project = self.store._project(db, owner, project_id)
+            self.store._revision(project, expected_revision)
+            _require(self.staged_enabled and project.get('production_mode') == 'motion'
+                     and project.get('workflow_brief_confirmed') is True,
+                     'production_workflow_brief_unconfirmed', 409)
+            source = self._content(project)
+            _require(all(content['planning_input'][key] == source[key] for key in ('project', 'scenes'))
+                     and content['brief'].get('locked_facts', []) == project.get('workflow_brief_locked_facts', []),
+                     'joint_plan_silent_source_changed', 409)
+            duration = project.get('workflow_brief_duration_range_seconds')
+            if duration is not None:
+                low, high = content['brief']['duration_range_frames']
+                _require(duration[0] <= low / FPS <= high / FPS <= duration[1],
+                         'joint_plan_silent_duration_outside_brief', 409)
+            self._require_idle(db, project_id)
+            saved = db.execute('SELECT owner,project_id,document FROM joint_plan_versions WHERE id=?',
+                               (identity,)).fetchone()
+            if saved:
+                version = json.loads(saved['document'])
+                _require(saved['owner'] == owner and saved['project_id'] == project_id
+                         and version.get('silent_candidate') == checked and version.get('silent_input') == content
+                         and version.get('silent_resource_definitions') == definitions,
+                         'joint_plan_silent_candidate_conflict', 409)
+                return version
+            _require(db.execute('SELECT count(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
+                     .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
+            version = dict(id=identity, project_id=project_id, operation_id='silent-import:' + identity,
+                created_at=time.time(), input_sha256=digest(content), input_binding_sha256=self._binding(project),
+                result=view, silent_candidate=checked, silent_input=deepcopy(content),
+                silent_resource_definitions=deepcopy(definitions), fact_review=deepcopy(handoff['fact_review']),
+                library_binding=dict(batch_id='video-joint-plan-silent:' + digest(
+                    dict(owner=owner, project_id=project_id, candidate_id=identity)), use_wikiskill=False,
+                    release_id=None, release_sha256=None, publisher_owner=None, release_sequence=None),
+                resource_planning=dict(status='waiting_facts' if has_resources else 'completed'))
+            self._capacity(db, project_id, extra_bytes=_size(version))
+            db.execute('INSERT INTO joint_plan_versions VALUES (?,?,?,?,?)',
+                       (identity, owner, project_id, version['operation_id'], _json(version)))
             return version
 
     def _manim_planning_note(self, owner, engines):
@@ -1663,6 +1725,11 @@ class JointPlanStore:
             version['fact_review'] = confirmed
             if (confirmed['status'] == 'confirmed'
                     and version.get('resource_planning', {}).get('status') == 'waiting_facts'):
+                if 'silent_candidate' in version:
+                    self._plan_silent_candidate_resources(version)
+                    self._capacity(db, project_id, extra_bytes=_size(version) - previous_size)
+                    db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version_id))
+                    return confirmed
                 op = self._op(db, version['operation_id'], owner)
                 _require(op['status'] == 'completed' and not op['cancel_requested']
                     and op['version_id'] == version_id and 'resource_wait_seconds' in op,
@@ -1687,6 +1754,20 @@ class JointPlanStore:
             self._capacity(db, project_id, extra_bytes=_size(version) - previous_size)
             db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version_id))
             return confirmed
+
+    @staticmethod
+    def _plan_silent_candidate_resources(version):
+        definitions = version['silent_resource_definitions']
+        graph = plan_silent_resources(version['silent_candidate'], version['silent_input'],
+            definitions, deadline_at=time.time() + MAX_SECONDS)
+        nodes = deepcopy(graph['nodes'])
+        for node in nodes:
+            placement = node['placement']
+            node['placement'] = dict(segment_id=placement['scene_id'], start_frame=placement['start_frame'])
+        plan = dict(nodes=nodes, budget=graph['budget'])
+        version['resource_plan'] = plan
+        version['resource_planning'] = dict(status='completed', input_sha256=digest(definitions),
+                                            result_sha256=digest(plan))
 
     def confirm_staged_draft(self, owner, project_id, version_id, expected_revision, draft_sha256):
         with self.store.transaction() as db:
@@ -1744,6 +1825,12 @@ class JointPlanStore:
                              'batch_project_busy', 409)
             edits = request.get('communication_objectives', {})
             _require(type(edits) is dict, 'joint_plan_shot_objective_invalid')
+            silent = version['result'].get('schema_version') == SILENT_VIEW_SCHEMA
+            if silent:
+                checked = validate_silent_candidate(version['silent_candidate'], version['silent_input'])
+                _require(not edits and silent_candidate_view(checked) == version['result']
+                         and checked['handoff']['film']['joint_plan_version_id'] == version['id'],
+                         'joint_plan_silent_stage_chain_invalid', 409)
             editing_adopted = version['id'] == head['version_id']
             if edits:
                 _require('staged_adaptation' not in version, 'joint_plan_staged_objective_refinement_required', 409)
@@ -1767,7 +1854,8 @@ class JointPlanStore:
                             format='html', head_version_id=None, versions=[], head_audio_version_id=None,
                             **{key: proposed[key] for key in
                                ('title', 'narration', 'visual_description', 'duration_seconds')},
-                            speech_settings=speech_options(1.0, proposed['pronunciation']))
+                            speech_settings=speech_options(1.0, proposed.get('pronunciation', {}) if silent
+                                                           else proposed['pronunciation']))
                     scene['joint_plan'] = dict(version_id=version['id'],
                         **{key: proposed[key] for key in ('segment_id', 'source_scene_ids', 'key_points',
                             'expression', 'visual_steps', 'delivery_note', 'source_quotes')},
@@ -1779,12 +1867,20 @@ class JointPlanStore:
                     references = _read_skill_references(version, proposed['segment_id'])
                     if references:
                         scene['joint_plan']['skill_references'] = references
-                    visual_generation_description(scene, enforce_limit=True)
+                    if not silent:
+                        visual_generation_description(scene, enforce_limit=True)
                     scenes.append(scene)
                 project['scenes'] = scenes
                 project['joint_plan'] = dict(version_id=version['id'],
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
+                if silent:
+                    handoff = checked['handoff']
+                    project['joint_plan']['silent_handoff'] = dict(schema_version=handoff['schema_version'],
+                        candidate_sha256=digest(checked), fps=handoff['fps'], frame_count=handoff['frame_count'],
+                        scenes=[dict(row, project_scene_id=scene['id'], visual_binding_sha256=scene_visual_binding(scene))
+                                for row, scene in zip(handoff['scene_mapping'], scenes, strict=True)],
+                        shot_clock=deepcopy(handoff['shot_clock']))
                 if 'staged_adaptation' in version:
                     mapping = version['staged_adaptation']['mapping']
                     scene_ids = {scene['joint_plan']['segment_id']: scene['id'] for scene in scenes}

@@ -416,8 +416,15 @@ class FilmCreationStore:
             'film_creation_project_binding_mismatch', 409)
         for row, scene in zip(film['scenes'], frozen['scenes']):
             silent = row.get('clock_source') == 'silent'
-            duration = (math.ceil(scene['duration_seconds'] * 24) / 24 if silent else
-                math.ceil((row['audio_seconds'] + scene['leading_seconds'] + scene['trailing_seconds']) * 24) / 24)
+            interval = scene.get('silent_interval')
+            if interval is not None:
+                require(silent and row['start_seconds'] == interval['start_frame'] / 24
+                    and row['end_seconds'] == interval['end_frame'] / 24,
+                    'film_creation_project_binding_mismatch', 409)
+                duration = (interval['end_frame'] - interval['start_frame']) / 24
+            else:
+                duration = (math.ceil(scene['duration_seconds'] * 24) / 24 if silent else
+                    math.ceil((row['audio_seconds'] + scene['leading_seconds'] + scene['trailing_seconds']) * 24) / 24)
             require(row['title'] == scene['title'] and row['visual_intent'] == scene['visual_intent']
                 and ('communication_objective' not in row
                     or row['communication_objective'] == scene.get('communication_objective'))

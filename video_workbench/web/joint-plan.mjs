@@ -238,7 +238,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
 
   function renderRefinement(context, version, enabled) {
     const form = $('joint-plan-refinement');
-    form.hidden = !version || context.readOnly || !context.configured || version.stale;
+    form.hidden = !version || context.readOnly || !context.configured || version.stale
+      || version.result?.schema_version === 'video.joint-plan-silent-view.v1';
     if (form.hidden) return;
     const project = context.project;
     const key = versionKey(project, version);

@@ -32,6 +32,7 @@ from .staged_plan_facts import build_staged_fact_review
 INPUT_SCHEMA = 'video.joint-plan-silent-input.v1'
 CANDIDATE_SCHEMA = 'video.joint-plan-silent-candidate.v1'
 HANDOFF_SCHEMA = 'video.joint-plan-silent-handoff.v1'
+VIEW_SCHEMA = 'video.joint-plan-silent-view.v1'
 STAGES = ('script', 'narration', 'storyboard', 'technical')
 SKIPPED_NARRATION = dict(status='skipped', reason='silent_brief')
 _ID = re.compile('[a-z][a-z0-9_-]{0,39}')
@@ -270,6 +271,46 @@ def validate_silent_candidate(candidate, content, *, read_package_sha256s=()):
     return checked
 
 
+def silent_candidate_view(candidate):
+    """Project a checked candidate into the Workbench's common presentation fields."""
+    handoff = candidate['handoff']
+    script = candidate['stages'][0]['result']
+    segments = {row['segment_id']: row for row in script['segments']}
+    shots = {row['shot_id']: row for row in candidate['stages'][2]['result']['shots']}
+    scenes = []
+    for row, clock in zip(handoff['scene_mapping'], handoff['film']['scenes'], strict=True):
+        segment = segments[row['segment_id']]
+        relevant = [shots[shot_id] for shot_id in row['shot_ids']]
+        cues = []
+        checks = {}
+        for shot in relevant:
+            timing = handoff['shot_clock'][shot['shot_id']]
+            local = timing['scene_start_frame']
+            for beat in timing['visual_beats']:
+                start, end = local + beat['start_frame'], local + beat['end_frame']
+                cues.append(f"{shot['shot_id']} / {beat['id']} — scene frames [{start}, {end})")
+            for cue in timing['cues']:
+                cues.append(f"{shot['shot_id']} / {cue['beat_id']} / {cue['id']} — scene frame {local + cue['frame']}")
+            for check in shot['spatial_review'] or ():
+                descriptions = checks.setdefault(check['id'], [])
+                if check['description'] not in descriptions:
+                    descriptions.append(check['description'])
+        description = clock['visual_intent'] + '\n\n24 fps visual cues\n' + '\n'.join(cues)
+        _text(description, 16000, prose=True)
+        view = dict(segment_id=clock['scene_id'], title=clock['title'], narration='', visual_description=description,
+            duration_seconds=(row['end_frame'] - row['start_frame']) / handoff['fps'],
+            source_scene_ids=segment['source_scene_ids'], source_quotes=segment['source_quotes'],
+            key_points=segment['key_points'], expression='\n'.join(shot['expression'] for shot in relevant),
+            visual_steps=[step for shot in relevant for step in shot['visual_steps']], delivery_note='',
+            rendering_choices=row['rendering_choices'])
+        if checks:
+            view['spatial_review'] = validate_spatial_review([
+                dict(id=identity, description='\n'.join(notes)) for identity, notes in checks.items()])
+        scenes.append(view)
+    return dict(schema_version=VIEW_SCHEMA, scenes=scenes, method_decision=None,
+        **{key: script[key] for key in ('summary', 'understanding_goal', 'visual_style', 'continuity')})
+
+
 def plan_silent_resources(candidate, content, definitions, *, deadline_at, read_package_sha256s=()):
     """Bind resource definitions to the validated shot clock before scheduling."""
     checked = validate_silent_candidate(candidate, content, read_package_sha256s=read_package_sha256s)
@@ -302,15 +343,31 @@ def main():
     parser.add_argument('outputs', type=Path, help='The four silent candidate stage outputs as JSON')
     parser.add_argument('--resources', type=Path, help='Resource definitions to bind to the silent shot clock')
     parser.add_argument('--deadline-at', type=float, help='Resource plan deadline in Unix seconds')
+    parser.add_argument('--register-db', type=Path, help='Register to an existing local Workbench database')
+    parser.add_argument('--owner', help='Exact owner of the existing project')
+    parser.add_argument('--expected-revision', type=int, help='Current confirmed Workbench project revision')
     args = parser.parse_args()
-    if (args.resources is None) != (args.deadline_at is None):
+    registration = (args.register_db, args.owner, args.expected_revision)
+    if any(item is not None for item in registration) and not all(registration):
+        parser.error('--register-db, --owner and --expected-revision must be supplied together')
+    if args.register_db is not None and args.deadline_at is not None:
+        parser.error('--deadline-at only applies when validating outside a Workbench database')
+    if args.register_db is None and (args.resources is None) != (args.deadline_at is None):
         parser.error('--resources and --deadline-at must be supplied together')
     try:
         content = decode_video_json(args.input.read_bytes())
         outputs = decode_video_json(args.outputs.read_bytes())
         candidate = make_silent_candidate(content, outputs)
-        if args.resources is not None:
-            definitions = decode_video_json(args.resources.read_bytes())
+        definitions = decode_video_json(args.resources.read_bytes()) if args.resources is not None else None
+        if args.register_db is not None:
+            from .joint_plan_store import JointPlanStore
+            from .store import Store
+            if not args.register_db.is_file():
+                parser.error('the Workbench database must already exist')
+            joint = JointPlanStore(Store(args.register_db), staged_enabled=True)
+            candidate = joint.register_silent_candidate(args.owner, content, candidate,
+                expected_revision=args.expected_revision, definitions=definitions)
+        elif definitions is not None:
             resources = plan_silent_resources(candidate, content, definitions, deadline_at=args.deadline_at)
             candidate = dict(candidate=candidate, resource_plan=resources)
     except (ServiceError, ValueError, OSError) as error:

@@ -110,9 +110,14 @@ class ProductionRunStore:
         items = []
         for item, frozen in zip(raw_items, frozen_scenes):
             seconds = item.get('audio_seconds')
-            duration = (math.ceil(frozen['duration_seconds'] * 24) / 24 if silent else
-                math.ceil((seconds + frozen['leading_seconds'] + frozen['trailing_seconds']) * 24) / 24
-                if seconds is not None else None)
+            interval = frozen.get('silent_interval')
+            duration = None
+            if interval is not None:
+                duration = (interval['end_frame'] - interval['start_frame']) / 24
+            elif silent:
+                duration = math.ceil(frozen['duration_seconds'] * 24) / 24
+            elif seconds is not None:
+                duration = math.ceil((seconds + frozen['leading_seconds'] + frozen['trailing_seconds']) * 24) / 24
             items.append(dict({key: item.get(key) for key in PUBLIC_ITEM}, duration_seconds=duration,
                               candidate_current=bool(current and (item.get('motion_version_id')
                                                      or item.get('module_version_id')
@@ -590,16 +595,27 @@ class ProductionRunStore:
 
     def _freeze_staged_preview_review(self, db, run):
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, validate_creative_result
-        from .staged_preview_evidence import freeze_preview_beats
+        from .staged_preview_evidence import freeze_preview_beats, freeze_silent_preview_beats
 
-        adaptation = (run['frozen'].get('joint_plan') or {}).get('scene_adaptation')
-        if not adaptation or not run.get('rendering_route', {}).get('scenes'):
+        joint = run['frozen'].get('joint_plan') or {}
+        adaptation, silent = joint.get('scene_adaptation'), joint.get('silent_handoff')
+        if not (adaptation or silent) or not run.get('rendering_route', {}).get('scenes'):
             return
         row = db.execute('SELECT document FROM joint_plan_versions WHERE id=? AND owner=? AND project_id=?',
             (run['joint_plan_version_id'], run['owner'], run['project_id'])).fetchone()
-        if row is None:
+        version = json.loads(row['document']) if row is not None else {}
+        code = 'staged_preview_binding_invalid'
+        if silent is not None:
+            candidate = version.get('silent_candidate')
+            require(candidate is not None and digest(candidate) == silent['candidate_sha256'], code, 409)
+            original = candidate['handoff']
+            require(original['shot_clock'] == silent['shot_clock']
+                and original['scene_mapping'] == [{key: value for key, value in scene.items()
+                    if key not in {'project_scene_id', 'visual_binding_sha256'}} for scene in silent['scenes']],
+                code, 409)
+            storyboard = next(step['result'] for step in candidate['stages'] if step['step'] == 'storyboard')
+            self._apply_staged_preview_beats(run, freeze_silent_preview_beats(silent, storyboard))
             return
-        version = json.loads(row['document'])
         binding = version.get('staged')
         mapping = (version.get('staged_adaptation') or {}).get('mapping')
         if not binding or not mapping or 'creative_result_sha256' not in binding:
@@ -614,7 +630,6 @@ class ProductionRunStore:
         creative = staged.get('creative_result')
         if creative is None:
             return
-        code = 'staged_preview_binding_invalid'
         original_mapping = dict(adaptation, scenes=[{key: value for key, value in scene.items()
             if key != 'project_scene_id'} for scene in adaptation['scenes']])
         creative_input = make_creative_input(operation['document'], staged['binding'])
@@ -624,10 +639,13 @@ class ProductionRunStore:
         checked = validate_creative_result(creative, creative_input)
         storyboard = next(step['result'] for step in checked['stages'] if step['step'] == 'storyboard')
         if 'shots' in storyboard:
-            beats = freeze_preview_beats(adaptation, storyboard)
-            run['staged_review'] = dict(candidate_version_id=run['joint_plan_version_id'],
-                beats=beats, outstanding=[dict(scene_id=scene_id, beat_id=beat['beat_id'], shot_id=beat['shot_id'])
-                    for scene_id, scene_beats in beats.items() for beat in scene_beats])
+            self._apply_staged_preview_beats(run, freeze_preview_beats(adaptation, storyboard))
+
+    @staticmethod
+    def _apply_staged_preview_beats(run, beats):
+        run['staged_review'] = dict(candidate_version_id=run['joint_plan_version_id'], beats=beats,
+            outstanding=[dict(scene_id=scene_id, beat_id=beat['beat_id'], shot_id=beat['shot_id'])
+                for scene_id, scene_beats in beats.items() for beat in scene_beats])
 
     def _staged_alignment_record(self, db, run, project, item, *, include_document=True):
         columns = 'document,document_sha256' if include_document else 'document_sha256'
@@ -811,6 +829,10 @@ class ProductionRunStore:
                 require(type(seconds) in {int, float} and math.isfinite(seconds) and 0 < seconds <= 60,
                     'invalid_production_run_timing')
                 frames = math.ceil(seconds * 24)
+                if 'silent_interval' in scene:
+                    interval = scene['silent_interval']
+                    require(interval['start_frame'] == cursor_frames, 'joint_plan_silent_source_changed', 409)
+                    frames = interval['end_frame'] - interval['start_frame']
                 rows.append(dict(scene_id=item['scene_id'], title=scene['title'], narration='',
                     visual_intent=scene['visual_intent'], clock_source='silent',
                     audio_version_id=None, audio_sha256=None, audio_seconds=0,
@@ -1062,6 +1084,14 @@ class ProductionRunStore:
                 lifecycle=self.store._lifecycle(db,project_id)
                 current=not(lifecycle and lifecycle['deleted_at'] is not None)
                 return self.public(run,current=current and self._matches(run,project,db))
+            project = self.store._project(db, owner, project_id)
+            silent_handoff = (project.get('joint_plan') or {}).get('silent_handoff')
+        if silent_handoff is not None:
+            require(request.get('audio_mode', 'silent') == 'silent'
+                and not {'resource_plan', 'resource_authoring', 'reuse_audio_from_run_id',
+                         'reuse_staged_recordings_from_run_id'} & request.keys(),
+                'joint_plan_silent_source_changed', 409)
+            audio_mode = 'silent'
         if audio_mode=='silent':
             require(self.film_creation is not None or self.scene_space_adapter is not None
                 and getattr(self.scene_space_adapter,'enabled',True),
@@ -1205,6 +1235,8 @@ class ProductionRunStore:
                 return self.public(run, current=current and self._matches(run, project, db))
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
+            require((project.get('joint_plan') or {}).get('silent_handoff') == silent_handoff,
+                    'joint_plan_silent_source_changed', 409)
             require({scene['id']: (scene.get('joint_plan') or {}).get('rendering_choices') for scene in project['scenes']} == scene_choices,
                 'spatial_rendering_choices_changed', 409)
             require(project.get('joint_plan',{}).get('rendering_intent') == rendering_intent,
@@ -1248,8 +1280,8 @@ class ProductionRunStore:
                     require(all(type(scene['duration_seconds']) in {int, float}
                         and math.isfinite(scene['duration_seconds']) and 0 < scene['duration_seconds'] <= 60
                         for scene in frozen['scenes']), 'invalid_production_run_timing')
-                    planned_seconds = sum(math.ceil(scene['duration_seconds'] * 24)
-                        for scene in frozen['scenes']) / 24
+                    planned_seconds = (silent_handoff['frame_count'] / 24 if silent_handoff is not None else
+                        sum(math.ceil(scene['duration_seconds'] * 24) for scene in frozen['scenes']) / 24)
                 require(max(planned_seconds, pause_seconds) <= configuration['max_seconds'],
                     'production_run_film_plan_too_long', 422)
             run = dict(id=str(uuid4()), owner=owner, project_id=project_id, request_key=idem,
@@ -1262,7 +1294,7 @@ class ProductionRunStore:
                     audio_operation_id=None, audio_version_id=None, audio_sha256=None,
                     audio_seconds=None, motion_operation_id=None, motion_version_id=None)
                     for scene in frozen['scenes']])
-            if 'audio_mode' in request:
+            if 'audio_mode' in request or silent_handoff is not None:
                 run['audio_mode'] = audio_mode
             adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}
             if audio_mode != 'silent' and 'storyboard_shots' in adaptation:
@@ -1339,7 +1371,7 @@ class ProductionRunStore:
             requires_shot_review = any(scene.get('spatial_review') for scene in run['frozen']['scenes'])
             shot_review_ready = (self.shot_previews is not None and self.shot_previews.available
                                  and self._uses_film(run))
-            if shot_review_ready:
+            if shot_review_ready or silent_handoff is not None:
                 self._freeze_staged_preview_review(db, run)
             if requires_shot_review:
                 require(shot_review_ready, 'production_shot_spatial_review_unavailable', 503)
