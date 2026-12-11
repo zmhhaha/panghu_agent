@@ -418,6 +418,22 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
         }
         for (const issue of row.review.issues??[]) entry.append(renderFinding(row,issue,value,data,options));
       }
+      const beatSource = row.result?.source ?? row.source;
+      const beatReview = row.result?.revision_performed
+        ? row.result?.staged_draft_review : row.review?.staged_draft_review;
+      if (sameSource(beatReview?.source, beatSource)) {
+        const infeasible = (beatReview.evidence ?? []).filter(observation =>
+          observation.beat?.beat_status === 'technique_infeasible');
+        if (infeasible.length) {
+          entry.append(node('p', '实际画面显示选型无法表达以下镜头节拍，请从联合策划发起方案微调。', 'field-note'));
+          for (const observation of infeasible) {
+            const beat = observation.beat;
+            entry.append(node('p', `${beat.shot_id} · ${beat.reason}`, 'field-note'));
+          }
+        } else if (beatReview.outstanding?.length) {
+          entry.append(node('p', `还有 ${beatReview.outstanding.length} 个镜头节拍待补验。`, 'field-note'));
+        }
+      }
       if(row.result?.revision_performed===false)entry.append(node('p','本轮未发现足以据此修改的画面问题，保留原草稿。','field-note'));
       if (row.result?.revision_performed===true) {
         entry.append(node('p','新草稿已生成，尚未再次完整审阅或试听。','field-note'));

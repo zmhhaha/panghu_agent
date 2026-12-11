@@ -182,6 +182,38 @@ def test_timeline_review_supplements_pending_beats_from_current_draft_samples(se
     assert observed['beat']['evidence_frame_ids'] == ['timeline-000023']
     assert observed['receipt']['snapshot_sha256'] == 'e' * 64
     assert observed['receipt']['frames'][0]['absolute_seconds'] == 23
+    scope, = review.context['staged_draft_beats']['scopes']
+    checked = staged_draft_evidence.checked_draft_beats(evidence, scope, review.context['source'], 'e' * 64)
+    assert list(checked) == ['observed']
+    assert not staged_draft_evidence.checked_draft_beats(
+        evidence, scope, dict(review.context['source'], version_id='revised-render'), 'e' * 64)
+    assert not staged_draft_evidence.checked_draft_beats(
+        evidence, dict(scope, first_frame=24 * 24), review.context['source'], 'e' * 64)
+    source = review.context['source']
+    targets = [dict(module_id='module-target')]
+    module_ids = ['module-two']
+    run = dict(id=source['run_id'], owner='owner', project_id='project', draft_render_id='original',
+        film_sha256=review.context['film_sha256'], module_targets=targets, joint_plan_version_id='plan-version',
+        staged_review=dict(beats={'shot-2': [
+            dict(beat_id='observed', shot_id='second-a'),
+        ]}))
+    render = dict(status='completed', stop_proven=True, snapshot_sha256='e' * 64, result=dict(sha256=source['sha256']),
+        request=dict(production_run_id=run['id'], film_sha256=run['film_sha256'], module_targets=targets,
+            module_version_ids=module_ids))
+
+    class Refinements:
+        def delivery_observations(self, owner, project, requested):
+            assert (owner, project, requested) == ('owner', 'project', source)
+            return [(dict(review.context, module_version_ids=module_ids), evidence)]
+
+    with sqlite3.connect(':memory:') as db:
+        db.execute('CREATE TABLE film_render_operations(id, owner, project_id, document)')
+        db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?)',
+                   (source['version_id'], 'owner', 'project', json.dumps(render)))
+        assert staged_draft_evidence.delivery_beat_status(db, run, source, Refinements())['eligible']
+        render['request']['module_version_ids'] = ['other-version']
+        db.execute('UPDATE film_render_operations SET document=?', (json.dumps(render),))
+        assert not staged_draft_evidence.delivery_beat_status(db, run, source, Refinements())['eligible']
 
 
 def test_freeze_draft_beats_checks_the_stopped_author_package_and_rendered_module(monkeypatch):
@@ -212,6 +244,14 @@ def test_freeze_draft_beats_checks_the_stopped_author_package_and_rendered_modul
         assert scope['binding']['module_sha256'] == item['module_sha256']
         assert scope['binding']['selected_option_sha256'] == digest(choices['options'][0])
         assert scope['pending'] == ['beat'] and scope['end_frame'] == 48
+        revised = dict(context, source=dict(run_id='run', version_id='revised'),
+            snapshot_sha256='d' * 64, module_version_ids=['revised-module'],
+            modules=[dict(version_id='revised-module', module_engine='svg', module_sha256='e' * 64,
+                          package_sha256='f' * 64)])
+        revised_snapshot = dict(snapshot, sha256='d' * 64, module_sha256=dict(target='e' * 64))
+        replacement, = staged_draft_evidence.freeze_draft_beats(db, revised, revised_snapshot)['scopes']
+        assert replacement['binding']['module_version_id'] == 'revised-module'
+        assert replacement['pending'] == ['beat'] and replacement['preview_beats'] == []
         snapshot['module_sha256']['target'] = 'd' * 64
         with pytest.raises(ServiceError, match='staged_draft_binding_invalid'):
             staged_draft_evidence.freeze_draft_beats(db, context, snapshot)

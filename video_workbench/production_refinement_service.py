@@ -127,6 +127,29 @@ class ProductionRefinementService:
                 WHERE owner=? AND project_id=? AND json_extract(document, '$.status')
                 NOT IN ('completed', 'failed', 'cancelled') LIMIT 1''', (owner, project_id)).fetchone() is not None
 
+    def delivery_observations(self, owner, project_id, source):
+        """Read stopped, input-bound review receipts for one already authorized source."""
+        with self._db() as db:
+            rows = db.execute("""SELECT document FROM production_refinements
+                WHERE owner=? AND project_id=? AND
+                (json_extract(document, '$.source.version_id')=?
+                 OR json_extract(document, '$.result.source.version_id')=?)
+                ORDER BY rowid DESC""",
+                (owner, project_id, source['version_id'], source['version_id'])).fetchall()
+        observations = []
+        for row in rows:
+            operation = json.loads(row[0])
+            for stage, key in (('review', 'context'), ('staged_verification', 'staged_verification_context')):
+                context = operation.get(key) or {}
+                if (context.get('source') != source or 'staged_draft_beats' not in context
+                        or digest(context) != operation.get(key + '_sha256')):
+                    continue
+                child = next((task for task in operation['children'] if task['stage'] == stage
+                    and task['status'] == 'completed' and task['stop_proven'] is True), None)
+                if child is not None and (checked := child['receipt']['output'].get('staged_draft_review')):
+                    observations.append((context, checked))
+        return observations
+
     def review_frame(self, owner, operation_id, frame_id):
         value = self._read(operation_id, owner)
         self.driver.authorize(owner, value['project_id'])
@@ -234,7 +257,10 @@ class ProductionRefinementService:
         now = time.time()
         default_agent_tasks = count + 1
         if selected is None and 'review_timeline' in context:
-            default_agent_tasks = min(64, count + DEFAULT_REVIEW_TASK_ALLOWANCE)
+            review_tasks = DEFAULT_REVIEW_TASK_ALLOWANCE * (2 if context.get('staged_draft_beats') else 1)
+            default_agent_tasks = min(64, count + review_tasks)
+        if context.get('staged_draft_beats') and default_selected_budget:
+            budget['max_agent_tasks'] = min(64, budget['max_agent_tasks'] + DEFAULT_REVIEW_TASK_ALLOWANCE)
         value = dict(schema='video.production-refinement.v1', id=str(uuid4()), owner=owner, project_id=project_id,
             request=request, request_sha256=fingerprint, source=source, sequence_id=known['sequence']['id'],
             sequence_revision=known['sequence']['revision'], context=deepcopy(context), context_sha256=digest(context),
@@ -363,12 +389,14 @@ class ProductionRefinementService:
 
     def _advance_child(self, value, child):
         if child['status'] == 'reserved':
-            timeline = child['stage'] == 'review' and 'review_timeline' in value['context']
+            timeline_context = value['context'] if child['stage'] == 'review' else value.get('staged_verification_context')
+            timeline = (child['stage'] in {'review', 'staged_verification'} and timeline_context
+                        and 'review_timeline' in timeline_context)
             additional_tasks = 0
             try:
                 checksum, submit = self.driver.prepare(child['stage'], child['key'], value['context'], value)
                 if timeline:
-                    additional_tasks = self.driver.timeline_review_task_count(child['key'], value['context'], value) - 1
+                    additional_tasks = self.driver.timeline_review_task_count(child['key'], timeline_context, value) - 1
                     require(value['usage']['agent_tasks'] + additional_tasks <= value['budget']['max_agent_tasks'],
                             'production_refinement_budget_exhausted', 409)
             except ServiceError as error:
@@ -414,6 +442,8 @@ class ProductionRefinementService:
         self._save(value)
 
     def _stop_verification_sampling(self, value, child):
+        if child['stage'] == 'staged_verification':
+            return self.driver.stop_verification_sampling(child['key'], value['staged_verification_context'], value)
         if child['stage'] == 'review' and 'review_timeline' in value['context']:
             return self.driver.stop_verification_sampling(child['key'], value['context'], value)
         return child['stage'] != 'verification' or self.driver.stop_verification_sampling(
@@ -447,6 +477,9 @@ class ProductionRefinementService:
         if 'verification_context' in value:
             require(digest(value['verification_context']) == value['verification_context_sha256'],
                     'production_refinement_context_changed', 409)
+        if 'staged_verification_context' in value:
+            require(digest(value['staged_verification_context']) == value['staged_verification_context_sha256'],
+                    'production_refinement_context_changed', 409)
         if 'finalization' in value:
             self._finish(value, **value['finalization'])
             return
@@ -475,7 +508,7 @@ class ProductionRefinementService:
             self._advance_child(value, pending)
             return
         failed = next((row for row in value['children']
-                       if row['status'] != 'completed' and row['stage'] != 'verification'), None)
+                       if row['status'] != 'completed' and row['stage'] not in {'verification', 'staged_verification'}), None)
         if failed:
             self._finish(value, 'failed', failed.get('error') or 'production_refinement_child_failed')
             return
@@ -490,6 +523,9 @@ class ProductionRefinementService:
                 'production_refinement_review_invalid', 502)
             value['review'] = deepcopy(output)
             value['first_changed_index'] = self._first_changed(value)
+            if any(row['beat']['beat_status'] == 'technique_infeasible'
+                   for row in (output.get('staged_draft_review') or {}).get('evidence', [])):
+                value['first_changed_index'] = None
             self._save(value)
         first = value['first_changed_index']
         if first is None:
@@ -527,6 +563,21 @@ class ProductionRefinementService:
                     self._save(value)
                 self._advance_child(value, self._child(value, 'verification'))
                 return
+        if value['context'].get('staged_draft_beats'):
+            checked = next((row for row in value['children'] if row['stage'] == 'staged_verification'), None)
+            if checked is None:
+                if 'staged_verification_context' not in value:
+                    context = self.driver.staged_verification_context(value['context'], output)
+                    value.update(staged_verification_context=context, staged_verification_context_sha256=digest(context),
+                                 phase='verification')
+                    self._save(value)
+                self._advance_child(value, self._child(value, 'staged_verification'))
+                return
+            if checked['status'] == 'completed':
+                verification_review = checked['receipt']['output']['staged_draft_review']
+                if value['result'].get('staged_draft_review') != verification_review:
+                    value['result']['staged_draft_review'] = deepcopy(verification_review)
+                    self._save(value)
         self._finish(value, 'completed')
 
     def tick(self):

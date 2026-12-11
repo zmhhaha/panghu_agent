@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from agent_service.contracts import ServiceError, digest
 from .joint_plan_store import ACTIVE as PLANNING_ACTIVE
 from .production_run_store import ACTIVE as RUN_ACTIVE
+from .production_selection_http import annotate_delivery_status
 from .production_sequence_store import TERMINAL as SEQUENCE_TERMINAL
 
 
@@ -157,6 +158,8 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
         history = runs.list(owner, project_id)
         selection = (sequences.production_selection(owner, project_id) if sequences is not None
                      else dict(project_id=project_id, revision=0, adopted=None, versions=[]))
+        with store.transaction() as db:
+            annotate_delivery_status(db, owner, store._project(db, owner, project_id), selection, refinements)
         adopted_source = selection['adopted']
         adopted_version_id = adopted_source['version_id'] if adopted_source is not None else None
         current_run = next((row for row in history if row.get('current')), None)
@@ -236,6 +239,7 @@ def register_production_status_routes(app, *, store, joint, joint_workflow, runs
                               if 'review' in row.get('workflow_approved', [])}
         selection_candidates = [source['version_id'] for source in selection['versions']
                                 if source['version_id'] != adopted_version_id
+                                and (source.get('staged_delivery') or {}).get('eligible', True)
                                 and (not manual or source['sequence_id'] in reviewed_sequences)]
         if selection_candidates and not unattended:
             actions.append(_mutation('adopt_production_version', links['production_selection'],

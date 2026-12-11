@@ -7,6 +7,7 @@ import threading
 from agent_service.contracts import ServiceError
 from .joint_plan_store import ACTIVE as PLAN_ACTIVE
 from .production_sequence_store import TERMINAL as REVIEW_TERMINAL
+from .staged_draft_evidence import require_delivery_beats
 
 
 LOG = logging.getLogger(__name__)
@@ -188,6 +189,10 @@ class FormalWorkflow:
             raise ServiceError('production_run_inputs_changed', 409)
         registration = run.get('sequence_registration')
         if registration is None:
+            if run.get('staged_review'):
+                self._status(owner, project_id, state='waiting', phase='review',
+                             error='production_staged_beat_evidence_pending')
+                return
             self._status(owner, project_id, state='completed', phase='delivery', version_id=run['draft_render_id'])
             return
         if registration['status'] == 'blocked':
@@ -196,7 +201,6 @@ class FormalWorkflow:
             return
         source = registration['source']
         if self.refinement_workflow.enabled and run.get('renderer_mode') == 'hyperframes-film':
-            self._status(owner, project_id, phase='review')
             source = self._review(owner, project_id, registration)
             if source is None:
                 return
@@ -209,9 +213,11 @@ class FormalWorkflow:
         operation = next((row for row in service.list(owner, project_id)
                           if row['request_id'] == request_id), None)
         if operation is None:
+            self._status(owner, project_id, phase='review')
             service.start(owner, project_id, registration['source'], kind='automatic', request_id=request_id)
             return None
         if operation['status'] not in REVIEW_TERMINAL:
+            self._status(owner, project_id, phase='review')
             return None
         if operation['status'] != 'completed':
             self._fail(owner, project_id, operation.get('error') or 'formal_workflow_review_failed', phase='review')
@@ -219,19 +225,26 @@ class FormalWorkflow:
         return operation['result']['source']
 
     def _deliver(self, owner, project_id, run, source):
-        self._status(owner, project_id, phase='delivery')
         version_id = source['version_id']
-        with self.store.transaction() as db:
-            project = self.store._project(db, owner, project_id)
-            if not self._selected(project):
-                return
-            if not self.runs._matches(run, project, db):
-                raise ServiceError('production_run_inputs_changed', 409)
-            chosen = self.sequences.production_selection(owner, project_id)
-            adopted = (chosen['adopted'] or {}).get('version_id')
-            if adopted is not None and adopted != version_id:
-                raise ServiceError('formal_workflow_delivery_selection_changed', 409)
-            if adopted is None:
-                self.sequences.select_production_version(owner, project_id, version_id, chosen['revision'],
-                    f'formal-workflow-select:{project_id}')
+        try:
+            with self.store.transaction() as db:
+                project = self.store._project(db, owner, project_id)
+                if not self._selected(project):
+                    return
+                if not self.runs._matches(run, project, db):
+                    raise ServiceError('production_run_inputs_changed', 409)
+                chosen = self.sequences.production_selection(owner, project_id)
+                adopted = (chosen['adopted'] or {}).get('version_id')
+                if adopted is not None and adopted != version_id:
+                    raise ServiceError('formal_workflow_delivery_selection_changed', 409)
+                if adopted is None:
+                    require_delivery_beats(db, run, source, self.refinement_workflow.service)
+                    self.sequences.select_production_version(owner, project_id, version_id, chosen['revision'],
+                        f'formal-workflow-select:{project_id}')
+        except ServiceError as error:
+            if error.code not in {'production_staged_beat_evidence_pending', 'production_staged_rendering_selection_infeasible'}:
+                raise
+            self._status(owner, project_id, state='waiting', phase='review', error=error.code,
+                         version_id=version_id)
+            return
         self._status(owner, project_id, state='completed', phase='delivery', version_id=version_id)

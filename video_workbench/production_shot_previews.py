@@ -113,13 +113,15 @@ class ProductionShotPreviews:
         db.execute('UPDATE production_shot_previews SET document=? WHERE id=?',
                    (json.dumps(row, ensure_ascii=False), row['id']))
 
-    def reserve(self, run, index, version_id, *, baseline=None, module=None):
+    def reserve(self, run, index, version_id, *, baseline=None, module=None, retry=False):
         binding = preview_binding(run, index, module=module)
         identity_key = f'production-shot-preview:{run["id"]}:{index}:{version_id}'
         if binding:
             if binding['module_version_id'] != version_id:
                 raise ServiceError('staged_preview_binding_invalid', 409)
             identity_key += ':' + binding['sha256']
+        if retry:
+            identity_key += ':retry'
         identity = str(uuid5(NAMESPACE_URL, identity_key))
         with self.store.transaction() as db:
             existing = db.execute('SELECT document FROM production_shot_previews WHERE id=? AND owner=?',
@@ -140,6 +142,8 @@ class ProductionShotPreviews:
                 row['required_visual_checks'] = frozen_scene['spatial_review']
             if binding:
                 row.update(staged_review_binding=binding, staged_review_binding_sha256=binding['sha256'])
+            if retry:
+                row['environment_retry'] = True
             db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,NULL)',
                        (identity, row['owner'], row['run_id'], json.dumps(row, ensure_ascii=False)))
             return row
@@ -193,17 +197,20 @@ class ProductionShotPreviews:
         staged = run.get('staged_review')
         if staged is None:
             return
-        outstanding = []
+        outstanding, infeasible = [], []
         for index, item in enumerate(run['items']):
             assessment = item.get('shot_preview', {}).get('staged_review') or {}
             binding = preview_binding(run, index) if item.get('module_version_id') else None
             passed = set()
             if binding and assessment.get('binding_sha256') == binding['sha256'] and assessment.get('evidence_sha256'):
                 passed = {row['beat_id'] for row in assessment['beats'] if row['beat_status'] == 'passed'}
+                infeasible.extend(dict(scene_id=item['scene_id'], beat_id=row['beat_id'], shot_id=row['shot_id'])
+                                  for row in assessment['beats'] if row['beat_status'] == 'technique_infeasible')
             for beat in staged['beats'][item['scene_id']]:
                 if beat['beat_id'] not in passed:
                     outstanding.append(dict(scene_id=item['scene_id'], beat_id=beat['beat_id'], shot_id=beat['shot_id']))
         staged['outstanding'] = outstanding
+        staged['infeasible'] = infeasible
 
     @staticmethod
     def _update_staged_assessment(run, index, state, preview):
@@ -233,6 +240,11 @@ class ProductionShotPreviews:
         state['preview_media_ready'] = 'clip' in first
         observations = _issues(first.get('review_progress', {}))
         staged = state.get('staged_review') or {}
+        if staged.get('action') == 'retry_preview' and not first.get('environment_retry'):
+            retry = self.reserve(run, index, item['module_version_id'], retry=True)
+            state.update(preview_id=retry['id'], environment_failure_preview_id=first['id'], status='reviewing')
+            self._update_staged_assessment(run, index, state, retry)
+            return True
         staged_failures = [dict(beat, frame_ids=beat['evidence_frame_ids'])
                            for beat in staged.get('beats', ()) if beat['beat_status'] == 'needs_revision']
         if staged.get('action') in {'refine_plan', 'retry_preview'}:
@@ -288,6 +300,7 @@ class ProductionShotPreviews:
             package = validate_module_package(self.film.module_package(run['owner'], new_version))
             module = package['result']['module']
             second = self.reserve(run, index, new_version, baseline=baseline,
+                retry=bool(state.get('revised_environment_failure_preview_id')),
                 module=dict(module_version_id=new_version, module_sha256=module_identity(module),
                             module_package_sha256=digest(package), module_engine=module['engine']))
             revised_assessment, _ = assess_preview(second['staged_review_binding'], second)
@@ -297,6 +310,15 @@ class ProductionShotPreviews:
         if revised_assessment is not None:
             state['revised_staged_review'] = revised_assessment
         if second['status'] not in TERMINAL:
+            return True
+        if (revised_assessment and revised_assessment.get('action') == 'retry_preview'
+                and not second.get('environment_retry')):
+            second = self.reserve(run, index, new_version, baseline=baseline, retry=True,
+                module=dict(module_version_id=new_version, module_sha256=module_identity(module),
+                            module_package_sha256=digest(package), module_engine=module['engine']))
+            state.update(revised_preview_id=second['id'], revised_environment_failure_preview_id=
+                revised_assessment['preview_id'])
+            state['revised_staged_review'], _ = assess_preview(second['staged_review_binding'], second)
             return True
         state['revised_media_ready'] = 'clip' in second
         if required:

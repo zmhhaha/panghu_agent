@@ -20,6 +20,14 @@ function inDeliverySequence(source, sequence) {
   return Boolean(source && (sequence === undefined || source.sequence_id === sequence));
 }
 
+function stagedDeliveryMessage(source) {
+  const status = source?.staged_delivery;
+  if (!status || status.eligible !== false) return '';
+  if (status.status === 'stale') return '此版本对应先前采用的方案。';
+  if (status.infeasible?.length) return '当前选型无法表达部分节拍，请回到联合策划发起方案微调。';
+  return '还有 ' + (status.outstanding?.length ?? 0) + ' 个镜头节拍待补验，请查看审阅打磨。';
+}
+
 function readView(value, projectId) {
   if (value?.project_id !== projectId || !Number.isSafeInteger(value.revision) || value.revision < 0
       || !Array.isArray(value.versions) || !Array.isArray(value.history)) {
@@ -146,14 +154,15 @@ export function createProductionSelectionPanel({ document, getContext, request, 
 
     const restoring = Boolean(candidate && adopted && (view.versions.indexOf(candidate) > view.versions.indexOf(adopted)
       || view.history.some(event => sameSource(event.source, candidate))));
-    const canApply = entry.readEpoch === epoch && !playingCurrent && !entry.intent && !entry.busy;
+    const blocked = stagedDeliveryMessage(candidate);
+    const canApply = entry.readEpoch === epoch && !playingCurrent && !entry.intent && !entry.busy && !blocked;
     field('acknowledge').checked = canApply && entry.acknowledged;
     field('acknowledge').disabled = !canApply;
     field('acknowledge-label').textContent = candidate
       ? (restoring ? '确认恢复 ' : '确认采用 ') + candidate.version_id : '';
     field('apply').textContent = restoring ? '恢复所选版本' : '采用所选版本';
     field('apply').disabled = field('confirmation').hidden || !canApply || !entry.acknowledged;
-    field('error').textContent = entry.readError || entry.error
+    field('error').textContent = entry.readError || entry.error || blocked
       || (entry.busy ? '正在提交版本选择。' : entry.intent ? '提交结果待确认，正在读取采用记录。' : '');
     field('error').hidden = !field('error').textContent;
     field('retry').hidden = workflowView === 'history' || !inDeliverySequence(entry.intent?.source, deliverySequence) || entry.busy;
@@ -219,7 +228,8 @@ export function createProductionSelectionPanel({ document, getContext, request, 
       if (!inDeliverySequence(entry.intent?.source, deliverySequence)) return;
     } else {
       const source = candidateFor(entry, deliverySequence);
-      if (entry.intent || !entry.acknowledged || entry.side !== 'candidate' || !source || sameSource(source, entry.view.adopted)) return;
+      if (entry.intent || !entry.acknowledged || entry.side !== 'candidate' || !source
+          || sameSource(source, entry.view.adopted) || stagedDeliveryMessage(source)) return;
       entry.intent = { key: makeRequestKey(), source, body: {
         version_id: source.version_id, expected_selection_revision: entry.view.revision,
       } };

@@ -41,7 +41,9 @@ class TimelineReview:
     def __init__(self, driver, key, context, state):
         self.driver, self.key, self.context, self.state = driver, key, context, state
         self.reviewer = driver._reviewer(context)
-        self.root = driver._review_directory(state).parent / 'timeline-review'
+        directory = (driver._review_directory(state, staged_verification=True)
+                     if context.get('staged_verification') else driver._review_directory(state))
+        self.root = directory.parent / 'timeline-review'
 
     def inputs(self):
         manifest, rows = self.driver._timeline_samples(self.key, self.context, self.state)
@@ -196,7 +198,17 @@ class TimelineReview:
         if goals:
             observation['shot_objectives'] = dict(joint_plan_version_id=self.context['film']['joint_plan_version_id'],
                                                   shots=goals)
-        associated = self.driver._associate_findings(list(issues.values()), observation)
+        observed_issues = list(issues.values())
+        for check in staged_evidence:
+            beat = check['beat']
+            if beat['beat_status'] != 'needs_revision':
+                continue
+            seconds = [frames[identity]['time_seconds'] for identity in beat['evidence_frame_ids']]
+            observed_issues.append(dict(issue_id='beat-' + digest(check)[:24],
+                start_seconds=min(seconds), end_seconds=max(seconds), severity='major',
+                problem=beat['reason'], change_target='按当前选型补齐镜头 ' + beat['shot_id'] + ' 的可见变化。',
+                frame_ids=beat['evidence_frame_ids']))
+        associated = self.driver._associate_findings(observed_issues, observation)
         findings, checks = bind_findings(associated, self.context, observation, self.state['id'])
         output = dict(issues=findings, checks=checks, summary='\n'.join(summaries),
                     limitations=list(dict.fromkeys(limitations)), evidence_scope='visual_only',

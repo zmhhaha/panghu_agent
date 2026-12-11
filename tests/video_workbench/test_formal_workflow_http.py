@@ -70,6 +70,38 @@ def test_formal_selection_requires_review_of_its_own_run(tmp_path):
         assert delivered.json()['adopted']['version_id'] == source['version_id']
 
 
+def test_delivery_entry_rejects_an_approved_staged_draft_without_current_beat_frames(tmp_path):
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False)
+    store = app.state.store
+    owner = 'local-developer'
+    project = store.create_project(owner, {'title': '影片', 'script': '解释地下补给', 'workflow_mode': 'manual'})
+    project_id = project['id']
+    source = dict(run_id='run', version_id='draft', sha256='a' * 64)
+    sequence = app.state.production_sequence_store.create(owner, project_id, source, 'register')
+    beat = dict(beat_id='beat', shot_id='shot')
+    run = dict(id='run', owner=owner, project_id=project_id, joint_plan_version_id='plan',
+        status='completed', draft_render_id='draft', items=[], sequence_registration=dict(sequence_id=sequence['id']),
+        workflow_approved=['audio', 'shots', 'draft', 'review'],
+        staged_review=dict(candidate_version_id='plan', beats=dict(scene=[beat])))
+    with store.transaction() as db:
+        project['joint_plan'] = dict(version_id='plan')
+        store._save(db, project)
+        db.execute('INSERT INTO production_runs VALUES (?, ?, ?, ?, ?, ?)',
+                   ('run', owner, project_id, 'staged-run', 'b' * 64, json.dumps(run)))
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        headers = {'Origin': 'http://127.0.0.1',
+                   'X-CSRF-Token': client.get('/api/session').json()['csrf_token'],
+                   'Idempotency-Key': 'attempt-staged-delivery'}
+        endpoint = f'/api/projects/{project_id}/production-selection'
+        version = client.get(endpoint).json()['versions'][0]
+        assert version['staged_delivery']['eligible'] is False
+        assert version['staged_delivery']['outstanding'] == [dict(beat, scene_id='scene', status='insufficient_evidence')]
+        failed = client.post(endpoint, json=dict(version_id='draft', expected_selection_revision=0), headers=headers)
+        assert failed.status_code == 409
+        assert failed.json()['detail']['code'] == 'production_staged_beat_evidence_pending'
+        assert client.get(endpoint).json()['adopted'] is None
+
+
 def test_brief_can_be_edited_before_confirmation_and_old_revision_cannot_be_confirmed(tmp_path):
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
                      motion_enabled=True)
