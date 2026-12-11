@@ -321,12 +321,47 @@ def validate_creative_result(result, creative_input):
     return checked
 
 
+def changed_narration_segments(previous, current):
+    return [old['segment_id'] for old, new in zip(previous['segments'], current['segments'], strict=True)
+            if old != new]
+
+
+def validate_narration_storyboard_scope(previous, revised, affected_segments):
+    code = 'joint_plan_refinement_outside_target'
+    before, after = previous['shots'], revised['shots']
+    _require([(shot['segment_id'], shot['shot_id']) for shot in before]
+             == [(shot['segment_id'], shot['shot_id']) for shot in after], code)
+    affected_segments = set(affected_segments)
+    def outside(rows):
+        return [row for row in rows if row['segment_id'] not in affected_segments]
+
+    _require(outside(before) == outside(after)
+             and outside(previous.get('wikiskill_uses', [])) == outside(revised.get('wikiskill_uses', [])), code)
+    for index, (old, new) in enumerate(zip(before, after, strict=True)):
+        if old['segment_id'] not in affected_segments or 'entry_state' not in old:
+            continue
+        if index == 0 or before[index - 1]['segment_id'] not in affected_segments:
+            _require(old['entry_state'] == new['entry_state'] and old['change_reason'] == new['change_reason'], code)
+        if index + 1 == len(before) or before[index + 1]['segment_id'] not in affected_segments:
+            _require(old['exit_state'] == new['exit_state'], code)
+
+
 def _validate_step_feedback(step, feedback, prior, creative_input):
     fields = {'notes', 'previous_result'}
     code = 'joint_plan_creative_step_feedback_invalid'
-    _require(type(feedback) is dict and fields <= set(feedback) <= fields | {'segment_id', 'shot_id'}, code)
+    _require(type(feedback) is dict and fields <= set(feedback)
+             <= fields | {'segment_id', 'shot_id', 'previous_narration'}, code)
+    previous_prior = prior
+    if 'previous_narration' in feedback:
+        binding = creative_input['binding']
+        _require(step == 'storyboard' and not {'segment_id', 'shot_id'} & set(feedback)
+                 and binding.get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS
+                 and binding.get('staged_revision', {}).get('restart_step') == 'narration', code)
+        previous_narration = validate_creative_stage('narration', feedback['previous_narration'],
+            creative_input['planning_input'], {'script': prior['script']}, binding=binding)
+        previous_prior = dict(prior, narration=previous_narration)
     validate_creative_stage(step, feedback['previous_result'], creative_input['planning_input'],
-        prior, binding=creative_input['binding'])
+        previous_prior, binding=creative_input['binding'])
     _strings(feedback['notes'], 1, 12, 600)
     for field in ('segment_id', 'shot_id'):
         if field in feedback:
@@ -369,6 +404,10 @@ def make_creative_step_result(step_input, output):
     source, step = document['creative_input'], document['step']
     prior = {row['step']: row['result'] for row in document['prior']}
     result = validate_creative_stage(step, output, source['planning_input'], prior, binding=source['binding'])
+    feedback = document.get('feedback', {})
+    if 'previous_narration' in feedback:
+        affected = changed_narration_segments(feedback['previous_narration'], prior['narration'])
+        validate_narration_storyboard_scope(feedback['previous_result'], result, affected)
     row = dict(step=step, input_sha256=creative_stage_input_sha256(source, step, prior),
                output_sha256=digest(result), result=result)
     record = dict(schema_version=CREATIVE_STEP_RESULT_SCHEMA, input_sha256=digest(document),
@@ -440,10 +479,13 @@ def validate_technical_input(document):
         source = document['technical_revision_source']
         revision = creative_input['binding'].get('staged_revision', {})
         code = 'joint_plan_technical_revision_source_invalid'
-        _fields(source, {'schema_version', 'shot_selections', 'scene_groups'})
+        _require(type(revision) is dict, code)
+        fields = {'schema_version', 'shot_selections', 'scene_groups'}
+        narration_revision = revision.get('restart_step') == 'narration'
+        _fields(source, fields | {'affected_segment_ids'} if narration_revision else fields)
         _require(source['schema_version'] == TECHNICAL_REVISION_SOURCE_SCHEMA
                  and creative_input['binding'].get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS
-                 and type(revision) is dict and revision.get('restart_step') == 'technical'
+                 and revision.get('restart_step') in ('narration', 'technical')
                  and len(canonical_bytes(source)) <= MAX_TECHNICAL_REVISION_SOURCE_BYTES, code)
         script, narration, storyboard = (row['result'] for row in result['stages'])
         _require(type(source['scene_groups']) is list, code)
@@ -456,9 +498,23 @@ def validate_technical_input(document):
                              '[0-9a-f]{64}', option['case_package_sha256'])), code)
                 if option.get('case_package_sha256') is not None:
                     cases.add(option['case_package_sha256'])
-        adapt_production_scenes(script, narration, storyboard, source['shot_selections'],
-            source['scene_groups'], allowed_engines=creative_input['planning_input']['allowed_engines'],
-            read_package_sha256s=cases)
+        if narration_revision:
+            affected = source['affected_segment_ids']
+            segments = [row['segment_id'] for row in narration['segments']]
+            _require(type(affected) is list and affected == [identifier for identifier in segments
+                     if identifier in affected], code)
+            preserved = [shot['shot_id'] for shot in storyboard['shots'] if shot['segment_id'] not in affected]
+            _require(type(source['shot_selections']) is list
+                     and all(type(row) is dict for row in source['shot_selections'])
+                     and [row.get('shot_id') for row in source['shot_selections']] == preserved
+                     and all(type(group.get('shot_ids')) is list and group['shot_ids']
+                             for group in source['scene_groups'])
+                     and [shot_id for group in source['scene_groups'] for shot_id in group['shot_ids']]
+                     == preserved, code)
+        else:
+            adapt_production_scenes(script, narration, storyboard, source['shot_selections'],
+                source['scene_groups'], allowed_engines=creative_input['planning_input']['allowed_engines'],
+                read_package_sha256s=cases)
     _require(len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, 'joint_plan_input_too_large')
     return deepcopy(document)
 
@@ -519,6 +575,14 @@ def _validate_multishot_result(result, document, *, read_package_sha256s=None, t
     scenes, adaptation = adapt_production_scenes(script, narration, storyboard, result['shot_selections'],
         result['scene_groups'], allowed_engines=planning['allowed_engines'],
         read_package_sha256s=set(read_package_sha256s or ()))
+    source = document.get('technical_revision_source', {})
+    if 'affected_segment_ids' in source:
+        stable_ids = {row['shot_id'] for row in source['shot_selections']}
+        _require(source['shot_selections'] == [row for row in result['shot_selections']
+                     if row['shot_id'] in stable_ids]
+                 and source['scene_groups'] == [row for row in result['scene_groups']
+                     if stable_ids.intersection(row['shot_ids'])],
+                 'joint_plan_refinement_outside_target')
     decisions = _staged_skill_decisions(result['skill_decisions'], storyboard, adaptation)
     projection = dict(schema_version='video-joint-plan-result.v2', input_sha256=digest(planning),
         **{key: script[key] for key in SCRIPT_FIELDS}, scenes=scenes, method_decision=None, warnings=result['warnings'])

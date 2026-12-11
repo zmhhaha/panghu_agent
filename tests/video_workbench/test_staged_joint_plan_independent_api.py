@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import digest
 from agent_service.profiles.video_joint_plan_staged_contract import creative_stage_input_sha256, validate_technical_result
+from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from agent_service.skill_tool_evidence import SkillToolObserver
 from test_animation_wikiskill_production import adapter, release
 from test_joint_plan_api import Gateway, start
@@ -56,6 +57,59 @@ class OutOfScopeTechnicalGateway(StagedGateway):
         raw = super().collect(job_id, input_sha256, document)
         if 'technical_revision_source' in document:
             raw['shot_selections'][1]['implementation'] = 'Redraw a shot outside the selected scope.'
+        return raw
+
+
+class NarrationRevisionGateway(StagedGateway):
+    def __init__(self, *, drift=False):
+        super().__init__('creative')
+        self.drift = drift
+
+    def collect(self, job_id, input_sha256, step_input):
+        creative = step_input['creative_input']
+        step = step_input['step']
+        prior = {row['step']: row['result'] for row in step_input['prior']}
+        baseline = {row['step']: row['result'] for row in creative_result(creative)['stages']}
+        script, narration, storyboard = (baseline[key] for key in ('script', 'narration', 'storyboard'))
+        script['segments'].append(dict(script['segments'][0], segment_id='end', title='Wrap up'))
+        before = narration['segments'][0]
+        narration['segments'].append(dict(before, segment_id='end'))
+        shot = storyboard['shots'][0]
+        storyboard['shots'].append(dict(shot, segment_id='end', shot_id='shot-2', cue=dict(shot['cue'], id='cue-2')))
+        storyboard['visual_setting_sha256'] = visual_setting_sha256(creative['planning_input'], script)
+        if step_input.get('feedback') and step == 'narration':
+            assert step_input['feedback']['segment_id'] == 'end'
+            narration['segments'][1]['narration'] += ' The task is done.'
+        if step_input.get('feedback') and step == 'storyboard':
+            feedback = step_input['feedback']
+            assert feedback['previous_narration'] == narration and feedback['previous_result'] == storyboard
+            revised_text = prior['narration']['segments'][1]['narration']
+            final_shot = storyboard['shots'][1]
+            final_shot['narration_end'] = len(revised_text)
+            final_shot['cue'].update(start=len(before['narration']) + 1, end=len(revised_text),
+                                    excerpt='The task is done.')
+            if self.drift:
+                storyboard['shots'][0]['visual_steps'] = ['Draw an unrelated second task card.']
+        output = baseline[step]
+        return dict(schema_version='video-joint-plan-creative-step-result.v1', input_sha256=input_sha256, step=step,
+            stage=dict(step=step, input_sha256=creative_stage_input_sha256(creative, step, prior),
+                       output_sha256=digest(output), result=output))
+
+
+class NarrationRevisionTechnicalGateway(StagedGateway):
+    def __init__(self, *, drift=False):
+        super().__init__('technical')
+        self.drift = drift
+
+    def collect(self, job_id, input_sha256, document):
+        raw = super().collect(job_id, input_sha256, document)
+        if 'technical_revision_source' in document:
+            source = document['technical_revision_source']
+            assert source['affected_segment_ids'] == ['end']
+            assert source['shot_selections'] == raw['shot_selections'][:1]
+            assert source['scene_groups'] == raw['scene_groups'][:1]
+            if self.drift:
+                raw['shot_selections'][0]['implementation'] = 'Redraw the untouched queue.'
         return raw
 
 
@@ -130,6 +184,63 @@ def test_independent_steps_wait_revise_and_resume_using_bound_outputs(tmp_path):
         result = client.get(f'/api/v1/projects/{project["id"]}/joint-plan').json()
         version, = result['versions']
         assert version['result']['scenes'][0]['title'] == 'Waiting in the queue'
+
+
+@pytest.mark.parametrize('drift', [None, 'storyboard', 'technical'])
+def test_narration_revision_keeps_unaffected_storyboard_and_technical_rows(tmp_path, drift):
+    independent = NarrationRevisionGateway(drift=drift == 'storyboard')
+    technical = NarrationRevisionTechnicalGateway(drift=drift == 'technical')
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=StagedGateway('creative'), staged_technical_gateway=technical,
+        staged_independent_enabled=True, staged_independent_gateway=independent, trusted_hosts={'testserver'})
+    workflow = app.state.joint_plan_workflow
+    store = workflow.store
+    owner = 'local-developer'
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='Task queue', script='A worker accepts a task.')).json()
+        original = start(client, project)
+        assert original.status_code == 202, original.text
+        source_id = original.json()['id']
+
+        def confirm(operation_id, step):
+            state = store.public_operation(owner, operation_id)['staged']
+            assert state['awaiting_step'] == step
+            reply = client.post(f'/api/v1/joint-plan-operations/{operation_id}/creative-step/{step}',
+                json=dict(action='confirm', expected_output_sha256=state['creative_steps'][-1]['output_sha256']))
+            assert reply.status_code == 200, reply.text
+
+        workflow.tick()
+        for step in ('script', 'narration', 'storyboard'):
+            confirm(source_id, step)
+            workflow.tick()
+        source = store.operation(source_id)
+        assert source['status'] == 'completed'
+        project = client.get(f'/api/projects/{project["id"]}').json()
+        response = start(client, project, key='narration-revision',
+            refinement=dict(version_id=source['version_id'], notes=['Explain the end more clearly.']),
+            staged_revision=dict(restart_step='narration', segment_id='end'))
+        assert response.status_code == 202, response.text
+        child_id = response.json()['id']
+        workflow.tick()
+        confirm(child_id, 'narration')
+        workflow.tick()
+        if drift != 'storyboard':
+            confirm(child_id, 'storyboard')
+            workflow.tick()
+        child = store.operation(child_id)
+        if drift:
+            assert child['status'] == 'failed' and child['error'] == 'joint_plan_refinement_outside_target'
+            assert child['version_id'] is None
+        else:
+            assert child['status'] == 'completed'
+            original = store.version(owner, source['version_id'])
+            revised = store.version(owner, child['version_id'])
+            assert revised['result']['scenes'][0] == original['result']['scenes'][0]
+            assert revised['result']['scenes'][1]['narration'].endswith('The task is done.')
+            assert revised['result']['scenes'][1]['segment_id'] == original['result']['scenes'][1]['segment_id']
+        assert store.operation(source_id) == source
 
 
 @pytest.mark.parametrize('restart_step', ['storyboard', 'technical', 'route_drift', 'adopted', 'outside_target'])

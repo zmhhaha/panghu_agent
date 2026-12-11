@@ -1046,18 +1046,25 @@ class JointPlanStore:
                 record['stage'].pop('result')
 
     @staticmethod
-    def _technical_revision_source(version):
+    def _technical_revision_source(version, *, affected_segments=None):
         from agent_service.profiles.video_joint_plan_staged_contract import TECHNICAL_REVISION_SOURCE_SCHEMA
 
         mapping = version['staged_adaptation']['mapping']
         groups = []
         fields = ('shot_ids', 'narration_start', 'narration_end', 'recording_mode')
         for group, scene in zip(mapping['scenes'], version['result']['scenes'], strict=True):
+            if affected_segments is not None and group['segment_id'] in affected_segments:
+                continue
             groups.append(dict({key: group[key] for key in fields}, rendering_choices=scene['rendering_choices'],
                 options=[{key: value for key, value in option.items() if key != 'preview_status'}
                          for option in group['options']]))
-        return dict(schema_version=TECHNICAL_REVISION_SOURCE_SCHEMA,
-                    shot_selections=mapping['shot_selections'], scene_groups=groups)
+        source = dict(schema_version=TECHNICAL_REVISION_SOURCE_SCHEMA,
+                      shot_selections=mapping['shot_selections'], scene_groups=groups)
+        if affected_segments is not None:
+            preserved = {shot_id for group in groups for shot_id in group['shot_ids']}
+            source.update(affected_segment_ids=affected_segments,
+                shot_selections=[row for row in mapping['shot_selections'] if row['shot_id'] in preserved])
+        return source
 
     @staticmethod
     def staged_input(op):
@@ -1103,8 +1110,10 @@ class JointPlanStore:
         op['output_reserve_bytes'] -= STAGED_CREATIVE_RESERVE_BYTES
         JointPlanStore._reset_staged_job(op)
 
-    def _advance_independent_step(self, op, creative_input):
-        from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES, make_creative_result
+    def _advance_independent_step(self, db, op, creative_input):
+        from agent_service.profiles.video_joint_plan_staged_contract import (
+            CREATIVE_STAGES, changed_narration_segments, make_creative_result,
+        )
 
         independent = op['staged']['independent']
         step = independent['current_step']
@@ -1121,19 +1130,31 @@ class JointPlanStore:
                 record['stage'].pop('result')
         else:
             _require(independent['jobs'] < INDEPENDENT_CREATIVE_JOB_LIMIT, 'joint_plan_creative_job_budget_exhausted', 409)
+            if step == 'narration' and op.get('staged_revision', {}).get('restart_step') == 'narration':
+                version, parent = self._staged_revision_parent(db, op)
+                previous = {row['step']: row['result'] for row in parent['staged']['creative_result']['stages']}
+                narration = independent['steps']['narration']['stage']['result']
+                affected = changed_narration_segments(previous['narration'], narration)
+                independent['feedback'] = dict(notes=op['refinement']['notes'],
+                    previous_result=previous['storyboard'], previous_narration=previous['narration'])
+                op['staged']['technical_revision_source'] = self._technical_revision_source(version,
+                    affected_segments=affected)
             independent.update(current_step=CREATIVE_STAGES[index + 1], dispatch_id=str(uuid4()),
                                jobs=independent['jobs'] + 1)
             self._reset_staged_job(op)
 
-    def _complete_independent_step(self, op, result):
-        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_step_result
+    def _complete_independent_step(self, db, op, result):
+        from agent_service.profiles.video_joint_plan_staged_contract import (
+            validate_creative_step_result, validate_narration_storyboard_scope,
+        )
 
         independent = op['staged']['independent']
         step_input, _ = self.staged_input(op)
         checked = validate_creative_step_result(result, step_input)
         step = independent['current_step']
+        output = checked['stage']['result']
         if 'feedback' in independent:
-            output, feedback = checked['stage']['result'], independent['feedback']
+            feedback = independent['feedback']
             if step == 'script' and 'staged_revision' in op:
                 original = feedback['previous_result']
                 _require([row['segment_id'] for row in original['segments']]
@@ -1141,12 +1162,17 @@ class JointPlanStore:
                          and original['visual_style'] == output['visual_style'],
                          'joint_plan_staged_revision_brief_change_required', 409)
             self._validate_targeted_step_revision(step, output, feedback)
+        revision_source = op['staged'].get('technical_revision_source', {})
+        if step == 'storyboard' and 'affected_segment_ids' in revision_source:
+            _, parent = self._staged_revision_parent(db, op)
+            previous = parent['staged']['creative_result']['stages'][2]['result']
+            validate_narration_storyboard_scope(previous, output, revision_source['affected_segment_ids'])
         independent['steps'][step] = dict(status='validated', job_id=op['job_id'], stage=checked['stage'])
         if independent['manual']:
             independent['awaiting_step'] = step
             op['status'] = 'running'
         else:
-            self._advance_independent_step(op, step_input['creative_input'])
+            self._advance_independent_step(db, op, step_input['creative_input'])
 
     @staticmethod
     def _validate_targeted_step_revision(step, result, feedback):
@@ -1194,7 +1220,7 @@ class JointPlanStore:
                 _require(set(request) == {'action', 'expected_output_sha256'},
                          'joint_plan_creative_step_feedback_invalid')
                 document, _ = self.staged_input(op)
-                self._advance_independent_step(op, document['creative_input'])
+                self._advance_independent_step(db, op, document['creative_input'])
             else:
                 _require(request['action'] == 'revise' and request.get('notes'),
                          'joint_plan_creative_step_feedback_invalid')
@@ -1238,7 +1264,7 @@ class JointPlanStore:
                 if independent is not None:
                     if independent.get('awaiting_step'):
                         return self._public(op)
-                    self._complete_independent_step(op, result)
+                    self._complete_independent_step(db, op, result)
                 else:
                     document, _ = self.staged_input(op)
                     validate_creative_result(result, document)
