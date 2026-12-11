@@ -25,6 +25,7 @@ TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-technical-result.v1'
 TECHNICAL_REVISION_SOURCE_SCHEMA = 'video-joint-plan-technical-revision-source.v1'
 MAX_TECHNICAL_REVISION_SOURCE_BYTES = 256 * 1024
 CREATIVE_STAGES = ('script', 'narration', 'storyboard')
+INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS = 12_288
 CREATIVE_EVIDENCE_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-2'
 MULTI_SHOT_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-3'
 VISUAL_CONTINUITY_INSTRUCTION_REVISION = 'joint-plan-staged-instructions-4'

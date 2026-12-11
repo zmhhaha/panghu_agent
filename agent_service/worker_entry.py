@@ -423,6 +423,7 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
                     stop_controller, *, acceptance=False, now=time.time):
     policy = host_policy(config)
     staged_creative = policy.name == 'video.joint-plan-creative.v1'
+    granted_steps = frozenset(secrets.model_proxy_step_tokens or ())
     grant_ok = (secrets.model_proxy_token is not None
                 and staged_creative == (secrets.model_proxy_step_tokens is not None)
                 and secrets.model_proxy_attempt_id == scope.attempt_id
@@ -503,11 +504,18 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
                 raise WorkerConfigError() from None
         profile = DomainExecutionProfile(policy, bundle_revision, extensions=extensions)
         profile.agent_uid, profile.preview_uid, profile.control_root = scope.agent_uid, scope.preview_uid, CONTROL_ROOT
+    native_max_tokens = 32768 if policy.name in {
+        'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3',
+        'video.animation-wikiskill-compile.v4', 'video.picture-learning-author.v1',
+        'video.reference-learning-author.v1',
+    } else 8192
+    if staged_creative and granted_steps == {'storyboard'}:
+        from .profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+        native_max_tokens = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,),
         provider=config.model.provider, model=config.model.model,
         model_base_url=config.model.proxy_base_url, model_api=config.model.api,
-        model_max_tokens=32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
-            'video.picture-learning-author.v1', 'video.reference-learning-author.v1'} else 8192,
+        model_max_tokens=native_max_tokens,
         model_env={} if staged_creative else
             {'AGENT_MODEL_API_KEY': secrets.model_proxy_token.get_secret_value()},
         model_step_tokens={step: token.get_secret_value()
@@ -533,7 +541,7 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
             raise ServiceError('model_proxy_grant_invalid', 503)
         if staged_creative:
             from .profiles.video_joint_plan_staged_contract import creative_task_steps
-            if set(secrets.model_proxy_step_tokens) != set(creative_task_steps(request.payload)):
+            if granted_steps != set(creative_task_steps(request.payload)):
                 raise ServiceError('model_proxy_grant_invalid', 503)
         return {**profile.make_wire(request), '_runtime_uid': scope.agent_uid}
     driver = PiDriver(runtime, stop_controller, wire_builder=wire, enabled=True)

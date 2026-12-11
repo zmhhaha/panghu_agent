@@ -2,11 +2,13 @@
 import hashlib
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 from uuid import UUID
 
 import pytest
 
 from agent_service.contracts import ExecutionEnvelope, ServiceError
+from agent_service.engines import EngineRequest
 from agent_service.kubernetes_provider import KubernetesPool, KubernetesWorkerAdapter
 from agent_service.registry import DeploymentRegistry, binding_fingerprint
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
@@ -175,6 +177,48 @@ def test_bound_driver_uses_measured_builtin_bundle_and_dedicated_proxy(monkeypat
     assert (settings.provider, settings.model) == ('custom', 'fixed-model')
     assert set(settings.model_env) == {'AGENT_MODEL_API_KEY'}
     assert profile.allowed_tools == ('read', 'write') and profile.load_skills is False
+
+
+@pytest.mark.parametrize('steps,expected', [
+    (('script', 'narration', 'storyboard'), 8_192),
+    (('script',), 8_192),
+    (('narration',), 8_192),
+    (('storyboard',), 12_288),
+])
+def test_only_dedicated_storyboard_capsule_uses_the_higher_native_bound(monkeypatch, tmp_path, steps, expected):
+    from types import SimpleNamespace
+    from agent_service.deploy.mixed_rendering_catalog import (
+        SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog,
+    )
+    from agent_service.profiles.video_joint_plan_staged import CREATIVE_PROFILE
+    from test_animation_review_catalog import IMAGE as worker_image, public_config
+
+    manifests, _ = measure_mixed_rendering_bundle(CREATIVE_PROFILE)
+    _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=CREATIVE_PROFILE,
+        worker_image=worker_image, resource_manifests=manifests, source_pool_id='existing-pool')
+    host = hosts[CREATIVE_PROFILE]
+    approve(host['execution_catalog'])
+    host['execution_catalog']['execution_bindings'][0]['acceptance']['suite'] = SUITES[CREATIVE_PROFILE]
+    host['profile']['enabled'] = True
+    c = HostConfig.model_validate(host)
+    grants = {step: 'offline-scoped-step-credential-' + step for step in steps}
+    credentials = HostSecrets.model_validate(dict(secrets().model_dump(), model_proxy_step_tokens=grants))
+    capsule = scope(c)
+    related = fake_runtime(monkeypatch)
+    monkeypatch.setattr('agent_service.resources.measured_package',
+                        lambda *args: (tmp_path, tmp_path / 'manifest.json', 'a' * 64, (), ()))
+    driver = build_pi_driver(c, credentials, capsule, SimpleNamespace(consumed=False),
+                             acceptance=True, now=lambda: 100)
+    settings, _ = related[0]
+    assert settings.model_max_tokens == expected
+    task = dict(input_sha256='c' * 64)
+    if len(steps) == 1:
+        task['step'] = steps[0]
+    deadline = datetime.fromtimestamp(165, timezone.utc)
+    assert driver.wire_builder(EngineRequest(ATTEMPT, CREATIVE_PROFILE, task, 60, deadline))['task'] == task
+    different_step = next(step for step in ('script', 'narration', 'storyboard') if step != task.get('step'))
+    with pytest.raises(ServiceError, match='model_proxy_grant_invalid'):
+        driver.wire_builder(EngineRequest(ATTEMPT, CREATIVE_PROFILE, dict(task, step=different_step), 60, deadline))
 
 
 @pytest.mark.parametrize('change', ['resource_hash', 'resource_name', 'extra_resource',
