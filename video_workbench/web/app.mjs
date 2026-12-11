@@ -74,6 +74,7 @@ const jointPlanPanel = createJointPlanPanel({
   getContext: () => ({ project: state.project, epoch: state.epoch,
     readOnly: $('workspace').dataset.workflowStage === 'history',
     configured: sessionSettings.joint_plan_configured === true,
+    stagedPlanning: sessionSettings.staged_joint_plan_enabled === true,
     unsaved: projectHasUnsavedEdits(state.projectId),
     projectBusy: activeOperations(state.project).length > 0 || pending.size > 0
       || explanationPanel.hasUnresolvedOperation(state.projectId)

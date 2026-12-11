@@ -8,7 +8,9 @@ const MAX_REFINEMENT_NOTES = 12;
 const MAX_REFINEMENT_NOTE_LENGTH = 600;
 const CREATIVE_STEP_LABELS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
 const REFINEMENT_STEP_LABELS = { ...CREATIVE_STEP_LABELS, technical: '技术策划' };
-const CREATIVE_STEP_STATUS = { running: '正在生成', validated: '待确认', confirmed: '已确认', failed: '生成失败' };
+const PLANNING_STEP_STATUS = { pending: '待开始', running: '正在生成', validated: '待确认',
+  confirmed: '已确认', completed: '已完成', failed: '生成失败', stopped: '已停止',
+  grouped: '随创作作业执行', unproduced: '结果未保存' };
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
 const FEATURES = { form: '立体形态', scale: '尺度关系', coverage: '画面覆盖', perspective_camera: '透视镜头',
   viewpoint_change: '视角变化', lighting: '光照', texture: '纹理', atmosphere: '氛围' };
@@ -486,10 +488,31 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     panel.append(confirm, revise);
   }
 
-  function renderCreativeSteps(context, operation, enabled) {
+  function renderPlanningSteps(context, operation, enabled) {
     const target = $('joint-plan-creative-steps');
     const staged = operation?.staged;
-    const rows = staged?.mode === 'independent' ? staged.creative_steps ?? [] : [];
+    const rows = [];
+    if (staged) {
+      const active = isActiveOperation(operation);
+      const independent = staged.mode === 'independent';
+      const steps = new Map((staged.creative_steps ?? []).map(row => [row.step, row]));
+      const partial = staged.creative_partial;
+      for (const step of Object.keys(CREATIVE_STEP_LABELS)) {
+        const completed = staged.creative_result_sha256 || partial?.completed_steps?.includes(step);
+        const status = independent ? 'pending' : completed ? 'completed'
+          : partial?.blocked_step === step ? 'stopped' : active ? 'grouped' : 'unproduced';
+        rows.push(steps.get(step) ?? { step, status });
+      }
+      let technicalStatus = 'pending';
+      if (operation.version_id || staged.technical_result_sha256) {
+        technicalStatus = 'completed';
+      } else if (staged.phase === 'technical') {
+        technicalStatus = active ? 'running' : operation.status === 'failed' ? 'failed' : 'stopped';
+      }
+      rows.push({ step: 'technical', status: technicalStatus, job_id: staged.technical_job_id });
+    } else if (!operation && context.configured && context.stagedPlanning && !context.readOnly) {
+      rows.push(...Object.keys(REFINEMENT_STEP_LABELS).map(step => ({ step, status: 'pending' })));
+    }
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, context.readOnly, enabled,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
@@ -499,12 +522,16 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const script = rows.find(row => row.step === 'script')?.result;
     const titles = new Map((script?.segments ?? []).map(row => [row.segment_id, row.title]));
     for (const row of rows) {
-      const label = CREATIVE_STEP_LABELS[row.step];
-      if (!label) continue;
-      const awaiting = row.step === staged.awaiting_step && row.status === 'validated';
+      const label = REFINEMENT_STEP_LABELS[row.step];
+      const awaiting = row.step === staged?.awaiting_step && row.status === 'validated';
+      const headline = `${label} · ${PLANNING_STEP_STATUS[row.status] ?? statusLabel(row.status)}`;
+      if (!row.result && !row.error) {
+        target.append(text('p', headline, 'joint-plan-method'));
+        continue;
+      }
       const detail = text('details', undefined, 'joint-plan-method');
       detail.open = awaiting;
-      detail.append(text('summary', `${label} · ${CREATIVE_STEP_STATUS[row.status] ?? statusLabel(row.status)}`));
+      detail.append(text('summary', headline));
       if (row.error) detail.append(text('p', jointPlanErrorLabel(row.error), 'field-note'));
       if (row.result) {
         appendCreativeStepResult(detail, row.step, row.result, titles);
@@ -818,7 +845,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
-    renderCreativeSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running');
+    renderPlanningSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running');
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
     const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
       ? null : operation?.whole_script_references;

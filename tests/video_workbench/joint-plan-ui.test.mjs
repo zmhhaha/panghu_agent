@@ -145,6 +145,7 @@ test('independent creative review confirms the current digest and revises a sele
   assert.equal(h.$('generate-joint-plan').disabled, true);
   assert.match(h.$('joint-plan-status-text').textContent, /剧本待确认/);
   assert.match(panel.textContent, /任务入队/);
+  assert.match(panel.textContent, /技术策划 · 待开始/);
   assert.equal(panel.children[0].open, true);
   const confirm = panel.children[0].children.find(child => child.textContent === '确认并继续');
   await confirm.emit('click');
@@ -172,6 +173,31 @@ test('independent creative review confirms the current digest and revises a sele
   });
   assert.match(panel.textContent, /创意分镜 · 正在生成/);
   assert.doesNotMatch(panel.children[2].textContent, /确认并继续/);
+});
+
+test('the four planning steps stay visible from start through technical planning', async () => {
+  const h = harness();
+  h.state.context.stagedPlanning = true;
+  h.state.data = response([]);
+  const panel = h.$('joint-plan-creative-steps');
+  await h.load();
+  assert.deepEqual(panel.children.map(row => row.textContent), [
+    '剧本 · 待开始', '旁白稿 · 待开始', '创意分镜 · 待开始', '技术策划 · 待开始',
+  ]);
+
+  h.state.data.operation = { id: 'op-1', status: 'running', staged: { phase: 'creative' } };
+  await h.load();
+  assert.match(panel.textContent, /创意分镜 · 随创作作业执行/);
+
+  h.state.data.operation.staged = { phase: 'technical', creative_result_sha256: 'a'.repeat(64) };
+  await h.load();
+  assert.deepEqual(panel.children.map(row => row.textContent), [
+    '剧本 · 已完成', '旁白稿 · 已完成', '创意分镜 · 已完成', '技术策划 · 正在生成',
+  ]);
+
+  Object.assign(h.state.data.operation, { status: 'completed', version_id: 'v1' });
+  await h.load();
+  assert.match(panel.textContent, /技术策划 · 已完成/);
 });
 
 test('fact confirmation shows source locations and all production scenes mapped to the script segment', async () => {
