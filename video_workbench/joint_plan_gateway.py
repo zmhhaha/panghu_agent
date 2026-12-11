@@ -20,7 +20,7 @@ from agent_service.profiles.video_joint_plan_staged import (
     TECHNICAL_INPUT_NAME, TECHNICAL_PROFILE, VideoJointPlanTechnicalProfile, creative_task, technical_task,
 )
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    validate_creative_input, validate_creative_partial_result, validate_creative_result,
+    INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS, validate_creative_input, validate_creative_partial_result, validate_creative_result,
     validate_technical_input, validate_technical_result,
 )
 from .mixed_rendering import validate_joint_plan_input, validate_joint_plan_result
@@ -153,7 +153,7 @@ class JointPlanAgentGateway(VideoAgentGateway):
             business_ref=self.business_prefix + operation_id, task=self._task(document, checksum),
             inputs=[dict(input_ref)], execution_deadline_at=deadline_at,
             timeout_seconds=min(600, route['max_timeout_seconds'], math.ceil(remaining)),
-            **model_limit_fields(route, self.model_limits))
+            **model_limit_fields(route, self._submission_model_limits(document)))
 
         def admit():
             _require(deadline_at > time.time(), 'joint_plan_deadline_expired', 409)
@@ -165,6 +165,9 @@ class JointPlanAgentGateway(VideoAgentGateway):
                 # The durable coordinator must query the original key, not resubmit.
                 raise ServiceError('service_protocol_invalid', 502) from None
         return admit
+
+    def _submission_model_limits(self, document):
+        return self.model_limits
 
     def lookup(self, operation_id):
         response = self._remote(self.client.lookup_job, self._key(operation_id))
@@ -326,6 +329,12 @@ class StagedJointPlanCreativeStepGateway(StagedJointPlanCreativeGateway):
     input_limit = 2 * 1024 * 1024
     result_name = 'joint-plan-creative-step-result.json'
     model_limits = JobModelLimits(max_requests=8, max_output_tokens=8192)
+    storyboard_model_limits = JobModelLimits(max_requests=8, max_output_tokens=INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS)
+
+    def _submission_model_limits(self, document):
+        if document['step'] == 'storyboard':
+            return self.storyboard_model_limits
+        return self.model_limits
 
     @staticmethod
     def input_validator(document):

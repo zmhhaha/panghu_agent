@@ -15,12 +15,14 @@ from agent_service.profiles.video_joint_plan_staged import CREATIVE_PARTIAL_NAME
 from agent_service.profiles.video_joint_plan_staged_contract import (
     CREATIVE_STAGES, MULTI_SHOT_INSTRUCTION_REVISIONS, TECHNICAL_RESULT_SCHEMA, VISUAL_CONTINUITY_INSTRUCTION_REVISION,
     creative_projection, make_creative_input, make_creative_partial_result,
-    make_creative_result, make_technical_input,
+    make_creative_result, make_creative_step_input, make_technical_input,
 )
 from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from video_workbench.animation_skill_production import SkillProductionAdapter
 from video_workbench.app import create_app
-from video_workbench.joint_plan_gateway import StagedJointPlanCreativeGateway, StagedJointPlanTechnicalGateway
+from video_workbench.joint_plan_gateway import (
+    StagedJointPlanCreativeGateway, StagedJointPlanCreativeStepGateway, StagedJointPlanTechnicalGateway,
+)
 from video_workbench.mixed_rendering import default_choices, planning_method_task
 from video_workbench.scene_review_continuation import MODEL_LIMIT_CAPABILITY
 
@@ -413,6 +415,23 @@ def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',
         image_digest='sha256:' + 'a' * 64, execution_binding=dict(sha256='b' * 64, model_policy_sha256='c' * 64),
         model_request_limits=deepcopy(MODEL_LIMIT_CAPABILITY))
+
+
+@pytest.mark.parametrize('step, output_tokens', [
+    ('script', 8192), ('narration', 8192), ('storyboard', 12288),
+])
+def test_independent_storyboard_has_its_own_response_budget(step, output_tokens):
+    planning = dict(planning_fixture(), schema_version='video-joint-plan-input.v2')
+    creative_input = make_creative_input(planning, {'project_id': 'fixture'})
+    creative = creative_result(creative_input)
+    prior = {row['step']: row['result'] for row in creative['stages'][:CREATIVE_STAGES.index(step)]}
+    document = make_creative_step_input(creative_input, step, prior)
+    peer = Peer()
+    staged_profile(peer, StagedJointPlanCreativeStepGateway)
+    with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as agent:
+        gateway = StagedJointPlanCreativeStepGateway(agent)
+        gateway.submit('operation-1', document, time.time() + 600, gateway.upload(document))
+    assert peer.request['model_limits'] == dict(max_requests=8, max_output_tokens=output_tokens)
 
 
 @pytest.mark.parametrize('outcome', ['budget', 'timeout', 'unproven', 'wrong_reason', 'cancelled'])
