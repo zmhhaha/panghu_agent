@@ -28,6 +28,7 @@ from fastapi import Request
 from agent_service.contracts import (ExecutionEnvelope, InlineFile, StagedInputFile, JobRequest, ServiceError,
     TERMINAL_STATES, WorkerResult, canonical_bytes, digest, verify_receipt)
 from agent_service.confinement import ensure_controller_confinement
+from agent_service.profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
 from agent_service.runtime import RuntimeExecutionError
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
     _read_operator_json, build_pi_runtime_settings, host_policy, PI_ADAPTER_REVISION)
@@ -248,7 +249,10 @@ class ProbeAuthority:
         model_limits = None
         if self.bounded_review_candidate or self.policy.name in STAGED_JOINT_PLAN_PROFILES:
             grouped_creative = self.policy.name == STAGED_CREATIVE_PROFILE and 'step' not in task
-            model_limits = dict(max_requests=24 if grouped_creative else 8, max_output_tokens=8192)
+            output_limit = 8192
+            if self.policy.name == STAGED_CREATIVE_PROFILE and task.get('step') == 'storyboard':
+                output_limit = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+            model_limits = dict(max_requests=24 if grouped_creative else 8, max_output_tokens=output_limit)
         refs = []
         for name, raw in sorted(files.items()):
             item = self.store.put_input('candidate-probe', 'administrator', name, raw)
@@ -809,10 +813,16 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     staged_creative = policy.name == STAGED_CREATIVE_PROFILE
     require(staged_creative == (credentials.model_proxy_step_tokens is not None),
         'candidate_model_scope_mismatch')
+    native_max_tokens = 8192
+    if staged_creative and set(credentials.model_proxy_step_tokens) == {'storyboard'}:
+        native_max_tokens = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+    elif not large_staging and policy.name in {'video.animation-wikiskill-compile.v2',
+            'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
+            'video.picture-learning-author.v1', 'video.reference-learning-author.v1'}:
+        native_max_tokens = 32768
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,), provider=config.model.provider,
         model=config.model.model, model_base_url=config.model.proxy_base_url, model_api=config.model.api,
-        model_max_tokens=8192 if large_staging else 32768 if policy.name in {'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
-            'video.picture-learning-author.v1', 'video.reference-learning-author.v1'} else 8192,
+        model_max_tokens=native_max_tokens,
         model_input=('text', 'image') if 'vision' in binding.model_policy.capabilities else ('text',),
         model_env={} if staged_creative else
             {'AGENT_MODEL_API_KEY': credentials.model_proxy_token.get_secret_value()},

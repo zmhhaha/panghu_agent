@@ -268,7 +268,8 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
     from agent_service.profiles import video_joint_plan_staged as staged
     from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
     from agent_service.profiles.video_joint_plan_staged_contract import (
-        MULTI_SHOT_INSTRUCTION_REVISION, make_creative_input, make_creative_result, make_technical_input,
+        INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS, MULTI_SHOT_INSTRUCTION_REVISION,
+        make_creative_input, make_creative_result, make_creative_step_input, make_technical_input,
     )
     from test_animation_review_catalog import IMAGE, public_config
     from test_joint_plan_profile import document
@@ -314,6 +315,9 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
         assert set(tokens) == {'script', 'narration', 'storyboard'}
         for step, token in tokens.items():
             assert run.proxy.authorize(token.get_secret_value())['step'] == step
+        assert run.proxy.authorize(tokens['storyboard'].get_secret_value())['model_limits'] == {
+            'max_requests': 24, 'max_output_tokens': 8192,
+        }
         body = dict(model=creative_config.model.model, input='Offline probe.')
         with pytest.raises(ServiceError, match='model_grant_scope_mismatch'):
             run.proxy.respond(credentials.model_proxy_token.get_secret_value(), body)
@@ -335,6 +339,25 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
     finally:
         run.proxy.client.close()
         run.store.close()
+
+    standalone = make_creative_step_input(creative, 'storyboard', dict(script=script, narration=narration))
+    standalone_task = staged.creative_step_task(standalone, digest(standalone))
+    standalone_path, standalone_sources, _ = write_scenario(tmp_path / 'standalone-board', staged.CREATIVE_PROFILE,
+        standalone_task, {staged.CREATIVE_INPUT_NAME: canonical_bytes(standalone)})
+    standalone_scenario = scenario.load_scenario(standalone_path, standalone_sources, None, host_policy(creative_config))
+    standalone_run = probe.ProbeAuthority(creative_config, tmp_path / 'standalone-authority',
+        'offline-upstream', 'offline-bootstrap', 'offline-worker', 'agent-workers', 2100000006,
+        scenario=standalone_scenario)
+    try:
+        registration = HostSecrets.model_validate(standalone_run.register(str(uuid4()))['secrets'])
+        assert set(registration.model_proxy_step_tokens) == {'storyboard'}
+        token = registration.model_proxy_step_tokens['storyboard'].get_secret_value()
+        assert standalone_run.proxy.authorize(token)['model_limits'] == {
+            'max_requests': 8, 'max_output_tokens': INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS,
+        }
+    finally:
+        standalone_run.proxy.client.close()
+        standalone_run.store.close()
 
     technical_config = staged_config(staged.TECHNICAL_PROFILE)
     technical_policy = host_policy(technical_config)
