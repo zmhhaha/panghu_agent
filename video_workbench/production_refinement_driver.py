@@ -24,7 +24,7 @@ from .production_sequence_store import require
 from .production_timeline_review import TimelineReview
 from .production_refinement_service import time_range_intersects
 from .production_review_findings import bind_findings, verification_coverage, verification_results
-from .staged_draft_evidence import freeze_draft_beats
+from .staged_draft_evidence import add_beat_sampling_windows, freeze_draft_beats
 from . import production_review_geometry
 
 
@@ -138,14 +138,16 @@ class ProductionRefinementDriver:
                 binding = module_binding
             require(binding == module_binding, 'production_refinement_library_mismatch', 409)
             modules.append(dict(version_id=version_id, package_sha256=digest(package),
+                module_engine=package['result']['module']['engine'],
+                module_sha256=snapshot['module_sha256'][request['module_targets'][len(modules)]['module_id']],
                 resource_references=deepcopy(original.get('resource_references', [])),
                 resource_authoring=deepcopy(original.get('resource_authoring'))))
-        result = dict(source=deepcopy(source), owner=owner, project_id=project_id, expected_revision=revision,
-            film=deepcopy(request['film']), film_sha256=request['film_sha256'],
             if cut_source:
                 modules[-1].update(cut_placement=deepcopy(cut_source),
                     **{key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
                        if key in original})
+        result = dict(source=deepcopy(source), owner=owner, project_id=project_id, expected_revision=revision,
+            film=deepcopy(request['film']), film_sha256=request['film_sha256'],
             configuration_sha256=request['configuration_sha256'], module_targets=deepcopy(request['module_targets']),
             module_version_ids=deepcopy(request['module_version_ids']), modules=modules,
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
@@ -159,13 +161,13 @@ class ProductionRefinementDriver:
             result['corrective_overlays'] = deepcopy(overlays)
         result.update(review_goal_revision=CONTINUITY_REVIEW_GOAL_REVISION, subtitles=checked['subtitles'],
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
-        if self.timeline_review:
+        with self.store.transaction() as db:
+            staged_draft = freeze_draft_beats(db, result, snapshot)
+        if self.timeline_review or staged_draft:
             result['review_timeline'] = self._freeze_timeline(result['film'], snapshot)
-            if not overlays:
-                with self.store.transaction() as db:
-                    staged_draft = freeze_draft_beats(db, result, snapshot)
-                if staged_draft:
-                    result['staged_draft_beats'] = staged_draft
+            if staged_draft:
+                result['staged_draft_beats'] = staged_draft
+                result['review_timeline'] = add_beat_sampling_windows(result['review_timeline'], staged_draft)
         require(digest(result['film']) == result['film_sha256'], 'production_refinement_film_changed', 409)
         from agent_service.evaluation_skills import configured_repository, validate_binding
         require(self.reviewer.profile == visual.REVIEW_PACKED_PROFILE,
@@ -234,7 +236,8 @@ class ProductionRefinementDriver:
             review_profile=context['review_profile'], timeline=timeline)
         intent = dict(operation_id=sampling_id, source=source, policy=policy,
             deadline_at=context['review_deadline_at'])
-        parent = self._review_directory(state, verification='verification_findings' in context).parent
+        parent = self._review_directory(state, verification='verification_findings' in context,
+                                        staged_verification=context.get('staged_verification', False)).parent
         directory = parent / 'timeline-evidence'
         if not directory.exists():
             self._download_timeline_samples(context, parent, directory, intent)
@@ -445,8 +448,10 @@ class ProductionRefinementDriver:
             files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)
         return document, files
 
-    def _review_directory(self, state, *, verification=False):
+    def _review_directory(self, state, *, verification=False, staged_verification=False):
         base = self.root / state['id']
+        if staged_verification:
+            return base / 'staged-verification' / 'review'
         return (base / 'verification' if verification else base) / 'review'
 
     @staticmethod
@@ -482,6 +487,13 @@ class ProductionRefinementDriver:
         frozen.pop('review_timeline', None)
         frozen.pop('staged_draft_beats', None)
         return frozen
+
+    def staged_verification_context(self, context, output):
+        frozen = self.freeze(context['owner'], context['project_id'], output['source'])
+        require(frozen.get('staged_draft_beats') and frozen['film_sha256'] == context['film_sha256']
+                and frozen['snapshot_sha256'] == output['snapshot_sha256'],
+                'staged_draft_binding_invalid', 409)
+        return dict(frozen, staged_verification=True)
 
     def review_frame(self, state, frame_id, expected_sha256, *, verification=False):
         if not verification and 'review_timeline' in state['context']:
@@ -592,6 +604,12 @@ class ProductionRefinementDriver:
                 configuration_sha256=context['configuration_sha256'],
                 base_module_version_id=context['module_version_ids'][index])
             original = context['modules'][index]
+            if original.get('cut_placement'):
+                # Its base belongs to the source candidate. Re-author this
+                # dependent scene against the new predecessor and review scope.
+                request.pop('base_module_version_id')
+                request.update({key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
+                                if key in original})
             if original['resource_references']:
                 request['resource_references'] = deepcopy(original['resource_references'])
             if context['library_binding'] is not None:
@@ -604,14 +622,10 @@ class ProductionRefinementDriver:
             module_targets=deepcopy(context['module_targets']), production_run_id=context['source']['run_id'],
             timeout_seconds=context.get('render_timeout_seconds', 600),
             configuration_sha256=context['configuration_sha256'])
-            if original.get('cut_placement'):
-                # Its base belongs to the source candidate. Re-author this
-                # dependent scene against the new predecessor and review scope.
-                request.pop('base_module_version_id')
-                request.update({key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
-                                if key in original})
 
     def prepare(self, stage, key, context, state):
+        if stage == 'staged_verification':
+            return TimelineReview(self, key, state['staged_verification_context'], state).prepare()
         if stage == 'review' and 'review_timeline' in context:
             return TimelineReview(self, key, context, state).prepare()
         if stage in {'review', 'verification'}:
@@ -639,6 +653,8 @@ class ProductionRefinementDriver:
         return TimelineReview(self, key, context, state).batch_count()
 
     def lookup(self, stage, key, context, state):
+        if stage == 'staged_verification':
+            return TimelineReview(self, key, state['staged_verification_context'], state).lookup()
         if stage == 'review' and 'review_timeline' in context:
             return TimelineReview(self, key, context, state).lookup()
         if stage in {'review', 'verification'}:
@@ -714,8 +730,9 @@ class ProductionRefinementDriver:
         return receipt
 
     def cancel(self, stage, key, context, state):
-        if stage == 'review' and 'review_timeline' in context:
-            TimelineReview(self, key, context, state).cancel()
+        if stage == 'staged_verification' or stage == 'review' and 'review_timeline' in context:
+            timeline_context = state['staged_verification_context'] if stage == 'staged_verification' else context
+            TimelineReview(self, key, timeline_context, state).cancel()
             return
         if stage in {'review', 'verification'}:
             if stage == 'verification':

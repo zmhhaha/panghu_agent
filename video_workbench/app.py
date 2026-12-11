@@ -115,6 +115,8 @@ MESSAGES = {
     'production_workflow_manual_required': '只有逐步确认项目需要人工确认。',
     'production_workflow_refinement_active': '整片评审或打磨仍在进行，请等结果就绪后再确认。',
     'production_workflow_review_unconfirmed': '请先确认整片审阅结果，再采用交付版本。',
+    'production_staged_beat_evidence_pending': '所选成片仍有节拍待补验，请在审阅打磨阶段确认画面证据。',
+    'production_staged_rendering_selection_infeasible': '画面证据确认当前制作选型无法表达关键节拍，请从已采用方案发起微调。',
     'production_workflow_requires_motion': '阶段制作适用于动态视频项目。',
     'joint_plan_editorial_revision_required': '请查看评审意见并修改后重新统筹。',
     'joint_plan_staged_revision_invalid': '请为所选方案选择有效的修改起点和范围。',
@@ -529,9 +531,9 @@ class ProductionRunRequest(Revision):
     audio_mode: Literal['narration', 'silent'] | None = Field(default=None)
     reuse_audio_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     reuse_staged_recordings_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reuse_staged_final_cut_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     word_keywords: list[ProductionWordKeyword] | None = Field(default=None, min_length=1, max_length=12)
     reuse_completed_prefix_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
-    reuse_staged_final_cut_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     resource_authoring: dict[str, dict] | None = Field(default=None, min_length=1, max_length=8)
     resource_plan: dict | None = Field(default=None)
 
@@ -1328,7 +1330,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .production_selection_http import register_production_selection_routes
     register_production_selection_routes(app, store=store, sequences=production_sequence_store,
         identity=identity, mutation=mutation, idempotency=idempotency,
-        require_workflow_human=require_workflow_human, require_workflow_available=require_workflow_available)
+        require_workflow_human=require_workflow_human, require_workflow_available=require_workflow_available,
+        refinements=refinement_service)
 
     from .audio_word_alignment_http import register_word_alignment_routes
     register_word_alignment_routes(app, store=store, runs=production_run_store, identity=identity, mutation=mutation)

@@ -2687,6 +2687,11 @@ class ProductionRunStore:
                 run['status'] = 'running'
                 self._save(run)
                 return
+            if admit and (run.get('staged_review') or {}).get('infeasible'):
+                self._finish(run, 'failed', 'production_staged_rendering_selection_infeasible')
+                run['phase'] = 'shot_preview'
+                self._save(run)
+                return
             if admit:
                 for scene, item in zip(run['frozen']['scenes'], run['items']):
                     if not scene.get('spatial_review') or not item['module_version_id']:
@@ -2720,16 +2725,16 @@ class ProductionRunStore:
         intent = run['intents'].get(name)
         revision = project['revision'] if intent is None or intent['request'] is None else intent['request']['expected_revision']
         request = self._film_child_request(run, phase, index, revision)
-        if intent and 'previous_content_sha256' in intent:
-            require(intent['previous_content_sha256'] == digest(
-                {key: value for key, value in request.items() if key != 'expected_revision'}),
-                'production_run_module_retry_inputs_changed', 409)
-        request_sha256 = digest(dict(request=request, provider_speed=intent['provider_speed'])
         if (phase == 'module' and index == len(run['items']) - 1 and intent is None
                 and 'reuse_staged_final_cut_from_run_id' in run):
             self._require_film_configuration(run)
             if self._try_final_cut(run, request):
                 return
+        if intent and 'previous_content_sha256' in intent:
+            require(intent['previous_content_sha256'] == digest(
+                {key: value for key, value in request.items() if key != 'expected_revision'}),
+                'production_run_module_retry_inputs_changed', 409)
+        request_sha256 = digest(dict(request=request, provider_speed=intent['provider_speed'])
                                 if intent and 'provider_speed' in intent else request)
         if intent is None:
             intent = dict(phase=phase, index=index, key='production-run:' + run['id'] + ':' + name,
