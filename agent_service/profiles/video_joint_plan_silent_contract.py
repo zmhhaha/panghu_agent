@@ -15,6 +15,7 @@ FPS = 24
 MAX_FRAMES = 300 * FPS
 SILENT_TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-silent-technical-result.v1'
 SKIPPED_NARRATION = dict(status='skipped', reason='silent_brief')
+SILENT_IMPLEMENTATION_MAX_CHARS = 800
 _ID = re.compile('[a-z][a-z0-9_-]{0,39}')
 _SHOT_PROSE = ('visual_description', 'visual_relation', 'expression', 'delivery_note')
 _SHOT_FIELDS = {*_SHOT_PROSE, 'segment_id', 'shot_id', 'start_frame', 'end_frame', 'visual_steps',
@@ -106,7 +107,8 @@ def silent_production_groups(technical, board, planning, read_packages):
     """Resolve the full shot partition and independently read case bindings."""
     allowed = set(planning['allowed_engines'])
     shots = board['shots']
-    selections = _shot_selections(technical['shot_selections'], shots, allowed)
+    selections = _shot_selections(technical['shot_selections'], shots, allowed,
+                                  implementation_max_chars=SILENT_IMPLEMENTATION_MAX_CHARS)
     groups = technical['scene_groups']
     _require(type(groups) is list and 1 <= len(groups) <= MAX_PRODUCTION_SCENES,
              'joint_plan_production_scene_count_invalid')

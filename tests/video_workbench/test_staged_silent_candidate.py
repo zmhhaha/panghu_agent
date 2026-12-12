@@ -126,6 +126,23 @@ def test_silent_input_rejects_missing_or_changed_dependencies(staged, change, co
         make_silent_candidate(content, outputs)
 
 
+@pytest.mark.parametrize(('implementation', 'error_code'), [
+    ('位' * 800, None),
+    ('位' * 801, 'invalid_explanation_contract'),
+    ('<script>code</script>', 'explanation_executable_content_forbidden'),
+    ('无旁白\x00', 'invalid_explanation_contract'),
+])
+def test_silent_candidate_retains_bounded_implementation_prose(staged, implementation, error_code):
+    content, outputs = staged
+    outputs['technical']['shot_selections'][0]['implementation'] = implementation
+    if error_code is not None:
+        with pytest.raises(ServiceError, match=error_code):
+            make_silent_candidate(content, outputs)
+        return
+    candidate = make_silent_candidate(content, outputs)
+    assert implementation in candidate['handoff']['film']['scenes'][0]['visual_intent']
+
+
 def test_changed_predecessor_or_handoff_receipt_cannot_validate(staged):
     content, outputs = staged
     candidate = make_silent_candidate(content, outputs)

@@ -1,4 +1,5 @@
 """Exercise the silent storyboard and technical planning Worker handoffs."""
+from copy import deepcopy
 from shutil import copytree
 from types import SimpleNamespace
 from uuid import uuid4
@@ -128,8 +129,11 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
     technical_input = InlineFile.from_bytes(profile.TECHNICAL_INPUT_NAME, canonical_bytes(technical))
     tech_task = profile.technical_task(technical, technical_input.sha256)
     rendering = choices('html-svg')
+    layer_purposes = ['从落点画圆环。', '标出落点位置。', '扩散后保留画面。']
     result = dict(schema_version=SILENT_TECHNICAL_RESULT_SCHEMA, input_sha256=technical_input.sha256,
-        shot_selections=[dict(shot_id='ring', rendering_choices=rendering, layers=[], resource_needs=[],
+        shot_selections=[dict(shot_id='ring', rendering_choices=rendering,
+            layers=[dict(engine='html-svg', purpose=purpose) for purpose in layer_purposes],
+            resource_needs=[],
             implementation='从第六帧开始播放同心波纹。')],
         scene_groups=[dict(shot_ids=['ring'], rendering_choices=rendering,
             options=[dict(engine='html-svg', reason='在共用时钟下合成波纹和落点。', case_package_sha256=None)])],
@@ -148,8 +152,22 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
     evidence = artifacts[profile.TECHNICAL_EVIDENCE_NAME]
     artifact = artifacts[profile.TECHNICAL_RESULT_NAME]
     assert evidence['input_sha256'] == technical_input.sha256
-    assert artifact == dict(result, skill_tool_evidence_sha256=evidence['sha256'])
+    expected = deepcopy(result)
+    expected['shot_selections'][0]['layers'] = [dict(engine='html-svg', purpose='\n'.join(layer_purposes))]
+    assert artifact == dict(expected, skill_tool_evidence_sha256=evidence['sha256'])
+    with pytest.raises(ServiceError, match='joint_plan_technical_layer_invalid'):
+        validate_technical_result(dict(result, skill_tool_evidence_sha256=evidence['sha256']), technical)
     checked = validate_technical_result(artifact, technical, tool_evidence_sha256=evidence['sha256'])
     assert checked['silent_technical_result'] == artifact
+    for engine, purposes, error_code in [
+        ('canvas', layer_purposes[:2], 'joint_plan_technical_layer_invalid'),
+        ('html-svg', ['水' * 120, '波' * 120], 'invalid_explanation_contract'),
+    ]:
+        invalid = deepcopy(artifact)
+        invalid['shot_selections'][0]['layers'] = [dict(engine=engine, purpose=purpose) for purpose in purposes]
+        profile.canonicalize_silent_technical_layers(invalid)
+        assert invalid['shot_selections'][0]['layers'] == [dict(engine=engine, purpose='\n'.join(purposes))]
+        with pytest.raises(ServiceError, match=error_code):
+            validate_technical_result(invalid, technical)
     with pytest.raises(ServiceError, match='joint_plan_input_binding_mismatch'):
         validate_technical_result(dict(artifact, input_sha256='e' * 64), technical)

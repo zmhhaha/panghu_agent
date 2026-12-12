@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .base import ProfileLimits
 from .video import _read, decode_video_json
+from .video_explanation_contract import _fields, _text
 from .video_explanation_contract import _require as require
 from .video_joint_plan_mixed import (
     BUNDLE_MANIFEST_SHA256, BUNDLE_REVISION, RESULT_NAME as TECHNICAL_RESULT_NAME, verified_bundle,
@@ -644,6 +645,28 @@ class VideoJointPlanCreativeProfile:
         return [InlineFile.from_bytes(CREATIVE_RESULT_NAME, canonical_bytes(result))]
 
 
+def canonicalize_silent_technical_layers(result):
+    """Preserve each purpose when one engine serves multiple functions in a shot."""
+    selections = result.get('shot_selections')
+    require(type(selections) is list, 'joint_plan_technical_shot_coverage')
+    for shot in selections:
+        require(type(shot) is dict, 'joint_plan_technical_shot_coverage')
+        layers = shot.get('layers')
+        require(type(layers) is list and len(layers) <= 3, 'joint_plan_technical_layer_invalid')
+        purposes = {}
+        for layer in layers:
+            _fields(layer, {'engine', 'purpose'})
+            require(type(layer['engine']) is str, 'joint_plan_technical_layer_invalid')
+            _text(layer['purpose'], 240, prose=True)
+            purposes.setdefault(layer['engine'], []).append(layer['purpose'])
+        if len(purposes) < len(layers):
+            shot['layers'] = [
+                dict(engine=engine, purpose='\n'.join(entries))
+                for engine, entries in purposes.items()
+            ]
+    return result
+
+
 class VideoJointPlanTechnicalProfile:
     name = TECHNICAL_PROFILE
     bundle_revision = BUNDLE_REVISION
@@ -760,6 +783,8 @@ class VideoJointPlanTechnicalProfile:
         result = decode_video_json(_read(output_workspace, 'output.json', OUTPUT_MAX_BYTES))
         require(type(result) is dict and 'skill_tool_evidence_sha256' not in result,
             'joint_plan_agent_evidence_forbidden')
+        if envelope.task.get('audio_mode') == 'silent':
+            canonicalize_silent_technical_layers(result)
         result['skill_tool_evidence_sha256'] = evidence['sha256']
         reads = {event['receipt']['package_sha256'] for event in evidence['events']
                  if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}

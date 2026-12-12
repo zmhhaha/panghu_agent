@@ -129,7 +129,7 @@ def validate_storyboard_shots(shots, script, narration, *, visual_continuity=Fal
         _require(previous_time == duration, 'joint_plan_storyboard_shot_time_invalid')
 
 
-def _shot_selections(rows, shots, allowed_engines):
+def _shot_selections(rows, shots, allowed_engines, *, implementation_max_chars=500):
     _require(type(rows) is list and len(rows) == len(shots), 'joint_plan_technical_shot_coverage')
     selections = {}
     for row, shot in zip(rows, shots):
@@ -150,7 +150,7 @@ def _shot_selections(rows, shots, allowed_engines):
         _require(all(layer_engines <= COMPOSITION_ENGINES[option['engine']] for option in choices['options']),
                  'joint_plan_technical_layer_invalid')
         _strings(row['resource_needs'], 0, 4, 240, prose=True)
-        _text(row['implementation'], 500, prose=True)
+        _text(row['implementation'], implementation_max_chars, prose=True)
         selections[shot_id] = row
     return selections
 
