@@ -694,7 +694,8 @@ class FilmCreationStore:
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
-             'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities'})
+             'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
+             'predecessor_cut_placement'})
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
         if 'base_module_version_id' in request:
@@ -721,17 +722,24 @@ class FilmCreationStore:
             index = request['current_scene_index']
             require(type(index) is int and 0 <= index < len(film['scenes'])
                 and film['scenes'][index]['scene_id'] == scene_id)
-            predecessor = predecessor_package = None
+            predecessor = predecessor_package = placed_module = None
             resource_dependencies = []
             if index:
-                previous, package = self._version(db, owner, request['predecessor_version_id'])
-                require(previous['project_id'] == project_id and previous['scene_id'] == film['scenes'][index - 1]['scene_id']
-                    and previous['film_sha256'] == request['film_sha256'], 'film_creation_predecessor_mismatch', 409)
-                predecessor = predecessor_from_package(package)
+                if 'predecessor_cut_placement' in request:
+                    from .film_cut_placement import admit_predecessor_cut, placed_predecessor
+                    previous, package, placed_module = admit_predecessor_cut(self, db, owner, project_id, request)
+                    predecessor = placed_predecessor(package, placed_module)
+                else:
+                    previous, package = self._version(db, owner, request['predecessor_version_id'])
+                    require(previous['project_id'] == project_id
+                        and previous['scene_id'] == film['scenes'][index - 1]['scene_id']
+                        and previous['film_sha256'] == request['film_sha256'], 'film_creation_predecessor_mismatch', 409)
+                    predecessor = predecessor_from_package(package)
                 predecessor_package = package
                 resource_dependencies.append(previous['operation_id'])
             else:
-                require(request['predecessor_version_id'] is None, 'film_creation_predecessor_mismatch', 409)
+                require(request['predecessor_version_id'] is None and 'predecessor_cut_placement' not in request,
+                        'film_creation_predecessor_mismatch', 409)
             row = film['scenes'][index]
             recording = next((item for item in recordings if item['scene_id'] == row['scene_id']), None)
             target = request['target']
@@ -818,10 +826,11 @@ class FilmCreationStore:
             core = attach_composition_library(core, caps)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
-                core = attach_structured_predecessor_appearance(core, predecessor_package)
+                core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)
             else:
                 from .film_appearance_context import attach_structured_recording_predecessor_appearance
-                core = attach_structured_recording_predecessor_appearance(core, predecessor_package)
+                core = attach_structured_recording_predecessor_appearance(core, predecessor_package,
+                                                                         placed_module=placed_module)
             if base_reference is not None:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
@@ -904,7 +913,8 @@ class FilmCreationStore:
     def start_render(self, owner, project_id, request, idem):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
             'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'},
-            optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords', 'final_cut_placement'})
+            optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords', 'final_cut_placement',
+                      'shot_cut_placements'})
         fingerprint = digest(dict(project_id=project_id, request=request))
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'render', fingerprint):
@@ -927,15 +937,13 @@ class FilmCreationStore:
             require(type(ids) is list and len(ids) == len(film['scenes'])
                 and all(type(value) is str and 1 <= len(value) <= 100 for value in ids)
                 and len(set(ids)) == len(ids))
-            cut = request.get('final_cut_placement')
-            cut_source = None
-            if 'final_cut_placement' in request:
-                from .film_cut_placement import admit_final_cut
-                cut_source = admit_final_cut(self, db, owner, project_id, request)
+            from .film_cut_placement import admit_render_cuts, render_cuts
+            cuts = render_cuts(request)
+            cut_sources = admit_render_cuts(self, db, owner, project_id, request, cuts)
             packages, source_operations = [], []
             for index, version_id in enumerate(ids):
-                if cut_source is not None and index == len(ids) - 1:
-                    version, package = cut_source
+                if index in cut_sources:
+                    version, package, _ = cut_sources[index]
                 else:
                     version, package = self._version(db, owner, version_id)
                     require(version['project_id'] == project_id and version['scene_id'] == film['scenes'][index]['scene_id']
@@ -972,7 +980,7 @@ class FilmCreationStore:
                 target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
                 execution_mode=request.get('execution_mode'), word_keywords=keywords,
                 ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None,
-                final_cut_placement=cut)
+                cut_placements=cuts or None)
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()

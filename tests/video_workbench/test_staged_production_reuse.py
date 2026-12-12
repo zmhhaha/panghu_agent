@@ -1,21 +1,24 @@
 """Run admission copies only matching stopped WAVs to the new adopted scene IDs."""
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from agent_service.contracts import ServiceError
+from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
 from agent_service.profiles.video_joint_plan_staged_scenes import ADAPTATION_SCHEMA
+from video_workbench.production_refinement_driver import ProductionRefinementDriver
 from video_workbench.staged_production_reuse import verify_receipt
 from video_workbench.hyperframes_film_snapshot import decode_film_execution_snapshot
 
 from test_production_run_audio_reuse import completed_source, snapshot
-from test_production_runs import OWNER, children, wav
-from test_production_film_runs import env, finish_module, finish_render
+from test_production_runs import OWNER, children, finish_audio, seed, wav
+from test_production_film_runs import current_plan_fixture, env, finish_module, finish_render
 
 
-def adopt_fixture(env, version_id, *, remap=False, change_narration=False, change_timing=True):
+def adopt_fixture(env, version_id, *, remap=False, change_narration=False, change_timing=True, changed_scene=0):
     """Install the production projection saved by the staged adoption path."""
     project_id = env.project['id']
     with env.store.transaction() as db:
@@ -23,7 +26,7 @@ def adopt_fixture(env, version_id, *, remap=False, change_narration=False, chang
         if remap:
             for scene in project['scenes']:
                 scene.update(id=str(uuid4()), versions=[], head_audio_version_id=None, head_version_id=None)
-            project['scenes'][0]['visual_description'] = '调整由相邻镜头承接的画面。'
+            project['scenes'][changed_scene]['visual_description'] = '调整由相邻镜头承接的画面。'
             if change_timing:
                 project['scenes'][0]['leading_seconds'] = 0.5
         if change_narration:
@@ -136,12 +139,19 @@ def test_prior_candidate_modules_fail_custody_with_identical_visual_inputs_and_c
     assert snapshot(env) == before
 
 
-@pytest.mark.parametrize('hard_cut', [True, False])
-def test_requested_final_cut_places_the_original_module_in_the_new_draft(env, monkeypatch, hard_cut):
+@pytest.mark.parametrize('pattern', ['current', 'legacy', 'continuity_mismatch'])
+def test_requested_final_cut_places_the_original_module_in_the_new_draft(env, monkeypatch, pattern):
     import test_production_film_runs as film_fixtures
-    from video_workbench.production_refinement_driver import ProductionRefinementDriver
-    from agent_service.profiles.video_animation_review import REVIEW_PACKED_PROFILE
-    from types import SimpleNamespace
+    from video_workbench import film_cut_placement
+
+    hard_cut = pattern != 'continuity_mismatch'
+    if pattern == 'legacy':
+        resolve = film_cut_placement.resolve_shot_cut
+
+        def issue_legacy(*args, schema=film_cut_placement.SCHEMA, **kwargs):
+            return resolve(*args, schema=schema, **kwargs)
+
+        monkeypatch.setattr(film_cut_placement, 'resolve_shot_cut', issue_legacy)
 
     original_result = film_fixtures.raw_result
 
@@ -177,7 +187,11 @@ def test_requested_final_cut_places_the_original_module_in_the_new_draft(env, mo
     env.runs.tick()
     render = children(env, 'film_render_operations')[-1]
     assert render['request_key'] == f"production-run:{target['id']}:draft"
-    assert render['request']['final_cut_placement'] == placement == render['assembly_manifest']['sources'][-1]['cut_placement']
+    if pattern == 'legacy':
+        assert render['request']['final_cut_placement'] == placement
+    else:
+        assert render['request']['shot_cut_placements'] == [placement]
+    assert render['assembly_manifest']['sources'][-1]['cut_placement'] == placement
     snapshot_value = env.creation.render_snapshot(render['id'])
     files = decode_film_execution_snapshot(snapshot_value, expected_snapshot_sha256=snapshot_value['sha256'],
         runtime_fingerprint=snapshot_value['runtime_fingerprint'], trusted_host_sha256=snapshot_value['trusted_host_sha256'],
@@ -188,8 +202,10 @@ def test_requested_final_cut_places_the_original_module_in_the_new_draft(env, mo
     source_package = env.creation.module_package(OWNER, placement['source_version_id'])
     source_module = source_package['result']['module']
     assert files['project/' + source_module['entry']] == source_module['files'][source_module['entry']].encode()
-    for invalid in ({key: value for key, value in render['request'].items() if key != 'final_cut_placement'},
-                    dict(render['request'], final_cut_placement=dict(placement, target_scene_id='different'))):
+    field = 'final_cut_placement' if pattern == 'legacy' else 'shot_cut_placements'
+    bad_receipt = dict(placement, target_scene_id='different')
+    for invalid in ({key: value for key, value in render['request'].items() if key != field},
+                    dict(render['request'], **{field: bad_receipt if pattern == 'legacy' else [bad_receipt]})):
         with pytest.raises(ServiceError, match='film_(creation_render_module_mismatch|final_cut_placement_invalid)'):
             env.creation.start_render(OWNER, project['id'], invalid, 'staged-invalid-final-cut')
     finished = finish_render(env, render['id'])
@@ -211,9 +227,192 @@ def test_requested_final_cut_places_the_original_module_in_the_new_draft(env, mo
     replacement = finish_module(env, queued['id'])
     state['module_version_ids'][-1] = replacement['version_id']
     refined_request = driver._request('render', context, state)
-    assert 'final_cut_placement' not in refined_request
+    assert 'final_cut_placement' not in refined_request and 'shot_cut_placements' not in refined_request
     refined = env.creation.start_render(OWNER, project['id'], refined_request, 'staged-refined-draft')
     assert refined['status'] == 'queued'
     after = snapshot(env)
     for table, rows in original.items():
         assert after[table][:len(rows)] == rows
+
+
+def start_four_scene_reuse(env, monkeypatch):
+    import test_production_film_runs as film_fixtures
+    from test_film_production_shot_preview import release_for
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+
+    original_result = film_fixtures.raw_result
+
+    def hard_cut(document):
+        result = original_result(document)
+        if document['film_context']['current_scene_index']:
+            result['incoming_boundary']['objects'] = []
+            result['module']['states']['entry'] = {}
+        return result
+
+    monkeypatch.setattr(film_fixtures, 'raw_result', hard_cut)
+    env.project = current_plan_fixture(env.store, env.joint, seed(env.store, env.joint, count=4))
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        for scene in project['scenes']:
+            scene['joint_plan']['communication_objective'] = dict(understanding='Compare densities.',
+                narration_excerpt=scene['narration'], visual_relation='The density becomes visible.')
+        env.store._save(db, project)
+    env.project = adopt_fixture(env, 'adopted-plan-1')
+    source = env.runs.start(OWNER, env.project['id'], dict(
+        expected_revision=env.project['revision'], joint_plan_version_id='adopted-plan-1'),
+        'staged-first-middle-source')
+    for index in range(4):
+        env.runs.tick()
+        finish_audio(env, children(env, 'audio_operations')[-1]['id'], 1 + index)
+    env.runs.tick()
+    for index in range(4):
+        operations = children(env, 'film_module_operations')
+        assert len(operations) == index + 1
+        finish_module(env, operations[-1]['id'])
+        env.runs.tick()
+    finish_render(env, children(env, 'film_render_operations')[-1]['id'])
+    env.runs.tick()
+    source = env.runs.get(OWNER, source['id'])
+    assert source['status'] == 'completed'
+
+    env.facade.git_preview_available = True
+    previews = ProductionShotPreviews(env.store, env.facade, SimpleNamespace())
+    release = release_for(dict(runtime_fingerprint=env.creation.runtime, trusted_host_sha256=env.creation.hosts))
+    env.runs.shot_previews = previews
+    project = adopt_fixture(env, 'adopted-plan-2', remap=True, change_timing=False, changed_scene=2)
+    target = env.runs.start(OWNER, project['id'], dict(expected_revision=project['revision'],
+        joint_plan_version_id='adopted-plan-2', reuse_staged_recordings_from_run_id=source['id'],
+        reuse_staged_final_cut_from_run_id=source['id']), 'staged-first-middle-target')
+    return source, project, target, previews, release
+
+
+def stored_run(env, target):
+    with env.store.transaction() as db:
+        return env.runs._read(db, target['id'], OWNER)
+
+
+def preview_fixture(env, target, index, previews, release):
+    run = stored_run(env, target)
+    item = run['items'][index]
+    preview = previews.get(OWNER, run['id'], item['shot_preview']['preview_id'])
+    project = env.store.project(OWNER, run['project_id'])
+    preview.update(release=release, project_revision=project['revision'])
+    prepared = previews._snapshot(preview, run, project)
+    files = decode_film_execution_snapshot(prepared['snapshot'],
+        expected_snapshot_sha256=prepared['snapshot']['sha256'], **release)
+    return run, preview, prepared, files
+
+
+def finish_preview(env, previews, preview, prepared, *, issues=(), comparison=None):
+    from hashlib import sha256
+    raw = b'synthetic-preview-clip'
+    frame = bytes((255, 216, 255)) + b'test-preview-frame' + bytes((255, 217))
+    manifest = prepared['manifest']
+    sample = dict(frame_id='sample-1', time_seconds=.125, sha256=sha256(frame).hexdigest())
+    clip = dict(sha256=sha256(raw).hexdigest(), source_sha256=manifest['snapshot_sha256'])
+    preview.update(status='completed', stop_proven=True, clip=clip, snapshot_manifest=manifest,
+        snapshot_sha256=manifest['snapshot_sha256'], review_intent={},
+        review_progress=dict(state='completed', clip=dict(issues=list(issues), frames=[sample],
+            sampling_manifest_sha256='a' * 64), comparison=comparison))
+    previews.review.author_frames = lambda *args, **kwargs: [dict(sample, raw=frame)]
+    with env.store.transaction() as db:
+        previews._save(db, preview)
+        db.execute('UPDATE production_shot_previews SET video=? WHERE id=?', (raw, preview['id']))
+
+
+def test_first_and_middle_reuse_with_formal_preview_successor_and_refined_draft(env, monkeypatch):
+    source, project, target, previews, release = start_four_scene_reuse(env, monkeypatch)
+    env.runs.tick()  # Place scene 0.
+    env.runs.tick()  # Reserve the first formal preview.
+    run, first, first_snapshot, files = preview_fixture(env, target, 0, previews, release)
+    assert run['shot_preview_indices'] == [0, 1]
+    assert len(first['cut_placements']) == 1
+    assert first_snapshot['manifest']['frame_window']['start_frame'] == 0
+    assert first_snapshot['manifest']['sources'][0]['cut_placement'] == first['cut_placements'][0]
+    placed = first['cut_placements'][0]
+    source_package = env.creation.module_package(OWNER, placed['source_version_id'])
+    author_module = source_package['result']['module']
+    assert files['project/' + author_module['entry']] == author_module['files'][author_module['entry']].encode()
+    finish_preview(env, previews, first, first_snapshot)
+    env.runs.tick()  # Place scene 1.
+    env.runs.tick()  # Reserve the middle formal preview.
+    run, middle, middle_snapshot, middle_files = preview_fixture(env, target, 1, previews, release)
+    assert [receipt['source_version_id'] for receipt in middle['cut_placements']] == [
+        item['module_version_id'] for item in source['items'][:2]]
+    middle_manifest = json.loads(middle_files['project/manifest.json'])
+    assert middle_manifest['boundaries'][0]['at_frame'] == middle_snapshot['manifest']['frame_window']['start_frame']
+    assert middle_manifest['boundaries'][0]['objects'] == []
+    assert middle_manifest['boundaries'][0]['transition'] is None
+    finish_preview(env, previews, middle, middle_snapshot)
+    env.runs.tick()
+    scene2 = children(env, 'film_module_operations')[-1]
+    assert scene2['request_key'] == f"production-run:{target['id']}:module:2"
+    assert scene2['request']['predecessor_cut_placement'] == middle['cut_placements'][-1]
+    predecessor = scene2['document']['core_task']['film_context']['predecessor']
+    assert predecessor['module']['scene_id'] == run['items'][1]['scene_id']
+    assert predecessor['input_sha256'] == middle_snapshot['manifest']['sources'][1]['input_sha256']
+    finish_module(env, scene2['id'])
+    env.runs.tick()
+    if (child := children(env, 'film_module_operations')[-1])['id'] != scene2['id']:
+        finish_module(env, child['id'])
+    env.runs.tick()
+    draft = children(env, 'film_render_operations')[-1]
+    assert draft['request']['production_run_id'] == target['id']
+    assert draft['request']['shot_cut_placements'][:2] == middle['cut_placements']
+    final = finish_render(env, draft['id'])
+    env.runs.tick()
+    assert env.runs.get(OWNER, target['id'])['status'] == 'completed'
+    driver = ProductionRefinementDriver(env.store, env.facade,
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE, preflight=lambda _: None), env.path / 'review')
+    context = driver.freeze(OWNER, project['id'], dict(run_id=target['id'], version_id=draft['id'],
+        sha256=final['result']['sha256']))
+    state = dict(children=[dict(stage='module', status='queued', index=3)],
+        module_version_ids=context['module_version_ids'], kind='automatic', request={},
+        review=dict(issues=[], limitations=[]))
+    revise = driver._request('module', context, state)
+    child = env.creation.start_module(OWNER, project['id'], run['items'][3]['scene_id'], revise,
+                                      'staged-middle-prefix-refine')
+    state['module_version_ids'][3] = finish_module(env, child['id'])['version_id']
+    refine = driver._request('render', context, state)
+    assert refine['shot_cut_placements'] == middle['cut_placements']
+    revised = env.creation.start_render(OWNER, project['id'], refine, 'staged-middle-prefix-refined')
+    assert revised['status'] == 'queued'
+
+
+@pytest.mark.parametrize('accept_revision', [True, False])
+def test_preview_correction_of_a_placed_middle_scene_keeps_earlier_placement(env, monkeypatch, accept_revision):
+    source, project, target, previews, release = start_four_scene_reuse(env, monkeypatch)
+    env.runs.tick()
+    env.runs.tick()
+    _, first, first_snapshot, _ = preview_fixture(env, target, 0, previews, release)
+    finish_preview(env, previews, first, first_snapshot)
+    env.runs.tick()
+    env.runs.tick()
+    run, middle, middle_snapshot, _ = preview_fixture(env, target, 1, previews, release)
+    issues = [dict(severity='major', frame_ids=['sample-1'], observation='The density overlap is obscured.')]
+    finish_preview(env, previews, middle, middle_snapshot, issues=issues)
+    env.runs.tick()
+    correction = children(env, 'film_module_operations')[-1]
+    assert correction['request_key'] == f"shot-preview:{middle['id']}:correction"
+    assert 'base_module_version_id' not in correction['request']
+    assert issues[0]['observation'] in correction['request']['instruction']
+    assert correction['request']['predecessor_cut_placement'] == first['cut_placements'][0]
+    new_version = finish_module(env, correction['id'])['version_id']
+    env.runs.tick()
+    run = stored_run(env, target)
+    assert run['items'][1]['module_version_id'] == source['items'][1]['module_version_id']
+    second = previews.get(OWNER, run['id'], run['items'][1]['shot_preview']['revised_preview_id'])
+    second.update(release=release, project_revision=project['revision'])
+    assert second['cut_placements'] == first['cut_placements']
+    comparison = previews._snapshot(second, run, project)
+    finish_preview(env, previews, second, comparison, issues=[] if accept_revision else issues,
+        comparison=dict(aligned_frames=[{'time_seconds': .125}], baseline=dict(issues=issues)))
+    env.runs.tick()
+    run = stored_run(env, target)
+    assert run['items'][0]['cut_placement'] == first['cut_placements'][0]
+    selected = new_version if accept_revision else source['items'][1]['module_version_id']
+    assert run['items'][1]['module_version_id'] == run['items'][1]['shot_preview']['selected_version_id'] == selected
+    assert ('cut_placement' in run['items'][1]) is not accept_revision
+    successor = children(env, 'film_module_operations')[-1]['request']
+    assert successor['predecessor_version_id'] == selected
+    assert ('predecessor_cut_placement' in successor) is not accept_revision

@@ -139,8 +139,11 @@ class ProductionRunStore:
                 audio_reuse_sha256=run['audio_reuse_sha256'], work_budget=deepcopy(run['work_budget']))
         if 'staged_recording_reuse' in run:
             result['staged_recording_reuse'] = deepcopy(run['staged_recording_reuse'])
-        if raw_items and (placement := raw_items[-1].get('cut_placement')):
-            result['final_cut_placement'] = deepcopy(placement)
+        placements = [item['cut_placement'] for item in raw_items if 'cut_placement' in item]
+        if placements:
+            result['shot_cut_placements'] = deepcopy(placements)
+            if placements[-1]['target_index'] == len(raw_items) - 1:
+                result['final_cut_placement'] = deepcopy(placements[-1])
         if staged_review := run.get('staged_review'):
             result['staged_preview_review'] = dict(candidate_version_id=staged_review['candidate_version_id'],
                 outstanding=deepcopy(staged_review.get('outstanding', [])))
@@ -2349,7 +2352,7 @@ class ProductionRunStore:
             item.update(motion_version_id=version_id, status='completed', error=None)
 
     def _sync_module(self, run, intent, child):
-        from .creative_film_module_contract import validate_module_package, predecessor_from_package
+        from .creative_film_module_contract import validate_module_package
         index = intent['index']
         item = run['items'][index]
         version_id = child.get('version_id')
@@ -2360,8 +2363,20 @@ class ProductionRunStore:
                 'production_run_module_package_changed', 409)
             return
         package = validate_module_package(self._film_service().module_package(run['owner'], version_id))
-        predecessor = None if index == 0 else predecessor_from_package(self._frozen_module_package(run, index - 1))
-        self._bind_module_result(run, index, child, package, predecessor)
+        self._bind_module_result(run, index, child, package, self._film_predecessor(run, index))
+
+    def _film_predecessor(self, run, index):
+        if index == 0:
+            return None
+        if placement := run['items'][index - 1].get('cut_placement'):
+            from .film_cut_placement import _verified_cut, placed_predecessor
+            film = self._film_service()
+            creation = getattr(film, 'creation', film)
+            with self.store.transaction() as db:
+                _, source, projected = _verified_cut(creation, db, run, index - 1, placement)
+            return placed_predecessor(source, projected)
+        from .creative_film_module_contract import predecessor_from_package
+        return predecessor_from_package(self._frozen_module_package(run, index - 1))
 
     @staticmethod
     def _bind_module_result(run, index, child, package, predecessor):
@@ -2381,6 +2396,7 @@ class ProductionRunStore:
             module_package_sha256=checksum, module_input_sha256=package['input_sha256'],
             module_engine=module['engine'], module_status='completed',
             status='completed', error=None)
+        item.pop('cut_placement', None)
 
     @staticmethod
     def _validate_film_draft(run, child):
@@ -2593,8 +2609,13 @@ class ProductionRunStore:
             configuration_sha256=configuration_sha256)
         if 'word_keywords' in run:
             result['word_keywords'] = deepcopy(run['word_keywords'])
-        if placement := run['items'][-1].get('cut_placement'):
-            result['final_cut_placement'] = deepcopy(placement)
+        placements = [item['cut_placement'] for item in run['items'] if 'cut_placement' in item]
+        if placements:
+            from .film_cut_placement import SCHEMA
+            if placements[0]['schema'] == SCHEMA:
+                result['final_cut_placement'] = deepcopy(placements[0])
+            else:
+                result['shot_cut_placements'] = deepcopy(placements)
         if 'source_runtime_admission_receipt' in run:
             result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
         if exported is not None:
@@ -2630,6 +2651,8 @@ class ProductionRunStore:
                 'shape what the viewer should understand and what the frame must show.'
                 if 'communication_objective' in run['film']['scenes'][index] else ''),
             configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if index and (placement := run['items'][index - 1].get('cut_placement')):
+            result['predecessor_cut_placement'] = deepcopy(placement)
         if 'staged_narration' in run:
             result['instruction'] = '\n\n'.join(filter(None, (
                 result['instruction'], ProductionRunStore._staged_cue_instruction(run, index))))
@@ -2653,22 +2676,22 @@ class ProductionRunStore:
         self.store.start_audio(run['owner'], run['items'][intent['index']]['scene_id'],
                                request, intent['key'], **override)
 
-    def _try_final_cut(self, run, request):
-        from .film_cut_placement import resolve_final_cut
+    def _try_shot_cut(self, run, request):
+        from .film_cut_placement import resolve_shot_cut
         from .hyperframes_film_project import module_identity
 
         film = self._film_service()
         creation = getattr(film, 'creation', film)
         try:
             with self.store.transaction() as db:
-                receipt, version, package, module = resolve_final_cut(creation, db, run,
+                receipt, version, package, module = resolve_shot_cut(creation, db, run,
                     source_run_id=run['reuse_staged_final_cut_from_run_id'], author_request=request)
         except ServiceError as error:
             if error.code not in {'film_final_cut_placement_invalid',
                                   'production_run_staged_recording_reuse_invalid', 'not_found'}:
                 raise
             return False
-        run['items'][-1].update(status='completed', error=None, module_status='completed',
+        run['items'][request['current_scene_index']].update(status='completed', error=None, module_status='completed',
             module_version_id=version['id'], module_package_sha256=version['package_sha256'],
             module_input_sha256=package['input_sha256'], module_sha256=module_identity(module),
             module_engine=module['engine'], cut_placement=receipt)
@@ -2757,10 +2780,10 @@ class ProductionRunStore:
         intent = run['intents'].get(name)
         revision = project['revision'] if intent is None or intent['request'] is None else intent['request']['expected_revision']
         request = self._film_child_request(run, phase, index, revision)
-        if (phase == 'module' and index == len(run['items']) - 1 and intent is None
+        if (phase == 'module' and intent is None
                 and 'reuse_staged_final_cut_from_run_id' in run):
             self._require_film_configuration(run)
-            if self._try_final_cut(run, request):
+            if self._try_shot_cut(run, request):
                 return
         if intent and 'previous_content_sha256' in intent:
             require(intent['previous_content_sha256'] == digest(

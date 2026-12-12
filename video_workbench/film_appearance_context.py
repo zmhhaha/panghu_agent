@@ -53,7 +53,7 @@ STRUCTURED_GUIDANCE = (
 )
 
 
-def predecessor_appearance_reference(core_task, package):
+def predecessor_appearance_reference(core_task, package, *, placed_module=None):
     """Bind a complete original module to the exact already-selected predecessor.
 
     The business store resolves ``package`` under its owner/project/previous
@@ -63,7 +63,7 @@ def predecessor_appearance_reference(core_task, package):
     from .creative_film_module_contract import validate_module_package
     core = validate_core_task(core_task)
     package = validate_module_package(package)
-    module = package['result']['module']
+    module = placed_module if placed_module is not None else package['result']['module']
     metadata = module_metadata(module)
     expected = dict(module=metadata, module_sha256=digest(metadata),
         input_sha256=package['input_sha256'], result_sha256=package['result_sha256'])
@@ -83,7 +83,7 @@ def predecessor_appearance_reference(core_task, package):
     return reference
 
 
-def attach_structured_predecessor_appearance(core_task, package=None):
+def attach_structured_predecessor_appearance(core_task, package=None, *, placed_module=None):
     """Upgrade only an already-validated explicit clock to the bounded v3 field.
 
     The reference is built from a real validated original package before the
@@ -94,10 +94,10 @@ def attach_structured_predecessor_appearance(core_task, package=None):
     core = validate_core_task(core_task)
     require(core['film_context']['schema'] == EXPLICIT_CONTEXT_SCHEMA,
         'film_appearance_structured_explicit_clock_required', 409)
-    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_CONTEXT_SCHEMA)
+    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_CONTEXT_SCHEMA, placed_module)
 
 
-def attach_structured_recording_predecessor_appearance(core_task, package=None):
+def attach_structured_recording_predecessor_appearance(core_task, package=None, *, placed_module=None):
     """Move complete source into typed v4 while retaining the original film.
 
     The recording-backed v1 film, audio versions, measured durations, beats,
@@ -107,15 +107,15 @@ def attach_structured_recording_predecessor_appearance(core_task, package=None):
     core = validate_core_task(core_task)
     require(core['film_context']['schema'] == CONTEXT_SCHEMA,
         'film_appearance_structured_recording_clock_required', 409)
-    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_RECORDING_CONTEXT_SCHEMA)
+    return _attach_structured_predecessor_appearance(core, package, STRUCTURED_RECORDING_CONTEXT_SCHEMA, placed_module)
 
 
-def _attach_structured_predecessor_appearance(core, package, schema):
+def _attach_structured_predecessor_appearance(core, package, schema, placed_module):
     if core['film_context']['current_scene_index'] == 0:
-        require(package is None, 'film_appearance_reference_predecessor_mismatch', 409)
+        require(package is None and placed_module is None, 'film_appearance_reference_predecessor_mismatch', 409)
         reference = None
     else:
-        reference = predecessor_appearance_reference(core, package)
+        reference = predecessor_appearance_reference(core, package, placed_module=placed_module)
     core['film_context'].update(schema=schema, predecessor_appearance=reference)
     if reference is not None:
         original = core['scene']['instruction']

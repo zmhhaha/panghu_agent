@@ -8,6 +8,7 @@ import time
 from uuid import NAMESPACE_URL, uuid5
 
 from agent_service.contracts import ServiceError, digest
+from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
 from .staged_preview_evidence import (
     assess_preview, preview_binding, required_beat_checks, staged_beats,
@@ -138,6 +139,10 @@ class ProductionShotPreviews:
                        original_film_sha256=run['film_sha256'], status='queued',
                        baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
+            placements = [cut for item, version in zip(run['items'][:index + 1], versions, strict=True)
+                          if item['module_version_id'] == version and (cut := item.get('cut_placement'))]
+            if placements:
+                row['cut_placements'] = placements
             if frozen_scene.get('spatial_review'):
                 row['required_visual_checks'] = frozen_scene['spatial_review']
             if binding:
@@ -270,13 +275,17 @@ class ProductionShotPreviews:
         key = 'shot-preview:' + first['id'] + ':correction'
         child = self._module(run['owner'], key)
         if child is None:
+            placed = 'cut_placement' in item
             if 'correction_revision' not in state:
                 state.update(correction_revision=project['revision'], status='correction_queued')
                 runs._save(run)
             request = runs._film_module_request(run, index, state['correction_revision'])
-            request['base_module_version_id'] = state['original_version_id']
+            if not placed:
+                request['base_module_version_id'] = state['original_version_id']
+            instruction = ('Author a fresh module addressing the verified preview observations below.' if placed
+                else 'Review the supplied server preview evidence and improve the visible issues below.')
             request['instruction'] += (
-                '\nReview the supplied server preview evidence and improve the visible issues below. '
+                '\n' + instruction + ' '
                 'Use the existing shot clock and communication objective. Keep the strongest visual elements.\n'
                 + json.dumps(observations[:5], ensure_ascii=False)[:4000])
             self._start_correction(run, item, first, request, key)
@@ -333,10 +342,10 @@ class ProductionShotPreviews:
                 and revised_assessment['selected_option_sha256'] == staged['selected_option_sha256']
                 and all(beat['beat_id'] in repaired for beat in staged_failures))
         if use_revision:
-            from .creative_film_module_contract import predecessor_from_package, validate_module_package
+            from .creative_film_module_contract import validate_module_package
             if package is None:
                 package = validate_module_package(self.film.module_package(run['owner'], new_version))
-            predecessor = predecessor_from_package(runs._frozen_module_package(run, index - 1)) if index else None
+            predecessor = runs._film_predecessor(run, index) if index else None
             runs._bind_module_result(run, index, child, package, predecessor)
             item['module_operation_id'] = child['id']
             self._update_staged_assessment(run, index, state, second)
@@ -372,8 +381,13 @@ class ProductionShotPreviews:
             frame_window=first['snapshot_manifest']['frame_window'])
         evidence = freeze_revision_evidence(source=source, frames=[
             {key: row[key] for key in ('frame_id', 'time_seconds', 'sha256', 'raw')} for row in frames])
-        self.film.start_module(run['owner'], run['project_id'], item['scene_id'], request, key,
-                               revision_evidence=evidence)
+        options = dict(revision_evidence=evidence)
+        if 'cut_placement' in item:
+            from .film_cut_placement import admit_placed_revision
+            with self.store.transaction() as db:
+                admit_placed_revision(self.film.creation, db, run, first['index'], request, key, evidence['manifest'])
+            options = {}
+        self.film.start_module(run['owner'], run['project_id'], item['scene_id'], request, key, **options)
 
     def cancel(self, run):
         pending = False
@@ -409,6 +423,10 @@ class ProductionShotPreviews:
     def _snapshot(self, row, run, project):
         creation = self.film.creation
         with self.store.transaction() as db:
+            cuts = {receipt['target_index']: receipt for receipt in row.get('cut_placements', ())}
+            admit_render_cuts(creation, db, row['owner'], row['project_id'],
+                dict(production_run_id=row['run_id'], film=run['film'], film_sha256=row['original_film_sha256'],
+                     module_targets=run['module_targets'], module_version_ids=row['versions']), cuts)
             rows = [creation._version(db, row['owner'], version_id) for version_id in row['versions']]
             packages = [package for version, package in rows]
             recordings = creation._recordings(db, project, run['film'])
@@ -421,7 +439,7 @@ class ProductionShotPreviews:
             host_files=creation.host_files, trusted_host_sha256=creation.hosts, image=creation.image,
             project_revision=row['project_revision'], production_run_id=row['run_id'],
             preview_release=row['release'], word_keywords=run.get('word_keywords'),
-            ordinary_capture_policy=creation.configuration.get('capture_policy'))
+            ordinary_capture_policy=creation.configuration.get('capture_policy'), cut_placements=cuts)
 
     def _render(self, row, run, project):
         cancellation = self._cancel_event(row['id'])

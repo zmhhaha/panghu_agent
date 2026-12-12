@@ -33,7 +33,7 @@ def _sha(raw):
 def assemble_film_shot_preview(*, packages, film, film_sha256, recordings, assets,
         runtime_fingerprint, runtime_identity, module_targets, host_files,
         trusted_host_sha256, image, project_revision, production_run_id, preview_release,
-        timeout_seconds=600, word_keywords=None, ordinary_capture_policy=None):
+        timeout_seconds=600, word_keywords=None, ordinary_capture_policy=None, cut_placements=None):
     """Freeze the last stopped shot and its incoming transition for range rendering."""
     _require(type(preview_release) is dict, 'film_shot_preview_release_unavailable', 503)
     return assemble_film_production(packages=packages, film=film, film_sha256=film_sha256,
@@ -42,7 +42,7 @@ def assemble_film_shot_preview(*, packages, film, film_sha256, recordings, asset
         trusted_host_sha256=trusted_host_sha256, image=image, project_revision=project_revision,
         production_run_id=production_run_id, timeout_seconds=timeout_seconds,
         word_keywords=word_keywords, ordinary_capture_policy=ordinary_capture_policy,
-        _preview_release=preview_release)
+        cut_placements=cut_placements, _preview_release=preview_release)
 
 
 def _preview_projection(film, film_sha256, modules, boundaries, recordings, count):
@@ -109,7 +109,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
         target_configuration_sha256=None, execution_mode=None, word_keywords=None, ordinary_capture_policy=None,
-        final_cut_placement=None, _preview_release=None):
+        cut_placements=None, _preview_release=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -137,8 +137,9 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
     author_identity = identity
     bridge = source_runtime_admission_receipt is not None or source_runtime_admission is not None
     recorded_bridge = execution_mode is not None
-    _require(final_cut_placement is None or (type(final_cut_placement) is dict
-             and len(packages) >= 2 and not bridge and not preview), 'film_final_cut_placement_invalid', 409)
+    _require(cut_placements is None or (type(cut_placements) is dict and not bridge
+             and all(type(index) is int and 0 <= index < len(packages) for index in cut_placements)),
+             'film_final_cut_placement_invalid', 409)
     _require(not recorded_bridge or bridge, 'film_recorded_export_admission_required', 409)
     if preview:
         _require(not bridge and set(_preview_release) == {'image',
@@ -179,19 +180,18 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         'film_production_asset_inventory_invalid')
     asset_sha = {name: _sha(raw) for name, raw in assets.items()}
     frozen, modules, boundaries, sources = [], [], [], []
-    dimensions = None
+    dimensions = predecessor = previous_module = None
     for index, package in enumerate(packages):
         package = validate_module_package(package)
         document, result = package['input_document'], package['result']
         context, bounds = document['film_context'], document['constraints']
-        placement = final_cut_placement if index == len(packages) - 1 else None
+        placement = (cut_placements or {}).get(index)
         if placement is None:
             _require(context['film'] == film and context['film_sha256'] == film_sha256
                 and context['current_scene_index'] == index
                 and document['scene']['scene_id'] == rows[index]['scene_id'],
                 'film_production_package_order_mismatch', 409)
-            expected_previous = None if index == 0 else predecessor_from_package(frozen[-1])
-            _require(context['predecessor'] == expected_previous,
+            _require(context['predecessor'] == predecessor,
                 'film_production_exact_predecessor_mismatch', 409)
             _require(document['target'] == module_targets[index], 'film_production_target_mismatch', 409)
         _require(bounds['runtime_identity'] == author_identity, 'film_production_runtime_binding_mismatch', 409)
@@ -202,13 +202,19 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         _require(all(asset_sha.get(name) == checksum for name, checksum in document['assets'].items()),
             'film_production_asset_binding_mismatch', 409)
         if placement:
-            from .film_cut_placement import place_final_cut
-            module, boundary = place_final_cut(package, frozen[-1], film=film, film_sha256=film_sha256,
+            from .film_cut_placement import place_shot_cut, placed_predecessor
+            module, boundary = place_shot_cut(package, frozen[-1] if index else None, previous_module,
+                film=film, film_sha256=film_sha256,
                 target=module_targets[index], run_id=production_run_id, receipt=placement)
             modules.append(module)
-            boundaries.append(boundary)
+            if boundary is not None:
+                boundaries.append(boundary)
+            predecessor = placed_predecessor(package, module)
+            previous_module = module
         else:
             modules.append(result['module'])
+            previous_module = result['module']
+            predecessor = predecessor_from_package(package)
             incoming = result['incoming_boundary']
             if incoming is not None:
                 boundaries.append(incoming['boundary'])
