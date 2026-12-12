@@ -24,6 +24,40 @@ from agent_service.runtime.adapter import PiRuntime, RuntimeExecutionError, Runt
 from test_joint_plan_profile import document
 
 
+@pytest.mark.parametrize(('profile_name', 'step', 'code', 'expected'), [
+    (profile.CREATIVE_PROFILE, 'script', 'joint_plan_source_quote_not_found', 'joint_plan_source_quote_not_found'),
+    (profile.CREATIVE_PROFILE, None, 'joint_plan_source_quote_not_found', 'joint_plan_source_quote_not_found'),
+    (profile.CREATIVE_PROFILE, 'storyboard', 'joint_plan_source_quote_not_found', 'engine_error'),
+    (profile.TECHNICAL_PROFILE, None, 'joint_plan_source_quote_not_found', 'engine_error'),
+    (profile.CREATIVE_PROFILE, 'script', 'PRIVATE_EXCEPTION_CODE', 'engine_error'),
+])
+def test_native_script_outcome_retains_only_reviewed_contract_code(tmp_path, caplog,
+        profile_name, step, code, expected):
+    def fail(*_args):
+        error = ServiceError(code, 422)
+        error.args = ('PRIVATE_SOURCE_QUOTATION',)
+        raise error
+
+    def wire(request):
+        return dict(timeout_seconds=request.timeout_seconds,
+                    execution_deadline_at=request.deadline_at.isoformat())
+
+    runtime = SimpleNamespace(profile=SimpleNamespace(execute_native_stages=fail))
+    stopped = []
+    stopper = SimpleNamespace(stop=stopped.append,
+        prove_stopped=lambda identity: StopEvidence(identity, True, ('fixture-writer',)))
+    driver = PiDriver(runtime, stopper, enabled=True, wire_builder=wire)
+    request = EngineRequest(str(uuid4()), profile_name, {} if step is None else {'step': step}, 60,
+        datetime.now(timezone.utc) + timedelta(seconds=90))
+    outcome = driver.execute(request, tmp_path, lambda _event: None, Event())
+    assert outcome.status == 'failed' and outcome.error_code == expected
+    assert outcome.stopped and stopped == [request.execution_id]
+    assert 'PRIVATE_SOURCE_QUOTATION' not in caplog.text
+    assert 'PRIVATE_EXCEPTION_CODE' not in caplog.text
+    if expected == 'joint_plan_source_quote_not_found':
+        assert expected in caplog.text
+
+
 @pytest.mark.parametrize('interruption',
     [None, 'invalid', 'timed_out', 'cancelled', *MODEL_REQUEST_BUDGET_CODES])
 @pytest.mark.parametrize('revision', [profile._LEGACY_INSTRUCTION_REVISION,

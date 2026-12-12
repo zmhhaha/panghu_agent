@@ -61,6 +61,8 @@ _NAMED_CATEGORIES = {'RuntimeExecutionError': 'runtime_error', 'ProfileError': '
                      'TransportError': 'http_transport_error', 'ProtocolError': 'http_protocol_error',
                      'RequestError': 'http_request_error', 'HTTPStatusError': 'http_status_error'}
 
+STAGED_SCRIPT_OUTPUT_CODES = frozenset({'joint_plan_source_quote_not_found'})
+
 # Contract error identities emitted by the staged plan validators.
 STAGED_JOINT_PLAN_OUTPUT_CODES = frozenset({
     'invalid_explanation_contract',
@@ -112,7 +114,7 @@ SAFE_OUTPUT_CODES = frozenset({'invalid_workflow_evidence',
     'learning_output_manifest_file_invalid', 'learning_output_json_invalid',
     'learning_source_manifest_invalid', 'learning_source_file_invalid', 'learning_source_utf8_invalid',
     'learning_source_javascript_syntax_invalid', 'learning_source_syntax_check_unavailable'}) | STAGED_JOINT_PLAN_OUTPUT_CODES
-_CODES = _CODES | SAFE_OUTPUT_CODES
+_CODES = _CODES | SAFE_OUTPUT_CODES | STAGED_SCRIPT_OUTPUT_CODES
 
 
 def log_pi_model_failure(message: dict) -> None:

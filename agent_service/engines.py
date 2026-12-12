@@ -17,7 +17,8 @@ import threading
 import time
 from typing import Any, Callable, Protocol
 
-from .diagnostics import log_execution_failure
+from .contracts import ServiceError
+from .diagnostics import STAGED_SCRIPT_OUTPUT_CODES, log_execution_failure
 
 
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
@@ -220,6 +221,7 @@ class PiDriver(_BaseDriver):
         outcome = NativeOutcome("failed", error_code="engine_error")
         end = self._budget(request)
         diagnostic_stage = 'check_request'
+        staged = None
         try:
             self._check(cancel, end)
             if not self.enabled or self.runtime is None or self.wire_builder is None:
@@ -282,10 +284,16 @@ class PiDriver(_BaseDriver):
             # Only reviewed runtime error categories are retained; exception text
             # may include credentials, input material or host paths.
             code = getattr(exc, "code", "engine_error")
-            if code not in {"cancelled", "timed_out", "runtime_not_ready", "runtime_busy",
-                            "runtime_exit", "runtime_protocol_error", "runtime_idle_timeout",
-                            "runtime_output_limit", "process_safety_unverified", "model_error",
-                            "model_http_transient", "model_mismatch"}:
+            safe_script_output = (type(code) is str and code in STAGED_SCRIPT_OUTPUT_CODES
+                and isinstance(exc, ServiceError) and exc.status == 422
+                and diagnostic_stage == 'execute_native' and callable(staged)
+                and request.profile == 'video.joint-plan-creative.v1'
+                and request.payload.get('step') in (None, 'script'))
+            if not safe_script_output and (type(code) is not str or code not in {
+                    "cancelled", "timed_out", "runtime_not_ready", "runtime_busy",
+                    "runtime_exit", "runtime_protocol_error", "runtime_idle_timeout",
+                    "runtime_output_limit", "process_safety_unverified", "model_error",
+                    "model_http_transient", "model_mismatch"}):
                 code = "engine_error"
             outcome = NativeOutcome(code if code in {"cancelled", "timed_out"} else "failed", error_code=code)
         finally:
