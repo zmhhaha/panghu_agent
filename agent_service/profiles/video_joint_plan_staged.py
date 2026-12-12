@@ -17,6 +17,7 @@ from .video_joint_plan_mixed import (
     BUNDLE_MANIFEST_SHA256, BUNDLE_REVISION, RESULT_NAME as TECHNICAL_RESULT_NAME, verified_bundle,
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
+from .video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
@@ -190,6 +191,57 @@ _TECHNICAL_CONTINUITY_GUIDANCE = (
     'groups and across segments. Describe technical choices that carry the transitions forward.'
 )
 
+_SILENT_SCRIPT_PROMPT = (
+    'This brief requires no narration. Plan a script as a sequence of visual ideas using diagrams, '
+    'changes and short on-screen labels to communicate every essential fact. Keep the sum of the '
+    'script segment frame counts, ceil(duration_seconds * 24) per segment, within the frozen '
+    'binding.silent_brief.duration_range_frames.'
+)
+
+_SILENT_STORYBOARD_PROMPT = (
+    'The narration step is skipped. Return exactly visual_setting_sha256 and shots, with optional '
+    'wikiskill_uses. Copy the frozen visual_setting_sha256 printed below. Cover every script segment '
+    'and its full 24 fps frame interval in order. Each shot has exactly segment_id, shot_id, '
+    'start_frame, end_frame, visual_description, visual_relation, expression, delivery_note, '
+    'visual_steps, spatial_review, technique_priority, technique_reason, entry_state, exit_state, '
+    'change_reason, visual_beats and cues. Use stable lowercase ASCII IDs. Use consecutive nonempty '
+    'half-open shot ranges relative to the script segment, starting at zero through '
+    'ceil(duration_seconds * 24). Each shot has 1–16 visual_beats {id,start_frame,end_frame,description}, '
+    'with nonoverlapping ranges relative to that shot, and 1–16 cues {id,beat_id,frame}, one or '
+    'more per shot. Cue IDs are unique across the film and frames inside their beats. Use concrete '
+    'visible actions and enough on-screen labels to carry the source facts without voice. '
+    'Use short technical prose. Spatial review is null or 1–3 checks {id,description} using '
+    'spatial_structure, lighting or visual_readability. Choose ordinary or key technique_priority, '
+    'and give a reason for each key shot.'
+)
+
+_SILENT_TECHNICAL_PROMPT = (
+    'Read the frozen technical input with read_inputs. This film has no narration. Preserve every '
+    'shot and visual cue from creative_result.stages exactly. Write one JSON object to output.json '
+    'in the project language. Return exactly schema_version, input_sha256, shot_selections, '
+    'scene_groups, resource_placements, resource_goals, skill_decisions and warnings. Use '
+    + SILENT_TECHNICAL_RESULT_SCHEMA + ' and copy the technical task SHA-256 as input_sha256. '
+    'Per shot return {shot_id,rendering_choices,layers,resource_needs,implementation} in board order. '
+    'Rendering choices are {schema:"video.rendering-choices.v1",preferred_engine,options:[spatial '
+    'rendering intent objects]}. Each layer is {engine,purpose}. Choose only engines and features '
+    'admitted for silent HyperFrames. Group consecutive shots within each segment only when one '
+    'module can cover all of them. Each group is {shot_ids,rendering_choices,options}. Each options '
+    'entry is {engine,reason,case_package_sha256}, in the same order as rendering choices. '
+    'Use null for original implementation or a read case used by a key shot. At most one '
+    'skill_search and three skill_read calls total. Account for actually read Skill roots with '
+    '{package_sha256,action,reason,shot_ids}, actions apply, adapt or reject. Rejections have '
+    'empty shot_ids. Only if binding.silent_manim_available is true, add optional pre-rendered '
+    'Manim resources as {resource_id,shot_id,start_frame,frame_count}. The frame range is relative '
+    'to the referenced shot with 1–60 frames within its length. Count one asset per frame plus '
+    'one per resource. The total is at most 63 assets per production scene and 126 per film. '
+    'resource_goals maps each resource_id to its concrete visible outcome. Return empty resource_placements and '
+    'resource_goals when unused. Never claim resources or previews already exist.'
+)
+
+SILENT_PROMPT_SHA256S = dict(script=digest(_SILENT_SCRIPT_PROMPT),
+    storyboard=digest(dict(prompt=_SILENT_STORYBOARD_PROMPT, continuity=_VISUAL_CONTINUITY_GUIDANCE)),
+    technical=digest(dict(prompt=_SILENT_TECHNICAL_PROMPT, continuity=_TECHNICAL_CONTINUITY_GUIDANCE)))
+
 _TECHNICAL_SHOT_PROMPT = (
     'Call read_inputs to read the frozen technical input with creative_input.planning_input and '
     'creative_result.stages[].result. Write one JSON object to output.json using the project language. '
@@ -267,6 +319,10 @@ def _verify_instruction_binding(creative_input, task):
     expected = _PROMPT_SHA256S_BY_REVISION[revision]
     require(binding.get('instruction_revision') == revision
         and binding.get('prompt_sha256s') == expected, 'joint_plan_instruction_binding_mismatch')
+    silent = 'silent_brief' in binding
+    require(silent == (task.get('audio_mode') == 'silent')
+        and (not silent or binding.get('silent_prompt_sha256s') == SILENT_PROMPT_SHA256S),
+        'joint_plan_instruction_binding_mismatch')
 
 
 def _scoped_wikiskills(task):
@@ -281,8 +337,10 @@ def _validate_task_fields(task, checksums, *, optional=()):
 
 
 def _validate_task(task):
-    _validate_task_fields(task, {'input_sha256'}, optional=('step',))
+    _validate_task_fields(task, {'input_sha256'}, optional=('step', 'audio_mode'))
     creative_task_steps(task)
+    require('audio_mode' not in task or task['audio_mode'] == 'silent'
+        and task.get('step') in ('script', 'storyboard'), 'joint_plan_staged_task_invalid')
 
 
 def _add_instruction_revision(task, binding):
@@ -295,6 +353,8 @@ def _creative_prompt(stage, task):
     revision = task.get('instruction_revision')
     body = (_STORYBOARD_SHOT_PROMPT if stage == 'storyboard'
             and revision in MULTI_SHOT_INSTRUCTION_REVISIONS else _CREATIVE_PROMPTS[stage])
+    if task.get('audio_mode') == 'silent':
+        body = _SILENT_STORYBOARD_PROMPT if stage == 'storyboard' else body + '\n' + _SILENT_SCRIPT_PROMPT
     prompt = _CREATIVE_PROMPT_PREFIX + '\n' + body
     if _scoped_wikiskills(task):
         prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
@@ -315,21 +375,28 @@ def creative_task(document, input_sha256):
 def creative_step_task(document, input_sha256):
     validate_creative_step_input(document)
     task = dict(input_sha256=input_sha256, step=document['step'])
-    _add_instruction_revision(task, document['creative_input']['binding'])
+    binding = document['creative_input']['binding']
+    _add_instruction_revision(task, binding)
+    if 'silent_brief' in binding:
+        task['audio_mode'] = 'silent'
     _validate_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
 
 
 def _validate_technical_task(task):
-    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'})
+    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode',))
+    require('audio_mode' not in task or task['audio_mode'] == 'silent', 'joint_plan_staged_task_invalid')
 
 
 def technical_task(document, input_sha256):
     validate_technical_input(document)
     task = dict(input_sha256=input_sha256,
                 planning_input_sha256=digest(document['creative_input']['planning_input']))
-    _add_instruction_revision(task, document['creative_input']['binding'])
+    binding = document['creative_input']['binding']
+    _add_instruction_revision(task, binding)
+    if 'silent_brief' in binding:
+        task['audio_mode'] = 'silent'
     _validate_technical_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
@@ -537,7 +604,8 @@ class VideoJointPlanCreativeProfile:
             # workspace under the private attempt root before starting another.
             stage_workspace = _archive_stage_workspace(runtime_profile, workspace, stage)
             raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
-            if stage == 'storyboard' and wire['task'].get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
+            if (stage == 'storyboard' and task.get('audio_mode') != 'silent'
+                    and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION):
                 raw = pin_storyboard_cue_offsets(raw, prior['narration'])
             output = validate_creative_stage(stage, raw, creative_input['planning_input'],
                 prior, binding=creative_input['binding'])
@@ -630,6 +698,10 @@ class VideoJointPlanTechnicalProfile:
                 'For an affected scene group, preserve unrelated per-shot selections while updating the whole-scene '
                 'choice. Read the Skill roots for any case cited in this new result within the total tool budget.'
             )
+            if task.get('audio_mode') == 'silent':
+                runtime_profile._stage_prompt += (
+                    '\nReview binding.technical_feedback. Keep resource placements and goals '
+                    'outside changed scene groups exactly as in technical_revision_source.')
         try:
             with _model_input_view(self, runtime_profile, TECHNICAL_INPUT_NAME, view,
                                   files=bundle_files(snapshot, packages)):
@@ -654,6 +726,10 @@ class VideoJointPlanTechnicalProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
+        if task.get('audio_mode') == 'silent':
+            return (_SILENT_TECHNICAL_PROMPT + '\n' + _TECHNICAL_CONTINUITY_GUIDANCE
+                + '\nTechnical task SHA-256: ' + task['input_sha256'] + '\n\nFrozen rendering capabilities:\n'
+                + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         revision = task.get('instruction_revision')
         if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
             prompt = _TECHNICAL_SHOT_PROMPT
@@ -689,6 +765,6 @@ class VideoJointPlanTechnicalProfile:
                  if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         validated = validate_technical_result(result, document, read_package_sha256s=reads,
             tool_evidence_sha256=evidence['sha256'])
-        artifact = validated.get('technical_result', validated)
+        artifact = validated.get('silent_technical_result', validated.get('technical_result', validated))
         return [InlineFile.from_bytes(TECHNICAL_RESULT_NAME, canonical_bytes(artifact)),
                 InlineFile.from_bytes(TECHNICAL_EVIDENCE_NAME, canonical_bytes(evidence))]

@@ -83,12 +83,13 @@
           <div class="brief-content">
             <div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div>
             <div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div>
+            <div id="workflow-brief-audio-summary" hidden><h3>声音方式</h3><p id="workflow-brief-audio-value"></p></div>
           </div>
         </details>
         <details class="explanation-panel joint-plan-panel" id="joint-plan-panel" hidden open>
-          <summary><span>整片制作方案</span><small>先策划剧本、旁白与画面，再审阅整份方案</small><span aria-hidden="true">⌄</span></summary>
+          <summary><span>整片制作方案</span><small id="joint-plan-summary">先策划剧本、旁白与画面，再审阅整份方案</small><span aria-hidden="true">⌄</span></summary>
           <div class="explanation-content">
-            <p class="field-note">补充观众、理解目标和必须遵守的要求。Agent 根据主题和参考资料原创剧本与旁白，并安排画面和衔接。</p>
+            <p class="field-note" id="joint-plan-brief-note">补充观众、理解目标和必须遵守的要求。Agent 根据主题和参考资料原创剧本与旁白，并安排画面和衔接。</p>
             <form id="joint-plan-form">
               <div class="explanation-brief-grid"><label>讲给谁听 <span class="optional">选填</span><input id="joint-plan-audience" maxlength="300" placeholder="例如，听过 GPU，但不了解它与 CPU 如何分工的观众"></label><label>讲述方式<select id="joint-plan-tone"><option value="conversational">自然口语 · 便于理解</option><option value="precise">严谨说明 · 清楚准确</option><option value="storytelling">循序讲述 · 用过程解释</option></select></label></div>
               <label>希望观众看完能理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如，能解释为什么同一项工作会先由 CPU 调度，再交给 GPU 并行处理。"></textarea></label>
@@ -354,17 +355,20 @@
     </main>
   </div>
 
-  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">填写主题和参考资料</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>想讲清的主题与参考资料<textarea id="new-script" name="script" rows="6" required maxlength="50000" aria-describedby="new-script-note" placeholder="先写想讲清的问题，例如 CPU 和 GPU 为什么擅长不同工作。也可附上参考链接、事实、数据或摘录。" data-testid="new-script"></textarea></label><p class="field-note" id="new-script-note">一句话写清主题即可。参考正文用于核对事实，Agent 会据此起草剧本和旁白。</p><label>视觉与讲解方向 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的视觉与讲解方向。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
+  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">填写主题和参考资料</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>想讲清的主题与参考资料<textarea id="new-script" name="script" rows="6" required maxlength="50000" aria-describedby="new-script-note" placeholder="先写想讲清的问题，例如 CPU 和 GPU 为什么擅长不同工作。也可附上参考链接、事实、数据或摘录。" data-testid="new-script"></textarea></label><p class="field-note" id="new-script-note">一句话写清主题即可。参考正文用于核对事实，并作为剧本和画面策划的依据。</p><label>视觉与讲解方向 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的视觉与讲解方向。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
 把关键词、关系图和准确标识融入画面，不要把整段旁白放到画面上。
-旁白使用口语短句，先解释再引入术语，必要时用贴切类比；技术路径和代码标识不逐字念。
+有旁白时，使用口语短句，先解释再引入术语，技术路径和代码标识不逐字念。无旁白时，用画面变化交代信息顺序。
 准确表达参考资料中的事实和术语含义，密集内容分段讲解。
-使用清晰布局和大字号，让图形、对象与关系随讲解逐步展开。
+使用清晰布局和大字号，让图形、对象与关系逐步展开。
 每个变化都服务于理解，不堆叠装饰动画，不把整段旁白逐字展示。</textarea></label>
       <fieldset class="workflow-mode-choices">
         <legend>推进方式</legend>
         <label><input type="radio" name="workflow_mode" id="workflow-manual" value="manual" checked><span><strong>逐步确认（默认）</strong><small>每阶段完成后暂停，等待你确认。</small></span></label>
         <label><input type="radio" name="workflow_mode" id="workflow-automatic" value="automatic"><span><strong>全程自动</strong><small>自动策划、制作和审阅，完成后可获取成片。</small></span></label>
       </fieldset>
+      <label id="new-brief-audio-choice" hidden>声音方式
+        <select id="new-brief-audio-mode" name="audio_mode"><option value="narration">有旁白</option><option value="silent">无旁白，按画面节拍策划</option></select>
+      </label>
       <p class="message error-message" id="create-error" role="alert" hidden></p><div class="dialog-actions"><button class="button secondary" id="cancel-create-project" type="button">取消</button><button class="button primary" id="submit-create-project" type="submit" data-testid="submit-create-project">创建项目 <span aria-hidden="true">→</span></button></div></form></dialog>
   <dialog id="workflow-brief-editor" aria-labelledby="workflow-brief-editor-heading">
     <form id="workflow-brief-form">
@@ -375,6 +379,9 @@
       <p id="workflow-brief-editor-help" class="field-note">可以改写需求，也可以把参考正文或关键事实粘贴到末尾。</p>
       <label>视觉与讲解方向 <span class="optional">选填</span>
         <textarea id="workflow-brief-style" name="style" rows="4" maxlength="4000"></textarea>
+      </label>
+      <label id="workflow-brief-audio-choice" hidden>声音方式
+        <select id="workflow-brief-audio-mode" name="audio_mode"><option value="narration">有旁白</option><option value="silent">无旁白，按画面节拍策划</option></select>
       </label>
       <p id="workflow-brief-editor-effect" class="field-note"></p>
       <p id="workflow-brief-editor-error" class="message error-message" role="alert" hidden></p>

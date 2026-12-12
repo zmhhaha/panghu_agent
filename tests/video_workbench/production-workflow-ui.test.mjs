@@ -137,3 +137,14 @@ test('an outdated plan returns to planning before accepting a fresh run', () => 
   assert.equal(getProductionWorkflow(planned, null, null, false, true).current, 'plan');
   assert.equal(getProductionWorkflow(planned, { ...run, current: true }, null, false, false).current, 'audio');
 });
+
+test('a silent brief and its adopted plan omit the audio stage before production', () => {
+  const silentBrief = getProductionWorkflow({ ...project, workflow_brief_audio_mode: 'silent' }, null, null);
+  assert.equal(silentBrief.current, 'brief');
+  assert.equal(silentBrief.route.includes('audio'), false);
+
+  const silentPlan = { ...planned, joint_plan: { ...planned.joint_plan, silent_handoff: {} } };
+  const ready = getProductionWorkflow(silentPlan, null, null);
+  assert.equal(ready.current, 'shots');
+  assert.equal(ready.route.includes('audio'), false);
+});

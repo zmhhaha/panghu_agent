@@ -10,6 +10,11 @@ from ..video_shot_objective import validate_communication_objective, validate_sp
 from .video_explanation_contract import _fields, _number, _pronunciation, _require, _strings, _text
 from .video_joint_plan_mixed_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, validate_joint_plan_input, validate_joint_plan_result,
+    validate_planning_skill_decisions,
+)
+from .video_joint_plan_silent_contract import (
+    SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION, silent_production_groups,
+    validate_silent_brief, validate_silent_storyboard, validate_silent_technical_resources,
 )
 from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256
 from .video_references import preserve_project_references
@@ -77,6 +82,10 @@ def validate_creative_input(document):
         _text(binding['whole_script_guidance'], 24000, empty=True)
     if 'use_wikiskill' in binding:
         _require(type(binding['use_wikiskill']) is bool, 'joint_plan_creative_binding_invalid')
+    if 'silent_brief' in binding:
+        validate_silent_brief(binding['silent_brief'])
+        _require(type(binding.get('silent_manim_available')) is bool and not binding.get('sound_references'),
+                 'joint_plan_silent_brief_required')
     _require(len(canonical_bytes(document)) <= MAX_CREATIVE_INPUT_BYTES, 'joint_plan_input_too_large')
     return deepcopy(document)
 
@@ -257,10 +266,16 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
     _require(stage in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
     _require(type(prior) is dict and set(prior) == set(CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]),
              'joint_plan_creative_step_order')
+    silent = 'silent_brief' in (binding or {})
     if stage == 'script':
         _validate_script(value, planning_input)
     elif stage == 'narration':
-        _validate_narration(value, prior['script'])
+        if silent:
+            _require(value == SKIPPED_NARRATION, 'joint_plan_silent_narration_must_skip')
+        else:
+            _validate_narration(value, prior['script'])
+    elif silent:
+        validate_silent_storyboard(value, prior['script'], planning_input)
     elif (binding or {}).get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS:
         has_continuity = binding['instruction_revision'] == VISUAL_CONTINUITY_INSTRUCTION_REVISION
         if has_continuity:
@@ -376,6 +391,8 @@ def _validate_step_feedback(step, feedback, prior, creative_input):
 def make_creative_step_input(creative_input, step, prior, feedback=None):
     creative_input = validate_creative_input(creative_input)
     creative_task_steps({'step': step})
+    _require(step != 'narration' or 'silent_brief' not in creative_input['binding'],
+             'joint_plan_silent_narration_must_skip')
     steps = CREATIVE_STAGES[:CREATIVE_STAGES.index(step)]
     document = dict(schema_version=CREATIVE_STEP_INPUT_SCHEMA, creative_input=creative_input, step=step,
                     prior=_creative_stage_rows(creative_input, prior, steps))
@@ -481,6 +498,13 @@ def validate_technical_input(document):
         revision = creative_input['binding'].get('staged_revision', {})
         code = 'joint_plan_technical_revision_source_invalid'
         _require(type(revision) is dict, code)
+        if 'silent_brief' in creative_input['binding']:
+            _fields(source, {'schema_version', 'shot_selections', 'scene_groups', 'resource_placements',
+                'resource_goals'})
+            _require(source['schema_version'] == TECHNICAL_REVISION_SOURCE_SCHEMA
+                     and revision.get('restart_step') == 'technical'
+                     and len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, code)
+            return deepcopy(document)
         fields = {'schema_version', 'shot_selections', 'scene_groups'}
         narration_revision = revision.get('restart_step') == 'narration'
         _fields(source, fields | {'affected_segment_ids'} if narration_revision else fields)
@@ -601,6 +625,8 @@ def validate_technical_result(result, technical_input, **evidence_options):
     creative_input = document['creative_input']
     planning = creative_input['planning_input']
     revision = creative_input['binding'].get('instruction_revision')
+    if 'silent_brief' in creative_input['binding']:
+        return _validate_silent_technical_result(result, document, **evidence_options)
     if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
         return _validate_multishot_result(result, document, **evidence_options)
     if revision == CREATIVE_EVIDENCE_INSTRUCTION_REVISION:
@@ -622,3 +648,35 @@ def validate_technical_result(result, technical_input, **evidence_options):
             else:
                 _require(actual[key] == value, code)
     return checked
+
+
+def _validate_silent_technical_result(result, document, *, read_package_sha256s=None,
+                                      tool_evidence_sha256=None):
+    _fields(result, {'schema_version', 'input_sha256', 'shot_selections', 'scene_groups',
+        'resource_placements', 'resource_goals', 'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'})
+    evidence = result['skill_tool_evidence_sha256']
+    _require(result['schema_version'] == SILENT_TECHNICAL_RESULT_SCHEMA
+             and result['input_sha256'] == digest(document), 'joint_plan_input_binding_mismatch')
+    _require(type(evidence) is str and re.fullmatch('[0-9a-f]{64}', evidence)
+             and (tool_evidence_sha256 is None or evidence == tool_evidence_sha256),
+             'joint_plan_skill_evidence_mismatch')
+    _require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'joint_plan_output_too_large')
+    source = document['creative_input']
+    planning = source['planning_input']
+    board = document['creative_result']['stages'][2]['result']
+    reads = set(read_package_sha256s or ())
+    _, groups = silent_production_groups(result, board, planning, reads)
+    validate_silent_technical_resources(result['resource_placements'], result['resource_goals'], board, groups,
+        manim=source['binding']['silent_manim_available'])
+    _strings(result['warnings'], 0, 30, 1000, prose=True)
+    scenes = [dict(shot_ids=ids, scene_segment_id='shot-' + digest(dict(segment_id=segment, shot_ids=ids))[:32],
+                   options=options)
+              for segment, ids, _, _, options in groups]
+    decisions = _staged_skill_decisions(result['skill_decisions'], board, dict(scenes=scenes))
+    if planning.get('skill_catalog') is not None:
+        validate_planning_skill_decisions(dict(skill_decisions=decisions, skill_tool_evidence_sha256=evidence),
+            planning['skill_catalog'], {row['scene_segment_id'] for row in scenes},
+            read_package_sha256s=reads, tool_evidence_sha256=evidence)
+    else:
+        _require(not decisions and not reads, 'joint_plan_skill_not_offered')
+    return dict(silent_technical_result=deepcopy(result), skill_decisions=decisions)

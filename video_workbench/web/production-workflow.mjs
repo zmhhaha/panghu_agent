@@ -45,9 +45,15 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false,
   const historical = !project.workflow_mode;
   const manual = project.workflow_mode === 'manual';
   const allowed = project.workflow_needs_plan ? null : run?.workflow_stages;
+  const silent = project.workflow_needs_plan || !project.joint_plan?.version_id
+    ? project.workflow_brief_audio_mode === 'silent'
+    : Boolean(project.joint_plan.silent_handoff || run?.audio_mode === 'silent');
+  const silentWithoutResources = !run && !project.workflow_needs_plan && project.joint_plan?.silent_handoff
+    && !project.joint_plan.resource_plan?.nodes?.length;
   const planned = Array.isArray(allowed)
     ? productionStages.filter(stage => allowed.includes(stage))
-    : historical ? historicalStages(run, project.joint_plan) : productionStages;
+    : (historical ? historicalStages(run, project.joint_plan) : productionStages)
+      .filter(stage => (!silent || stage !== 'audio') && (!silentWithoutResources || stage !== 'assets'));
   const route = ['brief', 'plan', ...planned, 'review', 'delivery'];
   const pending = run?.workflow_checkpoint;
   const delivered = Boolean(!project.workflow_needs_plan && run && adopted && (adopted.run_id === run.id
@@ -98,6 +104,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   const briefEditor = $('workflow-brief-editor');
   const briefScript = $('workflow-brief-script');
   const briefStyle = $('workflow-brief-style');
+  const briefAudio = $('workflow-brief-audio-mode');
   const briefSave = $('workflow-brief-save');
   const briefClose = $('workflow-brief-editor-close');
   const briefError = $('workflow-brief-editor-error');
@@ -300,6 +307,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       : run?.workflow_checkpoint === 'review' && reviewBusy ? '等待整片评审与打磨结束。' : '');
     $('workflow-status').hidden = !($('workflow-status').textContent);
     $('workflow-mode').textContent = historical ? '已有制作记录' : manual ? '逐步确认' : '全程自动';
+    const briefAudioMode = project.workflow_brief_audio_mode ?? (project.joint_plan?.silent_handoff ? 'silent' : 'narration');
+    $('workflow-brief-audio-summary').hidden = !value.silentPlanning && briefAudioMode !== 'silent';
+    $('workflow-brief-audio-value').textContent = briefAudioMode === 'silent' ? '无旁白，按画面节拍策划' : '有旁白';
     $('workflow-brief-actions').hidden = view !== 'brief';
     $('workflow-tools').hidden = !historical || historyOpen;
     $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : '逐镜工具';
@@ -412,6 +422,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   function currentBrief(project) {
     const saved = project.workflow_brief_draft ?? project;
     return { script: saved.script ?? '', style: saved.style ?? '',
+      audioMode: project.workflow_brief_audio_mode ?? 'narration',
       draftRevision: project.workflow_brief_draft?.revision ?? 0 };
   }
 
@@ -427,6 +438,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     briefEdit = { ...brief, projectId: project.id };
     briefScript.value = brief.script;
     briefStyle.value = brief.style;
+    const available = context().silentPlanning;
+    $('workflow-brief-audio-choice').hidden = !available && brief.audioMode !== 'silent';
+    briefAudio.value = brief.audioMode;
     $('workflow-brief-editor-effect').textContent = current === 'brief'
       ? '保存后请确认新版需求，再开始联合策划。'
       : '保存修改后请重新确认需求，后续阶段将从联合策划重新开始。之前的方案和产物仍可回看。'
@@ -454,17 +468,19 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     }
     const saved = currentBrief(project);
     if (saved.draftRevision !== briefEdit.draftRevision || saved.script !== briefEdit.script
-      || saved.style !== briefEdit.style) {
+      || saved.style !== briefEdit.style || saved.audioMode !== briefEdit.audioMode) {
       showBriefError('已有更新的资料。请复制本次修改，重新打开编辑窗口后合并。');
       return;
     }
     showBriefError('');
     briefPending = true;
-    briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefSave.disabled = true;
+    briefScript.disabled = briefStyle.disabled = briefAudio.disabled = briefClose.disabled = briefSave.disabled = true;
+    const body = { expected_revision: project.revision, script, style };
+    if (briefAudio.value !== saved.audioMode) body.audio_mode = briefAudio.value;
     try {
       await request('/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
         method: 'PATCH',
-        body: { expected_revision: project.revision, script, style },
+        body,
       });
       selection = null;
       toolsOpen = false;
@@ -476,7 +492,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     } finally {
       try { await refresh(); } catch (error) { onError(error); }
       briefPending = false;
-      briefScript.disabled = briefStyle.disabled = briefClose.disabled = briefSave.disabled = false;
+      briefScript.disabled = briefStyle.disabled = briefAudio.disabled = briefClose.disabled = briefSave.disabled = false;
       render();
     }
   });

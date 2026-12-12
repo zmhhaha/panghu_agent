@@ -1,10 +1,7 @@
 """Validate explicit no-narration candidates and project their production clock."""
 from copy import deepcopy
-from decimal import Decimal, ROUND_CEILING
-from itertools import groupby
 import argparse
 from pathlib import Path
-import re
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video import decode_video_json
@@ -16,9 +13,8 @@ from agent_service.profiles.video_joint_plan_mixed_contract import (
 from agent_service.profiles.video_joint_plan_staged_contract import (
     _validate_stage_wikiskill_uses, validate_creative_stage,
 )
-from agent_service.profiles.video_joint_plan_staged_scenes import (
-    MAX_PRODUCTION_SCENES, MAX_STORYBOARD_SHOTS, _scene_options, _shot_selections, _validate_visual_transition,
-    visual_setting_sha256,
+from agent_service.profiles.video_joint_plan_silent_contract import (
+    SKIPPED_NARRATION, _frame_range, _identify, validate_silent_storyboard, silent_production_groups,
 )
 from agent_service.profiles.video_references import reference_urls
 from agent_service.video_shot_objective import validate_spatial_review
@@ -34,21 +30,6 @@ CANDIDATE_SCHEMA = 'video.joint-plan-silent-candidate.v1'
 HANDOFF_SCHEMA = 'video.joint-plan-silent-handoff.v1'
 VIEW_SCHEMA = 'video.joint-plan-silent-view.v1'
 STAGES = ('script', 'narration', 'storyboard', 'technical')
-SKIPPED_NARRATION = dict(status='skipped', reason='silent_brief')
-_ID = re.compile('[a-z][a-z0-9_-]{0,39}')
-_SHOT_PROSE = ('visual_description', 'visual_relation', 'expression', 'delivery_note')
-_SHOT_FIELDS = {*_SHOT_PROSE, 'segment_id', 'shot_id', 'start_frame', 'end_frame', 'visual_steps',
-    'spatial_review', 'technique_priority', 'technique_reason', 'entry_state', 'exit_state',
-    'change_reason', 'visual_beats', 'cues'}
-
-
-def _identify(value, seen, code):
-    _require(type(value) is str and _ID.fullmatch(value) and value not in seen, code)
-    seen.add(value)
-
-
-def _frame_range(start, end, ceiling, code):
-    _require(type(start) is int and type(end) is int and 0 <= start < end <= ceiling, code)
 
 
 def _input(value):
@@ -77,69 +58,6 @@ def _input(value):
     return value
 
 
-def _validate_visual_beats(shot, cue_ids):
-    code = 'joint_plan_silent_beat_invalid'
-    duration = shot['end_frame'] - shot['start_frame']
-    beats = shot['visual_beats']
-    _require(type(beats) is list and 1 <= len(beats) <= 16, code)
-    by_id, seen, previous = {}, set(), 0
-    for beat in beats:
-        _fields(beat, {'id', 'start_frame', 'end_frame', 'description'})
-        _identify(beat['id'], seen, code)
-        _frame_range(beat['start_frame'], beat['end_frame'], duration, code)
-        _require(beat['start_frame'] >= previous, code)
-        _text(beat['description'], 360, prose=True)
-        by_id[beat['id']] = beat
-        previous = beat['end_frame']
-    cues = shot['cues']
-    code = 'joint_plan_silent_cue_invalid'
-    _require(type(cues) is list and 1 <= len(cues) <= 16, code)
-    for cue in cues:
-        _fields(cue, {'id', 'beat_id', 'frame'})
-        _identify(cue['id'], cue_ids, code)
-        beat = by_id.get(cue['beat_id']) if type(cue['beat_id']) is str else None
-        _require(beat is not None and type(cue['frame']) is int
-                 and beat['start_frame'] <= cue['frame'] < beat['end_frame'], code)
-
-
-def _storyboard(board, script, source):
-    required = {'visual_setting_sha256', 'shots'}
-    _require(type(board) is dict and required <= set(board) <= required | {'wikiskill_uses'},
-             'joint_plan_silent_storyboard_invalid')
-    _require(board['visual_setting_sha256'] == visual_setting_sha256(source, script),
-             'joint_plan_storyboard_visual_setting_mismatch')
-    shots = board['shots']
-    _require(type(shots) is list and 1 <= len(shots) <= MAX_STORYBOARD_SHOTS, 'joint_plan_storyboard_shot_count_invalid')
-    for shot in shots:
-        _fields(shot, _SHOT_FIELDS)
-    segments = script['segments']
-    groups = [(segment_id, list(group)) for segment_id, group in groupby(shots, key=lambda shot: shot['segment_id'])]
-    _require([segment_id for segment_id, _ in groups] == [segment['segment_id'] for segment in segments],
-             'joint_plan_storyboard_segment_order')
-    shot_ids, cue_ids, previous_exit = set(), set(), None
-    for (_, group), segment in zip(groups, segments, strict=True):
-        frames = int((Decimal(str(segment['duration_seconds'])) * FPS).to_integral_value(rounding=ROUND_CEILING))
-        end = 0
-        for shot in group:
-            _identify(shot['shot_id'], shot_ids, 'joint_plan_storyboard_shot_id_invalid')
-            _frame_range(shot['start_frame'], shot['end_frame'], frames, 'joint_plan_silent_shot_clock_invalid')
-            _require(shot['start_frame'] == end, 'joint_plan_silent_shot_clock_invalid')
-            end = shot['end_frame']
-            for key, limit in zip(_SHOT_PROSE, (8000, 800, 2000, 400), strict=True):
-                _text(shot[key], limit, empty=key == 'delivery_note', prose=True)
-            _strings(shot['visual_steps'], 1, 10, 500, prose=True)
-            if shot['spatial_review'] is not None:
-                validate_spatial_review(shot['spatial_review'])
-            _require(shot['technique_priority'] in ('ordinary', 'key'), 'joint_plan_storyboard_technique_priority_invalid')
-            _text(shot['technique_reason'], 400, empty=shot['technique_priority'] == 'ordinary', prose=True)
-            _validate_visual_transition(shot, previous_exit)
-            previous_exit = shot['exit_state']
-            _validate_visual_beats(shot, cue_ids)
-        _require(end == frames, 'joint_plan_silent_shot_clock_invalid')
-    if 'wikiskill_uses' in board:
-        _validate_stage_wikiskill_uses('storyboard', board, source, {})
-
-
 def _frame_placements(requests, shot_clock):
     code = 'joint_plan_silent_resource_placement_invalid'
     _require(type(requests) is list and len(requests) <= 96, code)
@@ -163,25 +81,10 @@ def _project(content, outputs, read_package_sha256s):
     resources = technical['resource_placements']
     _require(type(resources) is list and len(resources) <= 96 and all(type(row) is dict for row in resources),
              'joint_plan_silent_resource_placement_invalid')
-    allowed = set(planning['allowed_engines'])
-    shots = board['shots']
-    selections = _shot_selections(technical['shot_selections'], shots, allowed)
+    selections, groups = silent_production_groups(technical, board, planning, read_package_sha256s)
     segments = {row['segment_id']: row for row in script['segments']}
-    groups = technical['scene_groups']
-    _require(type(groups) is list and 1 <= len(groups) <= MAX_PRODUCTION_SCENES,
-             'joint_plan_production_scene_count_invalid')
-    scenes, mapping, shot_clock, offset, cursor = [], [], {}, 0, 0
-    for group in groups:
-        _fields(group, {'shot_ids', 'rendering_choices', 'options'})
-        shot_ids = group['shot_ids']
-        _require(type(shot_ids) is list and bool(shot_ids), 'joint_plan_scene_shot_coverage')
-        rows = shots[offset:offset + len(shot_ids)]
-        _require(shot_ids == [shot['shot_id'] for shot in rows], 'joint_plan_scene_shot_coverage')
-        segment_id = rows[0]['segment_id']
-        _require(all(shot['segment_id'] == segment_id for shot in rows), 'joint_plan_scene_shot_coverage')
-        offset += len(shot_ids)
-        choices, evidence = _scene_options(group, [selections[shot_id] for shot_id in shot_ids],
-                                           allowed, read_package_sha256s)
+    scenes, mapping, shot_clock, cursor = [], [], {}, 0
+    for segment_id, shot_ids, rows, choices, evidence in groups:
         has_resources = any(row.get('shot_id') in shot_ids for row in resources)
         for option in choices['options']:
             admission = planning_admission(option, capabilities, has_resources=has_resources)
@@ -210,7 +113,6 @@ def _project(content, outputs, read_package_sha256s):
             shot_clock[shot['shot_id']] = dict(scene_id=scene_id, scene_start_frame=local, start_frame=cursor + local,
                 frame_count=shot['end_frame'] - shot['start_frame'], visual_beats=shot['visual_beats'], cues=shot['cues'])
         cursor += frame_count
-    _require(offset == len(shots), 'joint_plan_scene_shot_coverage')
     low, high = content['brief']['duration_range_frames']
     _require(low <= cursor <= high, 'joint_plan_silent_duration_outside_brief')
     film = dict(schema=FILM_CLOCK_SCHEMA, project_id=content['project_id'], joint_plan_version_id=content['candidate_id'],
@@ -242,7 +144,9 @@ def make_silent_candidate(content, outputs, *, read_package_sha256s=()):
     source = content['planning_input']
     script = validate_creative_stage('script', outputs['script'], source, {})
     _require(outputs['narration'] == SKIPPED_NARRATION, 'joint_plan_silent_narration_must_skip')
-    _storyboard(outputs['storyboard'], script, source)
+    board = validate_silent_storyboard(outputs['storyboard'], script, source)
+    if 'wikiskill_uses' in board:
+        _validate_stage_wikiskill_uses('storyboard', board, source, {})
     input_sha256 = digest(content)
     stages, prior = [], {}
     for step in STAGES:

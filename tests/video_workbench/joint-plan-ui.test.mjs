@@ -200,6 +200,26 @@ test('the four planning steps stay visible from start through technical planning
   assert.match(panel.textContent, /技术策划 · 已完成/);
 });
 
+test('silent storyboard review shows visual frames and skips narration', async () => {
+  const h = harness();
+  h.state.context.project.workflow_brief_audio_mode = 'silent';
+  h.state.data = response([], { id: 'op-1', status: 'running', staged: {
+    mode: 'independent', phase: 'storyboard', awaiting_step: 'storyboard', creative_steps: [
+      { step: 'narration', status: 'skipped', result: { status: 'skipped', reason: 'silent_brief' } },
+      { step: 'storyboard', status: 'validated', output_sha256: 'c'.repeat(64), result: { shots: [{
+        shot_id: 'seed', segment_id: 'garden', visual_description: '叶片展开',
+        visual_beats: [{ id: 'leaves', description: '两片叶子向外伸展', start_frame: 0, end_frame: 24 }],
+        cues: [{ id: 'open', beat_id: 'leaves', frame: 12 }],
+      }] } },
+    ],
+  } });
+  await h.load();
+  const steps = h.$('joint-plan-creative-steps').textContent;
+  assert.match(steps, /旁白稿 · 按需求跳过/);
+  assert.match(steps, /两片叶子向外伸展 · 第 0 至 23 帧 · 提示帧 12/);
+  assert.doesNotMatch(steps, /旁白提示点/);
+});
+
 test('fact confirmation shows source locations and all production scenes mapped to the script segment', async () => {
   const h = harness(), candidate = h.state.data.versions[0];
   const [first, second] = candidate.result.scenes;
@@ -217,7 +237,10 @@ test('fact confirmation shows source locations and all production scenes mapped 
       { kind: 'source_scene_narration', scene_id: 'source-queue', start: 3, end: 8 },
     ] },
   ] };
+  h.state.data.project_revision = 2;
+  h.state.refreshAction = () => { h.state.context.project.revision = 2; };
   await h.load();
+  assert.equal(h.state.refreshes, 1);
   const panel = h.$('joint-plan-review').children.find(element => element.children[0]?.textContent === '待人工确认的事实');
   const form = panel.children[1];
   const [label, details] = form.children[0].children;
@@ -233,8 +256,8 @@ test('fact confirmation shows source locations and all production scenes mapped 
   assert.doesNotMatch(details.textContent, /其他段落/);
   label.children[0].checked = true;
   await form.emit('submit');
-  assert.deepEqual(posts(h).map(call => [call.path, call.options.body.fact_ids]), [
-    ['/api/v1/projects/p1/joint-plan/v1/confirm-facts', ['fact-1']],
+  assert.deepEqual(posts(h).map(call => [call.path, call.options.body.expected_revision, call.options.body.fact_ids]), [
+    ['/api/v1/projects/p1/joint-plan/v1/confirm-facts', 2, ['fact-1']],
   ]);
 });
 

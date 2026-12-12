@@ -38,6 +38,8 @@ def _creative_evidence(step, result):
         return dict(segments=[{key: value for key, value in row.items() if key != 'source_quotes'}
                               for row in result['segments']])
     if step == 'narration':
+        if result.get('status') == 'skipped':
+            return deepcopy(result)
         return dict(segments=[dict(segment_id=row['segment_id'], duration_seconds=row['duration_seconds'],
                 narration_sha256=digest(row['narration']), pronunciation=row['pronunciation'])
                 for row in result['segments']])
@@ -48,7 +50,8 @@ def _creative_evidence(step, result):
 
 
 def _read_animation_evidence(version):
-    decision_by_package = {row['package_sha256']: row for row in version['result'].get('skill_decisions', ())
+    decisions = version.get('silent_skill_decisions', version['result'].get('skill_decisions', ()))
+    decision_by_package = {row['package_sha256']: row for row in decisions
                            if row['action'] in {'apply', 'adapt'}}
     events = (version.get('skill_tool_evidence') or {}).get('events', ())
     reads = {}
@@ -84,7 +87,7 @@ class JointPlanEditorialReview:
         draft = dict(sha256=version['editorial_review']['draft_sha256'], summary=draft['summary'],
                      understanding_goal=draft['understanding_goal'], continuity=draft['continuity'],
                      visual_style=draft['visual_style'], shots=shots)
-        skill_decisions = version['result'].get('skill_decisions')
+        skill_decisions = version.get('silent_skill_decisions', version['result'].get('skill_decisions'))
         if skill_decisions:
             draft['reference_techniques'] = [
                 {key: decision[key] for key in ('action', 'reason', 'segment_ids')}
@@ -103,6 +106,10 @@ class JointPlanEditorialReview:
                        evidence=_creative_evidence(row['step'], row['result'])) for row in stage_rows]
         result = version['result']
         mapping = (version.get('staged_adaptation') or {}).get('mapping')
+        silent = version.get('silent_candidate')
+        if silent:
+            brief = dict(brief, audio_mode='silent', duration_range_frames=version['silent_input']['brief']['duration_range_frames'])
+            mapping = dict(scenes=silent['handoff']['scene_mapping'])
         selections = [dict(scene_id=row['segment_id'], rendering_choices=row['rendering_choices'])
                       for row in result['scenes'] if 'rendering_choices' in row]
         decision = dict(rendering_choices=selections)

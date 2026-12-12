@@ -70,6 +70,57 @@ def test_formal_selection_requires_review_of_its_own_run(tmp_path):
         assert delivered.json()['adopted']['version_id'] == source['version_id']
 
 
+def test_silent_brief_mode_is_versioned_and_can_return_to_narration(tmp_path):
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=object(),
+        staged_joint_plan_enabled=True, staged_creative_gateway=object(), staged_technical_gateway=object(),
+        staged_independent_enabled=True, staged_independent_gateway=object(), staged_silent_enabled=True)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        session = client.get('/api/session').json()
+        assert session['staged_silent_joint_plan_enabled'] is True
+        headers = {'Origin': 'http://127.0.0.1', 'X-CSRF-Token': session['csrf_token']}
+        created = client.post('/api/projects', headers=headers, json={
+            'title': '纸桥', 'script': '纸桥对照', 'audio_mode': 'silent',
+        })
+        assert created.status_code == 200, created.text
+        project = created.json()
+        assert project['workflow_brief_audio_mode'] == 'silent'
+        base = f"/api/projects/{project['id']}/workflow"
+        confirmed = client.post(base + '/confirm-brief', headers=headers,
+            json={'expected_revision': project['revision']}).json()['project']
+        assert confirmed['workflow_brief_confirmed']
+        revision = dict(expected_revision=confirmed['revision'], script=confirmed['script'], style=confirmed['style'])
+        same = client.patch(base + '/brief', headers=headers, json=revision).json()
+        assert same['restarted'] is False
+        assert same['project']['workflow_brief_audio_mode'] == 'silent'
+        changed = client.patch(base + '/brief', headers=headers, json=dict(revision, audio_mode='narration'))
+        assert changed.status_code == 200, changed.text
+        assert changed.json()['restarted'] is True
+        assert changed.json()['project']['workflow_brief_audio_mode'] == 'narration'
+        assert changed.json()['project']['workflow_brief_confirmed'] is False
+        assert client.patch(base + '/brief', headers=headers, json=dict(revision, audio_mode='silent')).status_code == 409
+
+
+def test_silent_brief_selection_requires_the_enabled_planning_route(tmp_path):
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=object())
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        session = client.get('/api/session').json()
+        assert session['staged_silent_joint_plan_enabled'] is False
+        headers = {'Origin': 'http://127.0.0.1', 'X-CSRF-Token': session['csrf_token']}
+        fields = {'title': '纸桥', 'script': '纸桥对照'}
+        disabled = client.post('/api/projects', headers=headers, json=dict(fields, audio_mode='silent'))
+        assert disabled.status_code == 503
+        assert disabled.json()['detail']['code'] == 'joint_plan_silent_unavailable'
+        project = client.post('/api/projects', headers=headers, json=fields).json()
+        assert 'workflow_brief_audio_mode' not in project
+        changed = client.patch(f"/api/projects/{project['id']}/workflow/brief", headers=headers, json={
+            'expected_revision': project['revision'], 'script': project['script'],
+            'style': project['style'], 'audio_mode': 'silent',
+        })
+        assert changed.status_code == 503
+
+
 def test_delivery_entry_rejects_an_approved_staged_draft_without_current_beat_frames(tmp_path):
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False)
     store = app.state.store

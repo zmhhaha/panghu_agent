@@ -19,10 +19,14 @@ export const productionRunUnresolved = run => Boolean(run?.id && (!TERMINAL.has(
 const pathFor = id => `/api/v1/projects/${encodeURIComponent(id)}/production-runs`;
 const positive = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
 const seconds = value => Math.round(value * 1000) / 1000;
-const renderingAdmissionPending = value => Boolean(value.project?.joint_plan?.rendering_intent
+const renderingAdmissionPending = value => Boolean((value.project?.joint_plan?.rendering_intent
+  || value.project?.joint_plan?.silent_handoff)
   && value.renderingAdmission === null);
-const audioModes = value => value.renderingAdmission?.audio_modes
-  ?? (value.settings?.scene_space_production===true ? ['narration','silent'] : ['narration']);
+const audioModes = value => {
+  const modes = value.renderingAdmission?.audio_modes;
+  if (value.project?.joint_plan?.silent_handoff) return modes ? modes.filter(mode => mode === 'silent') : ['silent'];
+  return modes ?? (value.settings?.scene_space_production === true ? ['narration', 'silent'] : ['narration']);
+};
 
 export function productionResourceProgress(run) {
   const nodes = Array.isArray(run?.resources?.nodes)
@@ -109,6 +113,7 @@ export function createProductionRunRequest(project, { unsaved = false, busy = fa
   if (unsaved) throw new Error('请先保存或重新载入未保存的修改，再制作整片草稿。');
   if (busy) throw new Error('项目已有制作任务，请等待结束或申请取消。');
   if (!project.joint_plan?.version_id || !project.scenes?.length) throw new Error('请先审阅并采用一份整片制作方案。');
+  if (project.joint_plan.silent_handoff) audioMode = 'silent';
   if (audioMode!==undefined && !['narration','silent'].includes(audioMode)) throw new Error('请选择有效的声音方式。');
   const body = {
     expected_revision: project.revision, joint_plan_version_id: project.joint_plan.version_id,
@@ -294,11 +299,11 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     audioSelect.value = mode ?? '';
     const silent = mode === 'silent';
     const narrationUnavailable=(audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
-    $('production-run-audio-choice').hidden=history || !audioChoice;
+    $('production-run-audio-choice').hidden=history || !audioChoice || Boolean(project.joint_plan?.silent_handoff);
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
     $('start-production-run').disabled = history || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
-      || incompatible || checkingRendering;
+      || incompatible || checkingRendering || (Boolean(project.joint_plan?.silent_handoff) && !silent);
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
@@ -306,11 +311,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
-      : !adopted ? '先在上方审阅并采用整片方案，再一键制作有声草稿。'
+      : !adopted ? '先在上方审阅并采用整片方案，再开始制作。'
       : checkingRendering ? '待确认已采用方案的渲染能力，请重新读取状态。'
       : incompatible ? '当前渲染能力无法执行已采用方案。请返回整片方案查看缺少的能力并重新规划。'
       : value.unsaved ? '请先保存或重新载入未保存的项目修改。草稿输入会保留。'
-      : running ? '本次制作使用已确认方案和统一音色。可查看进度或申请取消。'
+      : running ? silent ? '本次制作按已确认的画面节拍推进。可查看进度或申请取消。'
+        : '本次制作使用已确认方案和统一音色。可查看进度或申请取消。'
       : value.projectBusy ? '项目中还有其他任务，请等待结束后再制作整片草稿。'
       : staged ? '使用已采用的方案制作本片。' : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
     if(silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
@@ -559,6 +565,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
     const silent = audioMode(value) === 'silent';
+    if (project.joint_plan?.silent_handoff && !silent) return;
     if ((modes.includes('silent')||value.renderingAdmission) && value.settings?.speech_configured===false && !silent) {
       onError(new Error(modes.includes('silent') ? '旁白服务尚未就绪，请选择无旁白制作。' : '旁白服务尚未就绪，请稍后再试。'));
       return;

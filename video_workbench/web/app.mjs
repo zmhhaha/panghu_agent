@@ -234,6 +234,7 @@ const productionWorkflow = createProductionWorkflow({
   context: () => {
     const project = state.project, run = productionRunsPanel.workflowRun(project);
     return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),
+      silentPlanning: sessionSettings.staged_silent_joint_plan_enabled === true,
       planHistory: jointPlanPanel.hasHistory(project?.id),
       planStale: jointPlanPanel.hasStaleHead(project?.id),
       runHistory: productionRunsPanel.hasHistory(project?.id),
@@ -1557,6 +1558,7 @@ function showInputError(message) {
 
 function openCreateDialog() {
   $('create-error').hidden = true;
+  $('new-brief-audio-choice').hidden = sessionSettings.staged_silent_joint_plan_enabled !== true;
   if (!$('create-project-dialog').open) $('create-project-dialog').showModal();
   $('new-title').focus();
 }
@@ -1586,6 +1588,9 @@ $('create-project-form').addEventListener('submit', async event => {
   $('submit-create-project').disabled = true;
   const body = { title: $('new-title').value.trim(), script: $('new-script').value.trim(), style: $('new-style').value.trim(),
     production_mode: 'motion', workflow_mode: $('workflow-automatic').checked ? 'automatic' : 'manual' };
+  if (sessionSettings.staged_silent_joint_plan_enabled && $('new-brief-audio-mode').value === 'silent') {
+    body.audio_mode = 'silent';
+  }
   try {
     const project = await request('/api/v1/projects', { method: 'POST', body });
     $('create-project-dialog').close();

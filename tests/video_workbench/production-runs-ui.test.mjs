@@ -128,6 +128,20 @@ test('audio defaults to narration when another project only allowed silence', as
   assert.equal(posts(h)[0].options.body.audio_mode, undefined);
 });
 
+test('an adopted silent handoff stays silent even when the renderer also supports narration', async () => {
+  const h = harness();
+  h.state.context.project.joint_plan.silent_handoff = { frame_count: 96 };
+  h.state.context.renderingAdmission = { compatible: true, audio_modes: ['narration', 'silent'] };
+  h.state.context.settings.speech_configured = false;
+  await h.load();
+  assert.equal(h.$('production-run-audio-choice').hidden, true);
+  assert.equal(h.$('production-run-audio-mode').value, 'silent');
+  assert.equal(h.$('start-production-run').disabled, false);
+  h.state.transport = (_, options) => options.method === 'POST' ? run({ audio_mode: 'silent' }) : h.state.data;
+  await h.panel.start();
+  assert.equal(posts(h)[0].options.body.audio_mode, 'silent');
+});
+
 test('a manual silent retry preserves sound mode and explains the stage confirmations', async () => {
   const h = harness();
   h.state.context.project.workflow_mode = 'manual';

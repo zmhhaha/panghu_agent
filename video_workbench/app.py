@@ -106,6 +106,7 @@ MESSAGES = {
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
     'production_workflow_brief_unconfirmed': '请先确认本项目的制作需求，再开始联合策划。',
     'production_workflow_brief_busy': '当前仍有制作任务在执行，请等它暂停或结束后再保存新版需求。',
+    'joint_plan_silent_unavailable': '无旁白策划暂未开放，可在需求确认里选择有旁白。',
     'production_workflow_replan_required': '需求已有修改，请先确认新版需求并采用重新生成的方案。',
     'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
     'production_workflow_checkpoint_unavailable': '当前阶段还无法确认，请刷新项目查看最新进度。',
@@ -273,6 +274,7 @@ class ProjectFields(Fields):
     style: str = Field(default='', max_length=4000)
     production_mode: Literal['static', 'motion'] | None = None
     workflow_mode: Literal['manual', 'automatic'] | None = None
+    audio_mode: Literal['narration', 'silent'] | None = None
 
 
 class WorkflowConfirmation(Fields):
@@ -303,6 +305,7 @@ class WorkflowBriefEdit(WorkflowBriefConfirmation):
     expected_revision: int = Field(strict=True, ge=1)
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(max_length=4000)
+    audio_mode: Literal['narration', 'silent'] | None = None
     locked_facts: list[WorkflowLockedFact] | None = Field(default=None, max_length=192)
     duration_range_seconds: tuple[
         Annotated[float, Field(gt=0, allow_inf_nan=False)],
@@ -771,7 +774,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None,
                refinement_timeline_review=None, staged_joint_plan_enabled=None,
                staged_creative_gateway=None, staged_technical_gateway=None,
-               staged_independent_enabled=None, staged_independent_gateway=None):
+               staged_independent_enabled=None, staged_independent_gateway=None,
+               staged_silent_enabled=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -796,6 +800,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     independent_gate = independent_setting == '1' if staged_independent_enabled is None else staged_independent_enabled
     if type(independent_gate) is not bool or independent_gate and not staged_gate:
         raise ValueError('Independent joint planning requires staged joint planning')
+    silent_setting = os.environ.get('VIDEO_STAGED_SILENT_JOINT_PLAN_ENABLED', '0')
+    if staged_silent_enabled is None and silent_setting not in {'0', '1'}:
+        raise ValueError('Invalid silent joint plan feature settings')
+    silent_gate = silent_setting == '1' if staged_silent_enabled is None else staged_silent_enabled
+    if type(silent_gate) is not bool or silent_gate and not independent_gate:
+        raise ValueError('Silent joint planning requires independent joint planning')
     editorial_setting = os.environ.get('VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED', '0')
     if joint_plan_editorial_enabled is None and editorial_setting not in {'0', '1'}:
         raise ValueError('Invalid joint plan editorial review feature settings')
@@ -964,7 +974,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         rendering_foundation=rendering_foundation_enabled,
         narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1',
         staged_enabled=staged_gate, staged_sound_references=staged_sound_references,
-        staged_independent_enabled=independent_gate)
+        staged_independent_enabled=independent_gate, staged_silent_enabled=silent_gate)
     if resource_planning_gateway is None:
         resource_settings = ResourcePlanningAgentSettings.from_env()
         if resource_settings is not None:
@@ -1404,6 +1414,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             return JSONResponse({'status': 'not_ready'}, status_code=503)
         return {'status': 'ready'}
 
+    def silent_planning_available():
+        return silent_gate and motion_gate and joint_gate and joint_plan_workflow.configured
+
     @app.get('/api/v1/session', include_in_schema=False)
     @app.get('/api/session')
     def session(request: Request, response: Response, authenticated=Depends(principal)):
@@ -1418,6 +1431,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     explanation_configured=enabled and explanation_gateway is not None,
                     joint_plan_configured=joint_gate and joint_plan_workflow.configured,
                     staged_joint_plan_enabled=joint_gate and staged_gate,
+                    staged_silent_joint_plan_enabled=silent_planning_available(),
                     production_runs_enabled=production_run_workflow.enabled,
                     production_refinement_enabled=refinement_workflow.enabled,
                     production_run_max_seconds=MAX_FILM_SECONDS if film_creation is not None or scene_space_adapter is not None else None,
@@ -1446,10 +1460,16 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     @app.post('/api/projects')
     def create_project(body: ProjectFields, owner=Depends(mutation)):
-        fields = body.model_dump(exclude={'workflow_mode'})
+        fields = body.model_dump(exclude={'workflow_mode', 'audio_mode'})
         fields['production_mode'] = body.production_mode or ('motion' if motion_gate else 'static')
         if fields['production_mode'] == 'motion' and not motion_gate:
             raise ServiceError('motion_disabled', 503)
+        if body.audio_mode == 'silent':
+            if fields['production_mode'] != 'motion':
+                raise ServiceError('production_workflow_requires_motion', 422)
+            if not silent_planning_available():
+                raise ServiceError('joint_plan_silent_unavailable', 503)
+            fields['workflow_brief_audio_mode'] = 'silent'
         if fields['production_mode'] == 'motion':
             mode = body.workflow_mode or 'manual'
             if mode == 'automatic':
@@ -1483,6 +1503,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_requires_motion', 409)
             store._revision(project, body.expected_revision)
             values = dict(script=body.script, style=body.style)
+            if body.audio_mode is not None and body.audio_mode != project.get('workflow_brief_audio_mode', 'narration'):
+                if body.audio_mode == 'silent' and not silent_planning_available():
+                    raise ServiceError('joint_plan_silent_unavailable', 503)
+                values['workflow_brief_audio_mode'] = body.audio_mode
             existing_facts = project.get('workflow_brief_locked_facts', [])
             locked_facts = (existing_facts if body.locked_facts is None else
                             [fact.model_dump(exclude_none=True) for fact in body.locked_facts])
@@ -1523,6 +1547,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if body is not None and body.expected_revision is not None:
                 store._revision(project, body.expected_revision)
             if not project.get('workflow_brief_confirmed'):
+                if project.get('workflow_brief_audio_mode') == 'silent' and not silent_planning_available():
+                    raise ServiceError('joint_plan_silent_unavailable', 503)
                 project['workflow_brief_confirmed'] = True
                 store._save(db, project)
         return dict(project=motion_store.project(owner, project_id))

@@ -8,7 +8,7 @@ const MAX_REFINEMENT_NOTES = 12;
 const MAX_REFINEMENT_NOTE_LENGTH = 600;
 const CREATIVE_STEP_LABELS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
 const REFINEMENT_STEP_LABELS = { ...CREATIVE_STEP_LABELS, technical: '技术策划' };
-const PLANNING_STEP_STATUS = { pending: '待开始', running: '正在生成', validated: '待确认',
+const PLANNING_STEP_STATUS = { pending: '待开始', running: '正在生成', validated: '待确认', skipped: '按需求跳过',
   confirmed: '已确认', completed: '已完成', failed: '生成失败', stopped: '已停止',
   grouped: '随创作作业执行', unproduced: '结果未保存' };
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
@@ -29,6 +29,7 @@ const ERRORS = {
   cancellation_uncertain: '取消结果尚未确认，正在继续查询原任务。',
   cancellation_retry_exhausted: '取消结果仍未确认，已停止重复申请；会继续查询真实状态。',
   joint_plan_disabled: '整片方案尚未启用，已有项目仍可查看。',
+  joint_plan_silent_unavailable: '无旁白策划暂未开放，可在需求确认里选择有旁白。',
   joint_plan_editorial_unavailable: '剧本与分镜评审暂未就绪。',
   joint_plan_editorial_review_required: '草案通过剧本与分镜评审后才能采用。',
   joint_plan_production_adaptation_pending: '方案待制作适配。请微调分镜，或等待共享录音区间映射可用。',
@@ -412,6 +413,15 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         addList(section, '画面展开', row.visual_steps, true);
         const excerpt = row.cue?.excerpt ?? row.narration_excerpt;
         if (excerpt) addText(section, '旁白提示点', excerpt);
+        if (row.visual_beats?.length) {
+          const beats = row.visual_beats.map(beat => {
+            const frames = (row.cues ?? []).filter(cue => cue.beat_id === beat.id).map(cue => cue.frame);
+            const timing = `第 ${beat.start_frame} 至 ${beat.end_frame - 1} 帧`;
+            const cues = frames.length ? ` · 提示帧 ${frames.join('、')}` : '';
+            return `${beat.description} · ${timing}${cues}`;
+          });
+          addList(section, '镜头内视觉节拍（24 fps）', beats);
+        }
         if (row.expression) addText(section, '表达方式', row.expression);
         if (row.change_reason) addText(section, '衔接调整', row.change_reason);
       }
@@ -512,7 +522,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       }
       rows.push({ step: 'technical', status: technicalStatus, job_id: staged.technical_job_id });
     } else if (!operation && context.configured && context.stagedPlanning && !context.readOnly) {
-      rows.push(...Object.keys(REFINEMENT_STEP_LABELS).map(step => ({ step, status: 'pending' })));
+      const skipNarration = context.project.workflow_brief_audio_mode === 'silent';
+      rows.push(...Object.keys(REFINEMENT_STEP_LABELS).map(step => ({
+        step, status: step === 'narration' && skipNarration ? 'skipped' : 'pending',
+      })));
     }
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, context.readOnly, enabled,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
@@ -526,7 +539,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const label = REFINEMENT_STEP_LABELS[row.step];
       const awaiting = row.step === staged?.awaiting_step && row.status === 'validated';
       const headline = `${label} · ${PLANNING_STEP_STATUS[row.status] ?? statusLabel(row.status)}`;
-      if (!row.result && !row.error) {
+      if (row.status === 'skipped' || (!row.result && !row.error)) {
         target.append(text('p', headline, 'joint-plan-method'));
         continue;
       }
@@ -765,6 +778,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('joint-plan-panel').hidden = !project || (!context.configured && !existing?.operation && !existing?.versions?.length);
     if (!project) return;
     const data = dataFor(project.id), draft = draftFor(project.id);
+    const silent = project.workflow_brief_audio_mode === 'silent';
+    $('joint-plan-summary').textContent = silent
+      ? '按画面节拍策划，再审阅整份方案' : '先策划剧本、旁白与画面，再审阅整份方案';
+    $('joint-plan-brief-note').textContent = silent
+      ? '补充观众、理解目标和制作要求。Agent 根据主题和参考资料安排剧本、画面节拍和衔接。'
+      : '补充观众、理解目标和必须遵守的要求。Agent 根据主题和参考资料原创剧本与旁白，并安排画面和衔接。';
     const fresh = Boolean(data && revisions.get(project.id) === project.revision);
     const operation = data?.operation, active = isActiveOperation(operation), unresolved = isUnresolvedProductionOperation(operation), submitting = busy.has(project.id);
     const blocked = Boolean(context.unsaved || context.projectBusy);
@@ -932,7 +951,13 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     try {
       const result = await request(`/api/v1/projects/${encodeURIComponent(projectId)}/joint-plan`);
       if (!same(context) || readSequences.get(projectId) !== read) return;
-      cache.set(projectId, result); revisions.set(projectId, context.project.revision); readErrors.delete(projectId);
+      const authoritativeRevision = Number.isInteger(result.project_revision)
+        ? result.project_revision : context.project.revision;
+      if (authoritativeRevision > current().project.revision) {
+        await refresh();
+        if (!same(context) || readSequences.get(projectId) !== read) return;
+      }
+      cache.set(projectId, result); revisions.set(projectId, authoritativeRevision); readErrors.delete(projectId);
       const refined = refinementSubmissions.get(projectId);
       if (refined && refined.operationId === result.operation?.id && !isUnresolvedProductionOperation(result.operation)) {
         if (result.versions?.some(row => row.id === result.operation.version_id)) {
