@@ -61,6 +61,43 @@ _NAMED_CATEGORIES = {'RuntimeExecutionError': 'runtime_error', 'ProfileError': '
                      'TransportError': 'http_transport_error', 'ProtocolError': 'http_protocol_error',
                      'RequestError': 'http_request_error', 'HTTPStatusError': 'http_status_error'}
 
+# Contract error identities emitted by the staged plan validators.
+STAGED_JOINT_PLAN_OUTPUT_CODES = frozenset({
+    'invalid_explanation_contract',
+    'joint_plan_agent_evidence_forbidden',
+    'joint_plan_input_binding_mismatch',
+    'joint_plan_output_too_large',
+    'joint_plan_production_scene_count_invalid',
+    'joint_plan_scene_option_does_not_cover_shots',
+    'joint_plan_scene_option_evidence_invalid',
+    'joint_plan_scene_shot_coverage',
+    'joint_plan_silent_beat_invalid',
+    'joint_plan_silent_cue_invalid',
+    'joint_plan_silent_duration_range_invalid',
+    'joint_plan_silent_narration_must_skip',
+    'joint_plan_silent_resource_placement_invalid',
+    'joint_plan_silent_shot_clock_invalid',
+    'joint_plan_silent_storyboard_invalid',
+    'joint_plan_skill_decisions_incomplete',
+    'joint_plan_skill_evidence_mismatch',
+    'joint_plan_skill_not_offered',
+    'joint_plan_skill_targets_invalid',
+    'joint_plan_storyboard_segment_order',
+    'joint_plan_storyboard_shot_count_invalid',
+    'joint_plan_storyboard_shot_id_invalid',
+    'joint_plan_storyboard_technique_priority_invalid',
+    'joint_plan_storyboard_visual_setting_mismatch',
+    'joint_plan_storyboard_visual_transition_invalid',
+    'joint_plan_technical_layer_invalid',
+    'joint_plan_technical_shot_coverage',
+    'production_run_resource_budget_exceeded',
+    'production_run_resource_module_budget_exceeded',
+    'rendering_choices_duplicate_engine',
+    'rendering_choices_engine_not_offered',
+    'rendering_choices_invalid',
+    'rendering_choices_preference_invalid',
+})
+
 # These invariant codes contain no model text, source IDs or credentials. Keep
 # them through the signed failed handoff so business callers can distinguish
 # malformed evidence from a recorded source/access mismatch.
@@ -74,7 +111,7 @@ SAFE_OUTPUT_CODES = frozenset({'invalid_workflow_evidence',
     'invalid_research_json', 'research_artifact_too_large',
     'learning_output_manifest_file_invalid', 'learning_output_json_invalid',
     'learning_source_manifest_invalid', 'learning_source_file_invalid', 'learning_source_utf8_invalid',
-    'learning_source_javascript_syntax_invalid', 'learning_source_syntax_check_unavailable'})
+    'learning_source_javascript_syntax_invalid', 'learning_source_syntax_check_unavailable'}) | STAGED_JOINT_PLAN_OUTPUT_CODES
 _CODES = _CODES | SAFE_OUTPUT_CODES
 
 

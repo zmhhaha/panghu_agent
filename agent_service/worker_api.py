@@ -36,7 +36,7 @@ from .artifacts import freeze_files, frozen_manifest, unique_paths
 from .staging import ExecutionContext, stage_inputs
 from .input_inbox import InputInbox
 from .transport import MAX_WORKER_WIRE_BYTES
-from .diagnostics import log_execution_failure
+from .diagnostics import STAGED_JOINT_PLAN_OUTPUT_CODES, log_execution_failure
 from .worker_events import OUTPUT_FAILURE_STAGES, JSON_FAILURE_REASONS, JAVASCRIPT_OUTPUT_FILE_CODES
 from .learning_source_validation import SYNTAX_ERROR
 
@@ -45,7 +45,7 @@ _SCHEMA_OUTPUT_CODES = frozenset({'reference_learning_protocol_invalid','referen
     'spatial_rendering_intent_invalid', 'spatial_rendering_feature_unknown',
     'film_module_path_invalid',
     'reference_learning_input_binding_mismatch','reference_learning_source_changed','invalid_video_source',
-    'learning_source_manifest_invalid', 'learning_source_utf8_invalid', 'worker_output_invalid'})
+    'learning_source_manifest_invalid', 'learning_source_utf8_invalid', 'worker_output_invalid'}) | STAGED_JOINT_PLAN_OUTPUT_CODES
 _FILE_OUTPUT_CODES = frozenset({'learning_output_manifest_file_invalid', 'learning_source_file_invalid'})
 
 

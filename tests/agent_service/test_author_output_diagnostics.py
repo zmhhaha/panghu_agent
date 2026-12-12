@@ -79,14 +79,19 @@ def test_untrusted_exception_details_never_become_diagnostic_text():
         stage='collect_output',classification='invalid_json',reason='strict_json',line=4,column=2,offset=10)
 
 
-@pytest.mark.parametrize('code',['spatial_rendering_intent_invalid','spatial_rendering_feature_unknown'])
-def test_known_spatial_contract_failure_keeps_real_code_and_signed_failed_result(
+@pytest.mark.parametrize('code', [
+    'spatial_rendering_intent_invalid',
+    'spatial_rendering_feature_unknown',
+    'joint_plan_scene_option_does_not_cover_shots',
+])
+def test_known_contract_failure_keeps_safe_code_and_signed_failed_result(
         setup_chain,monkeypatch,caplog,code):
     from agent_service.profiles.text import TextProfile
     _,driver,host,_,adapter,store,app=setup_chain()
     secret='PRIVATE_SOURCE_MUST_NOT_ENTER_DIAGNOSTICS'
     def invalid(*args,**kwargs):
         error=ServiceError(code,422)
+        error.args=(secret,)
         error.details={'message':secret,'path':'/private/'+secret}
         raise error
     monkeypatch.setattr(TextProfile,'collect_output',invalid)
