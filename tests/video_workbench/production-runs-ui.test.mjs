@@ -66,6 +66,39 @@ test('starting a revised staged plan requests verified artifacts from the last f
     { audioMode:'silent', runs:[finished] }).body.reuse_staged_final_cut_from_run_id, undefined);
 });
 
+test('recording adoption uses the bound audio without legacy reuse or new speech', async () => {
+  const h = harness();
+  const { project } = h.state.context;
+  Object.assign(project.joint_plan, { scene_adaptation: { status: 'ready' }, recording_adoption: { sha256: 'pinned' } });
+  project.scenes.push({ ...project.scenes[0], id: 'second' });
+  const previous = run({ id: 'older', joint_plan_version_id: 'prior-plan', status: 'completed',
+    staged_plan: true, renderer_mode: 'hyperframes-film' });
+  const body = createProductionRunRequest(project, { runs: [previous] }).body;
+  assert.equal('reuse_staged_recordings_from_run_id' in body, false);
+  assert.equal('reuse_staged_final_cut_from_run_id' in body, false);
+  assert.throws(() => createProductionRunRequest(project, { audioMode: 'silent' }), /已绑定正式录音/);
+  h.state.context.renderingAdmission = { compatible: true, audio_modes: ['narration', 'silent'] };
+  h.state.context.settings = { speech_configured: false };
+  h.state.transport = (_, options) => options.method === 'POST' ? run() : h.state.data;
+  await h.load();
+  assert.equal(h.$('production-run-audio-choice').hidden, true);
+  assert.equal(h.$('start-production-run').disabled, false);
+  await h.panel.start();
+  assert.equal(posts(h).length, 1);
+  assert.deepEqual(posts(h)[0].options.body, body);
+});
+
+test('revoked or expired recording reuse blocks new production requests only', async () => {
+  const h = harness();
+  h.state.context.project.joint_plan.recording_adoption = {};
+  h.state.context.grantBlocked = true;
+  await h.load();
+  assert.equal(h.$('start-production-run').disabled, true);
+  assert.match(h.$('production-run-note').textContent, /录音复用授权已撤销或过期/);
+  await h.panel.start();
+  assert.equal(posts(h).length, 0);
+});
+
 test('production displays beat evidence for the current module and keeps unsampled beats outstanding', async () => {
   const h = harness();
   const assessment = { candidate_version_id: 'approved-plan', scene_id: 'p1-scene',

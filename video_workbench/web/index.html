@@ -20,7 +20,12 @@
     <aside class="project-sidebar">
       <div class="sidebar-label"><span id="project-list-label">项目</span><span class="count" id="project-count">—</span></div>
       <button class="button new-project-button" id="new-project" type="button" data-testid="new-project"><span aria-hidden="true">＋</span>新建项目</button>
-      <div class="project-list-tabs" role="group" aria-label="项目列表范围"><button type="button" id="show-active-projects" aria-pressed="true">我的项目</button><button type="button" id="show-project-trash" aria-pressed="false">回收站</button></div>
+      <div class="project-list-tabs" role="group" aria-label="项目列表范围">
+        <button type="button" id="show-active-projects" aria-pressed="true">我的项目</button>
+        <button type="button" id="show-archived-projects" aria-pressed="false" hidden>归档</button>
+        <button type="button" id="show-project-trash" aria-pressed="false">回收站</button>
+      </div>
+      <p id="project-catalog-status" role="status" hidden></p>
       <nav id="project-list" aria-label="项目列表" data-testid="project-list"><p class="sidebar-empty">正在读取项目…</p></nav>
       <p id="project-trash-note" class="field-note" hidden>删除的项目可恢复，原有素材与制作记录保留。</p><button id="reload-project-trash" class="text-button" type="button" hidden>刷新回收站</button>
       <p id="project-delete-status" class="field-note" role="status" hidden></p><button id="reload-project-management" class="text-button" type="button" hidden>重新读取项目状态</button>
@@ -37,6 +42,31 @@
         <p>先梳理讲解，再制作动态图解与配音。<br>用视频草稿检查表达，确认后导出成片。</p>
         <button class="button primary" id="welcome-create" type="button">创建第一个项目 <span aria-hidden="true">↗</span></button>
         <div class="welcome-steps"><div><b>01</b><span>填写主题和参考资料</span><small>明确想讲什么</small></div><div><b>02</b><span>图解与配音</span><small>让重点逐步展开</small></div><div><b>03</b><span>预览与交付</span><small>先审阅草稿，再导出</small></div></div>
+      </section>
+
+      <section class="workspace" id="catalog-history" aria-labelledby="catalog-title" hidden>
+        <div class="workspace-heading">
+          <div><div class="eyebrow">历史项目 · 只读</div><h1 id="catalog-title"></h1><p id="catalog-meta"></p></div>
+          <label id="catalog-run-choice" hidden>制作记录<select id="catalog-run"></select></label>
+        </div>
+        <div id="catalog-message" role="status" hidden></div>
+        <button type="button" class="button secondary" id="catalog-retry" hidden>重新读取</button>
+        <div id="catalog-content" hidden>
+          <nav class="workflow-progress" id="catalog-progress" aria-label="历史制作步骤">
+            <ol class="workflow-step-list" id="catalog-steps"></ol>
+          </nav>
+          <details id="catalog-brief" class="brief-panel">
+            <summary>项目需求</summary>
+            <div id="catalog-brief-text"></div>
+          </details>
+          <div id="catalog-results">
+            <section id="catalog-artifacts" aria-labelledby="catalog-stage"></section>
+            <section id="catalog-versions" hidden>
+              <label>视频版本<select id="catalog-version"></select></label>
+              <div id="catalog-player"></div>
+            </section>
+          </div>
+        </div>
       </section>
 
       <section class="workspace" id="workspace" hidden data-testid="workspace">
@@ -95,6 +125,12 @@
               <label>希望观众看完能理解什么 <span class="optional">选填</span><textarea id="joint-plan-goal" rows="3" maxlength="1200" placeholder="例如，能解释为什么同一项工作会先由 CPU 调度，再交给 GPU 并行处理。"></textarea></label>
               <label>必须遵守的制作要求 <span class="optional">选填</span><textarea id="joint-plan-instruction" rows="3" maxlength="2000" aria-describedby="joint-plan-instruction-note" placeholder="例如，统一使用资料中的产品名称。片长控制在 60 秒以内。"></textarea></label>
               <p class="field-note" id="joint-plan-instruction-note">填写必须保留的事实、单位、术语或交付限制。参考原文可放进项目资料。联合策划按每个镜头的表达目标选用可用的绘制引擎，并按需安排 GSAP 或 Anime.js 动作编排、Manim 预制作。</p>
+              <div id="joint-plan-recording-options" hidden>
+                <div class="explanation-brief-grid" id="joint-plan-duration-policy">
+                  <label>时长约束<select id="joint-plan-duration-mode"><option value="">不限</option><option value="target">目标时长</option><option value="maximum">硬性上限</option></select></label>
+                  <label>时长（秒）<input id="joint-plan-duration-seconds" type="number" min="1" max="3600" step="1" disabled></label>
+                </div>
+              </div>
               <details id="joint-plan-library-options">
                 <summary>高级设置 · WikiSkill</summary>
                 <label class="checkbox-label"><input id="joint-plan-use-wikiskill" type="checkbox" checked>加载剧本、分镜和动效 WikiSkill</label>
@@ -110,6 +146,7 @@
             <p class="explanation-read-error" id="joint-plan-read-error" role="alert" hidden></p>
             <div class="operation-banner" id="joint-plan-status" role="status" hidden><span class="status-dot"></span><span id="joint-plan-status-text"></span><button class="text-button" id="cancel-joint-plan" type="button" hidden>申请取消</button></div>
             <div id="joint-plan-creative-steps" class="explanation-review" hidden></div>
+            <section id="joint-plan-recording" aria-label="配音与对齐" hidden></section>
             <div id="joint-plan-operation-script-cases" hidden></div>
             <div class="explanation-version-row"><label>审阅整片方案<select id="joint-plan-version" disabled><option>尚无整片方案</option></select></label><button class="text-button" id="joint-plan-new-candidate" type="button" hidden>查看最新候选 →</button></div>
             <p class="field-note" id="joint-plan-empty">方案完成后，可查看整体目标、视觉方向、旁白和各段落的画面展开。全片统一使用项目音色。</p>
@@ -361,7 +398,7 @@
 准确表达参考资料中的事实和术语含义，密集内容分段讲解。
 使用清晰布局和大字号，让图形、对象与关系逐步展开。
 每个变化都服务于理解，不堆叠装饰动画，不把整段旁白逐字展示。</textarea></label>
-      <fieldset class="workflow-mode-choices">
+      <fieldset id="workflow-mode-choices" class="workflow-mode-choices" hidden>
         <legend>推进方式</legend>
         <label><input type="radio" name="workflow_mode" id="workflow-manual" value="manual" checked><span><strong>逐步确认（默认）</strong><small>每阶段完成后暂停，等待你确认。</small></span></label>
         <label><input type="radio" name="workflow_mode" id="workflow-automatic" value="automatic"><span><strong>全程自动</strong><small>自动策划、制作和审阅，完成后可获取成片。</small></span></label>

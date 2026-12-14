@@ -3,6 +3,7 @@ from hashlib import sha256
 import subprocess
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +11,7 @@ from agent_service.contracts import ServiceError, digest
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_workspace import ProductionWorkspace, _archive_files
 from video_workbench.production_workspace_git import WorkspaceGit
+from video_workbench.store import Store
 from test_production_run_sequences import env, finish_reuse
 from test_production_film_runs import env as film_env
 from test_production_runs import OWNER
@@ -22,6 +24,20 @@ def git(tmp_path):
     remote = tmp_path / 'shared.git'
     subprocess.run(['git', 'init', '--bare', str(remote)], check=True, capture_output=True)
     return WorkspaceGit(remote)
+
+
+def test_workspace_initializes_empty_database_and_preserves_cursor_on_restart(tmp_path):
+    path = tmp_path / 'workbench.db'
+    sequences = Mock()
+    sequences.workspace_source_position.side_effect = [0, 23]
+    sequences.workspace_sources_after.return_value = []
+    for expected in (0, 11):
+        store = Store(path)
+        workspace = ProductionWorkspace(store, sequences, None, None, None)
+        workspace._collect_versions()
+        sequences.workspace_sources_after.assert_called_with(expected)
+        with store.transaction() as db:
+            db.execute("UPDATE metadata SET value='11' WHERE key='production_workspace_source_cursor'")
 
 
 def test_concurrent_projects_and_immutable_replay(git):

@@ -42,8 +42,8 @@ def compiler(tmp_path):
     return config, options, reservation
 
 
-@pytest.mark.parametrize('body', [ready(model='other'), ready(revision='changed'),
-    dict(status='ready', routes={'gpt-6.2-sol': ready()['routes']['llm-trusted']})])
+@pytest.mark.parametrize('body', [ready(model=''), ready(revision='changed'), ready(upstream='other'),
+    dict(status='ready', routes={'fixture-model': ready()['routes']['llm-trusted']})])
 def test_compiler_alias_target_or_revision_error_precedes_uid_reservation(compiler, body):
     config, options, _ = compiler; calls = []
     with pytest.raises(ServiceError):
@@ -57,6 +57,7 @@ def test_compiler_uses_a_distinct_contract_at_every_checked_entrypoint(compiler)
     prepared = prepare_checked_candidate(config, route_revision=REVISION, reader=reader(),
         reserve_uid=lambda: reservation, **options)
     assert prepared['before_uid_preflight']['contract'] == WIKISKILL_CONTRACT
+    assert prepared['before_uid_preflight']['configured_model'] == 'fixture-model'
     events = []
     result = create_checked_candidate(config, prepared['manifest'], route_revision=REVISION, reader=reader(),
         create_once=lambda value: events.append('simulated-create'))
@@ -115,7 +116,7 @@ def test_proxy_enforces_eighth_request_and_stops_after_missing_usage(compiler, t
         value.proxy.client.close()
         def provider(request):
             observed.append(json.loads(request.content))
-            result = dict(id='synthetic-response', object='response', status='completed', model='gpt-6.2-sol',
+            result = dict(id='synthetic-response', object='response', status='completed', model='fixture-model',
                 output=[], usage=dict(input_tokens=10, output_tokens=1, total_tokens=11))
             if missing_usage:
                 result.pop('usage')

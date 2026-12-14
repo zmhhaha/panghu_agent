@@ -30,7 +30,7 @@ class Settings:
     image_digest: str
     release_id: str
     developer_users: Sequence[str]
-    storage_class: str
+    storage_class: str | None = None
     namespace: str = 'video-workbench'
     public_origin: str = 'https://video-service.panghuer.top'
     base_path: str = '/dev/animations'
@@ -49,7 +49,6 @@ class Settings:
 def render(settings: Settings):
     namespace = _dns_name(settings.namespace, 'namespace', namespace=True)
     proxy_namespace = _dns_name(settings.proxy_namespace, 'proxy namespace', namespace=True)
-    storage_class = _dns_name(settings.storage_class, 'storage class')
     proxy_labels = _labels(settings.proxy_labels, 'proxy labels')
     image = _image(settings.image, settings.image_digest)
     if type(settings.release_id) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}', settings.release_id):
@@ -73,9 +72,6 @@ def render(settings: Settings):
         raise ValueError('Invalid lab origin port') from None
     if type(settings.base_path) is not str or not re.fullmatch(r'(?:/[a-z][a-z0-9-]*)+', settings.base_path):
         raise ValueError('Invalid lab base path')
-    for size in (settings.data_size, settings.evaluations_size):
-        if type(size) is not str or not re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', size):
-            raise ValueError('Lab storage size must be positive Mi/Gi/Ti')
     creation_fields = (settings.creation_namespace, settings.creation_name, settings.creation_port,
                        settings.creation_labels, settings.creation_token_secret)
     creation_enabled = any(value is not None for value in creation_fields)
@@ -109,10 +105,29 @@ def render(settings: Settings):
                     metadata=dict(name=name, namespace=namespace, labels=dict(labels),
                                   annotations=dict(annotations)), spec=spec)
 
-    args = ['--data-dir', '/data', '--assets-dir', '/opt/animation-lab-assets',
-            '--evaluations-dir', '/evaluations', '--port', str(PORT),
-            '--proxy-mode', '--listen', '0.0.0.0', '--public-origin', settings.public_origin,
-            '--base-path', settings.base_path]
+    claims, volumes, mounts = [], [], []
+    if creation:
+        # Methods-only startup requires a data-dir argument but uses no local stores.
+        args = ['--mode', 'methods', '--data-dir', '/tmp/animation-lab']
+    else:
+        storage_class = _dns_name(settings.storage_class, 'storage class')
+        args = ['--data-dir', '/data', '--assets-dir', '/opt/animation-lab-assets',
+                '--evaluations-dir', '/evaluations']
+        for name, claim, size in (('data', DATA_CLAIM, settings.data_size),
+                                  ('evaluations', EVALUATIONS_CLAIM, settings.evaluations_size)):
+            if type(size) is not str or not re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', size):
+                raise ValueError('Lab storage size must be positive Mi/Gi/Ti')
+            claims.append(obj('v1', 'PersistentVolumeClaim', claim, {
+                'accessModes': ['ReadWriteOnce'], 'volumeMode': 'Filesystem',
+                'storageClassName': storage_class, 'resources': {'requests': {'storage': size}},
+            }))
+            volumes.append({'name': name, 'persistentVolumeClaim': {'claimName': claim}})
+        mounts.extend([{'name': 'data', 'mountPath': '/data'},
+                       {'name': 'evaluations', 'mountPath': '/evaluations', 'readOnly': True}])
+    volumes.append({'name': 'temporary', 'emptyDir': {'sizeLimit': '32Mi'}})
+    mounts.append({'name': 'temporary', 'mountPath': '/tmp'})
+    args.extend(['--port', str(PORT), '--proxy-mode', '--listen', '0.0.0.0',
+                 '--public-origin', settings.public_origin, '--base-path', settings.base_path])
     for user in settings.developer_users:
         args.extend(['--developer-user', user])
     if creation:
@@ -139,13 +154,9 @@ def render(settings: Settings):
                               'limits': {'cpu': '1', 'memory': '1Gi', 'ephemeral-storage': '128Mi'}},
                 'startupProbe': {**probe, 'periodSeconds': 5, 'failureThreshold': 36},
                 'readinessProbe': dict(probe), 'livenessProbe': dict(probe),
-                'volumeMounts': [{'name': 'data', 'mountPath': '/data'},
-                                 {'name': 'evaluations', 'mountPath': '/evaluations', 'readOnly': True},
-                                 {'name': 'temporary', 'mountPath': '/tmp'}],
+                'volumeMounts': mounts,
             }],
-            'volumes': [{'name': 'data', 'persistentVolumeClaim': {'claimName': DATA_CLAIM}},
-                        {'name': 'evaluations', 'persistentVolumeClaim': {'claimName': EVALUATIONS_CLAIM}},
-                        {'name': 'temporary', 'emptyDir': {'sizeLimit': '32Mi'}}],
+            'volumes': volumes,
         }},
     })
     if creation:
@@ -159,10 +170,6 @@ def render(settings: Settings):
             'secretName': creation['secret'], 'optional': False, 'defaultMode': 0o440,
             'items': [{'key': settings.creation_token_key, 'path': 'token'}],
         }})
-    claims = [obj('v1', 'PersistentVolumeClaim', name, {
-        'accessModes': ['ReadWriteOnce'], 'volumeMode': 'Filesystem',
-        'storageClassName': storage_class, 'resources': {'requests': {'storage': size}},
-    }) for name, size in ((DATA_CLAIM, settings.data_size), (EVALUATIONS_CLAIM, settings.evaluations_size))]
     service = obj('v1', 'Service', NAME, {
         'type': 'ClusterIP', 'selector': dict(SELECTOR),
         'ports': [{'name': 'http', 'port': PORT, 'targetPort': 'http'}],
@@ -193,7 +200,7 @@ def main(argv=None):
     parser.add_argument('--image-digest', required=True)
     parser.add_argument('--release-id', required=True)
     parser.add_argument('--developer-user', action='append', required=True)
-    parser.add_argument('--storage-class', required=True)
+    parser.add_argument('--storage-class', help='required only for legacy labs without a creation executor')
     parser.add_argument('--namespace', default='video-workbench')
     parser.add_argument('--public-origin', default='https://video-service.panghuer.top')
     parser.add_argument('--base-path', default='/dev/animations')
@@ -209,6 +216,9 @@ def main(argv=None):
     parser.add_argument('--creation-token-key', default='token', help='single caller token key from the dedicated Secret (default: token)')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args(argv)
+    if args.storage_class is None and not any((args.creation_namespace, args.creation_name, args.creation_port,
+                                               args.creation_label, args.creation_token_secret)):
+        parser.error('--storage-class is required without a creation executor')
     labels = None
     if args.proxy_label:
         labels = {}

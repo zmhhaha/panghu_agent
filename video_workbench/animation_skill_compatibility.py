@@ -7,6 +7,7 @@ intents, so an older pending intent or completed delivery retains its meaning.
 from copy import deepcopy
 import re
 
+from agent_service.animation_skills_contract import valid_resource_requirement
 from agent_service.contracts import ServiceError, digest, safe_relative_path
 
 SCHEMA = 'video.animation-skill-compatibility.v1'
@@ -48,6 +49,27 @@ def _admitted(assets, declarations=None):
         and all(assets.get(asset) == sha for asset, sha in spec['assets'].items())}
 
 
+def _matches_producer(required, admitted):
+    if not required:
+        return True
+    if not valid_resource_requirement(required) or required.keys() != admitted.keys():
+        return False
+    if 'manim' in required:
+        return required == admitted
+    need, available = required['python2d'], admitted['python2d']
+    return (need['version'] == available['version']
+            and all(available['libraries'].get(k) == v for k, v in need['libraries'].items()))
+
+
+def _check_producer(value):
+    _require(valid_resource_requirement(value))
+    if 'manim' in value:
+        from .manim_method_resources import PRODUCER_REQUIREMENT
+    else:
+        from .python2d_renderer import PRODUCER_REQUIREMENT
+    _require(_matches_producer(value, PRODUCER_REQUIREMENT))
+
+
 def freeze_compatibility(task, *, resource_authoring=None, drawing_libraries=None):
     _require(type(task) is dict)
     assets = _assets(task.get('assets', {}))
@@ -58,8 +80,8 @@ def freeze_compatibility(task, *, resource_authoring=None, drawing_libraries=Non
     if resource_authoring is not None:
         # This is a server-owned capability argument, never task metadata or
         # evidence inferred from PNGs left over from a previous experiment.
-        from .manim_method_resources import PRODUCER_REQUIREMENT
-        _require(not legacy and resource_authoring == PRODUCER_REQUIREMENT)
+        _require(not legacy)
+        _check_producer(resource_authoring)
         producer = deepcopy(resource_authoring)
     drawing = None
     if drawing_libraries is not None:
@@ -93,11 +115,7 @@ def validate_compatibility(value, *, task_sha256=None):
     else:
         # Validate the original frozen pins without comparing them to today's
         # producer version: an interrupted old operation retains its meaning.
-        _require(value['source_contract'] == 'asset-bound' and set(producer) == {'manim'})
-        manim = producer['manim']
-        _require(type(manim) is dict and set(manim) == {'version', 'renderer', 'latex_available'}
-            and type(manim['version']) is str and re.fullmatch(r'\d+\.\d+\.\d+', manim['version'])
-            and manim['renderer'] == 'cairo' and manim['latex_available'] is False)
+        _require(value['source_contract'] == 'asset-bound' and valid_resource_requirement(producer))
     assets = _assets(value['assets'], normalize=False)
     _require(assets == value['assets'])
     if drawing:
@@ -130,7 +148,7 @@ def requirements_compatible(requirements, context):
     # Only v3 records have an explicitly admitted drawing-library slot. Earlier
     # frozen consumers remain unable to load it even if metadata names assets.
     return (all(context.get('drawing_libraries', {}).get(name) == spec for name, spec in drawing.items())
-        and all(context['resource_authoring'].get(name) == spec for name, spec in resources.items())
+        and _matches_producer(resources, context['resource_authoring'])
         and all(context['authoring_libraries'].get(name) == spec for name, spec in libraries.items()))
 
 
@@ -148,9 +166,8 @@ def require_method_compatible(method, *, assets, authoring_libraries, resource_a
     _require(type(authoring_libraries) is dict)
     # Only the private lab passes producer capability after its preflight.
     # Ordinary production freezes keep the empty producer context below.
-    if resource_authoring is not None:
-        from .manim_method_resources import PRODUCER_REQUIREMENT
-        _require(resource_authoring == {} or resource_authoring == PRODUCER_REQUIREMENT)
+    if resource_authoring is not None and resource_authoring != {}:
+        _check_producer(resource_authoring)
     checked = deepcopy(method)
     _require(type(checked) is dict)
     requirements = [checked.get('runtime_requirements', {})]
@@ -162,7 +179,7 @@ def require_method_compatible(method, *, assets, authoring_libraries, resource_a
         producer = requirements_item.get('resource_authoring', {})
         _require(type(producer) is dict)
         if producer:
-            if resource_authoring != producer:
+            if not _matches_producer(producer, resource_authoring or {}):
                 raise ServiceError('animation_method_dependency_not_admitted', 409)
             requirements_item.pop('resource_authoring')
     normalized = _assets(assets)

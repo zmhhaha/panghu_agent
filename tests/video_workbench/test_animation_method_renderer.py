@@ -288,13 +288,74 @@ def test_formal_method_outputs_keep_rejecting_learning_progress_files(adapter, m
     assert execution.calls == 1
 
 
-def test_container_adapter_grants_frozen_input_read_access_and_bounds_actual_timeout(tmp_path, monkeypatch):
+@pytest.fixture
+def shared_font(tmp_path, monkeypatch):
+    raw = b'fixture for pinned shared font'
+    sha = hashlib.sha256(raw).hexdigest()
+    path = tmp_path / renderer._FONT_NAME
+    path.write_bytes(raw)
+    monkeypatch.setenv('VIDEO_ANIMATION_SHARED_FONT', '1')
+    monkeypatch.setattr(renderer, '_SHARED_FONT', path)
+    monkeypatch.setattr(renderer, '_FONT_SHA', sha)
+    monkeypatch.setattr(renderer, '_FONT_REF', f'video.shared-font.v1:sha256:{sha}\n'.encode())
+    monkeypatch.setitem(renderer.ASSET_SHA256, path.name, sha)
+    return path
+
+
+def test_shared_font_reference_preserves_replay_and_rejects_tampering(tmp_path, monkeypatch, shared_font):
+    execution = SyntheticExecution()
+    monkeypatch.setattr(renderer, 'execute_method_render', execution)
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    value = renderer.MethodAnimationRenderer(tmp_path / 'r', IMAGE, assets_dir=assets, enabled=True)
+    doc = document()
+    doc['assets'] = {shared_font.name: renderer._FONT_SHA}
+    result = value.render('shared', SOURCE, doc)
+    assert result['technical_passed']
+    target, = value.root.rglob(shared_font.name)
+    assert target.read_bytes() == renderer._FONT_REF
+    assert not target.is_symlink() and target.stat().st_nlink == 1
+    assert value.lookup('shared') == result
+    raw = shared_font.read_bytes()
+    shared_font.write_bytes(b'changed')
+    with pytest.raises(ServiceError, match='assets_changed'):
+        value.lookup('shared')
+    shared_font.write_bytes(raw)
+    target.write_bytes(renderer._FONT_REF + b'fake')
+    with pytest.raises(ServiceError, match='assets_changed'):
+        value.lookup('shared')
+    target.write_bytes(renderer._FONT_REF)
+    monkeypatch.delenv('VIDEO_ANIMATION_SHARED_FONT')
+    with pytest.raises(ServiceError, match='shared_font_missing'):
+        value.lookup('shared')
+    target.write_bytes(raw)
+    assert value.lookup('shared') == result
+    monkeypatch.setenv('VIDEO_ANIMATION_SHARED_FONT', '1')
+    assert value.lookup('shared') == result
+    assert execution.calls == 1
+
+
+def test_no_implicit_sharing_for_other_assets_or_unconfigured_renderer(tmp_path, monkeypatch, shared_font):
+    raw = shared_font.read_bytes()
+    target = tmp_path / 'other.ttc'
+    renderer._write_render_asset(target, raw)
+    assert target.read_bytes() == raw
+    assert renderer._font_mount(tmp_path, {'assets_sha256': {target.name: renderer._FONT_SHA}}) == []
+    monkeypatch.delenv('VIDEO_ANIMATION_SHARED_FONT')
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    renderer._write_render_asset(assets / shared_font.name, raw)
+    assert (assets / shared_font.name).read_bytes() == raw
+
+
+def test_container_adapter_grants_frozen_input_read_access_and_bounds_actual_timeout(tmp_path, monkeypatch, shared_font):
     """Exercise the actual launch adapter with synthetic Docker CLI replies."""
     root = tmp_path / 'launch'
     (root / 'input/scene/assets').mkdir(parents=True)
     (root / 'input/scene/scene.html').write_bytes(b'<html></html>')
     (root / 'host.mjs').write_bytes(b'// synthetic trusted host')
-    request = dict(identity='d' * 64)
+    request = dict(identity='d' * 64, assets_sha256={shared_font.name: renderer._FONT_SHA})
+    renderer._write_render_asset(root / 'input/scene/assets' / shared_font.name, shared_font.read_bytes())
     request_raw = canonical_bytes(request)
     (root / 'input/request.json').write_bytes(request_raw)
     plan = dict(directory=str(root), image=IMAGE, repository='registry.example/renderer',
@@ -340,9 +401,106 @@ def test_container_adapter_grants_frozen_input_read_access_and_bounds_actual_tim
     assert (root / 'work', True) in ownership
     assert len(calls) == 2
     create = calls[-1]
+    assert f'type=bind,source={shared_font},target=/input/scene/assets/{shared_font.name},readonly' in create
+    assert (shared_font, False) not in ownership
     host_deadline = next(item for item in create if item.startswith('ANIMATION_METHOD_DEADLINE_AT_MS='))
     deadline_ms = int(host_deadline.split('=', 1)[1])
     assert renderer.time.time() * 1000 < deadline_ms <= (plan['deadline_at'] - 18) * 1000 + 5
+
+
+@pytest.mark.parametrize('store', ['method-renders', 'video-learning-renders', 'picture-renders'])
+def test_local_stage_requires_opt_in_and_exact_pvc_parent(tmp_path, monkeypatch, store):
+    monkeypatch.setattr(renderer.staging, 'DATA_ROOT', tmp_path)
+    root = tmp_path / store / 'scene-space/operations/example'
+    monkeypatch.delenv('VIDEO_ANIMATION_LOCAL_STAGE', raising=False)
+    assert not renderer.staging.enabled(root)
+    monkeypatch.setenv('VIDEO_ANIMATION_LOCAL_STAGE', '1')
+    assert renderer.staging.enabled(root)
+    assert not renderer.staging.enabled(tmp_path / (store + '-other') / 'operations/example')
+    assert not renderer.staging.enabled(tmp_path / 'other' / store / 'operations/example')
+    assert not renderer.staging.enabled(tmp_path.parent / store / 'operations/example')
+
+
+@pytest.mark.parametrize('case', ['success', 'failed', 'unconfirmed', 'linked', 'oversize', 'io'])
+def test_staged_docker_publishes_only_after_stop(tmp_path, monkeypatch, shared_font, case):
+    root = tmp_path / 'video-learning-renders/operations/example'
+    (root / 'input/scene/assets').mkdir(parents=True)
+    files = ('host.mjs', 'engine_runtime.mjs', 'hyperframes_project.mjs', 'input/scene/scene.js')
+    for name in files:
+        (root / name).write_bytes(name.encode())
+    request = dict(identity='d' * 64, assets_sha256={shared_font.name: renderer._FONT_SHA},
+                   engine_runtime_sha256='a' * 64, project_runtime_sha256='b' * 64)
+    renderer._write_render_asset(root / 'input/scene/assets' / shared_font.name, shared_font.read_bytes())
+    (root / 'input/request.json').write_bytes(canonical_bytes(request))
+    plan = dict(directory=str(root), image=IMAGE, repository='registry.example/renderer',
+                image_digest='sha256:' + 'a' * 64, request_sha256=digest(request), timeout_seconds=60)
+    (root / 'render-plan.json').write_bytes(canonical_bytes(plan))
+    monkeypatch.setenv('VIDEO_ANIMATION_LOCAL_STAGE', '1')
+    monkeypatch.setattr(renderer.staging, 'DATA_ROOT', tmp_path)
+    monkeypatch.setattr(renderer.sys, 'platform', 'linux')
+    ownership = []
+    monkeypatch.setattr(renderer.docker, '_ownership', lambda path, **kwargs: ownership.append(path))
+    mounts = []
+
+    def checked(args, deadline):
+        if args[:2] == ['image', 'inspect']:
+            return json.dumps(dict(image_id='sha256:' + 'b' * 64,
+                repo_digests=['registry.example/renderer@sha256:' + 'a' * 64]))
+        mounts.extend(arg for arg in args if arg.startswith('type=bind,'))
+        return 'c' * 64
+
+    def command(*args, **kwargs):
+        stage, = (tmp_path / '.render-staging').iterdir()
+        for name in files:
+            assert (stage / name).read_bytes() == name.encode()
+        assert (stage / 'input/scene/assets' / shared_font.name).read_bytes() == renderer._FONT_REF
+        work = stage / 'work'
+        (work / 'frames').mkdir()
+        (work / 'frames/frame-000000.jpg').write_bytes(b'original jpeg')
+        (work / 'render-receipt.json').write_bytes(b'original receipt')
+        (work / 'output.mp4').write_bytes(b'original mp4')
+        if case == 'linked':
+            (work / 'untrusted').hardlink_to(shared_font)
+        if case == 'oversize':
+            monkeypatch.setattr(renderer.staging, '_MAX_BYTES', 25)
+        if case == 'io':
+            def fail_write(*args):
+                raise OSError('simulated PVC full')
+            monkeypatch.setattr(renderer.staging, '_write', fail_write)
+        return dict(code=1 if case == 'failed' else 0)
+
+    def cleanup(**kwargs):
+        assert not (root / 'work').exists()
+        if case == 'unconfirmed':
+            raise TimeoutError()
+        return dict(status='removed_and_confirmed_absent', container_id='c' * 64)
+
+    monkeypatch.setattr(renderer.docker, '_checked', checked)
+    monkeypatch.setattr(renderer.docker, '_container', lambda *_: dict(
+        running=False, exit_code=0, oom_killed=False))
+    monkeypatch.setattr(renderer.docker, '_owned', lambda *args, **kwargs: True)
+    monkeypatch.setattr(renderer.docker, '_command', command)
+    monkeypatch.setattr(renderer.docker, '_cleanup', cleanup)
+    result = renderer.execute_method_render(root)
+    stage = tmp_path / '.render-staging' / result['owner_token']
+    assert ownership == [stage / 'work']
+    assert len(mounts) == 6
+    assert f'type=bind,source={shared_font},target=/input/scene/assets/{shared_font.name},readonly' in mounts
+    for name in (*files[:3], 'work', 'input'):
+        assert any(item.startswith(f'type=bind,source={stage / name},') for item in mounts)
+    assert (result['status'] == 'rendered') == (case == 'success')
+    assert json.loads((root / 'render-outcome.json').read_bytes()) == result
+    assert not list(root.glob('.publishing-*'))
+    if case in ('success', 'failed'):
+        assert not stage.exists()
+        assert (root / 'work/render-receipt.json').read_bytes() == b'original receipt'
+        assert (root / 'work/frames/frame-000000.jpg').read_bytes() == b'original jpeg'
+        assert (root / 'work/output.mp4').read_bytes() == b'original mp4'
+    else:
+        assert not (root / 'work').exists()
+        assert (stage / 'work/frames/frame-000000.jpg').read_bytes() == b'original jpeg'
+        assert result['error'] == ('animation_method_render_cleanup_unconfirmed' if case == 'unconfirmed'
+                                   else 'animation_method_render_publish_failed')
 
 
 @pytest.mark.parametrize('failure', ['exit', 'timeout', 'unowned', 'inspect'])

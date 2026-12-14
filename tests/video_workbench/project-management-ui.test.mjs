@@ -17,13 +17,15 @@ class Element {
   close() { this.open = false; }
 }
 
-function fixture() {
+function fixture({ catalog = false, archived = [], getArchived } = {}) {
   const nodes = new Map([...html.matchAll(/<([\w-]+)\b[^>]*\bid="([^"]+)"[^>]*>/g)]
     .map(match => [match[2], new Element(match[1])]));
   const $ = id => { assert.ok(nodes.has(id), `Missing real element ${id}`); return nodes.get(id); };
   const document = { getElementById: $, createElement: tag => new Element(tag), createDocumentFragment: () => new Element('#fragment') };
   const p = { id: 'one', title: '<img src=x onerror=alert(1)>', revision: 4, scene_count: 3 };
-  const context = { project: p, epoch: 1, unsaved: false, busy: false };
+  const context = { project: p, projectId: p.id, epoch: 1, unsaved: false, busy: false,
+    catalogEnabled: catalog, catalogStatus: 'synced', projects: [p] };
+  const opened = [];
   const calls = [], removed = [], restored = [], errors = [], messages = [], pending = [];
   let active = [p], deleted = [], mode = 'ok', release;
   const request = async (path, options = {}) => {
@@ -32,26 +34,116 @@ function fixture() {
       if (mode === 'delay') await new Promise(resolve => { release = resolve; });
       if (mode === '409') throw { status: 409, code: 'project_delete_busy' };
       if (mode !== 'unknown-unapplied') {
-        if (path.endsWith('/trash')) { active = []; deleted = [{ ...p, revision: 5, deleted_at: 123 }]; }
+        if (path.endsWith('/archive')) {
+          archived = active.map(row => ({ ...row, archived: true, catalog_revision: row.catalog_revision + 1 }));
+          active = [];
+        } else if (path.endsWith('/unarchive')) {
+          active = archived.map(row => ({ ...row, archived: false, catalog_revision: row.catalog_revision + 1 }));
+          archived = [];
+        } else if (path.endsWith('/trash')) { active = []; deleted = [{ ...p, revision: 5, deleted_at: 123 }]; }
         else { deleted = []; active = [{ ...p, revision: 6 }]; }
       }
       if (mode.startsWith('unknown')) throw new TypeError('response lost');
       return { project: path.endsWith('/trash') ? deleted[0] : active[0] };
     }
+    if (path === '/api/v1/projects?archived=true') return getArchived ? getArchived() : { projects: archived };
     return { projects: path.includes('?deleted=true') ? deleted : active };
   };
   let panel;
   panel = createProjectManagement({ document, request, getContext: () => context,
+    onOpen: id => opened.push(id),
+    refreshActive: async () => { context.projects = (await request('/api/v1/projects')).projects; panel.render(); },
     onChange: () => panel.render(), onPending: (id, value) => pending.push([id, value]),
     onRemoved: async (id, epoch) => { removed.push({ id, epoch }); if (context.project?.id === id) { context.project = null; context.epoch++; } },
     onRestored: async (id, epoch) => restored.push({ id, epoch }),
     onError: error => errors.push(error), onSuccess: message => messages.push(message),
   });
   panel.render();
-  return { $, panel, calls, removed, restored, errors, messages, pending, context,
+  return { $, panel, calls, removed, restored, errors, messages, pending, context, opened,
     setMode(value) { mode = value; }, release() { release(); },
-    setLists(nextActive, nextDeleted) { active = nextActive; deleted = nextDeleted; } };
+    setLists(nextActive, nextDeleted) { active = context.projects = nextActive; deleted = nextDeleted; } };
 }
+
+const historyId = '0762c615-ee30-419b-9a73-4aba349a1d17';
+const historical = { id: historyId, title: '历史记录', catalog_only: true, revision: 3, catalog_revision: 8,
+  stage: '历史作品', version_count: 3, cover_data: 'data:image/png;base64,AAAA',
+  repository_url: `https://github.com/zmhhaha/video-production-workspace/tree/main/projects/${historyId}` };
+
+test('catalog opens editable projects and history in the workbench without external links', async () => {
+  const f = fixture({ catalog: true });
+  f.setLists([historical, f.context.project], [historical]);
+  f.context.catalogStatus = 'conflict'; f.panel.render();
+  assert.match(f.$('project-catalog-status').textContent, /冲突/);
+  const list = f.$('project-list');
+  const item = list.children[0].children[0];
+  assert.equal(item.tagName, 'button');
+  assert.equal(item.href, undefined);
+  assert.match(item.textContent, /历史作品 · 3 个版本.*只读/);
+  assert.doesNotMatch(item.textContent, /GitHub/);
+  assert.equal(item.children[0].src, historical.cover_data);
+  await item.emit('click');
+  assert.deepEqual(f.opened, [historyId]);
+  await list.children[1].children[0].emit('click');
+  assert.deepEqual(f.opened, [historyId, 'one']);
+  for (const url of ['javascript:alert(1)', historical.repository_url + '/..',
+    historical.repository_url.replace(historyId, historyId.replace('0', '1'))]) {
+    f.setLists([{ ...historical, repository_url: url, cover_data: 'data:image/svg+xml;base64,AAAA' }], [historical]);
+    f.panel.render();
+    const item = list.children[0].children[0];
+    assert.equal(item.tagName, 'button');
+    assert.equal(item.href, undefined);
+    assert.equal(item.children[0].tagName, 'span');
+  }
+  await f.$('show-project-trash').emit('click');
+  assert.match(list.textContent, /回收站为空/);
+});
+
+test('archived projects can be selected without unarchiving or leaving the workbench', async () => {
+  const f = fixture({ catalog: true, archived: [historical, { id: 'local', title: '已归档' }] });
+  await f.$('show-archived-projects').emit('click');
+  for (const row of f.$('project-list').children) {
+    assert.equal(row.children[0].tagName, 'button');
+    await row.children[0].emit('click');
+  }
+  assert.deepEqual(f.opened, [historyId, 'local']);
+  assert.equal(f.calls.length, 1);
+});
+
+test('archive reconciles an interrupted response by GET only; unarchive uses the catalog revision and never opens history', async () => {
+  const f = fixture({ catalog: true });
+  f.setLists([historical], []); f.panel.render(); f.setMode('unknown-applied');
+  const list = f.$('project-list');
+  await list.children[0].children[1].emit('click');
+  assert.equal(f.panel.hasUnresolvedOperation(), false);
+  assert.equal(f.errors.length, 0);
+  assert.match(list.textContent, /还没有项目/);
+  f.setMode('ok');
+  await f.$('show-archived-projects').emit('click');
+  assert.equal(f.$('show-archived-projects')['aria-pressed'], 'true');
+  assert.equal(list.children[0].children[1].title, '取消归档');
+  await list.children[0].children[1].emit('click');
+  assert.match(list.textContent, /暂无归档/);
+  await f.$('show-active-projects').emit('click');
+  assert.match(list.textContent, /历史记录/);
+  assert.deepEqual(f.calls.filter(call => call.method === 'POST'), [
+    { path: `/api/v1/projects/${historyId}/archive`, method: 'POST', body: { expected_revision: 8 } },
+    { path: `/api/v1/projects/${historyId}/unarchive`, method: 'POST', body: { expected_revision: 9 } },
+  ]);
+  assert.ok(!f.calls.some(call => call.path.includes('deleted')));
+  assert.deepEqual([...f.opened, ...f.restored, ...f.removed], []);
+});
+
+test('late archive reads cannot displace the current trash listing or leak restore actions onto history', async () => {
+  let release;
+  const f = fixture({ catalog: true, getArchived: () => new Promise(resolve => { release = resolve; }) });
+  f.setLists([], [{ id: 'deleted', revision: 2, title: '可恢复项目' }]);
+  const late = f.$('show-archived-projects').emit('click');
+  await f.$('show-project-trash').emit('click');
+  release({ projects: [historical] }); await late;
+  assert.match(f.$('project-list').textContent, /可恢复项目/);
+  assert.doesNotMatch(f.$('project-list').textContent, /历史记录/);
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/v1/projects?archived=true', '/api/v1/projects?deleted=true']);
+});
 
 test('delete requires confirmation, binds revision, and trash restores without regenerating media', async () => {
   const f = fixture();

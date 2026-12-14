@@ -79,6 +79,306 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
+function recordingHarness(status = 'ready') {
+  const h = harness();
+  Object.assign(h.state.context, { stagedPlanning: true, recordingFirst: true, planningStep: 'recording' });
+  h.state.context.project.workflow_mode = 'manual';
+  const recording = { status, sha256: 'd'.repeat(64), voice: 'one', speed: 1, voices: ['one', 'two', 'three'],
+    units: [{ segment_id: 'queue', recording_unit_id: 'unit-1', narration: '排队。', status: 'pending',
+      estimated_seconds: 5 }] };
+  const op = { id: 'op/one', status: 'running', staged: { mode: 'independent', recording_first: recording } };
+  h.state.data = response([], op);
+  h.state.transport = (_, options) => structuredClone(options.method === 'POST' ? op : h.state.data);
+  const all = root => [root, ...root.children.flatMap(all)];
+  const controls = () => all(h.$('joint-plan-recording'));
+  const action = name => controls().find(e => e.dataset.recordingAction === name);
+  return { ...h, recording, op, controls, action };
+}
+
+test('enabled manual narration always starts recording-first with no legacy toggle', async () => {
+  const h = recordingHarness();
+  h.state.data.operation = null;
+  const context = h.state.context;
+  context.planningStep = 'writing';
+  await h.load();
+  assert.doesNotMatch(html, /id="joint-plan-recording-first"/);
+  const options = h.$('joint-plan-recording-options');
+  assert.equal(options.hidden, false);
+  assert.equal(h.$('joint-plan-form').hidden, false);
+  assert.equal(h.$('generate-joint-plan').textContent, '生成文稿');
+  assert.equal(h.$('joint-plan-duration-mode').disabled, false);
+  for (const [target, key, value] of [[context, 'recordingFirst', false], [context, 'stagedPlanning', false],
+    [context.project, 'workflow_mode', 'automatic'], [context.project, 'workflow_brief_audio_mode', 'silent']]) {
+    const previous = target[key];
+    target[key] = value;
+    h.panel.render();
+    assert.equal(options.hidden, true);
+    target[key] = previous;
+    h.panel.render();
+  }
+  h.$('joint-plan-duration-mode').value = 'maximum';
+  await h.$('joint-plan-duration-mode').emit('change');
+  h.$('joint-plan-duration-seconds').value = '3601';
+  await h.$('joint-plan-duration-seconds').emit('input');
+  await h.panel.generate();
+  assert.equal(posts(h).length, 0);
+  h.$('joint-plan-duration-seconds').value = '45';
+  await h.$('joint-plan-duration-seconds').emit('input');
+  await h.panel.generate();
+  assert.equal(posts(h)[0].options.body.recording_first, true);
+  assert.deepEqual(posts(h)[0].options.body.duration_policy, { mode: 'maximum', seconds: 45 });
+});
+
+test('silent planning moves from the script to visuals without recording a narration', async () => {
+  const h = recordingHarness();
+  h.state.context.project.workflow_brief_audio_mode = 'silent';
+  h.state.context.planningStep = 'visuals';
+  h.op.staged = { mode: 'independent', awaiting_step: 'storyboard', creative_steps: [
+    { step: 'script', status: 'confirmed' }, { step: 'narration', status: 'skipped' },
+    { step: 'storyboard', status: 'running' },
+  ] };
+  await h.load();
+  assert.equal(h.panel.recordingFirst(h.state.context.project).status, 'skipped');
+  assert.equal(h.$('joint-plan-recording-options').hidden, true);
+  assert.equal(h.$('joint-plan-recording').hidden, true);
+  assert.match(h.$('joint-plan-creative-steps').textContent, /分镜/);
+  assert.doesNotMatch(h.$('joint-plan-creative-steps').textContent, /旁白/);
+});
+
+test('narration confirmation, optional samples and main recording use separate explicit requests', async () => {
+  const h = recordingHarness('writing');
+  const staged = h.op.staged;
+  staged.creative_steps = [{ step: 'narration', status: 'validated', output_sha256: 'a'.repeat(64),
+    result: { segments: [{ segment_id: 'queue', narration: '排队。', duration_seconds: 5 }] } }];
+  staged.awaiting_step = 'narration';
+  h.state.context.planningStep = 'writing';
+  await h.load();
+  assert.equal(h.$('joint-plan-recording').hidden, true);
+  await h.$('joint-plan-creative-steps').children[1].children.find(e => e.textContent === '确认文稿，进入配音').emit('click');
+  assert.deepEqual(posts(h).map(call => call.options.body.action), ['confirm']);
+  staged.awaiting_step = null;
+  h.recording.status = 'ready';
+  h.state.context.planningStep = 'recording';
+  await h.load();
+  const checks = h.controls().filter(e => e.type === 'checkbox');
+  assert.equal(h.action('sample').disabled, true);
+  for (const box of checks.slice(0, 2)) {
+    box.checked = true;
+    await box.emit('change');
+  }
+  await h.action('sample').emit('click');
+  assert.deepEqual(posts(h).at(-1).options.body, { action: 'sample', expected_sha256: h.recording.sha256,
+    voices: ['one', 'two'] });
+  const speed = h.controls().find(e => e.type === 'number');
+  speed.value = '2.1';
+  await speed.emit('input');
+  assert.equal(h.action('start').disabled, true);
+  speed.value = '1.15';
+  await speed.emit('input');
+  const start = h.action('start');
+  await Promise.all([start.emit('click'), start.emit('click')]);
+  assert.equal(posts(h).length, 3);
+  assert.deepEqual(posts(h)[2], { path: '/api/v1/joint-plan-operations/op%2Fone/recording-first',
+    options: { method: 'POST', body: { action: 'start', voice: 'one', speed: 1.15,
+      expected_sha256: h.recording.sha256 } } });
+});
+
+test('only the active audio digest can retry, import, re-record or confirm the timeline', async () => {
+  const h = recordingHarness('alignment_required');
+  const unit = h.recording.units[0];
+  Object.assign(unit, { status: 'manual_required', audio_url: '/api/v1/candidates/unit-1/audio', duration_seconds: 7,
+    warning: true });
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /待人工处理.*估时 5 秒.*实录 7 秒/);
+  assert.equal(h.controls().find(e => e.tagName === 'audio').src, unit.audio_url);
+  assert.equal(h.action('confirm_timeline'), undefined);
+  const retry = h.action('retry_alignment');
+  await retry.emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'retry_alignment', expected_sha256: h.recording.sha256,
+    recording_unit_id: 'unit-1' });
+  const file = h.controls().find(e => e.type === 'file');
+  file.files = [{ size: 2, text: async () => '[]' }];
+  await file.emit('change');
+  assert.equal(posts(h).length, 1);
+  file.files = [{ size: 2, text: async () => '{"units":[]}' }];
+  await file.emit('change');
+  assert.deepEqual(posts(h)[1].options.body.alignment, { units: [] });
+  assert.equal(posts(h)[1].options.body.action, 'import_alignment');
+  await h.action('rerecord').emit('click');
+  assert.equal(posts(h)[2].options.body.recording_unit_id, 'unit-1');
+  Object.assign(h.recording, { status: 'duration_exceeded', sha256: 'b'.repeat(64), total_seconds: 7,
+    duration_policy: { mode: 'maximum', seconds: 5 } });
+  Object.assign(unit, { status: 'aligned', recording_unit_id: 'unit-2' });
+  await h.load();
+  await retry.emit('click');
+  assert.equal(posts(h).length, 3);
+  assert.equal(h.action('confirm_timeline'), undefined);
+  h.recording.status = 'awaiting_confirmation';
+  h.recording.sha256 = 'c'.repeat(64);
+  h.recording.duration_policy.mode = 'target';
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /差额 \+2 秒/);
+  const submit = h.action('confirm_timeline');
+  await submit.emit('click');
+  assert.deepEqual(posts(h)[3].options.body, { action: 'confirm_timeline', expected_sha256: h.recording.sha256 });
+  h.state.context.readOnly = true;
+  h.panel.render();
+  await submit.emit('click');
+  assert.equal(posts(h).length, 4);
+});
+
+test('segmentation blocks synthesis and returns notes to the appropriate writing job', async () => {
+  const h = recordingHarness('needs_segmentation');
+  await h.load();
+  assert.equal(h.action('start'), undefined);
+  assert.equal(h.action('rerecord'), undefined);
+  const note = h.controls().find(e => e.tagName === 'textarea');
+  note.value = '拆成两段';
+  await note.emit('input');
+  await h.action('revise_script').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'revise_script', notes: ['拆成两段'],
+    expected_sha256: h.recording.sha256 });
+});
+
+test('expired permission blocks timeline confirmation without hiding the saved recording', async () => {
+  const h = recordingHarness('awaiting_confirmation');
+  Object.assign(h.recording.units[0], { status: 'aligned', grant_id: 'grant', grant_expires_at: 1,
+    audio_url: '/api/v1/other/recordings/old' });
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /复用授权已过期/);
+  assert.equal(h.action('confirm_timeline'), undefined);
+  assert.equal(h.action('retry_alignment'), undefined);
+  assert.ok(h.controls().some(e => e.tagName === 'audio'));
+  assert.equal(posts(h).length, 0);
+});
+
+test('queued revision restores writing progress and old timing cannot be confirmed', async () => {
+  const h = recordingHarness('duration_exceeded');
+  await h.load();
+  const note = h.controls().find(e => e.tagName === 'textarea');
+  note.value = '缩短第二段';
+  await note.emit('input');
+  await h.action('revise_narration').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'revise_narration', notes: ['缩短第二段'],
+    expected_sha256: h.recording.sha256 });
+  h.op.status = 'queued';
+  h.recording.status = 'writing';
+  h.recording.sha256 = 'f'.repeat(64);
+  await h.load();
+  assert.equal(h.panel.recordingFirst(h.state.context.project).status, 'writing');
+  assert.equal(h.$('joint-plan-recording').hidden, true);
+  assert.equal(h.action('confirm_timeline'), undefined);
+});
+
+test('previous recordings are preview-only by default and require per-version consent', async () => {
+  const h = recordingHarness();
+  const unit = h.recording.units[0];
+  unit.reuse_options = [{ source_unit_id: 'source', recording_version: 'old', duration_seconds: 4,
+    audio_url: '/api/v1/joint-plan-operations/other/recordings/source' }];
+  await h.load();
+  assert.equal(h.controls().find(e => e.tagName === 'audio').src, unit.reuse_options[0].audio_url);
+  const reuse = h.action('reuse');
+  assert.ok(reuse.disabled);
+  await reuse.emit('click');
+  assert.equal(posts(h).length, 0);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', expected_sha256: h.recording.sha256,
+    voice: 'one', speed: 1 });
+  const consent = h.action('reuse').parentElement.children[0].children[0];
+  assert.equal(consent.checked, false);
+  consent.checked = true;
+  await consent.emit('change');
+  assert.equal(posts(h).length, 1);
+  await h.action('reuse').emit('click');
+  assert.deepEqual(posts(h)[1].options.body, { action: 'reuse', expected_sha256: h.recording.sha256,
+    recording_unit_id: 'unit-1', source_unit_id: 'source' });
+  assert.equal(h.action('reuse').disabled, true);
+});
+
+test('partial consent protects bound units and submits start without new voice settings', async () => {
+  const h = recordingHarness();
+  const unit = h.recording.units[0];
+  h.recording.units.push({ ...unit, recording_unit_id: 'unit-2' });
+  Object.assign(unit, { status: 'aligned', grant_id: 'grant', grant_expires_at: Date.now()/1000 + 120 });
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /已授权复用 · 到期时间/);
+  assert.match(h.$('joint-plan-recording').textContent, /预计录制 1 段/);
+  for (const input of h.controls().filter(e => e.tagName === 'select' || e.type === 'number')) assert.ok(input.disabled);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', expected_sha256: h.recording.sha256 });
+});
+
+test('confirmed reuse can be revoked only via the linked live operation and never replaces its audio', async () => {
+  const h = recordingHarness('confirmed');
+  const unit = h.recording.units[0];
+  const saved = '/api/v1/joint-plan-operations/other/recordings/source';
+  Object.assign(unit, { status: 'confirmed', grant_id: 'grant', grant_expires_at: Date.now()/1000 + 120, audio_url: saved });
+  Object.assign(h.op, { status: 'completed', version_id: 'v1' });
+  h.state.data.versions = [{ ...version(), staged: { recording_first: structuredClone(h.recording) } }];
+  h.state.context.planningStep = 'visuals';
+  await h.load();
+  const revoke = h.action('revoke');
+  assert.ok(revoke.disabled);
+  await revoke.emit('click');
+  assert.equal(posts(h).length, 0);
+  const consent = revoke.parentElement.children[0].children[0];
+  consent.checked = true;
+  await consent.emit('change');
+  await revoke.emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'revoke', expected_sha256: h.recording.sha256,
+    recording_unit_id: 'unit-1' });
+  unit.grant_revoked = true;
+  h.recording.sha256 = 'e'.repeat(64);
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /授权已撤销/);
+  assert.equal(h.action('revoke'), undefined);
+  assert.equal(h.controls().find(e => e.tagName === 'audio').src, saved);
+  assert.ok(h.$('confirm-joint-plan-adoption').disabled);
+  assert.equal(h.panel.adoptedGrantBlocked({ ...h.state.context.project, joint_plan: { version_id: 'v1' } }), true);
+  h.state.context.readOnly = true;
+  h.state.data.operation = null;
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /到期时间/);
+  assert.equal(h.action('revoke'), undefined);
+  await revoke.emit('click');
+  assert.equal(posts(h).length, 1);
+});
+
+test('candidate playback seeks exact Unicode onsets, pauses peer audio and survives unchanged polling', async () => {
+  const h = recordingHarness('awaiting_confirmation');
+  const unit = h.recording.units[0];
+  Object.assign(unit, { status: 'aligned', narration: '𠮷，排队。', duration_seconds: 5,
+    audio_url: '/api/v1/unit-1/audio', anchors: [
+      { start: 0, end: 1, start_seconds: 0.4 }, { start: 2, end: 4, start_seconds: 2.125 },
+    ] });
+  h.recording.units.push({ ...unit, recording_unit_id: 'unit-2', audio_url: '/api/v1/unit-2/audio',
+    anchors: [{ start: 0, end: 7, start_seconds: 0 }] });
+  await h.load();
+  const [first, second] = h.controls().filter(e => e.tagName === 'audio');
+  const words = h.controls().filter(e => e.className === 'recording-word');
+  assert.deepEqual(words.map(e => e.textContent), ['𠮷', '排队']);
+  let plays = 0, pauses = 0;
+  first.play = async () => { plays++; await first.emit('play'); };
+  second.pause = () => { pauses++; };
+  await words[1].emit('click');
+  assert.equal(first.currentTime, 2.125);
+  assert.equal(plays, 1);
+  assert.equal(pauses, 1);
+  assert.ok(words[1].classes.has('audio-word-current'));
+  first.currentTime = .7;
+  await first.emit('timeupdate');
+  assert.ok(words[0].classes.has('audio-word-current'));
+  assert.ok(!words[1].classes.has('audio-word-current'));
+  await h.load();
+  assert.ok(h.controls().includes(first));
+  h.state.context.project = project('replacement');
+  h.panel.render();
+  assert.equal(pauses, 2);
+  await words[1].emit('click');
+  assert.equal(plays, 1);
+  assert.equal(posts(h).length, 0);
+});
+
 test('eligible staged candidates offer a restart step and stable scope for refinements', async () => {
   const h = harness(), candidate = h.state.data.versions[0];
   await h.load();

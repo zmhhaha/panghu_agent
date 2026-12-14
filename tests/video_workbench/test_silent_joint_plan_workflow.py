@@ -59,6 +59,7 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         joint_plan_editorial_enabled=False, production_runs_enabled=True, film_creation=env.facade,
         trusted_hosts={'testserver'})
     store = app.state.joint_plan_store
+    monkeypatch.setattr(store, 'recording_first_enabled', True)
     monkeypatch.setattr(store, '_rendering_capabilities', lambda *_, **__: content['rendering_capabilities'])
     with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         session = client.get('/api/session').json()

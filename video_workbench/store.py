@@ -28,6 +28,7 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
         if narrative_input_mode not in {'structured', 'style'}:
             raise ValueError('narrative_agent_input_mode_invalid')
         self.narrative_input_mode = narrative_input_mode
+        self.catalog = None
         self.narrative_library = narrative_library
         self.narrative_publisher = narrative_publisher
         self.path = str(Path(path).resolve())
@@ -117,6 +118,8 @@ class Store(ProjectLifecycleMixin, AudioStoreMixin):
         project = dict(fields, production_mode=mode, id=uid(), revision=1, updated_at=time.time(), scenes=[])
         with self.transaction() as db:
             db.execute('INSERT INTO projects VALUES (?, ?, ?)', (project['id'], owner, json.dumps(project)))
+            if self.catalog:
+                self.catalog.created(db, owner, project)
         return project
 
     def list_projects(self, owner, *, deleted=False):

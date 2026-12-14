@@ -342,6 +342,7 @@ def test_transfer_context_distinguishes_current_versions_from_historical_parents
 
 
 def test_reference_documents_keep_existing_constraints_and_method_records(work):
+    from video_workbench.rendering_method_description import rendering_method_guidance
     service, _, _, _ = work
     first = finish(service, start(service)['id'])
     continued = start(service, base_commission_id=first['id'])
@@ -349,7 +350,8 @@ def test_reference_documents_keep_existing_constraints_and_method_records(work):
     base = run['frozen']['base_candidate']
     for mode in ('plan', 'create'):
         document = service._document('developer', run, mode, base=base)
-        expected = dict(width=1280, height=720, fps=24, duration_seconds=18, allowed_engines=['html-svg'])
+        expected = dict(width=1280, height=720, fps=24, duration_seconds=18, allowed_engines=['html-svg'],
+                        rendering_method_guidance=rendering_method_guidance())
         assert {key: value for key, value in document['constraints'].items()
                 if key not in {'result_requirements', 'authoring_policy', 'library_binding', 'animation_knowledge'}} == expected
         assert ('result_requirements' in document['constraints']) == (mode == 'plan')

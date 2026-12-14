@@ -88,6 +88,23 @@ def _has_external_dependency(text):
     return any(match[0] not in _NAMESPACE_URIS for match in _REMOTE.finditer(text))
 
 
+def valid_resource_requirement(value):
+    """A resource producer is not the browser engine that hosts its output."""
+    if type(value) is not dict or len(value) != 1:
+        return False
+    name, spec = next(iter(value.items()))
+    if type(spec) is not dict or type(spec.get('version')) is not str or not re.fullmatch(
+            r'\d+\.\d+\.\d+', spec['version']):
+        return False
+    if name == 'manim':
+        return (set(spec) == {'version', 'renderer', 'latex_available'} and
+                spec['renderer'] == 'cairo' and spec['latex_available'] is False)
+    libs = spec.get('libraries')
+    return (name == 'python2d' and set(spec) == {'version', 'libraries'}
+            and type(libs) is dict and bool(libs) and set(libs) <= {'skia', 'pillow', 'numpy'}
+            and all(type(v) is str and re.fullmatch(r'\d+\.\d+(?:\.\d+)?', v) for v in libs.values()))
+
+
 def _engines(runtime):
     require(type(runtime) is dict and type(runtime.get('engines')) is list
         and bool(runtime['engines']) and all(type(v) is str and v in ENGINES for v in runtime['engines'])
@@ -101,6 +118,9 @@ def _engines(runtime):
             return all(portable(v) for v in value)
         return value is None or type(value) in (str, bool) or type(value) is int and abs(value) <= 9007199254740991
     require(portable(runtime), 'animation_skill_runtime_invalid')
+    if 'resource_authoring' in runtime:
+        producer = runtime['resource_authoring']
+        require(producer == {} or valid_resource_requirement(producer), 'animation_skill_resource_invalid')
     return runtime['engines']
 
 

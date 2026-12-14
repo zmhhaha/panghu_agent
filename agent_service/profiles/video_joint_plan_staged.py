@@ -19,6 +19,7 @@ from .video_joint_plan_mixed import (
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA
+from .video_joint_plan_recording_contract import CONFIRMED_RECORDING, stamp_recording_cue_times
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
@@ -154,20 +155,26 @@ _TECHNICAL_EVIDENCE_GUIDANCE = (
     'attributions. Keep narrative_wikiskill_uses omitted or empty in this technical handoff.'
 )
 
-_STORYBOARD_SHOT_PROMPT = (
+_STORYBOARD_SHOT_FIELDS = (
     'Create the visual storyboard from the validated script and narration. Return an object with '
     'shots in script segment order and chronological order within each segment. Cover every segment '
     'with one or more shots and at most 48 shots total. Every shot has exactly segment_id, shot_id, '
     'start_seconds, end_seconds, narration_start, narration_end, cue, visual_description, visual_steps, '
     'visual_relation, spatial_review, expression, delivery_note, technique_priority and technique_reason. '
-    'Choose stable globally unique lowercase shot_id values of at most 40 characters. Within each '
+    'Choose stable globally unique lowercase shot_id values of at most 40 characters. '
+)
+_STORYBOARD_SHOT_TIMING = (
+    'Within each '
     'segment, start at zero, keep planned time intervals contiguous, and end at the validated '
     'narration duration. Use Unicode code-point indices, including spaces and punctuation, for the '
     'half-open narration_start and narration_end offsets in the original segment narration. Use '
     'overlapping ranges only where continuous narration covers different views. Return cue with '
     'exactly id, start, end, excerpt and at_seconds. Use a globally unique cue id and exact '
     'quoted narration at the cue range within this shot narration range. Locate at_seconds inside '
-    'this shot on the segment clock. Describe a visible relationship and 1–10 ordered changes. '
+    'this shot on the segment clock. '
+)
+_STORYBOARD_SHOT_VISUALS = (
+    'Describe a visible relationship and 1–10 ordered changes. '
     'For shots likely to share a module, keep the combined relationship, expression and steps concise. '
     'Keep adjacent shot continuity, including entry, exit and purposeful changes, in expression '
     'and visual_steps. Mark technique_priority key only for difficult sync, spatial or visible '
@@ -175,6 +182,7 @@ _STORYBOARD_SHOT_PROMPT = (
     'Set spatial_review to null or one to three {id,description} checks with ids spatial_structure, '
     'lighting or visual_readability. Preserve supplied source URLs, versions and date markers in visuals.'
 )
+_STORYBOARD_SHOT_PROMPT = _STORYBOARD_SHOT_FIELDS + _STORYBOARD_SHOT_TIMING + _STORYBOARD_SHOT_VISUALS
 
 _VISUAL_CONTINUITY_GUIDANCE = (
     'Bind the storyboard to the frozen project style and the script visual_style and continuity. '
@@ -243,7 +251,7 @@ SILENT_PROMPT_SHA256S = dict(script=digest(_SILENT_SCRIPT_PROMPT),
     storyboard=digest(dict(prompt=_SILENT_STORYBOARD_PROMPT, continuity=_VISUAL_CONTINUITY_GUIDANCE)),
     technical=digest(dict(prompt=_SILENT_TECHNICAL_PROMPT, continuity=_TECHNICAL_CONTINUITY_GUIDANCE)))
 
-_TECHNICAL_SHOT_PROMPT = (
+_TECHNICAL_SHOT_FIELDS = (
     'Call read_inputs to read the frozen technical input with creative_input.planning_input and '
     'creative_result.stages[].result. Write one JSON object to output.json using the project language. '
     'For schema_version use ' + TECHNICAL_RESULT_SCHEMA + '. Return exactly schema_version, '
@@ -267,18 +275,56 @@ _TECHNICAL_SHOT_PROMPT = (
     '{engine,reason,case_package_sha256}, in the same order as rendering choices. Explain the '
     'whole-scene implementation and composition in reason. Use null case_package_sha256 for an '
     'original approach pending preview, or cite one read Skill package applied to a key shot. '
+)
+_TECHNICAL_SHOT_GROUPING = (
     'If no complete choice can cover the full segment, split it into independently producible '
     'groups. Choose recording_mode independent if each group can be voiced on its own. Its '
     'narration ranges must exactly partition the segment text and preserve pronunciation terms. '
     'When split groups must share one continuous recording, choose recording_mode shared for all '
     'of them. The ranges can overlap and must cover the segment without gaps. Preserve each '
-    'assigned shot’s cue and full narration range in its group. Use at most one skill_search '
+    'assigned shot’s cue and full narration range in its group. '
+)
+_TECHNICAL_SHOT_SKILLS = (
+    'Use at most one skill_search '
     'and at most three skill_read tool calls total across key shots, including failed or duplicate '
     'calls. Use no WikiSkill lookups for ordinary shots. Return one skill_decisions row with '
     'package_sha256, action (apply, adapt or reject), reason and shot_ids for each actual Skill '
     'root read. Include key shot IDs for apply/adapt and an empty list for reject. Use [] when '
     'the job has no reads. Do not return an evidence checksum or repeat creative WikiSkill uses.'
 )
+_TECHNICAL_SHOT_PROMPT = _TECHNICAL_SHOT_FIELDS + _TECHNICAL_SHOT_GROUPING + _TECHNICAL_SHOT_SKILLS
+
+_RECORDING_PROMPTS = {
+    'narration': (
+        'Write natural spoken narration in script order. Return an object with segments. Each segment '
+        'has exactly segment_id, narration, pronunciation, duration_seconds and recording_hint. Preserve '
+        'facts and respect preserve_script. Keep narration and expanded pronunciation each within 2000 '
+        'characters. Use a pronunciation replacement object, empty when none is needed. Estimate 1 to 60 '
+        'seconds including internal pauses for costing only. Give recording_hint with multi_shot_expected '
+        '(boolean), unit_plan ("single" or "split"), reason (string) and break_offsets (array). Advise '
+        'single for continuous speech even across multiple shots. Explain multiple shots or a split in '
+        'reason. For split supply at least one independently speakable break. Use increasing interior '
+        'Unicode code-point offsets in the original narration, never inside a pronunciation replacement. '
+        'Use [] when there are no breaks. Do not design shots or make recording decisions.'
+    ),
+    'storyboard': _STORYBOARD_SHOT_FIELDS + (
+        'Use only recording_timeline.segments as the clock, never script or narration estimates. Each '
+        'segment is one continuous recording in one production scene. Cover [0,duration_seconds) exactly '
+        'with contiguous nonempty shots, excluding external holds. Narration offsets and anchors are '
+        'half-open Unicode code-point intervals in the original narration including punctuation. For cue '
+        'return exactly id (globally unique), start, end and excerpt. Quote verbatim text inside this '
+        'shot narration range. Choose complete anchors within the same segment. Copy the start of the '
+        'first and end of the last. The first anchor start_seconds must be in [start_seconds,end_seconds) '
+        'of this shot. The host derives at_seconds. Do not invent or adjust timestamps. '
+    ) + _STORYBOARD_SHOT_VISUALS,
+    'technical': _TECHNICAL_SHOT_FIELDS + (
+        'Use creative_input.recording_timeline as the only segment clock. Keep exactly one scene group '
+        'per recorded segment in order, including all of its shots, with recording_mode independent, '
+        'narration_start 0 and narration_end equal to the full original narration length. Never split or '
+        'share a recording. Choose a compatible whole-scene technique without changing cue times. '
+    ) + _TECHNICAL_SHOT_SKILLS,
+}
+RECORDING_PROMPT_SHA256S = {key: digest(body) for key, body in _RECORDING_PROMPTS.items()}
 
 _LEGACY_PROMPT_SHA256S = {
     **{step: digest(dict(prefix=_CREATIVE_PROMPT_PREFIX, prompt=prompt, prior=_PREVIOUS_STEPS_PROMPT))
@@ -324,6 +370,9 @@ def _verify_instruction_binding(creative_input, task):
     require(silent == (task.get('audio_mode') == 'silent')
         and (not silent or binding.get('silent_prompt_sha256s') == SILENT_PROMPT_SHA256S),
         'joint_plan_instruction_binding_mismatch')
+    require(task.get('timing_source') == binding.get('timing_source')
+        and ('timing_source' not in task or binding.get('recording_prompt_sha256s') == RECORDING_PROMPT_SHA256S),
+        'joint_plan_instruction_binding_mismatch')
 
 
 def _scoped_wikiskills(task):
@@ -331,10 +380,14 @@ def _scoped_wikiskills(task):
 
 
 def _validate_task_fields(task, checksums, *, optional=()):
-    require(type(task) is dict and checksums <= set(task) <= checksums | {'instruction_revision', *optional}
+    require(type(task) is dict and checksums <= set(task) <= checksums | {'instruction_revision', 'timing_source', *optional}
         and all(type(task[key]) is str and re.fullmatch('[0-9a-f]{64}', task[key]) for key in checksums)
         and task.get('instruction_revision', CREATIVE_EVIDENCE_INSTRUCTION_REVISION) in EVIDENCE_INSTRUCTION_REVISIONS,
         'joint_plan_staged_task_invalid')
+    if 'timing_source' in task:
+        require(task['timing_source'] == CONFIRMED_RECORDING and 'audio_mode' not in task
+            and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
+            and ('step' in task or 'planning_input_sha256' in task), 'joint_plan_staged_task_invalid')
 
 
 def _validate_task(task):
@@ -348,6 +401,10 @@ def _add_instruction_revision(task, binding):
     revision = binding.get('instruction_revision')
     if revision in EVIDENCE_INSTRUCTION_REVISIONS:
         task['instruction_revision'] = revision
+    if 'timing_source' in binding:
+        task['timing_source'] = binding['timing_source']
+        require(binding.get('recording_prompt_sha256s') == RECORDING_PROMPT_SHA256S,
+            'joint_plan_instruction_binding_mismatch')
 
 
 def _creative_prompt(stage, task):
@@ -356,6 +413,8 @@ def _creative_prompt(stage, task):
             and revision in MULTI_SHOT_INSTRUCTION_REVISIONS else _CREATIVE_PROMPTS[stage])
     if task.get('audio_mode') == 'silent':
         body = _SILENT_STORYBOARD_PROMPT if stage == 'storyboard' else body + '\n' + _SILENT_SCRIPT_PROMPT
+    elif task.get('timing_source') == CONFIRMED_RECORDING:
+        body = _RECORDING_PROMPTS.get(stage, body)
     prompt = _CREATIVE_PROMPT_PREFIX + '\n' + body
     if _scoped_wikiskills(task):
         prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
@@ -531,7 +590,7 @@ class VideoJointPlanCreativeProfile:
 
     def validate_inputs(self, workspace, task, *, input_root=None):
         if self._model_input_sha256 is not None:
-            raw = _read(Path(workspace) / 'inputs', CREATIVE_INPUT_NAME, CREATIVE_INPUT_MAX_BYTES)
+            raw = _read(Path(workspace) / 'inputs', CREATIVE_INPUT_NAME, CREATIVE_STEP_INPUT_MAX_BYTES)
             require(hashlib.sha256(raw).hexdigest() == self._model_input_sha256, 'joint_plan_input_binding_mismatch')
         else:
             self._input(workspace, task, input_root)
@@ -607,9 +666,12 @@ class VideoJointPlanCreativeProfile:
             raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
             if (stage == 'storyboard' and task.get('audio_mode') != 'silent'
                     and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION):
-                raw = pin_storyboard_cue_offsets(raw, prior['narration'])
+                if task.get('timing_source') == CONFIRMED_RECORDING:
+                    stamp_recording_cue_times(raw, creative_input['recording_timeline'])
+                else:
+                    raw = pin_storyboard_cue_offsets(raw, prior['narration'])
             output = validate_creative_stage(stage, raw, creative_input['planning_input'],
-                prior, binding=creative_input['binding'])
+                prior, binding=creative_input['binding'], recording_timeline=creative_input.get('recording_timeline'))
             record = dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
                 output_sha256=digest(output), result=output)
             _save_record(archive / (stage + '.json'), record)
@@ -755,7 +817,8 @@ class VideoJointPlanTechnicalProfile:
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         revision = task.get('instruction_revision')
         if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
-            prompt = _TECHNICAL_SHOT_PROMPT
+            prompt = (_RECORDING_PROMPTS['technical'] if task.get('timing_source') == CONFIRMED_RECORDING
+                      else _TECHNICAL_SHOT_PROMPT)
             if revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
                 prompt += '\n' + _TECHNICAL_CONTINUITY_GUIDANCE
             return (prompt + '\nTechnical task SHA-256: ' + task['input_sha256']

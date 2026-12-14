@@ -1,0 +1,23 @@
+# Build from the repo root; run as a non-networked, read-only job with no volumes.
+ARG PYTHON_BASE_IMAGE=python@sha256:cf50a4f6ac4f026458b08d5222023d700ac806410dff5e9ca8728fa44f2b850f
+FROM ${PYTHON_BASE_IMAGE}
+ARG SOURCE_REVISION
+ARG PYPI_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      io.panghu.animation.capability="python2d-resource"
+WORKDIR /app
+COPY video_workbench/requirements-python2d-renderer.txt /app/
+RUN python -c "import sys; assert sys.version_info[:2] == (3, 13)" \
+    && sed -i "s|http://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::https::Timeout=30 update --error-on=any \
+    && apt-get install -y --no-install-recommends libfontconfig1 libgl1 libegl1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --index-url "${PYPI_INDEX_URL}" --no-cache-dir --only-binary=:all: \
+        --require-hashes -r requirements-python2d-renderer.txt \
+    && python -m pip check
+COPY video_workbench/python2d_renderer.py /app/video_workbench/
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+USER 10001:10001
+RUN python -c "from video_workbench.python2d_renderer import example_recipe,render_frame; [render_frame(example_recipe(backend=b), 191) for b in ('pillow','skia')]"
+ENTRYPOINT ["python", "-m", "video_workbench.python2d_renderer"]

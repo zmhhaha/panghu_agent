@@ -37,6 +37,8 @@ ISOLATION = ('arbitrary_mount_denied', 'caps_empty', 'control_unreadable',
     'detached_writers_stopped', 'input_write_denied', 'no_new_privileges',
     'private_kernel_scope', 'read_only_mount_measured')
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+_SHARED_FONT_ROOT = Path('/root/armbianbegin/static_resource/fonts')
+_SHARED_FONT_SHA256 = 'b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a'
 NOT_CLAIMED = ['offline_hmac_reverification', 'full_production_acceptance_suite',
     'production_api_dispatcher_end_to_end', 'business_user_approval',
     'subjective_animation_quality', 'model_understanding', 'whole_video_watched',
@@ -67,6 +69,17 @@ def _capture(root, name, maximum=MAX_CAPTURE_BYTES):
     require(os.name != 'posix' or info.st_uid == 0 and not info.st_mode & 0o022,
             'animation_creation_admission_root_owned_capture_required')
     return raw
+
+
+def _renderer_asset_matches(root, name, checksum):
+    """Resolve only the operator-pinned font marker; never trust a capture-supplied path."""
+    maximum = 32 * 1024 * 1024
+    raw = _capture(root / 'input/scene/assets', name, maximum)
+    if raw == f'video.shared-font.v1:sha256:{_SHARED_FONT_SHA256}\n'.encode('ascii'):
+        if name != 'NotoSansCJK-Regular.ttc' or checksum != _SHARED_FONT_SHA256:
+            return False
+        raw = _capture(_SHARED_FONT_ROOT / _SHARED_FONT_SHA256, name, maximum)
+    return sha(raw) == checksum
 
 
 def _source_package(source):

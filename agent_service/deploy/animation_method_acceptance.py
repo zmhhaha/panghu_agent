@@ -19,7 +19,7 @@ import time
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_creation_acceptance import (
-    CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
+    CHECKS, ISOLATION, _capture, _directory, _pod_stop, _renderer_asset_matches, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
 from agent_service.deploy.evaluation_review_task import review_task_matches
 from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
@@ -167,7 +167,7 @@ def verify_renderer_capture(directory, document, result, *, renderer_image):
     deadline_at = binding.get('deadline_at')
     require(type(effective_timeout) in (int, float) and math.isfinite(effective_timeout)
         and type(configured_timeout) in (int, float) and math.isfinite(configured_timeout)
-        and 30 <= effective_timeout <= configured_timeout <= 600
+        and 30 <= effective_timeout <= configured_timeout <= 900
         and (deadline_at is not None or effective_timeout == configured_timeout),
         'animation_method_admission_renderer_timeout_invalid')
     engine_aware = binding.get('request', {}).get('schema') == 'video.animation-method-render-request.v2'
@@ -199,6 +199,7 @@ def verify_renderer_capture(directory, document, result, *, renderer_image):
         and type(outcome.get('execution_timeout_seconds')) in (int, float)
         and math.isfinite(outcome['execution_timeout_seconds'])
         and 30 <= outcome['execution_timeout_seconds'] <= effective_timeout
+        and (deadline_at is not None or outcome['execution_timeout_seconds'] == effective_timeout)
         and outcome.get('cleanup', {}).get('container_id') == outcome['container_id']
         and outcome['cleanup'].get('status') in {'confirmed_absent', 'removed_and_confirmed_absent'},
         'animation_method_admission_renderer_stop_missing')
@@ -218,7 +219,7 @@ def verify_renderer_capture(directory, document, result, *, renderer_image):
         require(sha(_capture(root / 'input/scene', name, 512 * 1024)) == checksum,
                 'animation_method_admission_renderer_source_changed')
     for name, checksum in binding['request']['assets_sha256'].items():
-        require(sha(_capture(root / 'input/scene/assets', name, 32 * 1024 * 1024)) == checksum,
+        require(_renderer_asset_matches(root, name, checksum),
                 'animation_method_admission_renderer_assets_changed')
     receipt, receipt_raw, audio_sha = renderer._outputs(root, binding, outcome)
     require(all(_capture(root, name, 4 * 1024 * 1024) == value for name,value in raw.items()),

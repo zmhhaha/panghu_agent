@@ -2,8 +2,8 @@
 
 This pure helper performs no I/O and cannot select a replacement alias. Its
 caller supplies a fresh readiness response from a trusted service endpoint and
-pins the intended backend model and route revision separately from the public
-wire alias. Metadata validation is not a model call or proof of model quality.
+pins the route revision separately from the public wire alias. Metadata
+validation is not a model call or proof of model quality.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z')
 _REVISION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z')
+DISCOVER_MODEL = object()
 
 
 def _valid(value, pattern=_NAME):
@@ -31,7 +32,8 @@ def validate_model_route(readiness, *, http_status, public_alias,
     only the separately verified backend target. A later route change requires
     a new check against the same expected revision, not automatic acceptance.
     """
-    if (not _valid(public_alias) or not _valid(expected_configured_model)
+    if (not _valid(public_alias)
+            or (expected_configured_model is not DISCOVER_MODEL and not _valid(expected_configured_model))
             or not _valid(expected_route_revision, _REVISION)
             or any(value is not None and not _valid(value)
                    for value in (expected_upstream, expected_tier, expected_wire_api))):
@@ -44,7 +46,6 @@ def validate_model_route(readiness, *, http_status, public_alias,
     if type(routes) is not dict or not 1 <= len(routes) <= 256:
         raise ServiceError('model_route_preflight_routes_invalid', 503)
     # An effective model appearing behind some other alias is insufficient.
-    # This exact check would reject gpt-6.2-sol when only llm-trusted is public.
     if public_alias not in routes:
         raise ServiceError('model_route_preflight_alias_unavailable', 503)
     selected = routes[public_alias]
@@ -54,7 +55,7 @@ def validate_model_route(readiness, *, http_status, public_alias,
             or selected['requested_alias'] != public_alias
             or selected.get('wire_api') is not None and not _valid(selected['wire_api'])):
         raise ServiceError('model_route_preflight_metadata_invalid', 503)
-    if selected['configured_model'] != expected_configured_model:
+    if expected_configured_model is not DISCOVER_MODEL and selected['configured_model'] != expected_configured_model:
         raise ServiceError('model_route_preflight_target_mismatch', 409)
     if selected['route_revision'] != expected_route_revision:
         raise ServiceError('model_route_preflight_revision_mismatch', 409)

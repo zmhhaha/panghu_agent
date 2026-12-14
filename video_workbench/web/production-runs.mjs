@@ -2,6 +2,7 @@
 import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
 import { createProductionSelectionPanel } from './production-selection.mjs';
+import { hasRecordingAdoption } from './recording-first.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
@@ -24,6 +25,7 @@ const renderingAdmissionPending = value => Boolean((value.project?.joint_plan?.r
   && value.renderingAdmission === null);
 const audioModes = value => {
   const modes = value.renderingAdmission?.audio_modes;
+  if (hasRecordingAdoption(value.project)) return ['narration'];
   if (value.project?.joint_plan?.silent_handoff) return modes ? modes.filter(mode => mode === 'silent') : ['silent'];
   return modes ?? (value.settings?.scene_space_production === true ? ['narration', 'silent'] : ['narration']);
 };
@@ -114,12 +116,15 @@ export function createProductionRunRequest(project, { unsaved = false, busy = fa
   if (busy) throw new Error('项目已有制作任务，请等待结束或申请取消。');
   if (!project.joint_plan?.version_id || !project.scenes?.length) throw new Error('请先审阅并采用一份整片制作方案。');
   if (project.joint_plan.silent_handoff) audioMode = 'silent';
+  if (hasRecordingAdoption(project) && audioMode === 'silent') {
+    throw new Error('此方案已绑定正式录音，不能改为无旁白制作。');
+  }
   if (audioMode!==undefined && !['narration','silent'].includes(audioMode)) throw new Error('请选择有效的声音方式。');
   const body = {
     expected_revision: project.revision, joint_plan_version_id: project.joint_plan.version_id,
     ...(audioMode===undefined?{}:{audio_mode:audioMode}),
   };
-  if (project.joint_plan.scene_adaptation?.status === 'ready') {
+  if (!hasRecordingAdoption(project) && project.joint_plan.scene_adaptation?.status === 'ready') {
     const mode = audioMode ?? 'narration';
     const source = runs.filter(run => run.project_id === project.id && run.staged_plan === true
       && run.joint_plan_version_id !== project.joint_plan.version_id && run.status === 'completed'
@@ -298,12 +303,13 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const mode = audioMode(value);
     audioSelect.value = mode ?? '';
     const silent = mode === 'silent';
-    const narrationUnavailable=(audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
+    const narrationUnavailable=!hasRecordingAdoption(project)
+      && (audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
     $('production-run-audio-choice').hidden=history || !audioChoice || Boolean(project.joint_plan?.silent_handoff);
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
     $('start-production-run').disabled = history || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
-      || incompatible || checkingRendering || (Boolean(project.joint_plan?.silent_handoff) && !silent);
+      || incompatible || checkingRendering || value.grantBlocked === true || (Boolean(project.joint_plan?.silent_handoff) && !silent);
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
@@ -312,6 +318,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : waiting ? '提交结果尚未确认，正在查询原请求。不会自动重复提交。'
       : loaded.get(id) !== project.revision ? '正在读取已有制作记录，请稍候。'
       : !adopted ? '先在上方审阅并采用整片方案，再开始制作。'
+      : value.grantBlocked ? '录音复用授权已撤销或过期，不能启动制作。'
       : checkingRendering ? '待确认已采用方案的渲染能力，请重新读取状态。'
       : incompatible ? '当前渲染能力无法执行已采用方案。请返回整片方案查看缺少的能力并重新规划。'
       : value.unsaved ? '请先保存或重新载入未保存的项目修改。草稿输入会保留。'
@@ -560,13 +567,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function start() {
     const value = context(), project = value.project, id = project?.id;
-    if (value.workflowView === 'history' || !value.enabled || !project || project.workflow_needs_plan
+    if (value.workflowView === 'history' || value.grantBlocked || !value.enabled || !project || project.workflow_needs_plan
         || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
     const silent = audioMode(value) === 'silent';
     if (project.joint_plan?.silent_handoff && !silent) return;
-    if ((modes.includes('silent')||value.renderingAdmission) && value.settings?.speech_configured===false && !silent) {
+    if (!hasRecordingAdoption(project) && (modes.includes('silent')||value.renderingAdmission)
+      && value.settings?.speech_configured===false && !silent) {
       onError(new Error(modes.includes('silent') ? '旁白服务尚未就绪，请选择无旁白制作。' : '旁白服务尚未就绪，请稍后再试。'));
       return;
     }

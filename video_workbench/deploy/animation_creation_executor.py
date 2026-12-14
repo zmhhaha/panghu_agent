@@ -5,8 +5,8 @@ separate Agent/Lab credentials. Generated scenes only execute in the existing
 networkless uid10001 child renderer, never in this trusted API process.
 
 The node must already have a local Docker daemon and the pinned renderer image.
-Its dedicated data directory is mounted at the SAME absolute host/container
-path so Docker bind mounts resolve the exact run files. Provision both distinct
+Docker bind sources use the SAME absolute host/container paths, even when the
+executor data lives on a separately migrated Ceph PVC. Provision both distinct
 token Secrets in the executor namespace separately; this emits no Secret values,
 SA/RBAC, public routes, image builds, model calls or apply operations.
 """
@@ -26,7 +26,16 @@ NAME = 'video-animation-creation'
 PORT = 8767
 NODE = 'arm-cluster-master'
 DATA_ROOT = '/var/lib/video-animation-creation'
+CEPH_DATA_CLAIM = 'animation-creation-data-v1'
+LOCAL_RENDER_DIRS = (('render-staging', '.render-staging'), ('legacy-renders', 'renders'),
+                     ('manim-renders', 'manim-resource-renders'))
 DOCKER_SOCKET = '/var/run/docker.sock'
+SHARED_CJK_FONT = ('/root/armbianbegin/static_resource/fonts/'
+                   'b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a/'
+                   'NotoSansCJK-Regular.ttc')
+SHARED_RENDER_ASSETS_DIR = '/root/armbianbegin/static_resource/runtime/animation-creation/v1'
+SHARED_RENDER_ASSETS = ('gsap.min.js', 'three.module.min.js', 'three.LICENSE.txt',
+                        'anime.esm.min.js', 'animejs.LICENSE.txt', 'anime_timeline.mjs')
 AGENT_TOKEN = '/run/secrets/animation-creation-agent/token'
 LAB_TOKEN = '/run/secrets/animation-creation-lab/token'
 METHOD_TOKEN = '/run/secrets/animation-method-agent/token'
@@ -79,6 +88,9 @@ class Settings:
     video_learning_agent_token_key: str = 'token'
     method_project_runtime: str = 'native-seek'
     remote_reference_dns: str | None = None
+    shared_cjk_font: bool = False
+    shared_render_assets: bool = False
+    ceph_data: bool = False
 
 
 def render(settings: Settings):
@@ -111,6 +123,16 @@ def render(settings: Settings):
                             if settings.collaboration_agent_token_secret is not None else None)
     if type(settings.enable_collaborative_authoring) is not bool:
         raise ValueError('Invalid collaboration enable flag')
+    if type(settings.shared_cjk_font) is not bool:
+        raise ValueError('Invalid shared CJK font flag')
+    if type(settings.shared_render_assets) is not bool:
+        raise ValueError('Invalid shared render assets flag')
+    if settings.shared_render_assets and not settings.shared_cjk_font:
+        raise ValueError('--shared-render-assets requires --shared-cjk-font')
+    if type(settings.ceph_data) is not bool:
+        raise ValueError('Invalid Ceph data flag')
+    if settings.ceph_data and not settings.shared_cjk_font:
+        raise ValueError('--ceph-data requires --shared-cjk-font')
     if settings.enable_collaborative_authoring and (not method_secret or not collaboration_secret
                                                    or settings.method_protocol != 'skills'):
         raise ValueError('Collaboration requires skills and independent caller Secret')
@@ -176,6 +198,14 @@ def render(settings: Settings):
         args += ['--remote-reference-dns', settings.remote_reference_dns]
     if settings.enable_collaborative_authoring:
         args += ['--enable-collaborative-authoring', '--collaboration-agent-token-file', COLLABORATION_TOKEN]
+    if settings.shared_render_assets:
+        args += ['--assets-dir', '/assets']
+    execution_mount = {'name': 'executions', 'mountPath': DATA_ROOT}
+    if settings.ceph_data:
+        execution_mount['subPath'] = 'executor'
+        execution_source = {'persistentVolumeClaim': {'claimName': CEPH_DATA_CLAIM}}
+    else:
+        execution_source = {'hostPath': {'path': DATA_ROOT, 'type': 'DirectoryOrCreate'}}
     health = {'httpGet': {'path': '/healthz', 'port': 'http'}, 'periodSeconds': 10,
               'timeoutSeconds': 3, 'failureThreshold': 3}
     container = {
@@ -198,7 +228,7 @@ def render(settings: Settings):
         'startupProbe': {**health, 'periodSeconds': 5, 'failureThreshold': 36},
         'readinessProbe': dict(health), 'livenessProbe': dict(health),
         'volumeMounts': [
-            {'name': 'executions', 'mountPath': DATA_ROOT},
+            execution_mount,
             {'name': 'docker-socket', 'mountPath': DOCKER_SOCKET},
             {'name': 'temporary', 'mountPath': '/tmp'},
             {'name': 'agent-caller-token', 'mountPath': AGENT_TOKEN.rsplit('/', 1)[0], 'readOnly': True},
@@ -206,7 +236,7 @@ def render(settings: Settings):
         ],
     }
     volumes = [
-        {'name': 'executions', 'hostPath': {'path': DATA_ROOT, 'type': 'DirectoryOrCreate'}},
+        {'name': 'executions', **execution_source},
         {'name': 'docker-socket', 'hostPath': {'path': DOCKER_SOCKET, 'type': 'Socket'}},
         {'name': 'temporary', 'emptyDir': {'sizeLimit': '256Mi'}},
     ]
@@ -237,6 +267,25 @@ def render(settings: Settings):
             'items': [{'key': settings.video_learning_agent_token_key, 'path': 'token'}]}})
         container['volumeMounts'].append({'name': 'video-learning-agent-token',
             'mountPath': VIDEO_LEARNING_TOKEN.rsplit('/', 1)[0], 'readOnly': True})
+    if settings.shared_cjk_font:
+        volumes.append({'name': 'shared-cjk-font', 'hostPath': {'path': SHARED_CJK_FONT, 'type': 'File'}})
+        container['volumeMounts'].append({'name': 'shared-cjk-font', 'mountPath': SHARED_CJK_FONT, 'readOnly': True})
+        container['env'].append({'name': 'VIDEO_ANIMATION_SHARED_FONT', 'value': '1'})
+    if settings.shared_render_assets:
+        volumes.append({'name': 'shared-render-assets',
+                        'hostPath': {'path': SHARED_RENDER_ASSETS_DIR, 'type': 'Directory'}})
+        for name in SHARED_RENDER_ASSETS:
+            container['volumeMounts'].append({'name': 'shared-render-assets', 'subPath': name,
+                'mountPath': '/assets/' + name, 'readOnly': True})
+        container['volumeMounts'].append({'name': 'shared-cjk-font',
+            'mountPath': '/assets/NotoSansCJK-Regular.ttc', 'readOnly': True})
+    if settings.ceph_data:
+        # Docker resolves these paths on the node, outside the executor's PVC.
+        for name, directory in LOCAL_RENDER_DIRS:
+            path = DATA_ROOT + '/' + directory
+            volumes.append({'name': name, 'hostPath': {'path': path, 'type': 'DirectoryOrCreate'}})
+            container['volumeMounts'].append({'name': name, 'mountPath': path})
+        container['env'].append({'name': 'VIDEO_ANIMATION_LOCAL_STAGE', 'value': '1'})
     deployment = resource('apps/v1', 'Deployment', {
         'replicas': 1, 'strategy': {'type': 'Recreate'}, 'selector': {'matchLabels': dict(SELECTOR)},
         'template': {'metadata': {'labels': dict(labels), 'annotations': dict(annotations)}, 'spec': {
@@ -253,7 +302,7 @@ def render(settings: Settings):
                     'capabilities': {'drop': ['ALL'], 'add': ['FOWNER']}},
                 'resources': {'requests': {'cpu': '10m', 'memory': '32Mi'},
                               'limits': {'cpu': '100m', 'memory': '128Mi'}},
-                'volumeMounts': [{'name': 'executions', 'mountPath': DATA_ROOT}],
+                'volumeMounts': [dict(execution_mount)],
             }],
             'containers': [container], 'volumes': volumes,
         }},
@@ -305,6 +354,12 @@ def main(argv=None):
     parser.add_argument('--video-learning-agent-token-key', default='token')
     parser.add_argument('--method-project-runtime', choices=('native-seek', 'hyperframes-core-bridge'), default='native-seek')
     parser.add_argument('--remote-reference-dns', choices=('system', 'alidns', 'cloudflare', 'google'))
+    parser.add_argument('--shared-cjk-font', action='store_true',
+                        help='Mount the preinstalled Noto Sans CJK font read-only at its host path.')
+    parser.add_argument('--shared-render-assets', action='store_true',
+                        help='Mount preinstalled renderer assets read-only at /assets. Requires --shared-cjk-font.')
+    parser.add_argument('--ceph-data', action='store_true',
+                        help='Use the pre-migrated executor PVC with local Docker staging. Requires --shared-cjk-font.')
     parser.add_argument('--output', type=Path)
     args = vars(parser.parse_args(argv))
     output = args.pop('output')

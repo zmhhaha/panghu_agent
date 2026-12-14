@@ -163,11 +163,22 @@ class LibrarySkillProductionAdapter(SkillProductionAdapter):
             # Earlier immutable task deliveries retain their original meaning.
             return super()._complete(binding, intent)
         release = intent['release']
-        packages = [] if release is None else [row for row in release['packages']
-            if intent.get('discovery_only') or requirements_compatible(row['runtime_requirements'], intent['compatibility'])]
+        packages = []
+        for row in release['packages'] if release else ():
+            required = row['runtime_requirements']
+            if intent.get('discovery_only'):
+                # Planning compares capabilities; producer source techniques
+                # are delivered only to the admitted recipe author.
+                if required.get('resource_authoring'):
+                    continue
+            elif not requirements_compatible(required, intent['compatibility']):
+                continue
+            packages.append(row)
         catalog = freeze_library_skill_catalog(release, **binding, packages=packages)
         wanted = {row['package_sha256'] for row in catalog['skills']}
-        receipt = dict(source='authenticated_wikiskill_release',
+        status = ('disabled' if not intent['library_binding'].get('use_wikiskill', True) else
+                  'no_release' if release is None else 'available' if wanted else 'no_match')
+        receipt = dict(source='authenticated_wikiskill_release', catalog_status=status,
             library_binding=deepcopy(intent['library_binding']), scope='host_retrieval_not_agent_observation')
         result = dict(schema=SCHEMA, **binding, catalog=catalog,
             packages={row['sha256']: row for row in packages if row['sha256'] in wanted},
@@ -189,6 +200,10 @@ class LibrarySkillProductionAdapter(SkillProductionAdapter):
             _require(prior is not None and prior['snapshot'] == validate_delivery(existing),
                      'production_skill_frozen_input_changed', 409)
         if prior:
+            if 'compatibility' in prior['intent']:
+                _require(prior['intent']['compatibility']['resource_authoring'] == (
+                    {} if resource_authoring is None else resource_authoring),
+                    'production_skill_frozen_input_changed', 409)
             _require(prior['intent'].get('discovery_only', False) == discovery_only,
                      'production_skill_frozen_input_changed', 409)
             if library_binding is not None:

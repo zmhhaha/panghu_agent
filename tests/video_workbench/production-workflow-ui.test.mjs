@@ -41,6 +41,57 @@ test('the staged recording checkpoint waits for exact cue evidence', () => {
   assert.equal(getProductionWorkflow(planned, ready, null).ready, true);
 });
 
+test('recording-first starts with eight stages at the brief and retains the silent slot', () => {
+  const order = ['brief', 'writing', 'recording', 'visuals', 'shots', 'preview', 'draft', 'delivery'];
+  const route = (p, recording) => getProductionWorkflow(p, null, null, false, false, recording, true);
+  assert.deepEqual(route(project).route, order);
+  assert.equal(route(project).current, 'brief');
+  const writing = { ...project, workflow_brief_confirmed: true };
+  assert.deepEqual(route(writing).route, order);
+  assert.equal(route(writing).current, 'writing');
+  const silent = { ...writing, workflow_brief_audio_mode: 'silent' };
+  assert.deepEqual(route(silent).route, order);
+  assert.equal(route(silent).noRecording, true);
+  assert.equal(route(silent).current, 'writing');
+  assert.equal(route(silent, { status: 'skipped' }).current, 'visuals');
+});
+
+test('recording-first restores eight navigation stages without using production audio for candidate approval', () => {
+  const writing = { ...project, workflow_brief_confirmed: true };
+  for (const [status, current] of [['writing', 'writing'], ['needs_segmentation', 'recording'],
+    ['ready', 'recording'], ['alignment_required', 'recording'], ['duration_exceeded', 'recording'],
+    ['awaiting_confirmation', 'recording'], ['confirmed', 'visuals']]) {
+    const flow = getProductionWorkflow(writing, null, null, false, false, { status });
+    assert.deepEqual(flow.route, ['brief', 'writing', 'recording', 'visuals', 'shots', 'preview', 'draft', 'delivery']);
+    assert.equal(flow.current, current);
+    assert.equal(flow.ready, false);
+  }
+  const silent = getProductionWorkflow({ ...writing, workflow_brief_audio_mode: 'silent' },
+    null, null, false, false, { status: 'ready' });
+  assert.equal(silent.current, 'plan');
+  assert.ok(!silent.route.includes('recording'));
+});
+
+test('recorded runs group assets/shots and draft/review while preserving independent checkpoints', () => {
+  const recorded = { ...planned, joint_plan: { ...planned.joint_plan, recording_adoption: {} } };
+  const stages = ['assets', 'shots', 'preview', 'draft', 'review'];
+  for (const stage of stages) {
+    const workflow = getProductionWorkflow(recorded, { ...run, workflow_stages: stages, workflow_checkpoint: stage }, null);
+    assert.equal(workflow.current, stage);
+    assert.equal(workflow.route.length, 8);
+    assert.equal(workflow.route.includes('audio'), false);
+    assert.equal(workflow.route.indexOf(stage), ['assets', 'shots'].includes(stage) ? 4 : stage === 'preview' ? 5 : 6);
+    assert.equal(workflow.ready, true);
+  }
+  const completed = { ...run, status: 'completed', phase: 'completed', workflow_stages: ['shots', 'draft', 'review'] };
+  const draft = getProductionWorkflow(recorded, completed, null);
+  assert.equal(draft.current, 'review');
+  assert.equal(draft.noPreview, true);
+  assert.equal(draft.ready, false);
+  assert.equal(getProductionWorkflow(recorded, { ...completed, workflow_approved: ['draft', 'review'] }, null).current,
+    'delivery');
+});
+
 test('draft review waits for active refinements and delivery follows durable approval', () => {
   const completed = { ...run, status: 'completed', phase: 'completed', sequence_id: 'series',
     workflow_checkpoint: 'review', workflow_approved: ['audio', 'shots', 'draft'] };

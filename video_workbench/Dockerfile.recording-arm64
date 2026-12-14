@@ -1,0 +1,20 @@
+# Optional overlay for a workbench built from the same revision as the Agent.
+# The offline build context contains the pinned requirements and wheels/ only.
+ARG WORKBENCH_IMAGE
+FROM ${WORKBENCH_IMAGE} AS dependencies
+USER 0
+COPY requirements-recording-arm64.txt /tmp/requirements-recording-arm64.txt
+COPY wheels/ /wheels/
+RUN python -m pip install --no-index --no-deps --only-binary=:all: \
+    --require-hashes --no-cache-dir --no-compile --target /opt/recording \
+    --find-links /wheels -r /tmp/requirements-recording-arm64.txt
+
+FROM ${WORKBENCH_IMAGE}
+COPY --from=dependencies /opt/recording /opt/recording
+ENV PYTHONPATH=/opt/recording:/app OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+USER 10001:10001
+RUN python -m pip check \
+    && python -c "import torch, torchaudio, onnxruntime; from video_workbench.app import create_app; from video_workbench.candidate_recording import local_aligner; from agent_service.profiles.video_joint_plan_staged import CONFIRMED_RECORDING"
+ARG WORKBENCH_IMAGE
+LABEL org.opencontainers.image.base.name="${WORKBENCH_IMAGE}" \
+      video-workbench.recording-runtime="cpu-arm64"

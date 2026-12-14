@@ -59,12 +59,18 @@ def _alphabet():
 
 def _tokens(spoken_text, tokenizer, token_ids, alphabet):
     model_text = _without_punctuation(spoken_text)
-    encoded = ''.join(alphabet[byte] for byte in model_text.encode('utf-8'))
-    pieces = tokenizer.encode(encoded, out_type=str)
+    # This Mandarin BBPE vocabulary marks a word start on each Han character.
+    # Encoding a sentence as one word forces byte fragments through pauses.
+    symbols = [''.join(alphabet[b] for b in c.encode('utf-8')) for c in model_text if not c.isspace()]
+    _require(0 < len(symbols) <= MAX_CTC_TOKENS, 'alignment_zipformer_unknown_token')
+    pieces = []
+    for symbol in symbols:
+        tokens = tokenizer.encode(symbol, out_type=str)
+        _require(''.join(tokens).removeprefix('▁') == symbol, 'alignment_zipformer_tokenizer_changed_text')
+        pieces.extend(tokens)
     _require(bool(pieces) and len(pieces) <= MAX_CTC_TOKENS
              and all(piece in token_ids and token_ids[piece] > 2 for piece in pieces),
              'alignment_zipformer_unknown_token')
-    _require(''.join(pieces).replace('▁', ' ').strip() == encoded, 'alignment_zipformer_tokenizer_changed_text')
     return [token_ids[piece] for piece in pieces], pieces
 
 
@@ -212,7 +218,7 @@ def align(audio_path, spoken_text, model_directory, *, threads=2):
                        threads=threads, onnxruntime=ort.__version__, sentencepiece=sentencepiece.__version__,
                        torch=torch.__version__, torchaudio=torchaudio.__version__, cpu=True,
                        emission_frame_seconds=1 / FRAME_HZ, emission_frames=len(log_probs),
-                       path_method=path_method),
+                       path_method=path_method, tokenizer_mode='character_bbpe_v1'),
         measurements=dict(inference_seconds=inference_seconds, elapsed_seconds=time.perf_counter() - started,
             greedy_character_error_rate=_edit_distance(normalized, decoded) / len(normalized),
             forced_mean_label_log_probability=float(np.mean(chosen))),

@@ -19,7 +19,7 @@ import time
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.animation_creation_acceptance import (
-    CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
+    CHECKS, ISOLATION, _capture, _directory, _pod_stop, _renderer_asset_matches, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
 from agent_service.input_tools import READ_INPUTS_EXTENSION_SHA256
 from agent_service.learning_source_tools import SOURCE_CHECK_HASHES, checked_environment_revision
@@ -214,7 +214,7 @@ def verify_renderer_capture(directory, document, result, *, renderer_image):
     require(request.get('assets_sha256') == assets and type(assets) is dict)
     for name,checksum in assets.items():
         require(ASSET_SHA256.get(name) == checksum
-            and sha(_capture(root/'input/scene/assets',name,32*1024*1024)) == checksum,
+            and _renderer_asset_matches(root, name, checksum),
             'picture_learning_admission_renderer_assets_changed')
     project = request.get('project')
     require(type(project) is dict and request.get('project_sha256') == digest(project)

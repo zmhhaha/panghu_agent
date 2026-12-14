@@ -41,9 +41,7 @@ def test_default_resource_bytes_preserve_the_pre_creation_deployment(settings):
 
 def test_optional_executor_has_only_a_dedicated_single_key_read_only_token(creation_settings, settings):
     document = render(creation_settings)
-    assert len(document['items']) == 5
-    assert {item['kind'] for item in document['items']} == {
-        'Deployment', 'Service', 'PersistentVolumeClaim', 'NetworkPolicy'}
+    assert [item['kind'] for item in document['items']] == ['Deployment', 'Service', 'NetworkPolicy']
     deployment = by_kind(document, 'Deployment')
     pod = deployment['spec']['template']['spec']
     container, = pod['containers']
@@ -51,6 +49,13 @@ def test_optional_executor_has_only_a_dedicated_single_key_read_only_token(creat
     assert not pod.get('serviceAccountName') and not pod.get('hostNetwork')
     assert not pod.get('initContainers') and not container.get('env') and not container.get('envFrom')
     args = container['args']
+    assert args[args.index('--mode') + 1] == 'methods'
+    assert args[args.index('--data-dir') + 1] == '/tmp/animation-lab'
+    assert not {'--assets-dir', '--evaluations-dir'} & set(args)
+    assert {row['name'] for row in pod['volumes']} == {'temporary', 'creation-caller-token'}
+    assert {row['mountPath'] for row in container['volumeMounts']} == {
+        '/tmp', '/run/secrets/animation-creation'}
+    assert not any('persistentVolumeClaim' in row for row in pod['volumes'])
     assert args[args.index('--creation-url') + 1] == 'http://animation-creation-api.animation-creation.svc.cluster.local:8770'
     assert args[args.index('--creation-token-file') + 1] == CREATION_TOKEN_PATH
     assert not any('agent' in arg.lower() or 'docker' in arg.lower() for arg in args)
@@ -66,11 +71,10 @@ def test_optional_executor_has_only_a_dedicated_single_key_read_only_token(creat
     custom = render(replace(creation_settings, creation_token_key='executor-caller.token'))
     secret = next(row['secret'] for row in by_kind(custom, 'Deployment')['spec']['template']['spec']['volumes'] if 'secret' in row)
     assert secret['items'] == [{'key': 'executor-caller.token', 'path': 'token'}]
-    # The lab's ingress, claims, service, and execution isolation do not change.
+    # The lab's ingress, service, and execution isolation do not change.
     original = render(settings)
     assert by_kind(document, 'Service') == by_kind(original, 'Service')
-    assert [row for row in document['items'] if row['kind'] == 'PersistentVolumeClaim'] == [
-        row for row in original['items'] if row['kind'] == 'PersistentVolumeClaim']
+    assert render(replace(creation_settings, storage_class=None)) == document
     assert by_kind(document, 'NetworkPolicy')['spec']['ingress'] == by_kind(original, 'NetworkPolicy')['spec']['ingress']
 
 
@@ -122,8 +126,9 @@ def test_an_orphan_creation_token_key_does_not_enable_network_or_credentials(set
 
 def test_cli_generates_fixed_internal_origin_and_requires_all_optional_settings(tmp_path, settings):
     arguments = ['--image', settings.image, '--image-digest', settings.image_digest,
-                 '--release-id', settings.release_id, '--storage-class', settings.storage_class,
-                 '--developer-user', 'developer-subject']
+                 '--release-id', settings.release_id, '--developer-user', 'developer-subject']
+    with pytest.raises(SystemExit):
+        main(arguments)
     output = tmp_path / 'optional-resources.json'
     optional = ['--creation-namespace', 'animation-creation', '--creation-name', 'creation-api',
                 '--creation-port', '8770', '--creation-label', 'app=creation',
@@ -339,6 +344,7 @@ def test_exact_context_contains_all_runtime_imports_without_business_application
     code = ('import sys; sys.path.insert(0,sys.argv[1]); '
             'import video_workbench.animation_lab, video_workbench.animation_lab_evaluation_view, '
             'video_workbench.animation_lab_engine_review, video_workbench.animation_lab_effects_review, '
+            'video_workbench.picture_learning_http, video_workbench.video_learning_http, '
             'video_workbench.process_continuity_review; '
             'from video_workbench.animation_lab_samples import catalog; '
             'assert len(catalog())==39; '

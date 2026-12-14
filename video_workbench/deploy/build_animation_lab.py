@@ -47,6 +47,7 @@ SOURCE_FILES = frozenset({
     'video_workbench/wikiskill_video_catalog.py',
     'video_workbench/picture_learning_http.py',
     'video_workbench/video_learning_http.py',
+    'video_workbench/learning_catalog_page.py',
     'video_workbench/animation_lab_client.py',
     'video_workbench/animation_experiment_definitions.py',
     'video_workbench/animation_experiment_semantics.py',

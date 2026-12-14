@@ -8,6 +8,7 @@ from ..contracts import digest
 from ..mixed_rendering_contract import COMPOSITION_ENGINES, validate_rendering_choices
 from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from .video_explanation_contract import _fields, _number, _require, _strings, _text
+from .video_joint_plan_recording_contract import spoken_substitutions, validate_recording_timeline
 
 
 ADAPTATION_SCHEMA = 'video-joint-plan-scene-adaptation.v1'
@@ -71,7 +72,9 @@ def pin_storyboard_cue_offsets(storyboard, narration):
     return storyboard
 
 
-def validate_storyboard_shots(shots, script, narration, *, visual_continuity=False):
+def validate_storyboard_shots(shots, script, narration, *, visual_continuity=False, recording_timeline=None):
+    if recording_timeline is not None:
+        validate_recording_timeline(recording_timeline, narration)
     _require(type(shots) is list and 1 <= len(shots) <= MAX_STORYBOARD_SHOTS,
              'joint_plan_storyboard_shot_count_invalid')
     shot_fields = _SHOT_FIELDS.union(_CONTINUITY_FIELDS) if visual_continuity else _SHOT_FIELDS
@@ -82,9 +85,15 @@ def validate_storyboard_shots(shots, script, narration, *, visual_continuity=Fal
              'joint_plan_storyboard_segment_order')
     shot_ids, cue_ids = set(), set()
     previous_exit = None
-    for (_, rows), segment, recording in zip(groups, script['segments'], narration['segments']):
+    for index, ((_, rows), segment, recording) in enumerate(zip(groups, script['segments'], narration['segments'])):
         text = recording['narration']
-        duration = recording['duration_seconds']
+        if recording_timeline is None:
+            duration = recording['duration_seconds']
+        else:
+            clock = recording_timeline['segments'][index]
+            duration = clock['duration_seconds']
+            starts = {word['start']: word['start_seconds'] for word in clock['anchors']}
+            ends = {word['end'] for word in clock['anchors']}
         previous_time = previous_start = previous_end = 0
         for shot in rows:
             shot_id = shot['shot_id']
@@ -112,6 +121,9 @@ def validate_storyboard_shots(shots, script, narration, *, visual_continuity=Fal
             _number(cue['at_seconds'], start_time, end_time)
             _require(start <= cue['start'] and cue['end'] <= end and cue['excerpt'] == excerpt
                      and cue['at_seconds'] < end_time, 'joint_plan_storyboard_cue_binding_mismatch')
+            if recording_timeline is not None:
+                _require(starts.get(cue['start']) == cue['at_seconds'] and cue['end'] in ends,
+                         'joint_plan_recording_cue_mismatch')
             validate_communication_objective(dict(understanding=segment['understanding'],
                 narration_excerpt=excerpt, visual_relation=shot['visual_relation']), text)
             _text(shot['visual_description'], 8000, prose=True)
@@ -193,14 +205,6 @@ def _scene_options(group, selections, allowed_engines, read_package_sha256s):
     return choices, verified
 
 
-def _spoken_substitutions(recording):
-    rules = recording['pronunciation']
-    if not rules:
-        return []
-    pattern = '|'.join(re.escape(key) for key in sorted(rules, key=len, reverse=True))
-    return [match.span() for match in re.finditer(pattern, recording['narration'])]
-
-
 def _project_scene(scene_id, segment, recording, shots, selections, start, end, choices):
     narration = recording['narration'][start:end]
     duration = float(Decimal(str(shots[-1]['end_seconds'])) - Decimal(str(shots[0]['start_seconds'])))
@@ -243,7 +247,7 @@ def _project_scene(scene_id, segment, recording, shots, selections, start, end, 
 
 
 def adapt_production_scenes(script, narration, storyboard, shot_selections, scene_groups, *,
-                            allowed_engines, read_package_sha256s):
+                            allowed_engines, read_package_sha256s, recording_timeline=None):
     """Project exactly the frozen creative shots and retain their validated mapping."""
     shots = storyboard['shots']
     setting_sha256 = storyboard.get('visual_setting_sha256')
@@ -251,7 +255,8 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
     if visual_continuity:
         _require(type(setting_sha256) is str and re.fullmatch('[0-9a-f]{64}', setting_sha256),
                  'joint_plan_storyboard_visual_setting_mismatch')
-    validate_storyboard_shots(shots, script, narration, visual_continuity=visual_continuity)
+    validate_storyboard_shots(shots, script, narration, visual_continuity=visual_continuity,
+                              recording_timeline=recording_timeline)
     selections = _shot_selections(shot_selections, shots, set(allowed_engines))
     _require(type(scene_groups) is list and 1 <= len(scene_groups) <= MAX_PRODUCTION_SCENES,
              'joint_plan_production_scene_count_invalid')
@@ -280,9 +285,11 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
         split = len(segment_rows) > 1
         mode = segment_rows[0][1]['recording_mode']
         _require(mode in ('shared', 'independent'), 'joint_plan_scene_recording_mode_invalid')
+        if recording_timeline is not None:
+            _require(not split and mode == 'independent', 'joint_plan_recording_scene_mapping_required')
         shared = split and mode == 'shared'
         pending |= shared
-        boundaries = () if shared else _spoken_substitutions(recording)
+        boundaries = () if shared else spoken_substitutions(recording)
         previous_start = previous_end = 0
         for _, group, rows in segment_rows:
             start, end = group['narration_start'], group['narration_end']

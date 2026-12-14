@@ -70,6 +70,18 @@ def harness_sha256():
     return hashlib.sha256(Path(__file__).read_text(encoding='utf-8').encode('utf-8')).hexdigest()
 
 
+def route_probe_files():
+    # The pinned worker image can predate the operator's route checks.
+    from agent_service import model_route_preflight, model_route_readiness
+    return {Path(module.__file__).name: Path(module.__file__).read_text(encoding='utf-8')
+            for module in (model_route_preflight, model_route_readiness)}
+
+
+def route_probe_mounts(files):
+    return [dict(name='probe', mountPath='/opt/agent-service/agent_service/' + name,
+                 subPath=name, readOnly=True) for name in files]
+
+
 def require(value, code='candidate_probe_invalid'):
     if not value:
         raise ServiceError(code, 422)
@@ -192,7 +204,7 @@ def fixture(profile, timeout=600):
 
 class ProbeAuthority:
     def __init__(self, config, directory, upstream_token, bootstrap, worker_name, worker_namespace, uid, *, scenario=None,
-                 model_route_contract=None, model_route_revision=None, model_route_reader=None):
+                 model_route_contract=None, model_route_revision=None, model_route_reader=None, model_route_target=None):
         from agent_service.model_proxy import ModelProxy, ModelProxySettings, requests
         from agent_service.store import Store
         self.config, self.policy, self.binding = candidate_config(config.model_dump(mode='json'))
@@ -202,7 +214,7 @@ class ProbeAuthority:
         if model_route_contract is not None or model_route_revision is not None:
             from agent_service.model_route_readiness import candidate_model_route
             self.model_route_preflight = candidate_model_route(self.config, model_route_contract,
-                model_route_revision, reader=model_route_reader)
+                model_route_revision, reader=model_route_reader, pinned_model=model_route_target)
             self.model_route_preflight['phase'] = 'before_job_and_grant'
         require(type(uid) is int and 65536 <= uid <= 2**31 - 4)
         if self.policy.name in STAGED_JOINT_PLAN_PROFILES:
@@ -882,7 +894,7 @@ def response_completed(response):
 
 def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secret,
                  upstream_secret, upstream_key='token', scenario=None, source_dir=None, parent_evidence_dir=None,
-                 model_route_contract=None, model_route_revision=None, model_route_reader=None):
+                 model_route_contract=None, model_route_revision=None, model_route_reader=None, model_route_target=None):
     """Public one-shot manifests only; never reads or emits any Secret value."""
     config, policy, _ = candidate_config(config.model_dump(mode='json'))
     if policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'}:
@@ -891,7 +903,7 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
     if model_route_contract is not None or model_route_revision is not None:
         from agent_service.model_route_readiness import candidate_model_route
         route_preflight = candidate_model_route(config, model_route_contract,
-            model_route_revision, reader=model_route_reader)
+            model_route_revision, reader=model_route_reader, pinned_model=model_route_target)
         route_preflight['phase'] = 'before_manifest'
     prepared = None
     if scenario is not None:
@@ -938,6 +950,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
             metadata=dict(name=object_name, namespace=namespace, labels=identity, annotations=annotations), **fields)
 
     probe_data = {'acceptance_probe.py': code, 'config.json': canonical_bytes(value).decode('utf-8')}
+    route_files = route_probe_files() if route_preflight is not None else {}
+    probe_data.update(route_files)
     if prepared is not None:
         from agent_service.deploy import candidate_scenario
         probe_data['candidate_scenario.py'] = Path(candidate_scenario.__file__).read_text(encoding='utf-8')
@@ -995,7 +1009,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
         terminationGracePeriodSeconds=30, securityContext=dict(seccompProfile=dict(type='RuntimeDefault')))
     command = ['/opt/agent-service/.venv/bin/python', '/probe/acceptance_probe.py']
     scenario_args, scenario_volumes, scenario_mounts = [], [], []
-    route_args = ([] if route_preflight is None else ['--model-route-contract', model_route_contract,
+    route_args = ([] if route_preflight is None else ['--model-route-target', route_preflight['configured_model'],
+        '--model-route-contract', model_route_contract,
         '--model-route-revision', model_route_revision])
     if prepared is not None:
         scenario_args = ['--scenario', '/probe/scenario.json', '--source-dir', '/run/agent-probe-sources']
@@ -1018,7 +1033,8 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
                 '--uid-start', str(uid_start), *scenario_args, *route_args], env=base_env, securityContext=security,
             resources=dict(requests=dict(cpu='50m', memory='128Mi'), limits=dict(cpu='1', memory='1Gi')),
             ports=[dict(name='http', containerPort=8080)],
-            volumeMounts=mounts + scenario_mounts + [dict(name='upstream', mountPath=str(UPSTREAM), subPath='token', readOnly=True)])],
+            volumeMounts=mounts + scenario_mounts + route_probe_mounts(route_files) + [
+                dict(name='upstream', mountPath=str(UPSTREAM), subPath='token', readOnly=True)])],
         'volumes': [config_volume, bootstrap_volume, *writable, *scenario_volumes, dict(name='upstream',
             secret=dict(secretName=upstream_secret, defaultMode=0o400,
                         items=[dict(key=upstream_key, path='token')]))]}))
@@ -1271,6 +1287,7 @@ def main(argv=None):
     proxy.add_argument('--parent-evidence-dir', type=Path)
     proxy.add_argument('--model-route-contract')
     proxy.add_argument('--model-route-revision')
+    proxy.add_argument('--model-route-target')
     worker = sub.add_parser('worker')
     worker.add_argument('--proxy-origin', required=True)
     render = sub.add_parser('render', help='Only public one-shot objects; creates no Secrets or production approvals')
@@ -1306,6 +1323,7 @@ def main(argv=None):
             return 0
         config = HostConfig.model_validate(_read_operator_json(args.config, max_bytes=4 * 1024 * 1024))
         _require_new_model_route_contract(config, args.model_route_contract, args.model_route_revision)
+        require(bool(args.model_route_target) == bool(args.model_route_contract), 'candidate_model_route_target_required')
         scenario = None
         if args.scenario is not None:
             # Host paths are accepted only by the administrator render CLI.
@@ -1319,7 +1337,8 @@ def main(argv=None):
             require(args.source_dir is None and args.parent_evidence_dir is None)
         authority = ProbeAuthority(config, args.state_dir, credential(UPSTREAM), credential(BOOTSTRAP),
             args.worker_name, args.worker_namespace, args.uid_start, scenario=scenario,
-            model_route_contract=args.model_route_contract, model_route_revision=args.model_route_revision)
+            model_route_contract=args.model_route_contract, model_route_revision=args.model_route_revision,
+            model_route_target=args.model_route_target)
         import uvicorn
         from agent_service.__main__ import _logging_configuration
         uvicorn.run(proxy_app(authority), host='0.0.0.0', port=8080, access_log=False,

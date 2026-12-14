@@ -19,6 +19,7 @@ from agent_service.profiles import video_picture_learning as protocol
 from . import animation_lab_capture as docker
 from .animation_creation_renderer import _read, _write
 from .animation_method_renderer import (MethodAnimationRenderer, execute_method_render,
+    _render_asset_sha256, _write_render_asset,
     ASSET_SHA256, ENGINE_RUNTIME, PROJECT_RUNTIME, HYPERFRAMES_CORE_SHA256, _json, _require, _TABLE)
 
 HOST = Path(__file__).with_name('picture_learning_host.mjs')
@@ -162,11 +163,11 @@ class PictureLearningRenderer(MethodAnimationRenderer):
                 generated_assets.update(read_assets())
             for name, sha in binding['request']['assets_sha256'].items():
                 raw = (generated_assets[name] if name in generated_assets
-                       else _read(self.assets_dir / name, 32 * 1024 * 1024))
+                       else self._read_static_asset(name))
                 _require(digest_bytes(raw) == sha, 'picture_render_assets_changed', 409)
                 target = root / 'input/scene/assets' / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _write(target, raw)
+                _write_render_asset(target, raw)
             for path, content in {
                 'host.mjs': _read(HOST, 1024 * 1024),
                 'engine_runtime.mjs': _read(ENGINE_RUNTIME, 1024 * 1024),
@@ -282,7 +283,7 @@ class PictureLearningRenderer(MethodAnimationRenderer):
                     'picture_render_source_changed', 409)
             _require(_json(root / 'source.json')[0] == binding['source'], 'picture_render_source_changed', 409)
             for name, expected in request['assets_sha256'].items():
-                _require(digest_bytes(_read(root / 'input/scene/assets' / name, 32 * 1024 * 1024)) == expected,
+                _require(_render_asset_sha256(root / 'input/scene/assets' / name) == expected,
                     'picture_render_assets_changed', 409)
             for name, key in [('host.mjs', 'host_sha256'), ('engine_runtime.mjs','engine_runtime_sha256'),
                               ('hyperframes_project.mjs','project_runtime_sha256')]:

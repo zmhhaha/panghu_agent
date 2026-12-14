@@ -11,7 +11,7 @@ from sqlalchemy import select
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.deploy import acceptance_probe as probe
 from agent_service.deploy.model_checked_candidate import prepare_checked_candidate, create_checked_candidate
-from agent_service.model_route_readiness import (CONTRACT, READINESS_URL, candidate_model_route,
+from agent_service.model_route_readiness import (CONTRACT, READINESS_URL, WIKISKILL_CONTRACT, WIKISKILL_PROFILE, candidate_model_route,
     check_fresh_model_route, picture_review_expectation, read_trusted_readiness)
 from agent_service.store import jobs
 from agent_service.worker_entry import HostConfig, host_policy
@@ -19,12 +19,12 @@ from test_candidate_scenario import write_scenario
 from test_picture_review_v2_catalog import prepare
 from test_picture_review_v2_profile import document, PNG
 
-REVISION='fe4ce4894a71e7b9812f7264'
+REVISION='fixture-llm-trusted-revision'
 
 
-def ready(*,model='gpt-6.2-sol',revision=REVISION):
+def ready(*,model='fixture-model',revision=REVISION,upstream='custom'):
     return dict(status='ready',routes={'llm-trusted':dict(requested_alias='llm-trusted',
-        configured_model=model,route_revision=revision,resolved_upstream='custom',tier='trusted',wire_api='responses')})
+        configured_model=model,route_revision=revision,resolved_upstream=upstream,tier='trusted',wire_api='responses')})
 
 
 def reader(body=None,*,status=200,age=0,calls=None):
@@ -53,8 +53,22 @@ def staged(tmp_path):
     return config,options,reservation
 
 
-@pytest.mark.parametrize('body,status',[(ready(model='other'),200),(ready(revision='changed'),200),
-    (dict(status='ready',routes={'gpt-6.2-sol':ready()['routes']['llm-trusted']}),200),(ready(),503)])
+@pytest.mark.parametrize('profile_revision', ['4', '5'])
+def test_wikiskill_discovers_custom_model_at_the_operator_pinned_revision(staged, profile_revision):
+    config, _, _ = staged
+    profile = config.profile.model_copy(update=dict(name=WIKISKILL_PROFILE, revision=profile_revision))
+    config = config.model_copy(update=dict(profile=profile))
+    actual = candidate_model_route(config, WIKISKILL_CONTRACT, REVISION, reader=reader())
+    assert actual['configured_model'] == 'fixture-model' and actual['public_alias'] == 'llm-trusted'
+    with pytest.raises(ServiceError, match='resolved_upstream_mismatch'):
+        candidate_model_route(config, WIKISKILL_CONTRACT, REVISION, reader=reader(ready(upstream='other')))
+    with pytest.raises(ServiceError, match='revision_mismatch'):
+        candidate_model_route(config, WIKISKILL_CONTRACT, 'stale', reader=reader())
+
+
+@pytest.mark.parametrize('body,status',[(ready(model=''),200),(ready(revision='changed'),200),
+    (ready(upstream='other'),200),(ready(model=None),200),
+    (dict(status='ready',routes={'fixture-model':ready()['routes']['llm-trusted']}),200),(ready(),503)])
 def test_bad_actual_route_stops_before_uid_authority_or_manifest(staged,body,status):
     config,options,reservation=staged;events=[]
     def reserve():events.append('reserve_uid');return reservation
@@ -63,39 +77,54 @@ def test_bad_actual_route_stops_before_uid_authority_or_manifest(staged,body,sta
     assert events==['readiness']
 
 
-def test_real_prepare_and_create_entrypoints_check_before_their_side_effects(staged):
+@pytest.mark.parametrize('target', ['fixture-model', 'next-model'])
+def test_real_prepare_and_create_entrypoints_check_before_their_side_effects(staged, target):
     config,options,reservation=staged;events=[]
     def reserve():events.append('reserve_uid');return reservation
     prepared=prepare_checked_candidate(config,route_revision=REVISION,reserve_uid=reserve,
-        reader=reader(calls=events),**options)
+        reader=reader(ready(model=target),calls=events),**options)
     assert events==['readiness','reserve_uid','readiness']
     manifest=prepared['manifest'];proxy=next(p for p in manifest['items'] if p['kind']=='Pod'
         and p['metadata']['namespace']=='agent-service')
-    assert proxy['spec']['containers'][0]['args'][-4:]==[
-        '--model-route-contract',CONTRACT,'--model-route-revision',REVISION]
+    assert proxy['spec']['containers'][0]['args'][-6:]==[
+        '--model-route-target',target,'--model-route-contract',CONTRACT,'--model-route-revision',REVISION]
     assert proxy['metadata']['annotations']['agent-service.panghuer.top/model-route-public-alias']=='llm-trusted'
     def create(value):events.append('create_pods');assert value==manifest;return {'created':True}
     result=create_checked_candidate(config,manifest,route_revision=REVISION,
-        create_once=create,reader=reader(calls=events))
+        create_once=create,reader=reader(ready(model=target),calls=events))
     assert events[-2:]==['readiness','create_pods'] and result['outcome']=={'created':True}
-    assert prepared['before_uid_preflight']['configured_model']=='gpt-6.2-sol'
+    assert prepared['before_uid_preflight']['configured_model']==target
 
 
-def test_changed_route_at_create_does_not_call_create_or_rewrite_alias(staged):
+def test_same_revision_cannot_change_model_between_uid_and_manifest(staged):
+    config,options,reservation=staged
+    observations=iter([reader()(),reader(ready(model='replacement'))()])
+    with pytest.raises(ServiceError,match='target_mismatch'):
+        prepare_checked_candidate(config,route_revision=REVISION,reserve_uid=lambda:reservation,
+            reader=lambda:next(observations),**options)
+
+
+@pytest.mark.parametrize('body,reason', [(ready(revision='new'),'revision_mismatch'),
+    (ready(model='replacement'),'target_mismatch')])
+def test_changed_route_at_create_does_not_call_create_or_rewrite_alias(staged,body,reason):
     config,options,reservation=staged
     prepared=prepare_checked_candidate(config,route_revision=REVISION,reserve_uid=lambda:reservation,
         reader=reader(),**options)
     calls=[]
-    with pytest.raises(ServiceError,match='revision_mismatch'):
+    with pytest.raises(ServiceError,match=reason):
         create_checked_candidate(config,prepared['manifest'],route_revision=REVISION,
-            create_once=lambda m:calls.append(m),reader=reader(ready(revision='new')))
+            create_once=lambda m:calls.append(m),reader=reader(body))
     assert calls==[] and config.model.model=='llm-trusted'
 
 
 @pytest.mark.parametrize('change',[
+    lambda m:m['items'][-2]['spec']['containers'][0]['volumeMounts'].remove(
+        probe.route_probe_mounts(probe.route_probe_files())[0]),
+    lambda m:[item['data'].update({'model_route_readiness.py': 'outdated'})
+              for item in m['items'] if item['kind'] == 'ConfigMap'],
     lambda m:m['items'][-2]['spec']['containers'][0]['args'].__setitem__(-1,'other-revision'),
     lambda m:m['items'][-2]['metadata']['annotations'].__setitem__('agent-service.panghuer.top/model-route-configured-model','other'),
-    lambda m:m['items'][0]['data'].__setitem__('config.json',m['items'][0]['data']['config.json'].replace('llm-trusted','gpt-6.2-sol')),
+    lambda m:m['items'][0]['data'].__setitem__('config.json',m['items'][0]['data']['config.json'].replace('llm-trusted','fixture-model')),
 ])
 def test_manifest_tampering_is_rejected_before_create(staged,change):
     config,options,reservation=staged
@@ -117,7 +146,7 @@ def test_runtime_check_rejects_before_scenario_uid_check_private_store_or_grant(
     with pytest.raises(ServiceError,match='target_mismatch'):
         probe.ProbeAuthority(config,destination,'not-used-upstream','not-used-bootstrap','native-worker','agent-workers',
             2100000000,scenario=Scenario(),model_route_contract=CONTRACT,model_route_revision=REVISION,
-            model_route_reader=reader(ready(model='other'),calls=events))
+            model_route_target='fixture-model',model_route_reader=reader(ready(model='other'),calls=events))
     assert events==['readiness'] and not destination.exists()
 
 
@@ -176,7 +205,7 @@ def test_saved_or_foreign_readiness_cannot_substitute_for_fresh_trusted_read(sta
 def test_backend_model_mistaken_for_alias_stops_before_any_uid_or_read(staged):
     config,options,reservation=staged
     model=deepcopy(config.execution_catalog['execution_bindings'][0]['model_policy'])
-    model['model']='gpt-6.2-sol'
+    model['model']='fixture-model'
     _,hosts,_=prepare(review_model_policy=model)
     altered=HostConfig.model_validate(next(iter(hosts.values())))
     events=[]

@@ -13,8 +13,8 @@ from agent_service.engines import StopEvidence
 from agent_service.profiles import video_joint_plan_staged as profile
 from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    TECHNICAL_RESULT_SCHEMA, make_creative_input, make_creative_result, make_technical_input,
-    validate_technical_result,
+    TECHNICAL_RESULT_SCHEMA, make_creative_input, make_creative_result, make_creative_step_input,
+    make_creative_step_result, make_technical_input, validate_creative_input, validate_technical_result,
 )
 from agent_service.profiles.video_joint_plan_staged_scenes import (
     adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256,
@@ -122,12 +122,183 @@ def test_shared_recording_keeps_checked_draft_with_no_production_permission(stag
     assert adaptation['reason'] == 'shared_recording_mapping_required'
 
 
-@pytest.mark.parametrize('mode', ['merged', 'independent', 'shared'])
-@pytest.mark.parametrize('revision', profile.MULTI_SHOT_INSTRUCTION_REVISIONS)
+def recorded_timeline(narration, storyboard):
+    recording = narration['segments'][0]
+    recording['recording_hint'] = dict(multi_shot_expected=True, unit_plan='single',
+        reason='Both views use the same continuous narration.', break_offsets=[])
+    first, second = storyboard['shots']
+    cut = second['narration_start']
+    second['end_seconds'] = 10.25
+    second['cue']['at_seconds'] = second['start_seconds']
+    return dict(narration_sha256=digest(narration), segments=[
+        dict(segment_id=recording['segment_id'], recording_sha256='b' * 64, duration_seconds=10.25,
+            anchors=[dict(start=0, end=cut, start_seconds=first['cue']['at_seconds']),
+                     dict(start=cut, end=cut + 2, start_seconds=second['start_seconds']),
+                     dict(start=cut + 2, end=second['narration_end'], start_seconds=5.75)])])
+
+
+@pytest.fixture
+def recording_plan(staged_shots):
+    script, narration, board, selections, groups = staged_shots
+    planning = dict(document(), schema_version='video-joint-plan-input.v2')
+    script.update(summary='A queue', understanding_goal='Show movement', visual_style='Cards', continuity='Same card')
+    script['segments'][0].update(source_scene_ids=[], source_quotes=[planning['project']['script']], duration_seconds=8)
+    board['visual_setting_sha256'] = visual_setting_sha256(planning, script)
+    state = dict(objects='Card', lighting='Soft', palette='Blue', typography='Sans')
+    for shot in board['shots']:
+        shot.update(entry_state=state, exit_state=state, change_reason='')
+    creative = make_creative_input(planning, dict(
+        instruction_revision=profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION, prompt_sha256s=profile.PROMPT_SHA256S,
+        timing_source=profile.CONFIRMED_RECORDING, recording_prompt_sha256s=profile.RECORDING_PROMPT_SHA256S),
+        recording_timeline=recorded_timeline(narration, board))
+    return creative, dict(script=script, narration=narration), board, selections, groups
+
+
+def test_recording_first_cannot_be_smuggled_into_a_legacy_task(recording_plan):
+    creative, prior, _, _, _ = recording_plan
+    binding = creative['binding']
+    timeline = creative.pop('recording_timeline')
+    binding['recording_prompt_sha256s'] = {}
+    request = make_creative_step_input(creative, 'script', {})
+    with pytest.raises(ServiceError, match='instruction_binding_mismatch'):
+        profile.creative_step_task(request, digest(request))
+    del binding['timing_source']
+    with pytest.raises(ServiceError, match='timing_source_invalid'):
+        validate_creative_input(creative)
+    del binding['recording_prompt_sha256s']
+    binding['recording_timeline'] = timeline
+    with pytest.raises(ServiceError, match='timing_source_invalid'):
+        validate_creative_input(creative)
+    del binding['recording_timeline']
+    request = make_creative_step_input(creative, 'narration', {'script': prior['script']})
+    with pytest.raises(ServiceError):
+        make_creative_step_result(request, prior['narration'])
+
+
+def test_confirmed_recording_is_required_only_after_narration(recording_plan):
+    creative, prior, board, _, _ = recording_plan
+    before = deepcopy(creative)
+    timeline = before.pop('recording_timeline')
+    with pytest.raises(ServiceError, match='recording_timeline_required'):
+        make_creative_step_input(before, 'storyboard', prior)
+    with pytest.raises(ServiceError, match='staged_task_invalid'):
+        profile.creative_task(before, digest(before))
+    steps = []
+    for name, sources in [('script', {}), ('narration', {'script': prior['script']})]:
+        request = make_creative_step_input(before, name, sources)
+        assert request == make_creative_step_input(creative, name, sources)
+        assert 'recording_timeline' not in profile.creative_step_input(creative, name)
+        task = profile.creative_step_task(request, digest(request))
+        assert task['timing_source'] == profile.CONFIRMED_RECORDING
+        if name == 'narration':
+            assert 'recording_hint' in profile.VideoJointPlanCreativeProfile().build_prompt(task)
+        steps.append(make_creative_step_result(request, prior[name])['stage'])
+    request = make_creative_step_input(creative, 'storyboard', prior)
+    task = profile.creative_step_task(request, digest(request))
+    assert 'recording_timeline' in profile.VideoJointPlanCreativeProfile().build_prompt(task)
+    assert request['prior'] == steps
+    raw = deepcopy(board)
+    for shot in raw['shots']:
+        del shot['cue']['at_seconds']
+    profile.stamp_recording_cue_times(raw, timeline)
+    assert raw == board
+    steps.append(make_creative_step_result(request, raw)['stage'])
+    result = make_creative_result(creative, dict(prior, storyboard=board))
+    assert result['stages'] == steps
+    assert make_technical_input(creative, result)['creative_input']['recording_timeline'] == timeline
+
+
+@pytest.mark.parametrize('change', [
+    dict(multi_shot_expected=1), dict(reason=''), dict(unit_plan='unsupported'), dict(unit_plan='split'),
+    dict(break_offsets=[False]), dict(break_offsets=[0]), dict(break_offsets=[10]), dict(break_offsets=[7]),
+    dict(break_offsets=[4, 4]), dict(break_offsets=[4, 1]),
+])
+def test_recording_advice_rejects_invalid_breaks_and_reasons(recording_plan, change):
+    creative, prior, _, _, _ = recording_plan
+    request = make_creative_step_input(creative, 'narration', {'script': prior['script']})
+    hint = prior['narration']['segments'][0]['recording_hint']
+    hint.update(change)
+    with pytest.raises(ServiceError):
+        make_creative_step_result(request, prior['narration'])
+    hint.update(unit_plan='split', break_offsets=[4], reason='Independent readings.', multi_shot_expected=True)
+    assert make_creative_step_result(request, prior['narration'])['stage']['result'] == prior['narration']
+
+
+@pytest.mark.parametrize('change', [
+    'stale_narration', 'wrong_segment', 'extra_path', 'duplicate', 'empty', 'bad_digest',
+    'overlap', 'replacement', 'nonmonotonic', 'out_of_range', 'unknown_source', 'missing_source',
+])
+def test_untrusted_recording_timeline_never_reaches_storyboard(recording_plan, change):
+    creative, prior, _, _, _ = recording_plan
+    timeline = creative['recording_timeline']
+    row = timeline['segments'][0]
+    anchor = row['anchors'][-1]
+    if change == 'stale_narration':
+        prior['narration']['segments'][0]['duration_seconds'] = 12
+    elif change == 'wrong_segment':
+        row['segment_id'] = 'another'
+    elif change == 'extra_path':
+        row['path'] = 'recording.wav'
+    elif change == 'duplicate':
+        timeline['segments'].append(row)
+    elif change == 'empty':
+        row['anchors'] = []
+    elif change == 'bad_digest':
+        row['recording_sha256'] = 'invalid'
+    elif change == 'overlap':
+        anchor['start'] = 5
+    elif change == 'replacement':
+        anchor['start'] = 7
+    elif change == 'nonmonotonic':
+        anchor['start_seconds'] = 3.5
+    elif change == 'out_of_range':
+        anchor['start_seconds'] = row['duration_seconds']
+    elif change == 'unknown_source':
+        creative['binding']['timing_source'] = 'unknown'
+    else:
+        del creative['binding']['timing_source']
+    with pytest.raises(ServiceError):
+        make_creative_step_input(creative, 'storyboard', prior)
+
+
+@pytest.mark.parametrize('change', ['estimate', 'invented_time', 'inside_word', 'wrong_excerpt', 'right_edge'])
+def test_confirmed_cues_cannot_move_to_fit_a_shot(recording_plan, change):
+    creative, prior, board, _, _ = recording_plan
+    first, second = board['shots']
+    if change == 'estimate':
+        second['end_seconds'] = 8
+    elif change == 'invented_time':
+        second['cue']['at_seconds'] = 4
+    elif change == 'inside_word':
+        second['cue'].update(end=5, excerpt=second['cue']['excerpt'][:1])
+    elif change == 'wrong_excerpt':
+        second['cue']['excerpt'] = first['cue']['excerpt']
+    else:
+        first['end_seconds'] = second['start_seconds'] = first['cue']['at_seconds']
+    with pytest.raises(ServiceError):
+        profile.stamp_recording_cue_times(board, creative['recording_timeline'])
+        make_creative_result(creative, dict(prior, storyboard=board))
+
+
+@pytest.mark.parametrize('mode', ['split', 'shared'])
+def test_recorded_segment_can_only_be_one_independent_scene(recording_plan, mode):
+    creative, prior, board, selections, groups = recording_plan
+    if mode == 'shared':
+        groups = [scene_group(['wait', 'take'], 0, 10, 'canvas', mode='shared', features=['coverage'])]
+    with pytest.raises(ServiceError, match='recording_scene_mapping_required'):
+        adapt_production_scenes(prior['script'], prior['narration'], board, selections, groups,
+            allowed_engines=['html-svg', 'canvas'], read_package_sha256s=set(),
+            recording_timeline=creative['recording_timeline'])
+
+
+@pytest.mark.parametrize('mode,revision', [
+    (mode, revision) for mode in ['merged', 'independent', 'shared']
+    for revision in profile.MULTI_SHOT_INSTRUCTION_REVISIONS
+] + [('recorded', profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION)])
 def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch, staged_shots, mode, revision):
     script, narration, storyboard, selections, groups = staged_shots
     recording = narration['segments'][0]
-    if mode == 'merged':
+    if mode in ('merged', 'recorded'):
         groups = [scene_group(['wait', 'take'], 0, len(recording['narration']), 'canvas', features=['coverage'])]
     elif mode == 'shared':
         for group in groups:
@@ -140,6 +311,10 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch,
     planning['skill_catalog'] = catalog
     creative = make_creative_input(planning, dict(instruction_revision=revision,
         prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[revision]))
+    if mode == 'recorded':
+        creative['binding'].update(timing_source=profile.CONFIRMED_RECORDING,
+                                  recording_prompt_sha256s=profile.RECORDING_PROMPT_SHA256S)
+        creative['recording_timeline'] = recorded_timeline(narration, storyboard)
     uses_visual_continuity = revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION
     if uses_visual_continuity:
         storyboard['visual_setting_sha256'] = visual_setting_sha256(planning, script)
@@ -196,6 +371,9 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch,
         directory.mkdir()
         domain.prepare_workspace(native_wire, directory)
         assert (workspace / 'inputs' / main.name).read_bytes() == main.content()
+        if mode == 'recorded':
+            view = profile.decode_video_json((directory / 'inputs' / main.name).read_bytes())
+            assert view['creative_input']['recording_timeline'] == creative['recording_timeline']
         (directory / 'output.json').write_bytes(canonical_bytes(raw))
 
     with domain.execution_context(ExecutionContext(inputs=original)):
@@ -216,7 +394,16 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch,
     assert checked['technical_result'] == artifact
     assert checked['result']['schema_version'] == 'video-joint-plan-result.v2'
     assert checked['result']['input_sha256'] == digest(planning)
-    assert len(checked['result']['scenes']) == (1 if mode == 'merged' else 2)
+    assert len(checked['result']['scenes']) == (1 if mode in ('merged', 'recorded') else 2)
+    if mode == 'recorded':
+        assert 'recording_timeline' in prompt and 'choose recording_mode shared' not in prompt
+        assert checked['result']['scenes'][0]['duration_seconds'] == 10.25
+        assert checked['scene_adaptation']['scenes'][0]['scene_segment_id'] == 'queue'
+        assert narration['segments'][0]['duration_seconds'] == 8
+        tampered = deepcopy(technical)
+        tampered['creative_input']['recording_timeline']['segments'][0]['recording_sha256'] = 'd' * 64
+        with pytest.raises(ServiceError, match='joint_plan_creative_result_binding_mismatch'):
+            validate_technical_result(artifact, tampered)
     assert checked['scene_adaptation']['status'] == ('pending_adaptation' if mode == 'shared' else 'ready')
     if uses_visual_continuity:
         assert checked['scene_adaptation']['visual_setting_sha256'] == storyboard['visual_setting_sha256']

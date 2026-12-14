@@ -454,6 +454,7 @@ class SceneSpaceRenderer:
                           deadline_at=None,frame_range=None,expected_request_sha256=None):
         from .animation_creation_renderer import _write
         from .animation_method_renderer import ENGINE_RUNTIME, PROJECT_RUNTIME, execute_method_render, _TABLE
+        from .animation_method_renderer import _write_render_asset
         _require(self.owner.enabled,'scene_space_renderer_disabled',503)
         _require(not sound_events and not document.get('sound_events'), 'scene_space_audio_not_admitted')
         binding=self._binding(operation_id,source,document,scene_space,
@@ -497,7 +498,7 @@ class SceneSpaceRenderer:
                 raw=(read_assets()[name] if name in descriptor()['assets']
                     else self.runtime_renderer._read_static_asset(name))
                 _require(_hash(raw)==sha,'scene_space_asset_changed',409)
-                _write(directory/'input/scene/assets'/name,raw)
+                _write_render_asset(directory/'input/scene/assets'/name,raw)
             files={'host.mjs':HOST.read_bytes(),'engine_runtime.mjs':ENGINE_RUNTIME.read_bytes(),
                 'hyperframes_project.mjs':PROJECT_RUNTIME.read_bytes(),
                 'input/scene-space-runtime.mjs':_runtime_bytes(),
@@ -624,8 +625,9 @@ class SceneSpaceRenderer:
             and _read_file(directory/'input/request.json',256*1024)==canonical_bytes(request),'scene_space_binding_changed',409)
         for name,sha in request['files_sha256'].items():
             _require(_hash(_read_file(directory/'input/scene'/name,512*1024))==sha,'scene_space_source_changed',409)
+        from .animation_method_renderer import _render_asset_sha256
         for name,sha in request['assets_sha256'].items():
-            _require(_hash(_read_file(directory/'input/scene/assets'/name,32*1024*1024))==sha,'scene_space_asset_changed',409)
+            _require(_render_asset_sha256(directory/'input/scene/assets'/name)==sha,'scene_space_asset_changed',409)
         name='output.png' if request['static'] else 'output.mp4'
         media=_read_file(directory/'work'/name,request['max_media_bytes'])
         _require(len(media)<=request['max_media_bytes'] and _hash(media)==receipt['output_sha256']

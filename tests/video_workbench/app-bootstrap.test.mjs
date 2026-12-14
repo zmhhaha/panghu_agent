@@ -103,7 +103,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   const draftedSecond = structuredClone(drafted.scenes[0]); draftedSecond.id = 'drafted-second'; drafted.scenes.push(draftedSecond);
   const all = [idle, motionBusy, explanationBusy, jointBusy, batchBusy, productionBusy, historical, audition, unmade, removable, drafted, editable];
   const deletedProjects = new Set(), lifecycleWrites = [];
-  let listedProjects = [];
+  let listedProjects = [], catalog, getHistory;
   const batch = { id: 'batch-op', project_id: batchBusy.id, status: 'running', items: [] };
   const settings = { user_id: 'offline-bootstrap-test', csrf_token: 'offline-only',
     motion_enabled: true, motion_configured: true, motion_render_configured: true,
@@ -214,7 +214,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     }
     let result;
     if (path === '/api/session') result = settings;
-    else if (path === '/api/projects') result = { projects: listedProjects.filter(p => !deletedProjects.has(p.id))
+    else if (path === '/api/projects/history/catalog-history') result = await getHistory();
+    else if (path === '/api/projects') result = catalog ?? { projects: listedProjects.filter(p => !deletedProjects.has(p.id))
       .map(p => ({ id: p.id, title: p.title, revision: p.revision, scene_count: p.scenes.length })) };
     else if (path === '/api/projects?deleted=true') result = { projects: listedProjects.filter(p => deletedProjects.has(p.id))
       .map(p => ({ id: p.id, title: p.title, revision: p.revision, scene_count: p.scenes.length, deleted_at: 123 })) };
@@ -308,6 +309,114 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
     await nextTurn();
     assert.equal($('welcome').hidden, false, 'An empty workspace must also render without context recursion');
     assert.equal($('global-error').hidden, true, $('error-text').textContent);
+    await t.test('catalog-only rows never bootstrap a project, even after a focus refresh', async () => {
+      assert.equal($('show-archived-projects').hidden, true);
+      const history = { id: 'history', title: '历史作品', revision: 1, catalog_only: true };
+      catalog = { catalog_enabled: true, catalog_status: 'offline', projects: [history] };
+      await $('refresh-all').emit('click');
+      assert.equal($('welcome').hidden, false);
+      assert.equal($('new-project').disabled, false);
+      assert.equal($('show-archived-projects').hidden, false);
+      assert.match($('project-catalog-status').textContent, /离线/);
+      catalog.catalog_status = 'synced';
+      history.title = '新同步的作品';
+      await windowEvents.emit('focus');
+      assert.equal($('project-catalog-status').hidden, true);
+      assert.match($('project-list').textContent, /新同步的作品/);
+      const media = '/api/v1/projects/history/catalog-history/media/';
+      const labels = ['需求确认', '文稿策划', '配音与对齐', '画面策划', '镜头制作', '重点预演', '草稿渲染与审阅', '成片交付'];
+      const steps = labels.map((label, i) => ({ label, state:
+        ['completed', 'completed', 'completed', 'partial', 'completed', 'skipped', 'current', 'unknown'][i], artifacts: [] }));
+      steps[1].artifacts = [{ label: '剧本', text: '<script>unsafe</script>' }];
+      steps[2].artifacts = [{ label: '旁白', audio_url: media + 'voice' }];
+      steps[7].artifacts = [{ label: '交付', text: '暂无记录' }];
+      const interrupted = (index, state, artifacts = []) => steps.map((step, i) => i === index ? { ...step, state, artifacts }
+        : i > index ? { ...step, state: 'pending', artifacts: [] } : step);
+      const detail = { ...history, script: '照原文播读', runs: [
+        { id: 'recent', stage: labels[6], steps, versions: [{ id: 'v2', label: '修订版', video_url: media + 'v2' },
+          { id: 'v1', label: '初稿', video_url: media + 'v1' }] },
+        { id: 'cancelled', steps: interrupted(4, 'cancelled'), versions: [] },
+        { id: 'initial', steps: interrupted(2, 'failed', [
+          { label: '外部', audio_url: 'https://example.com/audio' },
+          { label: '其他项目', video_url: media.replace('/history/', '/other/') + 'video' },
+          { label: '非法路径', video_url: media + '../video' },
+        ]), versions: [] },
+      ] };
+      const first = $('project-list').children[0].children[0];
+      const callsBefore = calls.length;
+      getHistory = () => { throw new Error('offline'); };
+      await first.emit('click');
+      assert.equal($('catalog-retry').hidden, false);
+      assert.equal($('workspace').hidden, true);
+      assert.equal($('welcome').hidden, true);
+      assert.equal($('catalog-history').hidden, false);
+      getHistory = () => detail;
+      await $('catalog-retry').emit('click');
+      assert.equal($('catalog-retry').hidden, true);
+      assert.equal($('catalog-title').textContent, history.title);
+      assert.deepEqual($('catalog-steps').children.map(li => li.children[0].children[1].textContent), labels);
+      const selectedStep = () => $('catalog-steps').children.findIndex(li => li.children[0]['aria-pressed'] === 'true');
+      assert.equal(selectedStep(), 6);
+      for (const [index, label] of [[3, '部分记录'], [5, '不适用'], [7, '未记录']]) {
+        const item = $('catalog-steps').children[index];
+        assert.ok(item.textContent.includes(label));
+        assert.notEqual(item.className, 'workflow-step-complete');
+      }
+      assert.equal($('delete-project').disabled, true);
+      await $('catalog-steps').children[2].children[0].emit('click');
+      const audio = $('catalog-artifacts').children.find(item => item.tagName === 'audio');
+      const video = $('catalog-player').children[0];
+      assert.equal(audio.src, media + 'voice');
+      assert.equal(video.src, media + 'v2');
+      await audio.play(); await video.play();
+      assert.equal(audio.paused, true);
+      $('catalog-version').value = 'v1'; await $('catalog-version').emit('change');
+      assert.equal(video.paused, true);
+      assert.equal(video.src, undefined);
+      assert.equal($('catalog-player').children[0].src, media + 'v1');
+      await $('catalog-steps').children[1].children[0].emit('click');
+      assert.match($('catalog-artifacts').textContent, /<script>unsafe/);
+      assert.equal(audio.src, undefined);
+      $('catalog-run').value = 'cancelled'; await $('catalog-run').emit('change');
+      assert.equal(selectedStep(), 4);
+      assert.match($('catalog-steps').children[4].textContent, /已取消/);
+      $('catalog-run').value = 'initial'; await $('catalog-run').emit('change');
+      assert.equal(selectedStep(), 2);
+      assert.match($('catalog-steps').children[2].textContent, /失败/);
+      assert.equal($('catalog-versions').hidden, true);
+      assert.equal($('catalog-artifacts').children.some(item => ['audio', 'video'].includes(item.tagName)), false);
+      assert.deepEqual(calls.slice(callsBefore), Array(2).fill('/api/projects/history/catalog-history'));
+      assert.equal(mutationCalls.length, 0);
+      getHistory = () => ({ ...history, runs: [] });
+      await $('refresh-all').emit('click');
+      assert.match($('catalog-message').textContent, /暂无历史/);
+      catalog.projects.push(idle);
+      let releaseRead;
+      getHistory = () => new Promise(resolve => { releaseRead = resolve; });
+      const late = $('refresh-all').emit('click');
+      await nextTurn();
+      assert.equal($('workspace').hidden, true);
+      await $('project-list').children[1].children[0].emit('click');
+      releaseRead(detail);
+      await late;
+      getHistory = () => detail;
+      assert.equal($('catalog-history').hidden, true);
+      assert.equal($('catalog-player').children.length, 0);
+      healthy(idle.id);
+      await $('toggle-scene-editor').emit('click');
+      $('scene-title-input').value = '未保存的标题'; await $('scene-form').emit('input');
+      const historyRequests = calls.filter(path => path.endsWith('/catalog-history')).length;
+      await $('project-list').children[0].children[0].emit('click');
+      assert.match($('error-text').textContent, /保存或撤销/);
+      assert.equal(calls.filter(path => path.endsWith('/catalog-history')).length, historyRequests);
+      assert.equal($('scene-title-input').value, '未保存的标题');
+      await $('reset-scene-draft').emit('click');
+      await $('cancel-scene-edit').emit('click');
+      await $('refresh-all').emit('click');
+      healthy(idle.id);
+      assert.ok(!calls.includes('/api/projects/history'));
+      catalog = null;
+    });
     listedProjects = all;
     await $('refresh-all').emit('click');
     healthy(idle.id);

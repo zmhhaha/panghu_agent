@@ -146,6 +146,90 @@ def test_fixed_master_and_same_host_container_data_root_are_required_for_docker_
     assert not any('persistentVolumeClaim' in row for row in volumes.values())
 
 
+def test_shared_cjk_font_is_opt_in_and_read_only_in_main_container_only(settings, capsys):
+    path = ('/root/armbianbegin/static_resource/fonts/'
+            'b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a/'
+            'NotoSansCJK-Regular.ttc')
+    default = json.dumps(render(settings))
+    assert 'shared-cjk-font' not in default
+    assert 'VIDEO_ANIMATION_SHARED_FONT' not in default
+    with pytest.raises(ValueError, match='Invalid shared CJK font flag'):
+        render(replace(settings, shared_cjk_font='false'))
+
+    main([*arguments(settings), '--shared-cjk-font'])
+    enabled = json.loads(capsys.readouterr().out)
+    assert enabled == render(replace(settings, shared_cjk_font=True))
+    expected = render(settings)
+    spec = pod(expected)
+    spec['volumes'].append({'name': 'shared-cjk-font', 'hostPath': {'path': path, 'type': 'File'}})
+    container, = spec['containers']
+    container['volumeMounts'].append({'name': 'shared-cjk-font', 'mountPath': path, 'readOnly': True})
+    container['env'].append({'name': 'VIDEO_ANIMATION_SHARED_FONT', 'value': '1'})
+    assert enabled == expected
+
+
+def test_shared_render_assets_require_font_and_mount_only_admitted_files(settings, capsys):
+    with pytest.raises(ValueError, match='Invalid shared render assets flag'):
+        render(replace(settings, shared_render_assets='false'))
+    with pytest.raises(SystemExit):
+        main([*arguments(settings), '--shared-render-assets'])
+    assert '--shared-render-assets requires --shared-cjk-font' in capsys.readouterr().err
+
+    main([*arguments(settings), '--shared-cjk-font', '--shared-render-assets'])
+    enabled = json.loads(capsys.readouterr().out)
+    expected = render(replace(settings, shared_cjk_font=True))
+    spec = pod(expected)
+    container, = spec['containers']
+    assert '--assets-dir' not in container['args']
+    assert 'shared-render-assets' not in json.dumps(spec)
+    container['args'] += ['--assets-dir', '/assets']
+    spec['volumes'].append({'name': 'shared-render-assets', 'hostPath': {
+        'path': '/root/armbianbegin/static_resource/runtime/animation-creation/v1', 'type': 'Directory'}})
+    for name in ('gsap.min.js', 'three.module.min.js', 'three.LICENSE.txt',
+                 'anime.esm.min.js', 'animejs.LICENSE.txt', 'anime_timeline.mjs'):
+        container['volumeMounts'].append({'name': 'shared-render-assets', 'subPath': name,
+            'mountPath': '/assets/' + name, 'readOnly': True})
+    container['volumeMounts'].append({'name': 'shared-cjk-font',
+        'mountPath': '/assets/NotoSansCJK-Regular.ttc', 'readOnly': True})
+    assert enabled == expected
+
+
+@pytest.mark.parametrize('assets', [False, True])
+def test_ceph_data_keeps_only_docker_paths_local_and_uses_existing_claim(settings, capsys, assets):
+    flags = ['--shared-render-assets'] if assets else []
+    main([*arguments(settings), '--shared-cjk-font', '--ceph-data', *flags])
+    document = json.loads(capsys.readouterr().out)
+    assert [row['kind'] for row in document['items']] == ['Deployment', 'Service', 'NetworkPolicy']
+    spec = pod(document)
+    container, = spec['containers']
+    init, = spec['initContainers']
+    mounts = {row['name']: row for row in container['volumeMounts'] if row['name'] != 'shared-render-assets'}
+    root = {'name': 'executions', 'mountPath': DATA_ROOT, 'subPath': 'executor'}
+    assert init['volumeMounts'] == [root] and not init.get('env')
+    assert mounts['executions'] == root
+    assert [row for row in spec['volumes'] if 'persistentVolumeClaim' in row] == [
+        {'name': 'executions', 'persistentVolumeClaim': {'claimName': 'animation-creation-data-v1'}}]
+    directories = {row['name']: row['hostPath'] for row in spec['volumes']
+                   if row.get('hostPath', {}).get('path', '').startswith(DATA_ROOT)}
+    assert directories == {
+        'render-staging': {'path': DATA_ROOT + '/.render-staging', 'type': 'DirectoryOrCreate'},
+        'legacy-renders': {'path': DATA_ROOT + '/renders', 'type': 'DirectoryOrCreate'},
+        'manim-renders': {'path': DATA_ROOT + '/manim-resource-renders', 'type': 'DirectoryOrCreate'},
+    }
+    for name, directory in directories.items():
+        assert mounts[name] == {'name': name, 'mountPath': directory['path']}
+    assert {'name': 'VIDEO_ANIMATION_LOCAL_STAGE', 'value': '1'} in container['env']
+    assert ('--assets-dir' in container['args']) == assets
+
+
+def test_ceph_data_requires_explicit_flag_and_shared_font(settings, capsys):
+    with pytest.raises(ValueError, match='Invalid Ceph data flag'):
+        render(replace(settings, ceph_data='false'))
+    with pytest.raises(SystemExit):
+        main([*arguments(settings), '--ceph-data'])
+    assert '--ceph-data requires --shared-cjk-font' in capsys.readouterr().err
+
+
 def test_trusted_root_controller_has_only_ownership_capabilities_and_does_not_claim_renderer_isolation(settings):
     document = render(settings)
     spec = pod(document)
@@ -348,7 +432,9 @@ def test_full_source_context_excludes_runtime_data_and_credentials():
 ])
 def test_dockerfile_build_guard_requires_complete_source_revision(monkeypatch, revision, valid):
     source = DOCKERFILE.read_text('utf8')
-    guard = re.search(r'^RUN python -c "([^"]+)"', source, re.MULTILINE).group(1)
+    guards = re.findall(r'^RUN python -c "([^"\n]*\bSOURCE_REVISION\b[^"\n]*)"', source, re.MULTILINE)
+    assert len(guards) == 1
+    guard = guards[0]
     monkeypatch.setenv('SOURCE_REVISION', revision)
     if valid:
         exec(compile(guard, str(DOCKERFILE), 'exec'), {})

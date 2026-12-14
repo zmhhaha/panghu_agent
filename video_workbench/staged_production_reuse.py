@@ -60,6 +60,8 @@ def _mapping(run):
 
 def plan_recording_reuse(source, target):
     """Describe byte verification candidates in target order, without changing either run."""
+    _require(all('recording_adoption' not in ((run.get('frozen') or {}).get('joint_plan') or {})
+                 for run in (source, target)), 'production_run_recording_adoption_conflict')
     _require(source.get('id') != target.get('id')
              and source.get('owner') == target.get('owner')
              and source.get('project_id') == target.get('project_id')

@@ -3,7 +3,22 @@
 import pytest
 
 from agent_service.contracts import ServiceError
-from video_workbench.alignment_zipformer import _alphabet, _backend_items, _forced_path, _greedy_path
+from video_workbench.alignment_zipformer import _alphabet, _backend_items, _forced_path, _greedy_path, _tokens
+
+
+def test_force_each_mandarin_character_with_its_own_word_start():
+    alphabet = _alphabet()
+    keys = ['▁' + ''.join(alphabet[b] for b in c.encode()) for c in '石纹']
+
+    class Encoder:
+        def encode(self, value, *, out_type):
+            return ['▁' + value]
+
+    ids, pieces = _tokens('石， 纹石', Encoder(), dict(zip(keys, (3, 4))), alphabet)
+    assert ids == [3, 4, 3]
+    assert pieces == [*keys, keys[0]]
+    with pytest.raises(ServiceError, match='unknown_token'):
+        _tokens('PDF', Encoder(), {}, alphabet)
 
 
 def test_ctc_repeated_labels_require_separate_acoustic_runs():

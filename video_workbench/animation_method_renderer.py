@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -26,6 +27,7 @@ from agent_service.profiles import video_animation_method as contract
 from agent_service.profiles.video_animation_create import source_sha256
 from agent_service.profiles.video_animation_experiment import _validate_source_output
 from . import animation_lab_capture as docker
+from . import animation_render_stage as staging
 from .animation_creation_renderer import _plain, _read, _write
 from .animation_experiment_render import _IMAGE
 from .animation_runtime_capabilities import MAX_CANVAS_CONTEXTS
@@ -39,6 +41,7 @@ MAX_FRAMES = 1440
 MAX_MEDIA_BYTES = 32 * 1024 * 1024
 MAX_EVIDENCE_BYTES = 192 * 1024 * 1024
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
+DEFAULT_RENDER_TIMEOUT_SECONDS = 900
 MAX_TIMEOUT = 3600
 _OP = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}\Z')
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
@@ -50,6 +53,10 @@ ASSET_SHA256 = {
     'three.LICENSE.txt': '4c40a1ef62450b857c3b2aaf294936304cd552d965fbcd9d32d4c5bcf4ba4454',
 }
 _ASSETS = frozenset(ASSET_SHA256)
+_FONT_NAME = 'NotoSansCJK-Regular.ttc'
+_FONT_SHA = ASSET_SHA256[_FONT_NAME]
+_SHARED_FONT = Path('/root/armbianbegin/static_resource/fonts') / _FONT_SHA / _FONT_NAME
+_FONT_REF = f'video.shared-font.v1:sha256:{_FONT_SHA}\n'.encode('ascii')
 PUBLIC_RENDER_FAILURE_CODES = frozenset({
     'animation_method_render_failed', 'animation_method_render_container_failed',
     'animation_method_render_deadline_insufficient', 'animation_method_render_exit_invalid',
@@ -224,6 +231,44 @@ def validate_sound_events(events, duration):
     return json.loads(canonical_bytes(events))
 
 
+def _shared_font_enabled():
+    return os.environ.get('VIDEO_ANIMATION_SHARED_FONT') == '1'
+
+
+def _write_render_asset(target, raw):
+    # Keep a regular mount point in the frozen input, never a link or a path from a task.
+    if target.name == _FONT_NAME and _shared_font_enabled():
+        _require(hashlib.sha256(raw).hexdigest() == _FONT_SHA, 'animation_method_render_assets_changed')
+        raw = _FONT_REF
+    _write(target, raw)
+
+
+def _render_asset_sha256(target):
+    raw = _read(target, 32 * 1024 * 1024)
+    if target.name == _FONT_NAME and raw == _FONT_REF:
+        return _shared_font_sha256()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _shared_font_sha256():
+    _require(_shared_font_enabled(), 'animation_method_render_shared_font_missing')
+    sha = hashlib.sha256(_read(_SHARED_FONT, 32 * 1024 * 1024)).hexdigest()
+    _require(sha == _FONT_SHA, 'animation_method_render_assets_changed')
+    return sha
+
+
+def _font_mount(input_root, request):
+    if request.get('assets_sha256', {}).get(_FONT_NAME) != _FONT_SHA or not _shared_font_enabled():
+        return []
+    target = input_root / 'scene/assets' / _FONT_NAME
+    raw = _read(target, 32 * 1024 * 1024)
+    if raw != _FONT_REF:
+        _require(hashlib.sha256(raw).hexdigest() == _FONT_SHA, 'animation_method_render_assets_changed')
+        return []  # A full copy frozen before the switch.
+    _shared_font_sha256()
+    return ['--mount', f'type=bind,source={_SHARED_FONT},target=/input/scene/assets/{_FONT_NAME},readonly']
+
+
 def execute_method_render(directory):
     """Execute one frozen plan; use shared owner-verified Docker primitives."""
     _require(sys.platform == 'linux', 'animation_method_render_linux_required', 422)
@@ -250,24 +295,30 @@ def execute_method_render(directory):
     created, error = False, None
     command_exit_code, container_state = None, None
     cleanup = dict(status='not_created', container_id=None)
+    stage = None
     try:
         _require(execution_seconds >= 30, 'animation_method_render_deadline_insufficient')
         # _write creates private host files. The isolated renderer runs as a
         # different UID and needs explicit read access to the frozen inputs;
         # bind mounts remain read-only inside the container.
-        input_root = root / 'input'
-        runtime_files = [root / 'engine_runtime.mjs'] if request.get('engine_runtime_sha256') else []
+        runtime_names = ['engine_runtime.mjs'] if request.get('engine_runtime_sha256') else []
         if request.get('project_runtime_sha256'):
-            runtime_files.append(root / 'hyperframes_project.mjs')
-        for path in (input_root, *input_root.rglob('*'), root / 'host.mjs', *runtime_files):
-            docker._ownership(_plain(path), directory=path.is_dir())
+            runtime_names.append('hyperframes_project.mjs')
+        if staging.enabled(root):
+            stage = staging.prepare(root, token, runtime_names)
+        mounts = stage or root
+        input_root = mounts / 'input'
+        runtime_files = [mounts / name for name in runtime_names]
+        if stage is None:
+            for path in (input_root, *input_root.rglob('*'), root / 'host.mjs', *runtime_files):
+                docker._ownership(_plain(path), directory=path.is_dir())
         inspected = json.loads(docker._checked(
             ['image', 'inspect', '--format', docker._IMAGE_FORMAT, plan['image']], run_deadline))
         _require(re.fullmatch(r'sha256:[0-9a-f]{64}', inspected.get('image_id', ''))
                  and plan['repository'] + '@' + plan['image_digest'] in inspected.get('repo_digests', []),
                  'animation_method_render_image_changed')
         image_id = inspected['image_id']
-        work = root / 'work'
+        work = mounts / 'work'
         work.mkdir()
         docker._ownership(work, directory=True)
         runtime_mount = [argument for path in runtime_files for argument in
@@ -283,8 +334,9 @@ def execute_method_render(directory):
             '--env', 'ANIMATION_METHOD_IMAGE_DIGEST=' + plan['image_digest'],
             '--env', 'ANIMATION_METHOD_REQUEST_SHA256=' + hashlib.sha256(request_raw).hexdigest(),
             '--env', 'ANIMATION_METHOD_DEADLINE_AT_MS=' + str(host_deadline_ms),
-            '--mount', 'type=bind,source=' + str(root / 'input') + ',target=/input,readonly',
-            '--mount', 'type=bind,source=' + str(root / 'host.mjs')
+            '--mount', 'type=bind,source=' + str(input_root) + ',target=/input,readonly',
+            *_font_mount(input_root, request),
+            '--mount', 'type=bind,source=' + str(mounts / 'host.mjs')
                 + ',target=/opt/renderer/animation_method_host.mjs,readonly',
             '--mount', 'type=bind,source=' + str(work) + ',target=/work',
             *runtime_mount, '--entrypoint=node', image_id, '/opt/renderer/animation_method_host.mjs']
@@ -330,6 +382,17 @@ def execute_method_render(directory):
                 cleanup = dict(status='unconfirmed', container_id=container_id,
                                error=type(exc).__name__)
                 error = error or 'animation_method_render_cleanup_unconfirmed'
+    published = False
+    if stage is not None:
+        if created and cleanup.get('status') not in ('confirmed_absent', 'removed_and_confirmed_absent'):
+            error = error or 'animation_method_render_cleanup_unconfirmed'
+        else:
+            try:
+                if created or os.path.lexists(stage / 'work'):
+                    staging.publish_work(root, stage)
+                published = True
+            except (OSError, ServiceError, ValueError):
+                error = 'animation_method_render_publish_failed'
     outcome = dict(schema='video.animation-method-render-outcome.v1',
         request_identity=request['identity'], request_sha256=plan['request_sha256'],
         image=plan['image'], actual_image_id=image_id, container_id=container_id,
@@ -339,11 +402,13 @@ def execute_method_render(directory):
         command_exit_code=command_exit_code, container_state=container_state,
         started_at=start['started_at'], ended_at=now(), automatic_retry=False)
     _write(root / 'render-outcome.json', canonical_bytes(outcome))
+    if published:
+        staging.discard(stage)
     return outcome
 
 
 class MethodAnimationRenderer:
-    def __init__(self, root, image, assets_dir=None, enabled=False, *, timeout=360,
+    def __init__(self, root, image, assets_dir=None, enabled=False, *, timeout=DEFAULT_RENDER_TIMEOUT_SECONDS,
                  engine_admission_file=None, candidate_engines=(), hyperframes=False,
                  legacy_bridge=False, authoring_library_admission_file=None,
                  candidate_authoring_libraries=(), generated_resource_resolver=None,
@@ -391,16 +456,21 @@ class MethodAnimationRenderer:
         """Fixed assets admitted by this renderer, before generated resources."""
         return dict(ASSET_SHA256)
 
-    def _read_static_asset(self, name):
+    def _static_asset_path(self, name):
+        if name == _FONT_NAME and _shared_font_enabled():
+            return _SHARED_FONT
         _require(self.assets_dir is not None, 'animation_method_render_assets_missing', 422)
-        return _read(self.assets_dir / name, 32 * 1024 * 1024)
+        return self.assets_dir / name
+
+    def _read_static_asset(self, name):
+        return _read(self._static_asset_path(name), 32 * 1024 * 1024)
 
     def capabilities(self):
         assets = {}
         if self.assets_dir is not None:
             for name, expected in ASSET_SHA256.items():
-                path = self.assets_dir / name
-                if path.exists():
+                path = self._static_asset_path(name)
+                if path == _SHARED_FONT or path.exists():
                     actual = hashlib.sha256(_read(path, 32 * 1024 * 1024)).hexdigest()
                     _require(actual == expected, 'animation_method_render_assets_changed')
                     assets[name] = actual
@@ -702,7 +772,7 @@ class MethodAnimationRenderer:
                          'animation_method_render_assets_changed')
                 target = root / 'input/scene/assets' / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _write(target, raw)
+                _write_render_asset(target, raw)
             _write(root / 'host.mjs', _read(self._host_path(), 1024 * 1024))
             if binding['request'].get('engine_runtime_sha256'):
                 _write(root / 'engine_runtime.mjs', _read(ENGINE_RUNTIME, 1024 * 1024))
@@ -987,7 +1057,7 @@ class MethodAnimationRenderer:
                 _require(hashlib.sha256(_read(root / 'input/scene' / name, 512 * 1024)).hexdigest()
                          == checksum, 'animation_method_render_source_changed')
             for name, checksum in binding['request']['assets_sha256'].items():
-                _require(hashlib.sha256(_read(root / 'input/scene/assets' / name, 32 * 1024 * 1024)).hexdigest()
+                _require(_render_asset_sha256(root / 'input/scene/assets' / name)
                          == checksum, 'animation_method_render_assets_changed')
             receipt, _, audio_sha256 = self._outputs(root, binding, outcome)
             result.update(technical_passed=True, frame_count=receipt['frame_count'],

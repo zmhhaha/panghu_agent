@@ -119,7 +119,8 @@ def test_video_capture_accepts_an_explicit_shorter_budget_but_rejects_an_unbound
     value=VideoLearningRenderer(tmp_path/'learning',runtime_renderer=runtime,timeout=120)
     binding=value._snapshot('explicit-shorter',source(),document(),[])
     assert binding['configured_timeout_seconds']==120
-    assert shared.MethodAnimationRenderer(tmp_path/'method',IMAGE).timeout==360
+    assert runtime.timeout == 900
+    assert VideoLearningRenderer(tmp_path/'default',runtime_renderer=runtime).timeout == 3600
     with pytest.raises(ServiceError,match='render_config_invalid'):
         VideoLearningRenderer(tmp_path/'unbounded',runtime_renderer=runtime,timeout=3601)
 

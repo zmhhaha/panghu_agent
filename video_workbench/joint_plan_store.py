@@ -31,6 +31,7 @@ from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
 from .hyperframes_film_limits import FPS, MAX_SECONDS
+from . import candidate_recording
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
@@ -110,7 +111,8 @@ def _read_skill_references(version, segment_id):
 class JointPlanStore:
     def __init__(self, store, *, runtime_capabilities=None, skill_adapter=None, rendering_foundation=False,
                  narrative_attribution=False, staged_enabled=False, staged_sound_references=None,
-                 staged_independent_enabled=False, staged_silent_enabled=False):
+                 staged_independent_enabled=False, staged_silent_enabled=False,
+                 recording_first_enabled=False, recording_speech=None, recording_aligner=None):
         self.store = store
         self.skill_adapter = skill_adapter
         _require(type(rendering_foundation) is bool)
@@ -122,6 +124,9 @@ class JointPlanStore:
         self.staged_independent_enabled = staged_independent_enabled
         _require(type(staged_silent_enabled) is bool and (staged_independent_enabled or not staged_silent_enabled))
         self.staged_silent_enabled = staged_silent_enabled
+        self.recording_first_enabled = recording_first_enabled
+        self.recording_speech = recording_speech
+        self.recording_aligner = recording_aligner
         self.staged_sound_references = staged_sound_references
         self.rendering_capabilities = None
         self.resource_producer_catalog = None
@@ -130,6 +135,7 @@ class JointPlanStore:
         self.allowed_engines = (['html-svg'] if runtime_capabilities is None else
                                 validate_runtime_capabilities(runtime_capabilities)['allowed_engines'])
         with store.transaction() as db:
+            candidate_recording.init_schema(db)
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS joint_plan_operations (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
@@ -242,6 +248,8 @@ class JointPlanStore:
     def _public_staged(staged, *, operation=None):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
             'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id') if key in staged}
+        if 'recording_first' in staged:
+            value['recording_first'] = candidate_recording.public(staged['recording_first'])
         independent = staged.get('independent')
         if independent is not None:
             value['mode'] = 'independent'
@@ -263,7 +271,7 @@ class JointPlanStore:
                         status = ('failed' if operation['status'] in TERMINAL else 'running')
                         steps.append(dict(step=step, status=status, job_id=operation['job_id']))
                 value['creative_steps'] = steps
-                if independent.get('awaiting_step') and operation['status'] in ACTIVE:
+                if independent.get('awaiting_step') in CREATIVE_STAGES and operation['status'] in ACTIVE:
                     value['awaiting_step'] = independent['awaiting_step']
         if 'creative_partial' in staged:
             partial = staged['creative_partial']
@@ -507,7 +515,8 @@ class JointPlanStore:
     def start(self, owner, project_id, request, idem, *, timeout=None, freeze_editorial_skill=None):
         _require(type(request) is dict and {'expected_revision', 'brief'} <= set(request)
                  and set(request) <= {'expected_revision', 'brief', 'instruction',
-                     'library_release_id', 'use_wikiskill', 'rendering_engine', 'refinement', 'staged_revision'}
+                     'library_release_id', 'use_wikiskill', 'rendering_engine', 'refinement', 'staged_revision',
+                     'recording_first', 'duration_policy'}
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1)
         use_wikiskill = request.get('use_wikiskill', True)
         _require(type(use_wikiskill) is bool, 'production_skill_loading_policy_invalid')
@@ -543,11 +552,22 @@ class JointPlanStore:
         if replay is not None:
             _require(replay['request_hash'] in replay_fingerprints, 'idempotency_conflict', 409)
             return self._public(json.loads(replay['document']))
+        silent = project.get('workflow_brief_audio_mode') == 'silent'
+        required = self.recording_first_enabled and project.get('production_mode') == 'motion' and not silent
+        recording = request.get('recording_first', required)
+        _require(type(recording) is bool and ('duration_policy' not in request or recording))
+        _require(not required or recording, 'candidate_recording_required', 409)
+        if recording:
+            _require(self.recording_first_enabled and self.staged_independent_enabled
+                     and self.recording_speech and self.recording_aligner and not refinement
+                     and 'staged_revision' not in request and project.get('workflow_mode') == 'manual'
+                     and project.get('workflow_brief_confirmed')
+                     and project.get('workflow_brief_audio_mode') != 'silent',
+                     'candidate_recording_unavailable', 409)
         editorial_skill = freeze_editorial_skill() if freeze_editorial_skill is not None else None
         if 'staged_revision' in request:
             return self._start_staged_revision(owner, project_id, request, idem, timeout, fingerprint,
                                                base_version, base_operation, editorial_skill)
-        silent = project.get('workflow_brief_audio_mode') == 'silent'
         if silent:
             _require(self.staged_silent_enabled, 'joint_plan_silent_planning_unavailable', 409)
             _require(project.get('workflow_brief_confirmed') is True,
@@ -734,6 +754,13 @@ class JointPlanStore:
                         current_step='script', dispatch_id=str(uuid4()), jobs=1, steps={}, reviews=[],
                         manual=project.get('workflow_mode') != 'automatic')
                 op['output_reserve_bytes'] = op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES) + STAGED_CREATIVE_RESERVE_BYTES
+            if recording:
+                from agent_service.profiles.video_joint_plan_staged import CONFIRMED_RECORDING, RECORDING_PROMPT_SHA256S
+                _require('independent' in op.get('staged', {}), 'candidate_recording_unavailable', 409)
+                op['staged']['binding'].update(timing_source=CONFIRMED_RECORDING,
+                    recording_prompt_sha256s=deepcopy(RECORDING_PROMPT_SHA256S))
+                op['staged']['recording_first'] = candidate_recording.initial(
+                    self.recording_speech, request.get('duration_policy'))
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
             db.execute('INSERT INTO joint_plan_operations VALUES (?, ?, ?, ?, ?, ?)',
@@ -1171,7 +1198,8 @@ class JointPlanStore:
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, make_technical_input
 
         staged = op['staged']
-        creative_input = make_creative_input(op['document'], staged['binding'])
+        creative_input = make_creative_input(op['document'], staged['binding'],
+                                             recording_timeline=staged.get('recording_timeline'))
         creative_sha = staged['creative_input_sha256']
         _require(digest(creative_input) == creative_sha, 'joint_plan_staged_input_changed', 409)
         if staged['phase'] == 'creative':
@@ -1221,6 +1249,10 @@ class JointPlanStore:
         independent['steps'][step]['status'] = 'confirmed'
         independent.pop('awaiting_step', None)
         independent.pop('feedback', None)
+        if step == 'narration' and 'recording_first' in op['staged'] and 'recording_timeline' not in op['staged']:
+            candidate_recording.prepare(op)
+            candidate_recording.offer_reuse(db, op)
+            return
         if step == 'script' and 'silent_brief' in creative_input['binding']:
             from agent_service.profiles.video_joint_plan_staged_contract import creative_stage_input_sha256
 
@@ -1238,7 +1270,10 @@ class JointPlanStore:
             for record in independent['steps'].values():
                 record['stage'].pop('result')
         else:
-            _require(independent['jobs'] < INDEPENDENT_CREATIVE_JOB_LIMIT, 'joint_plan_creative_job_budget_exhausted', 409)
+            # A recording-stage script restart needs script + narration + storyboard
+            # after the two original writing jobs. Reserve the extra slot for that board.
+            limit = INDEPENDENT_CREATIVE_JOB_LIMIT + int(independent.get('recording_script_restart', False))
+            _require(independent['jobs'] < limit, 'joint_plan_creative_job_budget_exhausted', 409)
             if step == 'narration' and op.get('staged_revision', {}).get('restart_step') == 'narration':
                 version, parent = self._staged_revision_parent(db, op)
                 previous = {row['step']: row['result'] for row in parent['staged']['creative_result']['stages']}
@@ -1355,6 +1390,72 @@ class JointPlanStore:
             self._capacity(db, op['project_id'], extra_bytes=_size(op) + op['output_reserve_bytes'] - previous_size)
             self._write_op(db, op)
             return self._public(op)
+
+    def recording_action(self, owner, operation_id, request):
+        from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
+
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            staged = op.get('staged', {})
+            state = staged.get('recording_first')
+            _require(state is not None, 'candidate_recording_unavailable', 409)
+            fingerprint = digest(request)
+            history = staged.setdefault('recording_requests', [])
+            if fingerprint in history:
+                return self._public(op)
+            if request['action'] == 'revoke':
+                _require(digest(state) == request['expected_sha256'], 'candidate_recording_conflict', 409)
+                candidate_recording.revoke(db, op, request)
+                history.append(fingerprint)
+                self._write_op(db, op)
+                return self._public(op)
+            independent = staged['independent']
+            _require(op['status'] in ACTIVE and not op['cancel_requested'] and time.time() < op['deadline_at']
+                     and independent.get('awaiting_step') == 'recording_first'
+                     and digest(state) == request['expected_sha256'], 'candidate_recording_conflict', 409)
+            project = self.store._project(db, owner, op['project_id'])
+            _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+            old_size = _size(op)
+            action = request['action']
+            if action in ('revise_script', 'revise_narration'):
+                step = action.removeprefix('revise_')
+                _require(set(request) == {'action','expected_sha256','notes'} and request.get('notes')
+                         and state['status'] != 'recording'
+                         and independent['jobs'] + 2 <= INDEPENDENT_CREATIVE_JOB_LIMIT,
+                         'candidate_revision_unavailable', 409)
+                steps = independent['steps']
+                feedback = dict(notes=request['notes'], previous_result=steps[step]['stage']['result'])
+                steps.pop('narration')
+                if step == 'script':
+                    independent['recording_script_restart'] = True
+                    steps.pop('script')
+                independent.pop('awaiting_step')
+                independent.update(current_step=step, feedback=feedback, jobs=independent['jobs'] + 1,
+                                   dispatch_id=str(uuid4()), reviews=[])
+                state.update(status='writing', revision=state['revision'] + 1)
+                self._reset_staged_job(op)
+            else:
+                candidate_recording.request_action(db, op, request)
+                if action == 'confirm_timeline':
+                    creative = make_creative_input(op['document'], staged['binding'],
+                                                   recording_timeline=staged['recording_timeline'])
+                    staged['creative_input_sha256'] = digest(creative)
+                    self._advance_independent_step(db, op, creative)
+            history.append(fingerprint)
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size)
+            self._write_op(db, op)
+            return self._public(op)
+
+    def candidate_audio(self, owner, operation_id, unit_id):
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            state = op.get('staged', {}).get('recording_first', {})
+            _require(any(u['recording_unit_id'] == unit_id for key in ('units', 'samples')
+                         for u in state.get(key, [])), 'not_found', 404)
+            row = db.execute('SELECT wav FROM candidate_recordings WHERE owner=? AND operation_id=? AND unit_id=?',
+                             (owner, operation_id, unit_id)).fetchone()
+            _require(row is not None, 'not_found', 404)
+            return row['wav']
 
     def complete_creative(self, operation_id, job_id, result):
         from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_result
@@ -1893,6 +1994,10 @@ class JointPlanStore:
             self.store._revision(project, request['expected_revision'])
             version = self._version(db, owner, request['version_id'])
             _require(version['project_id'] == project_id, 'not_found', 404)
+            if self.recording_first_enabled and project.get('production_mode') == 'motion':
+                _require(version['result'].get('schema_version') == SILENT_VIEW_SCHEMA
+                         or 'recording_first' in version.get('staged', {}),
+                         'candidate_recording_required', 409)
             head = self._head(db, owner, project_id)
             _require(head['version_id'] == request['expected_head_version_id'], 'joint_plan_head_conflict', 409)
             _require(not self._stale(version, self._binding(project), head), 'joint_plan_stale', 409)
@@ -1999,6 +2104,14 @@ class JointPlanStore:
                             requirements_sha256=digest(mapped),
                             resource_planning_input_sha256=version['resource_planning']['input_sha256'],
                             resource_planning_result_sha256=version['resource_planning']['result_sha256']))
+                if 'recording_first' in version.get('staged', {}):
+                    from .recording_adoption import adopt_recordings
+                    source = self._op(db, version['operation_id'], owner)
+                    key, records = candidate_recording.for_adoption(db, source, owner, project_id)
+                    _require(version['staged']['recording_first']['timeline_sha256'] == key,
+                             'candidate_timeline_changed', 409)
+                    adopt_recordings(self.store, db, owner, project, version, key, records)
+                    project['joint_plan']['recording_first'] = True
                 applied_binding = self._binding(project)
                 db.execute('INSERT INTO joint_plan_heads VALUES (?, ?, ?, ?) ON CONFLICT(owner,project_id) '
                            'DO UPDATE SET version_id=excluded.version_id,applied_binding_sha256=excluded.applied_binding_sha256',

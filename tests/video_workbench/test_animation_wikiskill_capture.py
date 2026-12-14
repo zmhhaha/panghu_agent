@@ -45,6 +45,10 @@ def test_capture_contains_exact_original_inputs_results_source_and_scoped_opinio
         persisted_opinion = json.loads(db.execute('SELECT document FROM feedback WHERE owner=? AND request_id=?',
             (OWNER, opinion['request_id'])).fetchone()[0])
     assert by_id['feedback:' + opinion['id']]['content'] == persisted_opinion
+    eligible = service.capture_wikiskill_records(OWNER, for_publication=True)
+    assert opinion['comment'].encode() not in canonical_bytes(eligible)
+    assert any(row['kind'] == 'feedback_withdrawal' for row in eligible)
+    assert source_state(service) == before
     assert any(row['kind'] == 'feedback_withdrawal' and row['content']['feedback_id'] == opinion['id'] for row in captured)
     assert {'commission', 'operation', 'operation_input', 'operation_result', 'method', 'demonstration', 'effect'} <= {row['kind'] for row in captured}
     descriptions = [row['content'] for row in captured if row['kind'] == 'effect_rendering_method']

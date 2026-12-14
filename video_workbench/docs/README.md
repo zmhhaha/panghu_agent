@@ -1,6 +1,6 @@
 # 视频服务文档导航
 
-更新于 2026-12-01。先读[当前架构与实施边界](current-architecture.md)，再按目的查阅下表。本文是文档入口，不维护另一份任务计数或部署版本表。
+更新于 2026-12-14。先读[当前架构与实施边界](current-architecture.md)，再按目的查阅下表。本文是文档入口，不维护另一份任务计数或部署版本表。
 
 图片与视频学习默认只复现和优化；换内容验证必须由用户认可具体产物后显式发起，见[流程与API](user-approved-learning-transfer.md)。
 
@@ -31,6 +31,7 @@
 | 继续失败的有声影片 | [有声制作恢复与原产物下载](narrated-production-recovery.md) | 同一 run 的严格预检和幂等续做；完整前镜结构化交接，保留配音、前缀镜头和旧 WikiSkill 绑定 |
 | 评审已完成的正式影片 | [独立画面评审](standalone-film-review.md) | 私有接口复用方案、两次 DSH 实测及公共入口的待实现范围 |
 | 了解目标设计 | [Agent 效果库、视频工作台与 HyperFrames 统一设计](agent-creation-effect-library-plan.md) | 当前设计及历次检查点；不能将设计图中的全部节点当成已验收能力 |
+| 预制动画与动效学习 | [Python 2D 与 Manim 共用预制资源和 WikiSkill](python2d-manim-wikiskill-design.md) · [隔离试验与复现](python2d-pilot.md) | 共用调度、分块预览、按角色检索；未开放正式 Python 2D 选型 |
 | 正式制作的本地复跑与评审迭代 | [设计与首轮实验](local-production-iteration.md) | Codex／DSH 复跑、评价 Skill 盲评、23 帧取样对照和四库 WikiSkill 反馈 |
 | 正式制作优化 | [raea 制作设计与 video-service 正式视频生产优化](raea-video-production-design-comparison.md) | 制作工作区、现有能力对照、首批三项和后续优化顺序 |
 | 对象空间、分层、网格与镜头公共核心 | [阶段 1 框架与可运行示例](scene-space-framework.md) | 版本化世界、绝对帧、计划修订、独立消费账本及几何预演；运行接入与像素验收另见阶段 2 |

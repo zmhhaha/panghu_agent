@@ -2,6 +2,7 @@
 import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefresh,
   operationElapsedLabel, mutationErrorLabel, operationServiceErrorLabel, statusLabel } from './model.mjs';
 import { createWikiSkillUsage } from './wikiskill-usage.mjs';
+import { createRecordingReview, invalidRecordingGrant, recordingAvailable, recordingOptions, recordingStatus } from './recording-first.mjs';
 
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const MAX_REFINEMENT_NOTES = 12;
@@ -114,6 +115,7 @@ export function createJointPlanRequest(project, draft, refinement, stagedRevisio
       brief: Object.freeze({ audience: draft.audience.trim(), goal: draft.goal.trim(), tone: draft.tone }),
       instruction: draft.instruction.trim(), use_wikiskill: draft.use_wikiskill !== false,
       ...(draft.library_release_id ? { library_release_id: draft.library_release_id } : {}),
+      ...(!refinement ? recordingOptions(draft) : {}),
       ...(refinement ? { refinement } : {}),
       ...(refinement && stagedRevision ? { staged_revision: Object.freeze({ ...stagedRevision }) } : {}) }) });
 }
@@ -164,6 +166,7 @@ export function jointPlanEstimate(version) {
 export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess }) {
   const $ = id => document.getElementById(id);
   const wikiskillUsage = createWikiSkillUsage({ document, request });
+  const recordingReview = createRecordingReview({ document, submit: updateRecording, onError });
   const cache = new Map(), drafts = new Map(), selections = new Map(), archiveSelections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
@@ -405,6 +408,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       } else if (step === 'narration') {
         section.append(text('p', row.narration, 'preserve-whitespace'));
         if (Number.isFinite(row.duration_seconds)) section.append(text('p', `预计 ${row.duration_seconds} 秒`, 'field-note'));
+        if (row.recording_hint) {
+          const plan = row.recording_hint.unit_plan === 'split' ? '需复核分段' : '整段录制';
+          const shots = row.recording_hint.multi_shot_expected ? ' · 预计多镜头' : '';
+          section.append(text('p', [plan + shots, row.recording_hint.reason].filter(Boolean).join(' · '), 'field-note'));
+        }
         for (const [word, reading] of Object.entries(row.pronunciation ?? {})) {
           section.append(text('p', `${word} · ${reading}`, 'field-note'));
         }
@@ -433,7 +441,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const key = JSON.stringify([current().project.id, operation.id, step.step, step.output_sha256]);
     const draft = creativeStepDrafts.get(key) ?? { target: '', note: '', revising: false };
     const apply = (action, extra) => updateCreativeStep(operation, step, action, extra, key);
-    const confirm = text('button', '确认并继续', 'button primary');
+    const confirm = text('button', operation.staged.recording_first && step.step === 'narration'
+      ? '确认文稿，进入配音' : '确认并继续', 'button primary');
     confirm.type = 'button';
     confirm.disabled = !enabled;
     confirm.addEventListener('click', () => apply('confirm'));
@@ -527,15 +536,18 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         step, status: step === 'narration' && skipNarration ? 'skipped' : 'pending',
       })));
     }
-    const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, context.readOnly, enabled,
+    const stage = context.planningStep;
+    const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
     creativeReviewKey = key;
     target.replaceChildren();
-    target.hidden = !rows.length;
+    target.hidden = !rows.length || stage === 'recording';
     const script = rows.find(row => row.step === 'script')?.result;
     const titles = new Map((script?.segments ?? []).map(row => [row.segment_id, row.title]));
     for (const row of rows) {
+      if (stage === 'writing' && !['script', 'narration'].includes(row.step)) continue;
+      if (stage === 'visuals' && ['script', 'narration'].includes(row.step)) continue;
       const label = REFINEMENT_STEP_LABELS[row.step];
       const awaiting = row.step === staged?.awaiting_step && row.status === 'validated';
       const headline = `${label} · ${PLANNING_STEP_STATUS[row.status] ?? statusLabel(row.status)}`;
@@ -549,7 +561,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (row.error) detail.append(text('p', jointPlanErrorLabel(row.error), 'field-note'));
       if (row.result) {
         appendCreativeStepResult(detail, row.step, row.result, titles);
-        if (awaiting && row.output_sha256 && !context.readOnly) {
+        if (awaiting && row.output_sha256 && !context.readOnly && !(stage && context.planningHistory)) {
           creativeStepActions(detail, operation, row, titles, enabled);
         }
       }
@@ -776,7 +788,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   function render() {
     const context = current(), project = context.project, existing = dataFor(project?.id);
     $('joint-plan-panel').hidden = !project || (!context.configured && !existing?.operation && !existing?.versions?.length);
-    if (!project) return;
+    if (!project) {
+      recordingReview.render(null, null, null, false, false);
+      return;
+    }
     const data = dataFor(project.id), draft = draftFor(project.id);
     const silent = project.workflow_brief_audio_mode === 'silent';
     $('joint-plan-summary').textContent = silent
@@ -787,6 +802,18 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const fresh = Boolean(data && revisions.get(project.id) === project.revision);
     const operation = data?.operation, active = isActiveOperation(operation), unresolved = isUnresolvedProductionOperation(operation), submitting = busy.has(project.id);
     const blocked = Boolean(context.unsaved || context.projectBusy);
+    const available = recordingAvailable(context) && !context.readOnly;
+    const mode = $('joint-plan-duration-mode');
+    const duration = $('joint-plan-duration-seconds');
+    $('joint-plan-recording-options').hidden = !available;
+    mode.disabled = !available || unresolved || submitting;
+    mode.value = draft.duration_mode ?? '';
+    duration.disabled = mode.disabled || !mode.value;
+    duration.required = !duration.disabled;
+    duration.value = draft.duration_seconds ?? '';
+    const recording = operation?.staged?.recording_first;
+    if (recording || available) $('joint-plan-summary').textContent = '文稿策划 · 配音与对齐 · 画面策划';
+    $('joint-plan-form').hidden = Boolean(context.planningStep && unresolved);
     const capabilities = data?.rendering_capabilities;
     const noEngines = Boolean(capabilities && !capabilities.available_engines?.length);
     for (const field of ['audience', 'goal', 'tone', 'instruction']) {
@@ -839,7 +866,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('generate-joint-plan').disabled = !context.configured || !fresh || !project.script?.trim() || unresolved || submitting
       || blocked || retiredSelection || noEngines;
     $('generate-joint-plan').textContent = active || submitting ? '正在规划整片…' : unresolved ? '正在确认任务状态…'
-      : project.joint_plan?.version_id ? '重新统筹整片方案' : '生成整片方案';
+      : available ? '生成文稿' : project.joint_plan?.version_id ? '重新统筹整片方案' : '生成整片方案';
     $('reload-joint-plan').disabled = submitting;
     const error = writeErrors.get(project.id) ?? readErrors.get(project.id);
     $('joint-plan-read-error').hidden = !error; $('joint-plan-read-error').textContent = error ?? '';
@@ -858,6 +885,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const awaitingStep = CREATIVE_STEP_LABELS[operation?.staged?.awaiting_step];
     const stageLabel = blockedStep ? blockedStep + '暂停'
       : awaitingStep ? awaitingStep + '待确认'
+      : recording && recording.status !== 'confirmed' ? recordingStatus[recording.status] ?? '配音与对齐'
       : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
         ? '正在评审剧本与分镜' : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
@@ -867,6 +895,16 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
     renderPlanningSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running');
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
+    const linked = recording && selected?.id && selected.id === operation.version_id;
+    const selectedRecording = linked ? recording : selected?.staged?.recording_first;
+    const activeRecording = !context.readOnly && active && recording;
+    const visibleRecording = context.readOnly ? selectedRecording : context.planningStep === 'writing'
+      ? null : activeRecording || selectedRecording || recording;
+    const canRevoke = Boolean(recording && visibleRecording === recording && recordingAvailable(context)
+      && (linked || !context.readOnly && active) && recording.status !== 'recording');
+    recordingReview.render(project.id, operation, visibleRecording,
+      Boolean(activeRecording && operation.status === 'running' && available && !context.planningHistory),
+      Boolean((activeRecording || canRevoke) && fresh && !blocked && !submitting && recording.sha256), canRevoke);
     const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
       ? null : operation?.whole_script_references;
     const caseKey = JSON.stringify([operation?.id, operationReferences]);
@@ -912,11 +950,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (missing) renderAdmission.append(text('p',`缺少${missing}。`,'field-note'));
       if (incompatible) renderAdmission.append(text('p', '重新规划时会按镜头匹配可用能力。', 'field-note'));
     }
-    const binding = JSON.stringify([project.id, project.revision, selected?.id, data?.head_version_id, selected?.stale, selected?.adoptable,incompatible]);
+    const grantBlocked = invalidRecordingGrant(selectedRecording);
+    const binding = JSON.stringify([project.id, project.revision, selected?.id, data?.head_version_id, selected?.stale, selected?.adoptable,incompatible,grantBlocked]);
     if (confirmationKey !== binding) { confirmationKey = binding; $('confirm-joint-plan-adoption').checked = false; }
     const adopted = selected?.id === data?.head_version_id;
     const eligible = !context.readOnly && context.configured && fresh && selected?.adoptable === true
-      && !selected.stale && !adopted && !incompatible;
+      && !selected.stale && !adopted && !incompatible && !grantBlocked;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
       selected?.whole_script_references, selected?.staged_adaptation?.draft_sha256,
       selected?.staged_adaptation?.confirmation?.confirmed_at, selected?.fact_review,
@@ -928,16 +967,19 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('joint-plan-adoption').hidden = !selected;
     $('joint-plan-adoption-note').textContent = !context.configured ? '当前仅能查看已有方案。'
       : context.unsaved ? '先处理未保存的项目修改，再采用方案。你的输入不会被覆盖。'
+      : grantBlocked ? '录音复用授权已撤销或过期，不能继续采用或启动制作。'
       : selected?.staged_adaptation?.mapping?.status === 'pending_adaptation'
         ? '制作适配通过后，才可正式采用方案并继续制作。'
       : incompatible ? '这份方案缺少可执行的镜头选型，请重新规划。'
       : adopted && (selected?.stale || data?.head_stale) ? '这份方案曾被采用，项目之后已有变化；可生成新的整片方案。'
+      : adopted && selectedRecording ? '这份方案及已确认录音已采用，可继续镜头制作。'
       : adopted ? '这份方案已采用。段落已保存，可继续制作画面与配音。'
       : selected?.stale ? '项目内容已变化，这份历史方案仅供查看。请重新生成。'
       : selected?.editorial_review && selected.editorial_review.status !== 'approved'
         ? '草案通过评审后才可采用。'
       : selected?.fact_review?.status === 'pending' ? '事实确认完成后，方案才能继续推进。'
       : !eligible ? '这份方案当前不能采用，请重新读取状态。'
+      : selectedRecording ? '整体采用将绑定已确认的录音与时间轴，并替换当前镜头结构。'
       : `一次确认整份方案，将${project.scenes?.length ? '替换现有镜头结构并保存旧镜头备份' : '创建全部表达段落'}。采用后可使用项目统一音色制作画面与配音。`;
     $('confirm-joint-plan-adoption').disabled = !eligible || blocked || unresolved || submitting;
     $('adopt-joint-plan').disabled = !eligible || blocked || unresolved || submitting || !$('confirm-joint-plan-adoption').checked;
@@ -1031,7 +1073,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       onError(new Error('此历史技能版已退出最近五版，请重新选择。')); return;
     }
     let intent;
-    try { intent = createJointPlanRequest(project, draftFor(project.id)); } catch (error) { onError(error); return; }
+    const draft = { ...draftFor(project.id), recording_first: recordingAvailable(context) };
+    if (context.recordingFirst && project.workflow_brief_audio_mode !== 'silent' && !draft.recording_first) {
+      onError(new Error('当前任务不能使用分镜前配音，请刷新制作需求。'));
+      return;
+    }
+    try { intent = createJointPlanRequest(project, draft); } catch (error) { onError(error); return; }
     await mutate(context, () => request(intent.path, { method: 'POST', body: intent.body }), operation => {
       cache.set(project.id, { ...(dataFor(project.id) ?? { versions: [], head_version_id: null }), operation });
       const draft = draftFor(project.id), body = intent.body;
@@ -1039,7 +1086,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
           && draft.tone === body.brief.tone && draft.instruction.trim() === body.instruction
           && (draft.use_wikiskill !== false) === body.use_wikiskill
           && draft.library_release_id === (body.library_release_id ?? '')) draft.dirty = false;
-      onSuccess('整片方案已开始生成。完成后查看旁白、画面与衔接，再一次确认整份方案。');
+      onSuccess(body.recording_first ? '已开始文稿策划。' : '整片方案已开始生成。完成后查看旁白、画面与衔接，再一次确认整份方案。');
     });
   }
 
@@ -1102,6 +1149,33 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     });
   }
 
+  async function updateRecording(projectId, operation, action, fields) {
+    const context = current(), project = context.project, data = dataFor(projectId);
+    const expected = operation?.staged?.recording_first?.sha256;
+    const latest = data?.operation;
+    if (!expected || project?.id !== projectId
+        || !recordingAvailable(context) || context.unsaved || context.projectBusy || busy.has(projectId)
+        || revisions.get(projectId) !== project.revision || latest?.id !== operation.id
+        || latest.staged?.recording_first?.sha256 !== expected) return;
+    if (action === 'revoke') {
+      const linked = latest.version_id && latest.version_id === selectedPlan(context, data)?.id;
+      if (!linked && (context.readOnly || !isActiveOperation(latest))) return;
+      const state = latest.staged.recording_first;
+      if (state.status === 'recording' || !state.units.some(u => u.recording_unit_id === fields.recording_unit_id
+          && u.grant_id && !u.grant_revoked)) return;
+    } else if (context.readOnly || context.planningHistory || latest.status !== 'running') return;
+    const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(operation.id) + '/recording-first';
+    await mutate(context, () => request(path, { method: 'POST', body: {
+      action, expected_sha256: expected, ...fields,
+    } }), updated => {
+      const fresh = dataFor(projectId);
+      if (updated?.id === operation.id && fresh?.operation?.id === operation.id
+          && fresh.operation.staged?.recording_first?.sha256 === expected) {
+        cache.set(projectId, { ...fresh, operation: updated });
+      }
+    });
+  }
+
   async function confirmDraft(version) {
     const context = current(), project = context.project, data = dataFor(context.project?.id);
     if (!project || context.readOnly || context.unsaved || context.projectBusy
@@ -1135,7 +1209,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const saved = result?.joint_plan?.version_id;
       if (saved && saved !== version.id) savedSelections.set(project.id, saved);
       $('confirm-joint-plan-adoption').checked = false;
-      onSuccess('整份方案已采用，全部表达段落已保存。接下来可制作画面与配音。');
+      onSuccess(version.staged?.recording_first ? '整份方案及录音已采用。接下来可制作镜头。'
+        : '整份方案已采用，全部表达段落已保存。接下来可制作画面与配音。');
     });
   }
 
@@ -1152,6 +1227,15 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $(`joint-plan-${field}`).addEventListener('input', event => {
       const id = current().project?.id; if (!id) return;
       Object.assign(draftFor(id), { [field]: event.target.value, dirty: true }); render();
+    });
+  }
+  for (const field of ['duration-mode', 'duration-seconds']) {
+    const element = $('joint-plan-' + field);
+    element.addEventListener(field === 'duration-seconds' ? 'input' : 'change', () => {
+      const context = current(), id = context.project?.id;
+      if (!id || element.disabled || context.readOnly || !recordingAvailable(context)) return;
+      Object.assign(draftFor(id), { [field.replace('-', '_')]: element.value, dirty: true });
+      render();
     });
   }
   $('joint-plan-library-release').addEventListener('change', event => {
@@ -1217,8 +1301,29 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   });
   $('reload-joint-plan').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   return { render, load, generate, adopt, cancel, refreshElapsed: render,
+    pause: recordingReview.pause,
+    recordingFirst: project => {
+      if (!project || revisions.get(project.id) !== project.revision) return null;
+      const data = dataFor(project.id);
+      const operation = data?.operation;
+      if (project.workflow_brief_audio_mode === 'silent') {
+        const steps = operation?.staged?.creative_steps ?? [];
+        return steps.some(row => row.step === 'storyboard') || operation?.version_id
+          ? { status: 'skipped' } : null;
+      }
+      if (isActiveOperation(operation)) return operation.staged?.recording_first;
+      const candidate = jointPlanSelection(data, null, { preferCurrent: true });
+      return !candidate?.stale && candidate?.staged?.recording_first;
+    },
     hasHistory: projectId => Boolean(dataFor(projectId)?.versions?.length),
     hasStaleHead: projectId => dataFor(projectId)?.head_stale === true,
+    adoptedGrantBlocked: project => {
+      const id = project?.joint_plan?.version_id;
+      if (!id) return false;
+      const data = dataFor(project.id);
+      const current = data?.operation?.version_id === id ? data.operation : data?.versions?.find(v => v.id === id);
+      return invalidRecordingGrant(current?.staged?.recording_first);
+    },
     adoptedRenderingAdmission: project => {
       if (!project?.id || revisions.get(project.id) !== project.revision) return null;
       const data = dataFor(project.id);

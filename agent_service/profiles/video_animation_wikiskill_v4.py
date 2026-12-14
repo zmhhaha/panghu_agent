@@ -121,6 +121,15 @@ class VideoAnimationWikiSkillV4Profile(VideoAnimationWikiSkillProfile):
 
     def build_prompt(self, task):
         self.validate_task(task)
+        producer_policy = (
+            '\nKeep general storytelling and selection separate from producer-specific implementation. '
+            'For the latter declare runtime_requirements.engines as the browser hosts only, plus '
+            'runtime_requirements.resource_authoring with one verified producer: '
+            'manim (version, renderer=cairo, latex_available=false) or python2d (version, libraries: '
+            'only required skia, pillow, numpy with exact versions). Never guess versions. '
+            'producer_evidence separates selection from observed host loading. Neither proves visibility, '
+            'quality or transfer. Do not infer code causes from missing recipes or use withdrawn feedback. '
+            'Never copy private source, identities or media into a Skill.')
         if self.profile_revision in {'4', '5'}:
             bundle = large_bundle(self.profile_revision).verified_bundle()
             return (bundle['compile-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
@@ -130,10 +139,10 @@ class VideoAnimationWikiSkillV4Profile(VideoAnimationWikiSkillProfile):
                 'the reason "Indexed individually by the publication service." Use your authored prose '
                 'for transferable methods. The reserved video-learning-cases Skill identifiers are '
                 'managed by the publication service, so do not assign them to authored Skills or use them as parents.'
-                + '\nFixed task input_sha256: ' + task['input_sha256'] + '. Write only output.json.')
+                + producer_policy + '\nFixed task input_sha256: ' + task['input_sha256'] + '. Write only output.json.')
         bundle = verified_bundle()
         return (bundle['compile-procedure/SKILL.md'] + '\n' + bundle['CONTRACT.md']
-            + '\nFixed task input_sha256: ' + task['input_sha256']
+            + producer_policy + '\nFixed task input_sha256: ' + task['input_sha256']
             + '. Start with read_compilation_input mode=survey, offset=0, limit=128. '
             'Follow next_offset until null. This is only a complete navigation directory: '
             'record_index binds the exact original records/NNNNNN.json and its file hash. '

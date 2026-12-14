@@ -19,6 +19,7 @@ import { createBatchPanel, batchErrorLabel } from './batch.mjs';
 import { createContinuityPanel, createContinuityDraftRequest, continuityErrorLabel } from './continuity.mjs';
 import { projectDurationSummary, durationSummaryLines, plannedSceneSeconds } from './duration.mjs';
 import { createProjectManagement } from './project-management.mjs';
+import { createCatalogHistory } from './catalog-history.mjs';
 import { createWordAlignmentPanel } from './word-alignment.mjs';
 import { createNarrationTriagePanel } from './narration-triage.mjs';
 
@@ -26,6 +27,7 @@ const $ = id => document.getElementById(id);
 const nativeMediaIds = ['audio-preview', 'motion-timing-audio', 'batch-audio-preview',
   'project-player-audio', 'motion-render-video', 'production-run-video', 'refinement-video'];
 const state = createWorkspaceState();
+const catalogHistory = createCatalogHistory({ document, request });
 const intentKeys = createIntentKeys();
 const wordAlignmentPanel = createWordAlignmentPanel({ document, request });
 const narrationTriagePanel = createNarrationTriagePanel({ document, request, onRevoice: revoiceNarrationSentence });
@@ -51,6 +53,7 @@ let player = null;
 let playerAnimation = null;
 let csrfToken = null;
 let projects = [];
+let catalogEnabled = false, catalogStatus;
 let listSequence = 0;
 let readController = null;
 let sourceController = null;
@@ -75,6 +78,9 @@ const jointPlanPanel = createJointPlanPanel({
     readOnly: $('workspace').dataset.workflowStage === 'history',
     configured: sessionSettings.joint_plan_configured === true,
     stagedPlanning: sessionSettings.staged_joint_plan_enabled === true,
+    recordingFirst: sessionSettings.recording_first_enabled === true,
+    planningStep: $('workspace').dataset.workflowPlanning,
+    planningHistory: $('workspace').dataset.workflowHistorical === 'true',
     unsaved: projectHasUnsavedEdits(state.projectId),
     projectBusy: activeOperations(state.project).length > 0 || pending.size > 0
       || explanationPanel.hasUnresolvedOperation(state.projectId)
@@ -202,6 +208,7 @@ const productionRunsPanel = createProductionRunsPanel({
     workflowView: $('workspace').dataset.workflowStage,
     workflowLabel: $('workspace').dataset.workflowLabel,
     renderingAdmission: jointPlanPanel.adoptedRenderingAdmission(state.project),
+    grantBlocked: jointPlanPanel.adoptedGrantBlocked(state.project),
     renders: renderHistories.get(state.projectId) ?? [],
     unsaved: projectHasUnsavedEdits(state.projectId),
     projectBusy: activeOperations(state.project).length > 0 || pending.size > 0
@@ -235,8 +242,10 @@ const productionWorkflow = createProductionWorkflow({
     const project = state.project, run = productionRunsPanel.workflowRun(project);
     return { project, run, adopted: productionRunsPanel.adoptedWorkflowVersion(project),
       silentPlanning: sessionSettings.staged_silent_joint_plan_enabled === true,
+      recordingFirstEnabled: sessionSettings.recording_first_enabled === true,
       planHistory: jointPlanPanel.hasHistory(project?.id),
       planStale: jointPlanPanel.hasStaleHead(project?.id),
+      recordingFirst: jointPlanPanel.recordingFirst(project),
       runHistory: productionRunsPanel.hasHistory(project?.id),
       reviewBusy: refinementsPanel.hasUnresolvedOperation(state.projectId) || refinementsPanel.pendingWorkflowReview(project, run),
       unsaved: projectHasUnsavedEdits(state.projectId) };
@@ -245,7 +254,11 @@ const productionWorkflow = createProductionWorkflow({
     if (previous === 'review') refinementsPanel.pause();
     if (['draft', 'review', 'delivery', 'history'].includes(previous)
       && !['draft', 'review', 'delivery', 'history'].includes(next)) productionRunsPanel.pause();
-    if (previous === 'history' || next === 'history') jointPlanPanel.render();
+    if (previous === 'history' || next === 'history'
+      || [previous, next].some(step => ['writing', 'recording', 'visuals'].includes(step))) {
+      jointPlanPanel.pause();
+      jointPlanPanel.render();
+    }
     productionRunsPanel.render();
   },
   onHistoryMediaPause: () => productionRunsPanel.pause(),
@@ -253,10 +266,10 @@ const productionWorkflow = createProductionWorkflow({
 });
 
 const projectManagement = createProjectManagement({
-  document, request,
-  getContext: () => ({ project: state.project, epoch: state.epoch,
-    unsaved: projectHasUnsavedEdits(state.projectId) || jointPlanPanel.hasProjectDrafts(state.projectId)
-      || explanationPanel.hasProjectDrafts(state.projectId), busy: productionTransitionBusy(state.project) }),
+  document, request, onOpen: openProject, refreshActive: loadProjects,
+  getContext: () => ({ project: state.project, projectId: catalogHistory.projectId ?? state.projectId, epoch: state.epoch,
+    projects, catalogEnabled, catalogStatus,
+    unsaved: hasWorkspaceDrafts(), busy: productionTransitionBusy(state.project) }),
   onChange: () => render(),
   onPending: (id, busy) => { busy ? pending.add(`project-management:${id}`) : pending.delete(`project-management:${id}`); },
   onError: error => error?.lifecycleMessage ? showInputError(error.lifecycleMessage) : showError(error),
@@ -266,7 +279,7 @@ const projectManagement = createProjectManagement({
     await loadProjects();
     if (wasSelected && !state.projectId) {
       projectManagement.showActive();
-      if (projects.length) await openProject(projects[0].id);
+      await openFirstLocalProject();
     }
   },
   onRestored: async (id, epoch) => {
@@ -293,6 +306,11 @@ function lockProductionControls() {
     'motion-instruction', 'motion-diagram-kind', 'render-project', 'render-motion-project',
     'create-storyboard', 'storyboard-max-scenes'];
   for (const id of ids) { productionLockedControls.set(id, $(id).disabled); $(id).disabled = true; }
+}
+
+function hasWorkspaceDrafts() {
+  return projectHasUnsavedEdits(state.projectId) || jointPlanPanel.hasProjectDrafts(state.projectId)
+    || explanationPanel.hasProjectDrafts(state.projectId) || batchPanel.hasProjectDrafts(state.projectId);
 }
 
 function projectHasUnsavedEdits(projectId, includeMotion = true, includeContinuity = true) {
@@ -1049,7 +1067,7 @@ function render() {
   unlockProductionControls();
   const project = state.project;
   $('loading-view').hidden = !loading || Boolean(project);
-  $('welcome').hidden = Boolean(state.projectId);
+  $('welcome').hidden = Boolean(state.projectId || catalogHistory.projectId);
   $('workspace').hidden = !project;
   renderProjects();
   jointPlanPanel.render();
@@ -1184,7 +1202,9 @@ async function loadProjects() {
   const sequence = ++listSequence;
   const result = await request('/api/v1/projects');
   if (sequence !== listSequence) return;
-  projects = result.projects ?? [];
+  catalogEnabled = result.catalog_enabled === true;
+  catalogStatus = result.catalog_status;
+  projects = (result.projects ?? []).filter(row => !row.archived && (!row.catalog_only || catalogEnabled));
   renderProjects();
 }
 
@@ -1235,17 +1255,30 @@ async function loadProject() {
   }
 }
 
-async function openProject(id) {
+async function openFirstLocalProject() {
+  const first = projects.find(row => !row.catalog_only);
+  if (first) await openProject(first.id);
+  else render();
+}
+
+async function openProject(id, history = null) {
+  if (!history && projects.some(row => row.id === id && row.catalog_only)) return;
+  if (history && state.projectId && hasWorkspaceDrafts()) {
+    showInputError('请先保存或撤销当前项目尚未保存的修改，再查看历史项目。');
+    return;
+  }
+  if (history && catalogHistory.projectId === id) return;
   if (state.projectId === id && state.project) return;
   $('project-options').open = false;
   stopPolling();
   readController?.abort();
-  selectProject(state, id);
+  selectProject(state, history ? null : id);
   editor = null;
-  loading = true;
+  loading = !history;
   previewMode = 'preview';
   clearPreview();
   $('audio-preview').pause();
+  jointPlanPanel.pause();
   motionPanel.pause();
   batchPanel.pause();
   productionRunsPanel.pause();
@@ -1253,6 +1286,12 @@ async function openProject(id) {
   closeProjectPlayer();
   closeMotionRender();
   $('global-error').hidden = true;
+  if (history) {
+    const reading = catalogHistory.open(history);
+    render();
+    return reading;
+  }
+  catalogHistory.close();
   render();
   await loadProject().catch(showError);
 }
@@ -1558,6 +1597,10 @@ function showInputError(message) {
 
 function openCreateDialog() {
   $('create-error').hidden = true;
+  const manualOnly = sessionSettings.recording_first_enabled === true;
+  $('workflow-mode-choices').hidden = manualOnly;
+  $('workflow-automatic').disabled = manualOnly;
+  if (manualOnly) $('workflow-manual').checked = true;
   $('new-brief-audio-choice').hidden = sessionSettings.staged_silent_joint_plan_enabled !== true;
   if (!$('create-project-dialog').open) $('create-project-dialog').showModal();
   $('new-title').focus();
@@ -1587,7 +1630,8 @@ $('create-project-form').addEventListener('submit', async event => {
   pending.add('create-project');
   $('submit-create-project').disabled = true;
   const body = { title: $('new-title').value.trim(), script: $('new-script').value.trim(), style: $('new-style').value.trim(),
-    production_mode: 'motion', workflow_mode: $('workflow-automatic').checked ? 'automatic' : 'manual' };
+    production_mode: 'motion', workflow_mode: sessionSettings.recording_first_enabled !== true
+      && $('workflow-automatic').checked ? 'automatic' : 'manual' };
   if (sessionSettings.staged_silent_joint_plan_enabled && $('new-brief-audio-mode').value === 'silent') {
     body.audio_mode = 'silent';
   }
@@ -1908,9 +1952,9 @@ async function refresh() {
     $('session-label').textContent = session.user_id ? '已连接工作台' : '已连接';
     await loadProjects();
     await projectManagement.refresh();
-    if (state.projectId) await loadProject();
-    else if (projects.length) await openProject(projects[0].id);
-    else render();
+    if (catalogHistory.projectId) await catalogHistory.refresh();
+    else if (state.projectId) await loadProject();
+    else await openFirstLocalProject();
   } catch (error) { $('session-label').textContent = '连接未完成'; showError(error); }
 }
 $('retry-read').addEventListener('click', refresh);
@@ -1918,18 +1962,20 @@ $('reload-delivery').addEventListener('click', () => loadProject().catch(showErr
 $('reload-storyboard').addEventListener('click', () => loadProject().catch(showError));
 $('refresh-all').addEventListener('click', refresh);
 function resumeProject() {
-  if (document.hidden || !state.projectId) return;
+  if (document.hidden || (!state.projectId && !catalogEnabled)) return;
   refreshStatusClocks();
   // Browsers may emit visibility, focus and pageshow together. Coalesce them
   // into one complete GET refresh, including every panel and render history.
   if (!recoveryPromise) {
-    const recovery = loadProject().catch(showError).finally(() => { if (recoveryPromise === recovery) recoveryPromise = null; });
+    const reads = [loadProject().catch(showError)];
+    if (catalogEnabled) reads.push(loadProjects().catch(showError), projectManagement.refresh());
+    const recovery = Promise.all(reads).finally(() => { if (recoveryPromise === recovery) recoveryPromise = null; });
     recoveryPromise = recovery;
   }
   return recoveryPromise;
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { stopPolling(); recoveryPromise = null; readController?.abort(); motionPanel.pause(); batchPanel.pause(); $('motion-render-video').pause(); }
+  if (document.hidden) { stopPolling(); recoveryPromise = null; readController?.abort(); catalogHistory.pause(); motionPanel.pause(); batchPanel.pause(); $('motion-render-video').pause(); }
   else return resumeProject();
 });
 window.addEventListener('focus', resumeProject);

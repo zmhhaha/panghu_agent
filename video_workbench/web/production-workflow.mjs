@@ -1,6 +1,11 @@
+import { hasRecordingAdoption } from './recording-first.mjs';
+
 const stages = {
   brief: { label: '需求确认', action: '确认需求，继续策划' },
   plan: { label: '联合策划' },
+  writing: { label: '文稿策划' },
+  recording: { label: '配音与对齐' },
+  visuals: { label: '画面策划' },
   audio: { label: '全片配音', action: '确认配音，继续制作' },
   assets: { label: '素材预制', action: '确认素材，继续制作' },
   shots: { label: '镜头制作', action: '确认镜头，继续制作' },
@@ -10,6 +15,8 @@ const stages = {
   delivery: { label: '成片交付' },
 };
 const productionStages = ['audio', 'assets', 'shots', 'preview', 'draft'];
+const planningSteps = ['writing', 'recording', 'visuals'];
+const recordingLabels = { assets: '镜头制作', draft: '草稿渲染与审阅', review: '草稿渲染与审阅' };
 const narrationIssues = {
   production_run_narration_alignment_pending: '有旁白提示点待核对。请为对应录音导入逐词对齐。',
   production_run_narration_out_of_tolerance: '实录时长超出容限。请回到联合策划调整旁白或分镜。',
@@ -40,7 +47,8 @@ function historicalStages(run, plan) {
   });
 }
 
-export function getProductionWorkflow(project, run, adopted, reviewBusy = false, planStale = false) {
+export function getProductionWorkflow(project, run, adopted, reviewBusy = false, planStale = false, recording,
+  recordingFirstEnabled = false) {
   if (!usesStagedProduction(project)) return null;
   const historical = !project.workflow_mode;
   const manual = project.workflow_mode === 'manual';
@@ -54,6 +62,9 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false,
     ? productionStages.filter(stage => allowed.includes(stage))
     : (historical ? historicalStages(run, project.joint_plan) : productionStages)
       .filter(stage => (!silent || stage !== 'audio') && (!silentWithoutResources || stage !== 'assets'));
+  const recordingFirst = recordingFirstEnabled || manual && !silent && (recording || !project.workflow_needs_plan
+    && hasRecordingAdoption(project));
+  if (recordingFirst && planned.includes('audio')) planned.splice(planned.indexOf('audio'), 1);
   const route = ['brief', 'plan', ...planned, 'review', 'delivery'];
   const pending = run?.workflow_checkpoint;
   const delivered = Boolean(!project.workflow_needs_plan && run && adopted && (adopted.run_id === run.id
@@ -82,6 +93,19 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false,
     current = route.includes(phase) ? phase : planned[0] ?? 'draft';
   }
   const deliveryAvailable = historical && run?.status === 'completed' && !reviewBusy;
+  if (recordingFirst) {
+    if (current === 'plan') {
+      current = silent ? recording?.status === 'skipped' ? 'visuals' : 'writing'
+        : recording?.status === 'confirmed' ? 'visuals'
+        : !recording || recording.status === 'writing' ? 'writing' : 'recording';
+    }
+    // Share a navigation slot, not a confirmation: the active key remains the server checkpoint.
+    const steps = ['brief', ...planningSteps, current === 'assets' ? 'assets' : 'shots', 'preview',
+      ['review', 'delivery'].includes(current) ? 'review' : 'draft', 'delivery'];
+    const noPreview = Array.isArray(allowed) && !allowed.includes('preview');
+    return { route: steps, current, ready, manual, delivered, historical, deliveryAvailable,
+      recordingFirst: true, noPreview, noRecording: silent };
+  }
   return { route, current, ready, manual, delivered, historical, deliveryAvailable };
 }
 
@@ -235,7 +259,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const value = context();
     const { project, adopted, reviewBusy, planHistory, runHistory, planStale } = value;
     const run = project?.workflow_needs_plan ? null : value.run;
-    const workflow = getProductionWorkflow(project, run, adopted, reviewBusy, planStale);
+    const workflow = getProductionWorkflow(project, run, adopted, reviewBusy, planStale, value.recordingFirst,
+      value.recordingFirstEnabled);
     shell.hidden = !workflow;
     historyButton.hidden = !workflow;
     if (briefEditor.open && project?.id !== briefEdit?.projectId) briefEditor.close();
@@ -245,6 +270,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       $('workflow-confirmation').hidden = true;
       $('workflow-stage-actions').hidden = true;
       delete workspace.dataset.workflowStage;
+      delete workspace.dataset.workflowPlanning;
+      delete workspace.dataset.recordingFirst;
       delete workspace.dataset.workflowActive;
       delete workspace.dataset.workflowRun;
       delete workspace.dataset.workflowMode;
@@ -273,7 +300,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       selection = null;
     }
     runId = run?.id;
-    const available = key => route.indexOf(key) >= 0
+    const available = key => !(key === 'recording' && workflow.noRecording) && route.indexOf(key) >= 0
       && (route.indexOf(key) <= next || key === 'delivery' && deliveryAvailable);
     if (selection && !available(selection)) selection = null;
     if (!historical) toolsOpen = false;
@@ -281,11 +308,16 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const previous = shown;
     shown = view;
     workspace.classList.toggle('staged-production', !toolsOpen);
-    workspace.dataset.workflowStage = view;
-    workspace.dataset.workflowActive = current;
+    const stageLabel = key => workflow.recordingFirst && recordingLabels[key] || stages[key]?.label;
+    workspace.dataset.workflowStage = planningSteps.includes(view) ? 'plan' : view;
+    workspace.dataset.workflowActive = planningSteps.includes(current) ? 'plan' : current;
+    if (planningSteps.includes(view)) workspace.dataset.workflowPlanning = view;
+    else delete workspace.dataset.workflowPlanning;
+    if (workflow.recordingFirst) workspace.dataset.recordingFirst = 'true';
+    else delete workspace.dataset.recordingFirst;
     workspace.dataset.workflowRun = run?.status ?? 'new';
     workspace.dataset.workflowMode = historical ? 'existing' : manual ? 'manual' : 'automatic';
-    workspace.dataset.workflowLabel = stages[view]?.label ?? '';
+    workspace.dataset.workflowLabel = stageLabel(view) ?? '';
     workspace.dataset.workflowHistorical = String(view !== current);
     const shownHistory = historySection === 'runs' && runHistory ? 'runs' :
       planHistory ? 'plans' : runHistory ? 'runs' : '';
@@ -314,20 +346,23 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     $('workflow-tools').hidden = !historical || historyOpen;
     $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : '逐镜工具';
     if (view === 'brief') $('workflow-brief').open = true;
-    if (view === 'plan' || view === 'history') $('joint-plan-panel').open = true;
+    if (view === 'plan' || view === 'history' || planningSteps.includes(view)) $('joint-plan-panel').open = true;
     if (['preview', 'shots', 'history'].includes(view)) $('workflow-shot-previews').open = true;
     if (view === 'delivery' || view === 'history') $('production-formal-versions').open = true;
     $('workflow-back').hidden = view === current || toolsOpen;
     const failed = ['failed', 'cancelled', 'stale'].includes(run?.status)
       || project.workflow_automation?.state === 'failed';
-    const signature = JSON.stringify([route, view, current, manual, ready, delivered, failed, deliveryAvailable]);
+    const signature = JSON.stringify([route, view, current, manual, ready, delivered, failed, deliveryAvailable,
+      workflow.noPreview, workflow.noRecording]);
     if (stepSignature !== signature) {
       const focusedStep = document.activeElement?.dataset.stage;
       stepSignature = signature;
       list.className = 'workflow-step-list workflow-step-count-' + route.length;
       list.replaceChildren(...route.map((key, index) => {
-        const done = index < next || key === 'delivery' && delivered;
-        const label = done ? '已完成' : !available(key) ? '待解锁'
+        const skipped = key === 'preview' && workflow.noPreview || key === 'recording' && workflow.noRecording;
+        const done = !skipped && (index < next || key === 'delivery' && delivered);
+        const label = skipped ? key === 'recording' ? '不适用' : '无需抽样'
+          : done ? '已完成' : !available(key) ? '待解锁'
           : failed ? '未完成'
           : !run && (manual || historical) && productionStages.includes(key) ? '待开始'
           : ready ? '待确认' : key === 'delivery' ? '待采用' : '进行中';
@@ -335,7 +370,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         if (key === current) item.setAttribute('aria-current', 'step');
         const button = node('button', null, 'workflow-step-button');
         button.type = 'button';
-        button.disabled = !available(key);
+        button.disabled = skipped || !available(key);
         button.dataset.stage = key;
         button.setAttribute('aria-pressed', String(key === view));
         if (!Array.isArray(run?.workflow_stages) && ['assets', 'preview'].includes(key)) {
@@ -343,7 +378,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         }
         const number = node('span', done ? '✓' : index + 1, 'workflow-step-number');
         number.setAttribute('aria-hidden', 'true');
-        button.append(number, node('strong', stages[key].label), node('span', label, 'workflow-step-state'));
+        button.append(number, node('strong', stageLabel(key)), node('span', label, 'workflow-step-state'));
         item.append(button);
         return item;
       }));

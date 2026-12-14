@@ -1,8 +1,22 @@
-/** Reversible project removal. A lost write response is reconciled with reads. */
+const archivePath = '/api/v1/projects?archived=true';
+const trashPath = '/api/v1/projects?deleted=true';
+const catalogMessages = {
+  pending: 'Git 目录待同步',
+  offline: 'Git 目录离线',
+  conflict: 'Git 目录同步冲突',
+};
+
+function coverSource(project) {
+  const data = project.cover_data;
+  return typeof data === 'string' && data.length <= 160 * 1024
+    && /^data:image\/(?:png|jpeg);base64,[a-zA-Z0-9+/]+={0,2}$/.test(data) ? data : null;
+}
+
+/** Project lists and reversible actions. A lost write response is reconciled with reads. */
 export function createProjectManagement({ document, request, getContext, onChange,
-  onRemoved, onRestored, onError, onSuccess, onPending }) {
+  onRemoved, onRestored, onError, onSuccess, onPending, onOpen, refreshActive }) {
   const $ = id => document.getElementById(id);
-  let view = 'active', trash = [], loaded = false, loading = false, readSequence = 0;
+  let view = 'active', secondary = [], loading = false, readSequence = 0;
   let intent = null, writing = false, uncertain = null;
   const node = (tag, text, className) => {
     const element = document.createElement(tag);
@@ -14,18 +28,64 @@ export function createProjectManagement({ document, request, getContext, onChang
   const busyReason = () => {
     const context = getContext();
     if (writing || uncertain) return '项目管理操作尚未确认，请先重新读取状态。';
-    if (!context.project) return '请先打开要删除的项目。';
+    if (!context.project || context.project.catalog_only) return '请先打开要删除的项目。';
     if (context.unsaved) return '请先保存或撤销尚未保存的修改，再删除项目。';
     if (context.busy) return '项目仍有制作任务或待确认的提交，请等待结束后再删除。';
     return '';
   };
 
+  function catalogRow(project, context) {
+    const archived = view === 'archive';
+    const selected = project.id === context.projectId;
+    const row = node('div', undefined, 'catalog-row');
+    const item = node('button', undefined, `project-item${selected ? ' selected' : ''}`);
+    item.dataset.projectId = project.id;
+    item.type = 'button'; item.title = project.title;
+    item.setAttribute('aria-current', String(selected));
+    item.addEventListener('click', () => onOpen(project.id, project.catalog_only ? project : null));
+    const cover = coverSource(project);
+    if (cover) {
+      const image = node('img', undefined, 'catalog-cover');
+      image.alt = ''; image.loading = 'lazy';
+      image.addEventListener('error', () => { image.hidden = true; });
+      image.src = cover;
+      item.append(image);
+    }
+    const label = node('span', undefined, 'project-item-text');
+    const info = [project.stage, project.version_count > 0 ? `${project.version_count} 个版本`
+      : !project.catalog_only && `${project.scene_count ?? 0} 个镜头`, project.catalog_pending && '待同步'];
+    label.append(node('strong', project.title));
+    if (info.some(Boolean)) label.append(node('small', info.filter(Boolean).join(' · ')));
+    if (project.catalog_only) label.append(node('small', '只读', 'catalog-origin'));
+    item.append(label);
+    const action = archived ? 'unarchive' : 'archive';
+    const tool = node('button', undefined, `icon-button catalog-${action}`);
+    tool.type = 'button'; tool.dataset.archiveProjectId = project.id;
+    tool.title = archived ? '取消归档' : '归档';
+    tool.setAttribute('aria-label', `${tool.title}「${project.title}」`);
+    const revision = project.catalog_revision ?? project.revision;
+    tool.disabled = writing || Boolean(uncertain) || loading || !Number.isInteger(revision);
+    tool.addEventListener('click', () => {
+      if (tool.disabled || !getContext().catalogEnabled) return;
+      return mutate({ action, projectId: project.id, revision, epoch: context.epoch });
+    });
+    row.append(item, tool);
+    return row;
+  }
+
   function render() {
     const context = getContext();
+    if (view === 'archive' && !context.catalogEnabled) showActive();
     $('show-active-projects').setAttribute('aria-pressed', String(view === 'active'));
+    $('show-archived-projects').hidden = !context.catalogEnabled;
+    $('show-archived-projects').setAttribute('aria-pressed', String(view === 'archive'));
     $('show-project-trash').setAttribute('aria-pressed', String(view === 'trash'));
-    $('project-list-label').textContent = view === 'trash' ? '回收站' : '项目';
-    $('project-list').setAttribute('aria-label', view === 'trash' ? '回收站项目列表' : '项目列表');
+    const title = view === 'trash' ? '回收站' : view === 'archive' ? '归档' : '';
+    $('project-list-label').textContent = title || '项目';
+    $('project-list').setAttribute('aria-label', `${title}项目列表`);
+    const status = $('project-catalog-status');
+    status.hidden = !context.catalogEnabled || view === 'trash' || !Object.hasOwn(catalogMessages, context.catalogStatus);
+    status.textContent = status.hidden ? '' : catalogMessages[context.catalogStatus];
     $('project-trash-note').hidden = view !== 'trash';
     $('reload-project-trash').hidden = view !== 'trash';
     $('reload-project-trash').disabled = loading || writing;
@@ -40,16 +100,21 @@ export function createProjectManagement({ document, request, getContext, onChang
     $('close-delete-project').disabled = writing;
     $('reload-project-management').hidden = !uncertain;
     $('project-delete-status').textContent = uncertain
-      ? '提交结果尚未确认。请重新读取状态，系统不会重复提交删除或恢复。' : '';
+      ? '提交结果尚未确认。请重新读取状态，系统不会重复提交。' : '';
     $('project-delete-status').hidden = !uncertain;
     if (intent && !writing && !uncertain
         && (intent.projectId !== context.project?.id || intent.epoch !== context.epoch)) {
       intent = null; $('delete-project-dialog').close();
     }
-    if (view !== 'trash') return false;
-    $('project-count').textContent = loading && !loaded ? '—' : trash.length;
+    if (view === 'active' && !context.catalogEnabled) return false;
+    const rows = view === 'active' ? context.projects : secondary;
+    $('project-count').textContent = loading && !rows.length ? '—' : rows.length;
     const fragment = document.createDocumentFragment();
-    for (const project of trash) {
+    for (const project of rows) {
+      if (view !== 'trash') {
+        fragment.append(catalogRow(project, context));
+        continue;
+      }
       const row = node('div', undefined, 'project-trash-item');
       const label = node('div', undefined, 'project-item-text');
       label.append(node('strong', project.title), node('small', `${project.scene_count ?? 0} 个镜头 · 可恢复`));
@@ -59,18 +124,28 @@ export function createProjectManagement({ document, request, getContext, onChang
       restore.addEventListener('click', () => restoreProject(project));
       row.append(label, restore); fragment.append(row);
     }
-    if (!trash.length) fragment.append(node('p', loading ? '正在读取回收站…' : '回收站为空。', 'sidebar-empty'));
+    if (!rows.length) {
+      const empty = view === 'trash' ? '回收站为空。' : view === 'archive' ? '暂无归档项目。' : '还没有项目，从文稿开始创建。';
+      fragment.append(node('p', loading ? `正在读取${title}…` : empty, 'sidebar-empty'));
+    }
     $('project-list').replaceChildren(fragment);
     return true;
   }
 
-  async function loadTrash() {
+  function showActive() {
+    readSequence++; view = 'active'; secondary = []; loading = false;
+  }
+
+  async function loadSecondary(nextView = view) {
+    if (nextView === 'active') return;
     const sequence = ++readSequence;
+    if (nextView !== view) secondary = [];
+    view = nextView;
     loading = true; onChange();
     try {
-      const result = await request('/api/v1/projects?deleted=true');
+      const result = await request(view === 'trash' ? trashPath : archivePath);
       if (sequence !== readSequence) return;
-      trash = result.projects ?? []; loaded = true;
+      secondary = (result.projects ?? []).filter(project => view !== 'trash' || !project.catalog_only);
     } catch (failure) { if (sequence === readSequence) onError(failure); }
     finally { if (sequence === readSequence) { loading = false; onChange(); } }
   }
@@ -100,21 +175,24 @@ export function createProjectManagement({ document, request, getContext, onChang
       intent = null; $('delete-project-dialog').close();
       await onRemoved(operation.projectId, operation.epoch);
       onSuccess('项目已移到回收站。画面、录音和制作记录已保留，可在左侧回收站恢复。');
-    } else {
-      view = 'active';
+    } else if (operation.action === 'restore') {
+      showActive();
       await onRestored(operation.projectId, operation.epoch);
       onSuccess('项目已恢复，原有画面、录音和制作记录仍在。');
+    } else {
+      await Promise.all([refreshActive(), loadSecondary()]);
+      onSuccess(operation.action === 'archive' ? '项目已归档。' : '项目已移回我的项目。');
     }
-    loaded = false;
   }
 
   async function reconcile(operation) {
-    const [activeResult, trashResult] = await Promise.all([
-      request('/api/v1/projects'), request('/api/v1/projects?deleted=true'),
+    const archive = operation.action === 'archive' || operation.action === 'unarchive';
+    const [activeResult, otherResult] = await Promise.all([
+      request('/api/v1/projects'), request(archive ? archivePath : trashPath),
     ]);
-    trash = trashResult.projects ?? []; loaded = true;
-    const expected = operation.action === 'trash' ? trash : activeResult.projects ?? [];
-    return expected.some(project => project.id === operation.projectId);
+    const expected = ['trash', 'archive'].includes(operation.action) ? otherResult : activeResult;
+    return (expected.projects ?? []).some(project => project.id === operation.projectId
+      && (archive || !project.catalog_only));
   }
 
   async function mutate(operation) {
@@ -151,7 +229,7 @@ export function createProjectManagement({ document, request, getContext, onChang
     await mutate({ ...intent });
   }
   async function restoreProject(project) {
-    if (writing || uncertain) return;
+    if (writing || uncertain || project.catalog_only) return;
     const context = getContext();
     if (context.unsaved) { error('请先保存或撤销当前项目尚未保存的修改，再恢复并打开项目。'); return; }
     await mutate({ action: 'restore', projectId: project.id, revision: project.revision, epoch: context.epoch });
@@ -173,15 +251,19 @@ export function createProjectManagement({ document, request, getContext, onChang
   $('delete-project-dialog').addEventListener('cancel', event => {
     if (writing) event.preventDefault(); else intent = null;
   });
-  $('show-active-projects').addEventListener('click', () => { view = 'active'; onChange(); });
-  $('show-project-trash').addEventListener('click', async () => {
-    view = 'trash'; onChange(); await loadTrash();
+  $('show-active-projects').addEventListener('click', async () => {
+    showActive(); onChange();
+    if (getContext().catalogEnabled) await refreshActive().catch(onError);
   });
+  $('show-archived-projects').addEventListener('click', () => {
+    if (getContext().catalogEnabled) return loadSecondary('archive');
+  });
+  $('show-project-trash').addEventListener('click', () => loadSecondary('trash'));
   $('reload-project-trash').addEventListener('click', async () => {
-    if (uncertain) await recover(); else await loadTrash();
+    if (uncertain) await recover(); else await loadSecondary('trash');
   });
   $('reload-project-management').addEventListener('click', recover);
-  return { render, showActive() { view = 'active'; onChange(); },
-    async refresh() { if (view === 'trash') await loadTrash(); },
+  return { render, showActive() { showActive(); onChange(); },
+    refresh: () => loadSecondary(),
     hasUnresolvedOperation() { return writing || Boolean(uncertain); } };
 }

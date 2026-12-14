@@ -67,6 +67,28 @@ def _require(value, code='animation_method_request_invalid', status=422):
         raise ServiceError(code, status)
 
 
+def _lab_producer(frozen):
+    """Only the Manim producer has an execution path in this laboratory."""
+    request = frozen.get('resource_authoring')
+    if request is None and not frozen.get('resource_planning'):
+        return {}
+    _require(type(request) is dict and request.get('kind') == 'manim',
+             'animation_method_resource_producer_not_admitted', 409)
+    from .manim_method_resources import PRODUCER_REQUIREMENT
+    return PRODUCER_REQUIREMENT
+
+
+def _methods_use_manim(methods, admitted):
+    uses_manim = False
+    for method in methods:
+        for declaration in (method, method.get('skill_package', {})):
+            dependency = declaration.get('runtime_requirements', {}).get('resource_authoring')
+            if dependency:
+                _require(dependency == admitted, 'animation_method_dependency_not_admitted', 409)
+                uses_manim = True
+    return uses_manim
+
+
 def _review_experience(document, opinion):
     """Retain short diagnostics, or explicitly project the immutable result.
 
@@ -553,7 +575,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
     def pending(self, limit=100):
         return self.commissions.pending(limit)
 
-    def capture_wikiskill_records(self, owner):
+    def capture_wikiskill_records(self, owner, *, for_publication=False):
         """Freeze real, currently visible effect evidence without running work.
 
         The attached read transaction holds source rows steady. Each operation
@@ -562,6 +584,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         Working Wiki snapshots embedded in old inputs remain historical input
         context; they are not an independently published knowledge source.
         """
+        from .animation_wikiskill_evidence import producer_evidence, publication_records
         records = []
 
         def add(record_id, kind, content):
@@ -574,9 +597,14 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 for table in ('feedback', 'commissions.animation_method_commissions', 'methods.animation_methods'):
                     db.execute('SELECT count(*) FROM ' + table + ' WHERE owner=?', (owner,)).fetchone()
                 state = self.trash.state(db, owner)
+                if for_publication:
+                    withdrawn = {row[0] for row in db.execute(
+                        'SELECT feedback_id FROM feedback_withdrawals WHERE owner=?', (owner,))}
                 hidden = state['hidden'] | state['legacy_hidden']
                 runs = [run for run in state['runs'] if run['id'] not in hidden]
                 visible_ids = {run['id'] for run in runs}
+                samples = _sample_index([demo for demo in state['demos']
+                    if demo.get('provenance', {}).get('commission_id') in visible_ids])
                 _require(bool(runs), 'animation_wikiskill_library_empty', 409)
                 methods, research = set(), set()
                 for run in sorted(runs, key=lambda row: row['id']):
@@ -584,6 +612,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         {key: value for key, value in run.items() if key != 'operations'})
                     for candidate in run.get('candidates', []):
                         methods.update(candidate.get('method_versions', []))
+                        for evidence in producer_evidence(run, candidate, _sample_engine(candidate, samples)):
+                            add('producer:' + candidate['id'] + ':' + evidence['producer'],
+                                'producer_evidence', evidence)
                         from .rendering_method_description import describe_rendering_method
                         description = describe_rendering_method(candidate,
                             goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
@@ -638,6 +669,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                                 best_candidate=best, media_url=best['media_url'] if best else None,
                                 engines=[engine['engine']] if engine['engine'] else [])
                         add('effect:' + effect['id'], 'effect', view)
+        if for_publication:
+            records = publication_records(records, withdrawn)
         return sorted(records, key=lambda row: row['record_id'])
 
     def knowledge_catalogue(self, owner):
@@ -1105,7 +1138,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if self._protocol(run) is skill_protocol:
             _require(len(canonical_bytes(detail)) <= 2 * 1024 * 1024,
                      'animation_method_response_too_large', 413)
-        if run['frozen'].get('resource_authoring'):
+        if _lab_producer(run['frozen']):
             decision = run.get('adopted_capabilities')
             if run['frozen'].get('resource_planning') and not (decision or {}).get('uses_manim'):
                 state = dict(kind='manim', status='not_adopted' if decision else
@@ -1264,12 +1297,10 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             _require(not data.get('resource_authoring') and data.get('role', 'reference') == 'reference',
                      'animation_collaboration_scope_invalid')
             data['budget']['creator'] = required_creator_budget(data['collaboration'])
-        if data.get('resource_authoring') is not None:
+        producer = _lab_producer(data)
+        if producer:
             from .manim_method_coordinator import authoring_request
             data['resource_authoring'] = authoring_request(data['resource_authoring'], duration)
-            _require(self.manim is not None, 'manim_method_resource_not_admitted', 503)
-            if not data.get('resource_planning'):
-                self.manim.preflight(self.clock() + seconds)
         # Runtime admission is trusted server configuration, never a browser
         # field. Replay uses the original server-injected snapshot even if a
         # later deployment admits additional engines or changes image hashes.
@@ -1328,11 +1359,13 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             _require(version['runtime_requirements'].get('engine') in allowed_engines,
                      'animation_method_runtime_not_admitted', 409)
             from .animation_skill_compatibility import require_method_compatible
-            from .manim_method_resources import PRODUCER_REQUIREMENT
             require_method_compatible(version, assets=data.get('assets', {}),
                 authoring_libraries=data.get('constraints', {}).get('authoring_libraries', {}),
-                resource_authoring=PRODUCER_REQUIREMENT if data.get('resource_authoring') else {})
-        if data.get('resource_authoring'):
+                resource_authoring=producer)
+        if producer:
+            _require(self.manim is not None, 'manim_method_resource_not_admitted', 503)
+            if not data.get('resource_planning'):
+                self.manim.preflight(self.clock() + seconds)
             if previous_request is not None:
                 if 'manim_iteration' in previous_request['frozen']:
                     data['manim_iteration'] = deepcopy(previous_request['frozen']['manim_iteration'])
@@ -1739,9 +1772,10 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
 
     @staticmethod
     def _uses_manim(run):
+        producer = _lab_producer(run['frozen'])
         if run['frozen'].get('resource_planning'):
             return bool(run.get('adopted_capabilities', {}).get('uses_manim'))
-        return bool(run['frozen'].get('resource_authoring'))
+        return 'manim' in producer
 
     @staticmethod
     def _effective_selection(run):
@@ -1759,13 +1793,11 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         engines = {row['runtime_requirements']['engine'] for row in methods}
         _require(len(engines) == 1, 'animation_method_capability_plan_ambiguous', 409)
         engine = next(iter(engines))
-        uses_manim = any(row['runtime_requirements'].get('resource_authoring') for row in methods)
-        from .manim_method_resources import PRODUCER_REQUIREMENT, require_method_producer
+        producer = _lab_producer(run['frozen'])
+        uses_manim = _methods_use_manim(methods, producer)
         if uses_manim:
+            from .manim_method_resources import require_method_producer
             require_method_producer(methods)
-        else:
-            _require(not any(row.get('skill_package', {}).get('runtime_requirements', {}).get(
-                'resource_authoring') for row in methods), 'animation_method_capability_plan_ambiguous', 409)
         selection = run['frozen']['capability_selection']
         candidates = selection.get('creation', [])
         _require(engine in run['frozen']['constraints']['allowed_engines'],
@@ -1778,7 +1810,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         for method in methods:
             require_method_compatible(method, assets=run['frozen'].get('assets', {}),
                 authoring_libraries=run['frozen'].get('constraints', {}).get('authoring_libraries', {}),
-                resource_authoring=PRODUCER_REQUIREMENT if uses_manim else {})
+                resource_authoring=producer if uses_manim else {})
         creation = ([engine] if engine in candidates else []) + (['manim'] if uses_manim else [])
         motion = [] if creation == ['manim'] else deepcopy(selection.get('motion', []))
         return dict(creation=creation, motion=motion, engine=engine, uses_manim=uses_manim,
@@ -1961,10 +1993,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             frozen_constraints.update(allowed_engines=[decision['engine']],
                 adopted_capabilities=deepcopy(decision), capability_selection=self._effective_selection(run))
         if deferred and mode == 'plan':
-            from .manim_method_resources import PRODUCER_REQUIREMENT
             frozen_constraints['resource_authoring_plan'] = dict(
                 candidate=deepcopy(run['frozen']['resource_authoring']),
-                producer_requirements=deepcopy(PRODUCER_REQUIREMENT),
+                producer_requirements=deepcopy(_lab_producer(run['frozen'])),
                 instruction=(
                     'No resource has been made. Choose actual drawing capabilities now, using the existing '
                     'methods contract: return nonempty methods with one consistent browser engine. Declare '
@@ -2003,8 +2034,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 'layer is hidden; create your composition for the remaining project time. The helper '
                 'predecodes at most 60 bounded PNGs. Keep all other scene motion on the same absolute clock. '
                 'Do not use autoplay, timers, per-scene MP4 or autonomous playback.')
-            from .manim_method_resources import PRODUCER_REQUIREMENT
-            frozen_constraints['method_resource_producer_requirements'] = deepcopy(PRODUCER_REQUIREMENT)
+            frozen_constraints['method_resource_producer_requirements'] = deepcopy(_lab_producer(run['frozen']))
             frozen_constraints['generated_resource_usage'] += (
                 ' Every returned method must declare runtime_requirements.resource_authoring equal to '
                 'constraints.method_resource_producer_requirements. In a v2 method its skill_package '
@@ -2258,9 +2288,6 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             return
         try:
             result = gateway.collect(job['job_id'], operation['input_sha256'], operation['input'])
-            if self._uses_manim(run):
-                from .manim_method_resources import require_method_producer
-                require_method_producer(result['methods'])
             if operation['stage'] == 'review':
                 receipt = gateway.model_frame_receipt(job['job_id'])
                 expected = {row['sha256'] for row in operation['input']['observation']['frames']}
@@ -2276,6 +2303,12 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     gateway.model_frame_receipt(job['job_id']))
                 self.commissions.record_sampling(owner,operation['id'],operation['sampling_ref'],delivery=delivery)
             active_protocol.validate_result(result, operation['input_sha256'], operation['input'])
+            if self._uses_manim(run):
+                _methods_use_manim(result['methods'], _lab_producer(run['frozen']))
+                from .manim_method_resources import require_method_producer
+                require_method_producer(result['methods'])
+            elif not run['frozen'].get('resource_planning'):
+                _methods_use_manim(result.get('methods', []), {})
             if result.get('source') is not None and run['frozen'].get('constraints',{}).get('scene_space_capability'):
                 from .scene_space_effects import effect_scene_metadata
                 effect_scene_metadata(result,run,operation['input'])

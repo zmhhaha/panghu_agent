@@ -48,6 +48,10 @@ class LaboratoryLibraryAdapter(LibrarySkillProductionAdapter):
             receipt['sha256'] = digest(receipt)
             experiences.append(receipt)
             for package in release['packages']:
+                # Implementation packages belong to the compatible recipe
+                # author, not to the lab's inline host/selection context.
+                if package['runtime_requirements'].get('resource_authoring'):
+                    continue
                 required = package['runtime_requirements'].get('drawing_libraries', {})
                 _require(type(required) is dict and all(type(name) is str and type(spec) is dict
                     for name, spec in required.items()), 'animation_laboratory_library_dependency_invalid', 422)

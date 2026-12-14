@@ -144,7 +144,8 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
             from .animation_wikiskill_gateway import AnimationWikiSkillGateway
             methods.wikiskill = WikiSkillCoordinator(
                 AnimationWikiSkillStore(Path(root) / 'method-lab' / 'wikiskill.sqlite3'),
-                AnimationWikiSkillGateway(method_client), methods.capture_wikiskill_records)
+                AnimationWikiSkillGateway(method_client),
+                lambda owner: methods.capture_wikiskill_records(owner, for_publication=True))
         if manim_recipe_agent_token_file is not None or manim_resource_image is not None:
             if methods is None or manim_recipe_agent_token_file is None or manim_resource_image is None:
                 raise ValueError('manim_method_config_incomplete')
@@ -240,7 +241,7 @@ def create_server(*, root, agent_url, agent_token_file, token_file, renderer_ima
                     supplied = True
                     yield record
                 try:
-                    yield from capture_animation(owner)
+                    yield from capture_animation(owner, for_publication=True)
                 except ServiceError as error:
                     if error.code != 'animation_wikiskill_library_empty' or not supplied:
                         raise

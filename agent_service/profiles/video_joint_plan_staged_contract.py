@@ -12,6 +12,9 @@ from .video_joint_plan_mixed_contract import (
     INPUT_MAX_BYTES, OUTPUT_MAX_BYTES, validate_joint_plan_input, validate_joint_plan_result,
     validate_planning_skill_decisions,
 )
+from .video_joint_plan_recording_contract import (
+    CONFIRMED_RECORDING, validate_recording_hint, validate_recording_timeline,
+)
 from .video_joint_plan_silent_contract import (
     SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION, silent_production_groups,
     validate_silent_brief, validate_silent_storyboard, validate_silent_technical_resources,
@@ -62,18 +65,30 @@ def creative_execution_steps(envelope):
     return creative_task_steps(envelope.task)
 
 
-def make_creative_input(planning_input, binding):
-    return validate_creative_input(dict(
-        schema_version=CREATIVE_INPUT_SCHEMA, planning_input=planning_input, binding=binding))
+def make_creative_input(planning_input, binding, *, recording_timeline=None):
+    document = dict(schema_version=CREATIVE_INPUT_SCHEMA, planning_input=planning_input, binding=binding)
+    if recording_timeline is not None:
+        document['recording_timeline'] = recording_timeline
+    return validate_creative_input(document)
 
 
 def validate_creative_input(document):
-    _fields(document, {'schema_version', 'planning_input', 'binding'})
+    fields = {'schema_version', 'planning_input', 'binding'}
+    _require(type(document) is dict and fields <= set(document) <= fields | {'recording_timeline'},
+             'joint_plan_creative_input_invalid')
     _require(document['schema_version'] == CREATIVE_INPUT_SCHEMA, 'joint_plan_creative_input_invalid')
     validate_joint_plan_input(document['planning_input'])
     binding = document['binding']
     _require(type(binding) is dict and bool(binding)
              and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    _require('recording_timeline' not in binding, 'joint_plan_recording_timing_source_invalid')
+    if 'timing_source' in binding or 'recording_timeline' in document or 'recording_prompt_sha256s' in binding:
+        _require(binding.get('timing_source') == CONFIRMED_RECORDING
+                 and binding.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
+                 and 'silent_brief' not in binding,
+                 'joint_plan_recording_timing_source_invalid')
+        if 'recording_timeline' in document:
+            validate_recording_timeline(document['recording_timeline'])
     if 'sound_references' in binding:
         _validate_sound_references(binding['sound_references'])
     if 'narrative_reference_versions' in binding:
@@ -86,7 +101,8 @@ def validate_creative_input(document):
         validate_silent_brief(binding['silent_brief'])
         _require(type(binding.get('silent_manim_available')) is bool and not binding.get('sound_references'),
                  'joint_plan_silent_brief_required')
-    _require(len(canonical_bytes(document)) <= MAX_CREATIVE_INPUT_BYTES, 'joint_plan_input_too_large')
+    maximum = CREATIVE_STEP_INPUT_MAX_BYTES if 'recording_timeline' in document else MAX_CREATIVE_INPUT_BYTES
+    _require(len(canonical_bytes(document)) <= maximum, 'joint_plan_input_too_large')
     return deepcopy(document)
 
 
@@ -162,17 +178,22 @@ def _validate_script(stage, planning_input):
         _number(segment['duration_seconds'], 1, 60)
 
 
-def _validate_narration(stage, script):
+def _validate_narration(stage, script, *, recording_first=False):
     _stage_fields(stage, {'segments'})
     segments = stage['segments']
     _require(type(segments) is list and len(segments) == len(script['segments']),
              'joint_plan_creative_segment_coverage')
+    fields = {'segment_id', 'narration', 'pronunciation', 'duration_seconds'}
+    if recording_first:
+        fields.add('recording_hint')
     for row, segment in zip(segments, script['segments']):
-        _fields(row, {'segment_id', 'narration', 'pronunciation', 'duration_seconds'})
+        _fields(row, fields)
         _require(row['segment_id'] == segment['segment_id'], 'joint_plan_creative_segment_coverage')
         _text(row['narration'], 2000, prose=True)
         _number(row['duration_seconds'], 1, 60)
         _pronunciation(row['pronunciation'], row['narration'], prose=True)
+        if recording_first:
+            validate_recording_hint(row)
         rules = row['pronunciation']
         spoken = row['narration']
         if rules:
@@ -213,6 +234,13 @@ def _wikiskill_sources(planning_input, binding):
     return sources
 
 
+def _stage_source(creative_input, step):
+    # Confirming a recording must not change the evidence of the two completed jobs.
+    if step in ('script', 'narration') and 'recording_timeline' in creative_input:
+        return {key: value for key, value in creative_input.items() if key != 'recording_timeline'}
+    return creative_input
+
+
 def creative_step_input(creative_input, step):
     """Project the frozen brief down to the exact knowledge each model call uses."""
     planning = dict(creative_input['planning_input'])
@@ -227,7 +255,7 @@ def creative_step_input(creative_input, step):
         binding.pop('whole_script_guidance', None)
     if step != 'technical':
         planning.pop('skill_catalog', None)
-    return {**creative_input, 'planning_input': planning, 'binding': binding}
+    return {**_stage_source(creative_input, step), 'planning_input': planning, 'binding': binding}
 
 
 def _segment_prose(stage, row):
@@ -262,18 +290,21 @@ def _validate_stage_wikiskill_uses(stage, value, planning_input, binding):
                  'joint_plan_wikiskill_use_excerpt_mismatch')
 
 
-def validate_creative_stage(stage, value, planning_input, prior, *, binding=None):
+def validate_creative_stage(stage, value, planning_input, prior, *, binding=None, recording_timeline=None):
     _require(stage in CREATIVE_STAGES, 'joint_plan_creative_step_invalid')
     _require(type(prior) is dict and set(prior) == set(CREATIVE_STAGES[:CREATIVE_STAGES.index(stage)]),
              'joint_plan_creative_step_order')
     silent = 'silent_brief' in (binding or {})
+    recording_first = (binding or {}).get('timing_source') == CONFIRMED_RECORDING
+    if stage == 'storyboard':
+        _require(recording_first == (recording_timeline is not None), 'joint_plan_recording_timeline_required')
     if stage == 'script':
         _validate_script(value, planning_input)
     elif stage == 'narration':
         if silent:
             _require(value == SKIPPED_NARRATION, 'joint_plan_silent_narration_must_skip')
         else:
-            _validate_narration(value, prior['script'])
+            _validate_narration(value, prior['script'], recording_first=recording_first)
     elif silent:
         validate_silent_storyboard(value, prior['script'], planning_input)
     elif (binding or {}).get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS:
@@ -284,7 +315,8 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
                      'joint_plan_storyboard_visual_setting_mismatch')
         else:
             _stage_fields(value, {'shots'})
-        validate_storyboard_shots(value['shots'], prior['script'], prior['narration'], visual_continuity=has_continuity)
+        validate_storyboard_shots(value['shots'], prior['script'], prior['narration'],
+                                  visual_continuity=has_continuity, recording_timeline=recording_timeline)
     else:
         _validate_storyboard(value, prior['script'], prior['narration'])
     if 'wikiskill_uses' in value:
@@ -294,7 +326,7 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
 
 
 def creative_stage_input_sha256(creative_input, stage, prior):
-    return digest(dict(creative_input_sha256=digest(creative_input), step=stage,
+    return digest(dict(creative_input_sha256=digest(_stage_source(creative_input, stage)), step=stage,
                        prior={name: digest(value) for name, value in prior.items()}))
 
 
@@ -304,7 +336,7 @@ def _creative_stage_rows(creative_input, outputs, steps):
     rows = []
     for step in steps:
         value = validate_creative_stage(step, outputs[step], creative_input['planning_input'],
-            validated, binding=creative_input['binding'])
+            validated, binding=creative_input['binding'], recording_timeline=creative_input.get('recording_timeline'))
         rows.append(dict(step=step, input_sha256=creative_stage_input_sha256(creative_input, step, validated),
                          output_sha256=digest(value), result=value))
         validated[step] = value
@@ -377,7 +409,7 @@ def _validate_step_feedback(step, feedback, prior, creative_input):
             creative_input['planning_input'], {'script': prior['script']}, binding=binding)
         previous_prior = dict(prior, narration=previous_narration)
     validate_creative_stage(step, feedback['previous_result'], creative_input['planning_input'],
-        previous_prior, binding=creative_input['binding'])
+        previous_prior, binding=creative_input['binding'], recording_timeline=creative_input.get('recording_timeline'))
     _strings(feedback['notes'], 1, 12, 600)
     for field in ('segment_id', 'shot_id'):
         if field in feedback:
@@ -389,13 +421,16 @@ def _validate_step_feedback(step, feedback, prior, creative_input):
 
 
 def make_creative_step_input(creative_input, step, prior, feedback=None):
-    creative_input = validate_creative_input(creative_input)
     creative_task_steps({'step': step})
+    creative_input = _stage_source(validate_creative_input(creative_input), step)
     _require(step != 'narration' or 'silent_brief' not in creative_input['binding'],
              'joint_plan_silent_narration_must_skip')
     steps = CREATIVE_STAGES[:CREATIVE_STAGES.index(step)]
     document = dict(schema_version=CREATIVE_STEP_INPUT_SCHEMA, creative_input=creative_input, step=step,
                     prior=_creative_stage_rows(creative_input, prior, steps))
+    if step == 'storyboard' and creative_input['binding'].get('timing_source') == CONFIRMED_RECORDING:
+        _require('recording_timeline' in creative_input, 'joint_plan_recording_timeline_required')
+        validate_recording_timeline(creative_input['recording_timeline'], prior['narration'])
     if feedback is not None:
         _validate_step_feedback(step, feedback, prior, creative_input)
         document['feedback'] = deepcopy(feedback)
@@ -421,7 +456,8 @@ def make_creative_step_result(step_input, output):
     document = validate_creative_step_input(step_input)
     source, step = document['creative_input'], document['step']
     prior = {row['step']: row['result'] for row in document['prior']}
-    result = validate_creative_stage(step, output, source['planning_input'], prior, binding=source['binding'])
+    result = validate_creative_stage(step, output, source['planning_input'], prior, binding=source['binding'],
+                                     recording_timeline=source.get('recording_timeline'))
     feedback = document.get('feedback', {})
     if 'previous_narration' in feedback:
         affected = changed_narration_segments(feedback['previous_narration'], prior['narration'])
@@ -539,7 +575,7 @@ def validate_technical_input(document):
         else:
             adapt_production_scenes(script, narration, storyboard, source['shot_selections'],
                 source['scene_groups'], allowed_engines=creative_input['planning_input']['allowed_engines'],
-                read_package_sha256s=cases)
+                read_package_sha256s=cases, recording_timeline=creative_input.get('recording_timeline'))
     _require(len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, 'joint_plan_input_too_large')
     return deepcopy(document)
 
@@ -599,6 +635,7 @@ def _validate_multishot_result(result, document, *, read_package_sha256s=None, t
     planning = document['creative_input']['planning_input']
     scenes, adaptation = adapt_production_scenes(script, narration, storyboard, result['shot_selections'],
         result['scene_groups'], allowed_engines=planning['allowed_engines'],
+        recording_timeline=document['creative_input'].get('recording_timeline'),
         read_package_sha256s=set(read_package_sha256s or ()))
     source = document.get('technical_revision_source', {})
     if 'affected_segment_ids' in source:

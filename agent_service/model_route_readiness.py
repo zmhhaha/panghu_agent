@@ -6,7 +6,7 @@ import time
 import httpx
 
 from agent_service.contracts import ServiceError, digest
-from agent_service.model_route_preflight import validate_model_route
+from agent_service.model_route_preflight import DISCOVER_MODEL, validate_model_route
 
 READINESS_URL = 'http://llm-service.llm.svc.cluster.local/health/ready'
 MAX_READINESS_BYTES = 1024 * 1024
@@ -25,9 +25,9 @@ def candidate_route_contract(config):
     raise ServiceError('candidate_model_route_contract_mismatch', 422)
 
 
-def picture_review_expectation(revision):
-    """The new operator contract fixes alias and target independently."""
-    expected = dict(public_alias='llm-trusted', expected_configured_model='gpt-6.2-sol',
+def picture_review_expectation(revision, *, pinned_model=None):
+    """Discover the current custom target once, then pin it for this candidate."""
+    expected = dict(public_alias='llm-trusted', expected_configured_model=pinned_model,
         expected_route_revision=revision, expected_upstream='custom', expected_tier='trusted',
         expected_wire_api='responses')
     # Validate the pinned expectation without reading a service or making work.
@@ -72,17 +72,21 @@ def check_fresh_model_route(expectation, *, reader=None, clock=time.time):
             or not began - 1 <= observation['started_at'] <= observation['observed_at'] <= ended + 1
             or ended - observation['started_at'] > 30):
         raise ServiceError('model_route_readiness_not_fresh', 503)
+    policy = dict(expectation)
+    if policy['expected_configured_model'] is None:
+        policy['expected_configured_model'] = DISCOVER_MODEL
     evidence = validate_model_route(observation.get('body'),
-        http_status=observation.get('http_status'), **expectation)
+        http_status=observation.get('http_status'), **policy)
+    policy['expected_configured_model'] = evidence['configured_model']
     return dict(evidence, origin=READINESS_URL, started_at=observation['started_at'],
-        observed_at=observation['observed_at'], expectation_sha256=digest(expectation))
+        observed_at=observation['observed_at'], expectation_sha256=digest(policy))
 
 
-def candidate_model_route(config, contract, revision, *, reader=None):
+def candidate_model_route(config, contract, revision, *, reader=None, pinned_model=None):
     """Validate this explicit new contract before UID/job/grant side effects."""
     if contract != candidate_route_contract(config) or config.model.model != 'llm-trusted':
         raise ServiceError('candidate_model_route_contract_mismatch', 422)
-    expectation = picture_review_expectation(revision)
+    expectation = picture_review_expectation(revision, pinned_model=pinned_model)
     evidence = check_fresh_model_route(expectation, reader=reader)
     return dict(evidence, contract=contract,
         host_config_sha256=digest(config.model_dump(mode='json')))

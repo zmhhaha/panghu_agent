@@ -14,6 +14,7 @@ from agent_service import worker_entry
 from agent_service.contracts import (ExecutionEnvelope, InlineFile, ServiceError, WorkerResult,
     JobRequest, canonical_bytes, digest, sign_receipt)
 from agent_service.deploy import animation_method_acceptance as admission
+from agent_service.deploy import animation_creation_acceptance as captures
 from agent_service.deploy.acceptance_probe import candidate_config, harness_sha256, render_probe
 from agent_service.deploy.candidate_scenario import module_sha256
 from agent_service.profiles import video_animation_method as method
@@ -266,6 +267,45 @@ def renderer_capture(root,document,result,*,deadline_at=None,effective_timeout=N
     return root
 
 
+def test_shared_font_capture_requires_exact_marker_and_verified_font(tmp_path, monkeypatch):
+    name = 'NotoSansCJK-Regular.ttc'
+    font = b'ttcf-synthetic-font'
+    checksum = hashlib.sha256(font).hexdigest()
+    marker = f'video.shared-font.v1:sha256:{checksum}\n'.encode('ascii')
+    monkeypatch.setattr(captures, '_SHARED_FONT_ROOT', tmp_path/'fonts')
+    monkeypatch.setattr(captures, '_SHARED_FONT_SHA256', checksum)
+    stored = tmp_path/'input/scene/assets'/name
+    shared = tmp_path/'fonts'/checksum/name
+    save(stored, font)
+    assert captures._renderer_asset_matches(tmp_path, name, checksum)
+    save(stored, marker)
+    with pytest.raises(ServiceError, match='invalid_video_file'):
+        captures._renderer_asset_matches(tmp_path, name, checksum)
+    save(shared, font)
+    assert captures._renderer_asset_matches(tmp_path, name, checksum)
+    assert not captures._renderer_asset_matches(tmp_path, name, hashlib.sha256(marker).hexdigest())
+    save(stored.with_name('gsap.min.js'), marker)
+    assert not captures._renderer_asset_matches(tmp_path, 'gsap.min.js', checksum)
+    for changed in (marker.rstrip(), marker + b'other', b'changed-local-font'):
+        save(stored, changed)
+        assert not captures._renderer_asset_matches(tmp_path, name, checksum)
+    save(stored, marker)
+    save(shared, b'changed-shared-font')
+    assert not captures._renderer_asset_matches(tmp_path, name, checksum)
+
+
+def test_shared_font_capture_never_accepts_linked_font(tmp_path, monkeypatch):
+    name = 'NotoSansCJK-Regular.ttc'
+    checksum = 'b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a'
+    monkeypatch.setattr(captures, '_SHARED_FONT_ROOT', tmp_path/'fonts')
+    save(tmp_path/'input/scene/assets'/name, f'video.shared-font.v1:sha256:{checksum}\n'.encode('ascii'))
+    shared = tmp_path/'fonts'/checksum/name
+    save(shared, b'ttcf-synthetic-font')
+    (tmp_path/'linked.ttc').hardlink_to(shared)
+    with pytest.raises(ServiceError, match='invalid_video_file'):
+        captures._renderer_asset_matches(tmp_path, name, checksum)
+
+
 def test_review_admission_requires_new_protocol_and_only_creates_disabled_host(tmp_path):
     directory,root,_,_=capture(tmp_path)
     before={path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in root.iterdir()}
@@ -308,6 +348,17 @@ def test_admission_preserves_frozen_deadline_timeout_without_recomputing_or_rend
     proof=admission.verify_renderer_capture(root,document_value,result,renderer_image=RENDER_IMAGE)
     assert proof['container_absent_verified'] is True
     assert not (root/'method-render-ledger.sqlite3').exists()
+
+
+def test_admission_rejects_timeout_above_900_seconds(tmp_path):
+    value = document(False)
+    result = output(value)
+    root = renderer_capture(tmp_path/'render', value, result)
+    binding = read(root/'binding.json')
+    binding.update(configured_timeout_seconds=901, timeout_seconds=901)
+    save(root/'binding.json', binding)
+    with pytest.raises(ServiceError, match='renderer_timeout_invalid'):
+        admission.verify_renderer_capture(root, value, result, renderer_image=RENDER_IMAGE)
 
 
 def test_native_admission_reconstructs_exact_v2_request_and_keeps_runtime_bytes_bound(tmp_path):

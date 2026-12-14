@@ -62,7 +62,9 @@ class ProductionWorkspace:
                 PRIMARY KEY(project_id, kind, version_id))''')
             db.execute('''CREATE INDEX IF NOT EXISTS production_workspace_ready
                 ON production_workspace_publications(commit_sha,retry_at)''')
-            db.execute('''INSERT OR IGNORE INTO metadata VALUES('production_workspace_source_cursor', ?)''',
+            db.execute('''CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL)''')
+            db.execute('''INSERT OR IGNORE INTO metadata(key, value) VALUES('production_workspace_source_cursor', ?)''',
                        (str(sequences.workspace_source_position()),))
         from .production_git_previews import ProductionGitPreviews
         self.git_previews = ProductionGitPreviews(self)
@@ -168,6 +170,8 @@ class ProductionWorkspace:
                 SET commit_sha=?, error=?, attempts=attempts+1, retry_at=?
                 WHERE project_id=? AND kind=? AND version_id=? AND commit_sha IS NULL''',
                 (commit, error, time.time() + delay, row['project_id'], row['kind'], row['version_id']))
+            if commit and self.store.catalog:
+                self.store.catalog.published(db, row)
 
     def status(self, owner, project_id):
         with self.store.transaction() as db:

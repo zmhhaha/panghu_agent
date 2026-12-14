@@ -102,4 +102,6 @@ class ProjectLifecycleMixin:
                 'ON CONFLICT(project_id) DO UPDATE SET deleted_at=excluded.deleted_at,'
                 'last_action=excluded.last_action,from_revision=excluded.from_revision',
                 (project_id, time.time() if deleted else None, action, expected_revision))
+            if self.catalog:
+                self.catalog.change(db, owner, project_id, visibility='hidden' if deleted else 'active')
             return self._project_summary(db, project)

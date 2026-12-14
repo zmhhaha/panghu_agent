@@ -2,7 +2,8 @@
 
 The shared graph owns scheduling and attempt custody. Existing audio work keeps
 its original service; measured recordings are adopted as finished resources.
-Only the private Manim adapter can request a source recipe or Cairo execution.
+Only the private Manim adapter can request Cairo execution. Python 2D plans
+require an explicitly injected producer and a matching frame consumer.
 """
 from copy import deepcopy
 import hashlib
@@ -65,7 +66,15 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
                 'production_resource_silent_recording_conflict')
         elif dependency not in node['dependencies']:
             node['dependencies'].append(dependency)
-        if node.get('producer') == 'manim':
+        if node.get('producer') == 'python2d':
+            from .python2d_resource import validate_inputs
+            require(node.get('kind') == 'animation' and type(node.get('inputs')) is dict,
+                    'python2d_recipe_required')
+            node['inputs'].pop('library_binding', None)
+            if library_binding is not None:
+                node['inputs']['library_binding'] = deepcopy(library_binding)
+            validate_inputs(node['inputs'], node.get('local_timing'))
+        elif node.get('producer') == 'manim':
             require(node.get('kind') == 'animation' and type(node.get('inputs')) is dict,
                 'production_resource_manim_options_invalid')
             options = authoring_request(node['inputs'].get('resource_authoring'), 60)
@@ -216,15 +225,24 @@ class ProductionResourceStage:
 
     def preflight(self, owner, request):
         producers = self._producers(owner)
-        manim = []
+        manim, python2d = [], []
         for node in request['nodes']:
             if node['producer'] == 'verified-recording':
                 continue
             require(node['producer'] in producers, 'resource_plan_producer_unavailable', 503)
-            require(node['producer'] == 'manim', 'production_resource_consumer_unavailable', 503)
+            require(node['producer'] == 'manim' or (node['producer'] == 'python2d'
+                    and callable(getattr(self.film_creation, 'register_python2d_resource', None))),
+                    'production_resource_consumer_unavailable', 503)
             verify_producer(producers[node['producer']].capabilities(), node)
             if node['producer'] == 'manim':
                 manim.append(node['inputs']['resource_authoring'])
+            else:
+                from .python2d_resource import validate_inputs
+                python2d.append(validate_inputs(node['inputs'], node['local_timing']))
+        if python2d:
+            from .python2d_resource import MAX_PIXELS
+            require(sum(r['width'] * r['height'] * r['frame_count'] for r in python2d) <= MAX_PIXELS,
+                    'production_run_resource_budget_exceeded', 413)
         caps = self.film_creation.configuration['runtime_capabilities']
         for scene_id in {node['placement']['scene_id'] for node in request['nodes']}:
             selected = [node['inputs']['resource_authoring'] for node in request['nodes']
@@ -316,6 +334,27 @@ class ProductionResourceStage:
         for node in view['nodes'].values():
             definition, output = node['definition'], node['output']
             if definition['producer'] == 'verified-recording':
+                continue
+            if definition['producer'] == 'python2d':
+                from .python2d_resource import placement_for
+                source = self._producers(run['owner']).get('python2d')
+                require(source is not None and callable(getattr(self.film_creation, 'register_python2d_resource', None)),
+                        'production_resource_consumer_unavailable', 503)
+                placement = definition['placement']
+                row = rows[placement['scene_id']]
+                request = node['task']
+                require(request['project_id'] == run['project_id'] and request['owner'] == run['owner']
+                        and request['operation_id'] == run['id'] and request['node_id'] == definition['id']
+                        and request['task_id'] == output['source_task_id'],
+                        'production_resource_producer_binding_mismatch', 409)
+                verified = {key: output[key] for key in ('content', 'local_timing', 'capabilities', 'key_effects')}
+                require(source.validate_output(request, verified) is True, 'resource_plan_output_unverified', 502)
+                frozen = placement_for(verified['content']['descriptor'], placement.get('start_frame', 0),
+                                       row, run['film']['total_seconds'])
+                self.film_creation.register_python2d_resource(source, request, verified, frozen,
+                                                              output['resource_version_id'])
+                result[placement['scene_id']].append(dict(resource_version_id=output['resource_version_id'],
+                                                          placement=frozen))
                 continue
             require(definition['producer'] == 'manim', 'production_resource_consumer_unavailable', 503)
             content = output['content']

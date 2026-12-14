@@ -722,14 +722,17 @@ class ProductionRunStore:
         for shot_id in mapping['shot_ids']:
             shot = shots[shot_id]
             cue = dict(shot['cue'], segment_id=shot['segment_id'], shot_id=shot_id)
-            if shot['technique_priority'] == 'key':
+            if shot['technique_priority'] == 'key' or 'timeline_sha256' in run['staged_narration']:
                 cue['recording_window_seconds'] = [float(Decimal(str(shot[key])) - scene_start)
                     for key in ('start_seconds', 'end_seconds')]
             cues.append(cue)
         result = resolve_recording_cues(cues, audio_input=frozen['audio_input'], recording=recording,
             word_alignment=word_alignment, scene_start_seconds=clock['start_seconds'],
             leading_seconds=clock['leading_silence_seconds'], source_start=mapping['narration_start'])
-        duration = compare_recording_duration(frozen['duration_seconds'], recording['duration_seconds'],
+        estimate = frozen['duration_seconds']
+        if 'timeline_sha256' in run['staged_narration']:
+            estimate = run['frozen']['joint_plan']['recording_adoption']['recordings'][mapping['order']]['estimated_seconds']
+        duration = compare_recording_duration(estimate, recording['duration_seconds'],
             run['staged_narration']['policy'])
         document = packed(dict(resolution=result, duration=duration, narration_sha256=mapping['narration_sha256']))
         require(len(document.encode()) <= 512 * 1024, 'production_run_narration_evidence_too_large', 413)
@@ -752,7 +755,7 @@ class ProductionRunStore:
         reason = None
         if run['film']['total_seconds'] > limit:
             reason = 'production_run_film_too_long'
-        elif any(row['duration']['status'] == 'out_of_tolerance' for row in rows):
+        elif 'timeline_sha256' not in evidence and any(row['duration']['status'] == 'out_of_tolerance' for row in rows):
             reason = 'production_run_narration_out_of_tolerance'
         elif any(cue['status'] == 'out_of_range' for row in rows for cue in row['cues']):
             reason = 'production_run_narration_cue_out_of_range'
@@ -940,6 +943,8 @@ class ProductionRunStore:
             'production_run_audio_reuse_source_not_completed', 409)
         frozen, items = source.get('frozen'), source.get('items')
         scenes = frozen.get('scenes') if type(frozen) is dict else None
+        if scenes and 'recording_adoption' in (frozen.get('joint_plan') or {}):
+            raise ServiceError('production_run_recording_adoption_conflict', 409)
         require(type(scenes) is list and type(items) is list
             and len(scenes) == len(items) == len(run['items'])
             and digest(frozen) == source.get('binding_sha256'),
@@ -1088,7 +1093,11 @@ class ProductionRunStore:
                 current=not(lifecycle and lifecycle['deleted_at'] is not None)
                 return self.public(run,current=current and self._matches(run,project,db))
             project = self.store._project(db, owner, project_id)
-            silent_handoff = (project.get('joint_plan') or {}).get('silent_handoff')
+            adopted = project.get('joint_plan') or {}
+            silent_handoff = adopted.get('silent_handoff')
+            if self.joint.recording_first_enabled and project.get('production_mode') == 'motion':
+                require(silent_handoff is not None or 'recording_adoption' in adopted,
+                        'candidate_recording_required', 409)
         if silent_handoff is not None:
             require(request.get('audio_mode', 'silent') == 'silent'
                 and not {'resource_plan', 'resource_authoring', 'reuse_audio_from_run_id',
@@ -1269,6 +1278,10 @@ class ProductionRunStore:
                     .fetchone()[0] < 64 and db.execute('SELECT count(*) FROM production_runs').fetchone()[0] < 1024,
                     'production_run_storage_limit', 409)
             frozen = self._freeze(project, film_aware=True)
+            recording_first = 'recording_adoption' in (frozen.get('joint_plan') or {})
+            if recording_first:
+                require(audio_mode == 'narration' and not any(key.startswith('reuse_') for key in request),
+                        'production_run_recording_adoption_conflict', 409)
             for scene in frozen['scenes']:
                 require(all(type(scene[key]) in (int, float) and math.isfinite(scene[key])
                     and 0 <= scene[key] <= 60 for key in ('leading_seconds', 'trailing_seconds')),
@@ -1285,7 +1298,7 @@ class ProductionRunStore:
                         for scene in frozen['scenes']), 'invalid_production_run_timing')
                     planned_seconds = (silent_handoff['frame_count'] / 24 if silent_handoff is not None else
                         sum(math.ceil(scene['duration_seconds'] * 24) for scene in frozen['scenes']) / 24)
-                require(max(planned_seconds, pause_seconds) <= configuration['max_seconds'],
+                require(recording_first or max(planned_seconds, pause_seconds) <= configuration['max_seconds'],
                     'production_run_film_plan_too_long', 422)
             run = dict(id=str(uuid4()), owner=owner, project_id=project_id, request_key=idem,
                 joint_plan_version_id=head['version_id'], voice=frozen['provider']['voice'],
@@ -1332,6 +1345,15 @@ class ProductionRunStore:
                 if resource_authoring is not None:
                     run.update(resource_authoring=deepcopy(resource_authoring), resource_work_budget=dict(
                         recipe_jobs=len(resource_authoring), resource_executions=len(resource_authoring)))
+            if recording_first:
+                from .recording_adoption import attach_adopted_recordings
+                require('staged_narration' in run, 'joint_plan_recording_handoff_invalid', 409)
+                attach_adopted_recordings(db, project, run)
+                self._freeze_film(run)
+                self._refresh_staged_narration(db, run, project)
+                evidence = run['staged_narration']
+                require(evidence['status'] == 'ready', evidence['reason'], 409)
+                evidence['approved_sha256'] = evidence['review_sha256']
             if 'reuse_audio_from_run_id' in request:
                 original = self._read(db, request['reuse_audio_from_run_id'], owner)
                 if 'sequence_registration' in original:
@@ -1388,12 +1410,14 @@ class ProductionRunStore:
                            workflow_approved=[])
             elif 'staged_narration' in run:
                 run.update(workflow_mode='automatic', workflow_stages=self._workflow_stages(run), workflow_approved=[])
+            if recording_first:
+                run['workflow_approved'].append('audio')
             raw = packed(run)
             require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
             # Reserve the full-film copy before paying for recordings. Child
             # intents retain only exact references/hashes, never nested sources.
             probe = deepcopy(run)
-            if audio_mode != 'silent':
+            if audio_mode != 'silent' and not recording_first:
                 for item in probe['items']:
                     item.update(audio_version_id='x' * 100, audio_sha256='a' * 64, audio_seconds=.1)
             self._freeze_film(probe)
@@ -2480,6 +2504,9 @@ class ProductionRunStore:
             return
         self._require_module_reuse(run)
         self._require_audio_reuse(run)
+        if 'recording_adoption' in (run['frozen'].get('joint_plan') or {}):
+            from .recording_adoption import verify_adopted_items
+            verify_adopted_items(run)
         if 'staged_recording_reuse' in run:
             from .staged_production_reuse import verify_receipt
             verify_receipt(run)

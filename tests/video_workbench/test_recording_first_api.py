@@ -1,0 +1,189 @@
+"""Run a manual recording-first candidate through adoption via the local HTTP API."""
+from contextlib import contextmanager
+from hashlib import sha256
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from agent_service.contracts import digest
+from agent_service.profiles.video_joint_plan_staged import creative_step_task, technical_task
+from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
+from test_joint_plan_api import Gateway, adopt, start
+from test_production_runs import wav
+from test_staged_joint_plan_api import StagedGateway, creative_result
+from test_staged_joint_plan_independent_api import IndependentGateway
+from video_workbench.app import create_app
+from video_workbench.staged_narration_cues import staged_recording_alignment_beats
+from video_workbench.word_alignment import build_word_alignment
+
+
+class RecordingSpeech:
+    settings = SimpleNamespace(model='kokoro-rk3588', voice='zm_yunjian', voice_discovery=False)
+    voice_catalog = [dict(id='zm_yunjian', name='First'), dict(id='zf_xiaobei', name='Second')]
+
+    def __init__(self):
+        self.calls = []
+        self.data = wav(13)
+
+    def synthesize(self, text, *, voice, speed):
+        self.calls.append((text, voice, speed))
+        return SimpleNamespace(data=self.data)
+
+
+def align(wav_bytes, audio_input):
+    words = audio_input['spoken_text'].split()
+    items = [dict(text=word, start_time=index + 0.25, end_time=index + 1)
+             for index, word in enumerate(words)]
+    return build_word_alignment(staged_recording_alignment_beats(audio_input), sha256(wav_bytes).hexdigest(),
+        13, items, dict(kind='forced_alignment', provider='fixture', model='fixture', version='1'))
+
+
+class RecordingGateway(IndependentGateway):
+    def collect(self, job_id, input_sha256, request):
+        task = creative_step_task(request, input_sha256)
+        assert task['timing_source'] == 'confirmed_recording_v1'
+        source = request['creative_input']
+        step = request['step']
+        # Use the shared queue fixture for the model's prose, not its estimated clock.
+        fixture = dict(schema_version=source['schema_version'], planning_input=source['planning_input'],
+                       binding=dict(instruction_revision=task['instruction_revision']))
+        output = next(row['result'] for row in creative_result(fixture)['stages'] if row['step'] == step)
+        if step == 'narration':
+            output['segments'][0]['recording_hint'] = dict(multi_shot_expected=False, unit_plan='single',
+                                                            reason='', break_offsets=[])
+        if step == 'storyboard':
+            clock, = source['recording_timeline']['segments']
+            shot, = output['shots']
+            shot['end_seconds'] = clock['duration_seconds']
+            word = clock['anchors'][1]
+            text = request['prior'][1]['result']['segments'][0]['narration']
+            shot['cue'].update(start=word['start'], end=word['end'], excerpt=text[word['start']:word['end']],
+                               at_seconds=word['start_seconds'])
+        else:
+            assert 'recording_timeline' not in source
+        return make_creative_step_result(request, output)
+
+
+class RecordingRun(SimpleNamespace):
+    def staged(self):
+        return self.store.public_operation('local-developer', self.operation_id)['staged']
+
+    def recording(self):
+        return self.staged()['recording_first']
+
+    def action(self, action, **fields):
+        fields.setdefault('expected_sha256', self.recording()['sha256'])
+        return self.client.post(self.path + '/recording-first', json=dict(action=action, **fields))
+
+    def confirm(self, step):
+        state = self.staged()
+        assert state.get('awaiting_step') == step, self.store.operation(self.operation_id)['error']
+        checksum = state['creative_steps'][-1]['output_sha256']
+        response = self.client.post(f'{self.path}/creative-step/{step}',
+            json=dict(action='confirm', expected_output_sha256=checksum))
+        assert response.status_code == 200, response.text
+
+
+@contextmanager
+def recording_run(tmp_path, speech=None, aligner=None, **start_fields):
+    independent = RecordingGateway('creative')
+    technical = StagedGateway('technical')
+    speech = speech or RecordingSpeech()
+    app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
+        motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
+        staged_creative_gateway=StagedGateway('creative'), staged_technical_gateway=technical,
+        staged_independent_enabled=True, staged_independent_gateway=independent, trusted_hosts={'testserver'},
+        recording_first_enabled=True, recording_aligner=aligner or align, speech_client=speech)
+    workflow = app.state.joint_plan_workflow
+    with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        draft = client.post('/api/projects', json=dict(title='Task queue', workflow_mode='manual',
+            production_mode='motion', script='A task enters the queue. A worker accepts it.')).json()
+        confirmation = client.post(f'/api/projects/{draft["id"]}/workflow/confirm-brief',
+            json=dict(expected_revision=draft['revision']))
+        assert confirmation.status_code == 200, confirmation.text
+        project = confirmation.json()['project']
+        started = start(client, project, **start_fields)
+        assert started.status_code == 202, started.text
+        operation_id = started.json()['id']
+        run = RecordingRun(client=client, app=app, workflow=workflow, store=workflow.store, project=project,
+            independent=independent, technical=technical, speech=speech, operation_id=operation_id,
+            path=f'/api/v1/joint-plan-operations/{operation_id}')
+        for step in ('script', 'narration'):
+            workflow.tick()
+            run.confirm(step)
+        yield run
+
+
+def test_enabled_recording_first_is_mandatory_and_cannot_bypass_confirmation(tmp_path):
+    with recording_run(tmp_path) as run:
+        assert run.client.get('/api/session').json()['recording_first_enabled']
+        assert run.recording()['status'] == 'ready'
+        fields = dict(title='Another queue', production_mode='motion', script='Jobs arrive.')
+        automatic = run.client.post('/api/projects', json=dict(fields, workflow_mode='automatic'))
+        assert automatic.status_code == 409 and 'production_workflow_manual_required' in automatic.text
+        draft = run.client.post('/api/projects', json=fields).json()
+        assert draft['workflow_mode'] == 'manual'
+        assert start(run.client, draft, key='before-brief').status_code == 409
+        confirmed = run.client.post('/api/projects/' + draft['id'] + '/workflow/confirm-brief',
+            json=dict(expected_revision=draft['revision'])).json()['project']
+        old = start(run.client, confirmed, key='old-mode-disabled', recording_first=False)
+        assert old.status_code == 409 and 'candidate_recording_required' in old.text
+        assert run.independent.submits == 2 and not run.speech.calls
+
+
+def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path):
+    with recording_run(tmp_path, recording_first=True) as run:
+        assert run.recording()['status'] == 'ready'
+        assert run.independent.submits == 2 and run.technical.submits == 0
+        assert not run.speech.calls
+        response = run.action('start')
+        assert response.status_code == 200, response.text
+        run.workflow.tick()
+        assert run.recording()['units'][0]['status'] == 'waiting_alignment'
+        run.workflow.tick()
+        state = run.recording()
+        assert state['status'] == 'awaiting_confirmation', state
+        unit, = state['units']
+        assert unit['estimated_seconds'] == 9 and unit['duration_seconds'] == 13 and unit['warning']
+        assert unit['audio_sha256'] == sha256(run.speech.data).hexdigest()
+        preview = run.client.get(unit['audio_url'])
+        assert preview.status_code == 200 and preview.content == run.speech.data
+        run.workflow.tick()
+        assert run.independent.submits == 2 and run.technical.submits == 0
+        confirmed = run.action('confirm_timeline')
+        assert confirmed.status_code == 200, confirmed.text
+        run.workflow.tick()
+        run.confirm('storyboard')
+        run.workflow.tick()
+        op = run.store.operation(run.operation_id)
+        assert op['status'] == 'completed', op['error']
+        script, narration, board = run.independent.inputs.values()
+        assert board['prior'][0] == narration['prior'][0]
+        assert script['creative_input'] == narration['creative_input']
+        timeline = board['creative_input']['recording_timeline']
+        assert timeline['segments'][0]['recording_sha256'] == unit['audio_sha256']
+        technical, = run.technical.inputs.values()
+        assert technical_task(technical, digest(technical))['timing_source'] == 'confirmed_recording_v1'
+        assert technical['creative_input']['recording_timeline'] == timeline
+        shot, = technical['creative_result']['stages'][-1]['result']['shots']
+        assert shot['end_seconds'] == 13 and shot['cue']['at_seconds'] == 1.25
+        path = f'/api/v1/projects/{run.project["id"]}/joint-plan'
+        candidate, = run.client.get(path).json()['versions']
+        assert candidate['result']['scenes'][0]['duration_seconds'] == 13
+        current = run.client.get(f'/api/projects/{run.project["id"]}').json()
+        assert not current['scenes']
+        facts = candidate['fact_review']
+        checked = run.client.post(f'{path}/{candidate["id"]}/confirm-facts', json=dict(
+            expected_revision=current['revision'], review_sha256=facts['review_sha256'],
+            fact_ids=[row['id'] for row in facts['facts']]))
+        assert checked.status_code == 200, checked.text
+        adopted = adopt(run.client, run.app, run.project, candidate)
+        assert adopted.status_code == 200, adopted.text
+        project = adopted.json()
+        assert project['joint_plan']['recording_first']
+        scene, = project['scenes']
+        assert scene['head_audio_version_id']
+        audio = run.client.get(f'/api/audio-versions/{scene["head_audio_version_id"]}/audio')
+        assert audio.status_code == 200 and audio.content == preview.content
+        assert len(run.speech.calls) == 1

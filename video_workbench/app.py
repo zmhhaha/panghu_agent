@@ -416,7 +416,29 @@ class JointPlanStagedRevision(Fields):
     shot_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
 
 
+class RecordingDurationPolicy(Fields):
+    mode: Literal['maximum', 'target']
+    seconds: float = Field(strict=True, gt=0, le=3600)
+
+
+class RecordingAction(Fields):
+    action: Literal['start', 'sample', 'retry_alignment', 'import_alignment', 'rerecord',
+                    'revise_script', 'revise_narration', 'confirm_timeline', 'reuse', 'revoke']
+    expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    recording_unit_id: str | None = Field(default=None, max_length=36)
+    source_unit_id: str | None = Field(default=None, max_length=36)
+    voices: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        default=None, min_length=2, max_length=3)
+    voice: str | None = Field(default=None, min_length=1, max_length=200)
+    speed: float | None = Field(default=None, strict=True, ge=0.5, le=2)
+    alignment: dict | None = None
+    notes: list[Annotated[str, Field(min_length=1, max_length=REFINEMENT_MAX_NOTE_LENGTH)]] | None = Field(
+        default=None, min_length=1, max_length=REFINEMENT_MAX_NOTES)
+
+
 class JointPlanRequest(ExplanationRequest):
+    recording_first: bool | None = Field(default=None, strict=True)
+    duration_policy: RecordingDurationPolicy | None = None
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
@@ -775,7 +797,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                refinement_timeline_review=None, staged_joint_plan_enabled=None,
                staged_creative_gateway=None, staged_technical_gateway=None,
                staged_independent_enabled=None, staged_independent_gateway=None,
-               staged_silent_enabled=None):
+               staged_silent_enabled=None, recording_first_enabled=None, recording_aligner=None):
     if type(skill_production) is not bool:
         raise ValueError('An explicit boolean Skill production mode is required')
     explanation_settings = ExplanationSettings.from_env()
@@ -807,6 +829,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     if type(silent_gate) is not bool or silent_gate and not independent_gate:
         raise ValueError('Silent joint planning requires independent joint planning')
     editorial_setting = os.environ.get('VIDEO_JOINT_PLAN_EDITORIAL_REVIEW_ENABLED', '0')
+    recording_setting = os.environ.get('VIDEO_RECORDING_FIRST_ENABLED', '0')
+    if recording_first_enabled is None and recording_setting not in {'0', '1'}:
+        raise ValueError('Invalid recording-first feature settings')
+    recording_gate = recording_setting == '1' if recording_first_enabled is None else recording_first_enabled
+    if type(recording_gate) is not bool or recording_gate and not independent_gate:
+        raise ValueError('Recording first requires independent joint planning')
     if joint_plan_editorial_enabled is None and editorial_setting not in {'0', '1'}:
         raise ValueError('Invalid joint plan editorial review feature settings')
     editorial_gate = editorial_setting == '1' if joint_plan_editorial_enabled is None else joint_plan_editorial_enabled
@@ -970,7 +998,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def staged_sound_references(owner, planning_input):
         return freeze_staged_sound_references(owner, sound_learning, pause_studies, planning_input)
 
+    if recording_aligner is None and os.environ.get('VIDEO_RECORDING_WENET_DIR'):
+        from .candidate_recording import local_aligner
+        recording_aligner = local_aligner(os.environ['VIDEO_RECORDING_WENET_DIR'],
+                                          os.environ.get('VIDEO_RECORDING_SENSEVOICE_DIR'))
+    if recording_gate and (speech_client is None or recording_aligner is None):
+        raise ValueError('Recording first requires speech and alignment providers')
     joint_plan_store = JointPlanStore(store, runtime_capabilities=creative_capabilities, skill_adapter=skill_adapter,
+        recording_first_enabled=recording_gate, recording_speech=speech_client, recording_aligner=recording_aligner,
         rendering_foundation=rendering_foundation_enabled,
         narrative_attribution=os.environ.get('VIDEO_JOINT_PLAN_NARRATIVE_ATTRIBUTION_ENABLED', '0') == '1',
         staged_enabled=staged_gate, staged_sound_references=staged_sound_references,
@@ -1092,6 +1127,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     from .production_workspace import ProductionWorkspace
     production_workspace = ProductionWorkspace.configured(store, production_sequence_store,
                                                           film_creation, scene_space_adapter)
+    catalog_owner = os.environ.get('VIDEO_PROJECT_CATALOG_OWNER', '').strip()
+    catalog = None
+    if production_workspace and catalog_owner:
+        from .project_catalog import ProjectCatalog
+        catalog = ProjectCatalog(store, production_workspace.git, catalog_owner)
+        if os.environ.get('VIDEO_PROJECT_HISTORY_DB'):
+            from .catalog_history import CatalogHistory
+            catalog.history = CatalogHistory.configured(os.environ['VIDEO_PROJECT_HISTORY_DB'], catalog_owner,
+                                                       os.environ.get('VIDEO_PROJECT_HISTORY_SCOPE'))
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace)
@@ -1184,6 +1228,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             production_run_workflow.start()
             if production_workspace is not None:
                 production_workspace.start()
+                if catalog:
+                    catalog.start()
             refinement_workflow.start()
             formal_workflow.start()
         yield
@@ -1197,6 +1243,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         refinement_workflow.stop()
         if production_workspace is not None:
             production_workspace.stop()
+            if catalog:
+                catalog.stop()
         production_run_workflow.stop()
         if film_creation is not None:
             film_creation.stop()
@@ -1431,6 +1479,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     explanation_configured=enabled and explanation_gateway is not None,
                     joint_plan_configured=joint_gate and joint_plan_workflow.configured,
                     staged_joint_plan_enabled=joint_gate and staged_gate,
+                    recording_first_enabled=joint_gate and recording_gate,
                     staged_silent_joint_plan_enabled=silent_planning_available(),
                     production_runs_enabled=production_run_workflow.enabled,
                     production_refinement_enabled=refinement_workflow.enabled,
@@ -1444,8 +1493,39 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     motion_render_configured=motion_gate and motion_renderer is not None and runtime is not None)
 
     @app.get('/api/projects')
-    def projects(deleted: bool = False, owner=Depends(identity)):
+    def projects(deleted: bool = False, archived: bool = False, owner=Depends(identity)):
+        if archived and deleted:
+            raise ServiceError('invalid_request', 422)
+        if catalog and owner == catalog_owner:
+            return catalog.listing(owner, deleted=deleted, archived=archived)
+        if archived:
+            return dict(projects=[])
         return dict(projects=store.list_projects(owner, deleted=deleted))
+
+    @app.get('/api/projects/{project_id}/catalog-history')
+    def catalog_history(project_id: str, owner=Depends(identity)):
+        if not catalog:
+            raise ServiceError('not_found', 404)
+        return catalog.history_entry(owner, project_id)
+
+    @app.get('/api/projects/{project_id}/catalog-history/media/{token}')
+    def catalog_media(project_id: str, token: str, request: Request, owner=Depends(identity)):
+        if not catalog or not catalog.history:
+            raise ServiceError('not_found', 404)
+        catalog.history_entry(owner, project_id)
+        return catalog.history.media(project_id, token, request)
+
+    @app.post('/api/projects/{project_id}/archive')
+    def archive_project(project_id: str, body: Revision, owner=Depends(human_mutation)):
+        if not catalog:
+            raise ServiceError('not_found', 404)
+        return dict(project=catalog.archive(owner, project_id, body.expected_revision, True))
+
+    @app.post('/api/projects/{project_id}/unarchive')
+    def unarchive_project(project_id: str, body: Revision, owner=Depends(human_mutation)):
+        if not catalog:
+            raise ServiceError('not_found', 404)
+        return dict(project=catalog.archive(owner, project_id, body.expected_revision, False))
 
     @app.post('/api/projects/{project_id}/trash')
     def trash_project(project_id: str, body: Revision, owner=Depends(mutation)):
@@ -1473,6 +1553,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         if fields['production_mode'] == 'motion':
             mode = body.workflow_mode or 'manual'
             if mode == 'automatic':
+                if recording_gate and body.audio_mode != 'silent':
+                    raise ServiceError('production_workflow_manual_required', 409)
                 joint_plan_workflow.require_gateway()
                 production_run_workflow.require_enabled()
                 fields['workflow_automation'] = dict(state='running', phase='plan')
@@ -1920,6 +2002,17 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def review_joint_plan_step(operation_id: str, step: Literal['script', 'narration', 'storyboard'],
                                body: JointPlanStepReview, owner=Depends(human_mutation)):
         return joint_plan_store.review_creative_step(owner, operation_id, step, body.model_dump(exclude_none=True))
+
+    @app.post('/api/joint-plan-operations/{operation_id}/recording-first')
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')
+    def recording_action(operation_id: str, body: RecordingAction, owner=Depends(human_mutation)):
+        return joint_plan_store.recording_action(owner, operation_id, body.model_dump(exclude_none=True))
+
+    @app.get('/api/joint-plan-operations/{operation_id}/recordings/{unit_id}')
+    @app.get('/api/v1/joint-plan-operations/{operation_id}/recordings/{unit_id}')
+    def candidate_audio(operation_id: str, unit_id: str, owner=Depends(identity)):
+        return Response(content=joint_plan_store.candidate_audio(owner, operation_id, unit_id),
+                        media_type='audio/wav', headers={'Cache-Control': 'private, no-store'})
 
     @app.post('/api/joint-plan-operations/{operation_id}/cancel')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/cancel')
