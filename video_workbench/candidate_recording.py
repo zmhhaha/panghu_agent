@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from .audio_store import MAX_PROJECT_AUDIO_BYTES, narration_document, _wav
+from . import candidate_recording_review as narration_review
 from .hyperframes_film_limits import FPS, MAX_SECONDS
 from .staged_narration_cues import (build_narration_text_map, compare_recording_duration,
                                     staged_recording_alignment_beats)
@@ -77,13 +78,21 @@ def local_aligner(directory, bilingual=None):
 def initial(speech, policy):
     voices = [v['id'] for v in speech.voice_catalog]
     require(speech.settings.voice in voices, 'candidate_voice_unavailable')
-    return dict(status='writing', units=[], samples=[], voices=voices, voice=speech.settings.voice,
+    state = dict(status='writing', units=[], samples=[], voices=voices, voice=speech.settings.voice,
                 model=speech.settings.model, speed=1.0, duration_policy=policy, calls=0, sample_calls=0,
                 alignment_calls=0, alignment_seconds=0, revision=1)
+    narration_review.freeze(state)
+    return state
 
 
 def public(state):
-    return dict(deepcopy(state), sha256=digest(state))
+    result = dict(deepcopy(state), sha256=digest(state))
+    result.pop('narration_skill_binding', None)
+    for unit in result['units']:
+        unit.pop('prior_measurement', None)
+        for option in unit.get('reuse_options', []):
+            option.pop('prior_measurement', None)
+    return result
 
 
 def _input(state, unit):
@@ -93,9 +102,13 @@ def _input(state, unit):
 
 
 def _fresh(unit):
-    return dict({key:unit[key] for key in ('segment_id','narration','pronunciation','estimated_seconds',
+    result = dict({key:unit[key] for key in ('segment_id','narration','pronunciation','estimated_seconds',
                                            'recording_hint') if key in unit},
                 recording_unit_id=str(uuid4()), status='pending', attempts=0)
+    prior = narration_review.previous_take(unit)
+    if prior:
+        result['prior_measurement'] = prior
+    return result
 
 
 def offer_reuse(db, op):
@@ -122,6 +135,8 @@ def offer_reuse(db, op):
                     recording_version=old['recording_version'], duration_seconds=old['duration_seconds'],
                     audio_url=old['audio_url'], audio_sha256=old['audio_sha256'],
                     alignment_sha256=old['alignment_sha256'])]
+                if 'narration_skill' in state and 'narration_review' in old:
+                    target['reuse_options'][0]['prior_measurement'] = narration_review.previous_take(old)
                 del pending[old['segment_id']]
 
 
@@ -151,6 +166,9 @@ def grant_reuse(db, op, unit, source_id):
     inp = json.loads(row['input'])
     doc = _evidence(row['wav'], inp, json.loads(row['alignment']))
     require(digest(doc) == unit['alignment_sha256'], 'candidate_recording_changed')
+    if 'narration_skill' in state:
+        unit['narration_review'] = narration_review.screen(state, unit, inp, row['wav'], _wav(row['wav']),
+            reuse=unit.pop('prior_measurement', None))
     unit.update(anchors=_anchors(inp,doc), status='aligned', warning=_warning(unit))
     if all(u['status']=='aligned' for u in state['units']):
         _settle(op['staged'])
@@ -219,10 +237,10 @@ def _settle(staged):
         state['status']='awaiting_confirmation' if low <= frames/FPS <= min(high, MAX_SECONDS) else 'duration_exceeded'
 
 
-def _evidence(wav, inp, alignment):
+def _evidence(wav, inp, alignment, *, info=None):
     beats = staged_recording_alignment_beats(inp)
     doc = validate_word_alignment(alignment, beats)
-    require(doc['audio_sha256']==sha256(wav).hexdigest() and doc['audio_seconds']==_wav(wav).duration_seconds,
+    require(doc['audio_sha256']==sha256(wav).hexdigest() and doc['audio_seconds']==(info or _wav(wav)).duration_seconds,
             'word_alignment_audio_mismatch')
     return doc
 
@@ -269,8 +287,10 @@ def _timeline(db, op):
     for u in state['units']:
         row=_row(db,op,u)
         inp=json.loads(row['input'])
-        doc=_evidence(row['wav'],inp,json.loads(row['alignment']))
+        info = _wav(row['wav'])
+        doc=_evidence(row['wav'],inp,json.loads(row['alignment']), info=info)
         require(digest(doc)==u['alignment_sha256'] and u['duration_seconds']==doc['audio_seconds'])
+        narration_review.verify(state, u, inp, row['wav'], info)
         segments.append(dict(segment_id=u['segment_id'], recording_sha256=u['audio_sha256'],
                         duration_seconds=u['duration_seconds'],anchors=_anchors(inp,doc)))
         recordings.append(dict(segment_id=u['segment_id'],unit_id=u['recording_unit_id'],audio_input=inp,
@@ -447,6 +467,11 @@ def advance(plans, operation_id):
             wav=result.data
             info=_wav(wav)
             require(sample or 1 <= info.duration_seconds <= 60,'candidate_duration_unsupported')
+            version = str(uuid4())
+            review = None
+            if not sample and 'narration_skill' in state:
+                review = narration_review.screen(state, dict(unit, recording_version=version),
+                    inp, wav, info, timeout=op['deadline_at'] - time.time() - 1)
     except ServiceError as exc:
         error=exc.code
     except Exception:
@@ -480,9 +505,12 @@ def advance(plans, operation_id):
                 (uid,op['owner'],op['project_id'],op['id'],'sample' if sample else 'official',
                  json.dumps(inp),wav,None,time.time()))
             unit.update(status='sampled' if sample else 'waiting_alignment',duration_seconds=info.duration_seconds,
-                        audio_sha256=sha256(wav).hexdigest(),recording_version=str(uuid4()),
+                        audio_sha256=sha256(wav).hexdigest(),recording_version=version,
                         audio_url=f'/api/v1/joint-plan-operations/{operation_id}/recordings/{uid}')
             if not sample:
+                if review:
+                    unit['narration_review'] = review
+                    unit.pop('prior_measurement', None)
                 unit['warning']=_warning(unit)
         if sample:
             if all(u['status'] in ('sampled','failed') for u in batch):

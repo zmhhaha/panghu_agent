@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import time
 from uuid import uuid4
@@ -63,12 +65,14 @@ PUBLIC_RENDER_FAILURE_CODES = frozenset({
     'animation_method_render_image_changed',
     'method_absolute_seek_mismatch', 'method_reverse_seek_mismatch',
     'method_frame_capture_timeout', 'method_scene_prepare_failed', 'method_scene_prepare_timeout',
-    'method_render_deadline_exceeded',
+    'method_render_deadline_exceeded', 'creative_native_context_missing',
 })
 
 
 def public_render_failure_code(value):
     """Project a diagnostic onto fixed codes, never exception/log text."""
+    if value == 'animation_lab_executor_capture_timeout':
+        return 'method_render_deadline_exceeded'
     return value if type(value) is str and value in PUBLIC_RENDER_FAILURE_CODES else 'animation_method_render_failed'
 
 
@@ -108,9 +112,12 @@ def _failed_receipt_observation(root, binding, outcome):
     if type(error) is not str:
         return None
     exact = {'Error: method_absolute_seek_mismatch': 'method_absolute_seek_mismatch',
+             'Error: creative_native_context_missing': 'creative_native_context_missing',
              'Error: method_reverse_seek_mismatch': 'method_reverse_seek_mismatch'}
     if error in exact:
-        return dict(code=exact[error], phase='seek_check', origin='legacy_host_report',
+        return dict(code=exact[error],
+                    phase='prepare' if exact[error] == 'creative_native_context_missing' else 'seek_check',
+                    origin='legacy_host_report',
                     receipt_sha256=hashlib.sha256(raw).hexdigest())
     diagnostics = receipt.get('diagnostics')
     if type(diagnostics) is dict and diagnostics.get('schema') == 'video.method-render-diagnostics.v1':
@@ -169,12 +176,15 @@ def _failure_diagnostic(root, binding, outcome, operation_id, proof):
             'The render host could not complete scene preparation.',
             ['Check browser initialization, script execution and the required absolute-time scene interface.',
              'The host report does not identify the original script exception.']),
+        'creative_native_context_missing': ('scene_interface_unavailable',
+            'The required native rendering context was not observed.',
+            ['Match the declared engine to the actual context. Three.js math on a 2D canvas is not WebGL.']),
         'method_absolute_seek_mismatch': ('non_deterministic_seek',
             'The render host reported different pixels for equivalent absolute-time states.',
             ['Reconstruct each frame from absolute time; preserve stable initialization and seeded randomness.']),
         'method_reverse_seek_mismatch': ('non_deterministic_seek',
             'The render host reported a reverse-seek frame mismatch.',
-            ['Remove accumulated animation state and reconstruct equivalent absolute-time states.']),
+            ['Rebuild transforms from immutable initial values at every seek. Tween progress instead of rounding angles.']),
     }
     category, summary, guidance = categories.get(code, ('runtime_failure_unknown',
         'The rendering attempt failed without a classified scene diagnostic.',
@@ -405,6 +415,21 @@ def execute_method_render(directory):
     if published:
         staging.discard(stage)
     return outcome
+
+
+def _gallery_file_key(path):
+    info = _plain(path).lstat()
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= MAX_MEDIA_BYTES,
+             'animation_method_render_media_changed')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def _verify_gallery_file(path, key, expected):
+    # Cache only successful checks, never media bytes or user access decisions.
+    raw = _read(path, MAX_MEDIA_BYTES)
+    _require(hashlib.sha256(raw).hexdigest() == expected and _gallery_file_key(path) == key,
+             'animation_method_render_media_changed')
 
 
 class MethodAnimationRenderer:
@@ -1196,6 +1221,91 @@ class MethodAnimationRenderer:
             db.commit()
         return public_result
 
+    def _gallery_receipt(self, operation_id, expected_media_sha256):
+        """Read sealed evidence only. Never finalize a claim from a browsing request."""
+        try:
+            return self._sealed_gallery_receipt(operation_id, expected_media_sha256)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            raise ServiceError('animation_method_render_evidence_invalid', 409) from None
+
+    def _sealed_gallery_receipt(self, operation_id, expected_media_sha256):
+        from .scene_space_renderer import scene_renderer
+        _require(type(expected_media_sha256) is str and _SHA.fullmatch(expected_media_sha256),
+                 'animation_method_render_media_unavailable', 404)
+        store = scene_renderer(self).owner
+        try:
+            row, binding = store._row(operation_id, historical=True)
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+            store = self
+            row, binding = store._row(operation_id, historical=True)
+        _require(row['proof_sha256'] and row['result'], 'animation_method_render_media_unavailable', 404)
+        result = json.loads(row['result'])
+        root = store._directory(operation_id)
+        outcome, outcome_raw = _json(root / 'render-outcome.json', 65536)
+        receipt, raw = _json(root / 'work/render-receipt.json')
+        outcome_sha = hashlib.sha256(outcome_raw).hexdigest()
+        if store is self:
+            proof = digest(dict(binding_sha256=row['binding_sha256'], outcome_sha256=outcome_sha,
+                                receipt_sha256=digest(receipt)))
+            count = receipt.get('frame_count')
+        else:
+            proof = digest(dict(binding=row['binding_sha256'], outcome=outcome_sha,
+                                receipt=hashlib.sha256(raw).hexdigest()))
+            count = receipt.get('captured_frames')
+            _require(binding['request'].get('static') is False and result.get('mime') == 'video/mp4',
+                     'animation_method_render_media_unavailable', 404)
+        _require(proof == row['proof_sha256']
+                 and outcome.get('status') == receipt.get('status') == 'rendered'
+                 and outcome.get('request_identity') == receipt.get('request_identity') == binding['request']['identity']
+                 and outcome.get('request_sha256') == receipt.get('request_sha256') == binding['request_sha256']
+                 and outcome.get('image') == binding['image'] and receipt.get('image_digest') == binding['image_digest'],
+                 'animation_method_render_proof_changed')
+        _require(type(result) is dict and canonical_bytes(result) == row['result']
+                 and result.get('operation_id') == operation_id and result.get('technical_passed') is True
+                 and result.get('source_sha256') == binding['source_sha256']
+                 and result.get('input_sha256') == binding['input_sha256']
+                 and result.get('frame_count') == count
+                 and result['technical']['status'] == 'passed'
+                 and result['technical']['evidence_sha256'] == result['runtime']['admission']['evidence_sha256'] == proof
+                 and result['runtime']['image'] == binding['image']
+                 and result['media']['sha256'] == receipt.get('output_sha256') == expected_media_sha256,
+                 'animation_method_render_result_changed')
+        return root / 'work', receipt, store is not self
+
+    def gallery_poster(self, operation_id, expected_media_sha256):
+        work, receipt, spatial = self._gallery_receipt(operation_id, expected_media_sha256)
+        if spatial:
+            samples = receipt.get('sample_frames')
+            _require(samples and all(row['file_name'].endswith('.jpg') for row in samples),
+                     'animation_method_render_poster_unavailable', 404)
+            frame = samples[len(samples) // 2]
+            name = f"sample-{frame['frame']:06d}.jpg"
+            _require(frame['file_name'] == name, 'animation_method_render_frames_invalid')
+            path = work / name
+        else:
+            count = receipt['frame_count']
+            _require(type(count) is int and 0 < count <= MAX_FRAMES and len(receipt['frames']) == count + 1,
+                     'animation_method_render_frames_invalid')
+            index = count * 45 // 100
+            frame = receipt['frames'][index]
+            name = f'frame-{index:06d}.jpg'
+            _require(frame['name'] == name, 'animation_method_render_frames_invalid')
+            path = work / 'frames' / name
+        raw = _read(path, 4 * 1024 * 1024)
+        _require(raw[:2] == b'\xff\xd8' and raw[-2:] == b'\xff\xd9' and len(raw) == frame['bytes']
+                 and hashlib.sha256(raw).hexdigest() == frame['sha256'], 'animation_method_render_frame_changed')
+        return raw
+
+    def gallery_media_path(self, operation_id, expected_media_sha256):
+        work, receipt, _ = self._gallery_receipt(operation_id, expected_media_sha256)
+        path = work / 'output.mp4'
+        key = _gallery_file_key(path)
+        _require(key[2] == receipt.get('output_bytes'), 'animation_method_render_media_changed')
+        _verify_gallery_file(path, key, expected_media_sha256)
+        return path
+
     def media_path(self, operation_id):
         from .scene_space_renderer import scene_renderer
         spatial=scene_renderer(self)
@@ -1267,8 +1377,8 @@ class MethodAnimationRenderer:
             return dict(source=source, frames=values)
 
         sampling_id = 'native-' + digest(dict(owner=owner, source=source, policy=policy))
-        saved = service.prepare(owner, sampling_id, source, policy, provider=provider,
-                                deadline_at=deadline_at)
+        saved = service.prepare_native(owner, sampling_id, source, policy, provider=provider,
+                                       deadline_at=deadline_at)
         _require(saved.get('status') == 'completed', 'animation_method_sampling_unavailable', 409)
         return dict(operation_id=sampling_id, manifest_sha256=saved['manifest_sha256'])
 

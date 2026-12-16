@@ -422,11 +422,13 @@ class FakeElement {
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map(row => row.textContent).join(''); }
   append(...nodes) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
-  replaceChildren(...nodes) { this._text = ''; this.children = nodes; }
+  replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); }
+  replaceWith(node) { node.parentElement = this.parentElement; this.parentElement.children[this.parentElement.children.indexOf(this)] = node; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(name, fn) { this.handlers[name] = fn; }
   removeEventListener(name, fn) { if (this.handlers[name] === fn) delete this.handlers[name]; }
   removeAttribute(name) { delete this.attributes[name]; }
+  async play() { this.paused = false; }
   pause() { this.paused = true; }
   load() {}
   querySelectorAll(tag) { return this.descendants(tag); }
@@ -438,11 +440,27 @@ class FakeElement {
 const doc = {createElement: tag => new FakeElement(tag), createDocumentFragment: () => new FakeElement('fragment')};
 const callbacks = {onBack() {}, onContinue() {}, onCancel() {}, onFeedback() {}, onPublish() {}};
 
-function mountedGallery(initial, {catalogValue = null, detailRecords = [], inspection = null} = {}) {
+test('aesthetic review history identifies the reviewed candidate and preserves each disclosure', () => {
+  const reviews = ['best', 'old'].map((candidate_id, index) => ({
+    candidate_id, operation_id: 'operation-' + index,
+    evidence: {aesthetics: {style: {status: 'advisory', frame_ids: ['frame-' + index],
+      evidence: '主体可辨', suggestion: '统一线宽'}}},
+  }));
+  const view = renderMethodDetail(doc, actualServiceDetail({reviews}), root,
+    {...callbacks, disclosureState: {'aesthetics-operation-1': true}});
+  const panels = view.descendants('details').filter(d => d.className.includes('aesthetic-review'));
+  assert.equal(panels.length, 2);
+  assert.match(panels[0].textContent, /第 1 次审阅 · 版本 2.*统一线宽.*frame-0/);
+  assert.match(panels[1].textContent, /第 2 次审阅 · 版本 1.*统一线宽.*frame-1/);
+  assert.equal(panels[1].open, true);
+  assert.equal(panels[0].open, false);
+});
+
+function mountedGallery(initial, {catalogValue = null, detailRecords = [], inspection = null, defaultView} = {}) {
   const html = readFileSync(new URL('../../video_workbench/animation_lab_web/method-gallery.html', import.meta.url), 'utf8');
   const nodes = new Map([...html.matchAll(/<([a-z][a-z0-9]*)\b[^>]*\bid="([^"]+)"/g)]
     .map(([, tag, id]) => [id, new FakeElement(tag)]));
-  const document = {activeElement: null, getElementById: id => nodes.get(id),
+  const document = {defaultView, activeElement: null, getElementById: id => nodes.get(id),
     createElement(tag) { const element = new FakeElement(tag); element.ownerDocument = this; return element; },
     createDocumentFragment: () => new FakeElement('fragment')};
   const get = id => nodes.get(id);
@@ -469,7 +487,66 @@ function mountedGallery(initial, {catalogValue = null, detailRecords = [], inspe
     update: value => { current = value; }};
 }
 
-test('the homepage renders only server-grouped effects and opens each representative commission', async () => {
+test('gallery observes visible posters only, keeps playback across polls and retries media on demand', async () => {
+  const observed = new Set();
+  let notify;
+  class IntersectionObserver {
+    constructor(callback) { notify = callback; }
+    observe(node) { observed.add(node); }
+    unobserve(node) { observed.delete(node); }
+    disconnect() { observed.clear(); }
+  }
+  const effects = [run({id: 'first', best_candidate: candidate(), state: 'completed'}),
+    run({id: 'second', best_candidate: candidate('later')})];
+  const h = mountedGallery(effects[0], {catalogValue: catalog(effects, {effects}), defaultView: {IntersectionObserver}});
+  await h.ready();
+  const grid = h.get('gallery-cards');
+  const [first, second] = grid.descendants('img');
+  assert.equal(grid.descendants('video').length, 0);
+  assert.equal(observed.size, 2);
+  assert.equal(first.src, undefined);
+  first.isConnected = second.isConnected = true;
+  notify([{target: first, isIntersecting: true}, {target: second, isIntersecting: false}]);
+  assert.equal(first.src, new URL(candidate().media_url.replace('/media', '/poster'), root).href);
+  assert.equal(second.src, undefined);
+  first.handlers.error();
+  assert.equal(first.hidden, true);
+  assert.equal(grid.descendants('video').length, 0);
+  const play = first.parentElement;
+  play.handlers.click();
+  const video = grid.descendants('video')[0];
+  assert.equal(video.src, new URL(candidate().media_url, root).href);
+  assert.equal(video.controls, true);
+  assert.equal(video.paused, false);
+  effects[1].state = 'completed';
+  await h.controller.refresh();
+  assert.equal(grid.descendants('video')[0], video);
+  assert.equal(video.paused, false);
+  assert.equal(observed.size, 1);
+  assert.ok(!observed.has(second));
+  video.handlers.error();
+  assert.equal(grid.descendants('video').length, 0);
+  play.handlers.click();
+  assert.equal(grid.descendants('video').length, 1);
+  h.controller.close();
+  assert.equal(observed.size, 0);
+});
+
+test('automatic polling never overlaps an active submission or another refresh', async () => {
+  const pending = deferred(), task = run();
+  const h = harness((path, options) => options.method === 'POST' ? pending.promise : catalog([task]));
+  await Promise.all([h.controller.refresh(), h.controller.refresh()]);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.timers.size, 1);
+  const submission = h.controller.start(fields);
+  assert.equal(h.timers.size, 0);
+  pending.resolve(task);
+  assert.equal(await submission, true);
+  assert.equal(h.timers.size, 1);
+  h.controller.close();
+});
+
+test('the homepage opens the representative commission when the server has no latest execution field', async () => {
   const original = run({id: 'root', state: 'completed'}), continuation = run({id: 'continuation', state: 'completed'});
   const failedTransfer = run({id: 'failed-transfer', state: 'failed'});
   const effect = {...original, id: 'root', effect_id: 'root', open_commission_id: continuation.id,
@@ -485,6 +562,17 @@ test('the homepage renders only server-grouped effects and opens each representa
   assert.ok(h.requests.some(row => row.url.pathname.endsWith('/commissions/continuation')));
   assert.equal(h.requests.some(row => row.options.method), false);
   h.controller.close();
+});
+
+test('effect cards open the latest execution independently of its status or the representative sample', () => {
+  for (const state of ['completed', 'failed']) {
+    const selected = [];
+    const card = renderMethodCard(doc, {id: 'original', title: '效果', state, open_commission_id: 'original',
+      latest_commission_id: 'latest', review_commission_id: 'review'}, root, id => selected.push(id));
+    card.descendants('button').find(node => node.textContent === '效果').handlers.click();
+    assert.deepEqual(selected, ['latest']);
+    assert.equal(card.textContent.includes('本次执行失败'), state === 'failed');
+  }
 });
 
 test('commissions never become fallback effect cards and similarly named independent effects stay separate', async () => {
@@ -611,6 +699,30 @@ test('effect history links exact original, continuation and failed transfer reco
   assert.equal(buttons[1].attributes['aria-current'], 'true');
   buttons[1].handlers.click(); buttons[0].handlers.click(); buttons[2].handlers.click();
   assert.deepEqual(selected, ['root', 'transfer-failed']);
+});
+
+test('a representative run keeps its failure badge and links to its later successful review', () => {
+  const selected = [], effect = {id: 'root', open_commission_id: 'root', latest_commission_id: 'latest',
+    review_commission_id: 'review', commissions: [
+      {id: 'latest', kind: 'retry', state: 'failed'}, {id: 'review', kind: 'retry', state: 'completed'},
+      {id: 'root', kind: 'original', state: 'failed'}]};
+  const render = (id, state) => renderMethodDetail(doc, run({id, state, effect}), root,
+    {...callbacks, onSelectCommission: chosen => selected.push(chosen)});
+  const original = render('root', 'failed');
+  const history = original.descendants('details').find(node => node.dataset.methodDisclosure === 'effect-history');
+  const [latest, reviewed, representative] = history.descendants('li');
+  assert.match(latest.textContent, /本次执行失败.*最新执行/);
+  assert.match(reviewed.textContent, /代表样片最新审阅/);
+  assert.match(representative.textContent, /本次执行失败.*正在查看.*代表样片/);
+  const shortcut = view => view.descendants('button').find(node => node.textContent === '查看代表样片最新审阅');
+  shortcut(original).handlers.click();
+  assert.deepEqual(selected, ['review']);
+  assert.equal(shortcut(render('latest', 'failed')), undefined);
+  effect.open_commission_id = effect.latest_commission_id = 'review';
+  const shared = render('review', 'completed');
+  assert.equal(shortcut(shared), undefined);
+  assert.match(shared.textContent, /最新执行 · 代表样片/);
+  assert.doesNotMatch(shared.textContent, /代表样片最新审阅/);
 });
 
 test('switching history preserves scoped feedback and continuation, with one library release entry', async () => {

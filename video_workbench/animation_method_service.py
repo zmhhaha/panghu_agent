@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from uuid import uuid4
 
@@ -42,23 +43,62 @@ from .effect_classified_review import EffectClassifiedReviewMixin
 
 _RENDER_FAILURE_MESSAGE = '画面运行检查未通过；保留失败证据，不自动重试'
 _EXECUTION_FAILURE_MESSAGE = '执行失败；保留已有结果与原任务，不自动重试'
+_MANIM_FAILURE_MESSAGE = 'Manim资源创作已停止；保留原操作和证据，不自动重试'
+_SAMPLING_FAILURE_MESSAGE = '自动审阅的画面采样或证据校验失败，保留原样片，未提交审阅。'
+_STAGE_FAILURES = {
+    'animation_method_creator_timeout': '创作 Agent 已到执行时限，未交付可用的创作结果。',
+    'animation_method_review_timeout': '自动审阅已超时，保留已生成的样片，未作质量判定。',
+    'animation_method_creator_output_invalid': '创作 Agent 输出未通过格式或内容校验。',
+    'animation_method_review_output_invalid': '自动审阅结果未通过格式或证据校验，保留样片，未作质量判定。',
+    'creative_native_context_missing': '实际绘图上下文与所选引擎不符。Three.js 需使用 WebGL，不能仅用二维画布投影。',
+    'method_reverse_seek_mismatch': '倒序跳回起点时首帧不一致，需检查初始状态和补间精度。',
+    'method_absolute_seek_mismatch': '跳转到同一时间点时画面不一致，需按绝对时间重建画面。',
+    'method_render_deadline_exceeded': '渲染到达执行时限，未完成全部画面校验。',
+    'manim_resource_executor_image_inspect_failed': 'Manim 渲染镜像检查失败，未提交容器。',
+    'manim_resource_executor_image_changed': 'Manim 渲染镜像与已确认的版本不一致。',
+    'manim_resource_executor_container_create_failed': 'Manim 容器创建未确认，需核对执行记录。',
+    'manim_resource_executor_container_failed': 'Manim 容器运行失败，未生成可用资源。',
+    'manim_resource_executor_timeout': 'Manim 资源执行超时。',
+}
+
+
+def _agent_failure(stage, job):
+    if stage in ('creator', 'review'):
+        if job['state'] == 'timed_out' or job.get('error_code') == 'deadline_exceeded':
+            return 'animation_method_' + stage + '_timeout'
+        if job.get('error_code') == 'worker_output_invalid':
+            return 'animation_method_' + stage + '_output_invalid'
+    return 'animation_method_agent_failed'
+
+
 _PUBLIC_FAILURE_MESSAGES = frozenset({
     _RENDER_FAILURE_MESSAGE, _EXECUTION_FAILURE_MESSAGE,
     '制作结果未通过入库验证；保留原操作，不自动重跑',
     '评审证据未通过关联验证；保留原操作，不自动重跑',
-    'Manim资源创作已停止；保留原操作和证据，不自动重试',
+    _MANIM_FAILURE_MESSAGE,
 })
 
 
 def _public_failure(run):
     """Read old/new summaries without exposing arbitrary stored diagnostics."""
     for operation in reversed(run['operations']):
+        if operation['status'] == 'failed':
+            code = operation.get('error')
+            if type(code) is str and code in _STAGE_FAILURES:
+                return _STAGE_FAILURES[code], code
         if (operation['stage'] == 'render' and operation['status'] == 'completed'
                 and (operation.get('result') or {}).get('technical', {}).get('status') != 'passed'):
-            return _RENDER_FAILURE_MESSAGE, public_render_failure_code(operation['result'].get('error'))
+            code = public_render_failure_code(operation['result'].get('error'))
+            return _STAGE_FAILURES.get(code, _RENDER_FAILURE_MESSAGE), code
     summary = run['summary']
     message = summary.get('message') if type(summary) is dict else summary
     code = summary.get('code') if type(summary) is dict else None
+    if message == _SAMPLING_FAILURE_MESSAGE:
+        return message, 'animation_method_review_sampling_failed'
+    if message == _MANIM_FAILURE_MESSAGE and type(code) is str:
+        from .lab_resource_stage import PUBLIC_MANIM_FAILURE_CODES
+        if code in PUBLIC_MANIM_FAILURE_CODES:
+            return _STAGE_FAILURES.get(code, message), code
     return (message if type(message) is str and message in _PUBLIC_FAILURE_MESSAGES else _EXECUTION_FAILURE_MESSAGE,
             code if type(code) is str and code in PUBLIC_RENDER_FAILURE_CODES else 'animation_method_execution_failed')
 
@@ -183,6 +223,36 @@ def _representative_candidate(run):
                  and item.get('technical', {}).get('status') == 'passed'), None)
 
 
+def _gallery_review_commission(view, by_id):
+    """Link a retained sample to its review without changing any historical verdict."""
+    best = view.get('best_candidate')
+    if not best:
+        return None
+    representative = by_id[view['open_commission_id']]
+    sample = next((c for c in _candidates(representative) if c['id'] == best['id']), None)
+    if not sample or sample.get('technical', {}).get('status') != 'passed':
+        return None
+    media = sample.get('media', {}).get('sha256')
+    proof = sample['technical'].get('evidence_sha256')
+    for item in reversed(view['commissions']):
+        run = by_id[item['id']]
+        if run['state'] != 'completed' or not run.get('reviews'):
+            continue
+        reviewed = {review['candidate_id'] for review in run['reviews']}
+        for candidate in run['candidates']:
+            if candidate['id'] not in reviewed:
+                continue
+            if candidate['id'] == sample['id']:
+                return run['id']
+            # Retry candidates get new IDs even when they reuse the original render.
+            if (item['kind'] == 'retry' and media and proof
+                    and candidate.get('technical', {}).get('status') == 'passed'
+                    and candidate['technical'].get('evidence_sha256') == proof
+                    and candidate.get('media', {}).get('sha256') == media):
+                return run['id']
+    return None
+
+
 def _finite_number(value):
     # Do not coerce unbounded JSON integers to float before range validation.
     return type(value) is int or (type(value) is float and math.isfinite(value))
@@ -195,6 +265,25 @@ def _sample_index(demonstrations):
         if type(candidate_id) is str:
             result.setdefault(candidate_id, []).append(demonstration)
     return result
+
+
+_MOTION_LABELS = {}
+_MOTION_LOCK = threading.Lock()
+
+
+def _motion_labels(candidate, demonstration):
+    # Cache only the source analysis, never eligibility, membership or visibility.
+    key = digest([candidate.get('source'), demonstration.get('source'),
+                  candidate.get('operation_id'), candidate.get('media'), demonstration.get('runtime')])
+    with _MOTION_LOCK:
+        if key in _MOTION_LABELS:
+            return deepcopy(_MOTION_LABELS[key])
+    labels = motion_orchestration(candidate, demonstration)
+    with _MOTION_LOCK:
+        if len(_MOTION_LABELS) >= 512:
+            _MOTION_LABELS.pop(next(iter(_MOTION_LABELS)))
+        _MOTION_LABELS[key] = deepcopy(labels)
+    return labels
 
 
 def _sample_engine(candidate, demonstrations):
@@ -242,7 +331,7 @@ def _sample_engine(candidate, demonstrations):
                 drawing.update(observed_drawing_libraries(runtime))
             for tool in observed_authoring_tools(runtime):
                 authoring_tools[tool['id']] = tool
-            for tool in motion_orchestration(candidate, demonstration):
+            for tool in _motion_labels(candidate, demonstration):
                 motion[tool['id']] = tool
     if not confirmed:
         return unverified
@@ -990,12 +1079,10 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
     def catalogue(self, owner):
         capabilities = self._capabilities()
         rows = []
-        runs = self.commissions.list_all(owner)
-        deletions = self._commission_deletions(owner)
-        trash_state, effects, _ = self.trash.views(owner)
-        hidden = _deleted_commission_ids(runs, deletions) | trash_state['hidden']
-        demonstrations = self.methods.list_demonstrations(owner)
-        samples = _sample_index(demonstrations)
+        trash_state, effects, _ = self.trash.views(owner, browse=True)
+        runs = trash_state['runs']
+        hidden = trash_state['legacy_hidden'] | trash_state['hidden']
+        samples = _sample_index(trash_state['demos'])
         deletion = {row['id']: row['deletion'] for effect in effects for row in effect['commissions']}
         for run in runs:
             if run['id'] in hidden:
@@ -1020,10 +1107,11 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                             dict(enabled=False, status='prepared_not_admitted', kind='manim'))))
 
     def get(self, owner, commission_id):
-        run = self._get_visible_commission(owner, commission_id)
-        all_demos = self.methods.list_demonstrations(owner)
-        all_runs = self.commissions.list_all(owner)
-        _, _, membership = self.trash.views(owner)
+        state, _, membership = self.trash.views(owner, browse=True)
+        _require(commission_id in membership, 'animation_method_commission_not_found', 404)
+        run = self.commissions.get(owner, commission_id)
+        all_demos = state['demos']
+        all_runs = state['runs']
         samples = _sample_index(all_demos)
         effect = membership[commission_id]
         separated_anchor = effect.get('separation', {}).get('commission_id') == commission_id
@@ -1111,7 +1199,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             summary, error = _public_failure(run)
         detail = dict(schema='video.animation-method-lab-detail.v1', id=run['id'], request_id=run['request_id'],
             effect={key: deepcopy(effect[key]) for key in (
-                'id', 'title', 'open_commission_id', 'commissions', 'relationship_status', 'relationship_issues',
+                'id', 'title', 'open_commission_id', 'latest_commission_id', 'review_commission_id',
+                'commissions', 'relationship_status', 'relationship_issues',
                 'engine', 'engine_status', 'engines', 'deletion')},
             deletion=next(row['deletion'] for row in effect['commissions'] if row['id'] == commission_id),
             title=effect['title'] if separated_anchor else run['title'],
@@ -1723,20 +1812,61 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                  'animation_method_response_too_large', 413)
         return result
 
+    def _gallery_candidate(self, owner, commission_id, candidate_id):
+        # Resolve visibility and the candidate's original operation in the same
+        # read-only transaction. Reused renders may belong to an earlier run.
+        with self.trash.database() as db:
+            db.row_factory = sqlite3.Row
+            run = self.trash.visible_media_run(db, owner, commission_id)
+            candidate = next((row for row in _candidates(run) if row['id'] == candidate_id), None)
+            _require(candidate is not None, 'animation_method_candidate_not_found', 404)
+            operation = self.commissions._operation(db, owner, candidate['operation_id'])
+            _require(operation['owner'] == owner and operation['id'] == candidate['operation_id'],
+                     'animation_method_media_changed', 409)
+            return candidate, operation.get('artifact_operation_id', operation['id'])
+
+    def _gallery_media_path(self, candidate, operation_id):
+        if hasattr(self.renderer, 'gallery_media_path'):
+            return self.renderer.gallery_media_path(operation_id, candidate['media']['sha256'])
+        return Path(self.renderer.media_path(operation_id))
+
     def artifact(self, owner, commission_id, candidate_id, kind):
-        run = self._get_visible_commission(owner, commission_id)
-        candidate = next((row for row in _candidates(run) if row['id'] == candidate_id), None)
-        _require(candidate is not None, 'animation_method_candidate_not_found', 404)
         if kind == 'source':
+            run = self._get_visible_commission(owner, commission_id)
+            candidate = next((row for row in _candidates(run) if row['id'] == candidate_id), None)
+            _require(candidate is not None, 'animation_method_candidate_not_found', 404)
             return canonical_bytes(candidate['source']), 'application/json'
-        _require(kind == 'media')
-        path = Path(self.renderer.media_path(self._artifact_operation_id(owner, candidate['operation_id'])))
+        _require(kind in ('poster', 'media'))
+        candidate, operation_id = self._gallery_candidate(owner, commission_id, candidate_id)
+        if kind == 'poster':
+            _require(hasattr(self.renderer, 'gallery_poster'), 'animation_method_poster_missing', 404)
+            return self.renderer.gallery_poster(operation_id, candidate['media']['sha256']), 'image/jpeg'
+        path = self._gallery_media_path(candidate, operation_id)
         _require(not path.is_symlink() and path.is_file() and path.stat().st_size <= 32 * 1024 * 1024,
                  'animation_method_media_changed', 409)
         raw = path.read_bytes()
         _require(len(raw) <= 32 * 1024 * 1024 and hashlib.sha256(raw).hexdigest() == candidate['media']['sha256'],
                  'animation_method_media_changed', 409)
         return raw, 'video/mp4'
+
+    def media_range(self, owner, commission_id, candidate_id, range_header):
+        from .animation_creation_http import media_byte_range
+        if not hasattr(self.renderer, 'gallery_media_path'):
+            raw, _ = self.artifact(owner, commission_id, candidate_id, 'media')
+            total = len(raw)
+            start, end = media_byte_range(range_header, total)
+            return (raw[start:end + 1] if start is not None else b'', total, start, end)
+        candidate, operation_id = self._gallery_candidate(owner, commission_id, candidate_id)
+        path = self._gallery_media_path(candidate, operation_id)
+        total = path.stat().st_size
+        start, end = media_byte_range(range_header, total)
+        if start is None:
+            return b'', total, None, None
+        with path.open('rb') as stream:
+            stream.seek(start)
+            raw = stream.read(end - start + 1)
+        _require(len(raw) == end - start + 1, 'animation_method_media_changed', 409)
+        return raw, total, start, end
 
     def _artifact_operation_id(self, owner, operation_id):
         operation = self.commissions.operation(owner, operation_id)
@@ -2308,12 +2438,14 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             return
         if job['state'] != 'completed':
             if job.get('stop_proven') is True:
-                self.commissions.fail(owner, operation['id'], 'animation_method_agent_failed',
+                self.commissions.fail(owner, operation['id'], _agent_failure(operation['stage'], job),
                                       cancelled=run['cancel_requested'])
             return
         try:
             result = gateway.collect(job['job_id'], operation['input_sha256'], operation['input'])
             if operation['stage'] == 'review':
+                from agent_service.evaluation_skills import check_review_contract
+                check_review_contract(result, operation.get('evaluation_skill_binding'))
                 receipt = gateway.model_frame_receipt(job['job_id'])
                 expected = {row['sha256'] for row in operation['input']['observation']['frames']}
                 observed = {row.get('sha256') for row in receipt.get('images', [])
@@ -2503,6 +2635,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             criteria_results=opinion['criteria_results'], evidence=dict(input_sha256=operation['input_sha256'],
                 selection_policy=selection),
             limitations=opinion['limitations'], summary=opinion['summary'])
+        if 'aesthetics' in opinion:
+            review_body['evidence'].update(aesthetics=deepcopy(opinion['aesthetics']),
+                aesthetics_skill_sha256=operation['evaluation_skill_binding']['aesthetics']['sha256'])
         demo = self._demonstrations(owner, run['id'])[current_id]
         candidate = next(row for row in run['candidates'] if row['id'] == current_id)
         statuses = {row['criterion_id']: row['status'] for row in opinion['criteria_results']}
@@ -2599,8 +2734,14 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 resource_state = self.resource_stage.advance(owner, projected,
                     cancelled=run['cancel_requested'] or self.clock() >= run['deadline_at'])
                 if resource_state in {'failed', 'cancelled'}:
-                    self.commissions.stop(owner, commission_id, resource_state,
-                        'Manim资源创作已停止；保留原操作和证据，不自动重试')
+                    summary = _MANIM_FAILURE_MESSAGE
+                    if resource_state == 'failed':
+                        from .lab_resource_stage import PUBLIC_MANIM_FAILURE_CODES
+                        error = self.resource_stage.view(owner, commission_id,
+                            resource_round=projected.get('resource_round')).get('error')
+                        if type(error) is str and error in PUBLIC_MANIM_FAILURE_CODES:
+                            summary = dict(message=_MANIM_FAILURE_MESSAGE, code=error)
+                    self.commissions.stop(owner, commission_id, resource_state, summary)
                     return
                 if resource_state != 'completed':
                     return
@@ -2792,10 +2933,18 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 entries, frame_files = [], {}
                 for target in ([best, candidate] if best else [candidate]):
                     rendered_id=self._artifact_operation_id(owner,target['operation_id'])
-                    prepare=getattr(self.renderer,'prepare_sampling',None)
-                    reference=prepare(owner,rendered_id,max_frames=12,deadline_at=run['deadline_at']) if prepare else None
-                    native_frames=(self.renderer.read_sampling(owner,reference) if reference else
-                        self.renderer.frames(rendered_id,max_frames=12))
+                    try:
+                        prepare = getattr(self.renderer, 'prepare_sampling', None)
+                        reference = prepare(owner, rendered_id, max_frames=12,
+                                            deadline_at=run['deadline_at']) if prepare else None
+                        native_frames = (self.renderer.read_sampling(owner, reference) if reference else
+                                         self.renderer.frames(rendered_id, max_frames=12))
+                    except ServiceError as error:
+                        if error.status >= 500:
+                            raise
+                        self.commissions.stop(owner, commission_id, 'failed',
+                            dict(message=_SAMPLING_FAILURE_MESSAGE, code=error.code))
+                        return
                     for index, frame in enumerate(native_frames):
                         name = 'frame-' + ('baseline' if target is best else 'candidate') + '-' + str(index) + '.jpg'
                         raw = frame['raw']

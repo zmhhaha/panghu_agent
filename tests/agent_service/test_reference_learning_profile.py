@@ -347,6 +347,32 @@ def analysis_result(context):
             limitations=['No full playback or audio input.']))
 
 
+def test_incremental_candidates_require_new_evidence_and_complete_learning_value():
+    context = analysis_document()
+    context['constraints']['reference_analysis_sampling'] = dict(strategy=protocol.INCREMENTAL_STRATEGY,
+        new_frame_ids=['reference-1'])
+    out = analysis_result(context)
+    validate = lambda: protocol.validate_result(out, digest(context), context)
+    row = out['analysis']['candidate_segments'][0]
+    with pytest.raises(ServiceError):
+        validate()
+    row['learning_value'] = dict(aesthetic='Contrast', technical='Masks', transfer='Maps')
+    with pytest.raises(ServiceError, match='learning_value_invalid'):
+        validate()
+    row['learning_value']['novelty'] = 'New edge treatment'
+    assert validate() == out
+    row.update(end_seconds=12)
+    with pytest.raises(ServiceError, match='segment_unobserved'):
+        validate()
+    out['analysis']['candidate_segments'] = []
+    assert validate() == out
+    legacy = analysis_document()
+    altered = analysis_result(legacy)
+    altered['analysis']['candidate_segments'][0]['learning_value'] = row['learning_value']
+    with pytest.raises(ServiceError):
+        protocol.validate_result(altered, digest(legacy), legacy)
+
+
 def test_long_source_analysis_is_independent_and_does_not_author_source(tmp_path):
     value=analysis_document()
     assert protocol.validate_input(value)==value

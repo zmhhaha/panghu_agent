@@ -43,6 +43,9 @@ const ERRORS = {
   joint_plan_creative_reuse_dependencies_changed: '简报、知识或作业依赖已变化，请重新生成方案。',
   joint_plan_staged_objective_refinement_required: '请通过方案微调修改分镜提示点和表达目标。',
   joint_plan_editorial_revision_required: '请根据评审意见修改后重新统筹。',
+  joint_plan_script_review_required: '请先根据文稿编审意见修改并重新送审。',
+  joint_plan_editorial_recheck_required: '表达目标变更后，请重新生成方案并通过合稿编审。',
+  joint_plan_split_editorial_unavailable: '文稿与合稿编审服务尚未就绪。',
   joint_plan_preflight_unavailable: '暂时无法确认方案服务是否可用，请稍后重试。',
   joint_plan_profile_unavailable: '方案服务暂未准备就绪，请稍后重试。',
   joint_plan_deadline_expired: '本次规划时间已到，请重新读取状态。',
@@ -444,7 +447,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const confirm = text('button', operation.staged.recording_first && step.step === 'narration'
       ? '确认文稿，进入配音' : '确认并继续', 'button primary');
     confirm.type = 'button';
-    confirm.disabled = !enabled;
+    confirm.disabled = !enabled || operation.script_review?.status === 'revision_required';
     confirm.addEventListener('click', () => apply('confirm'));
     const revise = text('details', undefined, 'joint-plan-method');
     revise.open = draft.revising;
@@ -538,11 +541,30 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     const stage = context.planningStep;
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled,
+      operation?.script_review?.report_sha256, operation?.editorial_review?.review_kind,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
     creativeReviewKey = key;
     target.replaceChildren();
     target.hidden = !rows.length || stage === 'recording';
+    if (stage !== 'visuals' && operation?.editorial_review?.review_kind === 'script') {
+      target.append(text('p', '文稿编审进行中，完成后可确认或修改。', 'field-note'));
+    }
+    if (stage !== 'visuals' && operation?.script_review?.report) {
+      const review = operation.script_review;
+      const section = text('section');
+      section.append(text('h4', review.status === 'approved' ? '文稿编审已通过' : '文稿编审要求修改'));
+      section.append(text('p', review.report.summary, 'preserve-whitespace'));
+      for (const finding of review.report.findings ?? []) {
+        const title = finding.severity === 'blocking' ? '必须修改' : '修改建议';
+        section.append(text('h5', title));
+        addText(section, '文稿依据', finding.evidence);
+        addText(section, '对观众的影响', finding.impact);
+        addText(section, '建议改法', finding.recommendation);
+      }
+      if (review.skill?.content_version) section.append(text('p', '编审 Skill 版本 ' + review.skill.content_version, 'field-note'));
+      target.append(section);
+    }
     const script = rows.find(row => row.step === 'script')?.result;
     const titles = new Map((script?.segments ?? []).map(row => [row.segment_id, row.title]));
     for (const row of rows) {
@@ -569,7 +591,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
   }
 
-  function review(project, version, key, editable) {
+  function review(project, version, key, editable, returnedPlan) {
     if (reviewKey === key) return;
     reviewKey = key;
     objectiveEditors = [];
@@ -651,7 +673,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (scriptCases) target.append(scriptCases);
     if (editorial) {
       const section = text('section');
-      section.append(text('h4', '剧本与分镜评审'));
+      section.append(text('h4', version.script_review ? '画面策划合稿编审' : '剧本与分镜评审'));
       const report = editorial.report;
       if (report) {
         section.append(text('p', passed ? '已通过评审' : '修改后重新提交'));
@@ -676,6 +698,24 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       }
       if (editorial.skill?.content_version) {
         section.append(text('p', `评审 Skill 版本 ${editorial.skill.content_version}`, 'field-note'));
+      }
+      if (returnedPlan) {
+        const form = text('form');
+        const label = text('label', '确需修改已录正文时，请填写修改意见');
+        const note = text('textarea');
+        Object.assign(note, { rows: 3, maxLength: 600, required: true });
+        const send = text('button', '退回旁白稿并重新编审', 'button');
+        send.type = 'submit';
+        send.disabled = true;
+        note.addEventListener('input', () => { send.disabled = !note.value.trim(); });
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          if (note.value.trim()) void updateRecording(project.id, returnedPlan, 'revise_narration',
+            { notes: [note.value.trim()] });
+        });
+        label.append(note);
+        form.append(label, text('p', '保留未变更段的录音。重新确认文稿后再录制改动段，并复核时间轴与分镜。', 'field-note'), send);
+        section.append(form);
       }
       target.append(section);
       if (editorial.status === 'pending') return;
@@ -884,10 +924,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const blockedStep = CREATIVE_STEP_LABELS[operation?.staged?.creative_partial?.blocked_step];
     const awaitingStep = CREATIVE_STEP_LABELS[operation?.staged?.awaiting_step];
     const stageLabel = blockedStep ? blockedStep + '暂停'
+      : operation?.editorial_review?.review_kind === 'script' ? '文稿编审进行中'
+      : operation?.script_review?.status === 'revision_required' ? '文稿待修改'
       : awaitingStep ? awaitingStep + '待确认'
       : recording && recording.status !== 'confirmed' ? recordingStatus[recording.status] ?? '配音与对齐'
       : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
-        ? '正在评审剧本与分镜' : statusLabel(operation?.status);
+        ? (operation?.script_review ? '画面策划合稿编审中' : '正在评审剧本与分镜') : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
     $('joint-plan-status-text').textContent = operation ? `${operationLabel} · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
     $('cancel-joint-plan').hidden = !active;
@@ -956,12 +998,18 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const adopted = selected?.id === data?.head_version_id;
     const eligible = !context.readOnly && context.configured && fresh && selected?.adoptable === true
       && !selected.stale && !adopted && !incompatible && !grantBlocked;
+    const returnedPlan = linked && !context.readOnly && !context.planningHistory && fresh && !blocked && !submitting
+      && operation?.status === 'needs_input' && selected?.script_review?.status === 'approved'
+      && selected?.editorial_review?.status === 'revision_required' && recording.status === 'confirmed'
+      ? operation : null;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
+      returnedPlan?.id, returnedPlan?.staged?.recording_first?.sha256,
       selected?.whole_script_references, selected?.staged_adaptation?.draft_sha256,
       selected?.staged_adaptation?.confirmation?.confirmed_at, selected?.fact_review,
       context.readOnly,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
-      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]), eligible && !selected?.staged_adaptation);
+      selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]),
+      eligible && !selected?.staged_adaptation, returnedPlan);
     renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
@@ -1163,7 +1211,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const state = latest.staged.recording_first;
       if (state.status === 'recording' || !state.units.some(u => u.recording_unit_id === fields.recording_unit_id
           && u.grant_id && !u.grant_revoked)) return;
-    } else if (context.readOnly || context.planningHistory || latest.status !== 'running') return;
+    } else if (context.readOnly || context.planningHistory || (latest.status !== 'running'
+        && !(action === 'revise_narration' && latest.status === 'needs_input'
+          && latest.editorial_review?.status === 'revision_required'
+          && latest.version_id === selectedPlan(context, data)?.id))) return;
     const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(operation.id) + '/recording-first';
     await mutate(context, () => request(path, { method: 'POST', body: {
       action, expected_sha256: expected, ...fields,

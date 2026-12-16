@@ -104,6 +104,8 @@ def load_evaluation(root):
                  'animation_evaluation_view_review_mismatch')
         review_identity = sha256(saved)
         opinion = validated['opinion']
+        if 'aesthetics' in opinion:
+            model['aesthetics'] = deepcopy(opinion['aesthetics'])
         model.update(status='reviewed', preference=opinion['preference'],
             comparison_reason=opinion['comparison_reason'], limitations=opinion['limitations'])
     elif (root / 'model-failure.json').exists():

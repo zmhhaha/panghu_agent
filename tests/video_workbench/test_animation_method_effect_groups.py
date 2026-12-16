@@ -66,6 +66,8 @@ def test_linear_continuation_uses_recorded_best_and_retained_baseline_without_re
     assert effect['id'] == effect['effect_id'] == original['id']
     assert effect['title'] == original['title']
     assert effect['open_commission_id'] == continued['id']
+    assert effect['latest_commission_id'] == failed['id'] and effect['state'] == 'failed'
+    assert effect['review_commission_id'] == original['id']
     assert effect['best_candidate']['id'] == continued['best_candidate_id'] == original['best_candidate_id']
     assert '/commissions/' + continued['id'] + '/' in effect['media_url']
     assert [row['kind'] for row in effect['commissions']] == ['original', 'continuation', 'continuation']
@@ -79,6 +81,37 @@ def test_linear_continuation_uses_recorded_best_and_retained_baseline_without_re
     assert service.artifact('developer', continued['id'], effect['best_candidate']['id'], 'media')
     assert history(service) == before
     assert calls == (len(creator.submissions), len(reviewer.submissions), len(renderer.calls))
+
+
+def test_sibling_retries_show_latest_execution_and_link_review_to_original_media(work):
+    service, _, reviewer, renderer = work
+    original = start(service)
+    for _ in range(30):
+        run = service.commissions.get('developer', original['id'])
+        review = next((op for op in run['operations'] if op['stage'] == 'review'), None)
+        if review:
+            service.commissions.claim('developer', review['id'])
+            service.commissions.fail('developer', review['id'], 'fixture_stopped')
+            break
+        service.advance('developer', original['id'])
+    assert finish(service, original['id'])['state'] == 'failed'
+    reviewer.incomplete = True
+    for _ in range(2):
+        retry = start(service, retry_of_commission_id=original['id'])
+        latest = finish(service, retry['id'])
+        assert latest['reviews'][-1]['outcome'] == 'inconclusive'
+    assert len(renderer.calls) == 1
+    before = history(service)
+    effect = effect_for(service, original['id'])
+    assert effect['state'] == 'completed'
+    assert effect['latest_commission_id'] == effect['review_commission_id'] == latest['id']
+    assert effect['open_commission_id'] == original['id']
+    assert effect['best_candidate']['id'] != latest['best_candidate_id']
+    assert [row['state'] for row in effect['commissions']] == ['failed', 'completed', 'completed']
+    old = service.get('developer', original['id'])
+    assert old['state'] == 'failed' and not old['reviews']
+    assert old['effect']['latest_commission_id'] == old['effect']['review_commission_id'] == latest['id']
+    assert history(service) == before
 
 
 def test_queued_continuation_keeps_effect_active_without_replacing_completed_representative(work):

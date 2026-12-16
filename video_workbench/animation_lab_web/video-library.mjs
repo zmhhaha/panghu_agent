@@ -1,3 +1,4 @@
+import {renderAestheticReview} from './model.mjs';
 import {VIDEO_API, MAX_REFERENCE_BYTES, buildVideoProject, buildVideoExperiment, validateReferenceFile,
   videoAssetUrl, videoCandidates, latestVideoExperiment, videoProjectState, videoState,
   videoIsActive, videoDefaultCandidate, videoCandidateRole,
@@ -374,6 +375,10 @@ export class VideoLibraryController {
     const minutes = Number(fields.analysis_minutes ?? 60);
     if (goal.length > 8000 || !Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw Error('分析预算应为 1–60 分钟，目标不超过 8000 字');
     const body = {request_id: this.uuid(), goal, max_seconds: minutes * 60};
+    if (fields.analysis_mode === 'incremental') {
+      if (!fields.reference_id) throw Error('增量分析需要已保存的原片');
+      body.mode = 'incremental';
+    }
     if (fields.reference_id) return this.send(VIDEO_API + 'references/' + encodeURIComponent(videoId(fields.reference_id)) + '/analyses', body);
     if ((fields.reference_source ?? fields.source_type) === REMOTE_VIDEO_SOURCE || !fields.reference_source && fields.source_url) {
       return this.send(VIDEO_API + 'references', remoteReferenceBody(fields, this.uuid()),
@@ -532,6 +537,8 @@ function reviewPanel(doc, review, key = null, admission = null) {
     for (const item of items) list.append(el(doc, 'li', '', typeof item === 'string' ? item : text(item.description) || text(item.issue) || JSON.stringify(item)));
     panel.append(list);
   }
+  const aesthetics = renderAestheticReview(doc, review.aesthetics);
+  if (aesthetics) panel.append(key ? stateKey(aesthetics, viewKey(key, 'aesthetics')) : aesthetics);
   panel.append(jsonSection(doc, '查看完整评审记录', review, false, key)); return panel;
 }
 export function renderVideoCard(doc, project, {root, onOpen, filmTitle}) {
@@ -548,6 +555,7 @@ export function renderVideoCard(doc, project, {root, onOpen, filmTitle}) {
 }
 const analysisCandidates = analysis => rows(analysis?.candidates ?? analysis?.candidate_segments);
 const analysisCandidateCount = analysis => analysis.candidate_count ?? analysisCandidates(analysis).length;
+const analysisLabel = analysis => analysis.mode === 'incremental' ? '增量分析' : '全片分析';
 const analysisCreatedAt = analysis => typeof analysis?.created_at === 'number' && Number.isFinite(analysis.created_at)
   ? analysis.created_at : -Infinity;
 export function groupVideoAnalyses(analyses) {
@@ -751,20 +759,21 @@ export function renderVideoAnalysisCard(doc, analysis, {reference = null, histor
   article.setAttribute('data-analysis-id', analysis.id);
   if (text(analysis.reference_id).trim()) article.setAttribute('data-reference-id', analysis.reference_id);
   const image = el(doc, 'div', 'video-card-placeholder');
-  image.append(el(doc, 'span', '', '▷'), el(doc, 'small', '', '参考分析')); article.append(image);
+  image.append(el(doc, 'span', '', '▷'), el(doc, 'small', '', analysisLabel(analysis))); article.append(image);
   const body = el(doc, 'div', 'card-body');
   body.append(button(doc, reference?.file_name || '参考视频分析', () => onOpen(analysis.id), {className: 'effect-title'}),
     el(doc, 'p', 'card-goal', text(analysis.goal).slice(0, 160) || '分析参考视频中的可学习效果片段。'),
     el(doc, 'span', 'badge', analysisState(analysis)));
   const count = analysisCandidateCount(analysis);
   if (analysis.error) body.append(el(doc, 'p', 'small muted', '分析执行信息：' + (analysis.error.code ?? analysis.error)));
-  body.append(el(doc, 'div', 'card-meta', history.length + ' 次分析 · ' + (count ? count + ' 个候选片段' : '候选片段尚未生成')),
+  body.append(el(doc, 'div', 'card-meta', history.length + ' 次分析 · ' + analysisLabel(analysis) + ' · '
+    + (count ? count + ' 个候选片段' : analysis.state === 'completed' ? '本次无候选片段' : '候选片段尚未生成')),
     button(doc, '查看分析与候选', () => onOpen(analysis.id)));
   article.append(body); return article;
 }
 export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null, locked = false,
   history = [analysis], historyPage = null, onHistoryPage = () => {}, onSelectAnalysis = () => {},
-  onBack = () => {}, onStop = () => {}, onChoose = () => {}, backLabel = '返回视频学习库'} = {}) {
+  onBack = () => {}, onStop = () => {}, onConfigure = null, onChoose = () => {}, backLabel = '返回视频学习库'} = {}) {
   reference = analysis.reference_observation ?? reference;
   const fragment = doc.createDocumentFragment(), header = el(doc, 'div', 'detail-heading'), intro = el(doc, 'div');
   intro.append(el(doc, 'p', 'eyebrow', '参考视频分析'), el(doc, 'h1', '', reference?.file_name || '参考视频分析'),
@@ -775,7 +784,8 @@ export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null
   const historyList = el(doc, 'ol', 'video-history');
   for (const [index, attempt] of history.entries()) {
     const item = el(doc, 'li'), content = el(doc, 'div');
-    content.append(el(doc, 'strong', '', (index === 0 && !historyPage?.offset ? '最新分析' : '历史分析') + ' · ' + analysisState(attempt)),
+    content.append(el(doc, 'strong', '', (index === 0 && !historyPage?.offset ? '最新分析' : '历史分析') + ' · '
+      + analysisLabel(attempt) + ' · ' + analysisState(attempt)),
       el(doc, 'p', 'small muted', analysisDate(attempt)), el(doc, 'p', 'small muted', text(attempt.goal).slice(0, 160)));
     if (attempt.error) content.append(el(doc, 'p', 'small muted', '分析执行信息：' + (attempt.error.code ?? attempt.error)));
     const select = button(doc, attempt.id === analysis.id ? '正在查看' : '查看这次分析',
@@ -790,7 +800,27 @@ export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null
   fragment.append(attempts);
   const status = el(doc, 'div', 'video-status'); status.append(el(doc, 'strong', '', analysisState(analysis)),
     el(doc, 'p', 'small muted', (!historyPage?.offset && history[0]?.id === analysis.id ? '最新分析' : '正在查看分析') + ' · ' + analysisDate(analysis)),
-    el(doc, 'p', 'small muted', '先查看候选，再选择要学习的片段。选择只填写需求，点击“开始视频学习”才会制作。'));
+    el(doc, 'p', 'small muted', analysisLabel(analysis)));
+  if (analysis.mode === 'incremental' && analysis.incremental) {
+    const stats = analysis.incremental;
+    status.append(el(doc, 'p', 'small', '此前 ' + stats.previous_analyses + ' 次分析 · 已观察 ' + stats.observed_points
+      + ' 个采样点 · 已学习 ' + stats.learned_ranges + ' 个时段 · 原有 ' + stats.previous_candidates + ' 个候选'));
+    if (!analysisIsActive(analysis) || stats.new_points > 0) {
+      status.append(el(doc, 'p', 'small', analysis.stop_reason === 'no_new_frames'
+        ? '无新增画面，本次未调用模型。' : '本次新增 ' + stats.new_points + ' 个采样点'));
+    }
+    const windows = rows(stats.focus_windows);
+    if (windows.length) {
+      const focus = stateKey(el(doc, 'details', 'technical-details'), viewKey('analysis', analysis.id, 'focus'));
+      focus.append(el(doc, 'summary', '', '重点时段（' + windows.length + '）'));
+      for (const window of windows) focus.append(el(doc, 'p', 'small', window.start_seconds + '–' + window.end_seconds
+        + ' 秒 · 画面变化强度 ' + window.score));
+      status.append(focus);
+    }
+  }
+  if (onConfigure && analysis.reference_id && !analysisIsActive(analysis)) {
+    status.append(button(doc, '设置下一次分析', onConfigure, {disabled: locked}));
+  }
   if (!['completed', 'failed', 'cancelled'].includes(analysis.state)) status.append(button(doc, '停止本次分析', onStop,
     {disabled: locked || analysis.state === 'stopping'}));
   if (analysis.error) status.append(el(doc, 'p', 'small muted', '分析执行信息：' + (analysis.error.code ?? analysis.error)));
@@ -800,21 +830,52 @@ export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null
     : videoFigure(doc, '完整参考视频', referenceUrl(reference, root),
       reference.file_name + ' · ' + Number(reference.duration_seconds).toFixed(1) + ' 秒', root, null,
       viewKey('analysis', analysis.id, reference.id, 'reference')));
+  const aesthetics = renderAestheticReview(doc, analysis.result?.analysis?.aesthetics, '原片采样');
+  if (aesthetics) fragment.append(stateKey(aesthetics, viewKey('analysis', analysis.id, 'aesthetics')));
   const candidates = analysisCandidates(analysis), section = el(doc, 'section', 'video-analysis-candidates');
-  section.append(el(doc, 'h2', '', '候选学习片段' + (candidates.length ? '（' + candidates.length + '）' : '')),
-    el(doc, 'p', 'small muted', '范围来自采样画面分析，开始制作前请核对片段边界与学习目标。'));
-  if (!candidates.length) section.append(el(doc, 'p', 'muted', analysis.state === 'completed'
-    ? '本次没有产生候选片段。可返回新建视频学习，按明确的时间范围填写目标。' : '本次尚无候选片段。进度更新后会在这里展示。'));
-  for (const [index, candidate] of candidates.entries()) {
-    const row = el(doc, 'article', 'panel video-analysis-candidate');
-    row.append(el(doc, 'h3', '', candidate.title), el(doc, 'p', 'badge', candidate.start_seconds + '–' + candidate.end_seconds + ' 秒'),
-      el(doc, 'p', '', candidate.learning_goal));
-    if (candidate.difficulty) {
-      const difficulty = stateKey(el(doc, 'details', 'technical-details'), viewKey('analysis', analysis.id, index, 'difficulty'));
-      difficulty.append(el(doc, 'summary', '', '难点与核对重点'), el(doc, 'p', 'small muted', candidate.difficulty)); row.append(difficulty);
+  const merged = rows(analysis.merged_candidates), list = el(doc, 'div');
+  section.append(el(doc, 'h2', '', '候选学习片段' + (!merged.length && candidates.length ? '（' + candidates.length + '）' : '')));
+  const renderCandidates = combined => {
+    list.replaceChildren();
+    const entries = combined ? merged : candidates.map((segment, segment_index) => ({analysis_id: analysis.id, segment_index, segment}));
+    if (!entries.length) list.append(el(doc, 'p', 'muted', analysis.state === 'completed'
+      ? '本次没有产生候选片段。' : '本次尚无候选片段。'));
+    for (const {analysis_id: source, segment_index: index, segment: candidate} of entries) {
+      const row = el(doc, 'article', 'panel video-analysis-candidate');
+      if (combined) {
+        const attempt = history.find(item => item.id === source);
+        const origin = source === analysis.id ? '本次分析' : attempt ? analysisDate(attempt) : '历史分析 ' + source.slice(0, 8);
+        row.append(el(doc, 'p', 'small muted', origin + ' · 片段 ' + (index + 1)));
+      }
+      row.append(el(doc, 'h3', '', candidate.title), el(doc, 'p', 'badge', candidate.start_seconds + '–' + candidate.end_seconds + ' 秒'),
+        el(doc, 'p', '', candidate.learning_goal));
+      if (candidate.learning_value) {
+        const values = el(doc, 'dl', 'video-learning-value');
+        for (const [key, label] of [['aesthetic', '美感'], ['technical', '技法'], ['transfer', '迁移'], ['novelty', '新意']]) {
+          const value = text(candidate.learning_value[key]).trim();
+          if (value) values.append(el(doc, 'dt', '', label), el(doc, 'dd', '', value));
+        }
+        row.append(values);
+      }
+      if (candidate.difficulty) {
+        const difficulty = stateKey(el(doc, 'details', 'technical-details'), viewKey('analysis', source, index, 'difficulty'));
+        difficulty.append(el(doc, 'summary', '', '难点与核对重点'), el(doc, 'p', 'small muted', candidate.difficulty)); row.append(difficulty);
+      }
+      row.append(button(doc, '选择这个片段', () => onChoose(index, source), {disabled: locked})); list.append(row);
     }
-    row.append(button(doc, '选择这个片段', () => onChoose(index), {disabled: locked})); section.append(row);
-  }
+  };
+  if (merged.length) {
+    const tabs = el(doc, 'div', 'video-analysis-buttons');
+    const choose = combined => {
+      current.setAttribute('aria-pressed', String(!combined));
+      all.setAttribute('aria-pressed', String(combined));
+      renderCandidates(combined);
+    };
+    const current = button(doc, '本次候选（' + candidates.length + '）', () => choose(false));
+    const all = button(doc, '合并去重（' + merged.length + '）', () => choose(true));
+    tabs.append(current, all); section.append(tabs); choose(!candidates.length);
+  } else renderCandidates(false);
+  section.append(list);
   fragment.append(section, jsonSection(doc, '实际观察范围与完整分析', analysis, false, viewKey('analysis', analysis.id, 'record')));
   return fragment;
 }
@@ -1037,6 +1098,11 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     $('video-reference').disabled = locked || source !== 'upload';
     $('video-saved-reference').disabled = locked || source !== 'saved';
     $('video-reference-source').disabled = locked;
+    const saved = source === 'saved' && Boolean($('video-reference-id').value);
+    $('video-analyze-incremental').hidden = !saved;
+    $('video-incremental-note').hidden = !saved;
+    $('video-analyze-incremental').disabled = !saved || locked || !controller.enabled();
+    $('video-analyze').disabled = locked || !controller.enabled();
   };
   const show = mode => {
     const leavingHome = mode !== shown && shown === 'home';
@@ -1357,10 +1423,19 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
         reference: getReference(analysis.reference_id), onSelectAnalysis: (id, ref) => openAnalysis(id, analysisReturnTo, ref, historyReferenceId),
         ownerKey: state.owner_key, locked: controller.locked(), backLabel: analysisReturnTo === 'form' ? '返回填写需求' : '返回视频学习库',
         onBack: () => { show(analysisReturnTo); render(controller.state); }, onStop: () => void controller.stopAnalysis(analysis),
-        onChoose: index => {
+        onConfigure: () => {
+          if (controller.locked() || selectedAnalysisId !== analysis.id) return;
+          if (analysisReturnTo !== 'form' || formMode) openForm(); else show('form');
+          selectSavedReference(analysis.reference_id, analysis.reference_observation);
+          $('video-analysis-minutes').focus();
+        },
+        onChoose: (index, source) => {
           const current = controller.state.catalog?.pagination ? selectedAnalysis
             : rows(currentCatalog(controller.state)?.analyses).find(row => row.id === selectedAnalysisId);
-          const candidate = analysisCandidates(current)[index]; if (!current || !candidate || controller.locked()) return;
+          if (!current || current.id !== analysis.id || controller.locked()) return;
+          const candidate = source === current.id ? analysisCandidates(current)[index]
+            : rows(current.merged_candidates).find(row => row.analysis_id === source && row.segment_index === index)?.segment;
+          if (!candidate) return;
           if (analysisReturnTo !== 'form' || formMode) openForm(); else show('form');
           controller.clearAnalysis();
           selectSavedReference(current.reference_id, current.reference_observation);
@@ -1368,7 +1443,7 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
           $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
           $('video-name').value = candidate.title; $('video-goal').value = candidate.learning_goal;
           $('video-start').value = candidate.start_seconds; $('video-end').value = candidate.end_seconds;
-          $('video-analysis-id').value = current.id; $('video-segment-index').value = index;
+          $('video-analysis-id').value = source; $('video-segment-index').value = index;
           controller.setMessage('已选择候选片段。请核对目标和预算，再点击“开始视频学习”。');
         }});
       }
@@ -1389,6 +1464,7 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
     controller.clearAnalysis();
     formMode = mode; clearPreview(); $('video-form').reset(); $('video-reference-preview').replaceChildren(); $('video-reference-preview').hidden = true;
     $('video-reference-id').value = ''; $('video-saved-reference').value = '';
+    $('video-analysis-id').value = ''; $('video-segment-index').value = '';
     selectionReference = null; pickerPage = null; pickerLoaded = false; pickerEpoch++;
     $('video-new-fields').hidden = Boolean(mode); $('video-feedback-label').hidden = !mode || ['retry', 'transfer'].includes(mode);
     $('video-transfer-fields').hidden = mode !== 'transfer';
@@ -1482,15 +1558,17 @@ export function mountVideoLibrary(doc, {root = new URL('./', globalThis.location
   for (const id of ['video-start', 'video-end', 'video-reference']) $(id).addEventListener('input', () => {
     $('video-analysis-id').value = ''; $('video-segment-index').value = '';
   });
-  $('video-analyze').addEventListener('click', async () => {
+  const analyze = async analysis_mode => {
     try {
       await analyzeVideoSelection(controller, {reference_id: $('video-reference-id').value, goal: $('video-goal').value,
         reference_source: $('video-reference-source').value, source_url: $('video-source-url').value,
-        analysis_minutes: $('video-analysis-minutes').value}, $('video-reference').files?.[0], referenceId => {
+        analysis_mode, analysis_minutes: $('video-analysis-minutes').value}, $('video-reference').files?.[0], referenceId => {
           selectSavedReference(referenceId, controller.state.analysis?.reference_observation);
         });
     } catch (error) {controller.setMessage(errorMessage(error));}
-  });
+  };
+  $('video-analyze').addEventListener('click', () => analyze('full'));
+  $('video-analyze-incremental').addEventListener('click', () => analyze('incremental'));
   $('video-form').addEventListener('submit', async event => {
     event.preventDefault(); if (controller.locked()) return;
     const fields = Object.fromEntries(new FormData($('video-form')));

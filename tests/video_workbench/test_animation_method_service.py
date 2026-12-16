@@ -435,6 +435,20 @@ def test_uncertain_submit_reconciles_original_without_resubmission(work):
     assert len(creator.submissions) == len(set(creator.submissions)) == 2
 
 
+@pytest.mark.parametrize('stage', ['prepare', 'read'])
+def test_failed_sampling_stops_before_review_and_keeps_candidate(work, monkeypatch, stage):
+    service, _, reviewer, renderer = work
+    def invalid(*args, **kwargs):
+        raise ServiceError('visual_sampling_operation_conflict', 409)
+    monkeypatch.setattr(renderer, 'prepare_sampling',
+        invalid if stage == 'prepare' else lambda *a, **k: {'operation_id': 'sample'}, raising=False)
+    monkeypatch.setattr(renderer, 'read_sampling', invalid, raising=False)
+    row = finish(service, start(service)['id'])
+    assert row['state'] == 'failed' and row['error'] == 'animation_method_review_sampling_failed'
+    assert not reviewer.submissions and len(row['candidates']) == 1
+    assert service.commissions.get('developer', row['id'])['summary']['code'] == 'visual_sampling_operation_conflict'
+
+
 def test_failed_render_stops_instead_of_pump_loop(work):
     service, _, reviewer, renderer = work
     renderer.failed = True

@@ -6,6 +6,8 @@ from .animation_creation_service import _run_lock
 from .picture_learning_store import TERMINAL, identifier, new_id, owner_id, require
 from .picture_learning_service import _text, REMOTE_ACTIVE
 from .video_learning_media import LIMITATIONS
+from .video_learning_incremental import (analysis_guidance, freeze_history, incremental_public,
+    new_frames, plan_incremental)
 from .remote_reference_service import remote_reference, MAX_OBSERVATION_REQUESTS, MAX_SUPPLEMENTAL_FRAMES, normalized_crop
 
 
@@ -18,7 +20,9 @@ class VideoLearningAnalysis:
         owner_id(owner)
         reference = self._reference(owner, reference_id)
         require(type(body) is dict and {'request_id'} <= set(body)
-            <= {'request_id', 'goal', 'max_seconds'}, 'video_learning_analysis_request_invalid')
+            <= {'request_id', 'goal', 'max_seconds', 'mode'}
+            and body.get('mode', 'standard') in ('standard', 'incremental'),
+            'video_learning_analysis_request_invalid')
         identifier(body['request_id'])
         require(self.reviewer is not None, 'video_learning_analysis_unavailable', 503)
         kind = 'reference-analysis:' + reference_id
@@ -41,6 +45,8 @@ class VideoLearningAnalysis:
             sample_count=(REMOTE_ANALYSIS_OVERVIEW_SAMPLES if remote_reference(reference)
                 else UPLOADED_ANALYSIS_OVERVIEW_SAMPLES), frame_observation='sampled_frames_only',
             audio_observation='unverified', input_boundary='frozen_for_entire_analysis')
+        if body.get('mode') == 'incremental':
+            frozen['incremental'] = freeze_history(self.store, owner, reference)
         value = dict(id=identity, owner=owner, request_id=body['request_id'], reference_id=reference_id,
             frozen=frozen, frozen_sha256=digest(frozen), state='queued', operation_status='reserved',
             input=None, input_sha256=None, input_refs=None, observation=None, job_id=None,
@@ -67,6 +73,8 @@ class VideoLearningAnalysis:
             verification_scope='sampled_frames_only', continuous_motion_verified=False,
             audio_verified=False, creation_started=False)
         result['candidates'] = deepcopy(result['candidate_segments'])
+        if 'incremental' in value['frozen']:
+            incremental_public(value, result)
         result['observation_request_history'] = deepcopy(value.get('remote_observations', []))
         result['role_operations'] = [{key: item.get(key) for key in
             ('operation_id', 'job_id', 'input_sha256', 'status')} for item in value.get('role_operations', [])]
@@ -122,19 +130,32 @@ class VideoLearningAnalysis:
         reference = value['frozen']['reference']
         observed = value.get('observation')
         if observed is None:
+            selection = {}
+            if 'incremental' in value['frozen']:
+                if 'incremental_plan' not in value:
+                    value['incremental_plan'] = plan_incremental(self, value['frozen'])
+                    self._save_analysis(value)
+                times = value['incremental_plan']['times']
+                if not times:
+                    return None
+                selection['times'] = times
             if remote_reference(reference):
                 observed = self._remote_sample_reference(reference, 0, reference['duration_seconds'],
                     count=value['frozen']['sample_count'], deadline_at=value['deadline_at'],
-                    observation_scope=value['id']+'-overview')
+                    observation_scope=value['id']+'-overview', **selection)
             else:
                 observed = self._sample_media(value['owner'],'analysis-'+value['id'],
                     self.store.blob_path(reference['sha256']),
                     media_sha256=reference['sha256'], start_seconds=0,
                     end_seconds=reference['duration_seconds'], store=self.store,
-                    sample_count=value['frozen']['sample_count'], deadline_at=value['deadline_at'])
+                    sample_count=value['frozen']['sample_count'], deadline_at=value['deadline_at'], **selection)
         value['observation'] = observed
         duration = reference['duration_seconds']
         frames = self._purpose_frames(observed, 'reference')
+        if 'incremental' in value['frozen']:
+            frames = new_frames(value['frozen']['incremental'], frames)
+            if not frames:
+                return None
         sources = [self._remote_source_input(reference, 0, duration)] if remote_reference(reference) else []
         view = dict(work_kind='reproduction', frozen=dict(reference_sources=sources),
             remote_observations=value.get('remote_observations', []))
@@ -160,6 +181,14 @@ class VideoLearningAnalysis:
                     'Keep the same analysis deadline and existing supplemental frame/request limits. Do not repeat the whole-source overview, generate source or start creation.',
                     'Ground candidate intervals in the actual supplied frame IDs and report unobserved gaps or ambiguity in limitations.',
                 ])
+        if 'incremental' in value['frozen']:
+            supplied = document['observation']['frames']
+            guidance = analysis_guidance(value, supplied)
+            existing = document['constraints'].get('reference_analysis_sampling', {})
+            guidance['instructions'].extend(existing.get('instructions', []))
+            document['constraints']['reference_analysis_sampling'] = dict(guidance,
+                strategy=self.protocol.INCREMENTAL_STRATEGY, initial_sample_count=len(value['incremental_plan']['times']),
+                supplied_frame_count=len(supplied))
         return self._remote_document(view, document)
 
     def _analysis_observation_handoff(self, value, result, receipt):
@@ -244,6 +273,10 @@ class VideoLearningAnalysis:
                     return self._analysis_public(value)
                 if value['input'] is None:
                     value['input'] = self._analysis_document(value)
+                    if value['input'] is None:
+                        value.update(state='completed', operation_status='completed', stop_proven=True,
+                            stop_reason='no_new_frames')
+                        return self._analysis_public(self._save_analysis(value))
                     self.protocol.validate_input(value['input'])
                     value['input_sha256'] = digest(value['input'])
                     self._save_analysis(value)
@@ -301,6 +334,8 @@ class VideoLearningAnalysis:
                 else:
                     result = self.reviewer.collect(job['job_id'], value['input_sha256'], value['input'])
                     self.protocol.validate_result(result, value['input_sha256'], value['input'])
+                    from agent_service.evaluation_skills import check_review_contract
+                    check_review_contract(result, value.get('evaluation_skill_binding'))
                     receipt = self.reviewer.model_frame_receipt(job['job_id'])
                     expected = {frame['sha256'] for frame in value['input']['observation']['frames']}
                     received = {frame.get('sha256') for frame in receipt.get('images', [])

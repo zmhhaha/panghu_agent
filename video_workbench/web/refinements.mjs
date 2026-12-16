@@ -64,6 +64,31 @@ export function createRefinementRequest(project,source,kind,fields,sequence,{req
   return {path:pathFor(project.id),body};
 }
 
+export function appendAesthetics(node, parent, review, label = '视觉美学评价') {
+  const batches = review.aesthetic_batches ?? (review.aesthetics ? [review] : []);
+  if (!batches.length) return;
+  const details = node('details');
+  details.append(node('summary',label));
+  const dimensions = {composition:'构图',color_light:'色彩与光影',depth:'空间层次',material_detail:'材质与细节',style:'风格统一性'};
+  const labels = {positive:'表现良好',advisory:'建议',visible_harm:'可见问题',insufficient_evidence:'证据不足'};
+  for (const [index,batch] of batches.entries()) {
+    if (batches.length > 1) details.append(node('strong','第 ' + (index + 1) + ' 组画面'));
+    for (const [key,title] of Object.entries(dimensions)) {
+      const finding = batch.aesthetics?.[key];
+      if (!finding) continue;
+      const frames = (finding.frame_ids ?? []).map(id => {
+        const t = batch.times?.[id];
+        return Number.isFinite(t) ? t.toFixed(2) + ' 秒' : id;
+      });
+      details.append(node('p',title + ' · ' + (labels[finding.status] ?? '待核实') +
+        (frames.length ? ' · ' + frames.join('、') : ''), 'field-note'));
+      details.append(node('p', finding.evidence));
+      if (finding.suggestion) details.append(node('p', finding.suggestion));
+    }
+  }
+  parent.append(details);
+}
+
 export function createRefinementsPanel({document,getContext,request,refresh,onError,onSuccess,onChange=()=>{},onMediaPlay=()=>{},
   storage=globalThis.localStorage,makeRequestId=()=>`film-refinement:${globalThis.crypto.randomUUID()}`}) {
   const cache=new Map(),selected=new Map(),drafts=new Map(),unresolved=new Map(),busy=new Set(),readErrors=new Map(),tickets=new Map();
@@ -411,6 +436,7 @@ export function createRefinementsPanel({document,getContext,request,refresh,onEr
       }
       if (row.review) {
         entry.append(node('p',row.review.summary??'已保存画面检查结果。'));
+        appendAesthetics(node, entry, row.review);
         for (const check of row.review.checks??[]) {
           if (CHECK_LABEL[check.check] && CHECK_STATUS[check.status]) {
             entry.append(node('p',`${CHECK_LABEL[check.check]} · ${CHECK_STATUS[check.status]}`,'field-note'));

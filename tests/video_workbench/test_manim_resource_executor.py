@@ -57,6 +57,12 @@ class DockerBoundary:
     def command(self, arguments, timeout, log_path=None):
         self.calls.append(list(arguments))
         if arguments[:2] == ['image', 'inspect']:
+            if self.failure == 'inspect_timeout_once' and len(self.calls) == 1:
+                raise module.subprocess.TimeoutExpired(arguments, timeout)
+            if self.failure == 'inspect_once' and len(self.calls) == 1 or self.failure == 'inspect_always':
+                return dict(code=1, out='', err='Connection reset by peer')
+            if self.failure == 'missing_image':
+                return dict(code=1, out='', err='No such image: private-image')
             inspected = dict(image_id=CONFIG, repo_digests=[IMAGE.split(':latest@')[0] + '@sha256:' + 'a' * 64])
             if self.failure == 'wrong_image':
                 inspected['repo_digests'] = []
@@ -74,6 +80,8 @@ class DockerBoundary:
                 value['owner'] = 'foreign'
             if self.failure == 'crash_create_response':
                 raise AbruptCrash()
+            if self.failure == 'create_response_lost':
+                return dict(code=1, out='', err='Connection reset by peer')
             return dict(code=0, out=CONTAINER, err='')
         if arguments[:2] == ['container', 'inspect']:
             value = next((value for name, value in self.containers.items()
@@ -99,6 +107,8 @@ class DockerBoundary:
             assert self.release.wait(10)
         if self.failure == 'crash_running':
             raise AbruptCrash()
+        if self.failure == 'start_unreachable':
+            raise OSError('Connection reset by peer')
         if self.failure == 'execution_failure':
             value.update(running=False, exit_code=1)
             raise ServiceError('synthetic_worker_failure', 409)
@@ -192,15 +202,63 @@ def test_existing_operation_cannot_change_scope_source_recipe_or_image(tmp_path,
     assert backend.creates == 1
 
 
-@pytest.mark.parametrize('failure', ['wrong_image', 'execution_failure', 'extra_file', 'oom'])
+@pytest.mark.parametrize('failure', ['inspect_once', 'inspect_timeout_once'])
+def test_transient_inspect_repeats_only_before_one_create_and_start(tmp_path, monkeypatch, failure):
+    backend = DockerBoundary(monkeypatch, failure=failure)
+    instance = executor(tmp_path)
+    result = instance.execute(plan())
+    assert result['status'] == 'completed' and result['automatic_retry'] is False
+    assert backend.calls[0] == backend.calls[1] == ['image', 'inspect', '--format', module.docker._IMAGE_FORMAT, IMAGE]
+    assert backend.calls[2][:2] == ['container', 'create']
+    assert backend.creates == backend.starts == backend.removes == 1
+    assert '--pull=never' in backend.create_arguments
+
+
+@pytest.mark.parametrize('failure,expected,inspects', [
+    ('inspect_always', 'manim_resource_executor_image_inspect_failed', 2),
+    ('missing_image', 'manim_resource_executor_image_inspect_failed', 1),
+    ('wrong_image', 'manim_resource_executor_image_changed', 1),
+])
+def test_inspect_failure_never_creates_pulls_or_resubmits(tmp_path, monkeypatch, failure, expected, inspects):
+    backend = DockerBoundary(monkeypatch, failure=failure)
+    instance = executor(tmp_path)
+    result = instance.execute(plan())
+    assert result['status'] == 'failed' and result['error'] == expected
+    assert result['stop_proven'] and result['cleanup']['status'] == 'not_submitted'
+    assert instance.execute(plan()) == instance.recover(**BINDING) == result
+    assert [command[:2] for command in backend.calls] == [['image', 'inspect']] * inspects
+
+
+def test_cancel_between_inspects_never_reaches_create(tmp_path, monkeypatch):
+    backend = DockerBoundary(monkeypatch, failure='inspect_once')
+    instance = executor(tmp_path)
+    monkeypatch.setattr(module.time, 'sleep', lambda seconds: instance.cancel(**BINDING))
+    result = instance.execute(plan())
+    assert result['status'] == 'cancelled' and result['stop_proven']
+    assert len(backend.calls) == 1 and not backend.creates
+
+
+@pytest.mark.parametrize('failure,expected,starts', [
+    ('create_response_lost', 'manim_resource_executor_container_create_failed', 0),
+    ('start_unreachable', 'manim_resource_executor_container_failed', 1),
+])
+def test_docker_command_failure_is_bound_to_stage_without_retry(tmp_path, monkeypatch, failure, expected, starts):
+    backend = DockerBoundary(monkeypatch, failure=failure)
+    instance = executor(tmp_path)
+    result = instance.execute(plan())
+    assert result['status'] == 'failed' and result['error'] == expected and result['stop_proven']
+    assert instance.execute(plan()) == instance.recover(**BINDING) == result
+    assert backend.creates == backend.removes == 1 and backend.starts == starts
+
+
+@pytest.mark.parametrize('failure', ['execution_failure', 'extra_file', 'oom'])
 def test_known_failure_never_returns_assets_or_reexecutes(tmp_path, monkeypatch, failure):
     backend = DockerBoundary(monkeypatch, failure=failure)
     instance = executor(tmp_path)
     result = instance.execute(plan())
     assert result['status'] == 'failed' and result['stop_proven']
     assert result['generated_assets'] is None and result['error']
-    assert result['error'] == {'wrong_image': 'manim_resource_executor_image_changed',
-        'execution_failure': 'synthetic_worker_failure',
+    assert result['error'] == {'execution_failure': 'synthetic_worker_failure',
         'extra_file': 'manim_resource_file_inventory_invalid',
         'oom': 'manim_resource_executor_exit_invalid'}[failure]
     before = len(backend.calls)

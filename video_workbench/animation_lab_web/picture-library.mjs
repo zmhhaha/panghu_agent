@@ -1,3 +1,4 @@
+import {renderAestheticReview} from './model.mjs';
 import {PICTURE_API, MAX_REFERENCE_BYTES, buildPictureProject, buildPictureExperiment, buildPictureAnimation, validateReferenceFile,
   pictureAssetUrl, pictureCandidates, latestPictureExperiment, pictureProjectState, pictureState,
   pictureIsActive, pictureDefaultCandidate, pictureCandidateRole,
@@ -478,6 +479,8 @@ function reviewPanel(doc, review) {
     for (const item of items) list.append(el(doc, 'li', '', typeof item === 'string' ? item : text(item.description) || text(item.issue) || JSON.stringify(item)));
     panel.append(list);
   }
+  const aesthetics = renderAestheticReview(doc, review.aesthetics);
+  if (aesthetics) panel.append(aesthetics);
   panel.append(jsonSection(doc, '查看完整评审记录', review)); return panel;
 }
 export function renderPictureCard(doc, project, {root, onOpen}) {

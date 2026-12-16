@@ -202,9 +202,14 @@ def validate_result(document, input_sha256, input_document=None):
             _require(event['time'] + event['duration'] <= input_document['constraints']['duration_seconds'])
     if mode == 'review':
         opinion = document['review']
-        _require(type(opinion) is dict and set(opinion) ==
+        _require(type(opinion) is dict and set(opinion) - {'aesthetics'} ==
             {'summary', 'outcome', 'preferred_candidate_id', 'criteria_results',
              'remaining_issues', 'next_guidance', 'limitations'})
+        if 'aesthetics' in opinion:
+            from ..evaluation_skills import validate_aesthetics
+            _require(input_document is not None, 'animation_method_input_required')
+            validate_aesthetics(opinion, input_document['observation']['frames'],
+                candidate_id=input_document['comparison']['candidate_id'])
         _require(opinion['outcome'] in {'improved', 'regressed', 'equal', 'inconclusive', 'goal_met'})
         for key in ('summary', 'next_guidance'):
             _text(opinion[key], 16000, empty=key == 'next_guidance')
@@ -335,4 +340,7 @@ class VideoAnimationMethodProfile:
                  'animation_method_input_binding_mismatch')
         raw = decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES))
         result = validate_result(raw, envelope.task['input_sha256'], context)
+        if self.review:
+            from ..evaluation_skills import check_review_contract
+            check_review_contract(result, envelope.task.get('evaluation_skill_binding'))
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result))]

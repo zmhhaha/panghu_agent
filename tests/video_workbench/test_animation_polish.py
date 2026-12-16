@@ -7,11 +7,13 @@ from uuid import UUID
 import pytest
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.evaluation_skills import AESTHETIC_DIMENSIONS
 from agent_service.profiles import video_animation_create as creation
 from agent_service.profiles import video_animation_review as visual
 from video_workbench.animation_polish import AnimationPolishCoordinator
 from video_workbench.animation_revision_store import AnimationRevisionStore
 from video_workbench.animation_observation import load_bundle
+from combined_review_fixture import repository
 from test_animation_review_gateway import PNG, visual_document, creation_document, result_document
 
 
@@ -227,6 +229,41 @@ def test_issue_free_review_verifies_original_source_without_a_creator_attempt(wo
     operations = work['store'].operations(work['lineage']['id'])
     assert [row['stage'] for row in operations] == ['review', 'verification']
     assert operations[-1]['result']['source_sha256'] == work['kwargs']['base_source']['source_sha256']
+
+
+def test_combined_polish_rejects_missing_aesthetics_on_collection(work, tmp_path):
+    work['kwargs']['evaluation_skill_binding'] = repository(tmp_path).freeze('production-review')
+    assert step(work)['state'] == 'submitted'
+    work['reviewer'].complete()
+    assert step(work)['state'] == 'failed'
+    saved = work['store'].operation(work['lineage']['id'] + ':review')
+    assert saved['result']['error'] == 'evaluation_aesthetics_binding_mismatch'
+    assert work['creator'].calls == work['renderer'].calls == []
+
+
+def test_combined_polish_checks_saved_review_before_revision(work, tmp_path, monkeypatch):
+    work['kwargs']['evaluation_skill_binding'] = repository(tmp_path).freeze('production-review')
+    assert step(work)['state'] == 'submitted'
+    reviewer = work['reviewer']
+    reviewer.complete()
+    reviewer.result['aesthetics'] = {name: dict(status='insufficient_evidence', frame_ids=[],
+        evidence='No detail in these synthetic samples.', suggestion='') for name in AESTHETIC_DIMENSIONS}
+    assert step(work)['state'] == 'stage_completed'
+    store = AnimationRevisionStore(work['store'].path)
+    work['store'] = store
+    reserve = store.reserve
+    def stale_review(*args, **kwargs):
+        operation = reserve(*args, **kwargs)
+        operation['result']['review'].pop('aesthetics')
+        return operation
+    with monkeypatch.context() as patch:
+        patch.setattr(store, 'reserve', stale_review)
+        with pytest.raises(ServiceError, match='evaluation_aesthetics_binding_mismatch'):
+            step(work)
+    assert work['creator'].calls == work['renderer'].calls == []
+    assert step(work)['stage'] == 'revision'
+    assert work['creator'].document['review']['aesthetics'] == reviewer.result['aesthetics']
+    assert reviewer.count('submit') == 1
 
 
 @pytest.mark.parametrize('stage', ['review', 'revision'])

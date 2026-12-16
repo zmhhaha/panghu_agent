@@ -31,6 +31,13 @@ STOP_REASONS = frozenset({
 })
 OUTCOMES = frozenset({"improved", "regressed", "equal", "inconclusive", "goal_met"})
 MAX_RECORD_BYTES = 4 * 1024 * 1024
+# The gallery needs the deletion snapshot fields, not the full model inputs
+# and frame observations. Keep the expression identical in SELECT and INDEX.
+GALLERY_OPERATION_FIELDS = (
+    "CASE WHEN json_valid(document) THEN "
+    "json_extract(document,'$.id','$.owner','$.commission_id','$.status',"
+    "'$.job_id','$.input_sha256','$.result_sha256') END"
+)
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _TABLES = frozenset({
     "animation_method_commissions", "animation_method_commission_requests",
@@ -123,6 +130,9 @@ class AnimationMethodCommissionStore:
                     owner TEXT NOT NULL, stage TEXT NOT NULL, idem TEXT NOT NULL,
                     request_sha256 TEXT NOT NULL, status TEXT NOT NULL, document TEXT NOT NULL,
                     UNIQUE(commission_id,idem))""",
+                f"""CREATE INDEX IF NOT EXISTS method_gallery_operations_v1 ON
+                    animation_method_commission_operations(
+                        owner,commission_id,id,status,{GALLERY_OPERATION_FIELDS})""",
                 """CREATE TABLE IF NOT EXISTS animation_method_commission_events(
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     commission_id TEXT NOT NULL REFERENCES animation_method_commissions(id),

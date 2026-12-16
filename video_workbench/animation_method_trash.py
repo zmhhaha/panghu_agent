@@ -115,20 +115,40 @@ class AnimationMethodTrash:
             statement + (' WHERE owner=?' if owner is not None else '') + ' ORDER BY rowid',
             (owner,) if owner is not None else ())]
 
-    def state(self, db, owner):
+    @staticmethod
+    def _gallery_operations(db, owner):
+        from .animation_method_commissions import GALLERY_OPERATION_FIELDS
+        rows = db.execute(f"""SELECT id,owner,commission_id,status,{GALLERY_OPERATION_FIELDS}
+            FROM commissions.animation_method_commission_operations
+            INDEXED BY method_gallery_operations_v1 WHERE owner=? ORDER BY rowid""", (owner,))
+        for identity, user, commission, status, raw in rows:
+            fields = json.loads(raw)
+            require(fields[:4] == [identity, user, commission, status],
+                    'animation_method_trash_record_changed', 409)
+            yield dict(id=identity, commission_id=commission, status=status,
+                       job_id=fields[4], input_sha256=fields[5], result_sha256=fields[6])
+
+    def state(self, db, owner, *, browse=False):
         # Match list_all(): effect grouping receives newest runs first and
         # presents each effect's history oldest first.
         runs = list(reversed(self.documents(db, 'commissions.animation_method_commissions', owner)))
-        ops = self.documents(db, 'commissions.animation_method_commission_operations', owner)
         identities = {r[0]: r[1:] for r in db.execute('SELECT id,owner,state FROM commissions.animation_method_commissions WHERE owner=?', (owner,))}
-        op_identities = {row[0]: row[1:] for row in db.execute('SELECT id,owner,commission_id,status '
-            'FROM commissions.animation_method_commission_operations WHERE owner=?', (owner,))}
+        by_id = {r['id']: r for r in runs}
         for run in runs:
             require(identities.get(run['id']) == (owner, run.get('state')) and run.get('owner') == owner
                 and run.get('frozen_sha256') == digest(run['frozen']),
                 'animation_method_trash_record_changed', 409)
-            run['operations'] = [op for op in ops if op['commission_id'] == run['id']]
+            run['operations'] = []
+        if browse:
+            ops = self._gallery_operations(db, owner)
+        else:
+            ops = self.documents(db, 'commissions.animation_method_commission_operations', owner)
+            op_identities = {row[0]: row[1:] for row in db.execute('SELECT id,owner,commission_id,status '
+                'FROM commissions.animation_method_commission_operations WHERE owner=?', (owner,))}
         for op in ops:
+            by_id[op['commission_id']]['operations'].append(op)
+            if browse:
+                continue
             require(op_identities.get(op['id']) == (owner, op.get('commission_id'), op.get('status'))
                 and op.get('commission_id') in identities
                 and op.get('owner') == owner and op.get('input_sha256') == digest(op['input'])
@@ -144,23 +164,7 @@ class AnimationMethodTrash:
                 require(op['input_resource_manifest'] == sorted(expected, key=lambda r: r['path'])
                     and op.get('input_resource_manifest_sha256') == digest(op['input_resource_manifest']),
                     'animation_method_trash_record_changed', 409)
-        entries = self.documents(db, 'animation_trash_entries', owner)
-        restorations = {r['entry_id']: r for r in self.documents(db, 'animation_trash_restorations', owner)}
-        by_id = {r['id']: r for r in runs}
-        hidden = set()
-        for entry in entries:
-            require(entry['owner'] == owner and entry['sha256'] == digest({k: v for k, v in entry.items()
-                if k != 'sha256'}), 'animation_method_trash_record_changed', 409)
-            if entry['id'] not in restorations:
-                for member in entry['members']:
-                    run = by_id.get(member['id'])
-                    require(run is not None and run['frozen_sha256'] == member['frozen_sha256'],
-                        'animation_method_trash_record_changed', 409)
-                    hidden.add(member['id'])
-            else:
-                restored = restorations[entry['id']]
-                require(restored.get('owner') == owner and restored.get('entry_sha256') == entry['sha256'],
-                    'animation_method_trash_record_changed', 409)
+        entries, restorations, hidden = self._visibility(db, owner, by_id)
         demos = self.documents(db, 'methods.animation_demonstrations', owner)
         memberships = self.documents(db, 'effect_memberships', owner)
         deletions = self.documents(db, 'commission_deletions', owner)
@@ -173,6 +177,38 @@ class AnimationMethodTrash:
         return dict(runs=runs, by_id=by_id, demos=demos, effects=effects,
                     hidden=hidden, legacy_hidden=_deleted_commission_ids(runs, deletions),
                     entries=entries, restorations=restorations)
+
+    def _visibility(self, db, owner, by_id, *, selected=None):
+        entries = self.documents(db, 'animation_trash_entries', owner)
+        restorations = {r['entry_id']: r for r in self.documents(db, 'animation_trash_restorations', owner)}
+        hidden = set()
+        for entry in entries:
+            require(entry['owner'] == owner and entry['sha256'] == digest({k: v for k, v in entry.items()
+                if k != 'sha256'}), 'animation_method_trash_record_changed', 409)
+            if entry['id'] not in restorations:
+                for member in entry['members']:
+                    if selected is not None and member['id'] != selected:
+                        continue
+                    run = by_id.get(member['id'])
+                    require(run is not None and run['frozen_sha256'] == member['frozen_sha256'],
+                        'animation_method_trash_record_changed', 409)
+                    hidden.add(member['id'])
+            else:
+                restored = restorations[entry['id']]
+                require(restored.get('owner') == owner and restored.get('entry_sha256') == entry['sha256'],
+                    'animation_method_trash_record_changed', 409)
+        return entries, restorations, hidden
+
+    def visible_media_run(self, db, owner, commission_id):
+        from .animation_method_service import _deleted_commission_ids
+        run = self.service.commissions._commission(db, owner, commission_id)
+        require(run['owner'] == owner and run['id'] == commission_id,
+                'animation_method_trash_record_changed', 409)
+        _, _, hidden = self._visibility(db, owner, {commission_id: run}, selected=commission_id)
+        deleted = self.documents(db, 'commission_deletions', owner)
+        require(commission_id not in hidden and not _deleted_commission_ids([run], deleted),
+                'animation_method_commission_not_found', 404)
+        return run
 
     def hidden(self, owner):
         with self.database() as db:
@@ -202,7 +238,7 @@ class AnimationMethodTrash:
         # Merely reusing that method in a new experiment does not protect it.
         return protected
 
-    def eligibility(self, db, state, scope, target_id):
+    def eligibility(self, db, state, scope, target_id, *, protected=None):
         if scope == 'commission':
             run = state['by_id'].get(target_id)
             require(run is not None, 'animation_method_commission_not_found', 404)
@@ -222,17 +258,21 @@ class AnimationMethodTrash:
             reasons.append('uncertain')
         if any(op['status'] not in OP_TERMINAL for r in members for op in r['operations']):
             reasons.append('active')
-        if {r['id'] for r in members} & self.protected(db, state):
+        if protected is None:
+            protected = self.protected(db, state)
+        if {r['id'] for r in members} & protected:
             reasons.append('protected')
         return dict(allowed=not reasons, reason_codes=sorted(set(reasons)),
                     snapshot_sha256=digest(snap), member_count=len(members),
                     requires_stop_check=True), members, title, snap
 
-    def views(self, owner):
+    def views(self, owner, *, browse=False):
         """Group before hiding, so deleting a root never renames an effect."""
-        from .animation_method_service import _sample_engine, _sample_index, _candidates, _public_url
+        from .animation_method_service import (_sample_engine, _sample_index, _candidates, _public_url,
+                                               _gallery_review_commission)
         with self.database() as db:
-            state = self.state(db, owner)
+            state = self.state(db, owner, browse=browse)
+            protected = self.protected(db, state)
             effects, membership = [], {}
             samples = _sample_index(state['demos'])
             for original in state['effects']:
@@ -242,7 +282,7 @@ class AnimationMethodTrash:
                 view = deepcopy(original)
                 view['commissions'] = remaining
                 for row in remaining:
-                    row['deletion'] = self.eligibility(db, state, 'commission', row['id'])[0]
+                    row['deletion'] = self.eligibility(db, state, 'commission', row['id'], protected=protected)[0]
                 if view['open_commission_id'] in state['hidden']:
                     usable = [r for r in remaining if r['best_candidate_id'] and r['state'] == 'completed']
                     chosen = max(usable or remaining, key=lambda r: (r['created_at'], r['id']))
@@ -253,10 +293,16 @@ class AnimationMethodTrash:
                     view.update(engine)
                     best = (dict(id=candidate['id'], media_url=_public_url(run['id'], candidate['id'], 'media'),
                         **engine) if candidate else None)
-                    view.update(open_commission_id=run['id'], request_id=run['request_id'], state=run['state'],
+                    view.update(open_commission_id=run['id'], request_id=run['request_id'],
+                        adopted_candidate_id=candidate['id'] if candidate else None,
                         best_candidate=best, media_url=best['media_url'] if best else None,
                         engines=[engine['engine']] if engine['engine'] else [])
-                view['deletion'] = self.eligibility(db, state, 'effect', view['id'])[0]
+                # Visible history is oldest first. Keep the preview and adoption tied
+                # to the representative, even when the latest attempt failed.
+                latest = remaining[-1]
+                view.update(latest_commission_id=latest['id'], state=latest['state'],
+                            review_commission_id=_gallery_review_commission(view, state['by_id']))
+                view['deletion'] = self.eligibility(db, state, 'effect', view['id'], protected=protected)[0]
                 effects.append(view)
                 for row in remaining:
                     membership[row['id']] = view

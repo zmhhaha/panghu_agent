@@ -95,6 +95,39 @@ function recordingHarness(status = 'ready') {
   return { ...h, recording, op, controls, action };
 }
 
+test('objective narration screening shows limited evidence and seeks the current take only', async () => {
+  const h = recordingHarness('awaiting_confirmation');
+  const [unit] = h.recording.units;
+  Object.assign(unit, {status: 'aligned', duration_seconds: 5, audio_sha256: 'a'.repeat(64), audio_url: '/api/v1/sound'});
+  unit.narration_review = {source: {recording_unit_id: unit.recording_unit_id, audio_sha256: unit.audio_sha256},
+    baseline: {recording_version: 'old'}, result: {mode: 'objective_only', skill_version: '0.1.2', objective: [
+      {candidate: 'X', metric: 'quiet_region_count', value: 1},
+      {candidate: 'X', metric: 'integrated_loudness', value: -15},
+      {candidate: 'X', metric: 'quiet_start', value: 2, scope: 'quiet-1'},
+      {candidate: 'X', metric: 'quiet_end', value: 2.3, scope: 'quiet-1'},
+      {candidate: 'Y', metric: 'true_peak', value: -4},
+    ]}};
+  await h.load();
+  const content = h.$('joint-plan-recording').textContent;
+  assert.match(content, /旁白客观检测 · 未进行听评/);
+  assert.match(content, /响度 -15 LUFS/);
+  assert.match(content, /同文上次录音 · 真峰值 -4 dBTP/);
+  const jump = h.controls().find(el => el.tagName === 'button' && el.textContent.startsWith('试听 2 秒'));
+  const player = h.controls().find(el => el.tagName === 'audio');
+  let plays = 0;
+  player.play = async () => plays++;
+  await jump.emit('click');
+  assert.equal(plays, 1);
+  assert.equal(player.currentTime, 1.65);
+  unit.audio_sha256 = 'b'.repeat(64);
+  h.recording.sha256 = 'c'.repeat(64);
+  await h.load();
+  await jump.emit('click');
+  assert.equal(plays, 1);
+  assert.doesNotMatch(h.$('joint-plan-recording').textContent, /旁白客观检测/);
+  assert.equal(posts(h).length, 0);
+});
+
 test('enabled manual narration always starts recording-first with no legacy toggle', async () => {
   const h = recordingHarness();
   h.state.data.operation = null;
@@ -143,6 +176,47 @@ test('silent planning moves from the script to visuals without recording a narra
   assert.equal(h.$('joint-plan-recording').hidden, true);
   assert.match(h.$('joint-plan-creative-steps').textContent, /分镜/);
   assert.doesNotMatch(h.$('joint-plan-creative-steps').textContent, /旁白/);
+});
+
+test('script rejection shows evidence, withholds confirmation and keeps revision available', async () => {
+  const h = recordingHarness('writing');
+  h.state.context.planningStep = 'writing';
+  h.op.staged.creative_steps = [{ step: 'narration', status: 'validated', output_sha256: 'a'.repeat(64),
+    result: { segments: [{ segment_id: 'queue', narration: '排队。', duration_seconds: 5 }] } }];
+  h.op.staged.awaiting_step = 'narration';
+  h.op.script_review = { status: 'revision_required', report: { summary: '正文应说明顺序',
+    findings: [{ severity: 'blocking', evidence: '[queue] 排队。', impact: '顺序不明确', recommendation: '说明先后' }] } };
+  await h.load();
+  const target = h.$('joint-plan-creative-steps');
+  assert.match(target.textContent, /文稿编审要求修改/);
+  assert.match(target.textContent, /\[queue\] 排队/);
+  const all = root => [root, ...root.children.flatMap(all)];
+  assert.equal(all(target).find(e => e.textContent === '确认文稿，进入配音').disabled, true);
+  assert.match(target.textContent, /打回修改/);
+  assert.equal(posts(h).length, 0);
+});
+
+test('assembly return posts a single rewrite decision for the latest rejected candidate', async () => {
+  const h = recordingHarness('confirmed');
+  const script = { status: 'approved' };
+  const review = { status: 'revision_required', report: { summary: '正文需纠正事实', findings: [] } };
+  Object.assign(h.op, { status: 'needs_input', version_id: 'v1', script_review: script, editorial_review: review });
+  h.state.context.planningStep = 'visuals';
+  h.state.data.versions = [{ ...version(), script_review: script, editorial_review: review, adoptable: false,
+    staged: { recording_first: structuredClone(h.recording) } }];
+  await h.load();
+  const target = h.$('joint-plan-review');
+  assert.match(target.textContent, /画面策划合稿编审/);
+  const all = root => [root, ...root.children.flatMap(all)];
+  const button = all(target).find(e => e.textContent === '退回旁白稿并重新编审');
+  assert.equal(button.disabled, true);
+  const note = all(button.parentElement).find(e => e.tagName === 'textarea');
+  note.value = '补上正确的时间';
+  await note.emit('input');
+  assert.equal(button.disabled, false);
+  await button.parentElement.emit('submit');
+  assert.deepEqual(posts(h).map(call => call.options.body), [
+    { action: 'revise_narration', expected_sha256: h.recording.sha256, notes: [note.value] }]);
 });
 
 test('narration confirmation, optional samples and main recording use separate explicit requests', async () => {

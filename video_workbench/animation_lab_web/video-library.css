@@ -44,6 +44,7 @@
   font-size: 14px;
 }
 .video-browse-switch .button:hover { color: var(--text); }
+.video-analysis-buttons .button[aria-pressed="true"],
 .video-browse-switch .button[aria-pressed="true"] {
   background: #26334f;
   border-color: #45557a;
@@ -147,7 +148,18 @@ a.video-film-name { display: inline; color: var(--accent); text-underline-offset
   gap: 8px;
   margin-top: 8px;
 }
+.video-analysis-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+.video-analysis-buttons .button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.video-analysis-candidate { margin-bottom: 14px; min-width: 0; }
+.video-analysis-candidate h3, .video-status { overflow-wrap: anywhere; }
+.video-learning-value {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px; margin: 14px 0; font-size: 14px;
+}
+.video-learning-value dt { color: var(--accent); }
+.video-learning-value dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 620px) {
+  .video-analysis-buttons .button { flex: 1 1 120px; padding-inline: 8px; }
   .video-browse-tools { align-items: flex-start; gap: 10px; }
   .video-browse-tools .search-label { flex-basis: 100%; }
   .video-film-header { grid-template-columns: 48px minmax(0, 1fr); gap: 3px 8px; padding: 9px 12px; }

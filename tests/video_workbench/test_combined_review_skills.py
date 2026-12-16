@@ -1,0 +1,131 @@
+"""Composite releases preserve one frame set, two criteria packages and separate results."""
+from copy import deepcopy
+import json
+
+import pytest
+
+from agent_service import evaluation_skills as skills
+from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.profiles.video_picture_learning import VideoPictureLearningProfile
+from agent_service.profiles.video_reference_learning import VideoReferenceLearningProfile
+from agent_service.profiles.video_animation_skill_method import VideoAnimationSkillMethodProfile
+from agent_service.profiles.video_animation_review import VideoAnimationReviewInputProfile
+from agent_service.deploy import evaluation_skill_release
+from video_workbench.animation_lab_review import build_review_messages, validate_review_output
+from combined_review_fixture import repository
+from test_animation_lab_review import request_fixture, review_fixture
+
+
+def assessment(frame):
+    return {key: dict(status='advisory', frame_ids=[frame], evidence='Low contrast edge',
+        suggestion='Try a stronger rim light') for key in skills.AESTHETIC_DIMENSIONS}
+
+
+@pytest.mark.parametrize('skill,profile', [
+    ('production-review', VideoAnimationReviewInputProfile()),
+    ('effect-review', VideoAnimationSkillMethodProfile(review=True)),
+    ('picture-learning-review', VideoPictureLearningProfile(review=True)),
+    ('video-learning-review', VideoReferenceLearningProfile(review=True)),
+])
+def test_review_prompt_consumes_both_versioned_packages_once(tmp_path, skill, profile):
+    repo = repository(tmp_path)
+    frozen = repo.freeze(skill)
+    task = dict(input_sha256='1'*64, evaluation_skill_binding=frozen)
+    prompt = profile.build_prompt(task)
+    assert len(canonical_bytes(task)) <= 32768
+    if skill == 'effect-review':
+        # Effect criteria also have an immutable slot in the input document.
+        policy = '\n'.join(row['text'] for row in skills._recipes()[skill]['anchors']
+            if row['surface'] == skills.EFFECT_INPUT_POLICY_SURFACE)
+        prompt += skills.apply_text(policy, frozen, surface=skills.EFFECT_INPUT_POLICY_SURFACE)
+    for package in (frozen, frozen['aesthetics']):
+        for path in ('references/guidance.md', *skills.EXAMPLE_FILES):
+            assert prompt.count(package['files'][path]) == 1
+    assert 'visible_harm' in prompt and all(key in prompt for key in skills.AESTHETIC_DIMENSIONS)
+    assert skills.receipt(frozen)['aesthetics']['sha256'] == frozen['aesthetics']['sha256']
+    assert repo.supports(skills.SCRIPT_SKILL_ID) and not repo.supports(skills.EDITORIAL_SKILL_ID)
+    assert not skills.configured_repository().supports(skills.SCRIPT_SKILL_ID)
+
+
+def test_replay_rejects_mixed_packages_or_changed_examples(tmp_path):
+    first = repository(tmp_path/'old')
+    second = repository(tmp_path/'new', version='test-v2')
+    snapshots = skills.EvaluationSkillSnapshots(tmp_path/'frozen')
+    original = snapshots.freeze('owner','job',first,'production-review')
+    assert snapshots.freeze('owner','job',second,'production-review') == original
+    changed = deepcopy(original)
+    changed['aesthetics'] = second.freeze(skills.AESTHETICS_SKILL_ID)
+    changed['sha256'] = digest({k:v for k,v in changed.items() if k!='sha256'})
+    with pytest.raises(ServiceError, match='release_mismatch'):
+        skills.validate_binding(changed)
+    (first.root/skills.AESTHETICS_SKILL_ID/'references/positive-cases.md').write_bytes(b'changed')
+    with pytest.raises(ServiceError, match='content_changed'):
+        first.freeze('production-review')
+    assert snapshots.get('owner', 'job') == original
+
+
+def test_combined_capability_uses_same_blinded_inputs_and_never_grants_approval(tmp_path):
+    request, images = request_fixture()
+    frozen = repository(tmp_path).freeze('capability-review')
+    messages = build_review_messages(request, images, evaluation_skill_binding=frozen)
+    content = messages[1]['content']
+    assert len([item for item in content if item['type']=='image_url']) == len(images)
+    assert 'aesthetics' in json.loads(content[0]['text'])['output_contract']
+    opinion = review_fixture(request)
+    with pytest.raises(ServiceError, match='aesthetics_binding'):
+        skills.check_review_contract(opinion, frozen)
+    opinion['aesthetics'] = assessment(opinion['comparison_frame_ids'][0])
+    validated = validate_review_output(opinion, request)
+    skills.check_review_contract(validated['opinion'], frozen)
+    assert not validated['human_approved'] and not validated['auto_adopt']
+    assert validated['opinion']['aesthetics'] == opinion['aesthetics']
+    with pytest.raises(ServiceError):
+        skills.check_review_contract(opinion, None)
+
+
+def test_assessment_requires_actual_output_evidence_and_all_dimensions():
+    frames = [dict(purpose='reference', frame_id='r'),dict(purpose='output', file_name='o')]
+    for invalid in ('r', 'unseen'):
+        with pytest.raises(ServiceError, match='evidence_invalid'):
+            skills.validate_aesthetics(dict(aesthetics=assessment(invalid)), frames)
+    report = assessment('o')
+    report['depth'].update(status='insufficient_evidence', frame_ids=[], suggestion='')
+    skills.validate_aesthetics(dict(aesthetics=report), frames)
+    report['style']['suggestion'] = ''
+    with pytest.raises(ServiceError, match='text_invalid'):
+        skills.validate_aesthetics(dict(aesthetics=report), frames)
+    del report['style']
+    with pytest.raises(ServiceError, match='dimensions_invalid'):
+        skills.validate_aesthetics(dict(aesthetics=report), frames)
+
+
+def test_compiler_checks_source_manifest_and_freezes_all_nine(tmp_path, monkeypatch):
+    fixture = repository(tmp_path/'fixture')
+    commit = 'b'*40
+    raw = {}
+    rows = []
+    for name in sorted(skills.CURRENT_SKILLS):
+        prefix = 'skills/evaluation/'+name
+        package = fixture.freeze(name)
+        files = dict(package['files'], **{'provenance.json': '{}'})
+        entries = []
+        for path, value in files.items():
+            key = prefix+'/'+path
+            raw[key] = value.encode()
+            entries.append(dict(path=key, bytes=len(raw[key]), sha256=skills._sha(raw[key])))
+        rows.append(dict(id=name,path=prefix,files=entries))
+    raw['catalog.json'] = canonical_bytes(dict(schema='panghu.skills.catalog.v1',skills=rows))
+
+    def git(source, *args):
+        if args[0] == 'remote':
+            return skills.SOURCE_REPOSITORY.encode()
+        if args[0] == 'rev-parse':
+            return commit.encode()
+        return raw[args[1].split(':',1)[1]]
+
+    monkeypatch.setattr(evaluation_skill_release, '_git', git)
+    report = evaluation_skill_release.build_release(tmp_path,tmp_path/'built',commit=commit,combined_reviews=True)
+    assert set(report['skills']) == skills.CURRENT_SKILLS and report['model_requests'] == 0
+    raw['skills/evaluation/visual-aesthetics-review/references/calibration.md'] = b'out of date'
+    with pytest.raises(ServiceError, match='source_catalog_changed'):
+        evaluation_skill_release.build_release(tmp_path,tmp_path/'changed',commit=commit,combined_reviews=True)

@@ -1,3 +1,4 @@
+import {renderAestheticReview} from './model.mjs';
 import {createMethodComparison} from './method-comparison.mjs';
 import {mountAuthoringControls, renderCapabilityLabels, matchesAuthoringTool, matchesVisualCreation,
   toolSearchText, resourceAuthoringRequest, DRAWING_LABELS, usesInkLandscape} from './authoring-tools.mjs';
@@ -258,7 +259,7 @@ export class MethodGalleryController {
   clearTimer() { if (this.timer !== null) this.unschedule(this.timer); this.timer = null; }
   queueRead() {
     this.clearTimer();
-    if (this.closed || this.state.error || this.state.pending) return;
+    if (this.closed || this.state.loading || this.state.busy || this.state.error || this.state.pending) return;
     const active = ACTIVE.has(this.state.detail?.state) || rows(this.state.catalog?.commissions).some(row => ACTIVE.has(row.state));
     if (active) this.timer = this.schedule(() => { this.timer = null; void this.refresh(); }, 3000);
   }
@@ -306,7 +307,7 @@ export class MethodGalleryController {
       }
       this.savePending(body); this.state.pending = body;
     } catch (error) { this.state.error = error.message; this.emit(); return false; }
-    ++this.epoch;
+    this.clearTimer(); ++this.epoch;
     this.state.busy = true; this.state.error = ''; this.state.notice = '正在提交本次实验…'; this.emit();
     try {
       const path = fields.transfer_commission_id ? API + 'commissions/' + encodeURIComponent(fields.transfer_commission_id) + '/transfer' : API + 'commissions';
@@ -335,6 +336,7 @@ export class MethodGalleryController {
   async mutate(action, body) {
     const detail = this.state.detail;
     if (!detail || detail.ui_preview || this.state.busy) return false;
+    this.clearTimer();
     this.state.busy = true; this.state.error = ''; this.emit();
     try {
       const value = await this.request(API + 'commissions/' + encodeURIComponent(detail.id) + '/' + action,
@@ -437,13 +439,53 @@ export function renderMethodMedia(doc, candidate, root, emptyText = '尚未生�
   }
   return stage;
 }
-export function renderMethodCard(doc, effect, root, onOpen) {
+function renderCardPreview(doc, candidate, root, observer) {
+  const url = methodAssetUrl(candidate.media_url ?? candidate.media?.url, root);
+  if (!url) return null;
+  const stage = element(doc, 'div', 'media-stage');
+  const title = text(candidate.title) || '完整效果样片';
+  let poster;
+  // Keep the video URL off the DOM until explicit playback; preload is only a hint.
+  const play = button(doc, '', () => {
+    if (poster) observer?.unobserve(poster);
+    const video = element(doc, 'video');
+    video.controls = true; video.playsInline = true;
+    video.setAttribute('aria-label', title);
+    video.addEventListener('error', () => {
+      play.title = '播放失败，重新播放';
+      play.setAttribute('aria-label', play.title + '：' + title);
+      stage.replaceChildren(play);
+    }, {once: true});
+    stage.replaceChildren(video);
+    video.src = url;
+    video.focus();
+    video.play().catch(() => {}); // Keep native controls if playback is blocked.
+  }, 'effect-preview');
+  play.title = '播放样片';
+  play.setAttribute('aria-label', play.title + '：' + title);
+  if (url.endsWith('/media')) {
+    poster = element(doc, 'img');
+    poster.alt = ''; poster.decoding = 'async';
+    poster.dataset.poster = url.replace(/\/media$/, '/poster');
+    poster.addEventListener('error', () => { poster.hidden = true; });
+    play.append(poster);
+    if (observer) observer.observe(poster);
+    else { poster.loading = 'lazy'; poster.src = poster.dataset.poster; }
+  }
+  stage.append(play);
+  return stage;
+}
+function defaultCommission(effect) {
+  return effect?.latest_commission_id ?? effect?.open_commission_id ?? effect?.commission_id ?? effect?.id;
+}
+export function renderMethodCard(doc, effect, root, onOpen, posterObserver) {
   const card = element(doc, 'article', 'effect-card');
   card.dataset.effectId = text(effect.effect_id) || text(effect.id);
   const candidate = effect.best_candidate ?? {media_url: effect.media_url, title: effect.title};
-  card.append(renderMethodMedia(doc, candidate, root, ACTIVE.has(effect.state) ? '正在制作，完成后展示实际样片' : '打开实验，查看样片与尚存问题'));
+  card.append(renderCardPreview(doc, candidate, root, posterObserver)
+    ?? renderMethodMedia(doc, null, root, ACTIVE.has(effect.state) ? '正在制作，完成后展示实际样片' : '打开实验，查看样片与尚存问题'));
   const body = element(doc, 'div', 'card-body'), heading = element(doc, 'h3');
-  heading.append(button(doc, text(effect.title) || '未命名效果', () => onOpen(effect.open_commission_id ?? effect.commission_id ?? effect.id), 'effect-title'));
+  heading.append(button(doc, text(effect.title) || '未命名效果', () => onOpen(defaultCommission(effect)), 'effect-title'));
   const engine = renderCapabilityLabels(doc, effect, !text(candidate?.media_url) && !text(candidate?.media?.url));
   body.append(heading, engine, element(doc, 'p', 'card-goal', text(effect.goal)));
   const meta = element(doc, 'div', 'card-meta');
@@ -517,6 +559,10 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   heading.append(button(doc, '← 返回效果库', onBack), element(doc, 'h1', '', text(detail.title) || '效果实验'),
     element(doc, 'p', 'muted', text(detail.goal)), element(doc, 'span', 'badge', methodStateLabel(displayState(detail))));
   heading.children[1].id = 'detail-title';
+  const effect = detail.effect, reviewId = effect?.review_commission_id;
+  if (reviewId && reviewId !== detail.id && detail.id === effect.open_commission_id) {
+    heading.append(button(doc, '查看代表样片最新审阅', () => onSelectCommission(reviewId), 'button secondary'));
+  }
   const fresh = button(doc, '在此效果下从零重做', () => onFresh(detail), 'button secondary');
   fresh.disabled = detail.ui_preview === true || ACTIVE.has(detail.state);
   heading.append(fresh);
@@ -586,7 +632,11 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
       const meta = element(doc, 'div', 'effect-history-meta');
       meta.append(element(doc, 'span', '', label), renderEngineBadge(doc, run), element(doc, 'span', 'badge', methodStateLabel(run.state)));
       if (run.id === detail.id) meta.append(element(doc, 'span', '', '正在查看'));
-      if (run.id === detail.effect.open_commission_id) meta.append(element(doc, 'span', '', '代表样片'));
+      const roles = [];
+      if (run.id === effect.latest_commission_id) roles.push('最新执行');
+      if (run.id === effect.open_commission_id) roles.push('代表样片');
+      else if (run.id === reviewId) roles.push('代表样片最新审阅');
+      if (roles.length) meta.append(element(doc, 'span', '', roles.join(' · ')));
       item.append(open, meta); items.append(item);
     }
     section.append(items); fragment.append(section);
@@ -673,6 +723,16 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
     }
     fragment.append(result);
   }
+  rows(detail.reviews).forEach((review, index) => {
+    const candidate = candidates.findIndex(item => item.id === review?.candidate_id);
+    const context = '第 ' + (index + 1) + ' 次审阅' + (candidate < 0 ? '' : ' · 版本 ' + (candidate + 1));
+    const aesthetics = renderAestheticReview(doc, review?.evidence?.aesthetics, context);
+    if (!aesthetics) return;
+    const key = 'aesthetics-' + (review.operation_id ?? index);
+    aesthetics.dataset.methodDisclosure = key;
+    aesthetics.open = disclosureState?.[key] === true;
+    fragment.append(aesthetics);
+  });
   const criteria = panel(doc, '本次想让观众看懂什么');
   if (rows(detail.criteria).length) criteria.append(list(doc, detail.criteria, 'criteria-list'));
   else criteria.append(element(doc, 'p', 'muted', '验收标准尚在整理。可以通过后续修改意见调整目标。'));
@@ -809,7 +869,16 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
   initialCommissionId = globalThis.location?.href ? new URL(globalThis.location.href).searchParams.get('commission') : null} = {}) {
   const $ = id => doc.getElementById(id), home = $('gallery-home'), detailHost = $('gallery-detail'), formPanel = $('gallery-form-panel');
   const authoringControls = mountAuthoringControls(doc, () => renderCards());
-  let continuation = null, controller, recycle, nextEffectAfterRemoval = null, renderedDetailId = null, renderedDetailSnapshot = null, renderedCardsSnapshot = null, comparison = null, replacing = false;
+  const Observer = doc.defaultView?.IntersectionObserver;
+  const posterObserver = Observer && new Observer(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      posterObserver.unobserve(target);
+      target.src = target.dataset.poster;
+    }
+  });
+  let continuation = null, controller, recycle, nextEffectAfterRemoval = null, renderedDetailId = null, renderedDetailSnapshot = null, comparison = null, replacing = false;
+  let renderedCards = [];
   let collaborationBudget = null, promptInspection;
   const applyCollaborationBudget = () => {
     const checkbox = $('experiment-collaboration'), rounds = $('experiment-rounds'), minutes = $('experiment-seconds');
@@ -962,12 +1031,26 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
       && matchesAuthoringTool(row, authoringTool)
       && (filter === 'all' || filter === 'active' && ACTIVE.has(row.state) || filter === 'published' && displayState(row) === 'published'
         || filter === 'review' && !ACTIVE.has(row.state) && displayState(row) !== 'published'));
-    const snapshot = JSON.stringify({filtered, query, filter, engine, authoringTool});
-    if (renderedCardsSnapshot !== snapshot) {
-      for (const video of $('gallery-cards').querySelectorAll('video')) video.pause();
-      $('gallery-cards').replaceChildren(...filtered.map(row => renderMethodCard(doc, row, root, id => { show('detail'); void controller.select(id); })));
-      renderedCardsSnapshot = snapshot;
+    const grid = $('gallery-cards');
+    const sameOrder = filtered.length === renderedCards.length && filtered.every((row, i) => row.id === renderedCards[i].id);
+    if (!sameOrder) {
+      posterObserver?.disconnect();
+      for (const video of grid.querySelectorAll('video')) video.pause();
     }
+    renderedCards = filtered.map((row, i) => {
+      const previous = sameOrder && renderedCards[i];
+      if (previous?.row === row) return previous;
+      const snapshot = JSON.stringify(row);
+      if (previous?.snapshot === snapshot) return {...previous, row};
+      const card = renderMethodCard(doc, row, root, id => { show('detail'); void controller.select(id); }, posterObserver);
+      if (previous) {
+        for (const video of previous.card.querySelectorAll('video')) video.pause();
+        for (const image of previous.card.querySelectorAll('img')) posterObserver?.unobserve(image);
+        previous.card.replaceWith(card);
+      }
+      return {id: row.id, row, card, snapshot};
+    });
+    if (!sameOrder) grid.replaceChildren(...renderedCards.map(item => item.card));
     const constrained = Boolean(query) || filter !== 'all' || engine !== 'all' || authoringTool !== 'all';
     $('gallery-empty').hidden = all.length > 0 || constrained;
     $('gallery-no-results').hidden = filtered.length > 0 || !constrained;
@@ -1063,7 +1146,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     refreshLibrary: async () => {
       await controller.refresh(); if (controller.state.error) throw Error(controller.state.error);
       const effectId = nextEffectAfterRemoval; nextEffectAfterRemoval = null;
-      const next = rows(controller.state.catalog?.effects).find(row => row.id === effectId)?.open_commission_id;
+      const next = defaultCommission(rows(controller.state.catalog?.effects).find(row => row.id === effectId));
       if (next) { show('detail'); await controller.select(next); }
     },
     afterTrash: entry => {
@@ -1132,7 +1215,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     if (await controller.start(fields)) { show('detail'); controller.emit(); }
   });
   const closeController = controller.close.bind(controller);
-  controller.close = () => { recycle.close(); closeController(); releaseComparison(); promptInspection.close(); };
+  controller.close = () => { posterObserver?.disconnect(); recycle.close(); closeController(); releaseComparison(); promptInspection.close(); };
   void controller.refresh().then(async () => {
     if (typeof initialCommissionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(initialCommissionId)) return;
     await controller.select(initialCommissionId);

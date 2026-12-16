@@ -2,7 +2,9 @@
 from copy import deepcopy
 
 from agent_service.contracts import canonical_bytes
-from agent_service.evaluation_skills import EDITORIAL_SKILL_ID, configured_repository, validate_binding
+from agent_service.evaluation_skills import (
+    SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID, configured_repository, validate_binding,
+)
 from agent_service.profiles import video_joint_plan_editorial as editorial
 from .joint_plan_gateway import JointPlanAgentGateway
 
@@ -19,11 +21,12 @@ class JointPlanEditorialAgentGateway(JointPlanAgentGateway):
 
     def freeze_skill(self):
         repository = self.skill_repository if self.skill_repository is not None else configured_repository()
-        return validate_binding(repository.freeze(EDITORIAL_SKILL_ID), expected_skill_id=EDITORIAL_SKILL_ID)
+        return {kind: validate_binding(repository.freeze(identity), expected_skill_id=identity)
+                for kind, identity in [('script', SCRIPT_SKILL_ID), ('storyboard', STORYBOARD_SKILL_ID)]}
 
     @staticmethod
     def document(brief, draft, skill_binding):
-        binding = validate_binding(skill_binding, expected_skill_id=EDITORIAL_SKILL_ID)
+        binding = validate_binding(skill_binding, expected_skill_id=editorial.expected_skill(draft))
         model_input = editorial.validate_input(dict(schema_version=editorial.INPUT_SCHEMA,
             brief=deepcopy(brief), draft=deepcopy(draft), skill_sha256=binding['sha256']))
         return dict(model_input, evaluation_skill_binding=binding)
@@ -33,7 +36,8 @@ class JointPlanEditorialAgentGateway(JointPlanAgentGateway):
         return {key: value for key, value in document.items() if key != 'evaluation_skill_binding'}
 
     def _document_bytes(self, document):
-        binding = validate_binding(document.get('evaluation_skill_binding'), expected_skill_id=EDITORIAL_SKILL_ID)
+        binding = validate_binding(document.get('evaluation_skill_binding'),
+                                   expected_skill_id=editorial.expected_skill(document['draft']))
         model_input = editorial.validate_input(self._model_input(document))
         editorial.require(model_input['skill_sha256'] == binding['sha256'],
                           'joint_plan_editorial_input_binding_mismatch')

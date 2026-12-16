@@ -14,8 +14,9 @@ import stat
 import subprocess
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.evaluation_skills import (CATALOG_SCHEMA, SOURCE_REPOSITORY,
-    EDITORIAL_SKILL_ID, SURFACES, EvaluationSkillRepository, require)
+from agent_service.evaluation_skills import (CATALOG_SCHEMA, SOURCE_REPOSITORY, CURRENT_SKILLS,
+    NARRATION_FILES, NARRATION_SKILL_ID, VISUAL_FILES, EDITORIAL_SKILL_ID,
+    EvaluationSkillRepository, require)
 
 
 def _git(source, *args):
@@ -29,7 +30,8 @@ def _git(source, *args):
     return result.stdout
 
 
-def build_release(source_repo, output, *, commit, content_version=None, include_joint_plan_editorial_review=False):
+def build_release(source_repo, output, *, commit, content_version=None,
+                  include_joint_plan_editorial_review=False, combined_reviews=False):
     require(type(commit) is str and re.fullmatch('[0-9a-f]{40}', commit),
         'evaluation_skill_source_commit_required')
     source = Path(source_repo)
@@ -50,13 +52,31 @@ def build_release(source_repo, output, *, commit, content_version=None, include_
     paths = []
     skill_ids = ['picture-learning-review', 'video-learning-review', 'effect-review',
                  'capability-review', 'production-review']
-    if include_joint_plan_editorial_review:
+    require(not (combined_reviews and include_joint_plan_editorial_review), 'evaluation_skill_modes_conflict')
+    if combined_reviews:
+        source_catalog = json.loads(_git(source, 'show', commit+':catalog.json'))
+        rows = source_catalog['skills']
+        require(source_catalog['schema'] == 'panghu.skills.catalog.v1' and len(rows) == len(CURRENT_SKILLS)
+            and {row['id'] for row in rows} == CURRENT_SKILLS, 'evaluation_skill_source_catalog_invalid')
+        skill_ids = sorted(CURRENT_SKILLS)
+    elif include_joint_plan_editorial_review:
         skill_ids.append(EDITORIAL_SKILL_ID)
     for skill_id in skill_ids:
         prefix = 'skills/evaluation/' + skill_id + '/'
         files = []
-        for name in ('SKILL.md', 'references/guidance.md', 'provenance.json'):
+        names = ('SKILL.md', 'references/guidance.md', 'provenance.json')
+        if combined_reviews:
+            package = next(row for row in rows if row['id'] == skill_id)
+            declared = {entry['path']: entry for entry in package['files']}
+            require(len(declared) == len(package['files']) and package['path'] == prefix.rstrip('/'),
+                'evaluation_skill_source_catalog_invalid')
+            names = sorted((NARRATION_FILES if skill_id == NARRATION_SKILL_ID else VISUAL_FILES) | {'provenance.json'})
+        for name in names:
             raw = _git(source, 'show', commit+':'+prefix+name)
+            if combined_reviews:
+                entry = declared.get(prefix + name)
+                require(entry and entry['sha256'] == hashlib.sha256(raw).hexdigest() and entry['bytes'] == len(raw),
+                    'evaluation_skill_source_catalog_changed')
             target = root/skill_id/name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw); paths.append(target)
@@ -77,7 +97,7 @@ def build_release(source_repo, output, *, commit, content_version=None, include_
     for path in paths:
         path.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     return dict(schema=CATALOG_SCHEMA, source_commit=commit, content_version=content_version,
-        catalog_sha256=checksum, skills=[*SURFACES, *([EDITORIAL_SKILL_ID] if include_joint_plan_editorial_review else [])],
+        catalog_sha256=checksum, skills=skill_ids,
         files=len(paths),
         model_requests=0, published=False)
 
@@ -89,10 +109,13 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--content-version')
     parser.add_argument('--include-joint-plan-editorial-review', action='store_true')
+    parser.add_argument('--combined-reviews', action='store_true',
+        help='Compile the nine-skill release including both editorial stages and visual aesthetics')
     args = parser.parse_args()
     print(json.dumps(build_release(args.source_repo, args.output, commit=args.commit,
         content_version=args.content_version,
-        include_joint_plan_editorial_review=args.include_joint_plan_editorial_review), sort_keys=True))
+        include_joint_plan_editorial_review=args.include_joint_plan_editorial_review,
+        combined_reviews=args.combined_reviews), sort_keys=True))
 
 
 if __name__ == '__main__':

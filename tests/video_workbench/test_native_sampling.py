@@ -150,7 +150,19 @@ def test_method_native_sampling_preserves_short_clip_policy_and_reads_retained_b
     assert manifest['policy']['strategy']=='method_uniform'
     assert len(manifest['frames'])==1 and manifest['frames'][0]['timestamp_seconds']==0
     (directory/'0.jpg').write_bytes(b'old renderer file changed after frozen sampling')
+    retry_deadline=manifest['deadline_at']+2200
+    assert renderer.prepare_sampling('owner','render',max_frames=12,deadline_at=retry_deadline)==reference
+    assert renderer.sampling_service.get('owner',reference['operation_id'])==manifest
+    with pytest.raises(ServiceError,match='visual_sampling_operation_conflict'):
+        renderer.sampling_service.prepare_native('owner',reference['operation_id'],manifest['source_ref'],
+            dict(manifest['policy'],max_frames=5),provider=None,deadline_at=retry_deadline)
+    with pytest.raises(ServiceError,match='visual_sampling_operation_conflict'):
+        renderer.sampling_service.prepare('owner',reference['operation_id'],manifest['source_ref'],
+            manifest['policy'],deadline_at=retry_deadline)
     assert renderer.read_sampling('owner',reference)==[dict(raw=raw,mime='image/jpeg',timestamp_seconds=0)]
+    (renderer.sampling_service.blobs/manifest['frames'][0]['sha256']).unlink()
+    with pytest.raises(ServiceError,match='visual_sampling_blob_unavailable'):
+        renderer.read_sampling('owner',reference)
 
 
 def test_picture_transform_preserves_original_and_actual_jpeg_copy(tmp_path):

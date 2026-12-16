@@ -52,6 +52,19 @@ function harness(){
 }
 const posts=h=>h.state.calls.filter(row=>row.options.method==='POST');
 
+test('aesthetic advice stays separate from findings and cites only the reviewed batch',async()=>{
+  const h=harness();
+  const item={status:'advisory',frame_ids:['view1'],evidence:'冷色轮廓与阴影接近',suggestion:'可以提亮边缘'};
+  h.state.data.operations[0].review.aesthetic_batches=[
+    {aesthetics:{color_light:item},times:{view1:1.25}},
+    {aesthetics:{color_light:item},times:{view1:6.5}}];
+  await h.load();
+  assert.match(h.panel.nodes.history.textContent,/色彩与光影 · 建议 · 1.25 秒/);
+  assert.match(h.panel.nodes.history.textContent,/6.50 秒/);
+  assert.match(h.panel.nodes.history.textContent,/可以提亮边缘/);
+  assert.equal(posts(h).length,0);
+});
+
 test('staged review shows its current run only after a prior draft was selected',async()=>{
   const h=harness();
   h.state.context.project={...project,workflow_mode:'manual'};

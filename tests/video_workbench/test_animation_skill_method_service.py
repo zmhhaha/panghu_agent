@@ -1,5 +1,6 @@
 """Skill/Wiki orchestration using synthetic stopped jobs and inert media only."""
 from copy import deepcopy
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from agent_service.animation_knowledge_contract import MAX_EXPERIENCE_BYTES
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_skill_method as protocol
 from video_workbench.animation_method_commissions import AnimationMethodCommissionStore
+from video_workbench.animation_method_gateway import AnimationSkillMethodAuthorGateway, AnimationSkillMethodReviewGateway
 from video_workbench.animation_method_service import AnimationMethodService, _review_experience
 from test_animation_method_service import Gateway, Renderer, finish, start
 
@@ -57,6 +59,30 @@ def work(tmp_path):
     creator, reviewer, renderer = SkillGateway(), SkillGateway(True), Renderer(tmp_path / 'renders')
     service = AnimationMethodService(tmp_path / 'lab', author_gateway=creator, review_gateway=reviewer, renderer=renderer)
     return service, creator, reviewer, renderer
+
+
+def test_skill_job_timeout_respects_role_route_and_remaining_budget(work, monkeypatch):
+    service, _, _, _ = work
+    row = finish(service, start(service)['id'])
+    run = service.commissions.get('developer', row['id'])
+    monkeypatch.setattr('video_workbench.animation_review_gateway.time', Mock(time=lambda: 1000))
+    for mode, gateway_class, limit in [('create', AnimationSkillMethodAuthorGateway, 900),
+                                       ('review', AnimationSkillMethodReviewGateway, 600)]:
+        op = next(op for op in run['operations'] if op['input'].get('mode') == mode)
+        document = op['input']
+        refs = SkillGateway().upload(document, {})
+        client = Mock()
+        gateway = gateway_class(client)
+        client.submit.return_value = dict(job_id=str(uuid4()), state='queued', publication_authorized=False,
+                                          business_ref=gateway.business_prefix + op['id'])
+        for route, remaining, expected in [(3600, 2200, limit), (450, 2200, 450), (3600, 240, 240)]:
+            client.capabilities.return_value = dict(profiles=[dict(profile=gateway.profile, profile_revision='1',
+                configured=True, ready=True, supports_inputs=True, max_timeout_seconds=route,
+                required_model_capabilities=['text', 'tool_calls', 'vision'])])
+            gateway.submit(op['id'], document, 1000 + remaining, refs)
+            request = client.submit.call_args.args[0]
+            assert request['timeout_seconds'] == expected
+            assert request['execution_deadline_at'] == 1000 + remaining
 
 
 def test_new_authorship_materializes_standard_skill_and_facts_with_empty_published_library(work):

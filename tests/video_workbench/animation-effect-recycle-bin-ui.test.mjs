@@ -180,6 +180,7 @@ class Node {
   get textContent() { return this._text + this.children.map(row => row.textContent).join(''); }
   append(...nodes) { this.children.push(...nodes); nodes.forEach(node => { node.parentElement = this; }); }
   replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); }
+  replaceWith(node) { node.parentElement = this.parentElement; this.parentElement.children[this.parentElement.children.indexOf(this)] = node; }
   setAttribute(key, value) { this.attributes[key] = value; }
   removeAttribute(key) { delete this.attributes[key]; }
   addEventListener(key, handler) { this.handlers[key] = handler; }

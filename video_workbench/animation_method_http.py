@@ -6,7 +6,8 @@ import json
 import re
 from urllib.parse import quote, unquote
 
-from .animation_creation_http import CreationAPIClient, CreationTransportError, _require, _json, MAX_ARTIFACT, MAX_JSON
+from .animation_creation_http import (CreationAPIClient, CreationTransportError, _require, _json,
+                                      MAX_ARTIFACT, MAX_JSON, media_byte_range, media_range_header)
 from .picture_learning_http import PictureLabClient
 from .video_learning_http import VideoLabClient
 
@@ -147,10 +148,15 @@ class MethodLabClient(PictureLabClient, VideoLabClient):
                              quote(commission_id, safe='') + '/' + action, body)
 
     def artifact(self, owner, commission_id, candidate_id, kind):
-        _require(kind in {'media', 'source'})
+        _require(kind in {'media', 'source', 'poster'})
         return self._request(owner, 'GET', PREFIX + '/commissions/' +
             quote(commission_id, safe='') + '/candidates/' + quote(candidate_id, safe='') +
             '/' + kind, artifact=True)
+
+    def media_range(self, owner, commission_id, candidate_id, range_header):
+        return self._request(owner, 'GET', PREFIX + '/commissions/' +
+            quote(commission_id, safe='') + '/candidates/' + quote(candidate_id, safe='') +
+            '/media', artifact=True, range_header=range_header)
 
     def published_methods(self, owner, body):
         return self._request(owner, 'POST', PREFIX + '/methods/read', body)
@@ -257,8 +263,21 @@ def route_private(handler, owner, method, path, body=None):
                 _identifier(pieces[1], encoded=True), _identifier(pieces[3], encoded=True)))
             return True
         if len(pieces) == 5 and pieces[0] == 'commissions' and pieces[2] == 'candidates':
-            _require(pieces[4] in {'media', 'source'})
+            _require(pieces[4] in {'media', 'source', 'poster'})
+            requested = media_range_header(handler.headers) if pieces[4] == 'media' else None
+            if requested and callable(getattr(service, 'media_range', None)):
+                raw, length, start, end = service.media_range(owner, pieces[1], pieces[3], requested)
+                _require(type(raw) is bytes and type(length) is int and 0 <= length <= MAX_ARTIFACT
+                    and (start, end) == media_byte_range(requested, length)
+                    and len(raw) == (0 if start is None else end - start + 1),
+                    'animation_method_range_invalid', 502)
+                position = '*' if start is None else f'{start}-{end}'
+                handler._send(raw, 416 if start is None else 206, raw=True, mime='video/mp4',
+                              content_range=f'bytes {position}/{length}')
+                return True
             raw, mime = service.artifact(owner, pieces[1], pieces[3], pieces[4])
+            if pieces[4] == 'poster':
+                _require(mime == 'image/jpeg', 'animation_method_poster_invalid', 502)
             _require(type(raw) is bytes and len(raw) <= MAX_ARTIFACT,
                      'animation_method_artifact_too_large', 413)
             handler._send(raw, raw=True, mime=mime)

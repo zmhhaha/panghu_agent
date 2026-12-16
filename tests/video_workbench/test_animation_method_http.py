@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 
-from video_workbench.animation_creation_http import CreationHTTPServer, CreationTransportError
+from video_workbench.animation_creation_http import CreationHTTPServer, CreationTransportError, media_byte_range
 from video_workbench.animation_method_http import MethodLabClient, MAX_PROMPT_INSPECTION_JSON
 from video_workbench.animation_method_service import AnimationMethodService
 from video_workbench.animation_lab import LabHTTPServer
@@ -224,6 +224,22 @@ def test_old_failed_summary_without_known_code_has_fixed_http_fallback(durable, 
     assert service.commissions.get(USER, row['id']) == original
 
 
+@pytest.mark.parametrize('stage,state,code,expected', [
+    ('creator', 'timed_out', None, 'animation_method_creator_timeout'),
+    ('creator', 'failed', 'deadline_exceeded', 'animation_method_creator_timeout'),
+    ('review', 'failed', 'worker_output_invalid', 'animation_method_review_output_invalid'),
+    ('review', 'timed_out', 'deadline_exceeded', 'animation_method_review_timeout'),
+    ('review', 'failed', 'SOURCE_SECRET', 'animation_method_execution_failed'),
+])
+def test_stopped_agent_failure_is_stage_specific_and_safe(stage, state, code, expected):
+    from video_workbench.animation_method_service import _agent_failure, _public_failure
+    error = _agent_failure(stage, {'state': state, 'error_code': code})
+    message, public_code = _public_failure(dict(summary=None, operations=[
+        dict(stage=stage, status='failed', error=error)]))
+    assert public_code == expected
+    assert 'SOURCE_SECRET' not in message + public_code + error
+
+
 def test_method_goals_and_standards_can_cross_the_old_small_annotation_body_limit(durable):
     service, _, _, _, client = durable
     body = dict(start_body(), goal='解释对象去向与统计结果的因果关系。' * 500)
@@ -282,6 +298,8 @@ class TransportMethods:
     def artifact(self, owner, commission_id, candidate_id, kind):
         self.get(owner, commission_id)
         assert candidate_id == 'inert-candidate'
+        if kind == 'poster':
+            return b'poster bytes', 'image/jpeg'
         return (self.media, 'video/mp4') if kind == 'media' else (
             json.dumps({'files': {'scene.html': '<script>inert_fixture()</script>'}}).encode(), 'application/json')
 
@@ -293,6 +311,14 @@ class TransportMethods:
                 row['state'] = 'cancelled'
         result['state'] = 'cancelled'
         return result
+
+    def media_range(self, owner, commission_id, candidate_id, range_header):
+        self.get(owner, commission_id)
+        assert candidate_id == 'inert-candidate'
+        self.calls.append((range_header, owner))
+        length = len(self.media)
+        start, end = media_byte_range(range_header, length)
+        return (self.media[start:end + 1] if start is not None else b''), length, start, end
 
     def advance(self, *_args):
         self.advanced += 1
@@ -351,6 +377,7 @@ def test_prefixed_media_range_head_source_download_and_owner_guard(peers):
     status, raw, headers = public_request(frontend, 'GET', candidate['media_url'],
         headers={'Range': 'bytes=20-39'}, absolute=True)
     assert status == 206 and raw == service.media[20:40]
+    assert ('bytes=20-39', USER) in service.calls
     assert headers['Content-Range'] == 'bytes 20-39/1024'
     status, raw, headers = public_request(frontend, 'HEAD', candidate['media_url'], absolute=True)
     assert status == 200 and raw == b'' and headers['Content-Length'] == '1024'
@@ -362,6 +389,51 @@ def test_prefixed_media_range_head_source_download_and_owner_guard(peers):
     assert public_request(frontend, 'GET', candidate['media_url'], headers={'X-Forwarded-User': None},
                           absolute=True)[0] == 403
     assert service.advanced == 0
+
+
+def test_poster_same_owner_and_does_not_load_mp4(peers, monkeypatch):
+    service, _, frontend = peers
+    row = public_request(frontend, 'POST', PREFIX + '/commissions', start_body())[1]
+    path = row['candidates'][0]['media_url'].removesuffix('media') + 'poster'
+    monkeypatch.setattr(service, 'media_range', lambda *_: pytest.fail('unexpected video read'))
+    status, raw, headers = public_request(frontend, 'GET', path, absolute=True, headers={'Range':'bytes=0-1'})
+    assert (status, raw, headers['Content-Type']) == (200, b'poster bytes', 'image/jpeg')
+    assert headers['Cache-Control'] == 'no-store'
+    assert public_request(frontend, 'GET', path, absolute=True, headers={'X-Forwarded-User':SECOND})[0] == 404
+    assert public_request(frontend, 'GET', path, absolute=True, headers={'X-Forwarded-User':None})[0] == 403
+
+
+@pytest.mark.parametrize('requested,start,end', [
+    ('bytes=1020-',1020,1023), ('bytes=-12',1012,1023), ('bytes=7-8',7,8),
+    ('bytes=1023-9999',1023,1023), ('bytes=1024-',None,None), ('bytes=-0',None,None),
+])
+def test_method_ranges_are_served_at_executor_not_downloaded_twice(peers, monkeypatch, requested, start, end):
+    service, _, frontend = peers
+    row = public_request(frontend, 'POST', PREFIX + '/commissions', start_body())[1]
+    path = row['candidates'][0]['media_url']
+    monkeypatch.setattr(service, 'artifact', lambda *_: pytest.fail('unexpected full video read'))
+    status, raw, headers = public_request(frontend, 'GET', path, absolute=True, headers={'Range':requested})
+    assert headers['Accept-Ranges'] == 'bytes'
+    assert status == (416 if start is None else 206)
+    assert raw == (b'' if start is None else service.media[start:end + 1])
+    expected = '*' if start is None else f'{start}-{end}'
+    assert headers['Content-Range'] == f'bytes {expected}/1024'
+    assert int(headers['Content-Length']) == len(raw)
+    assert public_request(frontend, 'GET', path, absolute=True,
+                          headers={'Range': requested, 'X-Forwarded-User':SECOND})[0] == 404
+
+
+def test_method_range_validators_and_multipart_preserve_full_read_semantics(peers, monkeypatch):
+    service, _, frontend = peers
+    row = public_request(frontend, 'POST', PREFIX + '/commissions', start_body())[1]
+    path = row['candidates'][0]['media_url']
+    monkeypatch.setattr(service, 'media_range', lambda *_: pytest.fail('unexpected range read'))
+    headers = public_request(frontend, 'GET', path, absolute=True)[2]
+    for requested in [{'Range': 'bytes=10-1'}, {'Range':'bytes=1-3,7-9'},
+                      {'Range':'bytes=0-1','If-Range':'"stale"'}]:
+        assert public_request(frontend, 'GET', path, absolute=True, headers=requested)[:2] == (200, service.media)
+    assert public_request(frontend, 'GET', path, absolute=True,
+        headers={'Range':'bytes=1-2', 'If-Range':headers['ETag']})[:2] == (206, service.media[1:3])
 
 
 def test_gallery_is_new_default_and_queries_and_internal_reads_are_not_browser_writes(peers):

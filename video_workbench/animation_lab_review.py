@@ -289,7 +289,8 @@ def build_review_messages(request, images, *, evaluation_skill_binding=None):
     _require(set(images) == source_ids, 'visual_review_image_set')
     content = [dict(type='text', text=canonical(dict(
         request_identity=request['identity'], evidence=request['public'],
-        output_contract=output_contract(), allowed_suggestion_parameters=(SUGGESTION_PARAMETERS
+        output_contract=output_contract(combined='aesthetics' in (evaluation_skill_binding or {})),
+        allowed_suggestion_parameters=(SUGGESTION_PARAMETERS
             if request['public']['module'] == 'diagram' else {'no_change': {}}),
     )).decode('utf-8'))]
     for frame in sorted(request['public']['frames'], key=lambda row: (row['variant'], row['time_seconds'], row['id'])):
@@ -341,9 +342,9 @@ def _image_dimensions(raw, mime):
     raise ReviewContractError('visual_review_image_header')
 
 
-def output_contract():
+def output_contract(*, combined=False):
     """Compact JSON example, not a score or a fake model result."""
-    return dict(schema=REVIEW_SCHEMA, request_identity='<exact request identity>',
+    result = dict(schema=REVIEW_SCHEMA, request_identity='<exact request identity>',
         preference='A|B|tie|inconclusive', comparison_reason='<reason>', comparison_frame_ids=['<frame id>'],
         issues=[dict(id='<issue id>', variant='A|B', category='layout|typography|connector|motion|pacing|continuity|clarity|other',
             severity='note|minor|major|blocker', claim='static|sampled_motion', frame_ids=['<frame id>'],
@@ -351,6 +352,12 @@ def output_contract():
         suggestions=[dict(issue_id='<issue id>', kind='<allowed suggestion kind>',
                           parameters={'layout_template': 'flow|focus'}, reason='<expected improvement>')],
         limitations=['<what the evidence cannot establish>'])
+    if combined:
+        from agent_service.evaluation_skills import AESTHETIC_DIMENSIONS, AESTHETIC_STATUSES
+        result['aesthetics'] = {key: dict(status='|'.join(AESTHETIC_STATUSES),
+            frame_ids=['<frame id>'], evidence='<visible fact or limitation>', suggestion='<revision if needed>')
+            for key in AESTHETIC_DIMENSIONS}
+    return result
 
 
 def _refs(value, frames, *, empty=False):
@@ -377,8 +384,16 @@ def validate_review_output(raw, request):
         except (ValueError, TypeError, UnicodeError):
             raise ReviewContractError('visual_review_invalid_json') from None
         _require(size <= MAX_REVIEW_BYTES, 'visual_review_too_large')
-    _exact(result, {'schema', 'request_identity', 'preference', 'comparison_reason',
-                    'comparison_frame_ids', 'issues', 'suggestions', 'limitations'}, 'visual_review_fields')
+    fields = {'schema', 'request_identity', 'preference', 'comparison_reason',
+              'comparison_frame_ids', 'issues', 'suggestions', 'limitations'}
+    if type(result) is dict and 'aesthetics' in result:
+        from agent_service.evaluation_skills import validate_aesthetics, ServiceError
+        fields.add('aesthetics')
+        try:
+            validate_aesthetics(result, request['public']['frames'])
+        except ServiceError as exc:
+            raise ReviewContractError(exc.code) from None
+    _exact(result, fields, 'visual_review_fields')
     _require(result['schema'] == REVIEW_SCHEMA and result['request_identity'] == request['identity'],
              'visual_review_request_mismatch')
     preference = result['preference']

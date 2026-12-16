@@ -171,6 +171,16 @@ test('reproduction and transfer stay inside one project; adopted output wins ove
   assert.equal(pictureIsActive(p), false);
 });
 
+test('picture aesthetics belong to the selected output and leave historical reviews unchanged', () => {
+  const review = {summary: '形态对照', score: 88, aesthetics: {
+    depth: {status: 'positive', frame_ids: ['photo-1'], evidence: '前后景区分清楚', suggestion: ''}}};
+  const p = project({candidates: [candidate('one', {review}), candidate('two')], best_candidate_id: 'one'});
+  const panel = all(renderPictureDetail(doc, p, {root})).find(item => item.className?.includes('aesthetic-review'));
+  assert.match(panel.textContent, /空间层次表现良好.*前后景区分清楚.*photo-1/);
+  assert.doesNotMatch(panel.textContent, /88/);
+  assert.doesNotMatch(renderPictureDetail(doc, p, {root, selection: 'two'}).textContent, /视觉美学评价/);
+});
+
 test('detail compares real reference and result, provides source and receipt, and never exposes edit controls while running', () => {
   const p = project({candidates: [candidate('one')], best_candidate_id: 'one'});
   const detail = renderPictureDetail(doc, p, {root});

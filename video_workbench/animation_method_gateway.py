@@ -22,6 +22,8 @@ class AnimationMethodReviewGateway(AnimationMethodAuthorGateway):
 
 
 class AnimationSkillMethodAuthorGateway(_AnimationGateway):
+    # Still clamped by both the route limit and the commission's remaining time.
+    task_timeout_seconds = 900
     protocol = skill_method
     profile = skill_method.AUTHOR_PROFILE
     input_name, input_role = skill_method.INPUT_NAME, 'animation_method_input'
@@ -33,6 +35,7 @@ class AnimationSkillMethodAuthorGateway(_AnimationGateway):
 
 
 class AnimationSkillMethodReviewGateway(AnimationSkillMethodAuthorGateway):
+    task_timeout_seconds = _AnimationGateway.task_timeout_seconds
     profile = skill_method.REVIEW_PROFILE
     business_prefix, idempotency_prefix = 'animation-skill-method-review:', 'skill-method-review-'
     visual_input = True

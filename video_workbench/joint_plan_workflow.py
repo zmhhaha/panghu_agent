@@ -86,8 +86,11 @@ class JointPlanWorkflow:
                     resource = current.get('resource_planning')
                     editorial = current.get('editorial_review')
                     if editorial and resource is None:
+                        if editorial['operation_id'] != op.get('editorial_review', {}).get('operation_id'):
+                            continue
                         transient = exc.status >= 500 and exc.code.startswith(EDITORIAL_TRANSPORT_ERRORS)
                         self.store.update_editorial(op['id'], dict(error=exc.code),
+                            review_operation_id=editorial['operation_id'],
                             terminal=None if editorial['submit_attempted'] or transient else 'failed')
                     elif resource and resource.get('submit_attempted') and not resource.get('stop_proven'):
                         self.store.update_operation(op['id'], expected_stage=expected_stage, error=exc.code)
@@ -117,6 +120,7 @@ class JointPlanWorkflow:
         if 'editorial_review' in op:
             if self.editorial_review is None:
                 self.store.update_editorial(op['id'], dict(error='joint_plan_editorial_unavailable'),
+                    review_operation_id=op['editorial_review']['operation_id'],
                     terminal=None if op['editorial_review']['submit_attempted'] else 'failed')
             else:
                 self.editorial_review.advance(op, enabled=self.enabled)
@@ -124,7 +128,7 @@ class JointPlanWorkflow:
         staged = op.get('staged', {})
         stage = staged.get('phase')
         independent = staged.get('independent') if stage == 'creative' else None
-        dispatch_id = independent['dispatch_id'] if independent else None
+        dispatch_id = independent['dispatch_id'] if independent else staged.get('technical_dispatch_id')
         gateway = (self.staged_independent_gateway if independent else
                    self.staged_gateways[stage] if stage else self.gateway)
         if gateway is None:
@@ -168,6 +172,8 @@ class JointPlanWorkflow:
                             routes = {phase: planner.binding(op['deadline_at'])
                                       for phase, planner in route_gateways.items()}
                             op = self.store.freeze_staged(op['id'], routes)
+                            if 'editorial_review' in op:
+                                return
                             if op['cancel_requested'] or op['status'] not in ACTIVE or op['staged']['phase'] != stage:
                                 return
                         document, _ = self.store.staged_input(op)
@@ -235,7 +241,7 @@ class JointPlanWorkflow:
                 self.store.complete_creative(op['id'], op['job_id'], result)
             else:
                 self.store.complete(op['id'], result, resource_planning=self.resource_planner is not None,
-                                    expected_stage=stage)
+                                    expected_stage=stage, expected_job_id=op['job_id'])
         elif state == 'needs_input' and stage == 'creative' and job.get('error_code') in CREATIVE_PARTIAL_REASONS:
             result = receipt = None
             if not op['cancel_requested'] and time.time() < op['deadline_at']:

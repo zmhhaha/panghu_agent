@@ -85,7 +85,7 @@ class RecordingRun(SimpleNamespace):
 
 
 @contextmanager
-def recording_run(tmp_path, speech=None, aligner=None, **start_fields):
+def recording_run(tmp_path, speech=None, aligner=None, *, editorial_gateway=None, **start_fields):
     independent = RecordingGateway('creative')
     technical = StagedGateway('technical')
     speech = speech or RecordingSpeech()
@@ -93,6 +93,7 @@ def recording_run(tmp_path, speech=None, aligner=None, **start_fields):
         motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=Gateway(), staged_joint_plan_enabled=True,
         staged_creative_gateway=StagedGateway('creative'), staged_technical_gateway=technical,
         staged_independent_enabled=True, staged_independent_gateway=independent, trusted_hosts={'testserver'},
+        joint_plan_editorial_enabled=editorial_gateway is not None, joint_plan_editorial_gateway=editorial_gateway,
         recording_first_enabled=True, recording_aligner=aligner or align, speech_client=speech)
     workflow = app.state.joint_plan_workflow
     with TestClient(app, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
@@ -111,6 +112,8 @@ def recording_run(tmp_path, speech=None, aligner=None, **start_fields):
             path=f'/api/v1/joint-plan-operations/{operation_id}')
         for step in ('script', 'narration'):
             workflow.tick()
+            if editorial_gateway is not None and step == 'narration':
+                break
             run.confirm(step)
         yield run
 

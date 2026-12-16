@@ -42,6 +42,8 @@ _TABLE = 'manim_resource_operations'
 _TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
 _FIELDS = frozenset({'state', 'image_id', 'container_id', 'submit_intent',
                     'exit_proven', 'cancel_requested', 'cleanup', 'result', 'result_sha256'})
+_TRANSIENT_INSPECT_ERRORS = ('connection refused', 'connection reset', 'cannot connect to the docker daemon',
+    'context deadline exceeded', 'i/o timeout', 'temporarily unavailable', 'unexpected eof')
 
 
 def _plain(path):
@@ -232,6 +234,27 @@ class ManimResourceExecutor:
     def _cancelled(self, binding):
         return bool(self._row(binding)[0]['cancel_requested'])
 
+    def _inspect_image(self, binding, deadline):
+        """A transient daemon failure may repeat only the read before the durable create intent."""
+        args = ['image', 'inspect', '--format', docker._IMAGE_FORMAT, self.image]
+        for attempt in range(2):
+            row, _ = self._row(binding)
+            require(row['state'] == 'preparing' and not row['submit_intent'],
+                'manim_resource_executor_image_inspect_failed', 409)
+            require(not row['cancel_requested'], 'manim_resource_executor_cancel_requested', 409)
+            try:
+                response = docker._command(args, docker._remaining(deadline))
+            except subprocess.TimeoutExpired:
+                transient = True
+            else:
+                if response['code'] == 0:
+                    return json.loads(response['out'])
+                transient = any(marker in response['err'].lower() for marker in _TRANSIENT_INSPECT_ERRORS)
+            if attempt or not transient or deadline - time.monotonic() <= .25:
+                break
+            time.sleep(.25)
+        raise ServiceError('manim_resource_executor_image_inspect_failed', 503)
+
     def _attach(self, container_id, directory, binding, deadline):
         require(not self._cancelled(binding), 'manim_resource_executor_cancel_requested', 409)
         if time.monotonic() >= deadline:
@@ -317,6 +340,7 @@ class ManimResourceExecutor:
     def _execute_claimed(self, binding, plan):
         row, _ = self._row(binding)
         error, successful = None, False
+        docker_failure = None
         cleanup = dict(status='not_submitted', container_id=None)
         directory = self._directory(binding['operation_id'])
         deadline = time.monotonic() + plan['timeout_seconds']
@@ -330,14 +354,16 @@ class ManimResourceExecutor:
             for path in (input_root, input_root / 'request.json', output_root):
                 docker._ownership(path, directory=path.is_dir())
             self._update(binding, state='preparing')
-            inspected = json.loads(docker._checked(
-                ['image', 'inspect', '--format', docker._IMAGE_FORMAT, self.image], deadline))
+            docker_failure = 'manim_resource_executor_image_inspect_failed'
+            inspected = self._inspect_image(binding, deadline)
             require(type(inspected) is dict and type(inspected.get('image_id')) is str
                 and inspected['image_id'].startswith('sha256:')
                 and docker._SHA.fullmatch(inspected['image_id'][7:])
-                and self.repository + '@' + self.image_digest in inspected.get('repo_digests', []),
+                and type(inspected.get('repo_digests')) is list
+                and self.repository + '@' + self.image_digest in inspected['repo_digests'],
                 'manim_resource_executor_image_changed', 409)
             require(not self._cancelled(binding), 'manim_resource_executor_cancel_requested', 409)
+            docker_failure = 'manim_resource_executor_container_create_failed'
             # Persist the exact config image and ownership before an ambiguous
             # create response is possible. Recovery can use the original name.
             self._update(binding, image_id=inspected['image_id'], submit_intent=1, state='submitted')
@@ -364,6 +390,7 @@ class ManimResourceExecutor:
                 'manim_resource_executor_container_identity_invalid', 409)
             require(not self._cancelled(binding), 'manim_resource_executor_cancel_requested', 409)
             self._update(binding, state='running')
+            docker_failure = 'manim_resource_executor_container_failed'
             self._attach(container_id, directory, binding, deadline)
             final = docker._container(container_id, deadline)
             require(docker._owned(final, **self._ownership(row)) and final['running'] is False
@@ -372,7 +399,14 @@ class ManimResourceExecutor:
             self._update(binding, exit_proven=1)
             successful = True
         except Exception as exc:
-            error = str(exc) if isinstance(exc, (ServiceError, ValueError, TimeoutError)) else type(exc).__name__
+            if isinstance(exc, ServiceError):
+                error = exc.code
+            elif isinstance(exc, TimeoutError) and str(exc) == 'manim_resource_executor_timeout':
+                error = 'manim_resource_executor_timeout'
+            elif docker_failure and isinstance(exc, (ValueError, OSError, subprocess.SubprocessError)):
+                error = docker_failure
+            else:
+                error = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else type(exc).__name__
         # Keep a separate cleanup deadline, including after execution timeout.
         row, _ = self._row(binding)
         stopped = not row['submit_intent']

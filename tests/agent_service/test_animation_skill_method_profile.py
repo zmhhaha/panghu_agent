@@ -174,16 +174,89 @@ def test_wiki_candidates_must_use_actual_frozen_experience_not_invented_success(
         contract.validate_result(result, digest(value), value)
 
 
-@pytest.mark.parametrize('dimension', ['requires_motion', 'requires_audio'])
-def test_wiki_does_not_upgrade_sampled_images_into_observed_motion_or_audio(tmp_path, dimension):
+@pytest.fixture
+def review_pair(tmp_path):
     value, result = review_context()
-    knowledge = context(tmp_path)['knowledge_snapshot']
-    value.update(schema=contract.INPUT_SCHEMA, knowledge_snapshot=knowledge, research_records=[])
-    value['criteria'][0][dimension] = True
+    value.update(schema=contract.INPUT_SCHEMA, knowledge_snapshot=context(tmp_path)['knowledge_snapshot'],
+                 research_records=[])
     result.update(schema=contract.RESULT_SCHEMA, input_sha256=digest(value), knowledge_proposals=[])
-    result['criteria'] = value['criteria']
+    return value, result
+
+
+def test_reviewer_prompt_separates_outcome_status_and_guidance_types():
+    prompt = contract.VideoAnimationSkillMethodProfile(review=True).build_prompt({'input_sha256': 'a' * 64})
+    assert 'review.outcome is one of improved, regressed, equal, inconclusive, goal_met' in prompt
+    assert 'review.criteria_results[].status is one of passed, failed, insufficient_evidence' in prompt
+    assert 'review.next_guidance is a single JSON string' in prompt
+
+
+@pytest.mark.parametrize('variant', ['evidence', 'guidance'])
+def test_review_collector_canonicalizes_only_the_raw_handoff(tmp_path, review_pair, variant):
+    from test_animation_method_input_reader import PNG
+    value, draft = review_pair
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    files = []
+    for frame in value['observation']['frames']:
+        image = InlineFile.from_bytes(frame['file_name'], PNG)
+        frame['sha256'] = image.sha256
+        files.append(image)
+    files.append(InlineFile.from_bytes(contract.INPUT_NAME, canonical_bytes(value)))
+    for item in files:
+        (inputs / item.name).write_bytes(item.content())
+    draft['input_sha256'] = digest(value)
+    expected = deepcopy(draft)
+    if variant == 'evidence':
+        draft['review'].update(outcome='insufficient_evidence', preferred_candidate_id=None)
+        draft['review']['criteria_results'][0]['status'] = 'pass'
+        expected['review'].update(outcome='inconclusive', preferred_candidate_id=None)
+    else:
+        draft['review']['next_guidance'] = ['Show the cause.', 'Keep the scale.']
+        expected['review']['next_guidance'] = 'Show the cause.\nKeep the scale.'
+    with pytest.raises(ServiceError):
+        contract.validate_result(draft, digest(value), value)
+    raw = canonical_bytes(draft)
+    (tmp_path / 'output.json').write_bytes(raw)
+    attempt = str(uuid4())
+    envelope = SimpleNamespace(profile=contract.REVIEW_PROFILE, profile_revision='1', attempt_id=attempt,
+        task={'input_sha256': digest(value)}, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
+    proof = StopEvidence(execution_id=attempt, all_writers_stopped=True, resource_ids=('fixture-stopped-writer',))
+    collected, = contract.VideoAnimationSkillMethodProfile(review=True).collect_output(tmp_path, envelope, proof)
+    assert (tmp_path / 'output.json').read_bytes() == raw
+    assert collected.name == contract.RESULT_NAME and collected.content() == canonical_bytes(expected)
+    assert contract.validate_result(json.loads(collected.content()), digest(value), value) == expected
+
+
+@pytest.mark.parametrize('key,invalid', [
+    ('outcome', 'pass'), ('outcome', []), ('status', 'likely'), ('status', True),
+    ('next_guidance', []), ('next_guidance', [' ']), ('next_guidance', ['Text', 1]),
+    ('next_guidance', ['x' * 16000, 'y']), ('next_guidance', {'text': 'Sketch'}),
+])
+def test_review_draft_rejects_unknown_aliases_and_invalid_guidance(review_pair, key, invalid):
+    value, draft = review_pair
+    target = draft['review']['criteria_results'][0] if key == 'status' else draft['review']
+    target[key] = invalid
+    with pytest.raises(ServiceError):
+        contract.validate_result(draft, digest(value), value, author_draft=True)
+
+
+def test_review_draft_cannot_promote_candidate_on_inconclusive_comparison(review_pair):
+    value, draft = review_pair
+    draft['review']['outcome'] = 'insufficient_evidence'
+    with pytest.raises(ServiceError, match='comparison_contradiction'):
+        contract.validate_result(draft, digest(value), value, author_draft=True)
+
+
+@pytest.mark.parametrize('dimension', ['requires_motion', 'requires_audio'])
+def test_wiki_does_not_upgrade_sampled_images_into_observed_motion_or_audio(review_pair, dimension):
+    value, result = review_pair
+    value['criteria'][0][dimension] = True
+    result['input_sha256'] = digest(value)
     with pytest.raises(ServiceError, match='unobserved_quality_claim'):
         contract.validate_result(result, digest(value), value)
+    result['review']['criteria_results'][0]['status'] = 'pass'
+    with pytest.raises(ServiceError, match='unobserved_quality_claim'):
+        contract.validate_result(result, digest(value), value, author_draft=True)
     result['review']['criteria_results'][0]['status'] = 'insufficient_evidence'
     assert contract.validate_result(result, digest(value), value) == result
 

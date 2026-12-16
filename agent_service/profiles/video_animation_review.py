@@ -236,6 +236,10 @@ def validate_visual_checks(checks, frame_ids, required=None):
 def _validate_opinion(output, review, frame_ids, document=None):
     collection = 'issues' if review else 'candidates'
     fields = {'summary', collection, 'limitations'}
+    if review and type(output) is dict and 'aesthetics' in output:
+        from ..evaluation_skills import validate_aesthetics
+        fields.add('aesthetics')
+        validate_aesthetics(output, frame_ids)
     required = document.get('required_visual_checks') if document is not None else None
     if review and (required is not None or (
             document is None and isinstance(output, dict) and 'visual_checks' in output)):
@@ -278,6 +282,8 @@ def _validate_opinion(output, review, frame_ids, document=None):
 def _validate_result(document, input_sha256, input_document, review):
     collection = 'issues' if review else 'candidates'
     opinion_fields = {'summary', collection, 'limitations'}
+    if review and type(document) is dict and 'aesthetics' in document:
+        opinion_fields.add('aesthetics')
     if review and isinstance(document, dict) and 'visual_checks' in document:
         opinion_fields.add('visual_checks')
     _fields(document, {'schema', 'input_sha256', 'prompt_revision', 'media_sha256',
@@ -496,6 +502,9 @@ class _VisualProfile:
         ids = [row['frame_id'] for row in document['observation']['frames']]
         output = _validate_opinion(decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES)),
                                    self.review, set(ids), document)
+        if self.review:
+            from ..evaluation_skills import check_review_contract
+            check_review_contract(output, envelope.task.get('evaluation_skill_binding'))
         output['limitations'] = list(dict.fromkeys(document['observation']['limitations']
                                                    + output['limitations']))
         result = dict(schema=self.result_schema, input_sha256=envelope.task['input_sha256'],

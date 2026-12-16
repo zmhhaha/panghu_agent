@@ -173,15 +173,24 @@ class TimelineReview:
         return receipt
 
     def _collect(self, batches, sampling_sha256):
+        from agent_service.evaluation_skills import check_review_contract
+        aesthetic_batches = []
+        binding = self.context.get('evaluation_skill_binding')
         summaries, issues, observations, controls = [], {}, [], []
         limitations = list(LIMITATIONS)
         frames, scheduled, staged_evidence = {}, set(), []
         for identity, document, files in batches:
             result = self.reviewer.collect(identity, digest(document), document)
+            check_review_contract(result, binding)
             control = self.reviewer.model_frame_receipt(identity)
             observations.append(validate_model_frame_receipt(document, control, files=files))
             model_evidence = digest(control)
             controls.append(model_evidence)
+            if 'aesthetics' in result:
+                aesthetic_batches.append(dict(review_id=identity, input_sha256=digest(document),
+                    model_frame_receipt_sha256=model_evidence, skill_sha256=binding['aesthetics']['sha256'],
+                    times={row['frame_id']: row['time_seconds'] for row in document['observation']['frames']},
+                    aesthetics=deepcopy(result['aesthetics'])))
             staged_evidence.extend(adjudicate_draft_batch(self.context, document, result,
                 sampling_sha256, model_evidence, scheduled))
             summaries.append(result['summary'])
@@ -216,6 +225,8 @@ class TimelineReview:
                                      batch_observations=observations),
                     model_frame_receipt_sha256=digest(controls), audio_reviewed=False,
                     continuous_playback_reviewed=False)
+        if aesthetic_batches:
+            output['aesthetic_batches'] = aesthetic_batches
         if 'staged_draft_beats' in self.context:
             output['staged_draft_review'] = draft_beat_result(self.context, staged_evidence)
         return output

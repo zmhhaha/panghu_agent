@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_service.contracts import ServiceError,digest
+from agent_service.evaluation_skills import AESTHETIC_DIMENSIONS
 from agent_service.profiles import video_picture_learning as protocol
 from agent_service.profiles.video_animation_create import source_sha256
 from video_workbench.production_run_store import ProductionRunStore
@@ -23,6 +24,7 @@ from video_workbench.app import create_app
 from fastapi.testclient import TestClient
 from test_production_runs import env as legacy_env,OWNER,children
 from test_picture_learning_service import Gateway
+from combined_review_fixture import repository
 
 
 class WorldAuthor(Gateway):
@@ -167,7 +169,7 @@ def gated_scene_env(scene_env):
     return env
 
 
-def restore_queued_scene_run(env, *, with_skill=True):
+def restore_queued_scene_run(env, *, with_skill=True, review_binding=None):
     """Restore the pre-mixed admission from bdfc0bc, then use the normal replay entry point."""
     path = Path(__file__).resolve().parents[1] / 'fixtures/scene_space/queued-review-run.json'
     saved = json.loads(path.read_text(encoding='utf-8'))
@@ -177,6 +179,9 @@ def restore_queued_scene_run(env, *, with_skill=True):
         configuration['evaluation_skill_binding'] = saved['evaluation_skill_binding']
     checksum = saved['bound_configuration_sha256' if with_skill else 'unbound_configuration_sha256']
     assert digest(configuration) == checksum
+    if review_binding is not None:
+        configuration['evaluation_skill_binding'] = review_binding
+        checksum = digest(configuration)
     configuration['configuration_sha256'] = checksum
     # Admission persisted two identical copies. The fixture stores their content once.
     run['scene_space_configuration'] = run['film_creation_configuration'] = configuration
@@ -351,6 +356,43 @@ def test_independent_review_requires_host_transport_evidence_of_actual_pngs(scen
     assert len(env.renderer.submissions)==3
 
 
+def test_combined_scene_review_rejects_legacy_result_before_export(gated_scene_env,tmp_path):
+    env=gated_scene_env
+    run=restore_queued_scene_run(env,review_binding=repository(tmp_path).freeze('picture-learning-review'))
+    finish(env)
+    public=env.runs.get(OWNER,run['id'])
+    assert public['status']=='failed' and public['error']=='evaluation_aesthetics_binding_mismatch'
+    assert len(env.reviewer.submissions)==1
+    assert all('frame_range' in request for request in env.renderer.submissions)
+
+
+def test_combined_scene_replay_rechecks_saved_review_and_frames(gated_scene_env,tmp_path,monkeypatch):
+    env=gated_scene_env
+    run=restore_queued_scene_run(env,review_binding=repository(tmp_path).freeze('picture-learning-review'))
+    collect=env.reviewer.collect
+    def combined(*args):
+        result=collect(*args)
+        result['review']['aesthetics']={name:dict(status='insufficient_evidence',frame_ids=[],
+            evidence='Synthetic samples lack detail.',suggestion='') for name in AESTHETIC_DIMENSIONS}
+        return result
+    monkeypatch.setattr(env.reviewer,'collect',combined)
+    finish(env)
+    with env.store.transaction() as db:
+        current=env.runs._read(db,run['id'],OWNER)
+    assert current['status']=='completed', current.get('error')
+    row=env.adapter._prepare(current)
+    opinion=row['review']['result']['review']
+    opinion['aesthetics']['style']['frame_ids']=['foreign-frame']
+    env.adapter._write(row)
+    with pytest.raises(ServiceError,match='evaluation_aesthetics_evidence_invalid'):
+        env.adapter._prepare(current)
+    opinion.pop('aesthetics')
+    env.adapter._write(row)
+    with pytest.raises(ServiceError,match='evaluation_aesthetics_binding_mismatch'):
+        env.adapter.verified_source(current)
+    assert len(env.reviewer.submissions)==1
+
+
 def test_closing_gate_reconciles_paid_author_without_admitting_new_previews(scene_env):
     env=scene_env;run=begin(env);env.runs.tick()
     assert len(env.author.submissions)==1
@@ -471,7 +513,12 @@ def test_every_rendered_world_receives_a_preview_within_the_fixed_sampling_budge
 
 
 def test_new_gate_reviews_real_short_clip_samples_before_whole_export(gated_scene_env):
-    env=gated_scene_env;run=begin(env);finish(env)
+    env=gated_scene_env
+    # This scene-only route is now replay-only. Keep the new admission check intact.
+    with pytest.raises(ServiceError, match='production_rendering_choices_required'):
+        begin(env)
+    run=restore_queued_scene_run(env)
+    finish(env)
     public=env.runs.get(OWNER,run['id']);row=env.adapter._read(OWNER,run['id'])
     assert public['status']=='completed'
     assert len(env.renderer.submissions)==5 and len(row['previews'])==2 and len(row['clips'])==2

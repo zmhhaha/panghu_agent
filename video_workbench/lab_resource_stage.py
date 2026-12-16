@@ -18,6 +18,16 @@ from .resource_plan_store import ResourcePlanStore
 from .resource_plan_workflow import ResourcePlanWorkflow
 
 
+PUBLIC_MANIM_FAILURE_CODES = frozenset({
+    'lab_manim_producer_failed', 'manim_recipe_agent_failed',
+    'manim_resource_executor_image_inspect_failed', 'manim_resource_executor_image_changed',
+    'manim_resource_executor_container_create_failed', 'manim_resource_executor_container_identity_invalid',
+    'manim_resource_executor_container_failed', 'manim_resource_executor_exit_invalid',
+    'manim_resource_executor_timeout', 'manim_resource_executor_log_limit',
+    'manim_resource_executor_interrupted', 'manim_resource_executor_cleanup_unconfirmed',
+})
+
+
 class LabManimProducer:
     def __init__(self, coordinator):
         self.coordinator = coordinator
@@ -42,7 +52,9 @@ class LabManimProducer:
             receipt['output'] = dict(content=dict(descriptor=self.coordinator.context(task['owner'], task['task_id'])),
                 local_timing=deepcopy(task['local_timing']), capabilities=['manim'], key_effects=[])
         elif state == 'failed':
-            receipt['error'] = 'lab_manim_producer_failed'
+            code = self.coordinator.view(task['owner'], task['task_id']).get('error')
+            receipt['error'] = (code if type(code) is str and code in PUBLIC_MANIM_FAILURE_CODES
+                else 'lab_manim_producer_failed')
         return receipt
 
     def submit(self, task):

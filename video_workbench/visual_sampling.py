@@ -28,6 +28,7 @@ MAX_FRAMES = 240
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 96 * 1024 * 1024
 MAX_MEDIA_BYTES = 512 * 1024 * 1024
+VISUAL_SIGNAL_SIZE = (96, 54)
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
 _TERMINAL = {'completed', 'failed', 'cancelled', 'timed_out', 'interrupted'}
 
@@ -88,6 +89,20 @@ def select_indices(strategy, frame_count, max_frames, *, indices=None):
             and all(type(i) is int and 0 <= i < frame_count for i in indices)
             and len(set(indices)) == len(indices), 'visual_sampling_selection_invalid')
     return list(indices)
+
+
+def local_change_score(first, second):
+    """Mean absolute RGB difference over the four most changed 16x18 tiles."""
+    from PIL import ImageChops
+    delta = ImageChops.difference(first, second)
+    width, height = VISUAL_SIGNAL_SIZE
+    scores = []
+    for x in range(0, width, 16):
+        for y in range(0, height, 18):
+            histogram = delta.crop((x, y, x+16, y+18)).histogram()
+            scores.append(sum((value % 256) * count for value, count in enumerate(histogram)) / (16*18*3))
+    scores.sort(reverse=True)
+    return sum(scores[:4]) / 4
 
 
 def image_mime(raw):
@@ -169,6 +184,12 @@ def verify_delivery(frames, files, receipt):
 
 class VisualSamplingService:
     """One persistent image authority used by business-specific source adapters."""
+
+    @staticmethod
+    def plan_incremental(duration_seconds, max_frames, observations, *, exclude_ranges=()):
+        """Plan additional requests without decoding new media or changing the ledger."""
+        from .visual_sampling_incremental import plan_incremental
+        return plan_incremental(duration_seconds, max_frames, observations, exclude_ranges=exclude_ranges)
 
     def __init__(self, root, providers=None, *, clock=time.time):
         self.root = Path(root).absolute()
@@ -407,6 +428,26 @@ class VisualSamplingService:
                     and requested_ids == [f['frame_id'] for f in frames],
                     'visual_sampling_selection_changed', 409)
         return frames
+
+    def prepare_native(self, owner, operation_id, source_ref, policy, *, provider, deadline_at=None):
+        """A new review can read a finished native capture, not extend its original job."""
+        require(source_ref.get('provider') in {'method-native-frames', 'scene-space-native-frames'},
+                'visual_sampling_provider_invalid')
+        if deadline_at is not None:
+            require(_number(deadline_at), 'visual_sampling_deadline_invalid')
+            require(deadline_at > self.clock(), 'visual_sampling_deadline_expired', 409)
+        try:
+            existing = self.get(owner, operation_id)
+        except ServiceError as error:
+            if error.code != 'visual_sampling_not_found':
+                raise
+        else:
+            if existing['status'] == 'completed':
+                require(existing['stop_proven'] and existing['manifest_sha256']
+                        and existing['source_ref'] == existing.get('source') == source_ref
+                        and existing['policy'] == policy, 'visual_sampling_operation_conflict', 409)
+                return existing
+        return self.prepare(owner, operation_id, source_ref, policy, provider=provider, deadline_at=deadline_at)
 
     def prepare(self, owner, operation_id, source_ref, policy, *, provider=None, deadline_at=None):
         key = self._key(owner, operation_id)

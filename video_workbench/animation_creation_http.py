@@ -64,6 +64,61 @@ def _run(value):
     return value
 
 
+def media_byte_range(range_header, length):
+    """Inclusive interval; None means ignore, (None, None) means HTTP 416."""
+    match = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', range_header.strip(), re.IGNORECASE)
+    if not match or not any(match.groups()):
+        return None
+    first, last = match.groups()
+
+    def bounded(value):
+        digits = value.lstrip('0') or '0'
+        return int(digits) if len(digits) <= len(str(length)) else length + 1
+
+    start = bounded(first) if first else max(0, length - bounded(last))
+    end = bounded(last) if first and last else length - 1
+    if first and last and end < start:
+        return None
+    if start >= length:
+        return None, None
+    return start, min(end, length - 1)
+
+
+def media_range_header(headers):
+    # A validator requires the complete content hash. Never forward arbitrary
+    # browser headers, unsupported units, duplicate or multipart ranges.
+    ranges = headers.get_all('Range', [])
+    if len(ranges) == 1 and not headers.get_all('If-Range', []):
+        value = ranges[0].strip()
+        if len(value) <= 128 and media_byte_range(value, MAX_ARTIFACT) is not None:
+            return value
+    return None
+
+
+def _media_response(raw, range_header, status, headers):
+    _require(headers.get_content_type() == 'video/mp4', 'animation_method_media_invalid', 502)
+    if status == 200:
+        # A rolling upgrade may still reach a server that ignores Range.
+        length = len(raw)
+    else:
+        values = headers.get_all('Content-Range', [])
+        match = re.fullmatch(r'bytes (?:[0-9]{1,8}-[0-9]{1,8}|\*)/([0-9]{1,8})', values[0]) if len(values) == 1 else None
+        _require(match and int(match[1]) <= MAX_ARTIFACT, 'animation_method_range_invalid', 502)
+        length = int(match[1])
+    interval = media_byte_range(range_header, length)
+    _require(interval is not None, 'animation_method_range_invalid', 502)
+    start, end = interval
+    if status == 200:
+        raw = b'' if start is None else raw[start:end + 1]
+    elif start is None:
+        _require(status == 416 and values[0] == f'bytes */{length}' and not raw,
+                 'animation_method_range_invalid', 502)
+    else:
+        _require(status == 206 and values[0] == f'bytes {start}-{end}/{length}' and len(raw) == end - start + 1,
+                 'animation_method_range_invalid', 502)
+    return raw, length, start, end
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise CreationTransportError('animation_creation_redirect_rejected', 502)
@@ -80,12 +135,17 @@ class CreationAPIClient:
         self.base_url, self._token, self.timeout = base_url.rstrip('/'), _token(token), timeout
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
-    def _request(self, owner, method, path, body=None, *, artifact=False, response_limit=None):
+    def _request(self, owner, method, path, body=None, *, artifact=False, response_limit=None, range_header=None):
         _require(response_limit is None or artifact and type(response_limit) is int
             and 0 < response_limit <= MAX_ARTIFACT + 2 * 1024 * 1024,
             'animation_creation_response_limit_invalid')
         headers = {'Authorization': 'Bearer ' + self._token, 'X-Animation-Creation-Owner': _owner(owner),
                    'Accept': 'application/octet-stream' if artifact else 'application/json'}
+        if range_header is not None:
+            _require(artifact and method == 'GET' and len(range_header) <= 128
+                     and range_header == range_header.strip()
+                     and media_byte_range(range_header, MAX_ARTIFACT) is not None)
+            headers['Range'] = range_header
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=True, allow_nan=False).encode()
@@ -96,10 +156,15 @@ class CreationAPIClient:
                 limit = response_limit if response_limit is not None else (MAX_ARTIFACT if artifact else MAX_JSON)
                 raw = response.read(limit + 1)
                 _require(len(raw) <= limit, 'animation_creation_response_too_large', 502)
+                if range_header is not None:
+                    return _media_response(raw, range_header, response.status, response.headers)
                 if artifact:
                     return raw, response.headers.get_content_type()
                 return _json(raw)
         except HTTPError as error:
+            if range_header is not None and error.code == 416:
+                with error:
+                    return _media_response(error.read(1), range_header, 416, error.headers)
             # Private responses can carry task content; never forward their raw
             # body, exception text, URLs or authentication headers to a browser.
             code = 'animation_creation_request_rejected'
@@ -256,11 +321,14 @@ class CreationHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def _send(self, value, status=200, *, raw=False, mime='application/json'):
+    def _send(self, value, status=200, *, raw=False, mime='application/json', content_range=None):
         content = value if raw else json.dumps(value, ensure_ascii=True, allow_nan=False).encode()
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(content)))
+        if content_range is not None:
+            self.send_header('Content-Range', content_range)
+            self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")

@@ -162,6 +162,8 @@ class ProductionClipReview:
 
         checksum = digest(document)
         result = reviewer.collect(review_id, checksum, document)
+        from agent_service.evaluation_skills import check_review_contract
+        check_review_contract(result, intent['evaluation_skill_binding'])
         control = reviewer.model_frame_receipt(review_id)
         observation = validate_model_frame_receipt(document, control, files=files)
         offset = clip['offset_seconds']
@@ -176,6 +178,9 @@ class ProductionClipReview:
             evaluation_skill_sha256=intent['evaluation_skill_binding']['sha256'], summary=result['summary'],
             issues=findings, frames=list(frames.values()), limitations=result['limitations'],
             evidence_scope=result['evidence_scope'], audio_reviewed=False, continuous_playback_reviewed=False)
+        if 'aesthetics' in result:
+            outcome['aesthetics'] = result['aesthetics']
+            outcome['aesthetics_skill_sha256'] = intent['evaluation_skill_binding']['aesthetics']['sha256']
         if 'required_visual_checks' in intent:
             outcome['visual_checks'] = visual.validate_visual_checks(
                 result.get('visual_checks'), frames, intent['required_visual_checks'])

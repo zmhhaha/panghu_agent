@@ -160,7 +160,9 @@ def validate_result(document, input_sha256, input_document=None):
         review = document['review']
         require(type(review) is dict and {'score', 'summary', 'issues', 'stop_recommended'} <= set(review)
             and set(review) <= {'score', 'summary', 'issues', 'stop_recommended', 'limitations',
-                                'observed_facts', 'evidence_frame_ids', 'preferred', 'comparison'})
+                                'observed_facts', 'evidence_frame_ids', 'preferred', 'comparison', 'aesthetics'})
+        from ..evaluation_skills import validate_aesthetics
+        validate_aesthetics(review, context['observation']['frames'])
         score = review['score']
         require(type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 100
             and type(review['stop_recommended']) is bool)
@@ -297,6 +299,9 @@ class VideoPictureLearningProfile:
             decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES)))
         source_handoff.collect_source(workspace, output, file_handoff=file_handoff)
         result = validate_result(output, envelope.task['input_sha256'], context)
+        if self.review:
+            from ..evaluation_skills import check_review_contract
+            check_review_contract(result, envelope.task.get('evaluation_skill_binding'))
         binding = getattr(envelope, 'execution_binding', None)
         if result['source'] is not None and binding is not None and binding.tool_environment_name in SOURCE_ENVIRONMENTS:
             validate_source_syntax(result['source'])

@@ -70,7 +70,14 @@
               <label for="video-saved-reference">已保存参考<select id="video-saved-reference"><option value="">请选择参考</option></select></label>
               <div id="video-saved-pages"></div>
             </div>
-            <div class="video-analysis-actions"><label for="video-analysis-minutes">候选分析预算（分钟）<input id="video-analysis-minutes" type="number" min="1" max="60" value="60"></label><button id="video-analyze" class="button secondary" type="button">分析可学习片段</button><p class="small muted">不确定学习哪一段时，可以先分析。按实际采样范围提出候选；不会自动开始制作。已有明确片段时，直接填写下方范围。</p></div>
+            <div class="video-analysis-actions">
+              <label for="video-analysis-minutes">候选分析预算（分钟）<input id="video-analysis-minutes" type="number" min="1" max="60" value="60"></label>
+              <div class="video-analysis-buttons">
+                <button id="video-analyze" class="button secondary" type="button">分析可学习片段</button>
+                <button id="video-analyze-incremental" class="button secondary" type="button" hidden>增量分析</button>
+              </div>
+              <p id="video-incremental-note" class="small muted" hidden>增量分析优先补充未观察的时段。首次分析从零建立采样记录。</p>
+            </div>
             <section id="video-form-analyses-section" class="video-form-analyses" hidden aria-labelledby="video-form-analyses-title"><h3 id="video-form-analyses-title">已有参考分析</h3><p class="small muted">打开卡片查看候选。选择片段会填写本次需求，开始制作前仍可调整。</p><div id="video-form-analyses" class="gallery-grid"></div></section>
             <div class="form-row"><label for="video-start">片段开始（秒）<input id="video-start" name="start_seconds" type="number" min="0" step="any" value="0" required></label><label for="video-end">片段结束（秒）<input id="video-end" name="end_seconds" type="number" min="1" step="any" value="8" required></label></div>
             <label class="checkbox-label" for="video-learn-audio"><input id="video-learn-audio" name="learn_audio" type="checkbox" checked><span>按目标学习有表达作用的音效及其时机</span></label>

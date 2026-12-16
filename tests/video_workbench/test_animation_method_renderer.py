@@ -189,7 +189,7 @@ def test_new_renderer_reads_completed_historical_media_and_frames_without_rewrit
                                   'outcome-image', 'receipt-digest', 'proof', 'stored-result'])
 def test_historical_pin_and_evidence_tampering_remain_rejected_after_upgrade(adapter, change):
     value, execution = adapter
-    value.render('historical-tamper', SOURCE, document())
+    sha = value.render('historical-tamper', SOURCE, document())['media']['sha256']
     root = value._directory('historical-tamper')
     if change in {'binding-image', 'binding-digest', 'request-digest', 'proof', 'stored-result'}:
         with sqlite3.connect(value.ledger) as db:
@@ -221,7 +221,72 @@ def test_historical_pin_and_evidence_tampering_remain_rejected_after_upgrade(ada
     restarted = renderer.MethodAnimationRenderer(value.root, NEW_IMAGE, enabled=True)
     with pytest.raises(ServiceError):
         restarted.lookup('historical-tamper')
+    for read in (restarted.gallery_poster, restarted.gallery_media_path):
+        with pytest.raises(ServiceError):
+            read('historical-tamper', sha)
     assert execution.calls == 1
+
+
+def test_gallery_reads_one_frame_and_checks_the_bound_video_once(adapter, monkeypatch):
+    value, execution = adapter
+    sha = value.render('gallery', SOURCE, document())['media']['sha256']
+    root = value._directory('gallery') / 'work'
+    watched = []
+    original = renderer._read
+
+    def record(path, limit):
+        if path.suffix in {'.mp4', '.jpg'}:
+            watched.append(path.name)
+        return original(path, limit)
+
+    monkeypatch.setattr(renderer, '_read', record)
+    restarted = renderer.MethodAnimationRenderer(value.root, NEW_IMAGE)
+    monkeypatch.setattr(restarted, 'lookup', lambda *_: pytest.fail('preview ran a full acceptance'))
+    poster = root / 'frames/frame-000010.jpg'
+    assert restarted.gallery_poster('gallery', sha) == poster.read_bytes()
+    assert watched == [poster.name]
+    for _ in range(2):
+        assert restarted.gallery_media_path('gallery', sha) == root / 'output.mp4'
+    assert watched == [poster.name, 'output.mp4']
+    for read in (restarted.gallery_poster, restarted.gallery_media_path):
+        with pytest.raises(ServiceError):
+            read('gallery', 'f' * 64)
+    poster.write_bytes(b'\xff\xd8corrupt\xff\xd9')
+    with pytest.raises(ServiceError, match='frame_changed'):
+        restarted.gallery_poster('gallery', sha)
+    media = root / 'output.mp4'
+    replacement = root / 'changed.mp4'
+    replacement.write_bytes(b'x' * media.stat().st_size)
+    replacement.replace(media)
+    with pytest.raises(ServiceError, match='media_changed'):
+        restarted.gallery_media_path('gallery', sha)
+    assert execution.calls == 1
+
+
+def test_gallery_cannot_seal_a_pending_operation_or_read_hardlinks(adapter):
+    value, _ = adapter
+    sha = value.render('gallery', SOURCE, document())['media']['sha256']
+    root = value._directory('gallery') / 'work'
+    original = value.gallery_media_path('gallery', sha)
+    (root / 'link.mp4').hardlink_to(original)
+    with pytest.raises(ServiceError):
+        value.gallery_media_path('gallery', sha)
+    with sqlite3.connect(value.ledger) as db:
+        db.execute('UPDATE animation_method_render_operations SET proof_sha256=NULL,result=NULL')
+    with pytest.raises(ServiceError, match='media_unavailable'):
+        value.gallery_poster('gallery', sha)
+    with sqlite3.connect(value.ledger) as db:
+        assert db.execute('SELECT proof_sha256,result FROM animation_method_render_operations').fetchone() == (None, None)
+
+
+@pytest.mark.parametrize('column', ['binding', 'result'])
+def test_gallery_rejects_malformed_ledger_without_reconciliation(adapter, column):
+    value, _ = adapter
+    sha = value.render('gallery', SOURCE, document())['media']['sha256']
+    with sqlite3.connect(value.ledger) as db:
+        db.execute(f'UPDATE animation_method_render_operations SET {column}=?', (b'{',))
+    with pytest.raises(ServiceError, match='evidence_invalid'):
+        value.gallery_poster('gallery', sha)
 
 
 def test_historical_read_cannot_borrow_another_renderer_repository(adapter):
@@ -613,6 +678,7 @@ def test_unknown_or_failed_runs_never_reexecute_after_restart(adapter, failure, 
 @pytest.mark.parametrize('diagnostic,expected', [
     ('Error: method_absolute_seek_mismatch', 'method_absolute_seek_mismatch'),
     ('Error: method_reverse_seek_mismatch', 'method_reverse_seek_mismatch'),
+    ('Error: creative_native_context_missing', 'creative_native_context_missing'),
     ('Error: unknown_failure SOURCE_SECRET', 'animation_method_render_container_failed'),
     ('Error: method_absolute_seek_mismatch\nSOURCE_SECRET', 'animation_method_render_container_failed'),
     ({'code': 'method_absolute_seek_mismatch'}, 'animation_method_render_container_failed'),
@@ -751,6 +817,7 @@ def test_bound_stage_timeouts_preserve_source_and_keep_raw_diagnostics_private(
      '    at async <anonymous>:329:30',
      None, 'scene_interface_unavailable', 'method_scene_prepare_failed'),
     ('Error: method_reverse_seek_mismatch', None, 'non_deterministic_seek', 'method_reverse_seek_mismatch'),
+    ('Error: creative_native_context_missing', None, 'scene_interface_unavailable', 'creative_native_context_missing'),
     ('Error: method_absolute_seek_mismatch', None, 'non_deterministic_seek', 'method_absolute_seek_mismatch'),
 ])
 def test_bound_host_failure_has_safe_actionable_projection_without_mutating_custody(

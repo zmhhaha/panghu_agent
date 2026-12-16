@@ -99,6 +99,54 @@ export function createRecordingReview({ document, submit, onError }) {
     };
     for (const event of ['timeupdate', 'seeking', 'play', 'ended']) audio.addEventListener(event, sync);
   }
+  function showNarrationReview(row, audio, unit) {
+    const review = unit.narration_review;
+    const report = review?.result;
+    if (report?.mode !== 'objective_only' || review.source?.audio_sha256 !== unit.audio_sha256
+      || review.source?.recording_unit_id !== unit.recording_unit_id || !Array.isArray(report.objective)) return;
+    const details = node('details', null, 'joint-plan-method');
+    const stats = candidate => {
+      const values = report.objective.filter(item => item.candidate === candidate);
+      const metric = name => values.find(item => item.metric === name)?.value;
+      const info = [];
+      if (Number.isFinite(metric('duration'))) info.push(seconds(metric('duration')));
+      if (Number.isFinite(metric('integrated_loudness'))) info.push('响度 ' + metric('integrated_loudness') + ' LUFS');
+      if (Number.isFinite(metric('true_peak'))) info.push('真峰值 ' + metric('true_peak') + ' dBTP');
+      if (Number.isFinite(metric('quiet_region_count'))) info.push('低电平区间 ' + metric('quiet_region_count') + ' 处');
+      else info.push('仅取得时长');
+      return info.join(' · ');
+    };
+    details.append(node('summary', '旁白客观检测 · 未进行听评'),
+      node('p', '本次录音 · ' + stats('X'), 'field-note'));
+    const note = {measurement_timeout: '本次音频测量超时，已保留录音。',
+      measurement_unavailable: '本次音频测量不可用，已保留录音。',
+      retained: '已复用同一录音和同一版本评价规则的测量记录。'}[review.measurement_status];
+    if (note) details.append(node('p', note, 'field-note'));
+    if (review.baseline) details.append(node('p', '同文上次录音 · ' + stats('Y'), 'field-note'));
+    details.append(node('p', '评价规则 v' + report.skill_version
+      + ' · 低电平区间可能包含正常换气和停顿。自然度、读音和节奏需试听确认。', 'field-note'));
+    const jumps = node('div', null, 'recording-actions');
+    for (const start of report.objective.filter(item => item.candidate === 'X' && item.metric === 'quiet_start')) {
+      const end = report.objective.find(item => item.candidate === 'X' && item.metric === 'quiet_end'
+        && item.scope === start.scope)?.value;
+      if (!audio || !Number.isFinite(start.value) || !Number.isFinite(end)
+        || start.value < 0 || end <= start.value || end > unit.duration_seconds) continue;
+      const jump = node('button', '试听 ' + seconds(start.value) + ' 至 ' + seconds(end), 'button secondary');
+      jump.type = 'button';
+      jump.addEventListener('click', async () => {
+        if (!players.includes(audio)) return;
+        try {
+          audio.currentTime = Math.max(0, start.value - .35);
+          await audio.play();
+        } catch (error) {
+          if (error.name !== 'AbortError' && players.includes(audio)) onError(new Error('此段录音暂时无法播放。'));
+        }
+      });
+      jumps.append(jump);
+    }
+    if (jumps.children.length) details.append(node('p', '可定位试听最多 8 个较长区间，播放从区间前约 0.35 秒开始。', 'field-note'), jumps);
+    row.append(details);
+  }
   function render(projectId, operation, recording, editable, enabled, canRevoke = false) {
     const invalidGrant = invalidRecordingGrant(recording);
     const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status,
@@ -225,6 +273,7 @@ export function createRecordingReview({ document, submit, onError }) {
       if (unit.error) row.append(node('p', unit.error, 'explanation-read-error'));
       const audio = player(row, unit.audio_url, '试听第 ' + (index + 1) + ' 段');
       markOnsets(transcript, audio, unit);
+      showNarrationReview(row, audio, unit);
       if (unit.grant_id) {
         const until = Number.isFinite(unit.grant_expires_at)
           ? ' · 到期时间 ' + new Date(unit.grant_expires_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '';

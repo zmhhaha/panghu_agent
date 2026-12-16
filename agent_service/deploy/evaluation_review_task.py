@@ -3,7 +3,7 @@
 This does not approve an image, copy acceptance, or loosen custody checks. Only
 registered review roles can add a verified evaluation content binding.
 """
-from agent_service.evaluation_skills import EDITORIAL_SKILL_ID
+from agent_service.evaluation_skills import EDITORIAL_SKILL_ID, EDITORIAL_SKILLS, require
 from agent_service.profiles.evaluation_skill_task import FIELD
 
 
@@ -28,6 +28,10 @@ def review_task_matches(profile, task, expected):
         return False
     from agent_service.evaluation_skills import validate_binding
     from agent_service.profiles import implementation
-    validate_binding(task[FIELD], expected_skill_id=REVIEW_SKILLS[profile])
+    expected_skill = REVIEW_SKILLS[profile]
+    if expected_skill == EDITORIAL_SKILL_ID:
+        require(validate_binding(task[FIELD])['skill_id'] in EDITORIAL_SKILLS, 'evaluation_skill_binding_invalid')
+    else:
+        validate_binding(task[FIELD], expected_skill_id=expected_skill)
     implementation(profile).validate_task(task)
     return True

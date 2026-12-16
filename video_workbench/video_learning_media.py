@@ -35,6 +35,17 @@ def finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def explicit_sample_times(times, start, end):
+    """Freeze ordered, absolute source times before scheduling any decoder work."""
+    require(type(times) is list and 1 <= len(times) <= 24,
+            'video_learning_sampling_budget_invalid')
+    require(finite(start) and finite(end) and 0 <= start < end
+            and all(type(item) in (int, float) and start <= item < end for item in times)
+            and all(left <= right for left, right in zip(times, times[1:])),
+            'video_learning_sampling_times_invalid')
+    return list(times)
+
+
 class VideoLearningMedia:
     def __init__(self, root, *, ffmpeg='ffmpeg', ffprobe='ffprobe'):
         self.root = Path(root)
@@ -87,12 +98,19 @@ class VideoLearningMedia:
 
     def sample(self, path, *, media_sha256, start_seconds, end_seconds, store,
                sample_count=SAMPLES_PER_MEDIA, deadline_at=None, sampling_service=None,
-               sampling_owner=None, sampling_operation_id=None):
+               sampling_owner=None, sampling_operation_id=None, times=None):
+        if times is not None:
+            targets = explicit_sample_times(times, start_seconds, end_seconds)
+            sample_count = len(targets)
+        else:
+            require(type(sample_count) is int and 2 <= sample_count <= 24,
+                    'video_learning_sampling_budget_invalid')
+            step = (end_seconds - start_seconds) / sample_count
+            targets = [round(start_seconds + index * step, 9) for index in range(sample_count)]
         if sampling_service is None:
             return self._sample(path, media_sha256=media_sha256, start_seconds=start_seconds,
-                end_seconds=end_seconds, store=store, sample_count=sample_count, deadline_at=deadline_at)
-        require(type(sample_count) is int and 2 <= sample_count <= 24,
-                'video_learning_sampling_budget_invalid')
+                end_seconds=end_seconds, store=store, targets=targets, explicit=times is not None,
+                deadline_at=deadline_at)
         require(hashlib.sha256(Path(path).read_bytes()).hexdigest() == media_sha256,
                 'video_learning_media_changed', 409)
         from .native_sampling import sampling_manifest
@@ -100,19 +118,18 @@ class VideoLearningMedia:
                 'video_learning_sampling_identity_required')
         source = dict(provider='video-learning-decoder', media_sha256=media_sha256,
             start_seconds=start_seconds, end_seconds=end_seconds)
-        step=(end_seconds-start_seconds)/sample_count
-        policy = dict(strategy='learning_half_open', max_frames=sample_count,
+        policy = dict(strategy='learning_explicit' if times is not None else 'learning_half_open',
+            max_frames=sample_count,
             requested_samples=sample_count, width=640, height=480, mime='image/jpeg',
             decoder_quality=5, bounded_jpeg_qualities=[85,75,60,45], max_frame_bytes=MAX_IMAGE_BYTES,
-            targets=[round(start_seconds + index * step,9)
-                     for index in range(sample_count)], alias_policy='identical_measured_pts_only')
+            targets=targets, alias_policy='identical_measured_pts_only')
 
         def provider(owner, selected_source, selected_policy, check):
             require(owner == sampling_owner and selected_source == source and selected_policy == policy,
                     'video_learning_sampling_binding_changed')
             observed=self._sample(path,media_sha256=media_sha256,start_seconds=start_seconds,
-                end_seconds=end_seconds,store=store,sample_count=sample_count,deadline_at=deadline_at,
-                check=check)
+                end_seconds=end_seconds, store=store, targets=targets, explicit=times is not None,
+                deadline_at=deadline_at, check=check)
             frames=[]
             for frame in observed['frames']:
                 check()
@@ -135,25 +152,24 @@ class VideoLearningMedia:
         return observed
 
     def _sample(self, path, *, media_sha256, start_seconds, end_seconds, store,
-               sample_count=SAMPLES_PER_MEDIA, deadline_at=None, check=None):
-        require(type(sample_count) is int and 2 <= sample_count <= 24,
-                'video_learning_sampling_budget_invalid')
+                targets, explicit, deadline_at=None, check=None):
         require(hashlib.sha256(Path(path).read_bytes()).hexdigest() == media_sha256,
                 'video_learning_media_changed', 409)
         directory = self.root / uuid4().hex
         directory.mkdir()
         try:
             frames, requests = [], []
-            # Sample both establishment and ending without requesting the
-            # half-open endpoint, which might select a frame outside the clip.
-            step = (end_seconds - start_seconds) / sample_count
-            targets = [round(start_seconds + index * step, 9) for index in range(sample_count)]
             previous = None
             for index, requested in enumerate(targets):
                 if check is not None:check()
                 target = directory / ('frame-%02d.jpg' % index)
                 remaining = 60 if deadline_at is None else deadline_at - time.time()
                 require(remaining > 0, 'video_learning_sampling_budget_exhausted', 409)
+                # The decoder returns the first PTS at or after a target, so an
+                # intervening ordered target would select this same frame.
+                if explicit and previous is not None and requested <= previous['actual_pts']:
+                    requests.append(dict(requests[-1], requested_time=requested, alias=True))
+                    continue
                 measured = self._decode(path, target, requested, timeout=min(60, remaining))
                 actual = measured['time_seconds']
                 require(start_seconds <= actual < end_seconds, 'video_learning_frame_outside_clip')
@@ -172,7 +188,7 @@ class VideoLearningMedia:
                     clip_time=actual - start_seconds)
                 frames.append(frame)
                 previous = frame
-            require(len(frames) >= 2, 'video_learning_reference_insufficient_frames')
+            require(len(frames) >= (1 if explicit else 2), 'video_learning_reference_insufficient_frames')
             require(hashlib.sha256(Path(path).read_bytes()).hexdigest() == media_sha256,
                     'video_learning_media_changed', 409)
             return dict(frames=frames, coverage=dict(scope='sampled_frames_only',

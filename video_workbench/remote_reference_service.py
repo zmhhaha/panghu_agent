@@ -224,8 +224,13 @@ class RemoteReferenceServiceMixin:
             sources.append(self._remote_source_input(ref, 0, ref['duration_seconds']))
         return dict(remote_reference_observations=observations, reference_sources=sources) if sources else {}
 
-    def _remote_sample_reference(self, reference, start, end, *, count=8, deadline_at=None,observation_scope=None):
-        times = [round(start + (end - start) * index / count, 9) for index in range(count)]
+    def _remote_sample_reference(self, reference, start, end, *, count=8, deadline_at=None,
+                                 observation_scope=None, times=None):
+        if times is None:
+            times = [round(start + (end - start) * index / count, 9) for index in range(count)]
+        else:
+            from .video_learning_media import explicit_sample_times
+            times = explicit_sample_times(times, start, end)
         observed = self._observe_remote(reference, times=times, quality='overview', start_seconds=start,
             deadline_at=deadline_at,observation_scope=observation_scope,end_seconds=end)
         require(all(start <= frame['actual_pts'] < end for frame in observed['frames']),

@@ -129,9 +129,16 @@ def project_card(db, owner, project_row, prefix):
     return project
 
 
-def analysis_card(row):
-    return {key: row[key] for key in (
+def analysis_card(db, row):
+    card = {key: row[key] for key in (
         'id', 'reference_id', 'state', 'request_id', 'goal', 'created_at', 'updated_at', 'summary', 'candidate_count')}
+    # Read only the small request intent for visible rows, never the analysis evidence bundle.
+    request = db.execute("""SELECT json_extract(document,'$.request.body.mode')
+        FROM video_preparations WHERE owner=? AND kind=? AND request_id=?""",
+        (row['owner'], 'reference-analysis:' + row['reference_id'], row['request_id'])).fetchone()
+    if request and request[0] == 'incremental':
+        card['mode'] = 'incremental'
+    return card
 
 
 def reference_card(service, db, owner, row, grouped=False):
@@ -244,7 +251,7 @@ def video_catalogue_page(service, owner, view, limit, offset, q, reference_id, p
             references = [reference_card(service, db, owner, r, view=='references') for r in rows]
         else:
             if mode == 'analyses':
-                analyses = [analysis_card(r) for r in rows]
+                analyses = [analysis_card(db, r) for r in rows]
             else:
                 projects = [project_card(db, owner, r, service.prefix) for r in rows]
             for ref_id in dict.fromkeys([r['reference_id'] for r in rows] + ([reference_id] if reference_id else [])):
@@ -268,6 +275,6 @@ def video_catalogue_page(service, owner, view, limit, offset, q, reference_id, p
             analysis = db.execute('SELECT * FROM video_catalog_analyses WHERE owner=? AND id=?',
                                   (owner, exact_analysis)).fetchone()
             if analysis:
-                lookup['analysis'] = analysis_card(analysis)
+                lookup['analysis'] = analysis_card(db, analysis)
         return dict(projects=projects, references=references, analyses=analyses, counts=counts, lookup=lookup,
                     active_count=active, pagination=dict(offset=offset,limit=limit,total=total))

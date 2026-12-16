@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {buildVideoProject, buildVideoExperiment, videoAssetUrl, validateReferenceFile} from '../../video_workbench/animation_lab_web/video-model.mjs';
-import {VideoLibraryController, analyzeVideoSelection, mountVideoLibrary, referenceBody, renderVideoDetail, updateVideoDetail} from '../../video_workbench/animation_lab_web/video-library.mjs';
+import {VideoLibraryController, analyzeVideoSelection, mountVideoLibrary, referenceBody, renderVideoAnalysisDetail, renderVideoDetail, updateVideoDetail} from '../../video_workbench/animation_lab_web/video-library.mjs';
 
 const root = new URL('https://video-service.panghuer.top/dev/animations/');
 const uuid = '00000000-0000-4000-8000-000000000001';
@@ -102,6 +102,19 @@ test('an unknown analysis submission reconciles its original key from catalog wi
   const reload=harness(()=>({...catalog(),analyses:[{id:'analysis-one',reference_id:'ref',request_id:uuid,state:'running'}]}),storage);
   await reload.controller.refresh(); assert.equal(reload.controller.state.pending,null);
   assert.ok(reload.requests.every(x=>!x.request.method));
+});
+
+test('incremental analysis is an explicit request for an existing reference only', async () => {
+  const h = harness(path => path.endsWith('analyses') ? {id:'inc',reference_id:'ref',state:'queued'} : catalog());
+  await h.controller.refresh();
+  await assert.rejects(h.controller.analyze({analysis_mode:'incremental'},null),/已保存/);
+  assert.equal(h.requests.filter(r=>r.path.endsWith('analyses')).length,0);
+  for (const analysis_mode of ['incremental','full']) {
+    assert.ok(await h.controller.analyze({reference_id:'ref',goal:'透视',analysis_minutes:3,analysis_mode},null));
+    const call=h.requests.filter(r=>r.path.endsWith('analyses')).at(-1);
+    assert.equal(call.path,'api/video-lab/references/ref/analyses');
+    assert.deepEqual(JSON.parse(call.request.body),{request_id:uuid,goal:'透视',max_seconds:180,...(analysis_mode==='incremental'?{mode:'incremental'}:{})});
+  }
 });
 
 test('switching reference after analysis A cannot commission A when the new B analysis is rejected', async () => {
@@ -225,6 +238,48 @@ function mountedAnalysisLibrary(t, initial) {
 const analysisCards=host=>all(host).filter(node=>node.tagName==='ARTICLE'&&node.getAttribute('data-analysis-id'));
 const analysisAttempt=(host,id)=>all(host).find(node=>node.tagName==='BUTTON'&&node.getAttribute('data-analysis-id')===id);
 const analysisStatus=host=>all(host).find(node=>node.className==='video-status');
+test('incremental coverage, learning value and historical origin survive deduplication without submitting',async t=>{
+  const data=referenceAnalysisCatalog(),latest=data.analyses.at(-1);
+  const segment={...data.analyses[0].candidates[1],learning_value:{aesthetic:'冷暖层次',technical:'独立遮罩',transfer:'其他瀑布',novelty:'分层速度'}};
+  Object.assign(latest,{state:'completed',mode:'incremental',error:null,stop_reason:'no_new_frames',
+    incremental:{previous_analyses:2,observed_points:24,learned_ranges:1,previous_candidates:2,new_points:0,
+      focus_windows:[{start_seconds:13,end_seconds:21,score:8}]},
+    merged_candidates:[{analysis_id:'a-success',segment_index:1,segment}],candidate_segments:[]});
+  const {app,get,requests}=mountedAnalysisLibrary(t,deepFreeze(data));
+  await app.ready;
+  await clickButton(analysisCards(get('video-analyses'))[0],'查看分析与候选');
+  const host=get('video-analysis-detail');
+  assert.match(host.textContent,/已观察 24 个采样点/);
+  assert.match(host.textContent,/无新增画面，本次未调用模型/);
+  assert.match(host.textContent,/13–21 秒/);
+  assert.match(host.textContent,/冷暖层次.*独立遮罩.*其他瀑布.*分层速度/);
+  await clickButton(host,'本次候选（0）');
+  assert.doesNotMatch(host.textContent,/美感冷暖层次/);
+  await clickButton(host,'合并去重（1）');
+  await clickButton(host,'选择这个片段');
+  assert.equal(get('video-analysis-id').value,'a-success');
+  assert.equal(get('video-segment-index').value,1);
+  assert.equal(get('video-reference-id').value,'ref-a');
+  assert.equal(get('video-start').value,21);
+  assert.equal(get('video-end').value,28);
+  assert.equal(get('video-analyze-incremental').hidden,false);
+  assert.equal(requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('incremental controls are available on saved references and configure does not submit',async t=>{
+  const {app,get,requests}=mountedAnalysisLibrary(t,referenceAnalysisCatalog());
+  await app.ready;
+  assert.equal(get('video-analyze-incremental').hidden,true);
+  await clickButton(analysisCards(get('video-analyses'))[0],'查看分析与候选');
+  await clickButton(get('video-analysis-detail'),'设置下一次分析');
+  assert.equal(get('video-reference-id').value,'ref-a');
+  assert.equal(get('video-analyze-incremental').hidden,false);
+  assert.equal(requests.filter(r=>r.method==='POST').length,0);
+  await get('video-analyze-incremental').handlers.click();
+  const [call]=requests.filter(r=>r.method==='POST');
+  assert.equal(call.body.mode,'incremental');
+  assert.match(call.path,/references\/ref-a\/analyses$/);
+});
 function mountedPagedVideoLibrary(t, handle, {storage = memoryStorage(), search = ''} = {}) {
   const document = videoFormDocument(), requests = [], scheduled = new Map();
   let timer = 0;
@@ -610,6 +665,24 @@ test('comparison uses actual video players and aligns reference original time wi
 
 const displayedProject = extra => project({candidates:[{id:'work',work_kind:'reproduction',media_url:'/api/video-lab/projects/video-one/artifacts/media'}],...extra});
 const detailsNamed = (host, name) => host.querySelectorAll('details').find(x=>x.querySelector('summary')?.textContent.startsWith(name));
+
+test('sampled source and rendered output expose distinct aesthetic evidence without changing scores', () => {
+  const input = {id: 'analysis-1', reference_id: 'ref', state: 'completed', result: {analysis: {
+    aesthetics: {color_light: {status: 'insufficient_evidence', frame_ids: [], evidence: '少一帧', suggestion: ''}},
+  }}};
+  const source = detailsNamed(renderVideoAnalysisDetail(doc, input, {root}), '视觉美学评价');
+  assert.match(source.textContent, /原片采样.*色彩与光影证据不足.*少一帧/);
+  assert.doesNotMatch(source.textContent, /证据帧/);
+  const review = {summary: '学习目标明确', score: 79, aesthetics: {
+    material_detail: {status: 'visible_harm', frame_ids: ['output-2'], evidence: '边缘丢失', suggestion: '保留纸纹'}}};
+  const p = displayedProject({candidates: [{...displayedProject().candidates[0], review}]});
+  const detail = renderVideoDetail(doc, p, {root});
+  assert.match(detail.textContent, /模型对照评分：79/);
+  const result = detailsNamed(detail, '视觉美学评价');
+  assert.match(result.textContent, /材质与细节可见损害.*保留纸纹.*output-2/);
+  assert.doesNotMatch(result.textContent, /原片采样/);
+  assert.notEqual(source.attributes['data-video-view-key'], result.attributes['data-video-view-key']);
+});
 
 test('the selected video shows its verified WikiSkill eligibility', () => {
   const p = displayedProject({candidates: [

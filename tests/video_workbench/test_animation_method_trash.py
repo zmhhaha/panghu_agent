@@ -57,6 +57,59 @@ def restore(service, item, **changes):
     return service.restore_trash(OWNER, item['entry']['id'], dict(request_id=str(uuid4()), **changes))
 
 
+def test_browse_matches_write_snapshot_without_loading_operation_bodies(work, monkeypatch):
+    service, _, _, _ = work
+    original = finish(service, start(service)['id'])
+    _, expected, _ = service.trash.views(OWNER)
+    protected = service.trash.protected
+    checks = []
+    documents = service.trash.documents
+
+    def trace(db, table, *args):
+        assert not table.endswith('commission_operations')
+        return documents(db, table, *args)
+
+    def count(db, state):
+        checks.append(True)
+        return protected(db, state)
+
+    monkeypatch.setattr(service.trash, 'documents', trace)
+    monkeypatch.setattr(service.trash, 'protected', count)
+    assert service.catalogue(OWNER)['effects'] == expected
+    assert len(checks) == 1
+    assert service.get(OWNER, original['id'])['deletion'] == expected[0]['commissions'][0]['deletion']
+
+
+def test_latest_execution_follows_visibility_without_changing_preview(work):
+    service, _, _, _ = work
+    original = finish(service, start(service)['id'])
+    failed = no_work(service, base_commission_id=original['id'])
+    before = service.catalogue(OWNER)['effects'][0]
+    assert before['state'] == 'failed' and before['latest_commission_id'] == failed['id']
+    removed = delete(service, failed['id'])
+    visible = service.catalogue(OWNER)['effects'][0]
+    assert visible['state'] == 'completed' and visible['latest_commission_id'] == original['id']
+    assert visible['media_url'] == before['media_url']
+    restore(service, removed)
+    restored = service.catalogue(OWNER)['effects'][0]
+    assert restored['state'] == 'failed' and restored['latest_commission_id'] == failed['id']
+    assert restored['media_url'] == before['media_url']
+
+
+def test_hidden_effect_cannot_serve_poster_or_range(work, monkeypatch):
+    service, _, _, renderer = work
+    stop_reader(renderer, monkeypatch)
+    run = finish(service, start(service)['id'])
+    args = (OWNER, run['id'], run['best_candidate_id'])
+    monkeypatch.setattr(renderer, 'gallery_poster', lambda *a: b'poster', raising=False)
+    assert service.artifact(*args, 'poster') == (b'poster', 'image/jpeg')
+    delete(service, run['id'])
+    with pytest.raises(ServiceError, match='commission_not_found'):
+        service.artifact(*args, 'poster')
+    with pytest.raises(ServiceError, match='commission_not_found'):
+        service.media_range(*args, 'bytes=0-1')
+
+
 def test_deleting_representative_keeps_stable_effect_and_reselects_retained_media(work, monkeypatch):
     service, creator, reviewer, renderer = work
     stop_reader(renderer, monkeypatch)

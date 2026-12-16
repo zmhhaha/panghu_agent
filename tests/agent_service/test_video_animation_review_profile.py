@@ -66,6 +66,24 @@ def test_required_visual_checks_are_explicit_and_use_supplied_frames(tmp_path, c
             visual.validate_review_result(result, envelope.task['input_sha256'], document)
 
 
+def test_packed_review_preserves_separate_aesthetics_without_changing_issues(tmp_path):
+    from agent_service import evaluation_skills
+    profile, envelope = prepare(tmp_path, profile_name=visual.REVIEW_PACKED_PROFILE)
+    envelope.task['evaluation_skill_binding'] = evaluation_skills.freeze('production-review')
+    report = opinion()
+    report['aesthetics'] = {key: dict(status='advisory', frame_ids=['frame-1'], evidence='Flat surface',
+        suggestion='Try grazing light') for key in evaluation_skills.AESTHETIC_DIMENSIONS}
+    (tmp_path/'output.json').write_bytes(canonical_bytes(report))
+    with pytest.raises(ServiceError, match='aesthetics_binding'):
+        collect(profile, tmp_path, envelope)
+    checked = visual._validate_opinion(report, True, {'frame-1','frame-2'}, input_document())
+    assert checked['issues'] == opinion()['issues'] and checked['aesthetics'] == report['aesthetics']
+    report['aesthetics']['style']['frame_ids'] = ['missing']
+    (tmp_path/'output.json').write_bytes(canonical_bytes(report))
+    with pytest.raises(ServiceError, match='aesthetics_evidence'):
+        collect(profile, tmp_path, envelope)
+
+
 def input_document(review=True):
     document = dict(schema=visual.REVIEW_INPUT_SCHEMA if review else visual.OBSERVE_INPUT_SCHEMA,
         clip_id='arbitrary-expression-fragment', goal='Keep the moving object traceable through a crossing.',

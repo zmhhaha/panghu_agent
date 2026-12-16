@@ -107,3 +107,18 @@ label{display:block;color:#c8d3e4;font-size:13px;font-weight:600}input,textarea,
 .prompt-inspection .technical-details { margin-top: 14px; margin-bottom: 10px; }
 .prompt-frozen-input,.prompt-copy-fallback { padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: #0d1420; user-select: text; }
 .prompt-copy-fallback:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.effect-preview { position: absolute; inset: 0; display: grid; place-items: center; padding: 0; background: transparent; border: 0; }
+.effect-preview:focus-visible { outline-offset: -3px; }
+.effect-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.effect-preview::after { content: "\25b6"; position: relative; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: #080c13c9; color: white; font-size: 17px; border: 1px solid #ffffff70; }
+.effect-preview:hover::after, .effect-preview:focus-visible::after { color: #101d3c; background: #bac9ff; }
+.aesthetic-review { overflow-wrap: anywhere; margin-top: 14px; }
+.aesthetic-review > summary { cursor: pointer; }
+.aesthetic-review > summary span { display: block; margin-top: 4px; font-weight: 400; }
+.aesthetic-dimension { padding: 12px 0; border-top: 1px solid var(--line); }
+.aesthetic-dimension p { margin: 6px 0 0; white-space: pre-wrap; }
+.aesthetic-status { margin-inline-start: 10px; font-size: 13px; color: var(--muted); }
+.aesthetic-status.positive { color: var(--green); }
+.aesthetic-status.advisory { color: var(--warn); }
+.aesthetic-status.visible_harm { color: var(--red); }

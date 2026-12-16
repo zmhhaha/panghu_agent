@@ -40,7 +40,7 @@ async function harness(fetcher) {
   const document = {getElementById: get, createElement: tag => new Element(tag),
     querySelectorAll: () => [], addEventListener() {}, hidden: false};
   const requests = [];
-  vm.runInNewContext(source, {...model, document,
+  const context = vm.createContext({...model, document,
     window: {addEventListener() {}}, history: {replaceState() {}},
     location: {origin: 'https://video-service.panghuer.top', href: 'https://video-service.panghuer.top/dev/animations/', hash: ''},
     URL, crypto: webcrypto, AbortController, DOMException, performance, setTimeout, clearTimeout,
@@ -52,9 +52,31 @@ async function harness(fetcher) {
         modules: [{id: 'canvas', label: 'Canvas'}, {id: 'three', label: 'Three.js'}], cases: []});
       return fetcher(path, options);
     }});
+  vm.runInContext(source, context);
   await tick();
-  return {get, requests};
+  return {get, requests, context};
 }
+
+test('capability aesthetics use only the current reviewed model and render supplied evidence as text', async () => {
+  const {context, get} = await harness(() => response({}));
+  const identity = {id: 'capability', run_identity: 'run', report_identity: 'report'};
+  const dimensions = ['composition', 'color_light', 'depth', 'material_detail', 'style'];
+  const aesthetics = Object.fromEntries(dimensions.map((key, i) => [key, {
+    status: ['advisory', 'visible_harm', 'positive', 'positive', 'insufficient_evidence'][i],
+    frame_ids: i === 4 ? [] : ['A-01', 'B-01'], evidence: '<img src="untrusted">', suggestion: i === 0 ? '保留留白' : '',
+  }]));
+  context.input = {...identity, model: {status: 'reviewed', aesthetics}};
+  context.selection = {evaluation: identity};
+  vm.runInContext('currentCase = selection; evaluationState = input; renderEvaluation()', context);
+  const holder = get('evaluation-aesthetics');
+  assert.match(holder.textContent, /视觉美学评价.*可见损害 1.*表现良好 2/);
+  assert.match(holder.textContent, /构图与视觉层次.*色彩与光影.*空间层次.*材质与细节.*风格统一性/);
+  assert.match(holder.textContent, /<img src="untrusted">.*建议 · 保留留白.*证据帧 · A-01、B-01/);
+  assert.equal(get('evaluation-findings').children.length, 0);
+  context.input.report_identity = 'outdated';
+  vm.runInContext('renderEvaluation()', context);
+  assert.equal(holder.children.length, 0);
+});
 
 test('a late Canvas response cannot replace a newer Three.js module summary', async () => {
   const canvas = deferred(), three = deferred();

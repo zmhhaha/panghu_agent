@@ -777,6 +777,12 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             else:
                 operation['evaluation_skill_binding']=freeze_for_operation(self,run['owner'],identity,
                     self.evaluation_skill_id)
+            if 'aesthetics' in operation.get('evaluation_skill_binding', {}):
+                guide = document['constraints'].get('output_contract', {})
+                if 'review_required' in guide:
+                    guide['review_required']['aesthetics'] = 'Use the five dimensions and evidence rules in the review prompt.'
+                    operation['input_sha256'] = digest(document)
+                    self._operation_protocol(run, run['stage']).validate_input(document)
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             self.store.put('operations', operation, db=db, insert=True)
@@ -902,6 +908,9 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
         try:
             result = gateway.collect(job['job_id'], operation['input_sha256'], document)
             active_protocol.validate_result(result, operation['input_sha256'], document)
+            if 'evaluation_skill_binding' in operation:
+                from agent_service.evaluation_skills import check_review_contract
+                check_review_contract(result, operation['evaluation_skill_binding'])
             if run.get('evaluation_recheck') is not None:
                 require(result.get('observation_request') is None,
                     'learning_recheck_new_observation_forbidden', 409)

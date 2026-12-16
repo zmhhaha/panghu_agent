@@ -7,7 +7,7 @@ import re
 
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
 from ..engines import StopEvidence
-from ..evaluation_skills import EDITORIAL_SKILL_ID, validate_binding
+from ..evaluation_skills import EDITORIAL_SKILL_ID, SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID, validate_binding
 from .base import ProfileLimits
 from .video import _read, decode_video_json
 
@@ -52,12 +52,39 @@ def verified_bundle():
     return {'CONTRACT.md': contract.decode('utf-8')}
 
 
+def expected_skill(draft):
+    kind = draft.get('review_kind')
+    require(kind in (None, 'script', 'storyboard'), 'joint_plan_editorial_input_invalid')
+    return {'script': SCRIPT_SKILL_ID, 'storyboard': STORYBOARD_SKILL_ID, None: EDITORIAL_SKILL_ID}[kind]
+
+
 def validate_input(document):
     code = 'joint_plan_editorial_input_invalid'
     require(type(document) is dict and set(document) == {'schema_version', 'brief', 'draft', 'skill_sha256'}
             and document['schema_version'] == INPUT_SCHEMA and type(document['brief']) is dict
             and type(document['draft']) is dict and _checksum(document['skill_sha256']), code)
-    shots = document['draft'].get('shots')
+    draft = document['draft']
+    skill_id = expected_skill(draft)
+    shots = draft.get('shots')
+    if skill_id == SCRIPT_SKILL_ID:
+        script = draft.get('script')
+        require(shots == [] and 'staged_context' not in draft and _checksum(draft.get('sha256'))
+                and type(script) is dict and type(script.get('segments')) is list and script['segments']
+                and all(type(row) is dict and _text(row.get('segment_id'), 200) for row in script['segments'])
+                and len({row['segment_id'] for row in script['segments']}) == len(script['segments'])
+                and draft.get('audio_mode') in ('silent', 'narrated') and 'narration' in draft, code)
+        if draft['audio_mode'] == 'silent':
+            require(draft['narration'] is None, code)
+        else:
+            narration = draft['narration']
+            require(type(narration) is dict and type(narration.get('segments')) is list
+                and len(narration['segments']) == len(script['segments'])
+                and all(type(s) is dict and type(n) is dict and _text(s.get('segment_id'), 200)
+                    and n.get('segment_id') == s['segment_id'] and _text(n.get('narration'), INPUT_MAX_BYTES)
+                    for s, n in zip(script['segments'], narration['segments'])), code)
+        return document
+    if skill_id == STORYBOARD_SKILL_ID:
+        require('staged_context' in draft, code)
     require(type(shots) is list and 1 <= len(shots) <= 300
             and all(type(shot) is dict and _text(shot.get('id'), 200) for shot in shots), code)
     require(len({shot['id'] for shot in shots}) == len(shots), code)
@@ -69,6 +96,19 @@ def validate_input(document):
 def _validate_staged_context(staged, draft):
     code = 'joint_plan_editorial_staged_context_invalid'
     fields = {'draft_sha256', 'frozen_brief', 'stages', 'facts', 'wikiskill_uses'}
+    if expected_skill(draft) == STORYBOARD_SKILL_ID:
+        fields |= {'script_approval', 'recording_timeline', 'recording_timeline_sha256'}
+        require(type(staged) is dict and type(staged.get('script_approval')) is dict, code)
+        approval = staged['script_approval']
+        require(all(_checksum(approval.get(k)) for k in ('input_sha256', 'draft_sha256', 'report_sha256'))
+                and type(approval.get('skill')) is dict and approval['skill'].get('skill_id') == SCRIPT_SKILL_ID, code)
+        timeline = staged.get('recording_timeline')
+        if timeline is None:
+            require(staged.get('recording_timeline_sha256') is None, code)
+        else:
+            from .video_joint_plan_staged_contract import validate_recording_timeline
+            validate_recording_timeline(timeline)
+            require(staged.get('recording_timeline_sha256') == digest(timeline), code)
     require(type(staged) is dict and set(staged) == fields
             and _checksum(staged['draft_sha256']) and staged['draft_sha256'] == draft.get('sha256')
             and type(staged['frozen_brief']) is dict and type(staged['wikiskill_uses']) is list, code)
@@ -79,11 +119,26 @@ def _validate_staged_context(staged, draft):
         require(set(stage) == {'step', 'input_sha256', 'output_sha256', 'evidence'}
                 and _checksum(stage['input_sha256']) and _checksum(stage['output_sha256'])
                 and type(stage['evidence']) is dict, code)
+    if staged.get('recording_timeline') is not None:
+        require(staged['recording_timeline']['narration_sha256'] == stages[1]['output_sha256'], code)
     facts = staged['facts']
     require(type(facts) is list and all(type(row) is dict and _checksum(row.get('id'))
                 and _checksum(row.get('binding_sha256')) and _text(row.get('quote'), 4000)
                 and type(row.get('sources')) is list and bool(row['sources']) for row in facts)
             and len({row['id'] for row in facts}) == len(facts), code)
+
+
+def _writing_evidence(draft, evidence):
+    for i, segment in enumerate(draft['script']['segments']):
+        prefix = '[' + segment['segment_id'] + '] '
+        if evidence.startswith(prefix):
+            excerpt = evidence[len(prefix):].strip()
+            passages = [segment.get('title'), segment.get('understanding'),
+                        *segment.get('key_points', []), *segment.get('source_quotes', [])]
+            if draft['narration']:
+                passages.append(draft['narration']['segments'][i]['narration'])
+            return bool(excerpt) and any(type(text) is str and excerpt in text for text in passages)
+    return False
 
 
 def validate_review(review, input_document):
@@ -102,6 +157,9 @@ def validate_review(review, input_document):
             and all(_text(finding[key], 2500) for key in ('evidence', 'impact', 'recommendation')), code)
         shot_id = finding['shot_id']
         require(shot_id is None or (type(shot_id) is str and shot_id in shot_ids), code)
+        if input_document['draft'].get('review_kind') == 'script':
+            require(_writing_evidence(input_document['draft'], finding['evidence']),
+                    'joint_plan_editorial_evidence_invalid')
     blocking = any(finding['severity'] == 'blocking' for finding in review['findings'])
     require((review['verdict'] == 'revise') == blocking, code)
     if 'fact_confirmations' in review:
@@ -150,7 +208,9 @@ class VideoJointPlanEditorialProfile:
                 and _checksum(task['input_sha256'])
                 and all(task[key] is True for key in optional & task.keys()),
                 'joint_plan_editorial_task_invalid')
-        validate_binding(task['evaluation_skill_binding'], expected_skill_id=EDITORIAL_SKILL_ID)
+        binding = validate_binding(task['evaluation_skill_binding'])
+        require(binding['skill_id'] in (EDITORIAL_SKILL_ID, SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID),
+                'joint_plan_editorial_task_invalid')
 
     def _input(self, workspace, task, input_root=None):
         self.validate_task(task)
@@ -159,6 +219,7 @@ class VideoJointPlanEditorialProfile:
         document = validate_input(decode_video_json(raw))
         require(canonical_bytes(document) == raw and hashlib.sha256(raw).hexdigest() == task['input_sha256']
                 and document['skill_sha256'] == task['evaluation_skill_binding']['sha256']
+                and expected_skill(document['draft']) == task['evaluation_skill_binding']['skill_id']
                 and task.get('check_spatial_review', False)
                     == any('spatial_review' in shot for shot in document['draft']['shots'])
                 and task.get('check_staged_context', False) == ('staged_context' in document['draft']),
@@ -175,6 +236,20 @@ class VideoJointPlanEditorialProfile:
         files = task['evaluation_skill_binding']['files']
         prompt = (verified_bundle()['CONTRACT.md'] + '\nImmutable review input: ' + INPUT_NAME + '\nInput SHA-256: '
                   + task['input_sha256'] + '\n\n' + files['SKILL.md'] + '\n\n' + files['references/guidance.md'])
+        for filename in ('positive-cases.md', 'negative-cases.md', 'calibration.md'):
+            if 'references/' + filename in files:
+                prompt += '\n\n' + files['references/' + filename]
+        if task['evaluation_skill_binding']['skill_id'] == SCRIPT_SKILL_ID:
+            prompt += ('\nThis is the pre-recording writing review. Review draft.script and draft.narration '
+                'against their original sources. For silent projects review the script alone. '
+                'Use null for shot_id. Format each evidence string exactly as "[segment_id] copied passage" '
+                'using the actual ID and one verbatim excerpt of the same segment’s narration, title, '
+                'understanding, key_points or source_quotes. Put interpretation in impact. For a gap, quote '
+                'the passage where the missing explanation belongs. No shots exist yet.')
+        if task['evaluation_skill_binding']['skill_id'] == STORYBOARD_SKILL_ID:
+            prompt += ('\nReview the technical choices and proposed shots against the approved writing and, '
+                'when supplied, the measured recording_timeline anchors. The anchors do not establish audio '
+                'quality. Flag necessary text corrections for controlled rewriting and re-recording.')
         if task.get('check_spatial_review'):
             prompt += (
                 '\n\nCheck whether each planned spatial_review reflects the relationships that carry the shot. '

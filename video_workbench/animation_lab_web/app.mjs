@@ -1,4 +1,4 @@
-import {isCurrentAnnotation, issueLocation, isCurrentEvaluation, evaluationFindingLocation,
+import {renderAestheticReview, isCurrentAnnotation, issueLocation, isCurrentEvaluation, evaluationFindingLocation,
   currentEvaluationDecisions, localResourceUrl, warmPreviewAssets, iterationPullRequestUrl,
   iterationResourceUrl, isIterationOverview, iterationStateLabel, canReviewIteration,
   iterationAttemptReceipt, canImportIterationReceipt, verifiedIterationCandidate, canAcceptIteration,
@@ -490,6 +490,7 @@ function renderEvaluation() {
   const expected = currentCase?.evaluation;
   $('automatic-review').hidden = !expected;
   $('evaluation-findings').replaceChildren();
+  $('evaluation-aesthetics').replaceChildren();
   $('revision-task').hidden = true;
   $('evaluation-empty').hidden = true;
   $('evaluation-context').hidden = true;
@@ -524,6 +525,8 @@ function renderEvaluation() {
         : '当前没有可定位的问题记录。视觉模型尚未完成有效审阅，不能据此判断整体效果。';
   }
   $('evaluation-reason').textContent = evaluation.model?.comparison_reason ?? '';
+  const aesthetics = evaluation.model?.status === 'reviewed' && renderAestheticReview(document, evaluation.model.aesthetics);
+  if (aesthetics) $('evaluation-aesthetics').append(aesthetics);
   $('evaluation-limitations').replaceChildren(...(evaluation.model?.limitations ?? []).map(value => node('li', value)));
   $('evaluation-context').hidden = false;
   for (const finding of findings) {

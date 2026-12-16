@@ -517,6 +517,23 @@ def test_lossless_manifest_binds_absolute_clock_png_bytes_and_frozen_restore(ren
     assert renderer.frames('new-png-clip')==frames and len(calls)==1
 
 
+@pytest.mark.parametrize('lossless', [True, False])
+def test_gallery_reads_sealed_spatial_media_without_full_lookup(renderer,plan,monkeypatch,lossless):
+    monkeypatch.setattr(execution,'execute_method_render',synthetic_clip_execution([]))
+    result=renderer.render('gallery',source(),clip_document(lossless),scene_space=plan,
+        frame_range=dict(start_frame=24,end_frame=48))
+    runtime=execution.MethodAnimationRenderer(renderer.root.parent,renderer.owner.image)
+    runtime._scene_space_renderer=renderer
+    monkeypatch.setattr(renderer,'lookup',lambda *_:pytest.fail('full acceptance in gallery'))
+    sha=result['media']['sha256']
+    assert runtime.gallery_media_path('gallery',sha)==Path(result['artifact_path'])
+    if lossless:
+        with pytest.raises(ServiceError,match='poster_unavailable'):
+            runtime.gallery_poster('gallery',sha)
+    else:
+        assert runtime.gallery_poster('gallery',sha).startswith(b'\xff\xd8')
+
+
 def test_legacy_jpeg_result_and_frames_restore_exact_shape_without_today_runtime(renderer,plan,monkeypatch):
     calls=[];monkeypatch.setattr(execution,'execute_method_render',synthetic_clip_execution(calls))
     result=renderer.render('old-jpeg-clip',source(),clip_document(False),scene_space=plan,

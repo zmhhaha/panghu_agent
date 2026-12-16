@@ -11,17 +11,17 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image
 
 from agent_service.contracts import ServiceError, digest
 from .hyperframes_film_limits import FPS, MAX_FRAMES as MAX_FILM_FRAMES
 from .visual_sampling import MAX_FRAMES, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES, require
+from .visual_sampling import VISUAL_SIGNAL_SIZE as _VISUAL_SIZE, local_change_score as _change_score
 
 
 STRATEGY = 'formal_timeline'
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 _CLOCK_SCOPE = 'decoded_presentation_pts_matches_declared_zero_based_cfr'
-_VISUAL_SIZE = (96, 54)
 _VISUAL_STRIDE = 6
 _DECODE_TIMEOUT = 120
 
@@ -119,18 +119,6 @@ def _visual_signal(path, frame_count, ffmpeg, check):
     require(len(raw) == len(indices)*size, 'visual_sampling_formal_signal_changed', 409)
     return {frame: Image.frombytes('RGB', _VISUAL_SIZE, raw[index*size:(index+1)*size])
             for index, frame in enumerate(indices)}
-
-
-def _change_score(first, second):
-    delta = ImageChops.difference(first, second)
-    width, height = _VISUAL_SIZE
-    scores = []
-    for x in range(0, width, 16):
-        for y in range(0, height, 18):
-            histogram = delta.crop((x, y, x+16, y+18)).histogram()
-            scores.append(sum((value % 256) * count for value, count in enumerate(histogram)) / (16*18*3))
-    scores.sort(reverse=True)
-    return sum(scores[:4]) / 4
 
 
 def timeline_selection(timeline, signal=None):

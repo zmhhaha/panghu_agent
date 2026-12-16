@@ -1,4 +1,32 @@
-# 原评价内容分组与抽离基线
+# 视频评价 Skill
+
+## 九项组合发布
+
+新版沿用原有五个业务评价入口，每个入口同时加载 `visual-aesthetics-review`。视频学习在原片分析和作品评价时都可使用美学标准。一次输入中提供两套标准，沿用同一批图像与原有的分批和补帧预算。每项标准保留来自 `panghu_skills` 的文件清单、内容摘要、正反案例和校准规则。
+
+| 阶段 | 新版评价 |
+| --- | --- |
+| 第 2 阶段文稿策划 | `script-editorial-review` 在正式录音前核对正文、事实、表达和原意。静音项目核对剧本。 |
+| 第 3 阶段配音与对齐 | `narration-blind-review` 对候选 WAV 做客观测量，同文重录可对照上一版。当前无已校准的听评路线，听感评分为空。 |
+| 第 4 阶段画面策划 | `storyboard-editorial-review` 审查创意分镜、技术选择和时间轴。修改已录正文需要退回重审，重录受影响段。 |
+| 第 6、7 阶段 | `production-review` 和美学共用预演与草稿采样。初版、修订版和各批草稿保留各自的结果。 |
+| 动效实验室及参考学习 | `effect-review`、`capability-review`、`picture-learning-review`、`video-learning-review` 各自搭配美学评价。 |
+
+美学结果保存在 `aesthetics` 字段，逐项记录构图、色彩光影、空间、材质细节和风格。正面观察、偏好建议及可见损害均须提供实际帧引用。证据不足时允许不提供引用。偏好建议不触发返工。影响业务目标的可见损害还需在原业务问题中列明后果和修改建议，沿用原业务判定与修订流程。美学结果本身不构成用户认可或交付许可。
+
+## 构建和切换
+
+从通过内容仓校验的固定提交构建到新目录。命令只生成本地文件。
+
+```powershell
+python -m agent_service.deploy.evaluation_skill_release --source-repo $repo --commit $commit --combined-reviews --output $release
+```
+
+先更新 Agent 审阅端、正式工作台和实验室执行端，再为运行时配置同一只读发布目录的 `EVALUATION_SKILLS_ROOT` 和构建返回的 `EVALUATION_SKILLS_CATALOG_SHA256`，按[两次编审说明](staged-editorial-reviews.md)配置专用网关并开启编审。新目录须同时提供九项。旧的五项或六项发布仍按原协议运行，不能作为两次编审的完整配置。旧联合编审仅支持历史契约。
+
+校验时复查两次编审及改段重录、静音跳过、视频分析补帧、预演版本切换、分批审阅、缺失证据拒收及没有额外美学请求。切回旧目录前关闭分步编审开关。已提交任务始终按原绑定收取结果。新内容发布不会改变历史评价。
+
+## 历史五项基线
 
 OpenSpec `improve-video-review-evidence-reliability` 的 P1 共用采样与 P2 原评价 Skill 冻结、加载、准入和正式切换已经完成。以下先保留初次内容提取的基线，随后记录 2026-11-29 实际上线的运行接线与验证。
 

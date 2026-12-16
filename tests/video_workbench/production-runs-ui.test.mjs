@@ -110,7 +110,9 @@ test('production displays beat evidence for the current module and keeps unsampl
     staged_preview_review: { candidate_version_id: 'approved-plan',
       outstanding: [{ scene_id: 'p1-scene', beat_id: 'spread-cue', shot_id: 'spread' }] },
     items: [{ scene_id: 'p1-scene', title: '示例段落', module_version_id: 'selected-module',
-      shot_preview: { staged_review: assessment } }],
+      shot_preview: { staged_review: assessment, preview_id:'first',
+        initial_aesthetics:{preview_id:'first',times:{a:1.2},aesthetics:{composition:{
+          status:'advisory',evidence:'边缘过暗',frame_ids:['a'],suggestion:'可提高对比度'}}} } }],
   });
   h.state.data.runs = [production];
   await h.load();
@@ -118,8 +120,12 @@ test('production displays beat evidence for the current module and keeps unsampl
   assert.match(items.textContent, /分镜节拍 · 待补验/);
   assert.match(items.textContent, /drop · 已核对/);
   assert.match(items.textContent, /spread · 未取样/);
+  assert.match(items.textContent, /初版镜头美学评价/);
+  assert.match(items.textContent, /构图 · 建议 · 1.20 秒/);
+  production.items[0].shot_preview.preview_id = 'another';
   production.items[0].module_version_id = 'new-module';
   await h.load();
+  assert.doesNotMatch(items.textContent, /边缘过暗/);
   assert.match(items.textContent, /分镜节拍 · 1 项待补验/);
   assert.doesNotMatch(items.textContent, /drop · 已核对/);
   production.items[0].module_version_id = 'selected-module';

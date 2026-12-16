@@ -686,6 +686,8 @@ class ProductionRefinementDriver:
                 try:
                     document, files = self._bundle(key, context, state)
                     result = reviewer.collect(job['job_id'], digest(document), document)
+                    from agent_service.evaluation_skills import check_review_contract
+                    check_review_contract(result, context.get('evaluation_skill_binding'))
                     control = reviewer.model_frame_receipt(job['job_id'])
                     observed = validate_model_frame_receipt(document, control, files=files)
                 except ServiceError as error:
@@ -694,12 +696,16 @@ class ProductionRefinementDriver:
                         receipt.update(state='failed', error=error.code)
                         return receipt
                     raise
+                aesthetic_result = {}
+                if 'aesthetics' in result:
+                    aesthetic_result.update(aesthetics=deepcopy(result['aesthetics']),
+                        aesthetics_skill_sha256=context['evaluation_skill_binding']['aesthetics']['sha256'])
                 if stage == 'verification':
                     receipt['output'] = dict(verification=verification_results(state['review']['issues'],
                         result['issues'], document, context['source'], state['id'],
                         tolerance=1 / context.get('review_viewport', {}).get('fps', 24)),
                         summary=result['summary'], limitations=deepcopy(result['limitations']), observation=observed,
-                        model_frame_receipt_sha256=digest(control))
+                        model_frame_receipt_sha256=digest(control), **aesthetic_result)
                     if context.get('verification_scope'):
                         receipt['output']['coverage'] = verification_coverage(
                             document, context['verification_scope'], context['source'], state['id'])
@@ -709,7 +715,7 @@ class ProductionRefinementDriver:
                 receipt['output'] = dict(issues=issues, summary=result['summary'],
                     evidence_scope=result['evidence_scope'], limitations=deepcopy(result['limitations']),
                     observation=observed, model_frame_receipt_sha256=digest(control),
-                    audio_reviewed=False, continuous_playback_reviewed=False, checks=checks)
+                    audio_reviewed=False, continuous_playback_reviewed=False, checks=checks, **aesthetic_result)
             elif not active:
                 receipt['error'] = 'production_refinement_review_' + job['state']
             return receipt

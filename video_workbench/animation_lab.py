@@ -31,7 +31,8 @@ from .animation_lab_store import AnnotationStore
 from .animation_lab_triage_store import TriageStore
 from .animation_lab_iteration import IterationError, IterationStore
 from .animation_experiments import ExperimentError, ExperimentStore
-from .animation_creation_http import CreationAPIClient, CreationTransportError, LIMITS as CREATION_LIMITS
+from .animation_creation_http import (CreationAPIClient, CreationTransportError, LIMITS as CREATION_LIMITS,
+                                      media_byte_range, media_range_header)
 from .motion import FPS, GSAP_VERSION, canonical, sha256
 
 
@@ -739,25 +740,16 @@ class LabHandler(BaseHTTPRequestHandler):
         headers = [('Accept-Ranges', 'bytes'), ('ETag', etag)]
         ranges = self.headers.get_all('Range', [])
         validators = self.headers.get_all('If-Range', [])
-        match = (re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', ranges[0].strip(), re.IGNORECASE)
-                 if len(ranges) == 1 else None)
         # Range applies only to GET. Unsupported/malformed or multipart ranges
         # are ignored; a stale/weak If-Range validator gets the full response.
-        if self.command == 'GET' and match and any(match.groups()) and (
+        if self.command == 'GET' and len(ranges) == 1 and (
                 not validators or validators == [etag]):
-            def bounded_integer(value):
-                value = value.lstrip('0') or '0'
-                return int(value) if len(value) <= len(str(length)) else length + 1
-
-            first, last = match.groups()
-            start = bounded_integer(first) if first else max(0, length - bounded_integer(last))
-            end = bounded_integer(last) if first and last else length - 1
-            # A backwards interval is invalid, rather than a satisfiable range.
-            if not first or not last or end >= start:
-                if not length or start >= length or (not first and bounded_integer(last) == 0):
+            interval = media_byte_range(ranges[0], length)
+            if interval is not None:
+                start, end = interval
+                if start is None:
                     return self._send(b'', content_type, 416,
                         extra_headers=[*headers, ('Content-Range', f'bytes */{length}')])
-                end = min(end, length - 1)
                 return self._send(raw[start:end + 1], content_type, 206,
                     extra_headers=[*headers, ('Content-Range', f'bytes {start}-{end}/{length}')])
         return self._send(raw, content_type, extra_headers=headers)
@@ -882,7 +874,17 @@ class LabHandler(BaseHTTPRequestHandler):
                     return self._prompt_inspection_json(client.operation_input(
                         owner, method_pieces[3], method_pieces[5]))
                 if len(method_pieces) == 7 and method_pieces[2] == 'commissions' and method_pieces[4] == 'candidates':
+                    requested = (media_range_header(self.headers)
+                                 if self.command == 'GET' and method_pieces[6] == 'media' else None)
+                    if requested and callable(getattr(client, 'media_range', None)):
+                        raw, length, start, end = client.media_range(owner, method_pieces[3], method_pieces[5], requested)
+                        position = '*' if start is None else f'{start}-{end}'
+                        return self._send(raw, 'video/mp4', 416 if start is None else 206,
+                            extra_headers=[('Accept-Ranges', 'bytes'), ('Content-Range', f'bytes {position}/{length}')])
                     raw, mime = client.artifact(owner, method_pieces[3], method_pieces[5], method_pieces[6])
+                    if method_pieces[6] == 'poster':
+                        _require(mime == 'image/jpeg', 'animation_method_poster_invalid', 502)
+                        return self._send(raw, mime)
                     if method_pieces[6] == 'source':
                         return self._send(raw, 'application/json; charset=utf-8', download=True,
                             download_name='animation-source.json')

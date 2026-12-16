@@ -3,6 +3,7 @@ import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
 import { createProductionSelectionPanel } from './production-selection.mjs';
 import { hasRecordingAdoption } from './recording-first.mjs';
+import { appendAesthetics } from './refinements.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
@@ -479,6 +480,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       }
       if (item.shot_preview) {
         const preview = item.shot_preview;
+        for (const [id, report, title] of [
+          [preview.preview_id, preview.initial_aesthetics, '初版镜头美学评价'],
+          [preview.revised_preview_id, preview.revised_aesthetics, '修订镜头美学评价'],
+        ]) {
+          if (id && report?.preview_id === id) appendAesthetics(text, node, report, title);
+        }
         const review = preview.spatial_review;
         if (review && (stopped || preview.selected_version_id)) {
           const labels = { passed: '通过', needs_revision: '需修改',

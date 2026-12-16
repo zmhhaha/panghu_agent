@@ -879,8 +879,8 @@ class SceneSpaceRenderer:
 
         sampling_id = 'native-' + digest(dict(owner=owner, source=source, policy=policy))
         if on_intent is not None:on_intent(dict(operation_id=sampling_id))
-        saved = service.prepare(owner, sampling_id, source, policy, provider=provider,
-                                deadline_at=deadline_at)
+        saved = service.prepare_native(owner, sampling_id, source, policy, provider=provider,
+                                       deadline_at=deadline_at)
         if saved.get('status')=='cancelled':raise ServiceError('visual_sampling_cancelled',409)
         _require(saved.get('status') == 'completed', 'scene_space_sampling_unavailable', 409)
         return dict(operation_id=sampling_id, manifest_sha256=saved['manifest_sha256'])

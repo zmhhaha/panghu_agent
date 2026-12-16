@@ -19,6 +19,15 @@ LOG = logging.getLogger(__name__)
 TERMINAL = frozenset({'completed', 'failed', 'timed_out', 'cancelled', 'needs_input'})
 
 
+def _retain_aesthetics(state, preview, key):
+    report = (preview.get('review_progress') or {}).get('clip') or {}
+    if report.get('state') == 'completed' and report.get('aesthetics'):
+        state[key] = dict(preview_id=preview['id'], skill_sha256=report['aesthetics_skill_sha256'],
+            aesthetics=report['aesthetics'], times={f['frame_id']: f['time_seconds'] for f in report['frames']})
+    else:
+        state.pop(key, None)
+
+
 def _issues(progress, side='candidate'):
     review = (progress.get('clip') if side == 'candidate'
               else (progress.get('comparison') or {}).get('baseline'))
@@ -243,6 +252,7 @@ class ProductionShotPreviews:
             return True
         state['status'] = first['status']
         state['preview_media_ready'] = 'clip' in first
+        _retain_aesthetics(state, first, 'initial_aesthetics')
         observations = _issues(first.get('review_progress', {}))
         staged = state.get('staged_review') or {}
         if staged.get('action') == 'retry_preview' and not first.get('environment_retry'):
@@ -330,6 +340,7 @@ class ProductionShotPreviews:
             state['revised_staged_review'], _ = assess_preview(second['staged_review_binding'], second)
             return True
         state['revised_media_ready'] = 'clip' in second
+        _retain_aesthetics(state, second, 'revised_aesthetics')
         if required:
             state['spatial_review'] = _spatial_review(second, required)
             use_revision = state['spatial_review']['status'] == 'passed'

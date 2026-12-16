@@ -18,6 +18,7 @@ import sqlite3
 import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.evaluation_skills import check_review_contract
 from agent_service.profiles import video_picture_learning as picture
 from agent_service.profiles import video_picture_review_v2 as classified_picture
 from .picture_learning_gateway import PictureAuthorGateway,PictureReviewGateway,ClassifiedPictureReviewGateway
@@ -331,6 +332,21 @@ class SceneSpaceProductionAdapter:
             'scene_space_frozen_review_unavailable',503)
         return gateway
 
+    @staticmethod
+    def _check_saved_review(row):
+        """Recheck a resumed preview before its opinion can drive repair or export."""
+        review=row.get('review') or {}
+        binding=row['configuration'].get('evaluation_skill_binding')
+        result=review.get('result')
+        if result is None:
+            _require('aesthetics' not in (binding or {}) or row['status'] not in
+                {'repair','planned','rendering','completed'},'evaluation_aesthetics_binding_mismatch',409)
+            return
+        _require(review.get('evaluation_skill_binding')==binding,'scene_space_review_skill_changed',409)
+        check_review_contract(result,binding)
+        if 'aesthetics' in (binding or {}):
+            picture.validate_result(result,review['input_sha256'],review['document'])
+
     def _prepare(self,run):
         try:
             row=self._read(run['owner'],run['id'])
@@ -338,6 +354,7 @@ class SceneSpaceProductionAdapter:
                 and row['binding_sha256']==run['binding_sha256']
                 and row['configuration']==run['scene_space_configuration'],
                 'scene_space_production_frozen_input_changed',409)
+            self._check_saved_review(row)
             if run.get('scene_source_import_resume'):
                 from .scene_source_import_resume import validate_resume_certificate,effective_deadline
                 validate_resume_certificate(run['scene_source_import_resume'],run['scene_source_import'])
@@ -1416,6 +1433,7 @@ class SceneSpaceProductionAdapter:
         result=gateway.collect(job['job_id'],review['input_sha256'],document)
         protocol=classified_picture if self._classified(row) else picture
         protocol.validate_result(result,review['input_sha256'],document)
+        check_review_contract(result,review.get('evaluation_skill_binding'))
         receipt=gateway.model_frame_receipt(job['job_id'])
         expected={frame['sha256'] for frame in document['observation']['frames']}
         observed={item.get('sha256') for item in receipt.get('images',[]) if item.get('model_request_completed') is True}
@@ -1838,6 +1856,7 @@ class SceneSpaceProductionAdapter:
         _require(row['status']=='completed' and row['stop_proven'] is True
             and row['render_id']==run['draft_render_id'] and row['film_sha256']==run['film_sha256'],
             'scene_space_production_source_not_completed',409)
+        self._check_saved_review(row)
         child=self.renderer.get(run['owner'],row['render_id'])
         _require(child.get('status')=='completed' and child.get('stop_proven') is True
             and child.get('result')==row['render_result'],'scene_space_production_media_changed',409)

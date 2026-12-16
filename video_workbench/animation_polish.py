@@ -12,6 +12,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.evaluation_skills import check_review_contract
 from agent_service.profiles import video_animation_create as creation
 from agent_service.profiles import video_animation_review as visual
 from .animation_observation import load_bundle, validate_model_frame_receipt
@@ -132,6 +133,7 @@ class AnimationPolishCoordinator:
         try:
             artifact = gateway.collect(operation['job_id'], digest(document), document)
             if review:
+                check_review_contract(artifact, operation['media_versions'][0].get('evaluation_skill_binding'))
                 receipt = gateway.model_frame_receipt(operation['job_id'])
                 _require(type(receipt) is dict and receipt.get('job_id') == operation['job_id'],
                          'animation_polish_model_receipt_job_mismatch', 409)
@@ -247,6 +249,7 @@ class AnimationPolishCoordinator:
                                      deadline_at, review=True)
         review_result = visual.validate_review_result(review['result']['review'],
             digest(review_document), review_document)
+        check_review_contract(review_result, binding)
         # Recheck the retained control receipt, rather than trusting a stored
         # model assertion or a boolean derived from supplied frame names.
         observed = validate_model_frame_receipt(review_document, review['result']['model_frame_receipt'], files=files)

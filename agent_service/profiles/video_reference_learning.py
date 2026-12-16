@@ -35,6 +35,8 @@ RESULT_NAME = 'reference-learning-result.json'
 INPUT_MAX_BYTES = 2 * 1024 * 1024
 OUTPUT_MAX_BYTES = 2 * 1024 * 1024
 MAX_FRAMES = 24
+INCREMENTAL_STRATEGY = 'incremental_change_and_coverage'
+LEARNING_VALUE_FIELDS = frozenset({'aesthetic', 'technical', 'transfer', 'novelty'})
 BUNDLE_REVISION = 'reference-learning-v1'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'learning-procedure/SKILL.md'})
@@ -206,7 +208,9 @@ def validate_result(document, input_sha256, input_document=None):
         require(type(review) is dict and {'score', 'summary', 'issues', 'stop_recommended'} <= set(review)
             and set(review) <= {'score', 'summary', 'issues', 'stop_recommended', 'limitations',
                                 'observed_facts', 'evidence_frame_ids', 'preferred', 'comparison',
-                                'motion', 'audio', 'reference_fidelity', 'work_quality', 'transfer'})
+                                'motion', 'audio', 'reference_fidelity', 'work_quality', 'transfer', 'aesthetics'})
+        from ..evaluation_skills import validate_aesthetics
+        validate_aesthetics(review, context['observation']['frames'])
         score = review['score']
         require(type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 100
             and type(review['stop_recommended']) is bool)
@@ -247,8 +251,10 @@ def validate_result(document, input_sha256, input_document=None):
 
 
 def validate_analysis(value, context):
-    require(type(value) is dict and set(value) == {'summary', 'candidate_segments', 'observed_scope', 'limitations'},
+    require(type(value) is dict and set(value) - {'aesthetics'} == {'summary', 'candidate_segments', 'observed_scope', 'limitations'},
         'reference_learning_analysis_output_invalid')
+    from ..evaluation_skills import validate_aesthetics
+    validate_aesthetics(value, context['observation']['frames'])
     _text(value['summary'])
     _text(value['observed_scope'])
     _texts(value['limitations'])
@@ -256,9 +262,22 @@ def validate_analysis(value, context):
     require(type(rows) is list and len(rows) <= 12, 'reference_learning_analysis_output_invalid')
     frames = {row.get('frame_id', row['file_name']): row for row in context['observation']['frames']
               if row['purpose'] == 'reference'}
+    sampling = context['constraints'].get('reference_analysis_sampling')
+    incremental = type(sampling) is dict and sampling.get('strategy') == INCREMENTAL_STRATEGY
+    fields = {'start_seconds', 'end_seconds', 'title', 'learning_goal', 'difficulty', 'evidence_frame_ids'}
+    if incremental:
+        fields.add('learning_value')
+        new_ids = sampling.get('new_frame_ids')
+        require(type(new_ids) is list and all(type(x) is str and x in frames for x in new_ids),
+            'reference_learning_analysis_output_invalid')
     for row in rows:
-        require(type(row) is dict and set(row) == {'start_seconds', 'end_seconds', 'title',
-            'learning_goal', 'difficulty', 'evidence_frame_ids'}, 'reference_learning_analysis_output_invalid')
+        require(type(row) is dict and set(row) == fields, 'reference_learning_analysis_output_invalid')
+        if incremental:
+            assessment = row['learning_value']
+            require(type(assessment) is dict and set(assessment) == LEARNING_VALUE_FIELDS,
+                'reference_learning_value_invalid')
+            for text in assessment.values():
+                _text(text, 1000)
         start, end = row['start_seconds'], row['end_seconds']
         require(all(type(v) in (int, float) and math.isfinite(v) for v in (start, end))
             and 0 <= start < end <= context['constraints']['duration_seconds']
@@ -269,7 +288,9 @@ def validate_analysis(value, context):
             _text(row[key])
         _texts(row['evidence_frame_ids'])
         require(bool(row['evidence_frame_ids']) and set(row['evidence_frame_ids']) <= frames.keys()
-            and any(start <= frames[identity]['clip_time'] <= end for identity in row['evidence_frame_ids']),
+            and any((identity in new_ids and start <= frames[identity]['clip_time'] < end)
+                    if incremental else start <= frames[identity]['clip_time'] <= end
+                    for identity in row['evidence_frame_ids']),
             'reference_learning_analysis_segment_unobserved')
     return deepcopy(value)
 
@@ -373,6 +394,17 @@ class VideoReferenceLearningProfile:
         if 'source_handoff' in task:
             contract = source_handoff.author_contract(contract)
             serialization = source_handoff.AUTHOR_PROMPT
+        if self.review:
+            contract += (
+                '\nOnly in analyze mode with constraints.reference_analysis_sampling.strategy='
+                + INCREMENTAL_STRATEGY + ', extend each candidate above with the required field '
+                'learning_value={"aesthetic":"visible composition, hierarchy or rhythm",'
+                '"technical":"specific reusable mechanism and implementation challenge",'
+                '"transfer":"where else to apply it and limits","novelty":"what is new vs prior work"}. '
+                'Each value must be a nonempty string up to 1000 characters. Cite a supplied new frame '
+                'inside [start_seconds, end_seconds). Prior work is context only, never frame evidence. '
+                'Skip redundant or weak candidates. Large visual change alone has no aesthetic merit. '
+                'An empty candidate_segments list is valid.')
         prompt = (bundle['learning-procedure/SKILL.md'] + '\n' + contract
             + '\nRole: ' + ('independent sampled-frame reviewer' if self.review else 'reference video effect creator')
             + '. Call read_inputs once for the frozen task and every supplied ORIGINAL image. '
@@ -406,6 +438,9 @@ class VideoReferenceLearningProfile:
             _decode_author_output(_read(workspace, 'output.json', OUTPUT_MAX_BYTES)))
         source_handoff.collect_source(workspace, output, file_handoff=file_handoff)
         result = validate_result(output, envelope.task['input_sha256'], context)
+        if self.review:
+            from ..evaluation_skills import check_review_contract
+            check_review_contract(result, envelope.task.get('evaluation_skill_binding'))
         binding = getattr(envelope, 'execution_binding', None)
         if result['source'] is not None and binding is not None and binding.tool_environment_name in SOURCE_ENVIRONMENTS:
             validate_source_syntax(result['source'])

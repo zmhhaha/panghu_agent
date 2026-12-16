@@ -13,14 +13,15 @@ from test_manim_method_integration import OWNER, RecipeGateway, ResourceExecutor
 
 
 class FailingResourceExecutor(ResourceExecutor):
-    def __init__(self):
+    def __init__(self, error='fixture_resource_failure'):
         super().__init__()
         self.fail = True
+        self.error = error
 
     def execute(self, plan):
         result = super().execute(plan)
         if self.fail:
-            result.update(status='failed', generated_assets=None, error='fixture_resource_failure')
+            result.update(status='failed', generated_assets=None, error=self.error)
             self.result = deepcopy(result)
         return result
 
@@ -78,6 +79,20 @@ def test_completed_pngs_are_adopted_with_original_identity_and_no_recipe_or_cair
     assert shared.restore_retry(OWNER, current, previous) == shared._get(OWNER, plan['operation_id'])
 
 
+@pytest.mark.parametrize('error', [
+    'manim_resource_executor_image_inspect_failed', 'manim_resource_executor_container_create_failed',
+    'manim_resource_executor_container_failed', 'private host diagnostics',
+])
+def test_failed_producer_records_only_allowed_stage_codes(tmp_path, error):
+    shared, coordinator, gateway, _, original = stage(tmp_path)
+    coordinator.executor = FailingResourceExecutor(error)
+    assert finish(shared, original) == 'failed'
+    expected = 'lab_manim_producer_failed' if error == 'private host diagnostics' else error
+    assert shared.view(OWNER, original['id'])['error'] == expected
+    assert shared._get(OWNER, original['id'])['nodes']['manim']['attempts'][-1]['error'] == expected
+    assert gateway.submissions == coordinator.executor.calls == 1
+
+
 def test_failed_cairo_reuses_exact_completed_recipe_and_only_executes_resource_again(tmp_path, monkeypatch):
     shared, coordinator, gateway, _, original = stage(tmp_path)
     executor = FailingResourceExecutor()
@@ -111,6 +126,7 @@ def test_failed_recipe_restarts_from_original_input_and_original_catalog(tmp_pat
     gateway = FailingRecipeGateway()
     coordinator.gateway = gateway
     assert finish(shared, original) == 'failed'
+    assert shared.view(OWNER, original['id'])['error'] == 'manim_recipe_agent_failed'
     _, before = source_record(shared, coordinator, original)
     assert before['state'] == 'failed' and 'recipe' not in before
     current, previous = retried(original)

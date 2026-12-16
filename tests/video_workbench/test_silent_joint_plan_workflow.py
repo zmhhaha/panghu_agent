@@ -1,5 +1,6 @@
 """Exercise the normal HTTP path for a frozen no-narration brief."""
 from copy import deepcopy
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -45,7 +46,10 @@ class SilentTechnicalGateway(StagedGateway):
             warnings=[], skill_tool_evidence_sha256='e' * 64)
 
 
-def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged, env, monkeypatch):
+@pytest.mark.parametrize('review_enabled', [False, True])
+def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged, env, monkeypatch, tmp_path, review_enabled):
+    from test_split_plan_editorial import Reviewer
+    reviewer = Reviewer(tmp_path) if review_enabled else None
     content, outputs = staged
     creative = SilentCreativeGateway(outputs)
     technical = SilentTechnicalGateway(outputs['technical'])
@@ -56,7 +60,8 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         joint_plan_enabled=True, joint_plan_gateway=legacy, staged_joint_plan_enabled=True,
         staged_creative_gateway=combined, staged_technical_gateway=technical,
         staged_independent_enabled=True, staged_independent_gateway=creative, staged_silent_enabled=True,
-        joint_plan_editorial_enabled=False, production_runs_enabled=True, film_creation=env.facade,
+        joint_plan_editorial_enabled=review_enabled, joint_plan_editorial_gateway=reviewer,
+        production_runs_enabled=True, film_creation=env.facade,
         trusted_hosts={'testserver'})
     store = app.state.joint_plan_store
     monkeypatch.setattr(store, 'recording_first_enabled', True)
@@ -82,6 +87,10 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         operation_path = f'/api/v1/joint-plan-operations/{operation_id}/creative-step'
         workflow = app.state.joint_plan_workflow
         workflow.tick()
+        if review_enabled:
+            workflow.tick()
+            assert reviewer.documents[0]['draft']['script']
+            assert reviewer.documents[0]['draft']['narration'] is None
         for step in ('script', 'storyboard'):
             operation = store.public_operation(OWNER, operation_id)['staged']
             assert operation['awaiting_step'] == step, operation
@@ -91,6 +100,10 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
                 json=dict(action='confirm', expected_output_sha256=bound['output_sha256']))
             assert reply.status_code == 200, reply.text
             workflow.tick()
+        if review_enabled:
+            workflow.tick()
+            assert reviewer.documents[1]['draft']['staged_context']['recording_timeline'] is None
+            assert store.operation(operation_id)['editorial_review']['status'] == 'approved'
         operation = store.public_operation(OWNER, operation_id)['staged']
         script, narration, storyboard = operation['creative_steps']
         assert script['status'] == storyboard['status'] == 'confirmed'

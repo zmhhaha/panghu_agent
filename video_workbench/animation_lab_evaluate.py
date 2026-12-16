@@ -300,6 +300,8 @@ def model_review(root, *, model=None, sampling_client=None, sampling_owner=None)
                         'animation_evaluation_skill_delivery_request_changed')
                 _save(root / 'sampling-delivery.json', evidence)
             review = validate_review_output(raw, request)
+            from agent_service.evaluation_skills import check_review_contract
+            check_review_contract(review['opinion'], binding)
             selection = review['selected_variant_id']
             eligible = selection is not None and all(row['technical_status'] == 'passed'
                 for row in technical['reports'] if row['variant_id'] == selection)
