@@ -123,6 +123,7 @@ for (const [status, title] of [['timed_out', '技术策划超时'], ['failed', '
     const h = technicalHarness(status);
     await h.load();
     assert.equal(h.stage(), 'visuals');
+    assert.equal(h.panel.technicalRetryAvailable(h.state.context.project), true);
     assert.ok(h.$('joint-plan-status-text').textContent.includes(title));
     assert.doesNotMatch(h.$('joint-plan-status-text').textContent, /重新提交|重新生成/);
     assert.equal(h.$('joint-plan-form').hidden, true);
@@ -138,6 +139,7 @@ for (const [status, title] of [['timed_out', '技术策划超时'], ['failed', '
       options: { method: 'POST', body: { technical_retry_token: h.op.technical_retry_token } } }]);
     assert.equal(h.state.refreshes, 1);
     assert.equal(h.stage(), 'visuals');
+    assert.equal(h.panel.technicalRetryAvailable(h.state.context.project), false);
     assert.ok(h.retry.hidden);
     assert.match(h.$('joint-plan-status-text').textContent, /技术策划进行中.*已等待 0分/);
     await h.retry.emit('click');
@@ -155,6 +157,7 @@ test('only the bound technical failure with confirmed recording and storyboard c
     target[key] = value;
     await h.load();
     assert.equal(h.stage(), 'writing', key);
+    assert.equal(h.panel.technicalRetryAvailable(h.state.context.project), false, key);
     assert.ok(h.retry.hidden);
     await h.retry.emit('click');
     target[key] = old;

@@ -247,6 +247,7 @@ const productionWorkflow = createProductionWorkflow({
       planHistory: jointPlanPanel.hasHistory(project?.id),
       planStale: jointPlanPanel.hasStaleHead(project?.id),
       recordingFirst: jointPlanPanel.recordingFirst(project),
+      technicalRetryAvailable: jointPlanPanel.technicalRetryAvailable(project),
       runHistory: productionRunsPanel.hasHistory(project?.id),
       reviewBusy: refinementsPanel.hasUnresolvedOperation(state.projectId) || refinementsPanel.pendingWorkflowReview(project, run),
       unsaved: projectHasUnsavedEdits(state.projectId) };

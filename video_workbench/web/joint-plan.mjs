@@ -1395,6 +1395,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   $('reload-joint-plan').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   return { render, load, generate, adopt, cancel, refreshElapsed: render,
     pause: recordingReview.pause,
+    technicalRetryAvailable: project => Boolean(project && revisions.get(project.id) === project.revision
+      && resumableTechnicalPlan(dataFor(project.id)?.operation)),
     recordingFirst: project => {
       if (!project || revisions.get(project.id) !== project.revision) return null;
       const data = dataFor(project.id);

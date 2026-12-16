@@ -352,8 +352,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     $('workflow-back').hidden = view === current || toolsOpen;
     const failed = ['failed', 'cancelled', 'stale'].includes(run?.status)
       || project.workflow_automation?.state === 'failed';
+    const retryTechnical = current === 'visuals' && value.technicalRetryAvailable;
     const signature = JSON.stringify([route, view, current, manual, ready, delivered, failed, deliveryAvailable,
-      workflow.noPreview, workflow.noRecording]);
+      workflow.noPreview, workflow.noRecording, retryTechnical]);
     if (stepSignature !== signature) {
       const focusedStep = document.activeElement?.dataset.stage;
       stepSignature = signature;
@@ -363,6 +364,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         const done = !skipped && (index < next || key === 'delivery' && delivered);
         const label = skipped ? key === 'recording' ? '不适用' : '无需抽样'
           : done ? '已完成' : !available(key) ? '待解锁'
+          : key === 'visuals' && retryTechnical ? '待重试'
           : failed ? '未完成'
           : !run && (manual || historical) && productionStages.includes(key) ? '待开始'
           : ready ? '待确认' : key === 'delivery' ? '待采用' : '进行中';
