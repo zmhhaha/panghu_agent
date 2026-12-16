@@ -41,6 +41,14 @@ def motion_package_root(revision):
     return MOTION_ROOT
 
 
+def _runtime_documents(profile, resources):
+    # The editorial prompt embeds the verified contract. Its stage-specific
+    # review guidance comes from the task, never an image-local SKILL.md.
+    if profile == 'video.joint-plan-editorial-review.v1':
+        return tuple(item for item in resources if item.name == 'CONTRACT.md')
+    return tuple(item for item in resources if item.name.endswith('/SKILL.md'))
+
+
 def measured_package(config, policy, control_root):
     from .worker_entry import _host_registry
     registry = _host_registry(config)
@@ -262,6 +270,7 @@ def measured_package(config, policy, control_root):
             os.fsync(stream.fileno())
     elif manifest.read_bytes() != raw:
         raise ServiceError('package_manifest_conflict', 503)
-    skills = tuple(root / r.name for r in bundle.resources if r.name.endswith('/SKILL.md'))
-    skill_hashes = tuple(r.sha256 for r in bundle.resources if r.name.endswith('/SKILL.md'))
+    documents = _runtime_documents(policy.name, bundle.resources)
+    skills = tuple(root / r.name for r in documents)
+    skill_hashes = tuple(r.sha256 for r in documents)
     return root, manifest, hashlib.sha256(raw).hexdigest(), skills, skill_hashes
