@@ -75,6 +75,7 @@ let staticMaterialsScene = null;
 // re-enter a context builder while that same context is being constructed.
 const jointPlanPanel = createJointPlanPanel({
   document, request, refresh: () => loadProject(), onError: showError, onSuccess: success,
+  onViewRecording: () => productionWorkflow.viewRecording(),
   getContext: () => ({ project: state.project, epoch: state.epoch,
     readOnly: $('workspace').dataset.workflowStage === 'history',
     configured: sessionSettings.joint_plan_configured === true,

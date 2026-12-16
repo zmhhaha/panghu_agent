@@ -56,8 +56,11 @@ export function recordingOptions(draft) {
 export function createRecordingReview({ document, submit, refresh, onError }) {
   const panel = document.getElementById('joint-plan-recording');
   const players = [];
-  let signature, draft;
-  function pause() { for (const player of players) player.pause?.(); }
+  let signature, draft, stopPreview;
+  function pause() {
+    stopPreview?.();
+    for (const player of players) player.pause?.();
+  }
   function node(tag, content, className) {
     const element = document.createElement(tag);
     if (content != null) element.textContent = content;
@@ -181,15 +184,134 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     if (jumps.children.length) details.append(node('p', '可定位试听最多 8 个较长区间，播放从区间前约 0.35 秒开始。', 'field-note'), jumps);
     row.append(details);
   }
-  function render(projectId, operation, recording, editable, enabled, canRevoke = false) {
+  function renderPreview(recording, { shots, onViewRecording }, key) {
+    const { units = [], total_seconds: total } = recording;
+    const bar = node('div', null, 'recording-actions');
+    const stats = [recordingLabel(recording), units.length + ' 段录音'];
+    if (Number.isFinite(total)) stats.push(seconds(total));
+    if (shots.length) stats.push(shots.length + ' 个分镜');
+    bar.append(node('h3', '分镜试听'), node('span', stats.join(' · '), 'field-note'));
+    if (onViewRecording) {
+      const back = node('button', '返回配音与对齐', 'text-button');
+      back.type = 'button';
+      back.addEventListener('click', () => { if (signature === key) onViewRecording(); });
+      bar.append(back);
+    }
+    panel.append(bar);
+    if (!shots.length || recording.status !== 'confirmed') {
+      panel.append(node('p', '时间轴确认并生成分镜后，可按镜头试听。', 'field-note'));
+      return;
+    }
+    const choices = node('div', null, 'recording-shots');
+    const selectShot = select(choices, '选择镜头', shots.map((_, index) => String(index)), '0', index => {
+      const excerpt = shots[index].cue?.excerpt;
+      return '镜头 ' + (Number(index) + 1) + (excerpt ? ' · ' + excerpt : '');
+    }, false);
+    const detail = node('div', null, 'recording-shot-detail');
+    detail.setAttribute('aria-live', 'polite');
+    choices.append(detail);
+    panel.append(choices);
+    let audio;
+    function showShot() {
+      if (signature !== key) return;
+      stopPreview?.();
+      stopPreview = null;
+      if (audio) players.splice(players.indexOf(audio), 1);
+      audio = null;
+      detail.replaceChildren();
+      const shot = shots[selectShot.value];
+      if (!shot) return;
+      const { start_seconds: start, end_seconds: end, cue } = shot;
+      const matches = units.filter(unit => shot.segment_id && unit.segment_id === shot.segment_id);
+      const unit = matches.length === 1 && matches[0];
+      if (unit?.status === 'confirmed' && Number.isFinite(start) && Number.isFinite(end)
+          && Number.isFinite(unit.duration_seconds) && start >= 0 && end > start && end <= unit.duration_seconds) {
+        audio = player(detail, unit.audio_url, '镜头 ' + (Number(selectShot.value) + 1) + ' 配音');
+      }
+      if (!audio) {
+        detail.append(node('p', '本镜没有可核对的录音区间，请查看配音与对齐。', 'field-note'));
+        return;
+      }
+      audio.controls = false;
+      audio.hidden = true;
+      const validCue = cue?.excerpt && Number.isFinite(cue.at_seconds)
+        && start <= cue.at_seconds && cue.at_seconds < end
+        && unit.anchors?.some(anchor => anchor.start === cue.start && anchor.start_seconds === cue.at_seconds);
+      const info = ['第 ' + (units.indexOf(unit) + 1) + ' 段', unit.voice,
+        '段内 ' + start + '–' + seconds(end),
+        validCue ? '动作词点「' + cue.excerpt + '」' + seconds(cue.at_seconds) : '暂无可定位的动作词点'];
+      detail.append(node('p', info.filter(Boolean).join(' · ')));
+      const controls = node('div', null, 'recording-actions');
+      detail.append(controls);
+      stopPreview = clipControls(audio, controls, start, end, validCue ? cue.at_seconds : null);
+    }
+    selectShot.addEventListener('change', showShot);
+    showShot();
+  }
+
+  function clipControls(audio, controls, start, end, cueTime) {
+    let timer, playId = 0;
+    const stop = node('button', '停止试听', 'text-button');
+    stop.type = 'button';
+    stop.disabled = true;
+    function finish() {
+      clearTimeout(timer);
+      stop.disabled = true;
+      playId++;
+      audio.pause?.();
+    }
+    // timeupdate can be several hundred milliseconds apart. Schedule the
+    // boundary from the media clock and recheck it after seeking or buffering.
+    function checkEnd() {
+      clearTimeout(timer);
+      if (stop.disabled || !players.includes(audio)) return;
+      const remaining = end - audio.currentTime;
+      if (remaining <= 0) finish();
+      else if (!audio.paused && !audio.seeking && audio.readyState >= 3) {
+        timer = setTimeout(checkEnd, Math.max(10, remaining * 1000));
+      }
+    }
+    for (const event of ['playing', 'seeked', 'timeupdate']) audio.addEventListener(event, checkEnd);
+    audio.addEventListener('ended', finish);
+    function listen(label, time) {
+      const button = node('button', label, 'button secondary');
+      button.type = 'button';
+      button.addEventListener('click', async () => {
+        if (!players.includes(audio)) return;
+        const id = ++playId;
+        stop.disabled = false;
+        clearTimeout(timer);
+        try {
+          audio.currentTime = time;
+          await audio.play();
+          if (id === playId) checkEnd();
+        } catch (error) {
+          if (id !== playId) return;
+          finish();
+          if (error.name !== 'AbortError') onError(new Error('本镜录音暂时无法播放。'));
+        }
+      });
+      controls.append(button);
+    }
+    listen('试听本镜', start);
+    if (cueTime !== null) listen('从词点试听', cueTime);
+    stop.addEventListener('click', finish);
+    controls.append(stop);
+    return finish;
+  }
+
+  function render(projectId, operation, recording, editable, enabled, canRevoke = false, preview = null) {
     const invalidGrant = invalidRecordingGrant(recording);
     const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status, recording?.providers,
-      editable, enabled, canRevoke, invalidGrant]);
+      editable, enabled, canRevoke, invalidGrant, preview?.source,
+      preview?.shots.map(s => [s.shot_id, s.segment_id, s.start_seconds, s.end_seconds, s.cue])]);
     if (signature === key) return;
     signature = key;
     pause();
+    stopPreview = null;
     players.length = 0;
     panel.replaceChildren();
+    panel.setAttribute('aria-label', preview ? '分镜试听' : '配音与对齐');
     panel.hidden = !recording || recording.status === 'writing';
     if (panel.hidden) return;
     const { status, units = [], voices = [], samples = [], duration_policy: policy, total_seconds: total } = recording;
@@ -218,6 +340,36 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       button.disabled = true;
       checkbox.addEventListener('change', () => { button.disabled = !enabled || !checkbox.checked; });
       parent.append(controls);
+    }
+    function showGrant(row, unit) {
+      const until = Number.isFinite(unit.grant_expires_at)
+        ? ' · 到期时间 ' + new Date(unit.grant_expires_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '';
+      const invalid = unit.grant_revoked || expired(unit);
+      const label = unit.grant_revoked ? '复用授权已撤销' : invalid ? '复用授权已过期' : '已授权复用';
+      row.append(node('p', label + until, invalid ? 'explanation-read-error' : 'field-note'));
+      if (canRevoke && !unit.grant_revoked && unit.recording_unit_id && status !== 'recording') {
+        consent(row, '我确认撤销此段授权，停止后续采用与制作', '撤销复用授权', 'revoke',
+          { recording_unit_id: unit.recording_unit_id });
+      }
+    }
+    if (preview) {
+      renderPreview(recording, preview, key);
+      const reused = units.filter(unit => unit.grant_id);
+      if (reused.length) {
+        const grants = node('details', null, 'joint-plan-method');
+        grants.open = invalidGrant;
+        grants.append(node('summary', '录音复用授权 · ' + reused.length + ' 段' + (invalidGrant ? ' · 授权失效' : '')));
+        for (const unit of reused) {
+          const label = '第 ' + (units.indexOf(unit) + 1) + ' 段';
+          const row = node('div', null, 'recording-reuse-option');
+          row.append(node('strong', label));
+          if (!preview.shots.length) player(row, unit.audio_url, '试听' + label);
+          showGrant(row, unit);
+          grants.append(row);
+        }
+        panel.append(grants);
+      }
+      return;
     }
     panel.append(node('h3', '配音与对齐 · ' + recordingLabel(recording)));
     if (status === 'recording' && [...units, ...samples].some(u => u.status === 'waiting_gpu')) {
@@ -390,15 +542,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       markOnsets(transcript, audio, unit);
       showNarrationReview(row, audio, unit);
       if (unit.grant_id) {
-        const until = Number.isFinite(unit.grant_expires_at)
-          ? ' · 到期时间 ' + new Date(unit.grant_expires_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '';
-        const invalid = unit.grant_revoked || expired(unit);
-        const label = unit.grant_revoked ? '复用授权已撤销' : invalid ? '复用授权已过期' : '已授权复用';
-        row.append(node('p', label + until, invalid ? 'explanation-read-error' : 'field-note'));
-        if (canRevoke && !unit.grant_revoked && unit.recording_unit_id && status !== 'recording') {
-          consent(row, '我确认撤销此段授权，停止后续采用与制作', '撤销复用授权', 'revoke',
-            { recording_unit_id: unit.recording_unit_id });
-        }
+        showGrant(row, unit);
       } else if (editable && status === 'ready' && unit.status === 'pending' && unit.recording_unit_id
         && unit.reuse_options?.length) {
         const choices = node('details', null, 'joint-plan-method');

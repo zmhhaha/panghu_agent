@@ -114,6 +114,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   const storyboardWrites = [];
   const renderRows = new Map();
   const productionRunRows = new Map();
+  const jointPlanRows = new Map();
   let delayWordRead = false, releaseWordRead;
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
   let allowProjectCreate = false, briefBusy = true;
@@ -270,7 +271,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         result = p;
       } else if (suffix === 'explanation') result = { versions: [],
         operation: id === explanationBusy.id ? { id: 'explanation-op', status: 'running' } : null };
-      else if (suffix === 'joint-plan') result = { versions: [],
+      else if (suffix === 'joint-plan') result = jointPlanRows.get(id) ?? { versions: [],
         operation: id === jointBusy.id ? { id: 'joint-op', status: 'running' } : null };
       else if (suffix === 'batches') result = { batches: id === batchBusy.id ? [batch] : [] };
       else if (suffix === 'refinements') result = {enabled:false,sequences:[],operations:[]};
@@ -1094,6 +1095,41 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       } finally {
         productionRunRows.delete(editable.id);
       }
+    });
+    await t.test('viewing the recorded timeline preserves the selected visual plan and its checkpoint', async () => {
+      const plan = (id, created_at) => ({ id, created_at, result: { scenes: [] }, staged: {
+        recording_first: { status: 'confirmed', sha256: id.repeat(64), total_seconds: 4, units: [
+          { status: 'confirmed', segment_id: 'opening', narration: '开场。', duration_seconds: 4,
+            audio_url: '/api/v1/recordings/' + id },
+        ] },
+      } });
+      editable.workflow_needs_plan = true;
+      jointPlanRows.set(editable.id, { versions: [plan('a', 1), plan('b', 2)], operation: null });
+      const steps = $('workflow-steps');
+      steps.querySelector = selector => selector === 'button[data-stage="recording"]'
+        ? steps.children.map(row => row.children[0]).find(button => button.dataset.stage === 'recording') : null;
+      await $('refresh-all').emit('click');
+      const workspace = $('workspace').dataset;
+      assert.equal(workspace.workflowPlanning, 'visuals');
+      $('joint-plan-version').value = 'a';
+      await $('joint-plan-version').emit('change');
+      const walk = row => [row, ...row.children.flatMap(walk)];
+      const panel = () => walk($('joint-plan-recording'));
+      const before = calls.length;
+      const view = panel().find(item => item.tagName === 'button' && item.textContent === '返回配音与对齐');
+      assert.ok(view);
+      await view.emit('click');
+      assert.equal(workspace.workflowPlanning, 'recording');
+      assert.equal(workspace.workflowHistorical, 'true');
+      const audio = panel().find(item => item.tagName === 'audio');
+      assert.equal(audio.src, '/api/v1/recordings/a');
+      await audio.play();
+      await $('workflow-back').emit('click');
+      assert.ok(audio.paused);
+      assert.equal(workspace.workflowPlanning, 'visuals');
+      assert.equal(workspace.workflowHistorical, 'false');
+      assert.equal($('joint-plan-version').value, 'a');
+      assert.deepEqual(calls.slice(before), []);
     });
     for (const [id, timer] of timers) if (timer.duration === 5000) {
       timers.delete(id); timer.callback();

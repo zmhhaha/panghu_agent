@@ -177,7 +177,7 @@ export function jointPlanEstimate(version) {
   return Math.round(scenes.reduce((sum, scene) => sum + scene.duration_seconds, 0) * 10) / 10;
 }
 
-export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess }) {
+export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess, onViewRecording }) {
   const $ = id => document.getElementById(id);
   const wikiskillUsage = createWikiSkillUsage({ document, request });
   const recordingReview = createRecordingReview({ document, submit: updateRecording, refresh, onError });
@@ -967,9 +967,21 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       ? null : (resume ? recording : activeRecording || selectedRecording || recording);
     const canRevoke = Boolean(recording && visibleRecording === recording && recordingAvailable(context)
       && (linked || !context.readOnly && active) && recording.status !== 'recording');
+    // Never borrow cue times from another candidate, even if its segment IDs match.
+    let preview = null;
+    if (visibleRecording && context.planningStep === 'visuals') {
+      const live = visibleRecording === recording;
+      const board = live && operation.staged.creative_steps?.find(row => row.step === 'storyboard');
+      const version = !live || linked ? selected : null;
+      preview = {
+        source: version?.id ?? operation?.id,
+        shots: board?.result?.shots ?? version?.staged_adaptation?.mapping?.storyboard_shots ?? [],
+        onViewRecording,
+      };
+    }
     recordingReview.render(project.id, operation, visibleRecording,
       Boolean(activeRecording && operation.status === 'running' && available && !context.planningHistory),
-      Boolean((activeRecording || canRevoke) && fresh && !blocked && !submitting && recording.sha256), canRevoke);
+      Boolean((activeRecording || canRevoke) && fresh && !blocked && !submitting && recording.sha256), canRevoke, preview);
     const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
       ? null : operation?.whole_script_references;
     const caseKey = JSON.stringify([operation?.id, operationReferences]);

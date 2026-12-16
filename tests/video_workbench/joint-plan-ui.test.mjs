@@ -11,6 +11,12 @@ class Element {
     this.tagName = tag; this.children = []; this.listeners = new Map(); this.value = '';
     this.checked = false; this.disabled = false; this.hidden = false; this.content = ''; this.dataset = {};
     this.classes = new Set(); this.classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
+    if (tag === 'audio') {
+      this.paused = true;
+      this.starts = [];
+      this.play = async () => { this.starts.push(this.currentTime); this.paused = false; await this.emit('play'); };
+      this.pause = () => { this.paused = true; };
+    }
   }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join('\n'); }
@@ -70,6 +76,7 @@ function harness() {
     },
     refresh: async () => { state.refreshes += 1; if (state.refreshAction) await state.refreshAction(); },
     onError: error => state.errors.push(error), onSuccess: value => state.successes.push(value),
+    onViewRecording: () => { state.context.planningStep = 'recording'; panel.render(); },
   });
   return { state, panel, $: id => nodes.get(id), load: () => panel.load(state.context.project.id, state.context.epoch) };
 }
@@ -584,6 +591,163 @@ test('partial consent protects bound units and submits start without new voice s
   for (const input of h.controls().filter(e => e.tagName === 'select' || e.type === 'number')) assert.ok(input.disabled);
   await h.action('start').emit('click');
   assert.deepEqual(posts(h)[0].options.body, { action: 'start', expected_sha256: h.recording.sha256 });
+});
+
+function shotHarness() {
+  const h = recordingHarness('confirmed');
+  h.state.context.planningStep = 'visuals';
+  const [unit] = h.recording.units;
+  Object.assign(unit, {
+    status: 'confirmed', duration_seconds: 4, narration: '先排队，再出发。', warning: true,
+    audio_sha256: 'a'.repeat(64), audio_url: '/api/v1/recordings/queue',
+    anchors: [{ start: 1, end: 3, start_seconds: .625 }, { start: 5, end: 7, start_seconds: 2.75 }],
+    narration_review: { source: { recording_unit_id: 'unit-1', audio_sha256: 'a'.repeat(64) },
+      result: { mode: 'objective_only', skill_version: '0.1.2', objective: [] } },
+  });
+  const second = { segment_id: 'arrival', recording_unit_id: 'unit-2', status: 'confirmed',
+    narration: '到啦。', duration_seconds: 2.5, audio_url: '/api/v1/recordings/arrival',
+    anchors: [{ start: 0, end: 1, start_seconds: .5 }] };
+  h.recording.units.push(second);
+  h.recording.total_seconds = 6.5;
+  const shots = [
+    { shot_id: 'first', segment_id: 'queue', start_seconds: .25, end_seconds: 2,
+      cue: { at_seconds: .625, start: 1, end: 3, excerpt: '排队' } },
+    { shot_id: 'second', segment_id: 'queue', start_seconds: 2, end_seconds: 4,
+      cue: { at_seconds: 2.75, start: 5, end: 7, excerpt: '出发' } },
+    { shot_id: 'third', segment_id: 'arrival', start_seconds: .125, end_seconds: 2.25,
+      cue: { at_seconds: .5, start: 0, end: 1, excerpt: '到' } },
+  ];
+  h.op.staged.creative_steps = [{ step: 'storyboard', status: 'confirmed',
+    output_sha256: 'f'.repeat(64), result: { shots } }];
+  const button = label => h.controls().find(el => el.tagName === 'button' && el.textContent === label);
+  const audio = () => {
+    const players = h.controls().filter(el => el.tagName === 'audio');
+    assert.equal(players.length, 1);
+    return players[0];
+  };
+  const picker = () => h.controls().find(el => el.tagName === 'select');
+  const select = async index => {
+    const input = picker();
+    input.value = String(index);
+    await input.emit('change');
+  };
+  return { ...h, shots, unit, second, button, audio, picker, select };
+}
+
+test('storyboard preview keeps the confirmed timeline compact and returns to full recording controls', async () => {
+  const h = shotHarness();
+  await h.load();
+  const panel = h.$('joint-plan-recording');
+  assert.match(panel.textContent, /分镜试听/);
+  assert.match(panel.textContent, /时间轴已确认/);
+  assert.doesNotMatch(panel.textContent, /估时偏差|旁白客观检测/);
+  assert.ok(!h.controls().some(el => ['recording-unit', 'recording-word'].includes(el.className)));
+  const audio = h.audio();
+  assert.deepEqual(audio.starts, []);
+  await h.button('试听本镜').emit('click');
+  assert.deepEqual(audio.starts, [.25]);
+  await h.button('返回配音与对齐').emit('click');
+  assert.equal(h.state.context.planningStep, 'recording');
+  assert.ok(audio.paused);
+  assert.equal(h.controls().filter(el => el.className === 'recording-unit').length, 2);
+  assert.ok(h.controls().some(el => el.className === 'recording-word'));
+  assert.match(panel.textContent, /估时偏差/);
+  assert.match(panel.textContent, /旁白客观检测/);
+  assert.deepEqual(posts(h), []);
+});
+
+test('storyboard preview honors each audio window, survives polling and never autoplays on shot changes', async () => {
+  const h = shotHarness();
+  await h.load();
+  await h.select(1);
+  const clip = h.audio();
+  assert.equal(clip.src, h.unit.audio_url);
+  assert.deepEqual(clip.starts, []);
+  await h.button('从词点试听').emit('click');
+  assert.deepEqual(clip.starts, [2.75]);
+  clip.currentTime = 3.875;
+  await clip.emit('timeupdate');
+  assert.equal(clip.paused, false);
+  h.panel.render();
+  await h.load();
+  assert.equal(h.picker().value, '1');
+  assert.equal(h.audio(), clip);
+  assert.equal(clip.paused, false);
+  assert.equal(clip.currentTime, 3.875);
+  clip.currentTime = 4;
+  await clip.emit('timeupdate');
+  assert.ok(clip.paused);
+  await h.button('试听本镜').emit('click');
+  assert.deepEqual(clip.starts, [2.75, 2]);
+  await h.select(2);
+  assert.ok(clip.paused);
+  const next = h.audio();
+  assert.equal(next.src, h.second.audio_url);
+  assert.ok(next.paused);
+  await h.button('从词点试听').emit('click');
+  assert.equal(next.currentTime, .5);
+  await h.button('停止试听').emit('click');
+  assert.ok(next.paused);
+  assert.deepEqual(posts(h), []);
+});
+
+test('storyboard preview uses the selected version’s own mapping and audio, even with matching shot IDs', async () => {
+  const h = shotHarness();
+  Object.assign(h.op, { status: 'completed', version_id: 'v2' });
+  const old = structuredClone(h.recording);
+  old.sha256 = 'e'.repeat(64);
+  old.units[0].audio_url = '/api/v1/recordings/earlier';
+  h.state.data.versions = [
+    { ...version('v1', 1), staged: { recording_first: old }, staged_adaptation: { mapping: {
+      status: 'ready', storyboard_shots: [{ ...h.shots[0], start_seconds: .375 }] } } },
+    { ...version('v2', 2), staged: { recording_first: h.recording } },
+  ];
+  await h.load();
+  const latest = h.audio();
+  await h.button('试听本镜').emit('click');
+  assert.equal(latest.currentTime, .25);
+  h.$('joint-plan-version').value = 'v1';
+  await h.$('joint-plan-version').emit('change');
+  assert.ok(latest.paused);
+  const earlier = h.audio();
+  assert.equal(earlier.src, old.units[0].audio_url);
+  assert.deepEqual(earlier.starts, []);
+  await h.button('试听本镜').emit('click');
+  assert.deepEqual(earlier.starts, [.375]);
+  h.$('joint-plan-version').value = 'v2';
+  await h.$('joint-plan-version').emit('change');
+  assert.ok(earlier.paused);
+  assert.equal(h.audio().src, h.unit.audio_url);
+  assert.deepEqual(posts(h), []);
+});
+
+test('storyboard preview excludes a right-edge cue even when it is a real word onset', async () => {
+  const h = shotHarness();
+  h.shots[0].end_seconds = h.shots[0].cue.at_seconds;
+  await h.load();
+  const cue = h.button('从词点试听');
+  assert.ok(!cue || cue.disabled || cue.hidden);
+  await h.button('试听本镜').emit('click');
+  assert.deepEqual(h.audio().starts, [.25]);
+  h.audio().currentTime = .625;
+  await h.audio().emit('timeupdate');
+  assert.ok(h.audio().paused);
+});
+
+test('storyboard preview cannot borrow a neighboring segment when the bound recording is unavailable', async () => {
+  for (const change of [h => { h.shots[0].segment_id = 'missing'; },
+    h => { delete h.unit.duration_seconds; }, h => { h.unit.duration_seconds = 0; }]) {
+    const h = shotHarness();
+    h.shots.splice(1);
+    change(h);
+    await h.load();
+    for (const label of ['试听本镜', '从词点试听']) {
+      const action = h.button(label);
+      assert.ok(!action || action.disabled || action.hidden);
+    }
+    assert.ok(!h.controls().some(el => el.tagName === 'audio' && el.src === h.second.audio_url));
+    assert.deepEqual(posts(h), []);
+  }
 });
 
 test('confirmed reuse can be revoked only via the linked live operation and never replaces its audio', async () => {

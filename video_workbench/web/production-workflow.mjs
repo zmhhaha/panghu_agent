@@ -398,15 +398,18 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     if (previous !== view) onView(previous, view);
   }
 
-  list.addEventListener('click', event => {
-    const button = event.target.closest('button[data-stage]');
+  function selectStage(button) {
     if (!button || button.disabled || !displayed) return;
     toolsOpen = false;
     historyOpen = false;
     selection = button.dataset.stage === displayed.current ? null : button.dataset.stage;
     render();
     list.querySelector('[aria-pressed="true"]')?.focus();
-  });
+  }
+  list.addEventListener('click', event => selectStage(event.target.closest('button[data-stage]')));
+  function viewRecording() {
+    if (displayed?.view === 'visuals') selectStage(list.querySelector('button[data-stage="recording"]'));
+  }
   $('workflow-back').addEventListener('click', () => {
     historyOpen = false;
     selection = null;
@@ -534,5 +537,5 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     }
   });
 
-  return { render };
+  return { render, viewRecording };
 }
