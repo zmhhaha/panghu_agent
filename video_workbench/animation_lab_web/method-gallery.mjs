@@ -1,4 +1,4 @@
-import {renderAestheticReview} from './model.mjs';
+import {renderAestheticReview} from './aesthetic-review.mjs';
 import {createMethodComparison} from './method-comparison.mjs';
 import {mountAuthoringControls, renderCapabilityLabels, matchesAuthoringTool, matchesVisualCreation,
   toolSearchText, resourceAuthoringRequest, DRAWING_LABELS, usesInkLandscape} from './authoring-tools.mjs';

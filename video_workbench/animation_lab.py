@@ -47,7 +47,7 @@ _PUBLIC_URL_FIELDS = frozenset({'preview_url', 'report_url', 'task_url', 'image_
                               'assessment_url', 'source_url', 'picture_url', 'poster_url', 'reference_url', 'receipt_url'})
 _METHOD_UI_PATHS = frozenset({'/', '/index.html', '/method-gallery.html',
                               '/method-gallery.mjs', '/method-comparison.mjs', '/authoring-tools.mjs',
-                              '/prompt-inspection.mjs',
+                              '/prompt-inspection.mjs', '/aesthetic-review.mjs',
                               '/method-gallery.css', '/skill-publication.mjs', '/effect-recycle-bin.mjs',
                               '/knowledge.html', '/knowledge.mjs', '/knowledge.css',
                               '/picture-library.html', '/picture-library.css', '/picture-library.mjs',

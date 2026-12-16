@@ -82,6 +82,7 @@ SOURCE_FILES = frozenset({
     'video_workbench/animation_lab_web/method-gallery.html',
     'video_workbench/animation_lab_web/method-gallery.css',
     'video_workbench/animation_lab_web/method-gallery.mjs',
+    'video_workbench/animation_lab_web/aesthetic-review.mjs',
     'video_workbench/animation_lab_web/prompt-inspection.mjs',
     'video_workbench/animation_lab_web/authoring-tools.mjs',
     'video_workbench/animation_lab_web/effect-recycle-bin.mjs',

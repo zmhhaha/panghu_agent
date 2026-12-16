@@ -375,6 +375,7 @@ def test_error_after_json_parsing_does_not_consume_the_body_twice(proxy, monkeyp
 ])
 def test_rejection_does_not_read_missing_ambiguous_or_unbounded_framing(headers):
     handler = object.__new__(LabHandler)
+    handler.path = PREFIX + '/api/not-a-route'
     handler.headers = Message()
     for key, value in headers:
         handler.headers[key] = value
@@ -390,6 +391,7 @@ def test_rejection_does_not_read_missing_ambiguous_or_unbounded_framing(headers)
 
 def test_rejection_drain_uses_one_wall_clock_budget_instead_of_resetting_for_each_chunk(monkeypatch):
     handler = object.__new__(LabHandler)
+    handler.path = PREFIX + '/api/not-a-route'
     handler.headers = Message()
     handler.headers['Content-Length'] = '3'
     handler._post_body_consumed = 0

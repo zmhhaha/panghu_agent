@@ -151,7 +151,7 @@ def test_methods_only_closes_old_routes_without_initializing_their_stores(tmp_pa
     assert not (tmp_path / 'unused').exists()
 
 
-@pytest.mark.parametrize('page', ['', 'knowledge.html'])
+@pytest.mark.parametrize('page', ['', 'knowledge.html', 'picture-library.html', 'video-library.html'])
 def test_methods_only_serves_the_complete_page_module_import_graph(tmp_path, page):
     client = MethodClient()
     lab = AnimationLab(tmp_path / 'unused', {}, method_client=client, methods_only=True)
@@ -176,6 +176,9 @@ def test_methods_only_serves_the_complete_page_module_import_graph(tmp_path, pag
             pending.extend(urljoin(path, name.decode()) for name in imports)
         if page == '':
             assert PREFIX + '/effect-recycle-bin.mjs' in visited
+        if page in ('', 'picture-library.html', 'video-library.html'):
+            assert PREFIX + '/aesthetic-review.mjs' in visited
+            assert PREFIX + '/model.mjs' not in visited
         assert not client.calls  # Loading the UI must not submit work or query another owner.
 
 

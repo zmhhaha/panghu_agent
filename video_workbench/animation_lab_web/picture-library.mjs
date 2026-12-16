@@ -1,4 +1,4 @@
-import {renderAestheticReview} from './model.mjs';
+import {renderAestheticReview} from './aesthetic-review.mjs';
 import {PICTURE_API, MAX_REFERENCE_BYTES, buildPictureProject, buildPictureExperiment, buildPictureAnimation, validateReferenceFile,
   pictureAssetUrl, pictureCandidates, latestPictureExperiment, pictureProjectState, pictureState,
   pictureIsActive, pictureDefaultCandidate, pictureCandidateRole,

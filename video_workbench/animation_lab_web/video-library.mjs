@@ -1,4 +1,4 @@
-import {renderAestheticReview} from './model.mjs';
+import {renderAestheticReview} from './aesthetic-review.mjs';
 import {VIDEO_API, MAX_REFERENCE_BYTES, buildVideoProject, buildVideoExperiment, validateReferenceFile,
   videoAssetUrl, videoCandidates, latestVideoExperiment, videoProjectState, videoState,
   videoIsActive, videoDefaultCandidate, videoCandidateRole,
