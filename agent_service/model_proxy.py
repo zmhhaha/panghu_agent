@@ -503,6 +503,9 @@ class ModelProxy:
             # The immutable job request is control-owned and scoped by the
             # signed job identity. A worker cannot add or increase these caps.
             grant = dict(grant, model_limits=limits.model_dump(mode='json'))
+            if (allocation['engine'] == 'pi' and job['request'].get('profile') == 'video.joint-plan-technical.v1'
+                    and limits.max_output_tokens == 16_384):
+                grant = dict(grant, technical_pi_16k=True)
         return grant
 
     def _body(self, value, grant):
@@ -521,6 +524,11 @@ class ModelProxy:
         bound = value.get('max_output_tokens', self.settings.max_output_tokens)
         if type(bound) is not int or not 1 <= bound <= self.settings.max_output_tokens:
             raise ServiceError('model_output_bound_invalid', 422)
+        # Older Pi workers send their fixed 8K default for technical planning.
+        # Normalize before hashing, accounting and forwarding so both worker
+        # versions replay the same request under the same explicit 16K grant.
+        if grant.get('technical_pi_16k') and value.get('max_output_tokens') == 8_192:
+            bound = min(16_384, self.settings.max_output_tokens)
         if grant.get('model_limits'):
             bound = min(bound, grant['model_limits']['max_output_tokens'])
         if (type(value.get('stream', False)) is not bool

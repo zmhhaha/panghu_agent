@@ -509,7 +509,9 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
         'video.animation-wikiskill-compile.v4', 'video.picture-learning-author.v1',
         'video.reference-learning-author.v1',
     } else 8192
-    if staged_creative and granted_steps == {'storyboard'}:
+    if policy.name == 'video.joint-plan-technical.v1':
+        native_max_tokens = 16_384
+    elif staged_creative and granted_steps == {'storyboard'}:
         from .profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
         native_max_tokens = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,),

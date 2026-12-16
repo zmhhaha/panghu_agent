@@ -20,7 +20,7 @@ from sqlalchemy import insert, select, update
 from agent_service.contracts import ExecutionBindingPins, ServiceError, canonical_bytes, digest
 from agent_service.model_proxy import (
     ModelGrantIssuer, ModelProxy, ModelProxySettings, create_model_proxy_app,
-    image_evidence_for_job, image_inputs, observations, requests,
+    image_evidence_for_job, image_inputs, observations, requests, request_limits,
     usage_evidence_for_job,
 )
 from agent_service.registry import DeploymentRegistry
@@ -36,7 +36,7 @@ def execution(tmp_path):
     opened = []
 
     def make(*, engine='pi', profile='workspace-task.v1', allocation=True, task_document=None,
-             complete_usage=False, **settings):
+             complete_usage=False, model_limits=None, **settings):
         configured = make_catalog(engine, True)
         registry = DeploymentRegistry.from_config(**{
             key: value for key, value in configured.items() if key != 'schema_version'})
@@ -55,6 +55,8 @@ def execution(tmp_path):
         opened.append(store)
         request = dict(api_version='1', profile=profile, profile_revision='v1',
             business_ref='offline-task', task=task_document or {'prompt': 'offline'}, inputs=[], timeout_seconds=600)
+        if model_limits is not None:
+            request['model_limits'] = model_limits
         store.submit('tenant', 'business', 'one', request, policy.pins())
         claimed = store.claim(lease_seconds=300, provisioning={engine: 'kubernetes_per_attempt'})
         with store.engine.connect() as db:
@@ -109,6 +111,30 @@ def test_both_engines_use_scoped_responses_and_replay_without_spending_again(exe
     assert sent['model'] == run.model_policy.model
     assert request.headers['authorization'] == 'Bearer offline-provider-token'
     assert 'offline-provider-token' not in run.token
+
+
+@pytest.mark.parametrize('profile,engine,authorized,native,ceiling,expected', [
+    ('video.joint-plan-technical.v1', 'pi', 16384, 8192, 32768, 16384),
+    ('video.joint-plan-technical.v1', 'pi', 16384, 4096, 32768, 4096),
+    ('video.joint-plan-technical.v1', 'pi', 16384, 8192, 12288, 12288),
+    ('video.joint-plan-technical.v1', 'pi', 12288, 8192, 32768, 8192),
+    ('video.joint-plan-technical.v1', 'pi', 12288, 16384, 32768, 12288),
+    ('video.joint-plan-technical.v1', 'pi', 32768, 8192, 32768, 8192),
+    ('video.joint-plan-technical.v1', 'pi', None, 8192, 32768, 8192),
+    ('video.joint-plan-technical.v1', 'hermes', 16384, 8192, 32768, 8192),
+    ('video.resource-plan.v2', 'pi', 16384, 8192, 32768, 8192),
+])
+def test_technical_pi_default_respects_explicit_grant_and_durable_limit(
+        execution, profile, engine, authorized, native, ceiling, expected):
+    limits = dict(max_requests=8, max_output_tokens=authorized) if authorized else None
+    run = execution(engine=engine, profile=profile, model_limits=limits, max_output_tokens=ceiling, complete_usage=True)
+    reply = run.proxy.respond(run.token, dict(run.body, max_output_tokens=native))
+    assert json.loads(run.calls[0].content)['max_output_tokens'] == expected
+    assert run.proxy.respond(run.token, dict(run.body, max_output_tokens=expected)) == reply
+    assert len(run.calls) == 1
+    with run.store.engine.connect() as db:
+        measured = db.execute(select(request_limits.c.max_output_tokens)).scalars().all()
+    assert measured == ([expected] if authorized else [])
 
 
 def test_creative_stage_counts_are_independent_and_replay_does_not_consume_budget(execution):

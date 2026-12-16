@@ -168,7 +168,8 @@ def fake_runtime(monkeypatch):
 def test_bound_driver_uses_measured_builtin_bundle_and_dedicated_proxy(monkeypatch):
     c = config()
     captured = fake_runtime(monkeypatch)
-    driver = build_pi_driver(c, secrets(), scope(c), object(), acceptance=True, now=lambda: 100)
+    # The grant expires at 200 and this fixture authorizes a 60-second task.
+    driver = build_pi_driver(c, secrets(), scope(c), object(), acceptance=True, now=lambda: 140)
     assert driver.ready is False  # Synthetic acceptance never replaces runtime health.
     settings, profile = captured[0]
     assert settings.skill_bundle_revision == 'workspace-text-v1'
@@ -177,6 +178,30 @@ def test_bound_driver_uses_measured_builtin_bundle_and_dedicated_proxy(monkeypat
     assert (settings.provider, settings.model) == ('custom', 'fixed-model')
     assert set(settings.model_env) == {'AGENT_MODEL_API_KEY'}
     assert profile.allowed_tools == ('read', 'write') and profile.load_skills is False
+
+
+def test_technical_planner_pi_worker_defaults_to_16k(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from agent_service.deploy.mixed_rendering_catalog import (
+        SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog,
+    )
+    from agent_service.profiles.video_joint_plan_staged import TECHNICAL_PROFILE
+    from test_animation_review_catalog import IMAGE as worker_image, public_config
+
+    manifests, _ = measure_mixed_rendering_bundle(TECHNICAL_PROFILE)
+    _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=TECHNICAL_PROFILE,
+        worker_image=worker_image, resource_manifests=manifests, source_pool_id='existing-pool')
+    host = hosts[TECHNICAL_PROFILE]
+    approve(host['execution_catalog'])
+    host['execution_catalog']['execution_bindings'][0]['acceptance']['suite'] = SUITES[TECHNICAL_PROFILE]
+    host['profile']['enabled'] = True
+    c = HostConfig.model_validate(host)
+    captured = fake_runtime(monkeypatch)
+    monkeypatch.setattr('agent_service.resources.measured_package',
+                        lambda *args: (tmp_path, tmp_path / 'manifest.json', 'a' * 64, (), ()))
+    build_pi_driver(c, secrets(), scope(c), SimpleNamespace(consumed=False), acceptance=True, now=lambda: 100)
+    settings, _ = captured[0]
+    assert settings.model_max_tokens == 16_384
 
 
 @pytest.mark.parametrize('steps,expected', [
