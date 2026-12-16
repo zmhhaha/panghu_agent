@@ -211,29 +211,22 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     detail.setAttribute('aria-live', 'polite');
     choices.append(detail);
     panel.append(choices);
-    let audio;
     function showShot() {
       if (signature !== key) return;
       stopPreview?.();
       stopPreview = null;
-      if (audio) players.splice(players.indexOf(audio), 1);
-      audio = null;
       detail.replaceChildren();
       const shot = shots[selectShot.value];
       if (!shot) return;
       const { start_seconds: start, end_seconds: end, cue } = shot;
       const matches = units.filter(unit => shot.segment_id && unit.segment_id === shot.segment_id);
       const unit = matches.length === 1 && matches[0];
-      if (unit?.status === 'confirmed' && Number.isFinite(start) && Number.isFinite(end)
-          && Number.isFinite(unit.duration_seconds) && start >= 0 && end > start && end <= unit.duration_seconds) {
-        audio = player(detail, unit.audio_url, '镜头 ' + (Number(selectShot.value) + 1) + ' 配音');
-      }
-      if (!audio) {
+      if (unit?.status !== 'confirmed' || !Number.isFinite(start) || !Number.isFinite(end)
+          || !Number.isFinite(unit.duration_seconds) || start < 0 || end <= start || end > unit.duration_seconds
+          || typeof unit.audio_url !== 'string' || !unit.audio_url.startsWith('/api/v1/')) {
         detail.append(node('p', '本镜没有可核对的录音区间，请查看配音与对齐。', 'field-note'));
         return;
       }
-      audio.controls = false;
-      audio.hidden = true;
       const validCue = cue?.excerpt && Number.isFinite(cue.at_seconds)
         && start <= cue.at_seconds && cue.at_seconds < end
         && unit.anchors?.some(anchor => anchor.start === cue.start && anchor.start_seconds === cue.at_seconds);
@@ -243,50 +236,63 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       detail.append(node('p', info.filter(Boolean).join(' · ')));
       const controls = node('div', null, 'recording-actions');
       detail.append(controls);
-      stopPreview = clipControls(audio, controls, start, end, validCue ? cue.at_seconds : null);
+      stopPreview = clipControls(unit.audio_url, controls, start, end, validCue ? cue.at_seconds : null);
     }
     selectShot.addEventListener('change', showShot);
     showShot();
   }
 
-  function clipControls(audio, controls, start, end, cueTime) {
-    let timer, playId = 0;
+  function clipControls(url, controls, start, end, cueTime) {
+    let current, buffer;
     const stop = node('button', '停止试听', 'text-button');
     stop.type = 'button';
     stop.disabled = true;
     function finish() {
-      clearTimeout(timer);
+      const previous = current;
+      current = null;
       stop.disabled = true;
-      playId++;
-      audio.pause?.();
-    }
-    // timeupdate can be several hundred milliseconds apart. Schedule the
-    // boundary from the media clock and recheck it after seeking or buffering.
-    function checkEnd() {
-      clearTimeout(timer);
-      if (stop.disabled || !players.includes(audio)) return;
-      const remaining = end - audio.currentTime;
-      if (remaining <= 0) finish();
-      else if (!audio.paused && !audio.seeking && audio.readyState >= 3) {
-        timer = setTimeout(checkEnd, Math.max(10, remaining * 1000));
+      if (!previous) return;
+      previous.controller.abort();
+      if (previous.source) {
+        previous.source.onended = null;
+        previous.source.stop();
+        previous.source.disconnect();
       }
+      previous.context?.close();
     }
-    for (const event of ['playing', 'seeked', 'timeupdate']) audio.addEventListener(event, checkEnd);
-    audio.addEventListener('ended', finish);
     function listen(label, time) {
       const button = node('button', label, 'button secondary');
       button.type = 'button';
       button.addEventListener('click', async () => {
-        if (!players.includes(audio)) return;
-        const id = ++playId;
+        if (stopPreview !== finish) return;
+        finish();
+        const attempt = { controller: new AbortController() };
+        current = attempt;
         stop.disabled = false;
-        clearTimeout(timer);
         try {
-          audio.currentTime = time;
-          await audio.play();
-          if (id === playId) checkEnd();
+          // WAV responses can be non-seekable. Schedule the exact interval on
+          // the decoded recording, independent of HTML media seek support.
+          const view = document.defaultView;
+          const context = new view.AudioContext();
+          attempt.context = context;
+          await context.resume();
+          if (current !== attempt) return;
+          if (!buffer) {
+            const response = await view.fetch(url, { signal: attempt.controller.signal, mode: 'same-origin' });
+            if (!response.ok) throw new Error('Recording unavailable');
+            const decoded = await context.decodeAudioData(await response.arrayBuffer());
+            if (current !== attempt) return;
+            buffer = decoded;
+          }
+          if (time >= buffer.duration || end > buffer.duration + .001) throw new Error('Invalid recording window');
+          const source = context.createBufferSource();
+          source.buffer = buffer;
+          source.connect(context.destination);
+          source.onended = () => { if (current === attempt) finish(); };
+          source.start(0, time, end - time);
+          attempt.source = source;
         } catch (error) {
-          if (id !== playId) return;
+          if (current !== attempt) return;
           finish();
           if (error.name !== 'AbortError') onError(new Error('本镜录音暂时无法播放。'));
         }

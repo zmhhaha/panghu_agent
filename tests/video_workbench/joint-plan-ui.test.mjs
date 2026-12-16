@@ -11,12 +11,6 @@ class Element {
     this.tagName = tag; this.children = []; this.listeners = new Map(); this.value = '';
     this.checked = false; this.disabled = false; this.hidden = false; this.content = ''; this.dataset = {};
     this.classes = new Set(); this.classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
-    if (tag === 'audio') {
-      this.paused = true;
-      this.starts = [];
-      this.play = async () => { this.starts.push(this.currentTime); this.paused = false; await this.emit('play'); };
-      this.pause = () => { this.paused = true; };
-    }
   }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join('\n'); }
@@ -62,9 +56,9 @@ function version(id = 'v1', created_at = 1) {
   } };
 }
 const response = (versions = [version()], operation = null, head_version_id = null) => ({ versions, operation, head_version_id });
-function harness() {
+function harness(defaultView) {
   const nodes = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Element()]));
-  const document = { createElement: tag => new Element(tag), getElementById: id => {
+  const document = { defaultView, createElement: tag => new Element(tag), getElementById: id => {
     assert.ok(nodes.has(id), `Missing page element ${id}`); return nodes.get(id);
   } };
   const state = { context: { project: project(), epoch: 1, configured: true, unsaved: false, projectBusy: false },
@@ -94,8 +88,8 @@ async function fill(h) {
 }
 const posts = h => h.state.calls.filter(call => call.options.method === 'POST');
 
-function recordingHarness(status = 'ready') {
-  const h = harness();
+function recordingHarness(status = 'ready', defaultView) {
+  const h = harness(defaultView);
   Object.assign(h.state.context, { stagedPlanning: true, recordingFirst: true, planningStep: 'recording' });
   h.state.context.project.workflow_mode = 'manual';
   const recording = { status, sha256: 'd'.repeat(64), voice: 'one', speed: 1, voices: ['one', 'two', 'three'],
@@ -594,7 +588,36 @@ test('partial consent protects bound units and submits start without new voice s
 });
 
 function shotHarness() {
-  const h = recordingHarness('confirmed');
+  const fetches = [], clips = [], files = new WeakMap();
+  class AudioContext {
+    destination = {};
+    state = 'suspended';
+    async resume() { this.state = 'running'; }
+    async close() { this.state = 'closed'; }
+    async decodeAudioData(bytes) { return { duration: 5, url: files.get(bytes) }; }
+    createBufferSource() {
+      const context = this;
+      return {
+        context, stopped: false, connected: false,
+        connect(destination) { this.connected = destination === context.destination; },
+        start(...interval) {
+          assert.ok(this.connected);
+          assert.equal(context.state, 'running');
+          this.interval = interval;
+          clips.push(this);
+        },
+        stop() { this.stopped = true; },
+        disconnect() { this.connected = false; },
+      };
+    }
+  }
+  const view = { AudioContext, AbortController, async fetch(url, { signal }) {
+    fetches.push({ url, signal });
+    const bytes = new ArrayBuffer(16);
+    files.set(bytes, url);
+    return { ok: true, arrayBuffer: async () => bytes };
+  } };
+  const h = recordingHarness('confirmed', view);
   h.state.context.planningStep = 'visuals';
   const [unit] = h.recording.units;
   Object.assign(unit, {
@@ -620,18 +643,13 @@ function shotHarness() {
   h.op.staged.creative_steps = [{ step: 'storyboard', status: 'confirmed',
     output_sha256: 'f'.repeat(64), result: { shots } }];
   const button = label => h.controls().find(el => el.tagName === 'button' && el.textContent === label);
-  const audio = () => {
-    const players = h.controls().filter(el => el.tagName === 'audio');
-    assert.equal(players.length, 1);
-    return players[0];
-  };
   const picker = () => h.controls().find(el => el.tagName === 'select');
   const select = async index => {
     const input = picker();
     input.value = String(index);
     await input.emit('change');
   };
-  return { ...h, shots, unit, second, button, audio, picker, select };
+  return { ...h, shots, unit, second, button, view, fetches, clips, picker, select };
 }
 
 test('storyboard preview keeps the confirmed timeline compact and returns to full recording controls', async () => {
@@ -642,13 +660,15 @@ test('storyboard preview keeps the confirmed timeline compact and returns to ful
   assert.match(panel.textContent, /时间轴已确认/);
   assert.doesNotMatch(panel.textContent, /估时偏差|旁白客观检测/);
   assert.ok(!h.controls().some(el => ['recording-unit', 'recording-word'].includes(el.className)));
-  const audio = h.audio();
-  assert.deepEqual(audio.starts, []);
+  assert.ok(!h.controls().some(el => el.tagName === 'audio'));
+  assert.deepEqual(h.fetches, []);
   await h.button('试听本镜').emit('click');
-  assert.deepEqual(audio.starts, [.25]);
+  assert.deepEqual(h.clips[0].interval, [0, .25, 1.75]);
+  assert.ok(!h.controls().some(el => el.tagName === 'audio'));
   await h.button('返回配音与对齐').emit('click');
   assert.equal(h.state.context.planningStep, 'recording');
-  assert.ok(audio.paused);
+  assert.ok(h.clips[0].stopped);
+  assert.equal(h.clips[0].connected, false);
   assert.equal(h.controls().filter(el => el.className === 'recording-unit').length, 2);
   assert.ok(h.controls().some(el => el.className === 'recording-word'));
   assert.match(panel.textContent, /估时偏差/);
@@ -660,34 +680,58 @@ test('storyboard preview honors each audio window, survives polling and never au
   const h = shotHarness();
   await h.load();
   await h.select(1);
-  const clip = h.audio();
-  assert.equal(clip.src, h.unit.audio_url);
-  assert.deepEqual(clip.starts, []);
+  assert.deepEqual(h.fetches, []);
   await h.button('从词点试听').emit('click');
-  assert.deepEqual(clip.starts, [2.75]);
-  clip.currentTime = 3.875;
-  await clip.emit('timeupdate');
-  assert.equal(clip.paused, false);
+  const [clip] = h.clips;
+  assert.equal(clip.buffer.url, h.unit.audio_url);
+  assert.deepEqual(clip.interval, [0, 2.75, 1.25]);
   h.panel.render();
   await h.load();
   assert.equal(h.picker().value, '1');
-  assert.equal(h.audio(), clip);
-  assert.equal(clip.paused, false);
-  assert.equal(clip.currentTime, 3.875);
-  clip.currentTime = 4;
-  await clip.emit('timeupdate');
-  assert.ok(clip.paused);
+  assert.equal(h.clips.length, 1);
+  assert.equal(clip.stopped, false);
+  clip.onended();
+  assert.equal(clip.connected, false);
   await h.button('试听本镜').emit('click');
-  assert.deepEqual(clip.starts, [2.75, 2]);
+  assert.deepEqual(h.clips[1].interval, [0, 2, 2]);
   await h.select(2);
-  assert.ok(clip.paused);
-  const next = h.audio();
-  assert.equal(next.src, h.second.audio_url);
-  assert.ok(next.paused);
+  assert.ok(h.clips[1].stopped);
+  assert.equal(h.clips.length, 2);
   await h.button('从词点试听').emit('click');
-  assert.equal(next.currentTime, .5);
+  assert.equal(h.clips[2].buffer.url, h.second.audio_url);
+  assert.deepEqual(h.clips[2].interval, [0, .5, 1.75]);
   await h.button('停止试听').emit('click');
-  assert.ok(next.paused);
+  assert.ok(h.clips[2].stopped);
+  assert.equal(h.clips[2].connected, false);
+  assert.deepEqual(h.state.errors, []);
+  assert.deepEqual(posts(h), []);
+});
+
+test('switching shots cancels a pending download and ignores a response arriving after the new clip starts', async () => {
+  const h = shotHarness();
+  await h.load();
+  const fetch = h.view.fetch;
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  h.view.fetch = async (url, options) => {
+    const response = await fetch(url, options);
+    // Simulate a late response even when the client already aborted it.
+    if (url === h.unit.audio_url) await waiting;
+    return response;
+  };
+  const pending = h.button('试听本镜').emit('click');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.fetches[0].url, h.unit.audio_url);
+  await h.select(2);
+  assert.ok(h.fetches[0].signal.aborted);
+  await h.button('试听本镜').emit('click');
+  release();
+  await pending;
+  assert.equal(h.clips.length, 1);
+  assert.equal(h.clips[0].buffer.url, h.second.audio_url);
+  assert.deepEqual(h.clips[0].interval, [0, .125, 2.125]);
+  assert.equal(h.clips[0].stopped, false);
+  assert.deepEqual(h.state.errors, []);
   assert.deepEqual(posts(h), []);
 });
 
@@ -703,21 +747,21 @@ test('storyboard preview uses the selected version’s own mapping and audio, ev
     { ...version('v2', 2), staged: { recording_first: h.recording } },
   ];
   await h.load();
-  const latest = h.audio();
   await h.button('试听本镜').emit('click');
-  assert.equal(latest.currentTime, .25);
+  assert.deepEqual(h.clips[0].interval, [0, .25, 1.75]);
+  assert.equal(h.clips[0].buffer.url, h.unit.audio_url);
   h.$('joint-plan-version').value = 'v1';
   await h.$('joint-plan-version').emit('change');
-  assert.ok(latest.paused);
-  const earlier = h.audio();
-  assert.equal(earlier.src, old.units[0].audio_url);
-  assert.deepEqual(earlier.starts, []);
+  assert.ok(h.clips[0].stopped);
+  assert.equal(h.clips.length, 1);
   await h.button('试听本镜').emit('click');
-  assert.deepEqual(earlier.starts, [.375]);
+  assert.equal(h.clips[1].buffer.url, old.units[0].audio_url);
+  assert.deepEqual(h.clips[1].interval, [0, .375, 1.625]);
   h.$('joint-plan-version').value = 'v2';
   await h.$('joint-plan-version').emit('change');
-  assert.ok(earlier.paused);
-  assert.equal(h.audio().src, h.unit.audio_url);
+  assert.ok(h.clips[1].stopped);
+  await h.button('试听本镜').emit('click');
+  assert.equal(h.clips[2].buffer.url, h.unit.audio_url);
   assert.deepEqual(posts(h), []);
 });
 
@@ -728,10 +772,7 @@ test('storyboard preview excludes a right-edge cue even when it is a real word o
   const cue = h.button('从词点试听');
   assert.ok(!cue || cue.disabled || cue.hidden);
   await h.button('试听本镜').emit('click');
-  assert.deepEqual(h.audio().starts, [.25]);
-  h.audio().currentTime = .625;
-  await h.audio().emit('timeupdate');
-  assert.ok(h.audio().paused);
+  assert.deepEqual(h.clips[0].interval, [0, .25, .375]);
 });
 
 test('storyboard preview cannot borrow a neighboring segment when the bound recording is unavailable', async () => {
@@ -745,7 +786,8 @@ test('storyboard preview cannot borrow a neighboring segment when the bound reco
       const action = h.button(label);
       assert.ok(!action || action.disabled || action.hidden);
     }
-    assert.ok(!h.controls().some(el => el.tagName === 'audio' && el.src === h.second.audio_url));
+    assert.ok(!h.controls().some(el => el.tagName === 'audio'));
+    assert.deepEqual(h.fetches, []);
     assert.deepEqual(posts(h), []);
   }
 });
