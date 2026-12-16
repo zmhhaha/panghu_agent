@@ -16,6 +16,28 @@ from combined_review_fixture import repository
 from test_animation_lab_review import request_fixture, review_fixture
 
 
+@pytest.mark.parametrize('skill', [skills.SCRIPT_SKILL_ID, skills.STORYBOARD_SKILL_ID])
+def test_split_editorial_probe_and_budget_enforce_the_same_role(tmp_path, skill, monkeypatch):
+    from types import SimpleNamespace
+    from agent_service.deploy import acceptance_probe, candidate_model_budget as budget
+    from agent_service.profiles.video_joint_plan_editorial import PROFILE
+
+    repo = repository(tmp_path)
+    task = dict(input_sha256='1' * 64, evaluation_skill_binding=repo.freeze(skill))
+    envelope = SimpleNamespace(profile=PROFILE, profile_revision='1', task=task)
+    record = dict(model_image_evidence=dict(images=[]))
+    monkeypatch.setattr(budget, 'verify_model_budget', lambda *args, **kwargs: dict(request_count=2))
+    assert acceptance_probe._bounded_review_candidate(PROFILE, task)
+    assert budget.verify_evaluation_review_budget(record, envelope, [], {}) == dict(request_count=2)
+    for bad in (dict(task, evaluation_skill_binding=repo.freeze('effect-review')),
+                dict(task, check_staged_context=False)):
+        envelope.task = bad
+        with pytest.raises(ServiceError):
+            acceptance_probe._bounded_review_candidate(PROFILE, bad)
+        with pytest.raises(ServiceError):
+            budget.verify_evaluation_review_budget(record, envelope, [], {})
+
+
 def assessment(frame):
     return {key: dict(status='advisory', frame_ids=[frame], evidence='Low contrast edge',
         suggestion='Try a stronger rim light') for key in skills.AESTHETIC_DIMENSIONS}

@@ -112,15 +112,13 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
             revision_vision = type(task) is dict and 'revision_evidence_sha256' in task
             VideoAnimationFilmModuleMixedProfile(bundle_revision, revision_vision=revision_vision).validate_task(task)
             return True
-    from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
+    from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS, review_task_matches
     from agent_service.profiles.evaluation_skill_task import FIELD
     if profile not in REVIEW_SKILLS or type(task) is not dict or FIELD not in task:
         return False
-    from agent_service.evaluation_skills import validate_binding
-    from agent_service.profiles import implementation
-    validate_binding(task[FIELD], expected_skill_id=REVIEW_SKILLS[profile])
-    implementation(profile).validate_task(task)
-    return True
+    # The scenario owns the input identity. Use the same role and task checks
+    # as admission, including each of the two frozen editorial skills.
+    return review_task_matches(profile, task, {key: value for key, value in task.items() if key != FIELD})
 
 
 def candidate_config(value):

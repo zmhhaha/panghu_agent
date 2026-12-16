@@ -132,14 +132,14 @@ def verify_model_budget(record,envelope,calls,observation,*,profile,profile_revi
         production_control_stop_verified=False)
 
 def verify_evaluation_review_budget(record, envelope, calls, observation):
-    """Require actual bounded spending only for the four frozen review tasks."""
-    from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
+    """Verify actual bounded spending for frozen review tasks."""
+    from agent_service.deploy.evaluation_review_task import review_task_matches
     from agent_service.profiles.evaluation_skill_task import FIELD
     if FIELD not in envelope.task:
         return None
-    require(envelope.profile in REVIEW_SKILLS, 'evaluation_review_admission_budget_role_invalid')
-    from agent_service.evaluation_skills import validate_binding
-    validate_binding(envelope.task[FIELD], expected_skill_id=REVIEW_SKILLS[envelope.profile])
+    original = {key: value for key, value in envelope.task.items() if key != FIELD}
+    require(review_task_matches(envelope.profile, envelope.task, original),
+            'evaluation_review_admission_budget_role_invalid')
     proof = verify_model_budget(record, envelope, calls, observation,
         profile=envelope.profile, profile_revision=envelope.profile_revision,
         error_prefix='evaluation_review_admission',
