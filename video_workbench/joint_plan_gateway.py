@@ -373,7 +373,7 @@ class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAge
     validate_input = staticmethod(validate_technical_input)
     profile_implementation = VideoJointPlanTechnicalProfile
     # One technical write covers all creative shots and their resource mappings.
-    model_limits = JobModelLimits(max_requests=8, max_output_tokens=12_288)
+    model_limits = JobModelLimits(max_requests=8, max_output_tokens=16_384)
     _task = staticmethod(technical_task)
 
     def __init__(self, client, skill_adapter):

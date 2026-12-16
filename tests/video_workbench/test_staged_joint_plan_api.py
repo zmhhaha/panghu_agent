@@ -525,5 +525,5 @@ def test_staged_admission_requires_job_model_limit_capability(tmp_path, stage, m
         assert peer.count('POST', '/v1/jobs') == 0
         peer.profile['model_request_limits'] = deepcopy(MODEL_LIMIT_CAPABILITY)
         gateway.submit('operation-1', document, deadline, uploaded)
-    tokens = 12_288 if stage == 'technical' else 8192
+    tokens = 16_384 if stage == 'technical' else 8192
     assert peer.request['model_limits'] == dict(max_requests=max_requests, max_output_tokens=tokens)
