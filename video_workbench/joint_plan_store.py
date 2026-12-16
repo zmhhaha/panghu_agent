@@ -16,8 +16,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from agent_service.evaluation_skills import receipt as evaluation_skill_receipt
-from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_PROFILE_REVISION,
-    JOINT_PLAN_TIMEOUT_SECONDS)
+from agent_service.profiles.video_joint_plan_mixed import JOINT_PLAN_TIMEOUT_PROFILE_REVISION
 from agent_service.profiles.video_joint_plan_mixed_contract import PLAN_CONTENT_FIELDS, validate_refinement_request
 from agent_service.profiles.video_explanation_contract import INPUT_MAX_BYTES
 from .mixed_rendering import (
@@ -44,6 +43,10 @@ from .staged_silent_candidate import (
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
 TERMINAL = frozenset({'completed', 'failed', 'needs_input', 'cancelled', 'timed_out'})
+# One workbench operation spans multiple independent Agent jobs and review
+# checkpoints. Individual job limits still come from their execution profiles.
+JOINT_PLAN_BUDGET_SECONDS = 60 * 60
+PREVIOUS_PLAN_BUDGETS = (600, 1800)
 MAX_PROJECT_CANDIDATES = 64
 MAX_PROJECT_OPERATIONS = 256
 MAX_PROJECT_JSON_BYTES = 32 * 1024 * 1024
@@ -426,7 +429,7 @@ class JointPlanStore:
                                 'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
             latest_op = json.loads(latest['document']) if latest else None
             adopted = next((v for v in versions if v['id'] == head['version_id']), None)
-            result = dict(project_revision=project['revision'],
+            result = dict(project_revision=project['revision'], planning_timeout_seconds=JOINT_PLAN_BUDGET_SECONDS,
                 operation=self._public(latest_op) if latest_op else None,
                 brief=latest_op['document']['brief'] if latest_op else None,
                 instruction=(latest_op.get('user_instruction', latest_op['document'].get('instruction', ''))
@@ -538,12 +541,15 @@ class JointPlanStore:
         _require(type(idem) is str and 1 <= len(idem) <= 128 and all(33 <= ord(c) <= 126 for c in idem))
         uses_default_timeout = timeout is None
         if uses_default_timeout:
-            timeout = JOINT_PLAN_TIMEOUT_SECONDS
-        _require(type(timeout) in (int, float) and 1 <= timeout <= JOINT_PLAN_TIMEOUT_SECONDS)
+            timeout = JOINT_PLAN_BUDGET_SECONDS
+        _require(type(timeout) in (int, float) and 1 <= timeout <= JOINT_PLAN_BUDGET_SECONDS)
         fingerprint = digest(dict(project_id=project_id, request=request, timeout=timeout))
         replay_fingerprints = {fingerprint}
         if uses_default_timeout:
-            replay_fingerprints.add(digest(dict(project_id=project_id, request=request, timeout=600)))
+            # Replays must return the original operation without resetting its
+            # deadline, including an in-flight GPU wait or a technical retry.
+            replay_fingerprints.update(digest(dict(project_id=project_id, request=request, timeout=old))
+                                       for old in PREVIOUS_PLAN_BUDGETS)
         with self.store.transaction() as db:
             replay = db.execute('SELECT request_hash,document FROM joint_plan_operations WHERE owner=? AND idem=?',
                                 (owner, idem)).fetchone()

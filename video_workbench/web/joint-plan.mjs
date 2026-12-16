@@ -836,9 +836,13 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const silent = project.workflow_brief_audio_mode === 'silent';
     $('joint-plan-summary').textContent = silent
       ? '按画面节拍策划，再审阅整份方案' : '先策划剧本、旁白与画面，再审阅整份方案';
-    $('joint-plan-brief-note').textContent = silent
+    const briefNote = silent
       ? '补充观众、理解目标和制作要求。Agent 根据主题和参考资料安排剧本、画面节拍和衔接。'
       : '补充观众、理解目标和必须遵守的要求。Agent 根据主题和参考资料原创剧本与旁白，并安排画面和衔接。';
+    const minutes = data?.planning_timeout_seconds / 60;
+    $('joint-plan-brief-note').textContent = briefNote + (minutes > 0
+      ? `新建策划的总时限为 ${minutes} 分钟。` + (!silent && recordingAvailable(context)
+        ? '等待文稿和时间轴确认会计时，等待 GPU 配音时暂停计时。' : '') : '');
     const fresh = Boolean(data && revisions.get(project.id) === project.revision);
     const operation = data?.operation, active = isActiveOperation(operation), unresolved = isUnresolvedProductionOperation(operation), submitting = busy.has(project.id);
     const blocked = Boolean(context.unsaved || context.projectBusy);

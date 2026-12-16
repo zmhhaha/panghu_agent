@@ -72,6 +72,13 @@ function harness() {
   });
   return { state, panel, $: id => nodes.get(id), load: () => panel.load(state.context.project.id, state.context.epoch) };
 }
+test('new formal plans display the server budget and distinguish GPU waits', async () => {
+  const h = recordingHarness();
+  h.state.data.planning_timeout_seconds = 3600;
+  await h.load();
+  assert.match(h.$('joint-plan-brief-note').textContent, /60 分钟.*等待 GPU 配音时暂停计时/);
+});
+
 async function fill(h) {
   for (const [field, value] of [['audience', '初学者'], ['goal', '理解任务的全过程'], ['instruction', '使用贯穿全片的例子']]) {
     h.$(`joint-plan-${field}`).value = value; await h.$(`joint-plan-${field}`).emit('input');

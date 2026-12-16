@@ -211,19 +211,21 @@ def test_queued_joint_plan_migrates_to_topic_input(env):
     assert gateway.submits == 1
 
 
-def test_new_joint_plan_has_thirty_minutes_and_replays_prior_deadline(env):
+@pytest.mark.parametrize('prior_budget', [600, 1800])
+def test_new_joint_plan_has_sixty_minutes_and_replays_prior_deadline(env, prior_budget):
     client, app, _, project = env
     operation = start(client, project)
     assert operation.status_code == 202
     operation_id = operation.json()['id']
     store = app.state.joint_plan_store
     saved = store.operation(operation_id)
-    assert saved['deadline_at'] - saved['created_at'] == 1800
+    assert saved['deadline_at'] - saved['created_at'] == 3600
+    assert client.get(f'/api/projects/{project["id"]}/joint-plan').json()['planning_timeout_seconds'] == 3600
 
     with app.state.store.transaction() as db:
-        saved['deadline_at'] = saved['created_at'] + 600
+        saved['deadline_at'] = saved['created_at'] + prior_budget
         store._write_op(db, saved)
-        old_hash = digest(dict(project_id=project['id'], timeout=600,
+        old_hash = digest(dict(project_id=project['id'], timeout=prior_budget,
             request=dict(expected_revision=project['revision'], brief=dict(audience='', goal='', tone='conversational'),
                          instruction='')))
         db.execute('UPDATE joint_plan_operations SET request_hash=? WHERE id=?', (old_hash, operation_id))
