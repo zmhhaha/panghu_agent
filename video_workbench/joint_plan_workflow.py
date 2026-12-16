@@ -7,7 +7,7 @@ import time
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_PARTIAL_REASONS
-from .joint_plan_store import ACTIVE
+from .joint_plan_store import ACTIVE, stage_dispatch_id
 from .joint_plan_editorial_review import JointPlanEditorialReview, EDITORIAL_TRANSPORT_ERRORS
 
 
@@ -79,9 +79,9 @@ class JointPlanWorkflow:
                 except ServiceError as exc:
                     current = self.store.operation(op['id'])
                     expected_stage = op.get('staged', {}).get('phase')
-                    expected_dispatch = op.get('staged', {}).get('independent', {}).get('dispatch_id')
+                    expected_dispatch = stage_dispatch_id(op)
                     if (expected_stage != current.get('staged', {}).get('phase')
-                            or expected_dispatch != current.get('staged', {}).get('independent', {}).get('dispatch_id')):
+                            or expected_dispatch != stage_dispatch_id(current)):
                         continue
                     resource = current.get('resource_planning')
                     editorial = current.get('editorial_review')
@@ -93,17 +93,20 @@ class JointPlanWorkflow:
                             review_operation_id=editorial['operation_id'],
                             terminal=None if editorial['submit_attempted'] or transient else 'failed')
                     elif resource and resource.get('submit_attempted') and not resource.get('stop_proven'):
-                        self.store.update_operation(op['id'], expected_stage=expected_stage, error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage,
+                                                    expected_dispatch_id=expected_dispatch, error=exc.code)
                     elif resource and self.resource_planner is not None:
                         self.resource_planner._update(op['id'], dict(stop_proven=True, error=exc.code), terminal='failed')
                     elif exc.status >= 500 and exc.code.startswith(('service_', 'http_')):
-                        self.store.update_operation(op['id'], expected_stage=expected_stage, error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage,
+                                                    expected_dispatch_id=expected_dispatch, error=exc.code)
                     else:
-                        self.store.update_operation(op['id'], expected_stage=expected_stage, status='failed', error=exc.code)
+                        self.store.update_operation(op['id'], expected_stage=expected_stage,
+                                                    expected_dispatch_id=expected_dispatch, status='failed', error=exc.code)
                 except Exception:
                     LOG.exception('JointPlan reconciliation failed: %s', op['id'])
                     self.store.update_operation(op['id'], expected_stage=op.get('staged', {}).get('phase'),
-                                                error='reconciliation_failed')
+                                                expected_dispatch_id=stage_dispatch_id(op), error='reconciliation_failed')
         finally:
             self.lock.release()
 
@@ -128,11 +131,12 @@ class JointPlanWorkflow:
         staged = op.get('staged', {})
         stage = staged.get('phase')
         independent = staged.get('independent') if stage == 'creative' else None
-        dispatch_id = independent['dispatch_id'] if independent else staged.get('technical_dispatch_id')
+        dispatch_id = stage_dispatch_id(op)
         gateway = (self.staged_independent_gateway if independent else
                    self.staged_gateways[stage] if stage else self.gateway)
         if gateway is None:
-            self.store.update_operation(op['id'], expected_stage=stage, error='joint_plan_agent_unavailable')
+            self.store.update_operation(op['id'], expected_stage=stage, expected_dispatch_id=dispatch_id,
+                                        error='joint_plan_agent_unavailable')
             return
 
         def update(**fields):
@@ -220,12 +224,12 @@ class JointPlanWorkflow:
                     raise
             op = update(job_id=job['job_id'], error=None)
         if (op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase')
-                or dispatch_id and dispatch_id != op['staged']['independent']['dispatch_id']):
+                or dispatch_id != stage_dispatch_id(op)):
             return
         job = gateway.poll(op['job_id'])
         op = self.store.operation(op['id'])
         if (op['status'] not in ACTIVE or stage != op.get('staged', {}).get('phase')
-                or dispatch_id and dispatch_id != op['staged']['independent']['dispatch_id']):
+                or dispatch_id != stage_dispatch_id(op)):
             return
         state = job['state']
         if state == 'completed':

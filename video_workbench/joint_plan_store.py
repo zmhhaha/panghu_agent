@@ -87,6 +87,15 @@ def _size(value):
     return len(_json(value).encode('utf-8'))
 
 
+def stage_dispatch_id(op):
+    staged = op.get('staged', {})
+    if staged.get('phase') == 'technical':
+        # The first technical submit used the candidate ID. Retries have their
+        # own dispatch ID, independent of the last creative step's receipt.
+        return staged.get('technical_dispatch_id', op['id'])
+    return staged.get('independent', {}).get('dispatch_id')
+
+
 def _read_package_sha256s(evidence):
     return {event['receipt']['package_sha256'] for event in evidence.get('events', ())
             if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
@@ -235,6 +244,8 @@ class JointPlanStore:
     @staticmethod
     def _public(op):
         value = {key: op.get(key) for key in ('id', 'kind', 'status', 'error', 'job_id', 'version_id', 'created_at', 'library_binding')}
+        if 'retry_started_at' in op:
+            value['retry_started_at'] = op['retry_started_at']
         if 'refinement' in op:
             value['refinement'] = op['refinement']
         if 'staged_revision' in op:
@@ -436,6 +447,10 @@ class JointPlanStore:
                              if latest_op else ''),
                 head_version_id=head['version_id'], head_stale=bool(head['version_id'] and
                     (adopted is None or adopted['stale'])), versions=versions)
+            if latest_op and latest_op.get('input_binding_sha256') == binding:
+                token = self._technical_retry_token(db, project, latest_op)
+                if token:
+                    result['operation']['technical_retry_token'] = token
             if capabilities is not None:
                 result['rendering_capabilities'] = capabilities
         library = self.store.narrative_library
@@ -872,13 +887,14 @@ class JointPlanStore:
             return self._public(op)
 
     @staticmethod
-    def _check_operation_capacity(db, owner, project_id):
+    def _check_operation_capacity(db, owner, project_id, *, new_operation=True):
         active = [op for row in db.execute('SELECT document FROM joint_plan_operations WHERE owner=?', (owner,))
                   if (op := json.loads(row['document']))['status'] in ACTIVE]
         _require(not any(op['project_id'] == project_id for op in active), 'joint_plan_operation_in_progress', 409)
         _require(len(active) < 12, 'joint_plan_queue_limit', 409)
-        _require(db.execute('SELECT COUNT(*) FROM joint_plan_operations WHERE project_id=?', (project_id,))
-                 .fetchone()[0] < MAX_PROJECT_OPERATIONS, 'joint_plan_operation_limit', 409)
+        if new_operation:
+            _require(db.execute('SELECT COUNT(*) FROM joint_plan_operations WHERE project_id=?', (project_id,))
+                     .fetchone()[0] < MAX_PROJECT_OPERATIONS, 'joint_plan_operation_limit', 409)
         _require(db.execute('SELECT COUNT(*) FROM joint_plan_versions WHERE project_id=?', (project_id,))
                  .fetchone()[0] < MAX_PROJECT_CANDIDATES, 'joint_plan_candidate_limit', 409)
 
@@ -1234,6 +1250,63 @@ class JointPlanStore:
     def _reset_staged_job(op):
         op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
                   cancel_attempts=0, next_cancel_at=0.0)
+
+    def _technical_retry_token(self, db, project, op):
+        """Offer a single retry for this dispatch of a confirmed, recorded storyboard."""
+        staged = op.get('staged', {})
+        independent = staged.get('independent', {})
+        recording = staged.get('recording_first', {})
+        if (op['status'] not in ('timed_out', 'failed') or op.get('cancel_requested') or op.get('version_id')
+                or op.get('editorial_review') or op.get('resource_planning')
+                or op.get('error') == 'submission_unconfirmed'
+                or not self.recording_first_enabled or not self.staged_independent_enabled
+                or project.get('workflow_mode') != 'manual' or not project.get('workflow_brief_confirmed')
+                or staged.get('phase') != 'technical' or not staged.get('technical_input_sha256')
+                or independent.get('awaiting_step') or recording.get('status') != 'confirmed'
+                or not recording.get('timeline_sha256') or not recording.get('units')
+                or any(independent.get('steps', {}).get(step, {}).get('status') != 'confirmed'
+                       for step in ('script', 'narration', 'storyboard'))):
+            return None
+        try:
+            reviews.require_writing(op)
+            proof = candidate_recording.require_active_timeline(
+                db, op['owner'], op['project_id'], recording['timeline_sha256'])
+        except ServiceError:
+            return None
+        if (proof['operation_id'] != op['id'] or proof['units'] != recording['units']
+                or proof['timeline'] != staged.get('recording_timeline')):
+            return None
+        return digest(dict(operation_id=op['id'], dispatch_id=stage_dispatch_id(op),
+                           technical_input_sha256=staged['technical_input_sha256'],
+                           timeline_sha256=recording['timeline_sha256']))
+
+    def retry_technical(self, owner, operation_id, token):
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            project_id = op['project_id']
+            project = self.store._project(db, owner, project_id)
+            _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+            latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
+                                'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
+            _require(latest[0] == operation_id and token and token == self._technical_retry_token(db, project, op),
+                     'joint_plan_technical_retry_unavailable', 409)
+            self._check_operation_capacity(db, owner, project_id, new_operation=False)
+            # Verify the actual audio, alignment, and exact frozen inputs before
+            # allowing another paid submit. GET only checks the stored proof.
+            candidate_recording.for_adoption(db, op, owner, project_id)
+            self.staged_input(op)
+            old_size = _size(op)
+            attempt = {key: op.get(key) for key in ('job_id', 'status', 'deadline_at', 'error', 'input_sha256')}
+            attempt.update(dispatch_id=stage_dispatch_id(op), technical_input_sha256=op['staged']['technical_input_sha256'])
+            op.setdefault('technical_retry_history', []).append(attempt)
+            op['staged']['technical_dispatch_id'] = str(uuid4())
+            self._reset_staged_job(op)
+            op['retry_started_at'] = time.time()
+            op['deadline_at'] = op['retry_started_at'] + JOINT_PLAN_BUDGET_SECONDS
+            self._capacity(db, project_id, extra_bytes=_size(op) - old_size, active_delta=1,
+                           reserve_bytes=op['output_reserve_bytes'])
+            self._write_op(db, op)
+            return self._public(op)
 
     @staticmethod
     def _finish_staged_creation(op, creative_input, result):
@@ -1628,7 +1701,7 @@ class JointPlanStore:
             op = self._op(db, operation_id)
             if (op['status'] in TERMINAL or expected_stage is not None and op['staged']['phase'] != expected_stage
                     or expected_dispatch_id is not None
-                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
+                    and stage_dispatch_id(op) != expected_dispatch_id):
                 return op
             op.update(fields)
             self._write_op(db, op)
@@ -1640,7 +1713,7 @@ class JointPlanStore:
             if (op['status'] not in ACTIVE or op['submit_attempted']
                     or expected_stage is not None and op['staged']['phase'] != expected_stage
                     or expected_dispatch_id is not None
-                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
+                    and stage_dispatch_id(op) != expected_dispatch_id):
                 return None
             if op['cancel_requested'] or time.time() >= op['deadline_at']:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
@@ -1663,7 +1736,7 @@ class JointPlanStore:
             if (op['status'] not in ACTIVE or not (op['cancel_requested'] or now >= op['deadline_at'])
                     or expected_stage is not None and op['staged']['phase'] != expected_stage
                     or expected_dispatch_id is not None
-                    and op['staged']['independent']['dispatch_id'] != expected_dispatch_id):
+                    and stage_dispatch_id(op) != expected_dispatch_id):
                 return None
             attempts = op['cancel_attempts']
             if attempts >= len(retry_delays):

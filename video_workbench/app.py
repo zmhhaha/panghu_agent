@@ -129,6 +129,7 @@ MESSAGES = {
     'joint_plan_creative_reuse_dependencies_changed': '简报、知识或作业依赖已变化，请重新生成方案。',
     'joint_plan_preflight_unavailable': '未能确认整片规划能力，尚未提交任务，请稍后再试。',
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
+    'joint_plan_technical_retry_unavailable': '本次技术策划已更新或无法重试，请刷新查看当前进度。',
     'joint_plan_stale': '文稿、镜头或配音设置已变化，请基于当前项目重新生成方案。',
     'joint_plan_head_conflict': '已采用方案发生变化，请重新读取后核对。',
     'joint_plan_shot_objective_invalid': '请检查逐镜表达目标，旁白摘录须逐字来自本镜旁白。',
@@ -449,6 +450,10 @@ class JointPlanRequest(ExplanationRequest):
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
     refinement: JointPlanRefinement | None = None
     staged_revision: JointPlanStagedRevision | None = None
+
+
+class JointPlanTechnicalRetry(Fields):
+    technical_retry_token: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
 class JointPlanStepReview(Fields):
@@ -2007,6 +2012,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def review_joint_plan_step(operation_id: str, step: Literal['script', 'narration', 'storyboard'],
                                body: JointPlanStepReview, owner=Depends(human_mutation)):
         return joint_plan_store.review_creative_step(owner, operation_id, step, body.model_dump(exclude_none=True))
+
+    @app.post('/api/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
+    def retry_technical_plan(operation_id: str, body: JointPlanTechnicalRetry, owner=Depends(human_mutation)):
+        joint_plan_workflow.require_gateway()
+        return joint_plan_store.retry_technical(owner, operation_id, body.technical_retry_token)
 
     @app.post('/api/joint-plan-operations/{operation_id}/recording-first')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')

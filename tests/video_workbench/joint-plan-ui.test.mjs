@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { getProductionWorkflow } from '../../video_workbench/web/production-workflow.mjs';
 import { createJointPlanAdoption, createJointPlanPanel, createJointPlanRequest, jointPlanDraft,
   jointPlanErrorLabel, jointPlanEstimate, jointPlanSelection } from '../../video_workbench/web/joint-plan.mjs';
 
@@ -101,6 +102,95 @@ function recordingHarness(status = 'ready') {
   const action = name => controls().find(e => e.dataset.recordingAction === name);
   return { ...h, recording, op, controls, action };
 }
+
+function technicalHarness(status = 'timed_out') {
+  const h = recordingHarness('confirmed');
+  const { project } = h.state.context;
+  Object.assign(project, { workflow_brief_confirmed: true, workflow_needs_plan: true });
+  h.state.context.planningStep = 'visuals';
+  Object.assign(h.op, { status, error: 'agent_failed', technical_retry_token: 'c'.repeat(64),
+    created_at: Date.now() / 1000 - 7200 });
+  Object.assign(h.op.staged, { phase: 'technical', creative_steps: [
+    { step: 'storyboard', status: 'confirmed', output_sha256: 'f'.repeat(64) },
+  ] });
+  h.recording.units[0].status = 'confirmed';
+  const stage = () => getProductionWorkflow(project, null, null, false, false, h.panel.recordingFirst(project), true).current;
+  return { ...h, stage, retry: h.$('retry-technical-plan') };
+}
+
+for (const [status, title] of [['timed_out', '技术策划超时'], ['failed', '技术策划失败']]) {
+  test(status + ' technical job retains the approved timeline and retries only this step', async () => {
+    const h = technicalHarness(status);
+    await h.load();
+    assert.equal(h.stage(), 'visuals');
+    assert.ok(h.$('joint-plan-status-text').textContent.includes(title));
+    assert.doesNotMatch(h.$('joint-plan-status-text').textContent, /重新提交|重新生成/);
+    assert.equal(h.$('joint-plan-form').hidden, true);
+    assert.equal(h.$('generate-joint-plan').disabled, true);
+    await h.panel.generate();
+    assert.equal(posts(h).length, 0);
+    assert.equal(h.retry.hidden, false);
+    assert.equal(h.retry.disabled, false);
+    h.state.transport = () => ({ ...h.op, status: 'queued', error: null, technical_retry_token: undefined,
+      retry_started_at: Date.now() / 1000 });
+    await Promise.all([h.retry.emit('click'), h.retry.emit('click')]);
+    assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/retry-technical',
+      options: { method: 'POST', body: { technical_retry_token: h.op.technical_retry_token } } }]);
+    assert.equal(h.state.refreshes, 1);
+    assert.equal(h.stage(), 'visuals');
+    assert.ok(h.retry.hidden);
+    assert.match(h.$('joint-plan-status-text').textContent, /技术策划进行中.*已等待 0分/);
+    await h.retry.emit('click');
+    assert.equal(posts(h).length, 1);
+  });
+}
+
+test('only the bound technical failure with confirmed recording and storyboard can resume', async () => {
+  const h = technicalHarness();
+  for (const [target, key, value] of [[h.op, 'technical_retry_token', null], [h.op, 'version_id', 'v1'],
+    [h.op, 'status', 'cancelled'], [h.op.staged, 'phase', 'creative'],
+    [h.op.staged.creative_steps[0], 'status', 'validated'], [h.recording, 'status', 'awaiting_confirmation'],
+    [h.state.data, 'project_revision', 0]]) {
+    const old = target[key];
+    target[key] = value;
+    await h.load();
+    assert.equal(h.stage(), 'writing', key);
+    assert.ok(h.retry.hidden);
+    await h.retry.emit('click');
+    target[key] = old;
+  }
+  await h.load();
+  for (const [key, value] of [['projectBusy', true], ['unsaved', true], ['readOnly', true],
+    ['planningHistory', true], ['planningStep', 'recording']]) {
+    const old = h.state.context[key];
+    h.state.context[key] = value;
+    h.panel.render();
+    assert.ok(h.retry.disabled);
+    await h.retry.emit('click');
+    h.state.context[key] = old;
+  }
+  assert.deepEqual(posts(h), []);
+});
+
+test('technical retry conflict refreshes the current operation without resubmitting', async () => {
+  const h = technicalHarness();
+  await h.load();
+  h.state.transport = (_, options) => {
+    if (options.method === 'POST') {
+      h.op.status = 'running';
+      delete h.op.technical_retry_token;
+      throw Object.assign(new Error('conflict'), { status: 409, code: 'joint_plan_stale' });
+    }
+    return structuredClone(h.state.data);
+  };
+  h.state.refreshAction = h.load;
+  await h.retry.emit('click');
+  assert.equal(h.state.refreshes, 1);
+  assert.match(h.$('joint-plan-read-error').textContent, /刷新/);
+  assert.equal(h.stage(), 'visuals');
+  assert.equal(h.retry.hidden, true);
+  assert.equal(posts(h).length, 1);
+});
 
 const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
 function gpuHarness(status) {
