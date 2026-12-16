@@ -95,6 +95,110 @@ function recordingHarness(status = 'ready') {
   return { ...h, recording, op, controls, action };
 }
 
+const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
+function gpuHarness(status) {
+  const h = recordingHarness(status);
+  Object.assign(h.recording, { model: 'kokoro-rk3588', providers: [
+    { model: 'kokoro-rk3588', voices: h.recording.voices, voice: 'one' },
+    { model: qwen, voices: ['Serena', 'Dylan', 'Vivian'], voice: 'Serena' },
+  ] });
+  h.recording.units.push({ ...h.recording.units[0], segment_id: 'rain', recording_unit_id: 'unit-2',
+    narration: '等一下！我写的是下大雨，怎么只有一滴？' });
+  const input = label => h.controls().find(e => e.tagName === 'label' && e.content.startsWith(label))?.children[0];
+  async function change(label, value) {
+    const control = input(label);
+    assert.ok(control && !control.disabled, label);
+    control.value = value;
+    await control.emit(control.tagName === 'select' ? 'change' : 'input');
+  }
+  return { ...h, input, change };
+}
+
+test('GPU samples retain per-segment voice and acting choices and never replace the default engine implicitly', async () => {
+  const h = gpuHarness();
+  await h.load();
+  assert.equal(h.input('配音引擎').value, 'kokoro-rk3588');
+  assert.equal(h.input('第 1 段音色'), undefined);
+  await h.change('配音引擎', qwen);
+  assert.equal(h.input('语速').disabled, true);
+  assert.equal(h.input('默认音色').value, 'Serena');
+  await h.change('第 2 段音色', 'Dylan');
+  await h.change('第 2 段语气', ' 先惊讶再疑惑。 ');
+  for (const box of h.controls().filter(e => e.type === 'checkbox').slice(0, 2)) {
+    box.checked = true;
+    await box.emit('change');
+  }
+  await h.action('sample').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'sample', model: qwen, voices: ['Serena', 'Dylan'],
+    expected_sha256: h.recording.sha256 });
+  Object.assign(h.recording, { status: 'recording', sha256: 'e'.repeat(64), samples: [
+    { model: qwen, voice: 'Serena', status: 'waiting_gpu', gpu_state: 'running' }] });
+  await h.load();
+  assert.match(h.$('joint-plan-recording').textContent, /小样 · Qwen3-TTS · 本地 GPU · Serena · GPU 正在合成/);
+  assert.equal(h.action('start'), undefined);
+  Object.assign(h.recording, { status: 'ready', sha256: 'a'.repeat(64) });
+  Object.assign(h.recording.samples[0], { status: 'recorded', audio_url: '/api/v1/recordings/try' });
+  await h.load();
+  assert.equal(h.input('配音引擎').value, qwen);
+  assert.equal(h.input('第 2 段音色').value, 'Dylan');
+  assert.equal(h.input('第 2 段语气').value, '先惊讶再疑惑。');
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[1].options.body, { action: 'start', model: qwen, voice: 'Serena', speed: 1,
+    segment_voices: { rain: 'Dylan' }, segment_instructions: { rain: '先惊讶再疑惑。' }, expected_sha256: h.recording.sha256 });
+});
+
+test('Qwen blocks overlong spoken text only on this engine, and falls back only on explicit selection', async () => {
+  const h = gpuHarness();
+  h.recording.units[1].spoken_length = 161;
+  await h.load();
+  await h.change('配音引擎', qwen);
+  assert.match(h.$('joint-plan-recording').textContent, /第 2 段播读文本超过 160/);
+  assert.ok(h.action('start').disabled);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h), []);
+  await h.change('配音引擎', 'kokoro-rk3588');
+  assert.equal(h.input('语速').disabled, false);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', voice: 'one', speed: 1, expected_sha256: h.recording.sha256 });
+});
+
+test('GPU progress refresh reads the existing recording and cannot enqueue another take', async () => {
+  const h = gpuHarness('recording');
+  h.recording.model = qwen;
+  for (const [index, [state, message]] of [['queued', '等待 GPU 接单'], ['running', 'GPU 正在合成'],
+    ['offline', '等待 GPU 队列恢复']].entries()) {
+    h.recording.sha256 = String(index).repeat(64);
+    Object.assign(h.recording.units[0], { status: 'waiting_gpu', voice: 'Serena', gpu_state: state });
+    await h.load();
+    assert.ok(h.$('joint-plan-status-text').textContent.includes(message));
+    assert.ok(h.$('joint-plan-recording').textContent.includes('第 1 段 · ' + message + ' · Serena'));
+    assert.equal(h.action('rerecord'), undefined);
+    assert.equal(h.action('confirm_timeline'), undefined);
+    await h.controls().find(e => e.textContent === '刷新配音进度').emit('click');
+  }
+  assert.equal(h.state.refreshes, 3);
+  assert.deepEqual(posts(h), []);
+});
+
+test('changing just one role spends one call and switching away explicitly restores Kokoro', async () => {
+  const h = gpuHarness('awaiting_confirmation');
+  Object.assign(h.recording, h.recording.providers[1], { calls: 53 });
+  for (const unit of h.recording.units) Object.assign(unit, { voice: 'Serena', status: 'aligned' });
+  await h.load();
+  assert.ok(h.action('start').disabled);
+  await h.change('第 1 段语气', '紧张');
+  assert.match(h.$('joint-plan-recording').textContent, /预计录制 1 段 · 剩余语音额度 1 次/);
+  assert.equal(h.action('start').disabled, false);
+  await h.change('配音引擎', 'kokoro-rk3588');
+  assert.ok(h.action('start').disabled);
+  h.recording.calls = 52;
+  h.recording.sha256 = 'f'.repeat(64);
+  await h.load();
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', model: 'kokoro-rk3588', voice: 'one', speed: 1,
+    expected_sha256: h.recording.sha256 });
+});
+
 test('objective narration screening shows limited evidence and seeks the current take only', async () => {
   const h = recordingHarness('awaiting_confirmation');
   const [unit] = h.recording.units;

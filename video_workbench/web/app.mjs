@@ -11,6 +11,7 @@ import {
 } from './model.mjs';
 import { createExplanationPanel, explanationErrorLabel } from './explanation.mjs';
 import { createJointPlanPanel, jointPlanErrorLabel } from './joint-plan.mjs';
+import { recordingErrorLabel } from './recording-first.mjs';
 import { createProductionRunsPanel, productionRunErrorLabel, productionRunDraftReady, productionRunActualSeconds } from './production-runs.mjs';
 import { createProductionWorkflow } from './production-workflow.mjs';
 import { createRefinementsPanel, refinementErrorLabel } from './refinements.mjs';
@@ -402,7 +403,7 @@ class ApiError extends Error {
     const code = typeof detail === 'object' && !Array.isArray(detail) ? detail?.code : null;
     const message = typeof detail?.message === 'string' ? detail.message : null;
     super(ERROR_LABELS[code] ?? operationServiceErrorLabel(code) ?? (code?.startsWith('explanation_') ? explanationErrorLabel(code) : null)
-      ?? (code?.startsWith('joint_plan_') ? jointPlanErrorLabel(code) : null)
+      ?? recordingErrorLabel(code) ?? (code?.startsWith('joint_plan_') ? jointPlanErrorLabel(code) : null)
       ?? (code?.startsWith('production_run') ? productionRunErrorLabel(code) : null)
       ?? refinementErrorLabel(code)
       ?? (code?.startsWith('batch_') ? batchErrorLabel(code) : null)

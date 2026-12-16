@@ -8,6 +8,7 @@ from uuid import uuid4
 from agent_service.contracts import ServiceError, digest
 from .audio_store import _wav, narration_binding, narration_document, speech_options
 from .recording_evidence import verify_recording_evidence
+from . import gpu_speech
 
 
 def _require(ok):
@@ -54,12 +55,17 @@ def adopt_recordings(store, db, owner, project, version, timeline_sha256, record
     for scene, recording, shots in _mapping(project, recordings):
         audio_input = recording['audio_input']
         settings = audio_input['settings']
-        if not bound:
+        gpu = settings['model'] == gpu_speech.MODEL
+        if not gpu and not bound:
             _require(settings['voice'] in store.speech_voices)
             project['speech_settings'] = dict(voice=settings['voice'])
         _require(scene.get('head_audio_version_id') is None
                  and scene['speech_settings']['pronunciation'] == settings['pronunciation'])
         scene['speech_settings'] = speech_options(settings['speed'], settings['pronunciation'])
+        if gpu:
+            _require(settings['voice'] in gpu_speech.VOICES and settings['speed'] == 1.0)
+            scene['speech_settings'].update(model=gpu_speech.MODEL, voice=settings['voice'],
+                                            instruction=settings.get('instruction', ''))
         _require(narration_document(scene, store._project_speech_provider(project)) == audio_input)
         data, alignment = recording['wav'], recording['alignment']
         info = _wav(data)

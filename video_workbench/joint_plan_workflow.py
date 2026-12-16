@@ -142,7 +142,7 @@ class JointPlanWorkflow:
         if independent and independent.get('awaiting_step'):
             if op['cancel_requested'] or not self.enabled:
                 update(status='cancelled', error=None)
-            elif time.time() >= op['deadline_at']:
+            elif time.time() >= op['deadline_at'] and 'gpu_wait_seconds' not in op:
                 update(status='timed_out', error='joint_plan_creative_review_expired')
             elif independent['awaiting_step'] == 'recording_first' and staged['recording_first']['status'] == 'recording':
                 from .candidate_recording import advance

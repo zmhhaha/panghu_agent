@@ -2,7 +2,7 @@
 import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefresh,
   operationElapsedLabel, mutationErrorLabel, operationServiceErrorLabel, statusLabel } from './model.mjs';
 import { createWikiSkillUsage } from './wikiskill-usage.mjs';
-import { createRecordingReview, invalidRecordingGrant, recordingAvailable, recordingOptions, recordingStatus } from './recording-first.mjs';
+import { createRecordingReview, invalidRecordingGrant, recordingAvailable, recordingOptions, recordingLabel } from './recording-first.mjs';
 
 const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const MAX_REFINEMENT_NOTES = 12;
@@ -169,7 +169,7 @@ export function jointPlanEstimate(version) {
 export function createJointPlanPanel({ document, getContext, request, refresh, onError, onSuccess }) {
   const $ = id => document.getElementById(id);
   const wikiskillUsage = createWikiSkillUsage({ document, request });
-  const recordingReview = createRecordingReview({ document, submit: updateRecording, onError });
+  const recordingReview = createRecordingReview({ document, submit: updateRecording, refresh, onError });
   const cache = new Map(), drafts = new Map(), selections = new Map(), archiveSelections = new Map(), busy = new Set();
   const revisions = new Map(), readErrors = new Map(), writeErrors = new Map(), readSequences = new Map();
   const restored = new Set(), objectiveDrafts = new Map(), savedSelections = new Map();
@@ -927,7 +927,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : operation?.editorial_review?.review_kind === 'script' ? '文稿编审进行中'
       : operation?.script_review?.status === 'revision_required' ? '文稿待修改'
       : awaitingStep ? awaitingStep + '待确认'
-      : recording && recording.status !== 'confirmed' ? recordingStatus[recording.status] ?? '配音与对齐'
+      : recording && recording.status !== 'confirmed' ? recordingLabel(recording)
       : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
         ? (operation?.script_review ? '画面策划合稿编审中' : '正在评审剧本与分镜') : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';

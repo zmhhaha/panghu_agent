@@ -16,6 +16,7 @@ from uuid import uuid4
 from agent_service.contracts import ServiceError, digest
 from .audio_store import MAX_PROJECT_AUDIO_BYTES, narration_document, _wav
 from . import candidate_recording_review as narration_review
+from . import gpu_speech
 from .hyperframes_film_limits import FPS, MAX_SECONDS
 from .staged_narration_cues import (build_narration_text_map, compare_recording_duration,
                                     staged_recording_alignment_beats)
@@ -88,22 +89,46 @@ def initial(speech, policy):
 def public(state):
     result = dict(deepcopy(state), sha256=digest(state))
     result.pop('narration_skill_binding', None)
+    result.pop('base_provider', None)
+    result['providers'] = _providers(state)
     for unit in result['units']:
         unit.pop('prior_measurement', None)
+        unit['spoken_length'] = len(_input(state, unit)['spoken_text'])
         for option in unit.get('reuse_options', []):
             option.pop('prior_measurement', None)
     return result
 
 
+def _providers(state):
+    base = state.get('base_provider') or {key:state[key] for key in ('model','voices','voice')}
+    options = [deepcopy(base)]
+    if gpu_speech.configured():
+        options.append(dict(model=gpu_speech.MODEL, voices=list(gpu_speech.VOICES), voice='Serena'))
+    return options
+
+
 def _input(state, unit):
+    model = unit.get('model', state['model'])
+    provider = dict(model=model, voice=unit.get('voice', state['voice']))
+    if model == gpu_speech.MODEL:
+        provider['instruction'] = unit.get('instruction', '')
     return narration_document(dict(narration=unit['narration'], speech_settings=dict(
-        speed=state['speed'], pronunciation=unit.get('pronunciation', {}))),
-        dict(model=state['model'], voice=unit.get('voice', state['voice'])))
+        speed=unit.get('speed',state['speed']), pronunciation=unit.get('pronunciation', {}))), provider)
+
+
+def _check_gpu_input(document):
+    if document['settings']['model'] != gpu_speech.MODEL:
+        return
+    text, instruction = document['spoken_text'], document['settings']['instruction']
+    require(len(text) <= 160, 'candidate_gpu_text_too_long', 422)
+    require(text.strip() and text.isprintable() and '<|' not in text, 'candidate_gpu_text_invalid', 422)
+    require(not instruction or (instruction.strip() and len(instruction) <= 300
+            and instruction.isprintable() and '<|' not in instruction), 'candidate_gpu_instruction_invalid', 422)
 
 
 def _fresh(unit):
     result = dict({key:unit[key] for key in ('segment_id','narration','pronunciation','estimated_seconds',
-                                           'recording_hint') if key in unit},
+                                           'recording_hint','voice','instruction') if key in unit},
                 recording_unit_id=str(uuid4()), status='pending', attempts=0)
     prior = narration_review.previous_take(unit)
     if prior:
@@ -202,6 +227,8 @@ def prepare(op):
             pronunciation=row['pronunciation'], estimated_seconds=row['duration_seconds'],
             recording_hint=row['recording_hint']))
         old = previous.get(entry['segment_id'])
+        if old:
+            entry.update({key:old[key] for key in ('voice','instruction') if key in old})
         if old and old['status'] == 'aligned' and _input(state,old) == _input(state,entry):
             entry.update(old, estimated_seconds=row['duration_seconds'], recording_hint=row['recording_hint'])
             entry['warning'] = _warning(entry)
@@ -221,7 +248,7 @@ def _warning(unit):
 def _settle(staged):
     state = staged['recording_first']
     units = state['units']
-    if any(u['status'] in ('pending', 'recording', 'aligning', 'waiting_alignment') for u in units):
+    if any(u['status'] in ('pending', 'recording', 'waiting_gpu', 'aligning', 'waiting_alignment') for u in units):
         return
     if any(u['status']=='failed' for u in units):
         state['status']='failed'
@@ -334,11 +361,53 @@ def for_adoption(db,op,owner,project_id):
     return key,records
 
 
+def _configure_batch(state, request, provider):
+    # Validate every effective line before the first queue write. A change to one
+    # role must not invalidate other takes, their alignment, or their grants.
+    model = provider['model']
+    same = model == state['model']
+    voice = request.get('voice', state['voice'] if same else provider['voice'])
+    speed = request.get('speed', state['speed'] if same else 1.0)
+    overrides = request.get('segment_voices', {})
+    instructions = request.get('segment_instructions', {})
+    ids = {u['segment_id'] for u in state['units']}
+    gpu = model == gpu_speech.MODEL
+    require(voice in provider['voices'], 'candidate_voice_unavailable', 422)
+    require((not gpu or speed == 1.0) and (gpu or not (overrides or instructions))
+            and set(overrides) | set(instructions) <= ids, 'candidate_gpu_settings_invalid', 422)
+    target = dict(provider, voice=voice, speed=speed)
+    revised = []
+    changed = False
+    for unit in state['units']:
+        draft = _fresh(unit)
+        draft.pop('voice', None)
+        draft.pop('instruction', None)
+        if gpu:
+            key = unit['segment_id']
+            prior = unit.get('voice', voice) if same and 'segment_voices' not in request and 'voice' not in request else voice
+            note = unit.get('instruction', '') if same and 'segment_instructions' not in request else ''
+            draft.update(voice=overrides.get(key, prior), instruction=instructions.get(key, note))
+            require(draft['voice'] in provider['voices'], 'candidate_voice_unavailable', 422)
+        document = _input(target, draft)
+        _check_gpu_input(document)
+        if document != _input(state, unit):
+            revised.append(draft)
+            changed = True
+        else:
+            revised.append(unit)
+    require(changed or state['status']=='ready', 'candidate_recording_unchanged')
+    if not same and 'base_provider' not in state:
+        state['base_provider'] = {key:state[key] for key in ('model','voices','voice')}
+    state.update(target, units=revised)
+
+
 def request_action(db, op, request):
     staged = op['staged']
     state = staged['recording_first']
     action = request['action']
-    fields = {'reuse': {'recording_unit_id','source_unit_id'}, 'sample': {'voices'}, 'start': {'voice', 'speed'}, 'retry_alignment': {'recording_unit_id'},
+    fields = {'reuse': {'recording_unit_id','source_unit_id'}, 'sample': {'model', 'voices'},
+              'start': {'model','voice','speed','segment_voices','segment_instructions'},
+              'retry_alignment': {'recording_unit_id'},
               'import_alignment': {'recording_unit_id', 'alignment'}, 'rerecord': {'recording_unit_id'},
               'confirm_timeline': set()}
     require(action in fields and set(request) - {'action','expected_sha256'} <= fields[action],
@@ -355,28 +424,28 @@ def request_action(db, op, request):
     if action == 'confirm_timeline':
         confirm(db,op)
         return
+    if action in ('start', 'sample'):
+        model = request.get('model',state['model'])
+        provider = next((p for p in _providers(state) if p['model'] == model), None)
+        require(provider, 'candidate_speech_unavailable', 503)
     if action == 'sample':
         voices = request.get('voices', [])
         require(2 <= len(voices) <= 3 and len(set(voices))==len(voices)
-                and all(v in state['voices'] for v in voices), 'candidate_sample_voices_invalid',422)
+                and all(v in provider['voices'] for v in voices), 'candidate_sample_voices_invalid',422)
         require(state['sample_calls'] + len(voices) <= 6 and state['calls'] + len(voices) <= 54,
                 'candidate_speech_budget_exhausted')
         text = re.split(r'(?<=[。！？!?])', units[0]['narration'])[0][:80]
+        speed = state['speed'] if state['model']==model else 1.0
+        samples = [dict(model=model, voice=v, speed=speed, narration=text, status='pending',
+                        recording_unit_id=str(uuid4())) for v in voices]
+        _check_gpu_input(_input(state, samples[0]))
         db.execute("DELETE FROM candidate_recordings WHERE operation_id=? AND kind='sample'",(op['id'],))
-        state['samples'] = [dict(voice=v,narration=text,status='pending',recording_unit_id=str(uuid4()))
-                            for v in voices]
+        state['samples'] = samples
         state['after_sample'] = state['status']
     elif action == 'start':
         require(state['status'] in ('ready','duration_exceeded','awaiting_confirmation','failed','alignment_required'))
         require(all(u['recording_hint']['unit_plan']=='single' for u in units), 'candidate_needs_segmentation')
-        voice, speed = request.get('voice',state['voice']),request.get('speed',state['speed'])
-        require(voice in state['voices'], 'candidate_voice_unavailable')
-        if (voice,speed)!=(state['voice'],state['speed']):
-            state.update(voice=voice,speed=speed,units=[_fresh(u) for u in units])
-        elif state['status']!='ready':
-            raise ServiceError('candidate_recording_unchanged',409)
-        for u in state['units']:
-            _input(state,u)
+        _configure_batch(state, request, provider)
     elif action == 'rerecord':
         require(selected is not None and selected['status']!='pending')
         units[units.index(selected)] = _fresh(selected)
@@ -422,7 +491,8 @@ def advance(plans, operation_id):
             return
         sample='after_sample' in state
         batch=state['samples'] if sample else state['units']
-        unit=next((u for u in batch if u['status'] in ('recording','aligning','pending','waiting_alignment')),None)
+        active=('recording','aligning','pending','waiting_alignment','waiting_gpu')
+        unit=next((u for u in batch if u['status'] in active),None)
         if unit is None:
             if sample:
                 state['status']=state.pop('after_sample')
@@ -438,6 +508,8 @@ def advance(plans, operation_id):
             return
         align=unit['status']=='waiting_alignment'
         inp=_input(state,unit)
+        gpu = not align and inp['settings']['model'] == gpu_speech.MODEL
+        polling = unit['status'] == 'waiting_gpu'
         if align:
             wav=_row(db,op,unit)['wav']
             unit['attempts']+=1
@@ -446,32 +518,48 @@ def advance(plans, operation_id):
         else:
             usage=db.execute('SELECT coalesce(sum(length(wav)),0) FROM candidate_recordings WHERE project_id=?',
                              (op['project_id'],)).fetchone()[0]
-            if usage>=MAX_PROJECT_AUDIO_BYTES:
+            if not polling and usage>=MAX_PROJECT_AUDIO_BYTES:
                 unit.update(status='failed',error='candidate_storage_budget_exhausted')
                 plans._write_op(db,op)
                 return
-            state['calls']+=1
-            state['sample_calls']+=int(sample)
-        claim=str(uuid4())
-        unit.update(status='aligning' if align else 'recording', claim=claim,started_at=time.time())
-        plans._write_op(db,op)
+            if not polling:
+                state['calls']+=1
+                state['sample_calls']+=int(sample)
+        if not polling:
+            unit.update(status='aligning' if align else 'recording', claim=str(uuid4()),started_at=time.time())
+            if gpu:
+                # Persist identity and pause only the GPU wait. Queue restarts
+                # or a lost POST response must not spend a second speech call.
+                op['gpu_wait_seconds'] = max(0, op['deadline_at'] - unit['started_at'])
+                unit.update(status='waiting_gpu', gpu_request_id='video:' + unit['recording_unit_id'])
+            plans._write_op(db,op)
+        claim=unit['claim']
     error=None
+    reply=None
     try:
         if align:
             require(plans.recording_aligner is not None,'candidate_aligner_unavailable',503)
             document=_evidence(wav,inp,plans.recording_aligner(wav,deepcopy(inp)))
         else:
-            speech=plans.recording_speech
-            require(speech and speech.settings.model==inp['settings']['model'],'candidate_speech_unavailable',503)
-            result=speech.synthesize(inp['spoken_text'],voice=inp['settings']['voice'],speed=inp['settings']['speed'])
-            wav=result.data
-            info=_wav(wav)
-            require(sample or 1 <= info.duration_seconds <= 60,'candidate_duration_unsupported')
-            version = str(uuid4())
-            review = None
-            if not sample and 'narration_skill' in state:
-                review = narration_review.screen(state, dict(unit, recording_version=version),
-                    inp, wav, info, timeout=op['deadline_at'] - time.time() - 1)
+            if gpu:
+                reply = gpu_speech.exchange(request_id=unit['gpu_request_id'], job_id=unit.get('gpu_job_id'),
+                    text=inp['spoken_text'], speaker=inp['settings']['voice'], instruction=inp['settings']['instruction'])
+                require(reply['state'] != 'failed', 'candidate_gpu_failed')
+                wav = reply['data'] if reply['state'] == 'completed' else None
+            else:
+                speech=plans.recording_speech
+                require(speech and speech.settings.model==inp['settings']['model'],'candidate_speech_unavailable',503)
+                result=speech.synthesize(inp['spoken_text'],voice=inp['settings']['voice'],speed=inp['settings']['speed'])
+                wav=result.data
+            if wav is not None:
+                info=_wav(wav)
+                require(sample or 1 <= info.duration_seconds <= 60,'candidate_duration_unsupported')
+                version = str(uuid4())
+                review = None
+                if not sample and 'narration_skill' in state:
+                    seconds = op['gpu_wait_seconds'] if gpu else op['deadline_at'] - time.time()
+                    review = narration_review.screen(state, dict(unit, recording_version=version),
+                        inp, wav, info, timeout=seconds - 1)
     except ServiceError as exc:
         error=exc.code
     except Exception:
@@ -483,13 +571,28 @@ def advance(plans, operation_id):
         batch=state['samples'] if sample else state['units']
         unit=next((u for u in batch if u.get('claim')==claim),None)
         if (op['cancel_requested'] or op['status']!='running' or unit is None
-                or unit['status'] not in ('recording','aligning')):
+                or unit['status'] not in ('recording','aligning','waiting_gpu')):
             return
         project=plans.store._project(db,op['owner'],op['project_id'])
-        if (plans._binding(project)!=op['input_binding_sha256'] or time.time()>=op['deadline_at']):
+        if (plans._binding(project)!=op['input_binding_sha256'] or not gpu and time.time()>=op['deadline_at']):
             op.update(status='failed',error='joint_plan_stale')
             plans._write_op(db,op)
             return
+        if gpu:
+            prior = unit.get('gpu_state'), unit.get('gpu_job_id')
+            if reply:
+                unit.update(gpu_state=reply['state'], gpu_job_id=reply['job_id'])
+            if error == 'gpu_queue_unavailable':
+                unit['gpu_state']='offline'
+            if error == 'gpu_queue_unavailable' or (not error and reply['state'] in ('queued','running')):
+                if prior != (unit['gpu_state'], unit.get('gpu_job_id')):
+                    plans._write_op(db,op)
+                return
+            op['deadline_at'] = time.time() + op.pop('gpu_wait_seconds')
+            if error:
+                unit['gpu_state']='failed'
+            if reply and reply.get('error'):
+                unit['gpu_error']=reply['error']
         if not align and not error and usage+len(wav)>MAX_PROJECT_AUDIO_BYTES:
             error='candidate_storage_budget_exhausted'
         unit.pop('claim')

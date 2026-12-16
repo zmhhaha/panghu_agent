@@ -183,6 +183,12 @@
 #joint-plan-recording > .button { justify-self: start; }
 .recording-settings > :not(summary) { margin-block: 12px; }
 .recording-settings > summary { cursor: pointer; font-weight: 600; }
+.recording-controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.recording-controls > .button { justify-self: start; }
+.recording-role { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 8px 16px; padding-top: 10px; border-top: 1px solid var(--line); }
+.recording-role > p { grid-column: 1 / -1; }
+.recording-role label { margin: 0; min-width: 0; }
+@media(max-width:600px) { .recording-role { grid-template-columns: minmax(0, 1fr); } }
 #joint-plan-recording audio { width: min(100%, 560px); height: 42px; }
 .recording-word { padding: 0; border: 0; background: transparent; font: inherit; }
 .recording-word:hover, .recording-word.audio-word-current { color: var(--orange-dark); background: var(--orange-soft); }

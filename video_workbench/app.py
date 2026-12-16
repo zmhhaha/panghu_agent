@@ -430,6 +430,11 @@ class RecordingAction(Fields):
     voices: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=2, max_length=3)
     voice: str | None = Field(default=None, min_length=1, max_length=200)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    segment_voices: dict[str, Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        default=None, max_length=24)
+    segment_instructions: dict[str, Annotated[str, Field(max_length=300)]] | None = Field(
+        default=None, max_length=24)
     speed: float | None = Field(default=None, strict=True, ge=0.5, le=2)
     alignment: dict | None = None
     notes: list[Annotated[str, Field(min_length=1, max_length=REFINEMENT_MAX_NOTE_LENGTH)]] | None = Field(

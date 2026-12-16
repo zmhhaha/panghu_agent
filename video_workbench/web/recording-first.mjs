@@ -7,6 +7,29 @@ export const recordingStatus = {
 };
 const unitStatus = { pending: '待录制', recording: '录制中', waiting_alignment: '待对齐', aligning: '对齐中', aligned: '已对齐',
   manual_required: '待人工处理', failed: '未完成', confirmed: '已确认' };
+const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
+const speakers = new Map([
+  ['Vivian', '明亮女声'], ['Serena', '温柔女声'], ['Uncle_Fu', '低沉男声'],
+  ['Dylan', '北京男声'], ['Eric', '成都男声'], ['Ryan', '英语男声'],
+  ['Aiden', '美式男声'], ['Ono_Anna', '日语女声'], ['Sohee', '韩语女声'],
+]);
+const providerLabel = model => model === qwen ? 'Qwen3-TTS · 本地 GPU' : model === 'kokoro-rk3588' ? 'Kokoro · 集群' : model;
+const voiceLabel = name => speakers.has(name) ? name + ' · ' + speakers.get(name) : name;
+const pendingLabel = unit => unit.status !== 'waiting_gpu' ? unitStatus[unit.status] ?? '待处理'
+  : ({ queued: '等待 GPU 接单', running: 'GPU 正在合成', offline: '等待 GPU 队列恢复' })[unit.gpu_state] ?? '等待 GPU 回传';
+export function recordingLabel(recording) {
+  const waiting = [...(recording.samples ?? []), ...(recording.units ?? [])].find(u => u.status === 'waiting_gpu');
+  return recording.status === 'recording' && waiting ? pendingLabel(waiting) : recordingStatus[recording.status] ?? '配音与对齐';
+}
+const errors = {
+  candidate_gpu_text_too_long: '每段播读文本最多 160 个字符，请退回文稿重新分段。',
+  candidate_gpu_text_invalid: '播读文本含有不支持的字符，请检查后重新提交。',
+  candidate_gpu_instruction_invalid: '请检查语气要求，每段最多 300 个字符。',
+  candidate_gpu_settings_invalid: '请重新选择 Qwen3-TTS 音色，语速固定为 1 倍。',
+  candidate_speech_unavailable: '配音服务暂时不可用，请稍后查看进度。',
+  candidate_gpu_failed: 'GPU 配音未完成，请检查工作端后重试。',
+};
+export const recordingErrorLabel = code => Object.hasOwn(errors, code) ? errors[code] : undefined;
 const seconds = n => Math.round(n * 100) / 100 + ' 秒';
 const expired = unit => Number.isFinite(unit.grant_expires_at) && unit.grant_expires_at * 1000 <= Date.now();
 export const invalidRecordingGrant = recording => recording?.units?.some(unit =>
@@ -30,10 +53,10 @@ export function recordingOptions(draft) {
   return { recording_first: true, duration_policy: Object.freeze({ mode, seconds: value }) };
 }
 
-export function createRecordingReview({ document, submit, onError }) {
+export function createRecordingReview({ document, submit, refresh, onError }) {
   const panel = document.getElementById('joint-plan-recording');
   const players = [];
-  let signature;
+  let signature, draft;
   function pause() { for (const player of players) player.pause?.(); }
   function node(tag, content, className) {
     const element = document.createElement(tag);
@@ -46,6 +69,17 @@ export function createRecordingReview({ document, submit, onError }) {
     wrapper.append(control);
     parent.append(wrapper);
     return control;
+  }
+  function select(parent, label, values, selected, format, disabled) {
+    const input = field(parent, label, node('select'));
+    for (const value of values) {
+      const option = node('option', format(value));
+      option.value = value;
+      input.append(option);
+    }
+    input.value = selected;
+    input.disabled = disabled;
+    return input;
   }
   function player(parent, src, title) {
     if (typeof src !== 'string' || !src.startsWith('/api/v1/')) return;
@@ -149,7 +183,7 @@ export function createRecordingReview({ document, submit, onError }) {
   }
   function render(projectId, operation, recording, editable, enabled, canRevoke = false) {
     const invalidGrant = invalidRecordingGrant(recording);
-    const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status,
+    const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status, recording?.providers,
       editable, enabled, canRevoke, invalidGrant]);
     if (signature === key) return;
     signature = key;
@@ -185,7 +219,25 @@ export function createRecordingReview({ document, submit, onError }) {
       checkbox.addEventListener('change', () => { button.disabled = !enabled || !checkbox.checked; });
       parent.append(controls);
     }
-    panel.append(node('h3', '配音与对齐 · ' + (recordingStatus[status] ?? '等待更新')));
+    panel.append(node('h3', '配音与对齐 · ' + recordingLabel(recording)));
+    if (status === 'recording' && [...units, ...samples].some(u => u.status === 'waiting_gpu')) {
+      const bar = node('div', null, 'recording-actions');
+      const text = node('p', '工作台会自动接收录音。请保持本地 GPU 工作端运行，无需重复提交。', 'field-note');
+      text.setAttribute('role', 'status');
+      bar.append(text);
+      if (editable) {
+        const check = node('button', '刷新配音进度', 'button secondary');
+        check.type = 'button';
+        check.addEventListener('click', async () => {
+          if (check.disabled || signature !== key) return;
+          check.disabled = true;
+          try { await refresh(); } catch (error) { onError(error); }
+          finally { check.disabled = false; }
+        });
+        bar.append(check);
+      }
+      panel.append(bar);
+    }
     const stats = [];
     if (Number.isFinite(total)) stats.push('全片 ' + seconds(total));
     if (Number.isFinite(policy?.seconds)) {
@@ -193,7 +245,8 @@ export function createRecordingReview({ document, submit, onError }) {
       const difference = total - policy.seconds;
       if (Number.isFinite(total)) stats.push('差额 ' + (difference > 0 ? '+' : '') + seconds(difference));
     }
-    if (recording.voice) stats.push(recording.voice + ' · ' + (recording.speed ?? 1) + ' 倍速');
+    if (recording.voice && status !== 'ready') stats.push(recording.model === qwen
+      ? 'Qwen3-TTS · 默认音色 ' + recording.voice : recording.voice + ' · ' + (recording.speed ?? 1) + ' 倍速');
     if (stats.length) panel.append(node('p', stats.join(' · '), 'field-note'));
     const balance = Math.max(0, 54 - (recording.calls ?? 0));
     const sampleBalance = Math.min(balance, 6 - (recording.sample_calls ?? 0));
@@ -201,66 +254,127 @@ export function createRecordingReview({ document, submit, onError }) {
       const rerun = status !== 'ready';
       const keepReused = !rerun && units.some(u => u.grant_id);
       const group = node(rerun ? 'details' : 'div', null, 'recording-settings');
-      if (rerun) group.append(node('summary', '调整音色或语速，重新录制全片'));
-      const settings = node('div', null, 'explanation-brief-grid');
-      const voice = field(settings, '正式配音音色', node('select'));
-      const available = [...new Set([recording.voice, ...voices].filter(Boolean))];
-      for (const name of available) {
-        const option = node('option', name);
-        option.value = name;
-        voice.append(option);
+      if (rerun) group.append(node('summary', '调整配音设置，重录有变化的段落'));
+      // Samples change the recording digest but must not wipe unsent role choices.
+      const source = JSON.stringify([projectId, operation.id, recording.model, recording.voice, recording.speed,
+        units.map(u => [u.recording_unit_id, u.voice, u.instruction, u.grant_id])]);
+      const providers = new Map(recording.providers?.map(item => [item.model, item]));
+      if (!providers.has(recording.model)) providers.set(recording.model, { voice: recording.voice, voices });
+      if (draft?.source !== source || !providers.has(draft.model)) {
+        draft = { source, model: recording.model, choices: new Map() };
       }
-      voice.value = available[0] ?? '';
-      const speed = field(settings, '语速（倍）', node('input'));
-      Object.assign(speed, { type: 'number', min: '0.5', max: '2', step: '0.05', value: String(recording.speed ?? 1) });
-      voice.disabled = speed.disabled = !enabled || keepReused;
-      group.append(settings);
-      if (voices.length >= 2) {
-        const choice = node('details', null, 'joint-plan-method');
-        choice.append(node('summary', '音色小样 · 选 2 至 3 种（剩余 ' + sampleBalance + ' 次，计入语音额度）'));
-        const options = node('div', null, 'recording-actions');
-        const inputs = voices.map(name => {
-          const box = node('input');
-          Object.assign(box, { type: 'checkbox', value: name, disabled: !enabled });
-          return field(options, name, box);
+      const locked = !enabled || keepReused;
+      const controls = node('div', null, 'recording-controls');
+      if (providers.size > 1) {
+        const engine = select(group, '配音引擎', [...providers.keys()], draft.model, providerLabel, locked);
+        engine.addEventListener('change', () => {
+          if (locked || signature !== key || !providers.has(engine.value)) return;
+          draft.model = engine.value;
+          settings();
         });
-        choice.append(options);
-        const chosen = () => inputs.filter(box => box.checked).map(box => box.value);
-        const sample = command(choice, '生成小样', 'sample', () => ({ voices: chosen() }));
-        const update = () => {
-          const count = chosen().length;
-          sample.disabled = !enabled || count < 2 || count > Math.min(3, sampleBalance);
-        };
-        for (const box of inputs) box.addEventListener('change', update);
-        update();
-        group.append(choice);
       }
-      for (const sample of samples) {
-        group.append(node('strong', '小样 · ' + sample.voice + (sample.error ? ' · 生成失败' : '')));
-        player(group, sample.audio_url, '试听 ' + sample.voice);
+      function settings() {
+        controls.replaceChildren();
+        const model = draft.model;
+        const isGpu = model === qwen;
+        const active = model === recording.model;
+        const provider = providers.get(model);
+        const available = [...new Set([active && recording.voice, provider.voice, ...provider.voices].filter(Boolean))];
+        if (!draft.choices.has(model)) {
+          draft.choices.set(model, { voice: available[0] ?? '', speed: active && !isGpu ? recording.speed ?? 1 : 1,
+            parts: units.map(u => ({ voice: active && isGpu && u.voice && u.voice !== recording.voice ? u.voice : '',
+              instruction: active && isGpu ? u.instruction ?? '' : '' })) });
+        }
+        const choice = draft.choices.get(model);
+        const grid = node('div', null, 'explanation-brief-grid');
+        const voice = select(grid, isGpu ? '默认音色' : '正式配音音色', available, choice.voice, voiceLabel, locked);
+        const speed = field(grid, '语速（倍）', node('input'));
+        Object.assign(speed, { type: 'number', min: '0.5', max: '2', step: '0.05', value: String(choice.speed),
+          disabled: locked || isGpu });
+        controls.append(grid);
+        const long = [];
+        if (isGpu) {
+          controls.append(node('p', '每段用一种音色，播读文本最多 160 个字符。语速固定，可在语气中描述节奏。', 'field-note'));
+          const parts = node('details', null, 'joint-plan-method');
+          parts.open = units.length <= 3 || choice.parts.some(p => p.voice || p.instruction);
+          parts.append(node('summary', '分配角色音色与语气 · ' + units.length + ' 段'));
+          units.forEach((unit, i) => {
+            const role = choice.parts[i];
+            const title = '第 ' + (i + 1) + ' 段';
+            if (unit.spoken_length > 160) long.push(i + 1);
+            const row = node('div', null, 'recording-role');
+            row.append(node('p', title + ' · ' + unit.narration, 'preserve-whitespace'));
+            const actor = select(row, title + '音色', ['', ...available], role.voice,
+              name => name ? voiceLabel(name) : '使用默认音色', locked);
+            const tone = field(row, title + '语气（选填）', node('input'));
+            Object.assign(tone, { type: 'text', maxLength: 300, value: role.instruction, disabled: locked,
+              placeholder: '如，先惊讶再疑惑，尾音上扬' });
+            actor.addEventListener('change', () => { role.voice = actor.value; validate(); });
+            tone.addEventListener('input', () => { role.instruction = tone.value.trim(); validate(); });
+            parts.append(row);
+          });
+          controls.append(parts);
+          if (long.length) controls.append(node('p', '第 ' + long.join('、') +
+            ' 段播读文本超过 160 个字符，请退回文稿重新分段。', 'explanation-read-error'));
+        }
+        const explicit = !active || isGpu ? { model } : {};
+        if (available.length >= 2) {
+          const picker = node('details', null, 'joint-plan-method');
+          picker.append(node('summary', '音色小样 · 选 2 至 3 种（剩余 ' + sampleBalance + ' 次，计入语音额度）'));
+          const options = node('div', null, 'recording-actions');
+          const inputs = available.map(name => {
+            const box = node('input');
+            Object.assign(box, { type: 'checkbox', value: name, disabled: !enabled });
+            return field(options, voiceLabel(name), box);
+          });
+          picker.append(options);
+          const chosen = () => inputs.filter(box => box.checked).map(box => box.value);
+          const sample = command(picker, '生成小样', 'sample', () => ({ ...explicit, voices: chosen() }));
+          const update = () => {
+            const count = chosen().length;
+            sample.disabled = !enabled || count < 2 || count > Math.min(3, sampleBalance);
+          };
+          for (const box of inputs) box.addEventListener('change', update);
+          update();
+          controls.append(picker);
+        }
+        const usage = node('p', null, 'field-note');
+        controls.append(usage);
+        const overrides = name => Object.fromEntries(units.flatMap((unit, i) =>
+          choice.parts[i][name] ? [[unit.segment_id, choice.parts[i][name]]] : []));
+        const start = command(controls, rerun ? '重录有变化的段落' : keepReused ? '仅录制待录段落' : '开始配音',
+          'start', () => keepReused ? {} : ({ ...explicit, ...(voice.value ? { voice: voice.value } : {}),
+            speed: isGpu ? 1 : Number(speed.value),
+            ...(isGpu ? { segment_voices: overrides('voice'), segment_instructions: overrides('instruction') } : {}),
+          }), true);
+        function validate() {
+          choice.voice = voice.value;
+          choice.speed = Number(speed.value);
+          const pending = units.filter((u, i) => u.status === 'pending' || !keepReused && (!active
+            || choice.speed !== recording.speed || (choice.parts[i].voice || choice.voice) !== (u.voice || recording.voice)
+            || isGpu && choice.parts[i].instruction !== (u.instruction ?? ''))).length;
+          usage.textContent = '预计录制 ' + pending + ' 段 · 剩余语音额度 ' + balance + ' 次';
+          start.disabled = !enabled || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
+            || !(choice.speed >= .5 && choice.speed <= 2) || long.length > 0;
+        }
+        voice.addEventListener('change', validate);
+        speed.addEventListener('input', validate);
+        validate();
       }
-      const usage = node('p', null, 'field-note');
-      group.append(usage);
-      // An explicit change of speed or voice invalidates every bound recording on the server.
-      const start = command(group, rerun ? '重录全片' : keepReused ? '仅录制待录段落' : '开始配音',
-        'start', () => keepReused ? {} : ({
-        ...(voice.value ? { voice: voice.value } : {}), speed: Number(speed.value),
-      }), true);
-      const validate = () => {
-        const changed = !keepReused && (voice.value !== recording.voice || Number(speed.value) !== recording.speed);
-        const pending = changed ? units.length : units.filter(u => u.status === 'pending').length;
-        usage.textContent = '预计录制 ' + pending + ' 段 · 剩余语音额度 ' + balance + ' 次';
-        start.disabled = !enabled || pending > balance || (rerun && !changed) || (keepReused && invalidGrant)
-          || !(Number(speed.value) >= .5 && Number(speed.value) <= 2);
-      };
-      voice.addEventListener('change', validate);
-      speed.addEventListener('input', validate);
-      validate();
+      settings();
+      group.append(controls);
       panel.append(group);
+    }
+    for (const sample of samples) {
+      const label = ['小样', sample.model && providerLabel(sample.model), sample.voice,
+        sample.error ? '生成失败' : !sample.audio_url && pendingLabel(sample)].filter(Boolean);
+      panel.append(node('strong', label.join(' · ')));
+      player(panel, sample.audio_url, '试听 ' + sample.voice);
     }
     for (const [index, unit] of units.entries()) {
       const row = node('section', null, 'recording-unit');
-      const info = [`第 ${index + 1} 段`, unitStatus[unit.status] ?? '待处理'];
+      const info = [`第 ${index + 1} 段`, pendingLabel(unit)];
+      if (recording.model === qwen && unit.voice) info.push(unit.voice);
       if (Number.isFinite(unit.estimated_seconds)) info.push('估时 ' + seconds(unit.estimated_seconds));
       if (Number.isFinite(unit.duration_seconds)) info.push('实录 ' + seconds(unit.duration_seconds));
       if (unit.warning) info.push('估时偏差超过 15%');
@@ -270,7 +384,8 @@ export function createRecordingReview({ document, submit, onError }) {
       if (unit.recording_hint?.unit_plan === 'split') {
         row.append(node('p', '需重新分段 · ' + (unit.recording_hint.reason || '独立录制'), 'field-note'));
       }
-      if (unit.error) row.append(node('p', unit.error, 'explanation-read-error'));
+      if (unit.instruction) row.append(node('p', '语气 · ' + unit.instruction, 'field-note'));
+      if (unit.error) row.append(node('p', recordingErrorLabel(unit.error) ?? unit.error, 'explanation-read-error'));
       const audio = player(row, unit.audio_url, '试听第 ' + (index + 1) + ' 段');
       markOnsets(transcript, audio, unit);
       showNarrationReview(row, audio, unit);

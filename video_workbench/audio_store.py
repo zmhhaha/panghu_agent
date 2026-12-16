@@ -17,6 +17,7 @@ import wave
 
 from agent_service.contracts import ServiceError, digest
 from .speech import inspect_wav
+from . import gpu_speech
 
 AUDIO_ACTIVE = {'queued', 'running', 'cancelling'}
 MAX_PROJECT_AUDIO_BYTES = 512 * 1024 * 1024
@@ -44,6 +45,12 @@ def speech_options(speed=1.0, pronunciation=None):
 
 
 def narration_document(scene, provider):
+    # An adopted GPU take owns its voice and delivery at scene granularity.
+    # Reading or freezing it must never rebind it to the default TTS model.
+    scene_settings = scene.get('speech_settings', {})
+    if scene_settings.get('model') == gpu_speech.MODEL:
+        provider = dict(model=gpu_speech.MODEL, voice=scene_settings['voice'],
+                        instruction=scene_settings.get('instruction',''))
     settings = dict(provider, **speech_options(**{
         k: scene.get('speech_settings', {}).get(k, default)
         for k, default in [('speed', 1.0), ('pronunciation', {})]
@@ -184,7 +191,11 @@ class AudioStoreMixin:
         with self.transaction() as db:
             project = self._project(db, owner, project_id)
             self._revision(project, request['expected_revision'])
-            self._scene(project, scene_id)['speech_settings'] = options
+            scene = self._scene(project, scene_id)
+            prior = scene.get('speech_settings', {})
+            if prior.get('model') == gpu_speech.MODEL:
+                options.update({key:prior[key] for key in ('model','voice','instruction')})
+            scene['speech_settings'] = options
             self._save(db, project)
         return self.project(owner, project_id)
 
@@ -218,7 +229,8 @@ class AudioStoreMixin:
                 if json.loads(row[0])['status'] in AUDIO_ACTIVE:
                     raise ServiceError('audio_operation_in_progress', 409)
             document = narration_document(self._scene(project, scene_id), self._project_speech_provider(project))
-            if document['settings']['voice'] not in self.speech_voices:
+            if (document['settings']['model'] != self.speech_provider['model']
+                    or document['settings']['voice'] not in self.speech_voices):
                 raise ServiceError('speech_voice_unavailable', 422)
             if len(document['spoken_text']) > 2000 or len(document['spoken_text'].encode()) > 16 * 1024:
                 raise ServiceError('audio_narration_too_long', 422)

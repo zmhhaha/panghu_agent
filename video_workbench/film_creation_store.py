@@ -21,6 +21,7 @@ from agent_service.profiles.video_animation_production_contract import validate_
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .animation_skill_production import MAX_TASK_BYTES
 from .audio_store import narration_alignment_beats, narration_binding, narration_document
+from . import gpu_speech
 from .creative_film_module_contract import (prepare_core_task, build_module_input,
     collect_module_result, validate_module_package, predecessor_from_package)
 from .film_production_assembly import assemble_film_production
@@ -437,6 +438,8 @@ class FilmCreationStore:
     def _recordings(self, db, project, film):
         result = []
         voices = set()
+        receipt = (project.get('joint_plan') or {}).get('recording_adoption') or {}
+        adopted = {r['scene_id']:r for r in receipt.get('recordings', [])}
         for row in film['scenes']:
             if row.get('clock_source') == 'silent':
                 # The full explicit clock was validated before entering here.
@@ -453,7 +456,17 @@ class FilmCreationStore:
             require(checked['sha256'] == row['audio_sha256'] and checked['duration_seconds'] == row['audio_seconds']
                 and scene['narration'] == row['narration'], 'film_creation_recording_binding_mismatch', 409)
             if audio.get('origin') == 'tts':
-                voices.add((audio.get('model'), audio.get('voice')))
+                model, voice = audio.get('model'), audio.get('voice')
+                if model == gpu_speech.MODEL:
+                    # Only explicitly adopted scene voices may vary across the film.
+                    take = adopted.get(row['scene_id'], {})
+                    require(voice in gpu_speech.VOICES and audio['settings']['voice'] == voice
+                        and audio['settings']['model'] == model
+                        and take.get('audio_version_id') == row['audio_version_id']
+                        and take.get('audio_sha256') == checked['sha256'],
+                        'film_creation_voice_conflict', 409)
+                    voice = 'adopted'
+                voices.add((model,voice))
             result.append(dict(scene_id=row['scene_id'], audio_version_id=row['audio_version_id'],
                 sha256=checked['sha256'], spoken_text=checked['spoken_text'], data=audio['data']))
         require(len(voices) <= 1, 'film_creation_voice_conflict', 409)
