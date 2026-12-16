@@ -10,26 +10,32 @@ from agent_service.contracts import InlineFile, ServiceError, digest
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.deploy.joint_plan_catalog import prepare_joint_plan_catalog
 from agent_service.engines import StopEvidence
-from agent_service.evaluation_skills import EDITORIAL_SKILL_ID, SOURCE_REPOSITORY, receipt
+from agent_service.evaluation_skills import EDITORIAL_SKILL_ID, EXAMPLE_FILES, SOURCE_REPOSITORY, receipt
 from agent_service.profiles import implementation, video_joint_plan_editorial as editorial
 from test_animation_review_catalog import IMAGE, public_config
 from video_workbench.joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
 
 
-@pytest.fixture
-def binding():
+def editorial_binding(skill_id=EDITORIAL_SKILL_ID):
     files = {'SKILL.md': 'Check whether each planned beat adds a useful audience inference.',
         'references/guidance.md': 'Flag an unexplained change of setting when it confuses the return.'}
+    if skill_id != EDITORIAL_SKILL_ID:
+        files.update({path: f'Sample for {skill_id} in {path}' for path in EXAMPLE_FILES})
     manifest = [dict(path=path, bytes=len(raw.encode()), sha256=hashlib.sha256(raw.encode()).hexdigest())
                  for path, raw in sorted(files.items())]
-    result = dict(schema='video.evaluation-skill-binding.v1', skill_id=EDITORIAL_SKILL_ID,
+    result = dict(schema='video.evaluation-skill-binding.v1', skill_id=skill_id,
         content_version='test-1.0.0', source_repository=SOURCE_REPOSITORY, source_commit='a' * 40,
         catalog_sha256='b' * 64, provenance_sha256='c' * 64,
         framework_recipe_sha256=editorial.BUNDLE_MANIFEST_SHA256,
-        package_sha256=digest(dict(skill_id=EDITORIAL_SKILL_ID, files=manifest)),
+        package_sha256=digest(dict(skill_id=skill_id, files=manifest)),
         file_manifest=manifest, files=files)
     result['sha256'] = digest(result)
     return result
+
+
+@pytest.fixture
+def binding():
+    return editorial_binding()
 
 
 @pytest.mark.parametrize('spatial_decision', [False, True])
@@ -87,11 +93,15 @@ def test_immutable_input_and_stopped_review_artifact(binding, tmp_path, spatial_
         gateway.document({'audience': 'general'}, {'shots': [{'id': 'shot-4'}]}, original_binding)
 
 
-def test_catalog_prepares_separate_disabled_editorial_route():
+def prepare_editorial(current):
     manifests = {editorial.BUNDLE_REVISION: json.loads((editorial.BUNDLE_ROOT / 'manifest.json').read_bytes())}
-    current = public_config()
-    merged, hosts, report = prepare_joint_plan_catalog(current, worker_image=IMAGE,
+    return prepare_joint_plan_catalog(current, worker_image=IMAGE,
         resource_manifests=manifests, source_pool_id='existing-pool', editorial=True)
+
+
+def test_catalog_prepares_separate_disabled_editorial_route():
+    current = public_config()
+    merged, hosts, report = prepare_editorial(current)
     host, policy, agent_binding = candidate_config(hosts[editorial.PROFILE])
     assert not host.profile.enabled and not policy.enabled and agent_binding.acceptance is None
     assert merged['routes'][:-1] == current['routes']

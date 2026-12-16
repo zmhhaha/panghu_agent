@@ -11,7 +11,7 @@ from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
 from agent_service.deploy.candidate_model_budget import verify_evaluation_review_budget
 from agent_service.model_proxy import image_evidence_for_job
 from test_candidate_scenario import synthetic_source_root_owner
-from test_picture_review_v2_probe import candidate
+from test_picture_review_v2_probe import VISUAL_REVIEWS, candidate
 
 
 def reseal(record):
@@ -27,10 +27,17 @@ def real_budget(candidate, request):
     connection = authority.proxy.respond(authority.grant, run.body)
     images = [dict(type='input_image', image_url='data:image/png;base64,'+base64.b64encode(raw).decode())
         for name, raw in authority.scenario.files.items() if name.endswith('.png')]
+    if request.param in VISUAL_REVIEWS:
+        assert images
+        content = images
+    else:
+        assert not images
+        content = [dict(type='input_text', text='Review the submitted draft against the brief.')]
     authority.proxy.respond(authority.grant, dict(run.body,
-        input=[dict(role='user', content=images)], max_output_tokens=8192))
+        input=[dict(role='user', content=content)], max_output_tokens=8192))
     image_receipt = image_evidence_for_job(authority.store,
         authority.store.get_job('candidate-probe', 'administrator', authority.envelope.job_id))
+    assert len(image_receipt['images']) == len(images)
     return dict(run=run, record=dict(model_budget_evidence=authority.model_budget_evidence(),
             model_image_evidence=image_receipt),
         envelope=authority.envelope, calls=authority.calls(),
@@ -38,7 +45,7 @@ def real_budget(candidate, request):
             response_sha256=hashlib.sha256(connection[2]).hexdigest())))
 
 
-def test_four_original_reviews_verify_real_raw_supplier_usage_and_enforced_limits(real_budget):
+def test_visual_and_editorial_reviews_verify_real_raw_supplier_usage_and_enforced_limits(real_budget):
     data = real_budget
     before = deepcopy(data['record'])
     proof = verify_evaluation_review_budget(data['record'], data['envelope'], data['calls'], data['observation'])
@@ -73,7 +80,16 @@ def test_resealed_claim_cannot_replace_matching_task_limits_and_actual_supplier_
         evidence['requests'][1]['usage']['output_tokens'] += 1
     elif mutation == 'connectivity_as_review':
         proof = verify_evaluation_review_budget(record, data['envelope'], calls, data['observation'])
-        record['model_image_evidence']['images'][0]['model_request_sha256'] = proof['connectivity_body_sha256']
+        if data['envelope'].profile in VISUAL_REVIEWS:
+            record['model_image_evidence']['images'][0]['model_request_sha256'] = proof['connectivity_body_sha256']
+        else:
+            # A connection alone cannot count as a completed text review.
+            calls[:] = [row for row in calls if row['body_sha256'] == proof['connectivity_body_sha256']]
+            evidence['requests'] = [row for row in evidence['requests']
+                if row['body_sha256'] == proof['connectivity_body_sha256']]
+            evidence['request_count'] = 1
+            evidence['totals'] = dict(input_tokens=10, output_tokens=1, total_tokens=11,
+                cache_read_tokens=None, cache_write_tokens=None)
     else:
         row = evidence['requests'][1]
         raw = json.loads(base64.b64decode(row['response_base64']))
@@ -90,7 +106,7 @@ def test_resealed_claim_cannot_replace_matching_task_limits_and_actual_supplier_
         verify_evaluation_review_budget(record, data['envelope'], calls, data['observation'])
 
 
-@pytest.mark.parametrize('profile', REVIEW_SKILLS)
+@pytest.mark.parametrize('profile', VISUAL_REVIEWS)
 def test_unbound_original_candidate_keeps_original_acceptance_semantics(candidate, profile):
     run = candidate(profile=profile, binding=False)
     assert verify_evaluation_review_budget({}, run.authority.envelope, [], {}) is None

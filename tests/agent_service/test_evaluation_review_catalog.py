@@ -1,4 +1,4 @@
-"""Offline preparation of four original reviews never grants readiness."""
+"""Offline preparation of visual and editorial reviews never grants readiness."""
 from copy import deepcopy
 
 import pytest
@@ -10,6 +10,7 @@ from agent_service.deploy.video_catalog import VideoCatalogError, registry
 from agent_service.worker_entry import HostConfig, host_policy
 from test_animation_review_catalog import prepare as prepare_formal
 from test_animation_skill_method_catalog import prepare as prepare_effect
+from test_joint_plan_editorial import prepare_editorial
 from test_picture_learning_catalog import prepare as prepare_picture
 from test_reference_learning_catalog import prepare as prepare_video
 from test_picture_review_v2_catalog import prepare as prepare_paused
@@ -21,7 +22,7 @@ RUNTIME = 'evaluation-skill-runtime-synthetic-v1'
 
 def source():
     config, _, _ = prepare_formal(include_input_review=True)
-    for prepare in (prepare_effect, prepare_picture, prepare_video, prepare_paused):
+    for prepare in (prepare_effect, prepare_picture, prepare_video, prepare_paused, prepare_editorial):
         config, _, _ = prepare(config)
     return config
 
@@ -31,7 +32,7 @@ def prepare(current=None, **changes):
         **dict(dict(worker_image=IMAGE, runtime_revision=RUNTIME), **changes))
 
 
-def test_only_four_routes_replaced_and_all_previous_author_paused_and_acceptance_bytes_preserved():
+def test_only_review_routes_replaced_and_all_previous_author_paused_and_acceptance_bytes_preserved():
     current = source()
     # Existing readiness belongs only to its original combination, even when
     # synthetic acceptance is present in this offline preservation fixture.
@@ -94,7 +95,7 @@ def test_exact_pool_revision_selected_and_preparation_is_deterministic():
         assert combination['source_binding_revision'] == route['binding_revision']
         assert combination['source_pool_id'].startswith('eval-')
     assert prepare(current) == prepare(current)
-    assert len(later['kubernetes_workers']) == len(current['kubernetes_workers']) + 8
+    assert len(later['kubernetes_workers']) == len(current['kubernetes_workers']) + 2 * len(REVIEW_SKILLS)
 
 
 @pytest.mark.parametrize('changes,code', [

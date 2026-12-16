@@ -16,21 +16,37 @@ from agent_service.deploy import acceptance_probe as probe, candidate_scenario
 from agent_service.deploy.evaluation_review_task import REVIEW_SKILLS
 from agent_service.evaluation_skills import freeze
 from agent_service.model_proxy import ModelProxy, requests, request_limits, profile_model_call_limit
+from agent_service.profiles import video_joint_plan_editorial as editorial
 from agent_service.profiles import video_picture_learning as old
 from agent_service.profiles import video_picture_review_v2 as new
 from agent_service.store import Store, jobs
 from agent_service.worker_entry import CapsuleScope, HostConfig, HostSecrets, host_policy
 from test_candidate_scenario import write_scenario, synthetic_source_root_owner
+from test_joint_plan_editorial import editorial_binding, prepare_editorial
 from test_picture_review_v2_catalog import prepare
 from test_picture_learning_catalog import prepare as prepare_old
 from test_picture_review_v2_profile import document, PNG
 
 
 CONNECTIVITY = 'Return the exact text CANDIDATE_MODEL_OK as plain text. This is a connectivity probe.'
+VISUAL_REVIEWS = tuple(name for name in REVIEW_SKILLS if name != editorial.PROFILE)
+
+
+def review_binding(profile):
+    if profile == editorial.PROFILE:
+        return editorial_binding()
+    return freeze(REVIEW_SKILLS[profile])
 
 
 def review_inputs(profile, directory):
     """Original review documents/hosts; only their task gets frozen content."""
+    if profile == editorial.PROFILE:
+        from test_animation_review_catalog import public_config
+        from video_workbench.joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
+        _, hosts, _ = prepare_editorial(public_config())
+        gateway = JointPlanEditorialAgentGateway(object())
+        draft = gateway.document({'audience': 'general'}, {'shots': [{'id': 'shot-1'}]}, editorial_binding())
+        return hosts[profile], gateway._model_input(draft), editorial.INPUT_NAME
     if profile == new.PROFILE:
         _, hosts, _ = prepare()
         return hosts[profile], document(), new.INPUT_NAME
@@ -80,10 +96,11 @@ def candidate(tmp_path):
         config=HostConfig.model_validate(host)
         task=dict(input_sha256=digest(value))
         if name in REVIEW_SKILLS and binding and not legacy:
-            task['evaluation_skill_binding']=freeze(REVIEW_SKILLS[name])
+            task['evaluation_skill_binding']=review_binding(name)
+        frames = [] if name == editorial.PROFILE else value['observation']['frames']
         path,source,_=write_scenario(tmp_path/('scenario-'+str(len(values))),name,
             task,{input_name:canonical_bytes(value),
-                **{f['file_name']:PNG for f in value['observation']['frames']}})
+                **{f['file_name']:PNG for f in frames}})
         scenario=candidate_scenario.load_scenario(path,source,None,host_policy(config))
         authority=probe.ProbeAuthority(config,tmp_path/('probe-'+str(len(values))),
             'offline-upstream-token','offline-bootstrap-token-'+('a'*32),'candidate-worker','agent-workers',
@@ -113,8 +130,10 @@ def bounded_candidate(candidate, request):
     return lambda **changes: candidate(profile=request.param, **changes)
 
 
-def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_the_same_eight_slots(bounded_candidate):
+def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_a_profile_slot(bounded_candidate):
     run=bounded_candidate();authority=run.authority
+    # The editorial profile imposes a stricter per-attempt cap than the job's eight slots.
+    slots = 6 if authority.envelope.profile == editorial.PROFILE else 8
     assert authority.proxy.settings.max_calls_per_attempt==8 and authority.proxy.settings.max_output_tokens==8192
     with authority.store.engine.connect() as db:
         stored=db.execute(select(jobs.c.request)).scalar_one()
@@ -124,23 +143,24 @@ def test_cold_probe_persists_real_job_limits_and_connectivity_consumes_the_same_
     with TestClient(probe.proxy_app(authority)) as client:
         connection=client.post('/v1/responses',headers=headers,json=run.body)
         assert probe.response_completed(connection)
-        for i in range(7):
+        for i in range(slots - 1):
             body=dict(model=authority.config.model.model,store=False,input='Review turn '+str(i))
             assert client.post('/v1/responses',headers=headers,json=body).status_code==200
-        assert client.post('/v1/responses',headers=headers,json=dict(run.body,input='ninth paid request')).status_code==429
+        assert client.post('/v1/responses',headers=headers,json=dict(run.body,input='over-budget request')).status_code==429
         assert client.post('/v1/responses',headers=headers,json=run.body).content==connection.content
-    assert len(run.calls)==8 and json.loads(run.calls[0].content)['max_output_tokens']==2048
+    assert len(run.calls)==slots and json.loads(run.calls[0].content)['max_output_tokens']==2048
     assert all(json.loads(r.content)['max_output_tokens']==8192 for r in run.calls[1:])
     with authority.store.engine.connect() as db:
-        assert db.execute(select(func.count()).select_from(requests)).scalar_one()==8
+        assert db.execute(select(func.count()).select_from(requests)).scalar_one()==slots
         limits=db.execute(select(request_limits)).mappings().all()
-    assert len(limits)==8 and all(row['max_requests']==8 for row in limits)
-    assert sorted(row['max_output_tokens'] for row in limits)==[2048]+[8192]*7
+    assert len(limits)==slots and all(row['max_requests']==8 for row in limits)
+    assert sorted(row['max_output_tokens'] for row in limits)==[2048]+[8192]*(slots - 1)
 
 
-def test_eighth_request_and_grant_limits_survive_new_store_and_proxy_instances(bounded_candidate):
+def test_profile_request_and_grant_limits_survive_new_store_and_proxy_instances(bounded_candidate):
     run=bounded_candidate();authority=run.authority
-    for i in range(8):authority.proxy.respond(authority.grant,dict(run.body,input='turn '+str(i)))
+    slots = 6 if authority.envelope.profile == editorial.PROFILE else 8
+    for i in range(slots):authority.proxy.respond(authority.grant,dict(run.body,input='turn '+str(i)))
     # Reopen the actual private on-disk SQLite ledger, with the same signed grant.
     restarted_store=Store(str(authority.store.engine.url),allow_sqlite=True)
     try:
@@ -150,7 +170,7 @@ def test_eighth_request_and_grant_limits_survive_new_store_and_proxy_instances(b
         assert restarted.authorize(authority.grant)['model_limits']==dict(max_requests=8,max_output_tokens=8192)
         assert restarted.respond(authority.grant,dict(run.body,input='turn 0'))[0]==200
     finally:restarted_store.close()
-    assert len(run.calls)==8
+    assert len(run.calls)==slots
 
 
 def test_candidate_proxy_rejects_overlarge_requested_output_before_spending(bounded_candidate):
@@ -192,7 +212,12 @@ def test_v1_candidate_retains_old_proxy_and_unmarked_wire_defaults(candidate):
     assert profile_model_call_limit('workspace-task.v1',40)==40
 
 
-@pytest.mark.parametrize('profile', REVIEW_SKILLS)
+def test_editorial_candidate_requires_a_frozen_binding(candidate):
+    with pytest.raises(ServiceError, match='joint_plan_editorial_task_invalid'):
+        candidate(profile=editorial.PROFILE, binding=False)
+
+
+@pytest.mark.parametrize('profile', VISUAL_REVIEWS)
 def test_all_original_unbound_reviews_retain_original_unmarked_limits(candidate,profile):
     run=candidate(profile=profile,binding=False);authority=run.authority
     assert authority.proxy.settings.max_calls_per_attempt==40
@@ -205,7 +230,7 @@ def test_all_original_unbound_reviews_retain_original_unmarked_limits(candidate,
 
 @pytest.mark.parametrize('profile,skill_id', REVIEW_SKILLS.items())
 def test_candidate_bound_scope_requires_valid_matching_skill(profile,skill_id):
-    task=dict(input_sha256='a'*64,evaluation_skill_binding=freeze(skill_id))
+    task=dict(input_sha256='a'*64,evaluation_skill_binding=review_binding(profile))
     assert probe._bounded_review_candidate(profile,task) is True
     assert probe._bounded_review_candidate(profile,dict(input_sha256='a'*64)) is False
     invalid=deepcopy(task)
