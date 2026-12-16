@@ -3,6 +3,7 @@
 const LABELS = Object.freeze({animejs:'Anime.js', gsap:'GSAP', manim:'Manim', 'native-js':'原生 JavaScript'});
 const CREATION_ENGINES = Object.freeze(['html-svg','canvas','three']);
 const CREATION_LABELS = Object.freeze({'html-svg':'HTML/SVG',canvas:'Canvas 2D',three:'Three.js'});
+export const DRAWING_LABELS = Object.freeze({auto:'自动选择',native:'仅原生 Canvas','ink-landscape':'ink-landscape · 水墨'});
 const MOTION_TOOLS = Object.freeze(['native-js','gsap','animejs']);
 const DEPENDENCY_TOOLS = Object.freeze(['manim','gsap','animejs']);
 const CREATION_FIELDS = Object.freeze({'html-svg':'creation_html_svg',canvas:'creation_canvas',three:'creation_three',manim:'creation_manim'});
@@ -44,9 +45,19 @@ export function observedMotionOrchestration(value) {
   return [...found.values()].sort((a,b)=>MOTION_TOOLS.indexOf(a.id)-MOTION_TOOLS.indexOf(b.id));
 }
 
+export function usesInkLandscape(value) {
+  const sample=value?.best_candidate??value;
+  const libraries=sample?.drawing_libraries??value?.drawing_libraries;
+  return value?.engine_status==='rendered'&&value.engine==='canvas'
+    &&(sample.engine_status??value.engine_status)==='rendered'&&(sample.engine??value.engine)==='canvas'
+    &&Array.isArray(libraries)&&libraries.includes('ink-landscape');
+}
+
 export function toolSearchText(value) {
-  return [...observedTools(value).filter(row=>toolLayer(row.id)==='creation'),
-    ...observedMotionOrchestration(value)].map(row=>row.id+' '+row.label).join(' ').toLowerCase();
+  const labels=[...observedTools(value).filter(row=>toolLayer(row.id)==='creation'),
+    ...observedMotionOrchestration(value)].map(row=>row.id+' '+row.label);
+  if(usesInkLandscape(value))labels.push(DRAWING_LABELS['ink-landscape']);
+  return labels.join(' ').toLowerCase();
 }
 
 export function matchesAuthoringTool(value,selected='all') {
@@ -90,6 +101,11 @@ export function renderCapabilityLabels(doc,value,noSample=false) {
     engine.className='engine-badge engine-'+value.engine;engine.dataset.renderEngine=value.engine;
     engine.dataset.capabilityLayer='creation';engine.textContent=CREATION_LABELS[value.engine];
     engine.title='画面创作：'+engine.textContent+'；已核实的样片记录。';
+    if(usesInkLandscape(value)) {
+      engine.dataset.drawingLibrary='ink-landscape';
+      engine.textContent+=' · ink-landscape';
+      engine.title='Canvas 2D 绘图库：ink-landscape';
+    }
     creation.push(engine,...renderAuthoringBadges(doc,value,'creation'));
   }
   for(const [layer,label,badges]of [['creation','画面创作',creation],['motion','动作编排',motion]]) {
@@ -124,6 +140,15 @@ export function resourceAuthoringRequest(fields,durationSeconds) {
   // Each checkbox has its own name, so Object.fromEntries(new FormData(form))
   // preserves combinations without relying on repeated-key form fields.
   const request=creation.length||motion.length?{capability_selection:{creation,motion}}:{};
+  if(fields.drawing_library!==undefined) {
+    if(typeof fields.drawing_library!=='string'||!Object.hasOwn(DRAWING_LABELS,fields.drawing_library)) {
+      throw Error('请选择有效的 Canvas 绘图库。');
+    }
+    if(fields.drawing_library!=='auto'&&(creation.length!==1||creation[0]!=='canvas'||fields.use_manim_resource==='on')) {
+      throw Error('指定绘图库时，画面创作只可选择 Canvas 2D。');
+    }
+    request.drawing_library=fields.drawing_library;
+  }
   if (!creation.includes('manim')&&fields.use_manim_resource!=='on') return request;
   const seconds=Number(fields.manim_resource_seconds),frames=seconds*24;
   if (!Number.isFinite(seconds) || seconds<.5 || seconds>2.5 || !Number.isInteger(frames)
@@ -137,7 +162,7 @@ export function resourceAuthoringRequest(fields,durationSeconds) {
 export function mountAuthoringControls(doc,onFilter) {
   const engine=doc.getElementById('gallery-engine'),form=doc.getElementById('experiment-form');
   const choices={creation:new Map(),motion:new Map()},selectionNotes={};
-  let select,seconds,length,note,availability=null,busy=false,collaboration=false;
+  let select,seconds,length,note,drawing,drawingLabel,inheritedDrawing=false,availability=null,busy=false,collaboration=false;
   const selectedIds=layer=>[...choices[layer]].filter(([,input])=>input.checked).map(([id])=>id);
   const isManimOnly=()=>{
     const creation=selectedIds('creation');
@@ -161,6 +186,15 @@ export function mountAuthoringControls(doc,onFilter) {
   const applyAvailability=()=>{
     const enabled=availability?.enabled===true;
     const engines=Array.isArray(availability?.allowed_engines)?availability.allowed_engines:['html-svg'];
+    const canvas=choices.creation.get('canvas');
+    const descriptor=availability?.drawing_libraries?.['ink-landscape'];
+    if(drawing) {
+      if(!canvas.checked)drawing.value='auto';
+      drawingLabel.hidden=!canvas.checked||!engines.includes('canvas')||!descriptor
+        ||typeof descriptor!=='object'||Array.isArray(descriptor)||descriptor.enabled===false;
+      drawing.disabled=drawingLabel.hidden||!enabled||busy;
+    }
+    const canvasOnly=drawing&&drawing.value!=='auto';
     const manim=availability?.resource_authoring?.manim?.enabled===true;
     const library=id=>{
       const entry=availability?.authoring_libraries?.[id];
@@ -173,6 +207,10 @@ export function mountAuthoringControls(doc,onFilter) {
       ...(library('animejs')?['animejs']:[])];
     for(const [layer,entries]of Object.entries(choices))for(const [id,input]of entries) {
       const admitted=layer==='creation'?(id==='manim'?manim:engines.includes(id)):motions.includes(id);
+      if(canvasOnly&&layer==='creation'&&id!=='canvas') {
+        input.checked=false;input.disabled=true;input.title='已指定 Canvas 绘图方式。';
+        continue;
+      }
       input.disabled=!enabled||busy||!admitted||(id==='manim'&&collaboration);
       input.title=id==='manim'&&collaboration?'Manim 预制资源暂未接入协作创作。'
         :!admitted?'该能力暂未开放生成。':'';
@@ -183,6 +221,8 @@ export function mountAuthoringControls(doc,onFilter) {
       ?'协作创作可使用已开放的 HTML/SVG、Canvas 2D 和 Three.js；Manim 预制资源暂未接入协作。'
       :'勾选项限定本次可用能力；Agent 先决定实际采用或组合的能力，仅在采用 Manim 时制作资源。Manim 片段为 24 fps、0.5 至 2.5 秒。动作编排选项仅用于浏览器画面，Manim 使用自身的动画 API。';
     refreshSelection();
+    if(canvasOnly)selectionNotes.creation.textContent=drawingLabel.hidden
+      ?'指定的绘图库暂不可用。取消勾选 Canvas 可清除指定。':'画面创作限定为 Canvas 2D。';
   };
   if (engine?.parentNode?.parentNode?.append) {
     const label=doc.createElement('label'); label.textContent='动作编排';
@@ -210,6 +250,16 @@ export function mountAuthoringControls(doc,onFilter) {
         const caption=doc.createElement('span');caption.textContent=layer==='creation'?(CREATION_LABELS[id]??LABELS[id]):LABELS[id];
         label.htmlFor=input.id;label.append(input,caption);group.append(label);
         choices[layer].set(id,input);input.addEventListener('change',applyAvailability);
+        if(id==='canvas') {
+          drawingLabel=doc.createElement('label');drawingLabel.className='canvas-drawing-library';
+          drawingLabel.textContent='Canvas 绘图库';
+          drawing=doc.createElement('select');drawing.id='experiment-drawing-library';drawingLabel.htmlFor=drawing.id;
+          for(const [key,title]of Object.entries(DRAWING_LABELS)) {
+            const option=doc.createElement('option');option.value=key;option.textContent=title;drawing.append(option);
+          }
+          drawing.value='auto';drawing.addEventListener('change',applyAvailability);
+          drawingLabel.append(drawing);group.append(drawingLabel);
+        }
       }
       if(layer==='creation') {
         length=doc.createElement('label');length.textContent='Manim 片段时长（秒）';length.hidden=true;
@@ -236,6 +286,8 @@ export function mountAuthoringControls(doc,onFilter) {
         if(input.checked)fields[(layer==='creation'?CREATION_FIELDS:MOTION_FIELDS)[id]]='on';
       }
       if(choices.creation.get('manim')?.checked)fields.manim_resource_seconds=seconds.value;
+      // Omission inherits on continuation, so clearing a saved choice needs an explicit reset.
+      if(drawing&&(drawing.value!=='auto'||inheritedDrawing))fields.drawing_library=drawing.value;
       return fields;
     },
     resetFilter(){if(select)select.value='all';},
@@ -246,6 +298,8 @@ export function mountAuthoringControls(doc,onFilter) {
         input.checked=Array.isArray(selection?.[layer])&&selection[layer].includes(id);
       }
       if(resource?.kind==='manim'&&Number.isInteger(resource.frame_count))choices.creation.get('manim').checked=true;
+      drawing.value=Object.hasOwn(DRAWING_LABELS,context?.drawing_library)?context.drawing_library:'auto';
+      inheritedDrawing=drawing.value!=='auto';
       seconds.value=resource?.kind==='manim'&&Number.isInteger(resource.frame_count)?String(resource.frame_count/24):'2';
       applyAvailability();
     },

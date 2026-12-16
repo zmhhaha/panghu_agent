@@ -10,6 +10,7 @@ from agent_service.contracts import ServiceError
 
 OBSERVATION_SCHEMA = 'video.learning-drawing-library-observation.v1'
 OBSERVATION_SCOPE = 'loaded_scripts_not_api_calls_or_visual_application'
+INK_RENDER_FUNCTIONS = frozenset({'renderCanvas', 'renderInkProcess', 'rasterizeInkProcess'})
 
 
 def drawing_libraries(value, assets):
@@ -56,3 +57,29 @@ def validate_observation(observation, libraries):
     if execution['functions'] and 'ink-landscape' not in observation['loaded_libraries']:
         raise ServiceError('learning_drawing_library_evidence_invalid', 409)
     return deepcopy(observation)
+
+
+def executed_drawing_functions(runtime):
+    """Public APIs recorded in verified V8 coverage, excluding internal helpers."""
+    from .ink_landscape_library import manifest
+    if type(runtime) is not dict:
+        return []
+    libraries = runtime.get('drawing_libraries')
+    if type(libraries) is not dict or type(libraries.get('ink-landscape')) is not dict:
+        return []
+    library = libraries['ink-landscape']
+    try:
+        drawing_libraries(libraries, library.get('assets'))
+        measured = validate_observation(runtime.get('drawing_library_observation'), libraries)
+    except ServiceError:
+        return []
+    # The original release did not publish its full API list. Its three
+    # known rendering calls are sufficient for historical usage evidence.
+    exports = manifest(source_revision=library['source_revision']).get('api_functions', INK_RENDER_FUNCTIONS)
+    return sorted({row['function_name'] for row in measured['api_execution']['functions']
+                   if row['function_name'] in exports})
+
+
+def observed_drawing_libraries(runtime):
+    """Actual rendering calls only. Visibility and quality need separate review."""
+    return ['ink-landscape'] if INK_RENDER_FUNCTIONS.intersection(executed_drawing_functions(runtime)) else []

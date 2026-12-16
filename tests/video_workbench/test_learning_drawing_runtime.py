@@ -12,23 +12,25 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_reference_learning as video_protocol
 from video_workbench import animation_method_renderer as shared
 from video_workbench import picture_learning_renderer as picture
-from video_workbench.video_learning_renderer import VideoLearningRenderer, HOST as VIDEO_HOST
-from video_workbench.ink_landscape_library import descriptor, read_assets
-from video_workbench.learning_drawing_libraries import validate_observation
+from video_workbench.video_learning_renderer import CANVAS_FRAME_STATE, VideoLearningRenderer, HOST as VIDEO_HOST
+from video_workbench.ink_landscape_library import LEGACY_REVISION, descriptor, read_assets
+from video_workbench.learning_drawing_libraries import (
+    executed_drawing_functions, observed_drawing_libraries, validate_observation,
+)
 from test_picture_learning_renderer import document as picture_document, source as picture_source, SyntheticExecution as PictureExecution
 from test_video_learning_renderer import document as video_document, source as video_source, VideoExecution
 from test_animation_method_renderer import IMAGE, SOURCE, document as method_document
 
 
 def test_learning_stage_windows_keep_actual_formal_and_manim_admission_runtime_pins():
-    """Pins from the retained context500-r2 engine and Manim admissions.
+    """Ink-aware method host and unchanged context500-r2 engine/Manim runtime pins.
 
     Dynamic fixture hashes would approve a shared-runtime edit together with
     the fixture, so retain the original admission bytes as an independent gate.
     """
     from video_workbench.animation_method_renderer import HOST, ENGINE_RUNTIME, PROJECT_RUNTIME
     pins = {
-        HOST: 'df7253899839aef3df112e13ccc3a2c2ca09ceee96b037c84800021e1dd26d81',
+        HOST: '9e6069416b1fe508ba9b890d5968e03bc982466efdeb49bfa38b00ff1268f587',
         ENGINE_RUNTIME: 'f6f8415c6167d0f066db8edccce86167779eb953212bf266949473a1a7d7f80e',
         PROJECT_RUNTIME: '7579ce3f54c548d2cd68a736fe65f86612f3284ea7177876132627f4be8ee1ce',
         PROJECT_RUNTIME.with_name('creative.mjs'): '7755767d316d6b4cff7ffbca2c592b05f052cbbd0266c0d7e70aac41fc92537e',
@@ -63,6 +65,7 @@ def configured(request, tmp_path, monkeypatch):
     else:
         value = VideoLearningRenderer(tmp_path / 'video', runtime_renderer=runtime)
         execute, document, source = VideoExecution(), video_document(), video_source()
+        execute.canvas_proof = dict(policy=CANVAS_FRAME_STATE, seek_count=29, reset_contexts=29)
         # Exercise an explicit compatible dependency, independent of availability.
         value.candidate_engines = ('canvas',)
         document['constraints']['allowed_engines'] = ['canvas']
@@ -77,7 +80,11 @@ def configured(request, tmp_path, monkeypatch):
         result = execute(root)
         path = root / 'work/render-receipt.json'
         receipt = json.loads(path.read_bytes())
-        receipt['drawing_library_observation'] = observation()
+        measured = observation()
+        library = document['constraints']['drawing_libraries']['ink-landscape']
+        measured['drawing_libraries']['ink-landscape'] = library
+        measured['api_execution']['module_sha256'] = library['assets']['ink-landscape.mjs']
+        receipt['drawing_library_observation'] = measured
         path.write_bytes(canonical_bytes(receipt))
         return result
 
@@ -89,6 +96,35 @@ def bind_library(document):
     document['constraints']['drawing_libraries'] = {'ink-landscape': descriptor()}
     document['assets'].update(descriptor()['assets'])
     return document
+
+
+def test_learning_replays_pinned_legacy_bytes_and_keeps_legacy_evidence(configured):
+    value, document, source, execute = configured
+    old = descriptor(LEGACY_REVISION)
+    document['constraints']['drawing_libraries'] = {'ink-landscape': old}
+    document['assets'].update(old['assets'])
+    result = value.render('legacy-ink', source, document)
+    assert result['technical_passed'] and execute.calls == 1
+    assert result['runtime']['drawing_libraries'] == {'ink-landscape': old}
+    assets = value._directory('legacy-ink') / 'input/scene/assets'
+    for name, raw in read_assets(source_revision=LEGACY_REVISION).items():
+        assert (assets / name).read_bytes() == raw
+    assert value.recover('legacy-ink') == result
+
+
+def test_library_usage_needs_real_render_functions_in_exact_module():
+    measured = observation(loaded=True)
+    runtime = dict(drawing_libraries=measured['drawing_libraries'], drawing_library_observation=measured)
+    assert observed_drawing_libraries(runtime) == []
+    calls = measured['api_execution']['functions']
+    for index, name in enumerate(['internalHelper', 'createStrokeGroupDocument', 'prepareCanvasLayers']):
+        calls.append(dict(function_name=name, start_offset=index, end_offset=index + 1, call_count=1))
+    assert executed_drawing_functions(runtime) == ['createStrokeGroupDocument', 'prepareCanvasLayers']
+    assert observed_drawing_libraries(runtime) == []
+    calls.append(dict(function_name='renderCanvas', start_offset=4, end_offset=10, call_count=2))
+    assert observed_drawing_libraries(runtime) == ['ink-landscape']
+    measured['api_execution']['module_sha256'] = descriptor(LEGACY_REVISION)['assets']['ink-landscape.mjs']
+    assert observed_drawing_libraries(runtime) == []
 
 
 def test_learning_capabilities_offer_fixed_local_drawing_without_changing_formal_runtime(configured):
@@ -197,7 +233,7 @@ def _native_canvas_binding(tmp_path):
     return value, document, source
 
 
-def _actual_video_host_validation(request, resources):
+def _actual_video_host_validation(request, resources, host=VIDEO_HOST):
     node = shutil.which('node')
     if node is None:
         pytest.skip('Node.js is required for the actual host validator regression')
@@ -212,9 +248,21 @@ catch(error) { process.stdout.write(JSON.stringify({accepted:false,error:String(
 """
     payload = dict(request=request, resources={name: base64.b64encode(raw).decode('ascii')
         for name, raw in resources.items()})
-    result = subprocess.run([node, '--input-type=module', '-e', script, VIDEO_HOST.resolve().as_uri()],
+    result = subprocess.run([node, '--input-type=module', '-e', script, host.resolve().as_uri()],
         input=canonical_bytes(payload), capture_output=True, timeout=15, check=True)
     return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize('host', [picture.HOST, VIDEO_HOST])
+@pytest.mark.parametrize('library', [descriptor(), descriptor(LEGACY_REVISION)])
+def test_real_hosts_bind_revision_to_the_right_module_bytes(host, library):
+    request = dict(drawing_libraries={'ink-landscape': library}, assets_sha256=library['assets'])
+    files = read_assets(source_revision=library['source_revision'])
+    resources = {'/assets/' + name: raw for name, raw in files.items()}
+    assert _actual_video_host_validation(request, resources, host)['accepted']
+    wrong = descriptor() if library['source_revision'] == LEGACY_REVISION else descriptor(LEGACY_REVISION)
+    request['drawing_libraries']['ink-landscape'] = wrong
+    assert not _actual_video_host_validation(request, resources, host)['accepted']
 
 
 def test_native_canvas_omits_unused_library_and_passes_the_actual_pinned_host(tmp_path):

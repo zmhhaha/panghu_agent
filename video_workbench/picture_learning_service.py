@@ -266,15 +266,33 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                 and 60 <= seconds <= 3600, 'picture_learning_budget_invalid')
         return dict(max_rounds=rounds, max_seconds=seconds)
 
-    def _freeze_knowledge(self, owner, experiment_id, enabled, *, prior=None):
+    def _freeze_experiment_inputs(self, owner, experiment_id, body, frozen, *, prior=None):
+        # Only new experiments reach this point. Technical retries replay
+        # their original capability and knowledge snapshots unchanged.
+        self._freeze_learning_options(body, frozen, prior=prior)
+        runtime = frozen['runtime_capabilities']
+        creation = frozen['capability_selection'].get('creation', [])
+        if ('canvas' not in runtime.get('allowed_engines', ['html-svg', 'canvas'])
+                or creation and 'canvas' not in creation):
+            removed = {name for library in runtime.pop('drawing_libraries', {}).values()
+                       for name in library['assets']}
+            if removed:
+                runtime['assets'] = {name: sha for name, sha in runtime.get('assets', {}).items()
+                                     if name not in removed}
+        frozen['library_binding'], frozen['knowledge_snapshot'] = self._freeze_knowledge(
+            owner, experiment_id, frozen['use_wikiskill'], drawing_libraries=runtime.get('drawing_libraries', {}))
+
+    def _freeze_knowledge(self, owner, experiment_id, enabled, *, prior=None, drawing_libraries=None):
         if prior is not None:
             return deepcopy(prior['library_binding']), deepcopy(prior['knowledge_snapshot'])
         if self.library_adapter is None:
             return dict(batch_id=experiment_id, use_wikiskill=enabled, release_id=None,
                         release_sha256=None, publisher_owner=None, release_sequence=None), None
         binding = self.library_adapter.pin(owner, experiment_id, use_wikiskill=enabled)
+        if enabled and drawing_libraries is None:
+            drawing_libraries = self._runtime_capabilities().get('drawing_libraries', {})
         snapshot = self.library_adapter.laboratory_snapshot(owner, binding,
-            drawing_libraries=self.renderer.capabilities().get('drawing_libraries', {})) if enabled else None
+            drawing_libraries=drawing_libraries) if enabled else None
         return binding, snapshot
 
     def start(self, owner, body):
@@ -306,17 +324,16 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             deadline_at=now+budget['max_seconds'],identities=dict(project_id=pid,experiment_id=eid))
         now=intent['created_at'];pid=intent['identities']['project_id'];eid=intent['identities']['experiment_id']
         require(self.clock()<intent['deadline_at'],'picture_learning_preparation_expired',409)
-        binding, snapshot = self._freeze_knowledge(owner, eid, enabled)
         project = dict(id=pid, owner=owner, request_id=body['request_id'], title=body['title'],
             goal=body['goal'], reference_ids=list(refs), created_at=now, updated_at=now,
             best_candidate_id=None, adopted_candidate_id=None, latest_experiment_id=eid)
         frozen = dict(goal=body['goal'], criteria=_criteria(body.get('criteria', [])),
             width=width, height=height, reference_ids=list(refs), references=references,
-            feedback='', use_wikiskill=enabled, library_binding=binding, knowledge_snapshot=snapshot,
+            feedback='', use_wikiskill=enabled,
             base_candidate_id=None, base_source=None, base_observation=None, learned_method=None,
             input_boundary='frozen_for_entire_experiment',
             runtime_capabilities=self._runtime_capabilities(), transfer_policy='manual')
-        self._freeze_learning_options(body, frozen)
+        self._freeze_experiment_inputs(owner, eid, body, frozen)
         frozen.update(self._extra_frozen(owner, body, references,
             deadline_at=now + budget['max_seconds']))
         if self.protocol is protocol:
@@ -442,8 +459,7 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             base_source=None, base_observation=None, base_candidate_id=candidate['id'],
             learned_method=None, transfer_policy='manual', transfer_approval=approval,
             runtime_capabilities=self._runtime_capabilities())
-        frozen['library_binding'], frozen['knowledge_snapshot'] = self._freeze_knowledge(owner, eid, False)
-        self._freeze_learning_options(dict(allow_probes=False, allow_collaboration=False,
+        self._freeze_experiment_inputs(owner, eid, dict(allow_probes=False, allow_collaboration=False,
             review_contract=body.get('review_contract')),
             frozen, prior=source_run['frozen'])
         run = self._new_experiment(owner, project_id, eid, body['request_id'], 'transfer', frozen, budget, now)
@@ -499,10 +515,8 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
             frozen['feedback'] = _text(body.get('feedback', ''), 8000, empty=True)
             frozen['use_wikiskill'] = body.get('use_wikiskill', True)
             require(type(frozen['use_wikiskill']) is bool)
-            frozen['library_binding'], frozen['knowledge_snapshot'] = self._freeze_knowledge(
-                owner, eid, frozen['use_wikiskill'])
             frozen['runtime_capabilities'] = self._runtime_capabilities()
-            self._freeze_learning_options(body, frozen, prior=prior['frozen'] if mode == 'continue' else None)
+            self._freeze_experiment_inputs(owner, eid, body, frozen, prior=prior['frozen'] if mode == 'continue' else None)
             frozen.update(base_source=None, base_candidate_id=None, base_observation=None, learned_method=None)
             if mode == 'continue':
                 chosen = body.get('base_candidate_id') or project['adopted_candidate_id'] or project['best_candidate_id']
@@ -699,10 +713,11 @@ class PictureLearningService(PictureSourceRecoveryMixin, LearningRecheckMixin, L
                            allowed_engines=capabilities.get('allowed_engines', ['html-svg', 'canvas']))
         if capabilities.get('execution_guidance') is not None:
             constraints['execution_guidance'] = deepcopy(capabilities['execution_guidance'])
-        if capabilities.get('drawing_libraries') is not None:
+        if capabilities.get('drawing_libraries'):
             from .ink_landscape_library import runtime_guidance
             constraints['drawing_libraries'] = deepcopy(capabilities['drawing_libraries'])
-            constraints['drawing_library_api'] = runtime_guidance()
+            constraints['drawing_library_api'] = runtime_guidance(
+                constraints['drawing_libraries']['ink-landscape']['source_revision'])
         # Runtime capability metadata is supplied as data; no drawing recipe
         # is injected by the host in place of the creator's own implementation.
         if capabilities.get('runtime_identity') is not None:

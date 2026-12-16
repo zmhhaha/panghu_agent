@@ -62,6 +62,23 @@ def _video_review_score(candidate):
     return score if type(score) in (int, float) and 0 <= score <= 100 else None
 
 
+def _drawing_runtime(db, owner, kind, run, candidate):
+    """Retrieve only the host result bound to this exact learning output."""
+    operation_id = candidate.get('render_operation_id')
+    if not operation_id or (candidate.get('source') or {}).get('engine') != 'canvas':
+        return None
+    table, artifact = ('video_operations', 'media') if kind == 'video' else ('picture_operations', 'picture')
+    sha = candidate.get(artifact + '_sha256')
+    if not sha or candidate.get('artifacts', {}).get(artifact, {}).get('sha256') != sha:
+        return None
+    row = db.execute('SELECT json_extract(document, \'$.result.runtime\') AS runtime FROM ' + table +
+        ' WHERE owner=? AND experiment_id=? AND id=? AND json_extract(document, \'$.stage\')=\'render\' '
+        'AND json_extract(document, \'$.status\')=\'completed\' '
+        'AND json_extract(document, \'$.result.technical_passed\')=1 '
+        'AND json_extract(document, \'$.result.sha256\')=?', (owner, run['id'], operation_id, sha)).fetchone()
+    return json.loads(row['runtime']) if row is not None and row['runtime'] else None
+
+
 def _video_review_provenance(db, owner, run, candidate):
     identity = candidate.get('review_operation_id')
     if candidate.get('status') != 'reviewed' or not identity:
@@ -147,6 +164,7 @@ def _iter_admitted_video_records(db, owner):
                 wikiskill_admission=admission, case_title=row['title'], case_goal=frozen.get('goal'))
             yield _record('video-work:' + candidate['id'], ADMITTED_VIDEO_WORK_KIND, content)
             description = describe_rendering_method(candidate,
+                runtime=_drawing_runtime(db, owner, 'video', run, candidate),
                 goal=frozen.get('goal'), criteria=frozen.get('criteria', []),
                 evidence_scope='sampled_frames_only')
             if description is not None:
@@ -180,6 +198,7 @@ def iter_learning_records(store, owner, kind):
                     model_opinion_is_developer_acceptance=False)
                 yield _picture_record('picture-work:' + candidate['id'], 'picture_work', content)
                 description = describe_rendering_method(candidate,
+                    runtime=_drawing_runtime(db, owner, 'picture', run, candidate),
                     goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
                     evidence_scope=content['verification_scope'])
                 if description is not None:

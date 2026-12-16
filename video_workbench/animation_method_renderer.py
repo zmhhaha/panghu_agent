@@ -479,6 +479,7 @@ class MethodAnimationRenderer:
             engine_runtime_sha256=hashlib.sha256(_read(ENGINE_RUNTIME, 1024 * 1024)).hexdigest(),
             admission_id='method-html-svg-v1@' + self.image_digest)
         engines = ['html-svg']
+        drawing_admitted = False
         if self.hyperframes:
             identity['admission_id'] = 'method-hyperframes-v3@' + self.image_digest
         if self.engine_admission_file is not None:
@@ -511,6 +512,22 @@ class MethodAnimationRenderer:
                 if self.hyperframes:
                     _require(actual['runtime'].get('project_runtime') == 'hyperframes-core-project-1',
                              'animation_method_hyperframes_admission_unproven')
+                if 'drawing_libraries' in record:
+                    # The Canvas admission probe must have drawn with these exact release bytes.
+                    from .ink_landscape_library import descriptor
+                    from .learning_drawing_libraries import observed_drawing_libraries
+                    _, binding = self._row(record['operation_id'], historical=True)
+                    measured = binding['request']
+                    _require(self.hyperframes and engine == 'canvas'
+                        and record['drawing_libraries'] == {'ink-landscape': descriptor()}
+                        and measured.get('drawing_libraries') == record['drawing_libraries']
+                        and measured.get('host_sha256') == identity['host_sha256']
+                        and measured.get('engine_runtime_sha256') == identity['engine_runtime_sha256']
+                        and measured.get('project_runtime_sha256') == admission['project_runtime_sha256']
+                        and measured.get('hyperframes_core_sha256') == HYPERFRAMES_CORE_SHA256
+                        and observed_drawing_libraries(actual['runtime']) == ['ink-landscape'],
+                        'animation_method_drawing_library_admission_unproven')
+                    drawing_admitted = True
             if 'three' in evidence:
                 _require({'three.module.min.js', 'three.LICENSE.txt'} <= assets.keys(),
                          'animation_method_render_assets_missing')
@@ -550,8 +567,17 @@ class MethodAnimationRenderer:
                 and actual['runtime'].get('authoring_libraries') == value['authoring_libraries']
                 and actual['technical']['evidence_sha256'] == evidence['evidence_sha256'],
                 'animation_method_authoring_library_admission_unproven')
-            return value
+            capabilities = value
+        if drawing_admitted:
+            from .formal_drawing_libraries import enable_in_capabilities as enable_drawing
+            return enable_drawing(capabilities)
         return capabilities
+
+    def _admit_drawing_libraries(self, libraries, capabilities):
+        from .ink_landscape_library import descriptor
+        _require(self.hyperframes and libraries == {'ink-landscape': descriptor()}
+                 and (capabilities.get('drawing_libraries') == libraries or 'canvas' in self.candidate_engines),
+                 'animation_method_render_asset_not_admitted', 422)
 
     def _directory(self, operation_id):
         _require(type(operation_id) is str and _OP.fullmatch(operation_id),
@@ -610,6 +636,26 @@ class MethodAnimationRenderer:
                  'animation_method_render_engine_not_admitted', 422)
         payload = _validate_source_output(source, context)
         asset_checksums = self._static_asset_checksums(context)
+        from .learning_drawing_libraries import drawing_libraries
+        from .animation_creation_selection import validate_drawing_source
+        drawing = drawing_libraries(bounds.get('drawing_libraries'), context['assets'])
+        request_assets = dict(context['assets'])
+        choice = bounds.get('drawing_library', 'auto')
+        validate_drawing_source(choice, payload)
+        if drawing:
+            self._admit_drawing_libraries(drawing, capabilities)
+            ink_assets = drawing['ink-landscape']['assets']
+            asset_checksums.update(ink_assets)
+            # Freeze the full offer in the input. Only materialize a selected Canvas dependency.
+            if not any(name in text for name in ink_assets for text in payload['files'].values()):
+                for name in ink_assets:
+                    request_assets.pop(name, None)
+                drawing = {}
+            else:
+                _require(payload['engine'] == 'canvas', 'animation_method_render_asset_not_admitted', 422)
+        else:
+            _require(choice != 'ink-landscape' and not any('ink-landscape.mjs' in text
+                for text in payload['files'].values()), 'animation_method_drawing_library_not_admitted', 422)
         libraries = bounds.get('authoring_libraries')
         if libraries is not None:
             from .animejs_library import ASSETS as ANIME_ASSETS, validate_libraries, read_assets
@@ -653,7 +699,7 @@ class MethodAnimationRenderer:
                  for name, text in payload['files'].items()}
         request = dict(schema='video.animation-method-render-request.v1',
             constraints={key: bounds[key] for key in ('width', 'height', 'fps', 'duration_seconds')},
-            files_sha256=files, assets_sha256=context['assets'], sound_events=events,
+            files_sha256=files, assets_sha256=request_assets, sound_events=events,
             sound_events_sha256=digest(events),
             host_sha256=hashlib.sha256(_read(self._host_path(), 1024 * 1024)).hexdigest(),
             image_digest=self.image_digest, max_frames=MAX_FRAMES,
@@ -676,6 +722,8 @@ class MethodAnimationRenderer:
             request.update(schema='video.animation-method-render-request.v4', authoring_libraries=libraries)
         if generated is not None:
             request.update(schema='video.animation-method-render-request.v5', generated_resources=generated)
+        if drawing:
+            request['drawing_libraries'] = drawing
         request['identity'] = digest(request)
         return dict(schema='video.animation-method-render-binding.v1',
             operation_id=operation_id, source=payload, source_sha256=source_sha256(payload),
@@ -761,6 +809,10 @@ class MethodAnimationRenderer:
             for name, text in binding['source']['files'].items():
                 _write(root / 'input/scene' / name, text.encode())
             resource_assets = {}
+            if binding['request'].get('drawing_libraries'):
+                from .ink_landscape_library import read_assets
+                library = binding['request']['drawing_libraries']['ink-landscape']
+                resource_assets.update(read_assets(source_revision=library['source_revision']))
             for descriptor in binding['request'].get('generated_resources', []):
                 resource_assets.update(self.generated_resource_resolver(descriptor))
             for name, expected in binding['request']['assets_sha256'].items():
@@ -821,6 +873,12 @@ class MethodAnimationRenderer:
                  and receipt.get('host_sha256') == request['host_sha256']
                  and receipt.get('image_digest') == binding['image_digest'],
                  'animation_method_render_receipt_invalid')
+        if request.get('drawing_libraries'):
+            from .learning_drawing_libraries import validate_observation
+            validate_observation(receipt.get('drawing_library_observation'), request['drawing_libraries'])
+        else:
+            _require('drawing_library_observation' not in receipt,
+                     'learning_drawing_library_evidence_invalid', 409)
         if authoring_aware:
             observation = receipt.get('authoring_library_observation', {})
             scripts = observation.get('loaded_scripts')
@@ -1103,6 +1161,10 @@ class MethodAnimationRenderer:
                 previous_runtime = json.loads(bytes(row['result'])).get('runtime', {})
             except (TypeError, ValueError):
                 pass
+        if ('drawing_libraries' in binding['request'] and receipt
+                and (row['proof_sha256'] is None or 'drawing_libraries' in previous_runtime)):
+            result['runtime'].update(drawing_libraries=deepcopy(binding['request']['drawing_libraries']),
+                drawing_library_observation=deepcopy(receipt['drawing_library_observation']))
         if inventory and (row['proof_sha256'] is None or 'library_inventory' in previous_runtime):
             result['runtime']['library_inventory'] = inventory
         # Preserve the immutable historical result/proof shape in the private

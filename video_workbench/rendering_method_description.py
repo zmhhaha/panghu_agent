@@ -31,7 +31,32 @@ def rendering_method_guidance():
     ])
 
 
-def describe_rendering_method(candidate, *, goal, criteria, evidence_scope):
+def _effect_runtime(candidate, demonstrations):
+    for sample in demonstrations:
+        origin = sample.get('provenance', {})
+        media = candidate.get('media', {}).get('sha256')
+        if (origin.get('candidate_id') == candidate.get('id') and candidate.get('operation_id')
+                and origin.get('render_operation_id') == candidate['operation_id']
+                and media and sample.get('media', {}).get('sha256') == media
+                and sample.get('technical', {}).get('status') == 'passed'
+                and candidate.get('technical', {}).get('status') == 'passed'
+                and sample.get('source', {}).get('engine') == 'canvas'):
+            return sample.get('runtime')
+
+
+def _drawing_execution(runtime):
+    if type(runtime) is not dict or runtime.get('engine') != 'canvas' or not runtime.get('drawing_libraries'):
+        return None
+    from .learning_drawing_libraries import observed_drawing_libraries, executed_drawing_functions
+    if 'ink-landscape' not in observed_drawing_libraries(runtime):
+        return None
+    observation = runtime['drawing_library_observation']
+    return dict(library_id='ink-landscape', descriptor_sha256=digest(runtime['drawing_libraries']['ink-landscape']),
+        observation_sha256=digest(observation), functions=executed_drawing_functions(runtime),
+        scope=observation['api_execution']['scope'])
+
+
+def describe_rendering_method(candidate, *, goal, criteria, evidence_scope, runtime=None, demonstrations=()):
     """Derive only facts already present in the captured candidate.
 
     Missing declarations remain missing. Source identity and method references
@@ -46,7 +71,7 @@ def describe_rendering_method(candidate, *, goal, criteria, evidence_scope):
     declaration = (method.get('technique') if type(method) is dict else None)
     if declaration is None and type(strategy) is dict:
         declaration = strategy.get('description')
-    return dict(schema=SCHEMA,
+    description = dict(schema=SCHEMA,
         visual_goal=dict(goal=deepcopy(goal), criteria=deepcopy(criteria)),
         mechanism=dict(declaration=deepcopy(declaration),
             method_sha256=digest(method) if method is not None else None,
@@ -64,3 +89,10 @@ def describe_rendering_method(candidate, *, goal, criteria, evidence_scope):
             artistic_acceptance='not_established_by_this_description',
             original_backend='unknown'),
         extraction_guidance=rendering_method_guidance())
+    if source.get('engine') == 'canvas':
+        runtime = runtime or _effect_runtime(candidate, demonstrations)
+        execution = _drawing_execution(runtime)
+        if execution:
+            description['implementation']['drawing_library_execution'] = execution
+            description['runtime_requirements']['drawing_libraries'] = deepcopy(runtime['drawing_libraries'])
+    return description

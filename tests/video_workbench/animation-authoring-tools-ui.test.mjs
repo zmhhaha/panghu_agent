@@ -167,6 +167,25 @@ test('cards without a confirmed sample retain two pending rows without inferred 
   }
 });
 
+test('only rendered Canvas usage adds ink-landscape to its existing badge and gallery search',()=>{
+  const canvas={engine_status:'rendered',engine:'canvas',drawing_library:'ink-landscape'};
+  const usage={drawing_libraries:['ink-landscape']};
+  for(const sample of [{...canvas,...usage},{...canvas,best_candidate:usage}]) {
+    const [creation,motion]=renderCapabilityLabels(labelDocument(),sample).children;
+    assert.equal(creation.textContent,'画面创作：Canvas 2D · ink-landscape');
+    assert.equal(creation.children[1].children[0].dataset.renderEngine,'canvas');
+    assert.equal(motion.textContent,'动作编排：未记录');
+    assert.equal(matchesVisualCreation(sample,'ink-landscape'),false);
+    assert.match(toolSearchText(sample),/ink-landscape.*水墨/);
+    assert.doesNotMatch(renderCapabilityLabels(labelDocument(),sample,true).textContent,/ink-landscape/);
+  }
+  for(const sample of [canvas,{...canvas,...usage,engine:'three'},{...canvas,...usage,engine_status:'unverified'},
+    {...canvas,best_candidate:{...usage,engine_status:'unverified'}},{...canvas,drawing_libraries:{'ink-landscape':{}}}]) {
+    assert.doesNotMatch(renderCapabilityLabels(labelDocument(),sample).textContent,/ink-landscape/);
+    assert.doesNotMatch(toolSearchText(sample),/ink-landscape/);
+  }
+});
+
 test('Manim resource request is opt-in and bounded independently of total duration',()=>{
   assert.deepEqual(resourceAuthoringRequest({},24),{});
   assert.deepEqual(resourceAuthoringRequest({use_manim_resource:'on',manim_resource_seconds:'2'},24),
@@ -193,6 +212,42 @@ function authoringForm() {
 const allCapabilities={enabled:true,allowed_engines:['html-svg','canvas','three'],
   motion_tools:['native-js','gsap','animejs'],resource_authoring:{manim:{enabled:true}},
   authoring_libraries:{animejs:{version:'4.5.0'}}};
+
+test('Canvas drawing choice is gated by library availability and never replaces motion or creates an engine',()=>{
+  const view=authoringForm(),canvas=view.input('creation_canvas'),three=view.input('creation_three');
+  const drawing=view.all().find(node=>node.id==='experiment-drawing-library');
+  const label=view.all().find(node=>node.children.includes(drawing));
+  const available={...allCapabilities,drawing_libraries:{'ink-landscape':{version:'pinned'}}};
+  view.controls.update(available,false);
+  assert.equal(label.hidden,true);
+  canvas.checked=true;canvas.handlers.change();
+  assert.equal(label.hidden,false);assert.equal(drawing.value,'auto');
+  assert.deepEqual(drawing.children.map(option=>option.value),['auto','native','ink-landscape']);
+  assert.equal(Object.hasOwn(view.controls.requestFields,'drawing_library'),false);
+  for(const descriptor of [undefined,false,[],null,{enabled:false}]) {
+    view.controls.update({...allCapabilities,drawing_libraries:{'ink-landscape':descriptor}},false);
+    assert.equal(label.hidden,true);
+  }
+  view.controls.update(available,false);
+  three.checked=true;three.handlers.change();
+  view.input('motion_gsap').checked=true;
+  for(const choice of ['ink-landscape','native']) {
+    drawing.value=choice;drawing.handlers.change();
+    assert.equal(three.checked,false);assert.equal(three.disabled,true);
+    assert.deepEqual(resourceAuthoringRequest(view.controls.requestFields,12),{
+      drawing_library:choice,capability_selection:{creation:['canvas'],motion:['gsap']}});
+  }
+  view.controls.update(available,true);assert.equal(drawing.disabled,true);
+  view.controls.update(available,false);
+  canvas.checked=false;canvas.handlers.change();
+  assert.equal(label.hidden,true);assert.equal(drawing.value,'auto');assert.equal(three.disabled,false);
+  assert.equal(Object.hasOwn(view.controls.requestFields,'drawing_library'),false);
+  assert.throws(()=>resourceAuthoringRequest({creation_three:true,drawing_library:'ink-landscape'},12));
+  assert.throws(()=>resourceAuthoringRequest({creation_canvas:true,drawing_library:'unknown'},12));
+  assert.throws(()=>resourceAuthoringRequest({creation_canvas:true,drawing_library:['native']},12));
+  assert.throws(()=>resourceAuthoringRequest({creation_canvas:true,drawing_library:'ink-landscape',
+    use_manim_resource:'on',manim_resource_seconds:'2'},12));
+});
 
 test('new experiments expose two peer capability groups with automatic selection and no Manim parent disclosure',()=>{
   const view=authoringForm(),groups=view.all().filter(row=>row.tagName==='fieldset');

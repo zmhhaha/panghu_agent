@@ -423,6 +423,7 @@ class AnimationWikiSkillStore:
 
     def publish(self, owner, job_id, token, result):
         from .wikiskill_animation_targets import freeze_animation_objectives
+        from .wikiskill_canvas_library import attach_canvas_library
         from .wikiskill_video_catalog import attach_cases
 
         operation = self.operation(owner, job_id, token)
@@ -443,6 +444,7 @@ class AnimationWikiSkillStore:
                 result = merge_incremental_patch(result, operation['incremental_plan'], base, old, source,
                     input_document=full_input, compilation_revision='4')
                 result = attach_cases(result, source)
+                result = attach_canvas_library(result, source)
                 if operation.get('freeze_objectives') is True:
                     result = freeze_animation_objectives(result,
                         include_production_scope=operation.get('freeze_production_scope') is True)
@@ -477,6 +479,7 @@ class AnimationWikiSkillStore:
 
     def _full_result(self, operation, result, revision, *, check_archive=False):
         from .wikiskill_animation_targets import freeze_animation_objectives
+        from .wikiskill_canvas_library import attach_canvas_library
         from .wikiskill_publication import snapshot_input
         from .wikiskill_video_catalog import attach_cases
         from agent_service.animation_wikiskill_contract import REQUIRED_VIDEO_EVIDENCE
@@ -484,17 +487,20 @@ class AnimationWikiSkillStore:
         document, checksum = operation['input_document'], operation['input_sha256']
         result = validate_result(result, checksum, document, compilation_revision=revision)
         has_cases = any(row['kind'] in REQUIRED_VIDEO_EVIDENCE for row in document['records'])
-        if has_cases or check_archive:
+        has_library = any(row['kind'] == 'drawing_library' for row in document['records'])
+        if has_cases or has_library or check_archive:
             with self.snapshot(operation['owner'], operation['snapshot_id'], compilation_revision=revision) as source:
                 if check_archive:
                     require(snapshot_input(source, note=document['note']) == document,
                             'animation_wikiskill_snapshot_changed', 409)
                 if has_cases:
                     result = attach_cases(result, source)
+                if has_library:
+                    result = attach_canvas_library(result, source)
         if operation.get('freeze_objectives') is True:
             result = freeze_animation_objectives(result,
                 include_production_scope=operation.get('freeze_production_scope') is True)
-        if has_cases or operation.get('freeze_objectives') is True:
+        if has_cases or has_library or operation.get('freeze_objectives') is True:
             result = validate_result(result, checksum, document, compilation_revision=revision,
                 require_admitted_video_evidence=True)
         return result
@@ -525,6 +531,35 @@ class AnimationWikiSkillStore:
             value['stopped_full_recovery'] = receipt
             self._save(db, value)
             return receipt
+
+    def _publish_canvas_update(self, base, source, document, result):
+        """Commit the validated local addition with an explicit no-model receipt."""
+        owner = base['owner']
+        with self._transaction() as db:
+            current = db.execute('SELECT release_id FROM wikiskill_active WHERE owner=?', (owner,)).fetchone()
+            require(current is not None and current[0] == base['id']
+                and self._release(db, owner, current[0]) == base, 'animation_wikiskill_base_changed', 409)
+            require(db.execute("SELECT id FROM wikiskill_jobs WHERE owner=? AND state NOT IN ('published','failed')",
+                (owner,)).fetchone() is None, 'animation_wikiskill_publication_in_progress', 409)
+            require(document['snapshot'] == source['snapshot'] and document['snapshot']['owner'] == owner
+                and result['input_sha256'] == digest(document) and result['snapshot_sha256'] == source['snapshot']['sha256'],
+                'animation_wikiskill_input_binding_mismatch', 409)
+            now, job_id, request_id = self.clock(), str(uuid4()), str(uuid4())
+            request = dict(request_id=request_id, base_release_id=base['id'], base_sha256=base['sha256'],
+                action='canvas_library_only', input_sha256=result['input_sha256'])
+            job = dict(schema=JOB_SCHEMA, id=job_id, owner=owner, request_id=request_id, request_sha256=digest(request),
+                state='published', operation_id=job_id, job_id=None, snapshot_id=source['snapshot']['id'],
+                snapshot_sha256=source['snapshot']['sha256'], input_sha256=result['input_sha256'],
+                input_document=document, input_refs=None, error=None, created_at=now, updated_at=now,
+                remote_state=None, remote_stop_proven=False, remote_receipt=None, submission_attempted=False,
+                no_model_request=True, compilation_mode='canvas_library_only', library_update=request)
+            db.execute('INSERT INTO wikiskill_snapshots VALUES (?,?,?,?)',
+                (job['snapshot_id'], owner, job['snapshot_sha256'], _json(source)))
+            release = self._commit_release(db, job, result)
+            job['release_id'] = release['id']
+            db.execute('INSERT INTO wikiskill_jobs VALUES (?,?,?,?,?,?,?,?)',
+                (job_id, owner, request_id, job['request_sha256'], job['state'], None, 0, _json(job)))
+            return release
 
     def _commit_release(self, db, value, result):
         owner, job_id = value['owner'], value['id']

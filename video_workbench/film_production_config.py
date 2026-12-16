@@ -116,7 +116,8 @@ class FilmProductionSettings:
                 expected_assets.update(ANIME_ASSETS)
             if capabilities.get('drawing_libraries'):
                 from .ink_landscape_library import read_assets as read_drawing_assets
-                drawing_assets = read_drawing_assets()
+                revision = capabilities['drawing_libraries']['ink-landscape']['source_revision']
+                drawing_assets = read_drawing_assets(source_revision=revision)
                 expected_assets.update({name: hashlib.sha256(raw).hexdigest() for name, raw in drawing_assets.items()})
                 if any(assets.get('assets/' + name) != raw for name, raw in drawing_assets.items()):
                     raise ValueError()

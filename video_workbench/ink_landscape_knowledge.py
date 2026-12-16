@@ -25,7 +25,7 @@ def _require(value):
         raise ServiceError('ink_landscape_publication_source_invalid', 422)
 
 
-def _source_records(library, files):
+def _source_records(library, files, *, api_functions=None, runtime_api=None):
     _require(type(library) is dict and bool(library) and type(files) is dict and bool(files))
     library = deepcopy(library)
     fingerprint = digest(library)
@@ -57,12 +57,18 @@ def _source_records(library, files):
     add(prefix + ':manifest', 'drawing_library', dict(
         schema=SOURCE_SCHEMA, library_id=LIBRARY_ID, descriptor=library,
         descriptor_sha256=fingerprint,
+        **(dict(api_functions=api_functions, runtime_api=runtime_api, skill_id='canvas-ink-landscape')
+            if api_functions else {}),
         documentation=[dict(path=path, sha256=hashlib.sha256(text.encode('utf-8')).hexdigest())
                        for path, text in sorted(files.items())],
         runtime_requirements=dict(engines=['canvas'], drawing_libraries={LIBRARY_ID: library}),
         evidence_scope=SCOPE, artistic_acceptance=False,
         static_visual_acceptance=False, continuous_motion_verified=False, audio_verified=False,
         limitations=[
+            'The host assembles the optional canvas-ink-landscape entry under Canvas from the frozen portable '
+            'Skill and execution evidence. Leave this ID and name for the host. Distinguish generic Canvas '
+            'techniques from library-specific lessons. Only drawing_library_execution proves an exported '
+            'function ran in a captured learning work. Do not infer use from the subject, imports or available tools.',
             'These exact image-owned documents and reading notes are publication evidence, not an already published Skill.',
             'A library name, documented technique or successful code build does not establish visual similarity, '
             'static artistic acceptance, continuous motion, sound quality or developer adoption.',
@@ -76,8 +82,9 @@ def _source_records(library, files):
 
 def capture_ink_landscape_records():
     """Read only the package shipped in this image, when publication is started."""
-    from .ink_landscape_library import descriptor, read_publication_files
-    return _source_records(descriptor(), read_publication_files())
+    from .ink_landscape_library import descriptor, manifest, read_publication_files, runtime_guidance
+    return _source_records(descriptor(), read_publication_files(), api_functions=manifest()['api_functions'],
+        runtime_api=runtime_guidance())
 
 
 def with_ink_landscape_records(capture):
@@ -103,11 +110,11 @@ def capture_free_composition_records(directory=None):
     reference-image dependency. The PNG is verified but not injected as an
     input image, and static execution does not establish artistic acceptance.
     """
-    from .ink_landscape_library import _read, descriptor
+    from .ink_landscape_library import _read, descriptor, LEGACY_REVISION
     root = Path(directory) if directory is not None else FREE_COMPOSITION_ROOT
     raw = _read(root, 'manifest.json', FREE_COMPOSITION_MANIFEST_SHA256, 16 * 1024)
     provenance = json.loads(raw)
-    library = descriptor()
+    library = descriptor(source_revision=LEGACY_REVISION)
     _require(provenance.get('schema') == 'video.free-composition-publication-source.v1'
         and provenance.get('case_id') == 'rain-cleared-river-20261120'
         and provenance.get('source_revision') == library['source_revision']

@@ -355,13 +355,14 @@ class SceneSpaceRenderer:
         assets=document.get('assets',bounds.get('assets',{}))
         from .ink_landscape_library import descriptor
         from .learning_drawing_libraries import drawing_libraries
-        library=descriptor();offered=dict(caps.get('assets',{}),**library['assets'])
+        declared=bounds.get('drawing_libraries')
+        selected=drawing_libraries(declared,assets) if declared is not None else {}
+        library=selected.get('ink-landscape',descriptor())
+        offered=dict(caps.get('assets',{}),**library['assets'])
         _require(type(assets) is dict and all(offered.get(name)==sha for name,sha in assets.items()),
             'scene_space_assets_not_admitted',409)
         assets=deepcopy(assets)
         uses_ink=any('ink-landscape.mjs' in content for content in payload['files'].values())
-        declared=bounds.get('drawing_libraries')
-        selected=drawing_libraries(declared,assets) if declared is not None else {}
         if uses_ink:
             _require(selected=={'ink-landscape':library},'scene_space_drawing_library_not_declared')
         else:
@@ -495,7 +496,8 @@ class SceneSpaceRenderer:
                 _write(directory/'input/scene'/name,text.encode('utf-8'))
             for name,sha in binding['request']['assets_sha256'].items():
                 from .ink_landscape_library import descriptor,read_assets
-                raw=(read_assets()[name] if name in descriptor()['assets']
+                raw=(read_assets(source_revision=binding['request']['drawing_libraries']['ink-landscape']['source_revision'])[name]
+                    if name in descriptor()['assets']
                     else self.runtime_renderer._read_static_asset(name))
                 _require(_hash(raw)==sha,'scene_space_asset_changed',409)
                 _write_render_asset(directory/'input/scene/assets'/name,raw)

@@ -117,21 +117,60 @@ def test_publication_has_all_actual_readings_and_new_revision_api_documents():
     assert sum(text.count('阅读状态：') for text in texts) == 100
     code = '''
 const ink = await import(process.argv[1]);
-console.log(JSON.stringify({ids:ink.TECHNIQUE_READINGS.map(row=>row.id),
- sources:ink.TECHNIQUE_READING_SOURCES.length,
+const old = await import(process.argv[2]);
+console.log(JSON.stringify({ids:old.TECHNIQUE_READINGS.map(row=>row.id),
+ sources:old.TECHNIQUE_READING_SOURCES.length, includesReadings:'TECHNIQUE_READINGS' in ink,
+ api:Object.keys(ink).filter(name=>typeof ink[name]==='function').sort(),
  newApis:['createBarkDocument','createSurfaceCunDocument','createPointTextureDocument']
    .map(name=>typeof ink[name])}));
 '''
     result = subprocess.run(['node', '--input-type=module', '-e', code,
-        (ink.ROOT / 'ink-landscape.mjs').as_uri()],
+        (ink.ROOT / 'ink-landscape.mjs').as_uri(),
+        (ink.ROOT / 'archive' / ink.LEGACY_REVISION / 'ink-landscape.mjs').as_uri()],
         capture_output=True, text=True, check=True, timeout=30)
     actual = json.loads(result.stdout)
     assert set(reading_ids) == set(actual['ids']) and actual['sources'] == 80
+    assert not actual['includesReadings'] and actual['api'] == ink.manifest()['api_functions']
+    assert {'composeInkScene', 'prepareCanvasLayers', 'renderInkProcess'} <= set(actual['api'])
     assert actual['newApis'] == ['function'] * 3
     assert {'docs/bark-document.md', 'docs/line-texture-revision.md',
         'docs/point-texture-revision.md', 'docs/existing-technique-revision.md'} <= set(files)
     assert '不是全书通读' in files['docs/learning/jieziyuan.md']
     assert ink.manifest()['publication_scope']['source_revision'] == ink.SOURCE_REVISION
+
+
+def test_pinned_ink_layers_accept_documented_refined_rendering_and_time():
+    code = '''
+const ink = await import(process.argv[1]);
+const options = {width:120,height:80,seed:12};
+const points = [{x:10,y:10},{x:70,y:45}];
+const line = ink.createStrokeGroupDocument([{id:'line',strokes:[{id:'one',points}]}],options);
+const scene = ink.composeInkScene([{namespace:'front',source:line},{namespace:'back',source:line}],options);
+const wet = ink.createInkProcessDocument([{id:'wash',at:1,strokes:[{points}]}],
+  {...options,wetModel:'settling-v1'}).result;
+const prepared = ink.prepareCanvasLayers([scene,wet]);
+const frames = [0,1,0].map(time=>ink.rasterizeInkProcess(wet,{time,profile:'refined'}));
+console.log(JSON.stringify({marks:scene.marks.length,width:prepared.width,
+  active:frames.map(f=>f.activeLayers),settled:frames.every(f=>!!f.settledDensity)}));
+'''
+    result = subprocess.run(['node', '--input-type=module', '-e', code,
+        (ink.ROOT / 'ink-landscape.mjs').as_uri()], capture_output=True, text=True, check=True, timeout=30)
+    assert json.loads(result.stdout) == {'marks': 2, 'width': 120, 'active': [0, 1, 0], 'settled': True}
+    for option in ('prepareCanvasLayers', 'settling-v1', 'refined'):
+        assert option in ink.runtime_guidance() and option not in ink.runtime_guidance(ink.LEGACY_REVISION)
+
+
+def test_frozen_revision_is_replayable_but_assets_cannot_cross_revisions():
+    old = ink.descriptor(ink.LEGACY_REVISION)
+    raw = ink.read_assets(source_revision=ink.LEGACY_REVISION)
+    assert old['assets'] == {k: hashlib.sha256(v).hexdigest() for k, v in raw.items()}
+    assert old['version'] == ink.VERSION and old['assets'] != ink.ASSETS
+    assert ink.validate_descriptor(old, old['assets']) == old
+    assert len(ink.read_skill_files(source_revision=ink.LEGACY_REVISION)) == 5
+    assert 'docs/learning/README.md' in ink.read_publication_files(source_revision=ink.LEGACY_REVISION)
+    for library, assets in [(old, ink.ASSETS), (ink.descriptor(), old['assets'])]:
+        with pytest.raises(ServiceError, match='not_admitted'):
+            ink.validate_descriptor(library, assets)
 
 
 def test_skill_files_and_dependency_descriptor_bind_actual_assets():

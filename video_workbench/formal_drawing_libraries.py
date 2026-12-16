@@ -90,6 +90,7 @@ def compact_module_runtime_guidance(capabilities):
 
 def attach_drawing_libraries(core, capabilities):
     """Supply API custody and module lifecycle, never an artistic composition."""
+    from .ink_landscape_library import process_guidance
     from .mixed_rendering import validate_core_task
     core = validate_core_task(core)
     libraries = capabilities.get('drawing_libraries')
@@ -131,8 +132,8 @@ def attach_drawing_libraries(core, capabilities):
         'place that cache with native drawImage transforms. Default clear:true paints document paper. Document creation alone '
         'does not draw. Each stroke-group document supports at most 512 groups and 512 total '
         'strokes, each with 2..4096 points. Split documents/buffers when needed without replacing '
-        'the artwork with a technical demo. renderInkProcess accepts only time?/cellSize? and '
-        'paints paper; it does not accept clear:false or paperTexture. Its raster budget is '
+        'the artwork with a technical demo. '
+        + process_guidance(libraries['ink-landscape']['source_revision']) + 'The wet ink raster budget is '
         'ceil(width/cellSize)*ceil(height/cellSize)<=262144 (default cellSize=2). '
         'Choose the composition and tools yourself. Library availability, import and function '
         'execution are separate from visible contribution and artistic quality.\n'

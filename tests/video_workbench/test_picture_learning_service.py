@@ -251,6 +251,55 @@ def test_picture_transfer_keeps_runtime_api_without_original_goal_or_knowledge(
     assert bool(knowledge_reads) is use_wikiskill
 
 
+def test_picture_reselects_ink_knowledge_only_when_canvas_is_allowed(system, tmp_path, monkeypatch):
+    from video_workbench.ink_landscape_library import descriptor
+    from test_ink_landscape_knowledge import _adapter, _delivered_files, _published
+
+    service, author, _, renderer = system
+    library, release = descriptor(), _published()
+    caps = dict(renderer.capabilities(), assets=library['assets'], drawing_libraries={'ink-landscape': library})
+    monkeypatch.setattr(renderer, 'capabilities', lambda: deepcopy(caps))
+    service.library_adapter = _adapter(tmp_path, release, [])
+    project, _ = start(service, use_wikiskill=True, capability_selection=dict(creation=['canvas']))
+    finish(service, project)
+    first = author.uploads[0][0]
+    package_sha = release['packages'][-1]['sha256']
+    assert first['constraints']['drawing_libraries'] == {'ink-landscape': library}
+    assert _delivered_files(first['knowledge_snapshot'], package_sha)
+    new = service.next_experiment('developer', project['id'], dict(request_id=uuid4().hex, mode='continue',
+        use_wikiskill=True, capability_selection=dict(creation=['html-svg'])))
+    service.advance('developer', new['latest_experiment_id'])
+    second = author.uploads[-1][0]
+    assert second['constraints']['allowed_engines'] == ['html-svg']
+    assert 'drawing_libraries' not in second['constraints'] and 'drawing_library_api' not in second['constraints']
+    assert not set(library['assets']).intersection(second['assets'])
+    assert second['knowledge_snapshot']['pages'] and not _delivered_files(second['knowledge_snapshot'], package_sha)
+    assert _delivered_files(first['knowledge_snapshot'], package_sha)
+
+
+def test_picture_retry_reuses_original_ink_knowledge_and_bytes(system, tmp_path, monkeypatch):
+    from video_workbench.ink_landscape_library import descriptor
+    from test_ink_landscape_knowledge import _adapter, _published
+
+    service, _, _, renderer = system
+    library = descriptor()
+    caps = dict(renderer.capabilities(), assets=library['assets'], drawing_libraries={'ink-landscape': library})
+    monkeypatch.setattr(renderer, 'capabilities', lambda: deepcopy(caps))
+    reads = []
+    service.library_adapter = _adapter(tmp_path, _published(), reads)
+    renderer.fail = True
+    project, _ = start(service, use_wikiskill=True)
+    finish(service, project)
+    before = service.store.read('experiments', 'developer', project['latest_experiment_id'])['frozen']
+    caps.update(allowed_engines=['html-svg'], assets={})
+    caps.pop('drawing_libraries')
+    reads.clear()
+    retry = service.next_experiment('developer', project['id'], dict(request_id=uuid4().hex, mode='retry'))
+    after = service.store.read('experiments', 'developer', retry['latest_experiment_id'])['frozen']
+    assert before == after and reads == []
+    assert after['runtime_capabilities']['drawing_libraries'] == {'ink-landscape': library}
+
+
 def test_owner_isolation_idempotency_and_read_only_catalog(system):
     service, author, _, _ = system
     project, body = start(service)

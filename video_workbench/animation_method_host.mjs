@@ -26,6 +26,54 @@ export function validateAuthoringLibraries(request,resources){
  return expected;
 }
 
+const INK_ASSETS=['ink-landscape.mjs','ink-landscape.LICENSE.txt'];
+export function validateDrawingLibraries(request,resources){
+ const libraries=request.drawing_libraries;
+ if(libraries===undefined){
+  if(INK_ASSETS.some(name=>resources.has('/assets/'+name)||request.assets_sha256?.[name]!==undefined))
+   throw Error('method_drawing_library_not_declared');
+  return null;
+ }
+ // The trusted adapter pins the release in the authenticated request. Verify
+ // the descriptor, both packaged files and the exact module executed by V8.
+ const library=libraries?.['ink-landscape'];
+ if(!/^video\.animation-method-render-request\.v[345]$/.test(request.schema)||request.engine!=='canvas'
+  ||typeof library?.version!=='string'||!library.version.trim()
+  ||typeof library.source_revision!=='string'||!/^[0-9a-f]{40}$/.test(library.source_revision)
+  ||!isDeepStrictEqual(libraries,{'ink-landscape':{schema:'video.learning-drawing-library.v1',
+   library_id:'ink-landscape',version:library.version,source_revision:library.source_revision,
+   license:'MIT',role:'drawing',engines:['canvas'],entrypoint:'./assets/ink-landscape.mjs',
+   assets:Object.fromEntries(INK_ASSETS.map(name=>[name,request.assets_sha256?.[name]]))}}))
+  throw Error('method_drawing_library_invalid');
+ for(const [name,sha] of Object.entries(library.assets)){
+  if(typeof sha!=='string'||!/^[0-9a-f]{64}$/.test(sha)||!resources.has('/assets/'+name)
+   ||hash(resources.get('/assets/'+name))!==sha)throw Error('method_drawing_library_asset_changed');
+ }
+ return libraries;
+}
+
+export async function collectDrawingExecution(session,origin,moduleSha,previous=[]){
+ const {result}=await session.send('Profiler.takePreciseCoverage');
+ const observed=new Map(previous.map(row=>[row.start_offset+':'+row.end_offset,row]));
+ for(const script of result){
+  if(script.url!==origin+'/assets/ink-landscape.mjs')continue;
+  const {scriptSource}=await session.send('Debugger.getScriptSource',{scriptId:script.scriptId});
+  if(hash(scriptSource)!==moduleSha)throw Error('method_drawing_coverage_source_changed');
+  for(const fn of script.functions){
+   const range=fn.ranges[0];
+   if(!fn.functionName||!range||range.count===0)continue;
+   const {startOffset:start,endOffset:end,count}=range;
+   const key=start+':'+end,calls=(observed.get(key)?.call_count??0)+count;
+   if(typeof fn.functionName!=='string'||fn.functionName.length>200||!Number.isSafeInteger(count)||count<1
+    ||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=end||end>scriptSource.length
+    ||end>2*1024*1024||!Number.isSafeInteger(calls))throw Error('method_drawing_coverage_invalid');
+   observed.set(key,{function_name:fn.functionName,start_offset:start,end_offset:end,call_count:calls});
+   if(observed.size>1024)throw Error('method_drawing_coverage_invalid');
+  }
+ }
+ return [...observed.values()].sort((a,b)=>a.start_offset-b.start_offset||a.end_offset-b.end_offset);
+}
+
 const MANIM_HELPERS={
  'manim_frame_layer.mjs':'de34dea66d0ce8449080b35668f38b4e1ed6ae55e10690d9a3f1b118bb07fa51',
  'manim_method_frames.mjs':'6c1d5cd90cbfbe862a646b014ad988a6637c5b74a9af1cb7bd4d5513a8606bfc'};
@@ -142,6 +190,8 @@ export async function captureMethodFrames({chromium,request,resources,root,engin
  const authoringAware=request.schema==='video.animation-method-render-request.v4'||(resourceAware&&!!request.authoring_libraries);
  const projectAware=resourceAware||authoringAware||request.schema==='video.animation-method-render-request.v3';
  const authoringLibraries=authoringAware?validateAuthoringLibraries(request,resources):null;
+ const drawingLibraries=validateDrawingLibraries(request,resources);
+ const drawingSha=drawingLibraries?.['ink-landscape'].assets['ink-landscape.mjs'];
  if(resourceAware)validateGeneratedResources(request,resources);
  const c=request.constraints,count=c.duration_seconds*24,extended=projectAware||request.schema==='video.animation-method-render-request.v2';
  const engine=extended?request.engine:'html-svg';
@@ -194,6 +244,11 @@ export async function captureMethodFrames({chromium,request,resources,root,engin
   const page=await context.newPage();page.setDefaultTimeout(10000);
   const security=await context.newCDPSession(page);
   await security.send('Log.enable');
+  if(drawingLibraries){
+   await security.send('Debugger.enable');
+   await security.send('Profiler.enable');
+   await security.send('Profiler.startPreciseCoverage',{callCount:true,detailed:true});
+  }
   security.on('Log.entryAdded',({entry})=>{
    if(entry.source==='security'&&entry.level==='error'&&errors.length<32)
     errors.push('method_security_policy_violation');
@@ -262,7 +317,7 @@ export async function captureMethodFrames({chromium,request,resources,root,engin
   const reverse=await capture(0,'reverse-initial.jpg');
   frames.push(reverse);
   if(reverse.sha256!==frames[0].sha256)throw Error('method_reverse_seek_mismatch');
-  let seekChecks;
+  let seekChecks,drawingObservation;
   if(extended){
    const middle=Math.floor((count-1)/2),last=count-1,probes=[];
    const probe=async(index,name,kind,options)=>{
@@ -277,14 +332,27 @@ export async function captureMethodFrames({chromium,request,resources,root,engin
    await new Promise(done=>setTimeout(done,50));
    await probe(middle,'seek-middle-idle.jpg','idle',{seek:false});
    await probe(0,'seek-initial-repeat.jpg','repeat');
+   // A reload creates a fresh script id. Drain counters before its context is discarded.
+   const prior=drawingLibraries?await collectDrawingExecution(security,origin,drawingSha):[];
    await page.reload({waitUntil:'networkidle',timeout:20000});await ready();
    await probe(middle,'seek-middle-reload.jpg','reload');
    await probe(0,'seek-initial-reload.jpg','reload');
+   if(drawingLibraries){
+    const functions=await collectDrawingExecution(security,origin,drawingSha,prior);
+    const loaded=scripts.has('/assets/ink-landscape.mjs');
+    if(functions.length&&!loaded)throw Error('method_drawing_library_not_loaded');
+    drawingObservation={schema:'video.learning-drawing-library-observation.v1',
+     scope:'loaded_scripts_not_api_calls_or_visual_application',drawing_libraries:drawingLibraries,
+     loaded_scripts:[...scripts].sort(),loaded_libraries:loaded?['ink-landscape']:[],
+     api_execution:{schema:'video.learning-drawing-api-execution.v1',
+      scope:'v8_executed_functions_not_visual_application',module_sha256:drawingSha,functions}};
+   }
    seekChecks={schema:'video.animation-engine-seek-checks.v1',absolute_seek:true,
     non_monotonic_seek_verified:true,repeated_seek_verified:true,idle_frame_verified:true,
     fresh_load_verified:true,probes};
   }
   return {frames,frame_count:count,reverse_seek_verified:true,
+   ...(drawingObservation?{drawing_library_observation:drawingObservation}:{}),
    ...(resourceAware?{generated_resource_observation:{schema:'video.manim-method-resource-observation.v1',
     scope:'loaded_resources_not_visual_acceptance',helpers_loaded:true,
     resources_sha256:request.generated_resources.map(item=>item.sha256),loaded_png_paths:[...loadedPNG].sort()}}:{}),
@@ -377,6 +445,7 @@ async function main(){
     throw Error('method_asset_path_invalid');
    if(!['gsap.min.js','NotoSansCJK-Regular.ttc',
     ...(extended?['three.module.min.js','three.LICENSE.txt']:[]),
+    ...(projectAware&&request.engine==='canvas'&&request.drawing_libraries?INK_ASSETS:[]),
     ...(authoringAware?Object.keys(ANIME_ASSETS):[])].includes(name)&&!generatedNames.has(name))throw Error('method_asset_not_admitted');
    const bytes=read(join(input,'scene/assets',name),32*1024*1024);
    if(hash(bytes)!==expected)throw Error('method_asset_changed');

@@ -830,6 +830,35 @@ test('continued and retried forms preserve both capability axes through actual g
   }
 });
 
+test('gallery restores Canvas policy separately from observed candidate use and submits only manual overrides', async t => {
+  t.mock.method(globalThis, 'FormData', function() { return Object.entries({...fields,feedback:'调整远景'}); });
+  for (const mode of ['continue','auto','native','retry','fresh']) {
+    const retry = mode === 'retry', fresh = mode === 'fresh';
+    const sample = {...candidate(), engine: 'canvas', engine_status: 'rendered', drawing_libraries: ['ink-landscape']};
+    const selection = {creation: ['canvas'], motion: ['gsap']};
+    const detail = run({state: retry ? 'failed' : 'completed', candidates: [sample], best_candidate_id: sample.id,
+      capability_selection: selection, drawing_library: 'ink-landscape'});
+    const h = mountedGallery(detail, {catalogValue: catalog([detail], {availability: {enabled: true,
+      allowed_engines: ['canvas','three'], motion_tools: ['gsap'], drawing_libraries: {'ink-landscape': {version: 'pinned'}}}})});
+    await h.ready(); await h.controller.select(detail.id);
+    const host = h.get('gallery-detail');
+    assert.match(host.textContent, /Canvas 绘图库设置：ink-landscape/);
+    assert.ok(host.descendants('span').some(node => node.dataset.renderEngine === 'canvas' && node.textContent.includes('ink-landscape')));
+    const action = fresh ? '在此效果下从零重做' : retry ? '技术重试' : '继续优化这版';
+    host.descendants('button').find(node => node.textContent === action).handlers.click();
+    const form = h.get('experiment-form'), drawing = form.descendants('select').find(node => node.id === 'experiment-drawing-library');
+    assert.equal(drawing.value, fresh ? 'auto' : 'ink-landscape');
+    assert.equal(drawing.disabled, fresh || retry);
+    if (mode === 'auto' || mode === 'native') { drawing.value = mode; drawing.handlers.change(); }
+    await form.handlers.submit({preventDefault() {}});
+    const post = h.requests.find(row => row.options.method === 'POST');
+    const body = JSON.parse(post.options.body);
+    assert.deepEqual(body.capability_selection, fresh || retry ? undefined : selection);
+    assert.equal(body.drawing_library, fresh || retry ? undefined : mode === 'continue' ? 'ink-landscape' : mode);
+    h.controller.close();
+  }
+});
+
 test('new gallery Manim-only selection clears browser motion before the single submitted request', async t => {
   const h = mountedGallery(run(), {catalogValue: catalog([], {availability: {enabled: true,
     allowed_engines: ['html-svg', 'canvas', 'three'], motion_tools: ['native-js', 'gsap', 'animejs'],

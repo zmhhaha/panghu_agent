@@ -89,6 +89,9 @@ label{display:block;color:#c8d3e4;font-size:13px;font-weight:600}input,textarea,
 .authoring-capability-group legend { padding: 0 6px; font-weight: 650; }
 .authoring-capability-group .checkbox-label { display: flex; align-items: center; gap: 10px; margin: 12px 0; }
 .authoring-capability-group .checkbox-label input { width: auto; flex-shrink: 0; }
+.authoring-capability-group .canvas-drawing-library { margin-left: 24px; }
+.capability-label-values .engine-badge[data-drawing-library] { white-space: normal; overflow-wrap: anywhere; }
+.comparison-card>header:has(.engine-canvas) { flex-wrap: wrap; }
 .authoring-capability-group .small { min-height: 2.8em; margin-top: 2px; }
 @media(max-width:760px) { .authoring-capability-groups { grid-template-columns: 1fr; } }
 

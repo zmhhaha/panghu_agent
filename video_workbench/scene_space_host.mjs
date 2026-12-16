@@ -202,8 +202,11 @@ async function main(){const began=performance.now(),receipt={schema:'video.scene
    const bytes=read('/input/scene/assets/'+name,32*1024*1024);requireValue(hash(bytes)===sha,'scene_space_asset_changed');resources.set('/assets/'+name,bytes);}
   if(request.drawing_libraries){const library=request.drawing_libraries['ink-landscape'];
    requireValue(library?.schema==='video.learning-drawing-library.v1'&&library.library_id==='ink-landscape'
-    &&library.source_revision==='b6c96a5e94124bfad8113aaa136ede2298151b5f'
-    &&library.assets?.['ink-landscape.mjs']==='c6bb3f07c09776beddddf04a7e7d9faae38ec8b6f3499abd8e6722d2115d46f6'
+    &&((library.source_revision==='b6c96a5e94124bfad8113aaa136ede2298151b5f'
+       &&library.assets?.['ink-landscape.mjs']==='c6bb3f07c09776beddddf04a7e7d9faae38ec8b6f3499abd8e6722d2115d46f6')
+     ||(library.source_revision==='01ae571184a579289445d11b5436ce68e66b6447'
+       &&library.assets?.['ink-landscape.mjs']==='bce5c47f8c560300ec69189ccfe38b20e8576f3b7719208de158947cdbdc9854'))
+    &&library.assets?.['ink-landscape.LICENSE.txt']==='b4c356e924703056db7f4392488d1911d3a532d83b752cfa8af9369d2c543108'
     &&Object.entries(library.assets).every(([name,sha])=>request.assets_sha256[name]===sha),'scene_space_drawing_descriptor_changed');}
   for(const [name,key]of [['engine_runtime.mjs','engine_runtime_sha256'],['hyperframes_project.mjs','project_runtime_sha256']])
    requireValue(hash(read('/opt/renderer/'+name,1024*1024))===request[key],'scene_space_dependency_changed');

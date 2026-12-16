@@ -1,5 +1,6 @@
 import {createMethodComparison} from './method-comparison.mjs';
-import {mountAuthoringControls, renderCapabilityLabels, matchesAuthoringTool, matchesVisualCreation, toolSearchText, resourceAuthoringRequest} from './authoring-tools.mjs';
+import {mountAuthoringControls, renderCapabilityLabels, matchesAuthoringTool, matchesVisualCreation,
+  toolSearchText, resourceAuthoringRequest, DRAWING_LABELS, usesInkLandscape} from './authoring-tools.mjs';
 import {createPromptInspection} from './prompt-inspection.mjs';
 import {renderExactSkillPublication} from './skill-publication.mjs';
 import {mountEffectRecycleBin, renderRemovalActions} from './effect-recycle-bin.mjs';
@@ -26,6 +27,7 @@ function actualEngine(value) {
 }
 function engineLabel(value, noSample = false) {
   const engine = actualEngine(value);
+  if (!noSample && engine === 'canvas' && usesInkLandscape(value)) return ENGINE_LABELS.canvas + ' · ink-landscape';
   return engine !== 'unknown' ? ENGINE_LABELS[engine] : value?.engine_status === 'unverified' ? '待验证'
     : noSample ? '尚无样片' : ENGINE_LABELS.unknown;
 }
@@ -521,6 +523,10 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   const mode = detail.creation_mode ?? detail.frozen?.creation_mode;
   const modeLabel = {new: '新建实验', continue: '继续优化', fresh: '从零重做'}[mode];
   if (modeLabel) heading.append(element(doc, 'p', 'small muted', '本次创作：' + modeLabel));
+  if (Object.hasOwn(DRAWING_LABELS, detail.drawing_library)
+      && (detail.drawing_library !== 'auto' || detail.capability_selection?.creation?.includes('canvas'))) {
+    heading.append(element(doc, 'p', 'small muted', 'Canvas 绘图库设置：' + DRAWING_LABELS[detail.drawing_library]));
+  }
   const knowledge = detail.use_wikiskill ?? detail.frozen?.use_wikiskill;
   if (typeof knowledge === 'boolean') heading.append(element(doc, 'p', 'small muted',
     knowledge ? '动效 WikiSkill：加载（实际版本与读取记录见本次输入）' : '动效 WikiSkill：关闭；保留平台运行规范'));
@@ -900,7 +906,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     $('experiment-problems-label').hidden = !isFresh;
     $('experiment-problems').value = '';
     authoringControls.resetExperiment(isFresh ? undefined : detail?.resource_authoring, isFresh ? undefined : detail?.capability_selection,
-      {collaboration: continuation?.collaboration_inherited === true});
+      {collaboration: continuation?.collaboration_inherited === true, drawing_library: isFresh ? undefined : detail?.drawing_library});
     if (detail) {
       $('experiment-duration').value = String(isRetry && Number.isFinite(detail.duration_seconds)
         && detail.duration_seconds >= 2 && detail.duration_seconds <= 60 ? detail.duration_seconds : continuationDuration(detail, candidateId));

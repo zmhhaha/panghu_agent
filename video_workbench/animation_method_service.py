@@ -31,6 +31,7 @@ from .animation_motion_evidence import motion_orchestration
 from .animation_quality_policy import select_review
 from .animation_creation_selection import (
     freeze_constraints as freeze_creation_selection, manim_request, motion_tools,
+    freeze_drawing_library, validate_drawing_result, validate_drawing_source,
     normalize_selection, validate_new_selection, validate_rendered_selection, validate_source_selection,
 )
 from .animation_method_research import METHOD_SCHEMA, REMOVAL_SCHEMA, validate_content_changes
@@ -212,6 +213,7 @@ def _sample_engine(candidate, demonstrations):
     operation_id = candidate.get('operation_id')
     confirmed = False
     authoring_tools = {}
+    drawing = set()
     motion = {}
     for demonstration in linked:
         origin = demonstration.get('provenance', {})
@@ -235,6 +237,9 @@ def _sample_engine(candidate, demonstrations):
             and type(admission) is dict and admission.get('status') == 'admitted')
         confirmed |= exact_sample
         if exact_sample:
+            if engine == 'canvas' and runtime.get('drawing_libraries'):
+                from .learning_drawing_libraries import observed_drawing_libraries
+                drawing.update(observed_drawing_libraries(runtime))
             for tool in observed_authoring_tools(runtime):
                 authoring_tools[tool['id']] = tool
             for tool in motion_orchestration(candidate, demonstration):
@@ -242,6 +247,8 @@ def _sample_engine(candidate, demonstrations):
     if not confirmed:
         return unverified
     result = dict(engine=engine, engine_status='rendered')
+    if drawing:
+        result['drawing_libraries'] = sorted(drawing)
     if authoring_tools:
         result['authoring_tools'] = [authoring_tools[key] for key in sorted(authoring_tools)]
     if motion:
@@ -617,6 +624,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                                 'producer_evidence', evidence)
                         from .rendering_method_description import describe_rendering_method
                         description = describe_rendering_method(candidate,
+                            demonstrations=samples.get(candidate['id'], []),
                             goal=run['frozen'].get('goal'), criteria=run['frozen'].get('criteria', []),
                             evidence_scope='captured_effect_records_not_full_motion_or_human_acceptance')
                         if description is not None:
@@ -1007,6 +1015,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         allowed_engines=capabilities['allowed_engines'] if capabilities else ['html-svg'],
                         motion_tools=motion_tools(capabilities),
                         authoring_libraries=deepcopy(capabilities.get('authoring_libraries', {})) if capabilities else {},
+                        drawing_libraries=deepcopy(capabilities.get('drawing_libraries', {})) if capabilities else {},
                         resource_authoring=dict(manim=self.manim.capabilities() if self.manim else
                             dict(enabled=False, status='prepared_not_admitted', kind='manim'))))
 
@@ -1166,6 +1175,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 if key not in {'source', 'method', 'manim_source_context'}}
         if 'capability_selection' in run['frozen']:
             detail['capability_selection'] = deepcopy(run['frozen']['capability_selection'])
+        if 'drawing_library' in run['frozen']:
+            detail['drawing_library'] = run['frozen']['drawing_library']
         if run['frozen'].get('collaboration'):
             from .animation_collaboration import progress_view
             detail['collaboration'] = progress_view(run)
@@ -1177,13 +1188,16 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                   'base_commission_id', 'base_candidate_id', 'feedback', 'criteria', 'method_versions',
                   'role', 'baseline_demonstration_id', 'structural_changes', 'retry_of_commission_id',
                   'research_record_ids', 'content_changes', 'resource_authoring', 'collaboration', 'capability_selection',
-                  'creation_mode', 'effect_id', 'use_wikiskill', 'problem_summary', 'renderer_rebind', 'review_contract'}
+                  'creation_mode', 'effect_id', 'use_wikiskill', 'problem_summary', 'renderer_rebind', 'review_contract',
+                  'drawing_library'}
         if type(body) is dict and body.get('baseline_demonstration_id'):
             self.trash.require_demonstrations_visible(owner, [body['baseline_demonstration_id']])
         _require(type(body) is dict and {'request_id', 'budget'} <= set(body)
                  and ('goal' in body or 'retry_of_commission_id' in body) and set(body) <= fields)
         _require('use_wikiskill' not in body or type(body['use_wikiskill']) is bool,
                  'animation_creation_knowledge_choice_invalid')
+        _require('drawing_library' not in body or body['drawing_library'] in ('auto', 'native', 'ink-landscape'),
+                 'animation_creation_selection_drawing_library_invalid')
         request_id = body['request_id']
         from .animation_prompt_inspection import submission_snapshot
         submitted = (deepcopy(_submission_snapshot) if _submission_snapshot is not None else
@@ -1260,13 +1274,18 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                                       effect['best_candidate']['id'])
         if data.get('base_commission_id'):
             baseline_run = self._get_visible_commission(owner, data['base_commission_id'])
-            for key in ('collaboration', 'capability_selection'):
+            for key in ('collaboration', 'capability_selection', 'drawing_library'):
                 if key not in data and baseline_run['frozen'].get(key):
                     data[key] = deepcopy(baseline_run['frozen'][key])
             chosen_creation = data.get('capability_selection', {}).get('creation', [])
             if (not explicit_selection or 'manim' in chosen_creation) and 'resource_authoring' not in data:
                 if baseline_run['frozen'].get('resource_authoring'):
                     data['resource_authoring'] = deepcopy(baseline_run['frozen']['resource_authoring'])
+        if data.get('drawing_library', 'auto') != 'auto':
+            selection = data.setdefault('capability_selection', {})
+            _require(not selection.get('creation') or selection['creation'] == ['canvas'],
+                     'animation_creation_selection_drawing_library_conflict', 409)
+            selection['creation'] = ['canvas']
         if 'capability_selection' in data:
             data['capability_selection'] = normalize_selection(data['capability_selection'])
             if previous_request is None:
@@ -1314,13 +1333,14 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             if capabilities is not None:
                 data['constraints'] = dict(allowed_engines=capabilities['allowed_engines'],
                                           runtime_identity=capabilities['runtime_identity'])
-                data['assets'] = capabilities['assets']
+                data['assets'] = deepcopy(capabilities['assets'])
                 if capabilities.get('authoring_libraries'):
                     from .animejs_library import method_authoring_context
                     data['constraints'].update(method_authoring_context(capabilities))
             if 'capability_selection' in data:
                 data['constraints'] = freeze_creation_selection(data['capability_selection'],
                     data.get('constraints', {}), data.get('assets', {}))
+            freeze_drawing_library(data, capabilities)
             if set(data.get('constraints', {}).get('allowed_engines', [])) & {'canvas', 'three'}:
                 from .animation_runtime_capabilities import drawing_context_budget
                 data['constraints']['native_drawing_context_budget'] = drawing_context_budget()
@@ -1441,7 +1461,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if skill_mode:
             data['protocol_schema'] = skill_protocol.INPUT_SCHEMA
             if 'library_binding' in data:
-                snapshot = self.library_adapter.laboratory_snapshot(owner, data['library_binding'])
+                snapshot = self._laboratory_snapshot(owner, data)
                 data['knowledge_snapshot_id'] = snapshot['id']
             elif previous_request is not None:
                 data['knowledge_snapshot_id'] = previous_request['frozen']['knowledge_snapshot_id']
@@ -1616,7 +1636,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
     def transfer(self, owner, commission_id, body):
         allowed = {'request_id', 'title', 'goal', 'structural_changes', 'budget',
                    'duration_seconds', 'reference', 'base_candidate_id', 'feedback', 'content_changes',
-                   'capability_selection', 'resource_authoring', 'use_wikiskill'}
+                   'capability_selection', 'resource_authoring', 'use_wikiskill', 'drawing_library'}
         _require(type(body) is dict and {'request_id', 'goal', 'structural_changes', 'budget'} <= set(body)
                  and set(body) <= allowed)
         run = self._get_visible_commission(owner, commission_id)
@@ -1631,6 +1651,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                        criteria=self._method_criteria(owner, source['method_versions']))
         if 'capability_selection' in run['frozen']:
             request.setdefault('capability_selection', deepcopy(run['frozen']['capability_selection']))
+        if 'drawing_library' in run['frozen']:
+            request.setdefault('drawing_library', run['frozen']['drawing_library'])
         chosen_creation = request.get('capability_selection', {}).get('creation', [])
         if 'capability_selection' not in body or 'manim' in chosen_creation:
             if run['frozen'].get('resource_authoring'):
@@ -1933,7 +1955,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         from .animation_creation_policy import authoring_constraints
         if 'creation_mode' in frozen:
             constraints['authoring_policy'] = authoring_constraints(frozen)
-            constraints['animation_knowledge'] = self.library_adapter.laboratory_snapshot(owner, frozen['library_binding'])
+            constraints['animation_knowledge'] = self._laboratory_snapshot(owner, frozen)
             constraints['library_binding'] = deepcopy(frozen['library_binding'])
         if frozen.get('use_wikiskill') is False:
             selected = []
@@ -1957,6 +1979,11 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         elif action['kind'] in {'stop', 'complete'}:
             self.commissions.stop(owner, run['id'], action.get('reason', 'budget_exhausted'),
                 action.get('message', '本次协作初作已结束，可评价完整样片或继续发起优化'))
+
+    def _laboratory_snapshot(self, owner, frozen):
+        libraries = frozen.get('constraints', {}).get('drawing_libraries')
+        options = dict(drawing_libraries=libraries) if libraries else {}
+        return self.library_adapter.laboratory_snapshot(owner, frozen['library_binding'], **options)
 
     def _document(self, owner, run, mode, *, base=None, feedback='', frames=None, comparison=None):
         active_protocol = self._protocol(run)
@@ -1983,8 +2010,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             frozen_constraints['authoring_policy'] = authoring_constraints(run['frozen'])
             frozen_constraints['library_binding'] = deepcopy(run['frozen']['library_binding'])
             if active_protocol is not skill_protocol:
-                frozen_constraints['animation_knowledge'] = self.library_adapter.laboratory_snapshot(
-                    owner, run['frozen']['library_binding'])
+                frozen_constraints['animation_knowledge'] = self._laboratory_snapshot(owner, run['frozen'])
         assets = deepcopy(run['frozen'].get('assets', {}))
         deferred = bool(run['frozen'].get('resource_planning'))
         decision = run.get('adopted_capabilities')
@@ -2141,8 +2167,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if active_protocol is skill_protocol:
             transfer = run['frozen'].get('role') == 'transfer'
             if 'library_binding' in run['frozen']:
-                snapshot = (None if transfer else self.library_adapter.laboratory_snapshot(
-                    owner, run['frozen']['library_binding']))
+                snapshot = None if transfer else self._laboratory_snapshot(owner, run['frozen'])
             elif run['frozen'].get('collaboration') and mode == 'review':
                 # Review the actual candidate and its criteria. An empty,
                 # honestly captured snapshot avoids unrelated historical Wiki.
@@ -2325,6 +2350,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                             for row in result['methods']), 'animation_method_capability_decision_changed', 409)
             if 'capability_selection' in run['frozen'] and result.get('source') is not None:
                 validate_source_selection(self._effective_selection(run), result['source'])
+            if result.get('source') is not None and 'drawing_library' in run['frozen']:
+                validate_drawing_source(run['frozen']['drawing_library'], result['source'])
         except ServiceError as error:
             # Transport outages may be retried as reads of the same stopped
             # job. A definitive invalid artifact ends this operation.
@@ -2376,6 +2403,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if 'capability_selection' in run['frozen']:
             validate_rendered_selection(self._effective_selection(run), result['source'],
                                         render['result'], render.get('artifact_operation_id', render['id']))
+        validate_drawing_result(run['frozen'], render['result'].get('runtime', {}))
         if run['frozen'].get('resource_planning'):
             observed_manim = any(row['id'] == 'manim' for row in observed_authoring_tools(
                 render['result'].get('runtime', {})))

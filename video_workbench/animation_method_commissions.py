@@ -273,7 +273,7 @@ class AnimationMethodCommissionStore:
                      "baseline_demonstration_id", "structural_changes",
                      "retry_of_commission_id",
                      "protocol_schema", "knowledge_snapshot_id", "research_record_ids", "content_changes",
-                      "resource_authoring", "collaboration", "capability_selection", "manim_iteration",
+                      "resource_authoring", "collaboration", "capability_selection", "manim_iteration", "drawing_library",
                       "resource_planning", "creation_mode", "effect_id", "use_wikiskill",
                       "problem_summary", "library_binding", "renderer_rebind", "render_context_binding",
                       "picture_origin",

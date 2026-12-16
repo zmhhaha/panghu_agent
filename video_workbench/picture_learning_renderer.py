@@ -71,7 +71,9 @@ class PictureLearningRenderer(MethodAnimationRenderer):
         libraries = drawing_libraries(context['constraints'].get('drawing_libraries'), assets)
         allowed_assets = {name: sha for name, sha in caps['assets'].items() if name in ASSET_SHA256}
         if libraries:
-            _require(libraries == caps['drawing_libraries'], 'picture_render_drawing_library_changed', 409)
+            # drawing_libraries() already checked the exact revision and both
+            # asset hashes. Frozen inputs can still use the previous bundle.
+            _require(set(libraries) == set(caps['drawing_libraries']), 'picture_render_drawing_library_changed', 409)
             for library in libraries.values():
                 allowed_assets.update(library['assets'])
         generated = context['constraints'].get('generated_resources')
@@ -160,7 +162,8 @@ class PictureLearningRenderer(MethodAnimationRenderer):
                 generated_assets.update(self.generated_resource_resolver(descriptor))
             if binding['request'].get('drawing_libraries'):
                 from .ink_landscape_library import read_assets
-                generated_assets.update(read_assets())
+                revision = binding['request']['drawing_libraries']['ink-landscape']['source_revision']
+                generated_assets.update(read_assets(source_revision=revision))
             for name, sha in binding['request']['assets_sha256'].items():
                 raw = (generated_assets[name] if name in generated_assets
                        else self._read_static_asset(name))

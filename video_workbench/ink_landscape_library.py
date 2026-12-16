@@ -13,19 +13,34 @@ from agent_service.contracts import ServiceError
 
 
 ROOT = Path(__file__).parent / 'vendor/ink-landscape'
-MANIFEST_SHA256 = '6b90080c779dd729b38b317e2652e0b2b3d26e413455585f9cede14b7050685e'
-SOURCE_REVISION = 'b6c96a5e94124bfad8113aaa136ede2298151b5f'
+MANIFEST_SHA256 = '12e15f9f7a8d047c31edf057bc8636b6a7c3f0e26bb7bf3ff5fbc5bd637f0ef3'
+SOURCE_REVISION = '01ae571184a579289445d11b5436ce68e66b6447'
 VERSION = '0.1.0'
 ASSETS = {
+    'ink-landscape.mjs': 'bce5c47f8c560300ec69189ccfe38b20e8576f3b7719208de158947cdbdc9854',
+    'ink-landscape.LICENSE.txt': 'b4c356e924703056db7f4392488d1911d3a532d83b752cfa8af9369d2c543108',
+}
+LEGACY_REVISION = 'b6c96a5e94124bfad8113aaa136ede2298151b5f'
+LEGACY_ASSETS = {
     'ink-landscape.mjs': 'c6bb3f07c09776beddddf04a7e7d9faae38ec8b6f3499abd8e6722d2115d46f6',
     'ink-landscape.LICENSE.txt': 'b4c356e924703056db7f4392488d1911d3a532d83b752cfa8af9369d2c543108',
 }
+LEGACY_MANIFEST_SHA256 = '6b90080c779dd729b38b317e2652e0b2b3d26e413455585f9cede14b7050685e'
 
 
-def descriptor():
+def _bundle(source_revision):
+    if source_revision == SOURCE_REVISION:
+        return ROOT, ASSETS, MANIFEST_SHA256
+    if source_revision == LEGACY_REVISION:
+        return ROOT / 'archive' / LEGACY_REVISION, LEGACY_ASSETS, LEGACY_MANIFEST_SHA256
+    raise ServiceError('ink_landscape_library_not_admitted', 422)
+
+
+def descriptor(source_revision=SOURCE_REVISION):
+    _, assets, _ = _bundle(source_revision)
     return dict(schema='video.learning-drawing-library.v1', library_id='ink-landscape',
-        version=VERSION, source_revision=SOURCE_REVISION, license='MIT', role='drawing',
-        engines=['canvas'], entrypoint='./assets/ink-landscape.mjs', assets=deepcopy(ASSETS))
+        version=VERSION, source_revision=source_revision, license='MIT', role='drawing',
+        engines=['canvas'], entrypoint='./assets/ink-landscape.mjs', assets=deepcopy(assets))
 
 
 def _read(root, relative, expected, maximum):
@@ -39,39 +54,39 @@ def _read(root, relative, expected, maximum):
     return raw
 
 
-def manifest(directory=None):
-    root = Path(directory) if directory is not None else ROOT
-    raw = _read(root, 'manifest.json', MANIFEST_SHA256, 64 * 1024)
+def manifest(directory=None, *, source_revision=SOURCE_REVISION):
+    root, assets, checksum = _bundle(source_revision)
+    raw = _read(Path(directory) if directory is not None else root, 'manifest.json', checksum, 64 * 1024)
     value = json.loads(raw)
     if (value.get('schema') != 'video.ink-landscape-vendor.v1'
-            or value.get('source_revision') != SOURCE_REVISION or value.get('version') != VERSION
-            or value.get('license') != 'MIT' or value.get('assets') != ASSETS):
+            or value.get('source_revision') != source_revision or value.get('version') != VERSION
+            or value.get('license') != 'MIT' or value.get('assets') != assets):
         raise ServiceError('ink_landscape_library_manifest_invalid', 422)
     return value
 
 
-def read_assets(directory=None):
-    root = Path(directory) if directory is not None else ROOT
-    manifest(root)
-    return {name: _read(root, name, sha, 1024 * 1024) for name, sha in ASSETS.items()}
+def read_assets(directory=None, *, source_revision=SOURCE_REVISION):
+    root = Path(directory) if directory is not None else _bundle(source_revision)[0]
+    frozen = manifest(root, source_revision=source_revision)
+    return {name: _read(root, name, sha, 1024 * 1024) for name, sha in frozen['assets'].items()}
 
 
-def read_skill_files(directory=None):
-    root = Path(directory) if directory is not None else ROOT
-    frozen = manifest(root)
+def read_skill_files(directory=None, *, source_revision=SOURCE_REVISION):
+    root = Path(directory) if directory is not None else _bundle(source_revision)[0]
+    frozen = manifest(root, source_revision=source_revision)
     return {name: _read(root, 'skill/' + name, sha, 128 * 1024).decode('utf-8')
             for name, sha in frozen['skill_files'].items()}
 
 
-def read_publication_files(directory=None):
+def read_publication_files(directory=None, *, source_revision=SOURCE_REVISION):
     """Exact image-owned reading/API sources, only for manual publication.
 
     These files are not silently supplied to disabled learning tasks and do
     not modify historical releases. The portable Skill keeps its own inputs.
     """
-    root = Path(directory) if directory is not None else ROOT
-    frozen = manifest(root)
-    files = read_skill_files(root)
+    root = Path(directory) if directory is not None else _bundle(source_revision)[0]
+    frozen = manifest(root, source_revision=source_revision)
+    files = read_skill_files(root, source_revision=source_revision)
     documents = frozen.get('publication_files')
     if (type(documents) is not dict or not documents or len(documents) > 64
             or any(type(name) is not str or not name.startswith('docs/')
@@ -83,19 +98,45 @@ def read_publication_files(directory=None):
 
 
 def validate_descriptor(value, assets):
-    if (value != descriptor() or type(assets) is not dict
-            or any(assets.get(name) != sha for name, sha in ASSETS.items())):
+    if (type(value) is not dict or value != descriptor(value.get('source_revision'))
+            or type(assets) is not dict
+            or any(assets.get(name) != sha for name, sha in value['assets'].items())):
         raise ServiceError('ink_landscape_library_not_admitted', 422)
     return deepcopy(value)
 
 
-def runtime_guidance():
+def process_guidance(source_revision=SOURCE_REVISION):
+    if source_revision == LEGACY_REVISION:
+        return ('renderInkProcess accepts only {time?,cellSize?}; it clears and paints paper '
+                'and does not support clear:false or paperTexture. ')
+    _bundle(source_revision)
+    return (
+        'For ink wash, calligraphy or landscape brushwork, consider this Canvas helper. '
+        'Import from the one supplied module, which combines the drawing entrypoints and excludes '
+        'the research corpus. getTechnique, getTechniqueReading and getTechniqueStudies are '
+        'unavailable here. Use published docs/learning only when knowledge access is enabled. '
+        'composeInkScene([{namespace:"line",source:doc}],{width,height}) '
+        'combines ordinary scenes and stroke documents with unique namespaces. '
+        'Explicit createCunDocument strokes support nine techniques, regional generation only pima/axe. '
+        'Keep InkProcess separate. To refine wet ink, pass wetModel:"settling-v1" in the '
+        'createInkProcessDocument(layers,options) options and profile:"refined" when rendering '
+        '(default profile is classic). renderInkProcess(ctx,process,{time,cellSize,profile,clear:false}) '
+        'overlays ink without paper. For mixed layers, prepare once after edits with '
+        'const painting=ink.prepareCanvasLayers([scene,process]); then '
+        'painting.render(ctx,{time,profile:"refined",paperTexture:0.04,cellSize:2}). '
+        'Use same-size results, first layer supplies paper, time in absolute seconds. '
+        'Default cache: four frames up to 32 MiB. Cache misses allocate new contexts, '
+        'so reuse prepainted layers and bounded time samples within the host context budget. '
+    )
+
+
+def runtime_guidance(source_revision=SOURCE_REVISION, *, required=False):
     """Runtime identity and API shapes, independent of artistic knowledge."""
     return (
         'The host supplies ink-landscape 0.1.0 at the exact source_revision in '
         'constraints.drawing_libraries["ink-landscape"]. In scene.js use '
         'import * as ink from "./assets/ink-landscape.mjs" as an ES module. '
-        'This is an optional Canvas 2D drawing library; source.engine remains canvas. '
+        f'This is {"a required" if required else "an optional"} Canvas 2D drawing library; source.engine remains canvas. '
         'The library is not a global variable, a motion orchestrator or a Shader backend. '
         'Use the existing window.__animationExperiment ready/seek interface. '
         'Provide a real CanvasRenderingContext2D to renderCanvas or renderInkProcess; '
@@ -135,8 +176,7 @@ def runtime_guidance():
         'createCunDocument also accepts at most 512 source strokes per document; '
         'its stroke options cannot override ink,seed,gestureModel. These are '
         'per-document limits, not a required reduction of the whole composition. '
-        'renderInkProcess accepts only {time?,cellSize?}; it clears and paints paper '
-        'and does not support clear:false or paperTexture. Ink-process programs '
+        + process_guidance(source_revision) + 'Ink-process programs '
         'support at most 32 layers, 512 total strokes and 4096 points per stroke; '
         'ceil(width/cellSize)*ceil(height/cellSize) must not exceed 262144, with '
         'cellSize defaulting to 2. Preserve output requirements when choosing '

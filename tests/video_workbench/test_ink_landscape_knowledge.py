@@ -3,6 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 import shutil
+import sqlite3
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -17,14 +18,21 @@ from video_workbench.animation_skill_compatibility import freeze_compatibility, 
 from video_workbench.animation_wikiskill_coordinator import WikiSkillCoordinator
 from video_workbench.animation_wikiskill_production import LibrarySkillProductionAdapter
 from video_workbench.animation_wikiskill_store import AnimationWikiSkillStore
-from video_workbench.ink_landscape_library import descriptor, read_publication_files, read_skill_files
+from video_workbench.ink_landscape_library import LEGACY_REVISION, descriptor, read_publication_files, read_skill_files
 from video_workbench.picture_learning_service import PictureLearningService
+from video_workbench.rendering_method_description import describe_rendering_method
+from video_workbench.wikiskill_capture import _drawing_runtime
 from test_animation_wikiskill import Gateway, finish, records as fixture_records
 from test_animation_wikiskill_production import release
 
 
 def _requirements(library=None):
     return dict(engines=['canvas'], drawing_libraries={'ink-landscape': library or descriptor()})
+
+
+def _frozen(store, job):
+    with store.snapshot('publisher', job['snapshot_id']) as source:
+        return dict(source.header, records=list(source.iter_records()))
 
 
 def _published():
@@ -98,7 +106,8 @@ def test_free_composition_is_explicit_verified_static_source_not_automatic_captu
     assert calls['renderCanvas'] == 6
     for row in rows:
         assert row['sha256'] == digest(row['content'])
-        assert row['content']['runtime_requirements'] == _requirements()
+        assert row['content']['runtime_requirements'] == _requirements(descriptor(LEGACY_REVISION))
+        assert row['content']['runtime_requirements'] != _requirements()
         assert row['content']['input_images'] == row['content']['network_inputs'] == 0
         for field in ('artistic_acceptance', 'static_visual_acceptance',
                       'continuous_motion_verified', 'audio_verified'):
@@ -142,11 +151,11 @@ def test_free_composition_capture_happens_only_for_explicit_start_and_preserves_
     assert store.active('publisher') == previous and reads == []
     body = {'request_id': str(uuid4())}
     job = coordinator.start('publisher', body)
-    frozen = store.snapshot('publisher', job['snapshot_id'])
+    frozen = _frozen(store, job)
     assert reads == [True] and store.active('publisher') == previous
     assert any(row['kind'] == 'free_composition_source' for row in frozen['records'])
     assert coordinator.start('publisher', body) == job and reads == [True]
-    assert store.snapshot('publisher', job['snapshot_id']) == frozen
+    assert _frozen(store, job) == frozen
     assert store.get_release('publisher', previous['id']) == previous
 
 
@@ -179,18 +188,18 @@ def test_publication_reads_library_only_on_manual_start_and_freezes_source_bytes
 
     body = {'request_id': str(uuid4())}
     job = coordinator.start('publisher', body)
-    original = store.snapshot('publisher', job['snapshot_id'])
+    original = _frozen(store, job)
     documents['SKILL.md'] = 'A changed API guide.\n'
     assert coordinator.start('publisher', body) == job and reads == [True]
     assert store.active('publisher') == previous
-    assert store.snapshot('publisher', job['snapshot_id']) == original
+    assert _frozen(store, job) == original
     assert any(row['content'].get('text') == 'Original API guide.\n' for row in original['records'])
     finish(work, job)
     following = coordinator.start('publisher', {'request_id': str(uuid4())})
     assert reads == [True, True]
-    updated = store.snapshot('publisher', following['snapshot_id'])
+    updated = _frozen(store, following)
     assert any(row['content'].get('text') == documents['SKILL.md'] for row in updated['records'])
-    assert store.snapshot('publisher', job['snapshot_id']) == original
+    assert _frozen(store, job) == original
 
 
 def test_source_only_publication_suppresses_only_the_empty_artwork_error(monkeypatch):
@@ -203,6 +212,100 @@ def test_source_only_publication_suppresses_only_the_empty_artwork_error(monkeyp
     assert knowledge.with_ink_landscape_records(fail('animation_wikiskill_library_empty'))('owner') == rows
     with pytest.raises(ServiceError, match='storage_failed'):
         knowledge.with_ink_landscape_records(fail('storage_failed'))('owner')
+
+
+def _runtime(call):
+    libraries = _requirements()['drawing_libraries']
+    evidence = dict(schema='video.learning-drawing-library-observation.v1',
+        scope='loaded_scripts_not_api_calls_or_visual_application', drawing_libraries=libraries,
+        loaded_scripts=['/assets/ink-landscape.mjs'], loaded_libraries=['ink-landscape'],
+        api_execution=dict(schema='video.learning-drawing-api-execution.v1',
+            scope='v8_executed_functions_not_visual_application',
+            module_sha256=descriptor()['assets']['ink-landscape.mjs'],
+            functions=[dict(function_name=call, start_offset=12, end_offset=33, call_count=1)] if call else []))
+    return dict(engine='canvas', drawing_libraries=libraries, drawing_library_observation=evidence)
+
+
+def _description(**kwargs):
+    return describe_rendering_method(dict(id='wk', source=dict(engine='canvas'),
+        method=dict(technique='分层留白'), operation_id='render-1', media=dict(sha256='a' * 64),
+        technical=dict(status='passed')), goal='一滴墨，万重山', criteria=[], evidence_scope='static_only', **kwargs)
+
+
+@pytest.mark.parametrize('kind,artifact', [('picture', 'picture'), ('video', 'media')])
+def test_learning_proof_bound_to_completed_render_and_output_digest(kind, artifact):
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    table = kind + '_operations'
+    db.execute('CREATE TABLE ' + table + ' (owner,experiment_id,id,document)')
+    runtime = _runtime('renderCanvas')
+    operation = dict(stage='render', status='completed',
+        result=dict(technical_passed=True, runtime=runtime, sha256='a' * 64))
+    db.execute('INSERT INTO ' + table + ' VALUES (?,?,?,?)', ('owner', 'run', 'render-1', json.dumps(operation)))
+    candidate = {'source': dict(engine='canvas'), 'render_operation_id': 'render-1',
+        artifact + '_sha256': 'a' * 64, 'artifacts': {artifact: dict(sha256='a' * 64)}}
+    assert _drawing_runtime(db, 'owner', kind, dict(id='run'), candidate) == runtime
+    candidate[artifact + '_sha256'] = candidate['artifacts'][artifact]['sha256'] = 'b' * 64
+    assert _drawing_runtime(db, 'owner', kind, dict(id='run'), candidate) is None
+    db.close()
+
+
+def test_effect_execution_requires_the_same_demonstration():
+    demo = dict(source=dict(engine='canvas'), media=dict(sha256='a' * 64), technical=dict(status='passed'),
+        provenance=dict(candidate_id='wk', render_operation_id='render-1'), runtime=_runtime('renderCanvas'))
+    description = _description(demonstrations=[demo])
+    assert description['implementation']['drawing_library_execution']['functions'] == ['renderCanvas']
+    demo['provenance']['render_operation_id'] = 'unrelated'
+    assert 'drawing_library_execution' not in _description(demonstrations=[demo])['implementation']
+
+
+def test_manual_release_publishes_bound_canvas_entry_and_only_actual_drawing_lessons(tmp_path):
+    from video_workbench.wikiskill_canvas_library import INK_SKILL
+    from video_workbench.wikiskill_animation_targets import animation_target_index
+    rows = knowledge.capture_ink_landscape_records()
+    for key, runtime in [('plain', None), ('loaded', _runtime(None)), ('internal', _runtime('helper')),
+            ('document', _runtime('createBrushDocument')), ('drawn', _runtime('renderInkProcess'))]:
+        description = _description(runtime=runtime)
+        assert ('drawing_library_execution' in description['implementation']) == (key == 'drawn')
+        rows.append(dict(record_id='picture-rendering-method:' + key, kind='picture_rendering_method',
+            content=description, sha256=digest(description)))
+    store = AnimationWikiSkillStore(tmp_path / 'releases.sqlite3', clock=lambda: 1000.)
+    gateway = Gateway()
+    coordinator = WikiSkillCoordinator(store, gateway, lambda _: rows, clock=lambda: 1000.)
+    job = coordinator.start('publisher', {'request_id': str(uuid4())})
+    submitted = finish((store, gateway, coordinator, []), job)
+    assert submitted['state'] == 'published', submitted
+    published = store.active('publisher')
+    packages = {package['skill_id']: package for package in published['packages']}
+    skill = packages[INK_SKILL]
+    entry, = [row for row in published['index'] if row['skill_id'] == INK_SKILL]
+    parent = packages[entry['parent_skill_id']]
+    assert parent['runtime_requirements'] == {'engines': ['canvas']}
+    assert INK_SKILL in parent['files']['SKILL.md']
+    assert skill['runtime_requirements'] == _requirements()
+    assert any(row['skill_id'] == INK_SKILL for row in
+        animation_target_index(published, q='水墨', engine='canvas')['matches'])
+    assert set(read_skill_files()) <= set(skill['files'])
+    assert 'prepareCanvasLayers' in skill['files']['references/canvas-api.md']
+    assert descriptor()['source_revision'] in skill['files']['references/canvas-api.md']
+    assert 'getTechnique(' not in skill['files']['SKILL.md']
+    assert '支持 `profile:"refined"`' in skill['files']['references/runtime-and-validation.md']
+    assert 'renderInkProcess' in skill['files']['references/canvas-works-01.md']
+    assert [key for key in entry['source_record_ids'] if key.startswith('picture-')] == [
+        'picture-rendering-method:drawn']
+    adapter = _adapter(tmp_path, published, [])
+    binding = adapter.pin('publisher', 'learn')
+    for library in [descriptor(LEGACY_REVISION), descriptor()]:
+        snapshot = adapter.laboratory_snapshot('publisher', binding, drawing_libraries={'ink-landscape': library})
+        assert _delivered_files(snapshot, skill['sha256']) == (skill['files'] if library == descriptor() else {})
+    formal = LibrarySkillProductionAdapter(lambda _: deepcopy(published), None, None, tmp_path / 'formal.sqlite3')
+    bundle = formal.freeze('publisher', 'film', dict(assets=descriptor()['assets']), ['canvas'],
+        drawing_libraries=_requirements()['drawing_libraries'])
+    tools = SkillCatalogTools(bundle['catalog'], bundle['packages'])
+    hit, = tools.search('ink-landscape', engine='canvas')['skills']
+    assert hit['skill_id'] == INK_SKILL
+    read = tools.read(hit['package_sha256'], 'references/canvas-api.md')
+    assert read['text'] == skill['files']['references/canvas-api.md']
 
 
 def test_formal_consumers_exclude_drawing_dependency_even_with_matching_task_assets(tmp_path):

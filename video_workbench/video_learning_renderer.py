@@ -12,7 +12,7 @@ from agent_service.contracts import digest
 from agent_service.profiles import video_reference_learning as protocol
 from agent_service.profiles import video_animation_method as method
 from .animation_method_renderer import MethodAnimationRenderer, ASSET_SHA256, MAX_CANVAS_CONTEXTS, _require, _read, _json
-from .learning_drawing_libraries import drawing_libraries, validate_observation
+from .learning_drawing_libraries import drawing_libraries
 
 
 HOST = Path(__file__).with_name('video_learning_host.mjs')
@@ -40,11 +40,13 @@ class VideoLearningRenderer(MethodAnimationRenderer):
             assets.update(library['assets'])
         return assets
 
-    def _read_static_asset(self, name):
-        from .ink_landscape_library import descriptor, read_assets
-        if name in descriptor()['assets']:
-            return read_assets()[name]
-        return super()._read_static_asset(name)
+    def _admit_drawing_libraries(self, libraries, capabilities):
+        # Frozen learning requests may target an earlier exact bundle.
+        # _static_asset_checksums verifies both descriptor and input hashes.
+        from .ink_landscape_library import read_assets
+        _require(set(libraries) == set(capabilities.get('drawing_libraries', {})),
+                 'learning_drawing_library_invalid', 422)
+        read_assets(source_revision=libraries['ink-landscape']['source_revision'])
 
     def capabilities(self):
         result = deepcopy(self.runtime_renderer.capabilities())
@@ -109,13 +111,9 @@ class VideoLearningRenderer(MethodAnimationRenderer):
         adapter = self._adapter(context, payload)
         binding = super()._snapshot(operation_id, payload, adapter, events,
             deadline_at=deadline_at)
-        libraries = adapter['constraints'].get('drawing_libraries')
         request = binding['request']
-        if libraries:
-            request['drawing_libraries'] = libraries
         if payload['engine'] == 'canvas':
             request['canvas_frame_state'] = CANVAS_FRAME_STATE
-        if libraries or payload['engine'] == 'canvas':
             request.pop('identity')
             request['identity'] = digest(request)
             binding['request_sha256'] = digest(request)
@@ -138,6 +136,9 @@ class VideoLearningRenderer(MethodAnimationRenderer):
     def _outputs(self, root, binding, outcome):
         receipt, raw, audio = super()._outputs(root, binding, outcome)
         request = binding['request']
+        if 'drawing_libraries' not in request:
+            _require('drawing_library_observation' not in receipt,
+                'learning_drawing_library_evidence_invalid', 409)
         if 'canvas_frame_state' in request:
             proof = receipt.get('canvas_frame_state')
             # The idle probe does not seek. The initial reverse check is
@@ -149,12 +150,6 @@ class VideoLearningRenderer(MethodAnimationRenderer):
                 and type(proof['seek_count']) is int and proof['seek_count'] == seeks
                 and type(proof['reset_contexts']) is int and 0 <= proof['reset_contexts'] <= seeks * MAX_CANVAS_CONTEXTS,
                 'video_learning_canvas_frame_state_evidence_invalid', 409)
-        libraries = request.get('drawing_libraries')
-        if libraries is not None:
-            validate_observation(receipt.get('drawing_library_observation'), libraries)
-        else:
-            _require('drawing_library_observation' not in receipt,
-                'learning_drawing_library_evidence_invalid', 409)
         return receipt, raw, audio
 
     def _public(self, operation_id, result):

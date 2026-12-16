@@ -120,6 +120,49 @@ def freeze_constraints(selection, constraints, assets):
     return result
 
 
+def freeze_drawing_library(data, capabilities):
+    """Only the renderer may offer drawing code. Native Canvas keeps its motion tools."""
+    choice = data.get('drawing_library', 'auto')
+    constraints = data.get('constraints', {})
+    canvas = 'canvas' in constraints.get('allowed_engines', [])
+    library = (capabilities or {}).get('drawing_libraries', {}).get('ink-landscape')
+    require(choice != 'ink-landscape' or (canvas and library), 'drawing_library_not_admitted', 409)
+    if library is None:
+        return
+    if not canvas or choice == 'native':
+        for name in library['assets']:
+            data['assets'].pop(name, None)
+        return
+    from .ink_landscape_library import runtime_guidance
+    instruction = (
+        'Canvas drawing only. Choose this library when the goal benefits from ink techniques. '
+        'Otherwise omit the import and draw normally. '
+        if choice == 'auto' else
+        'Required Canvas drawing library. Use renderCanvas, renderInkProcess or rasterizeInkProcess '
+        'for visible drawing. Importing the module alone will fail validation. ')
+    constraints.update(drawing_library=choice, drawing_libraries={'ink-landscape': deepcopy(library)},
+        drawing_library_api=instruction + 'Motion tool selection remains independent. ' +
+        runtime_guidance(source_revision=library['source_revision'], required=choice == 'ink-landscape'))
+
+
+def validate_drawing_source(choice, source):
+    uses_module = any('ink-landscape.mjs' in text for text in source['files'].values())
+    if uses_module:
+        require(choice != 'native' and source['engine'] == 'canvas', 'drawing_library_conflict', 409)
+    require(choice != 'ink-landscape' or uses_module, 'drawing_library_missing', 409)
+
+
+def validate_drawing_result(frozen, runtime):
+    from .learning_drawing_libraries import observed_drawing_libraries
+    choice = frozen.get('drawing_library', 'auto')
+    if choice == 'ink-landscape':
+        require(runtime.get('drawing_libraries') == frozen['constraints'].get('drawing_libraries')
+                and observed_drawing_libraries(runtime) == ['ink-landscape'],
+                'drawing_library_not_observed', 409)
+    if choice == 'native':
+        require(not runtime.get('drawing_libraries'), 'drawing_library_conflict', 409)
+
+
 def validate_source_selection(selection, source):
     """Reject a substituted library or a declared tool without real API use."""
     selection = normalize_selection(selection)

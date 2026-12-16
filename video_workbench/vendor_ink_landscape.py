@@ -14,6 +14,9 @@ import subprocess
 
 
 ESBUILD_VERSION = '0.25.12'
+# Learning texts are published separately. Keep the executable surface limited
+# to the upstream public drawing entrypoints, including their named exports.
+DRAWING_ENTRYPOINTS = ('core', 'canvas', 'brush', 'cun', 'ink', 'ink-canvas', 'subjects')
 # Explicit publication inputs, separately hashed from the portable Skill. This
 # list is read from the same clean source revision as the executable module.
 PUBLICATION_DOCUMENTS = (
@@ -40,6 +43,12 @@ PUBLICATION_DOCUMENTS = (
     'docs/line-texture-revision.md',
     'docs/split-texture-revision.md',
     'docs/remaining-technique-batches.md',
+    'docs/dot-document.md',
+    'docs/rock-form.md',
+    'docs/library-readiness.md',
+    'docs/advanced-material-revision.md',
+    'docs/hierarchy-water-growth-revision.md',
+    'docs/twelve-batch-material-revision.md',
 )
 
 
@@ -62,12 +71,23 @@ def vendor(source, revision, esbuild, output):
         raise ValueError('Unexpected package identity or license')
     output.mkdir(parents=True, exist_ok=True)
     module = output / 'ink-landscape.mjs'
-    subprocess.run(command + ['src/index.ts', '--bundle', '--format=esm',
+    entry = ''.join(f'export * from "./src/entrypoints/{name}.ts";\n' for name in DRAWING_ENTRYPOINTS)
+    subprocess.run(command + ['--bundle', '--format=esm', '--loader=ts',
         '--platform=browser', '--target=es2022', '--charset=utf8', '--legal-comments=inline',
-        '--outfile=' + str(module)], check=True, cwd=source)
+        '--outfile=' + str(module)], input=entry.encode('utf-8'), check=True, cwd=source)
+    api_functions = json.loads(subprocess.check_output(['node', '--input-type=module', '-e', '''
+const ink = await import(process.argv[1]);
+const names = Object.keys(ink).filter(name => typeof ink[name] === 'function');
+for (const name of names) {
+  if (name !== ink[name].name) throw Error('Function alias needs explicit evidence mapping: ' + name);
+}
+console.log(JSON.stringify(names.sort()));
+''', module.as_uri()], text=True))
     (output / 'ink-landscape.LICENSE.txt').write_bytes((source / 'LICENSE').read_text(encoding='utf-8').encode('utf-8'))
     skills = {}
-    for path in sorted((source / 'skills/ink-landscape').rglob('*.md')):
+    # Path ordering differs on Windows and Linux. Keep manifest bytes stable.
+    for path in sorted((source / 'skills/ink-landscape').rglob('*.md'),
+                       key=lambda item: item.as_posix().casefold()):
         name = path.relative_to(source / 'skills/ink-landscape').as_posix()
         target = output / 'skill' / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +108,7 @@ def vendor(source, revision, esbuild, output):
         source_repository='https://github.com/zmhhaha/ink-landscape',
         source_revision=revision, version=package['version'], license='MIT',
         build=dict(tool='esbuild', version=version, target='es2022', format='esm', platform='browser'),
+        entrypoints=DRAWING_ENTRYPOINTS, api_functions=api_functions,
         assets=assets, skill_files=skills, publication_files=publications,
         publication_scope=dict(
             source_revision=revision,

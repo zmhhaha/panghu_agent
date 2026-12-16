@@ -8,7 +8,9 @@ import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 // Pinned together with the image-owned vendor module and license.
-const INK_LANDSCAPE = {"assets":{"ink-landscape.LICENSE.txt":"b4c356e924703056db7f4392488d1911d3a532d83b752cfa8af9369d2c543108","ink-landscape.mjs":"c6bb3f07c09776beddddf04a7e7d9faae38ec8b6f3499abd8e6722d2115d46f6"},"engines":["canvas"],"entrypoint":"./assets/ink-landscape.mjs","library_id":"ink-landscape","license":"MIT","role":"drawing","schema":"video.learning-drawing-library.v1","source_revision":"b6c96a5e94124bfad8113aaa136ede2298151b5f","version":"0.1.0"};
+const LEGACY_INK = {"assets":{"ink-landscape.LICENSE.txt":"b4c356e924703056db7f4392488d1911d3a532d83b752cfa8af9369d2c543108","ink-landscape.mjs":"c6bb3f07c09776beddddf04a7e7d9faae38ec8b6f3499abd8e6722d2115d46f6"},"engines":["canvas"],"entrypoint":"./assets/ink-landscape.mjs","library_id":"ink-landscape","license":"MIT","role":"drawing","schema":"video.learning-drawing-library.v1","source_revision":"b6c96a5e94124bfad8113aaa136ede2298151b5f","version":"0.1.0"};
+const INK_LANDSCAPE = {...LEGACY_INK, source_revision:'01ae571184a579289445d11b5436ce68e66b6447',
+  assets:{...LEGACY_INK.assets,'ink-landscape.mjs':'bce5c47f8c560300ec69189ccfe38b20e8576f3b7719208de158947cdbdc9854'}};
 const INK_ASSETS = ['ink-landscape.mjs', 'ink-landscape.LICENSE.txt'];
 export function validateDrawingLibraries(request,resources){
   const libraries=request.drawing_libraries;
@@ -17,9 +19,10 @@ export function validateDrawingLibraries(request,resources){
       throw Error('learning_drawing_library_not_declared');
     return null;
   }
-  const expected={'ink-landscape':INK_LANDSCAPE};
+  const ink=libraries?.['ink-landscape']?.source_revision===LEGACY_INK.source_revision ? LEGACY_INK : INK_LANDSCAPE;
+  const expected={'ink-landscape':ink};
   if(!isDeepStrictEqual(libraries,expected)) throw Error('learning_drawing_library_invalid');
-  for(const [name,sha] of Object.entries(INK_LANDSCAPE.assets))
+  for(const [name,sha] of Object.entries(ink.assets))
     if(request.assets_sha256?.[name]!==sha||!resources.has('/assets/'+name)
       ||hash(resources.get('/assets/'+name))!==sha) throw Error('learning_drawing_library_asset_changed');
   return libraries;
@@ -31,13 +34,13 @@ const read = (path, max) => {
 };
 
 // Measure calls in the exact pinned module via V8, never through scene counters.
-export async function collectDrawingExecution(session, origin, previous = []) {
+export async function collectDrawingExecution(session, origin, previous = [], ink = INK_LANDSCAPE) {
   const captured = await session.send('Profiler.takePreciseCoverage');
   const entries = new Map(previous.map(row => [row.start_offset + ':' + row.end_offset, {...row}]));
   for (const script of captured.result) {
     if (script.url !== origin + '/assets/ink-landscape.mjs') continue;
     const source = await session.send('Debugger.getScriptSource', {scriptId: script.scriptId});
-    if (hash(Buffer.from(source.scriptSource, 'utf8')) !== INK_LANDSCAPE.assets['ink-landscape.mjs'])
+    if (hash(Buffer.from(source.scriptSource, 'utf8')) !== ink.assets['ink-landscape.mjs'])
       throw Error('learning_drawing_coverage_source_changed');
     for (const fn of script.functions) {
       const range = fn.ranges[0];
@@ -54,10 +57,10 @@ export async function collectDrawingExecution(session, origin, previous = []) {
     throw Error('learning_drawing_coverage_invalid');
   return functions;
 }
-function drawingExecution(functions) {
+function drawingExecution(functions, ink) {
   return {schema:'video.learning-drawing-api-execution.v1',
     scope:'v8_executed_functions_not_visual_application',
-    module_sha256:INK_LANDSCAPE.assets['ink-landscape.mjs'], functions};
+    module_sha256:ink.assets['ink-landscape.mjs'], functions};
 }
 
 export async function capturePicture({chromium, request, resources, engineRuntime, projectRuntime,
@@ -185,16 +188,16 @@ export async function capturePicture({chromium, request, resources, engineRuntim
     };
     await stage('navigation',180000,timeout=>page.goto(origin+'/scene.html',{waitUntil:'networkidle',timeout}));
     await ready(); const first = await capture(), repeat = await capture();
-    if (drawingLibraries) drawingFunctions = await stage('coverage',60000,()=>collectDrawingExecution(security, origin, drawingFunctions));
+    if (drawingLibraries) drawingFunctions = await stage('coverage',60000,()=>collectDrawingExecution(security, origin, drawingFunctions, drawingLibraries['ink-landscape']));
     await stage('navigation',180000,timeout=>page.reload({waitUntil:'networkidle',timeout}));
     await ready();
     const reload = await capture();
-    if (drawingLibraries) drawingFunctions = await stage('coverage',60000,()=>collectDrawingExecution(security, origin, drawingFunctions));
+    if (drawingLibraries) drawingFunctions = await stage('coverage',60000,()=>collectDrawingExecution(security, origin, drawingFunctions, drawingLibraries['ink-landscape']));
     if(!first.bytes.equals(repeat.bytes) || !first.bytes.equals(reload.bytes)) throw Error('picture_repeat_or_reload_mismatch');
     return {bytes:first.bytes,engine_observation:first.observation,
       ...(drawingLibraries ? {drawing_library_observation:{schema:'video.learning-drawing-library-observation.v1',
         scope:'loaded_scripts_not_api_calls_or_visual_application',drawing_libraries:drawingLibraries,
-        api_execution:drawingExecution(drawingFunctions),
+        api_execution:drawingExecution(drawingFunctions, drawingLibraries['ink-landscape']),
         loaded_scripts:[...scripts].sort(),loaded_libraries:scripts.has('/assets/ink-landscape.mjs')?['ink-landscape']:[]}} : {}),
       checks:{repeat_sha256:hash(repeat.bytes),reload_sha256:hash(reload.bytes),seek_seconds:0},
       ...(generated ? {generated_resource_observation:{schema:'video.manim-method-resource-observation.v1',

@@ -260,6 +260,26 @@ def test_reproduction_and_transfer_preserve_mp4_source_and_actual_visual_inputs(
     assert submissions == (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
 
 
+@pytest.mark.parametrize('engines', [['three'], ['canvas', 'three']])
+def test_video_ink_assets_and_knowledge_follow_creation_engines(system, real_mp4, tmp_path, monkeypatch, engines):
+    from video_workbench.ink_landscape_library import descriptor
+    from test_ink_landscape_knowledge import _adapter, _delivered_files, _published
+
+    service, author, _, renderer = system
+    library, release = descriptor(), _published()
+    caps = dict(renderer.capabilities(), assets=library['assets'], drawing_libraries={'ink-landscape': library})
+    monkeypatch.setattr(renderer, 'capabilities', lambda: deepcopy(caps))
+    service.library_adapter = _adapter(tmp_path, release, [])
+    project, _ = start(service, real_mp4, use_wikiskill=True, capability_selection=dict(creation=engines))
+    service.advance('developer', project['latest_experiment_id'])
+    document = author.uploads[0][0]
+    available = 'canvas' in engines
+    assert ('drawing_libraries' in document['constraints']) is available
+    assert ('drawing_library_api' in document['constraints']) is available
+    assert bool(set(library['assets']).intersection(document['assets'])) is available
+    assert bool(_delivered_files(document['knowledge_snapshot'], release['packages'][-1]['sha256'])) is available
+
+
 @pytest.mark.parametrize('use_wikiskill', [False, True])
 def test_video_transfer_keeps_runtime_api_without_original_goal_or_knowledge(
         system, real_mp4, tmp_path, monkeypatch, use_wikiskill):
