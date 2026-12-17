@@ -7,7 +7,7 @@ import pytest
 from agent_service.contracts import ServiceError
 from video_workbench import production_shot_scope as scope
 from video_workbench.production_run_store import ProductionRunStore
-from test_production_film_runs import env, finish_module
+from test_production_film_runs import current_plan_fixture, env, finish_module
 from test_production_runs import OWNER, children
 
 
@@ -114,6 +114,56 @@ def test_continue_adds_only_the_requested_batch_and_does_not_adopt(env):
     second = children(env, 'film_module_operations')[-1]
     assert second['request']['current_scene_index'] == 1
     assert len(children(env, 'film_module_operations')) == 2
+
+
+def test_scope_advances_one_to_five_to_twelve_without_redispatched_modules(env):
+    project = env.store.create_project(OWNER, dict(title='十二段范围', script='范围测试。',
+        style='同一水杯', production_mode='motion'))
+    for index in range(12):
+        project = env.store.save_scene(OWNER, project['id'], dict(title=f'片段{index}',
+            narration=f'第{index}段。', visual_description='随粒子运动观察密度变化',
+            duration_seconds=4, format='html'))
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, project['id'])
+        project['joint_plan'] = dict(version_id='adopted-plan-1', visual_style='连续水杯')
+        for scene in project['scenes']:
+            scene['leading_seconds'], scene['trailing_seconds'] = .25, .5
+        db.execute('INSERT INTO joint_plan_heads VALUES (?, ?, ?, ?)',
+            (OWNER, project['id'], 'adopted-plan-1', env.joint._binding(project)))
+        env.store._save(db, project)
+    env.project = current_plan_fixture(env.store, env.joint,
+        env.store.project(OWNER, project['id']))
+    run = start_scoped(env)
+    assert run['production_scope']['authorized_indices'] == [0]
+    env.runs.tick()
+    first, = children(env, 'film_module_operations')
+    assert first['request']['current_scene_index'] == 0
+    finish_module(env, first['id'])
+    env.runs.tick()
+    stopped = env.runs.get(OWNER, run['id'])
+    assert stopped['production_scope']['awaiting_decision'] is True
+    stopped = env.runs.scope_action(OWNER, run['id'], dict(action='continue',
+        expected_sha256=stopped['production_scope']['sha256'], through_index=5), 'scope-1-to-5')
+    assert stopped['production_scope']['authorized_indices'] == [0, 1, 2, 3, 4]
+    for index in range(1, 5):
+        env.runs.tick()
+        pending, = [row for row in children(env, 'film_module_operations')
+            if row['status'] != 'completed']
+        assert pending['request']['current_scene_index'] == index
+        finish_module(env, pending['id'])
+        env.runs.tick()
+    stopped = env.runs.get(OWNER, run['id'])
+    assert stopped['production_scope']['awaiting_decision'] is True
+    assert len(children(env, 'film_module_operations')) == 5
+    stopped = env.runs.scope_action(OWNER, run['id'], dict(action='continue',
+        expected_sha256=stopped['production_scope']['sha256'], through_index=12), 'scope-5-to-12')
+    assert stopped['production_scope']['authorized_indices'] == list(range(12))
+    env.runs.tick()
+    current, = [row for row in children(env, 'film_module_operations')
+        if row['status'] != 'completed']
+    assert current['request']['current_scene_index'] == 5
+    assert sorted(row['request']['current_scene_index']
+        for row in children(env, 'film_module_operations')) == [0, 1, 2, 3, 4, 5]
 
 
 def test_adopt_and_continue_records_two_scoped_decisions_and_finishes_chapter(env):
