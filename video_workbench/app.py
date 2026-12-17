@@ -1197,9 +1197,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             from .catalog_history import CatalogHistory
             catalog.history = CatalogHistory.configured(os.environ['VIDEO_PROJECT_HISTORY_DB'], catalog_owner,
                                                        os.environ.get('VIDEO_PROJECT_HISTORY_SCOPE'))
+    production_prefab_store = ProductionPrefabStore(store)
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
-        workspace=production_workspace)
+        workspace=production_workspace, resource_prefab_store=production_prefab_store)
     production_animatic_store = ProductionAnimaticStore(store)
     production_run_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
@@ -1208,7 +1209,6 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_layer_store = ProductionLayerStore(store)
     production_task_store = ProductionTaskStore(store)
     production_task_execution_store = ProductionTaskExecutionStore(store)
-    production_prefab_store = ProductionPrefabStore(store)
     production_engine_comparison_store = ProductionEngineComparisonStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository

@@ -17,6 +17,7 @@ from .film_authoring_resources import expected_scope
 from .manim_method_coordinator import authoring_request
 from .manim_method_resources import method_resource
 from .manim_resource import MAX_DECODED_BYTES
+from .production_prefabs import prefab_cache_key
 from .resource_plan import validate_request, verify_producer
 from .speech import inspect_wav
 
@@ -214,11 +215,13 @@ class ManimPlanProducer:
 
 
 class ProductionResourceStage:
-    def __init__(self, business_store, film_creation, *, ledger=None, producers=None):
+    def __init__(self, business_store, film_creation, *, ledger=None, producers=None,
+                 prefab_store=None):
         from .resource_plan_store import ResourcePlanStore
         self.business, self.film_creation = business_store, film_creation
         self.ledger = ledger or ResourcePlanStore(Path(business_store.path).with_suffix('.resources.sqlite3'))
         self.producers = {} if producers is None else dict(producers)
+        self.prefab_store = prefab_store
 
     def _producers(self, owner):
         return dict({'manim': ManimPlanProducer(self.film_creation, owner)}, **self.producers)
@@ -329,6 +332,7 @@ class ProductionResourceStage:
     def module_references(self, run, view):
         from .resource_placement import freeze_manim_placement
         require(view['status'] == 'completed' and view['stop_proven'], 'production_resources_not_ready', 409)
+        self._register_prefabs(run, view)
         result = {item['scene_id']: [] for item in run['items']}
         rows = {row['scene_id']: row for row in run['film']['scenes']}
         for node in view['nodes'].values():
@@ -372,3 +376,67 @@ class ProductionResourceStage:
                 'production_resource_clock_outside_scene', 409)
             result[placement['scene_id']].append(dict(resource_version_id=output['resource_version_id'], placement=frozen))
         return result
+
+    def _register_prefabs(self, run, view):
+        if self.prefab_store is None:
+            return
+        definitions = {row['definition']['id']: row['definition']
+            for row in view['nodes'].values()}
+        items = {item['scene_id']: item for item in run['items']}
+
+        def identity(definition):
+            if definition['producer'] == 'verified-recording':
+                item = items.get(definition.get('inputs', {}).get('scene_id'))
+                return 'imported', item.get('audio_sha256') if item else None
+            return 'generated', None
+
+        identities = {key: identity(definition)
+            for key, definition in definitions.items()}
+        keys = {}
+
+        def cache_key(node_id):
+            if node_id in keys:
+                return keys[node_id]
+            definition = definitions[node_id]
+            dependencies = {dependency: cache_key(dependency)
+                for dependency in definition['dependencies']}
+            identity_source, source_sha = identities[node_id]
+            keys[node_id] = prefab_cache_key(definition, dependencies,
+                identity_source, source_sha)
+            return keys[node_id]
+
+        for node in view['nodes'].values():
+            definition, output = node['definition'], node.get('output')
+            if output is None:
+                continue
+            identity_source, source_sha = identities[definition['id']]
+            dependencies = {dependency: cache_key(dependency)
+                for dependency in definition['dependencies']}
+            attempts = node.get('attempts') or []
+            times = [attempt['updated_at'] for attempt in attempts
+                if type(attempt.get('updated_at')) in (int, float)]
+            built_at = max(times) if times else run.get('created_at', 1.0)
+            if type(built_at) not in (int, float) or built_at <= 0:
+                built_at = 1.0
+            completed = next((attempt for attempt in reversed(attempts)
+                if attempt.get('status') == 'completed'), None)
+            wall_seconds = 0.0
+            if completed is not None:
+                started = completed.get('created_at')
+                finished = completed.get('updated_at')
+                if type(started) in (int, float) and type(finished) in (int, float):
+                    wall_seconds = max(0.0, finished - started)
+            rebuild = (['source_changed', 'timeline_changed']
+                if definition['producer'] == 'verified-recording' else
+                ['inputs_changed', 'producer_changed', 'dependencies_changed'])
+            request = dict(definition=definition,
+                output={key: output[key] for key in
+                    ('content', 'local_timing', 'capabilities', 'key_effects')},
+                dependencies=dependencies, identity_source=identity_source,
+                source_sha256=source_sha, rebuild_conditions=rebuild,
+                built_at=built_at,
+                composition_quality=dict(status='pending',
+                    notes='resource custody and basic checks; expression acceptance not assessed'),
+                cost=dict(wall_seconds=wall_seconds, cost_micros=0))
+            self.prefab_store.record(run['owner'], run['project_id'], request,
+                'p:' + digest(dict(run_id=run['id'], node_id=definition['id'])))

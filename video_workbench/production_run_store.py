@@ -50,7 +50,8 @@ def packed(value):
 
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
-            resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None):
+            resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None,
+            resource_prefab_store=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
@@ -60,7 +61,8 @@ class ProductionRunStore:
         self.shot_previews = None
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
-            resource_stage = ProductionResourceStage(store, film_creation)
+            resource_stage = ProductionResourceStage(store, film_creation,
+                prefab_store=resource_prefab_store)
         self.resource_stage = resource_stage
         with store.transaction() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS production_runs (
