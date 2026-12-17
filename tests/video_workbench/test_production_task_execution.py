@@ -167,3 +167,83 @@ def test_execution_http_routes(tmp_path):
             f"/api/v1/projects/{project['id']}/production-task-runs/run-1")
         assert status.status_code == 200, status.text
         assert 'task-a' in status.json()['completed']
+
+
+def test_collapse_cancels_unfinished_non_running_tasks_and_keeps_history(tmp_path):
+    tasks, executions, project = setup(tmp_path, max_parallel=2)
+    executions.claim(OWNER, project['id'], 'run-1', 'task-a', 'exec-collapse-claim-a')
+    executions.complete(OWNER, project['id'], 'run-1', 'task-a',
+        complete_request(), 'exec-collapse-complete-a')
+    executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-collapse-claim-c')
+    executions.fail(OWNER, project['id'], 'run-1', 'task-c',
+        fail_request(error='not useful'), 'exec-collapse-fail-c')
+    executions.claim(OWNER, project['id'], 'run-1', 'task-b', 'exec-collapse-claim-b')
+    decision = executions.collapse(OWNER, project['id'], 'run-1',
+        dict(reason='split has no benefit'), 'exec-collapse-1')
+    assert decision['run']['mode'] == 'single_agent'
+    assert decision['decision']['cancelled_task_ids'] == ['task-c']
+    assert decision['decision']['running_task_ids'] == ['task-b']
+    assert decision['decision']['completed_task_ids'] == ['task-a']
+    assert decision['run']['cancelled'] == ['task-c']
+    task_c = next(row for row in decision['run']['tasks'] if row['task_id'] == 'task-c')
+    assert task_c['attempts'] == 1 and task_c['base_status'] == 'cancelled'
+    with pytest.raises(ServiceError, match='production_task_single_agent_mode'):
+        executions.claim(OWNER, project['id'], 'run-1', 'task-c',
+            'exec-collapse-claim-c-2')
+    with pytest.raises(ServiceError, match='production_task_single_agent_mode'):
+        executions.retry(OWNER, project['id'], 'run-1', 'task-c',
+            'exec-collapse-retry-c')
+    finished = executions.complete(OWNER, project['id'], 'run-1', 'task-b',
+        complete_request(), 'exec-collapse-complete-b')
+    assert 'task-b' in finished['run']['completed']
+    assert finished['run']['mode'] == 'single_agent'
+
+
+def test_collapse_is_idempotent_and_rejects_repeat_or_invalid_request(tmp_path):
+    tasks, executions, project = setup(tmp_path, max_parallel=2)
+    first = executions.collapse(OWNER, project['id'], 'run-1',
+        dict(reason='no measurable benefit'), 'exec-collapse-idem')
+    replay = executions.collapse(OWNER, project['id'], 'run-1',
+        dict(reason='no measurable benefit'), 'exec-collapse-idem')
+    assert replay['decision'] == first['decision']
+    with pytest.raises(ServiceError, match='production_task_already_single_agent'):
+        executions.collapse(OWNER, project['id'], 'run-1',
+            dict(reason='again'), 'exec-collapse-repeat')
+    with pytest.raises(ServiceError, match='production_task_collapse_request_invalid'):
+        executions.collapse(OWNER, project['id'], 'run-1',
+            dict(reason='bad', extra=True), 'exec-collapse-invalid')
+
+
+def test_collapse_http_route(tmp_path):
+    app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver',
+                    headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='collapse', script='write')).json()
+        tasks = app.state.production_task_store
+        tasks.create(OWNER, project['id'], envelope_request(task_id='task-a',
+            role='performance', writable_files=['a.js']), 'exec-http-collapse-create-a')
+        tasks.create(OWNER, project['id'], envelope_request(task_id='task-c',
+            role='text', writable_files=['c.js']), 'exec-http-collapse-create-c')
+        tasks.create(OWNER, project['id'], envelope_request(task_id='task-b',
+            role='composition', dependencies=['task-a'],
+            writable_files=['module.html']), 'exec-http-collapse-create-b')
+        executions = app.state.production_task_execution_store
+        executions.configure_run(OWNER, project['id'], 'run-1', dict(max_parallel=2))
+        executions.claim(OWNER, project['id'], 'run-1', 'task-a', 'exec-http-collapse-claim-a')
+        executions.complete(OWNER, project['id'], 'run-1', 'task-a',
+            complete_request(), 'exec-http-collapse-complete-a')
+        executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-http-collapse-claim-c')
+        executions.fail(OWNER, project['id'], 'run-1', 'task-c',
+            fail_request(), 'exec-http-collapse-fail-c')
+        response = client.post(
+            f"/api/v1/projects/{project['id']}/production-task-runs/run-1/collapse",
+            json=dict(reason='split has no benefit'),
+            headers={'Idempotency-Key': 'exec-http-collapse-1'})
+        assert response.status_code == 200, response.text
+        assert response.json()['run']['mode'] == 'single_agent'
+        status = client.get(
+            f"/api/v1/projects/{project['id']}/production-task-runs/run-1")
+        assert status.status_code == 200
+        assert status.json()['decision']['reason'] == 'split has no benefit'

@@ -2190,6 +2190,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_task_execution_store.retry(owner, project_id, run_id, task_id,
             idempotency(idempotency_key))
 
+    @app.post('/api/v1/projects/{project_id}/production-task-runs/{run_id}/collapse')
+    @app.post('/api/projects/{project_id}/production-task-runs/{run_id}/collapse')
+    def collapse_production_task_run(project_id: str, run_id: str, body: dict,
+                                     owner=Depends(mutation),
+                                     idempotency_key: str | None = Header(default=None,
+                                         alias='Idempotency-Key')):
+        return production_task_execution_store.collapse(owner, project_id, run_id, body,
+            idempotency(idempotency_key))
+
     @app.get('/api/v1/production-tasks/{record_id}')
     @app.get('/api/production-tasks/{record_id}')
     def read_production_task(record_id: str, owner=Depends(identity)):

@@ -13,6 +13,7 @@ RUN_SCHEMA = 'video.production-task-run.v1'
 STATUS_SCHEMA = 'video.production-task-run-status.v1'
 CLAIM_SCHEMA = 'video.production-task-claim.v1'
 ACTION_SCHEMA = 'video.production-task-action.v1'
+DECISION_SCHEMA = 'video.production-task-decision.v1'
 _TASK_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z')
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
 _IDEM = re.compile(r'[A-Za-z0-9_.:-]{8,128}\Z')
@@ -90,6 +91,12 @@ def _configure_request(value):
     return deepcopy(value)
 
 
+def _collapse_request(value):
+    require(type(value) is dict and set(value) == {'reason'},
+        'production_task_collapse_request_invalid')
+    return dict(reason=_text(value['reason'], 4000))
+
+
 class ProductionTaskExecutionStore:
     def __init__(self, store):
         self.store = store
@@ -98,6 +105,7 @@ class ProductionTaskExecutionStore:
                 CREATE TABLE IF NOT EXISTS production_task_runs (
                     owner TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL,
                     max_parallel INTEGER NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'multi_agent',
                     PRIMARY KEY(owner, project_id, run_id));
                 CREATE TABLE IF NOT EXISTS production_task_executions (
                     owner TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -114,26 +122,39 @@ class ProductionTaskExecutionStore:
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                     run_id TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL,
                     idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
-                    document TEXT NOT NULL, UNIQUE(owner, idempotency_key));''')
+                    document TEXT NOT NULL, UNIQUE(owner, idempotency_key));
+                CREATE TABLE IF NOT EXISTS production_task_decisions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                    request_sha256 TEXT NOT NULL, document TEXT NOT NULL,
+                    UNIQUE(owner, idempotency_key));''')
+            columns = {row['name'] for row in
+                db.execute('PRAGMA table_info(production_task_runs)')}
+            if 'mode' not in columns:
+                db.execute("ALTER TABLE production_task_runs ADD COLUMN "
+                    "mode TEXT NOT NULL DEFAULT 'multi_agent'")
 
     def configure_run(self, owner, project_id, run_id, request):
         _text(run_id)
         checked = _configure_request(request)
         with self.store.transaction() as db:
             self.store._project(db, owner, project_id)
-            db.execute('INSERT INTO production_task_runs VALUES (?,?,?,?) '
+            db.execute('INSERT INTO production_task_runs '
+                '(owner, project_id, run_id, max_parallel) VALUES (?,?,?,?) '
                 'ON CONFLICT(owner, project_id, run_id) '
                 'DO UPDATE SET max_parallel=excluded.max_parallel',
                 (owner, project_id, run_id, checked['max_parallel']))
-        return dict(schema=RUN_SCHEMA, project_id=project_id, run_id=run_id,
-            max_parallel=checked['max_parallel'])
+            max_parallel, mode = self._config(db, owner, project_id, run_id)
+            return dict(schema=RUN_SCHEMA, project_id=project_id, run_id=run_id,
+                max_parallel=max_parallel, mode=mode)
 
     @staticmethod
     def _config(db, owner, project_id, run_id):
-        row = db.execute('SELECT max_parallel FROM production_task_runs '
+        row = db.execute('SELECT max_parallel, mode FROM production_task_runs '
             'WHERE owner=? AND project_id=? AND run_id=?',
             (owner, project_id, run_id)).fetchone()
-        return row['max_parallel'] if row else 1
+        return ((row['max_parallel'], row['mode']) if row
+            else (1, 'multi_agent'))
 
     @staticmethod
     def _task_rows(db, owner, project_id, run_id):
@@ -178,7 +199,8 @@ class ProductionTaskExecutionStore:
                 memo[task_id] = 'blocked'
                 return 'blocked'
             dependency_states = [derived(dependency) for dependency in dependencies]
-            if any(state in {'failed', 'blocked'} for state in dependency_states):
+            if any(state in {'failed', 'blocked', 'cancelled'}
+                    for state in dependency_states):
                 memo[task_id] = 'blocked'
             elif all(state == 'completed' for state in dependency_states):
                 memo[task_id] = 'ready'
@@ -194,7 +216,7 @@ class ProductionTaskExecutionStore:
             if task_status == 'blocked':
                 blocked_by = [dependency for dependency in document['dependencies']
                     if dependency not in tasks_by_id
-                    or derived(dependency) in {'failed', 'blocked'}]
+                    or derived(dependency) in {'failed', 'blocked', 'cancelled'}]
             summaries.append(dict(record_id=record_id, task_id=task_id,
                 role=document['role'], dependencies=deepcopy(document['dependencies']),
                 derived_status=task_status,
@@ -220,16 +242,23 @@ class ProductionTaskExecutionStore:
             manual_repairs=sum(document.get('manual_repairs', 0)
                 for document in attempt_documents),
             by_status=by_status)
+        max_parallel, mode = self._config(db, owner, project_id, run_id)
+        decision = db.execute('SELECT document FROM production_task_decisions '
+            'WHERE owner=? AND project_id=? AND run_id=? ORDER BY rowid DESC LIMIT 1',
+            (owner, project_id, run_id)).fetchone()
         return dict(schema=STATUS_SCHEMA, project_id=project_id, run_id=run_id,
-            max_parallel=self._config(db, owner, project_id, run_id),
+            max_parallel=max_parallel, mode=mode,
             tasks=summaries,
             ready=[row['task_id'] for row in summaries if row['derived_status'] == 'ready'],
             waiting=[row['task_id'] for row in summaries if row['derived_status'] == 'waiting'],
             running=[row['task_id'] for row in summaries if row['derived_status'] == 'running'],
             failed=[row['task_id'] for row in summaries if row['derived_status'] == 'failed'],
             blocked=[row['task_id'] for row in summaries if row['derived_status'] == 'blocked'],
+            cancelled=[row['task_id'] for row in summaries
+                if row['derived_status'] == 'cancelled'],
             completed=[row['task_id'] for row in summaries
                 if row['derived_status'] == 'completed'],
+            decision=json.loads(decision['document']) if decision else None,
             stats=stats)
 
     def run_status(self, owner, project_id, run_id):
@@ -281,11 +310,14 @@ class ProductionTaskExecutionStore:
                 return replay
             _, document = self._task(db, owner, project_id, run_id, task_id)
             status = self._run_status(db, owner, project_id, run_id)
+            require(status['mode'] == 'multi_agent',
+                'production_task_single_agent_mode', 409)
             summary = next(row for row in status['tasks']
                 if row['task_id'] == task_id)
             errors = dict(waiting='production_task_not_ready',
                 blocked='production_task_blocked', failed='production_task_failed',
-                completed='production_task_completed', running='production_task_running')
+                completed='production_task_completed', running='production_task_running',
+                cancelled='production_task_cancelled')
             require(summary['derived_status'] == 'ready',
                 errors.get(summary['derived_status'], 'production_task_not_ready'), 409)
             require(summary['attempts'] < summary['max_attempts'],
@@ -420,6 +452,8 @@ class ProductionTaskExecutionStore:
             replay = self._action(db, owner, idem, fingerprint)
             if replay is not None:
                 return replay
+            _, mode = self._config(db, owner, project_id, run_id)
+            require(mode == 'multi_agent', 'production_task_single_agent_mode', 409)
             state = db.execute('SELECT status, attempts FROM production_task_executions '
                 'WHERE owner=? AND project_id=? AND run_id=? AND task_id=?',
                 (owner, project_id, run_id, task_id)).fetchone()
@@ -438,3 +472,61 @@ class ProductionTaskExecutionStore:
             self._insert_action(db, owner, project_id, run_id, task_id, 'retry',
                 idem, fingerprint, response)
             return response
+
+    def collapse(self, owner, project_id, run_id, request, idem):
+        _text(run_id)
+        idem = _idempotency(idem)
+        checked = _collapse_request(request)
+        fingerprint = digest(dict(project_id=project_id, run_id=run_id,
+            kind='collapse', request=checked))
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            existing = db.execute('SELECT request_sha256, document '
+                'FROM production_task_decisions WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_task_idempotency_conflict', 409)
+                return dict(schema=DECISION_SCHEMA,
+                    decision=json.loads(existing['document']),
+                    run=self._run_status(db, owner, project_id, run_id))
+            status = self._run_status(db, owner, project_id, run_id)
+            require(status['mode'] == 'multi_agent',
+                'production_task_already_single_agent', 409)
+            require(status['tasks'], 'production_task_run_empty', 409)
+            cancelled = [row['task_id'] for row in status['tasks']
+                if row['base_status'] in {'pending', 'failed'}]
+            for task_id in cancelled:
+                row = db.execute('SELECT 1 FROM production_task_executions '
+                    'WHERE owner=? AND project_id=? AND run_id=? AND task_id=?',
+                    (owner, project_id, run_id, task_id)).fetchone()
+                if row:
+                    db.execute('UPDATE production_task_executions SET status=?, '
+                        'output_sha256=NULL WHERE owner=? AND project_id=? AND run_id=? '
+                        'AND task_id=?', ('cancelled', owner, project_id, run_id, task_id))
+                else:
+                    db.execute('INSERT INTO production_task_executions VALUES '
+                        '(?,?,?,?,?,?,?,?,?,?)',
+                        (owner, project_id, run_id, task_id, 'cancelled', 0,
+                         None, 0, 0.0, 0))
+            db.execute('INSERT INTO production_task_runs '
+                '(owner, project_id, run_id, max_parallel, mode) VALUES (?,?,?,?,?) '
+                'ON CONFLICT(owner, project_id, run_id) '
+                'DO UPDATE SET mode=excluded.mode',
+                (owner, project_id, run_id, 1, 'single_agent'))
+            updated = self._run_status(db, owner, project_id, run_id)
+            decision = dict(schema=DECISION_SCHEMA, project_id=project_id,
+                run_id=run_id, mode_before='multi_agent', mode_after='single_agent',
+                decided_by=owner, reason=checked['reason'],
+                task_ids=[row['task_id'] for row in status['tasks']],
+                cancelled_task_ids=cancelled,
+                running_task_ids=deepcopy(status['running']),
+                completed_task_ids=deepcopy(status['completed']),
+                stats_before=deepcopy(status['stats']),
+                stats_after=deepcopy(updated['stats']))
+            decision['sha256'] = digest(decision)
+            db.execute('INSERT INTO production_task_decisions VALUES (?,?,?,?,?,?,?)',
+                (str(uuid4()), owner, project_id, run_id, idem, fingerprint,
+                 json.dumps(decision, ensure_ascii=False, sort_keys=True,
+                     separators=(',', ':'))))
+            return dict(schema=DECISION_SCHEMA, decision=decision, run=updated)

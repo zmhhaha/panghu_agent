@@ -52,7 +52,20 @@ M4.1.1 现在有一个持久化的、不可变的任务信封，供后续角色�
 - 运行视图返回就绪/等待/运行/失败/阻塞/完成任务列表、每个任务的尝试和累计统计，以及总成本、等待和人工返修统计。
 - 领取、完成、失败和重试使用幂等键，重复请求返回原结果。
 
-当前账本只记录任务状态，尚未驱动实际 Agent worker、并行队列、隔离执行或“拆分无收益时恢复单 Agent”的切换。
+当前账本只记录任务状态，尚未驱动实际 Agent worker、并行队列或隔离执行。
+
+## 拆分无收益时恢复单 Agent
+
+运行账本支持把仍处于多 Agent 模式的运行切换到单 Agent：
+
+- 记录切换原因、操作者、切换前后状态、任务 ID、取消/运行/完成任务列表以及切换前后的统计。
+- 把未完成且不在运行中的任务标记为 `cancelled`；已完成任务保持完成，运行中任务允许在切换后完成并记录结果。
+- 运行模式变为 `single_agent`，之后禁止新的领取和重试。
+- 原始任务信封、尝试记录和费用历史保持不变。
+- 切换使用幂等键，重复请求返回同一决定。
+- 运行状态视图返回最近一次切换决定。
+
+当前只记录切换和取消状态，不会自动创建新的单 Agent 任务，也不会停止正在运行的 worker。
 
 ## 接口
 
@@ -70,8 +83,9 @@ POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/cl
 POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/complete
 POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/fail
 POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/retry
+POST /api/projects/{project_id}/production-task-runs/{run_id}/collapse
 ```
 
 ## 限制
 
-任务信封、拆分计划和执行账本尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 恢复、统一预制协议、能力准入或引擎组合对照；4.1.2b、4.1.3b 及后续任务继续保持未勾选。
+任务信封、拆分计划和执行账本尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 的实际任务创建、统一预制协议、能力准入或引擎组合对照；4.1.2b 及后续任务继续保持未勾选。
