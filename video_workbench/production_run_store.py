@@ -3003,8 +3003,10 @@ class ProductionRunStore:
         rows = [dict(shot_id=row.get('shot_id'), selection_id=row.get('selection_id'),
             variant_id=row.get('variant_id'), problem=row.get('problem'),
             beats=[dict(beat_id=beat.get('beat_id'), start_frame=beat.get('start_frame'),
-                end_frame=beat.get('end_frame'), description=beat.get('description'))
+                end_frame=beat.get('end_frame'), description=beat.get('description'),
+                pose_id=beat.get('pose_id'))
                 for beat in (row.get('selected_beat_details') or ())],
+            canvas=row.get('canvas'),
             acceptance_conditions=row.get('acceptance_conditions'),
             review_ref=row.get('review_ref'), review_kind=row.get('review_kind'))
             for row in selected]

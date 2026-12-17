@@ -73,7 +73,8 @@ def comparison_request(project, audio, pose_shas):
         ])
 
 
-def fake_renderer(image_paths, durations, audio_path, offset, duration, output_path):
+def fake_renderer(image_paths, durations, audio_path, offset, duration, output_path,
+                  **options):
     assert len(image_paths) == 3
     assert abs(sum(durations) - duration) < 1e-6
     assert Path(audio_path).is_file()

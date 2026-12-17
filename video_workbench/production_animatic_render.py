@@ -31,25 +31,57 @@ def pose_durations(variant, frame_window):
     return [switches[index + 1] - switches[index] for index in range(count)]
 
 
+def pose_sequence(variant, frame_window):
+    beats = sorted(variant.get('beats') or (), key=lambda row: row['start_frame'])
+    if not beats or not all('pose_id' in beat for beat in beats):
+        raise ServiceError('production_animatic_pose_association_required', 422)
+    segments = []
+    for index, beat in enumerate(beats):
+        start = frame_window['start_frame'] if index == 0 else beat['start_frame']
+        end = (beats[index + 1]['start_frame'] if index + 1 < len(beats)
+            else frame_window['end_frame'])
+        if end <= start:
+            continue
+        pose_id = beat['pose_id']
+        duration = (end - start) / 24
+        if segments and segments[-1][0] == pose_id:
+            segments[-1] = (pose_id, segments[-1][1] + duration)
+        else:
+            segments.append((pose_id, duration))
+    if not segments:
+        raise ServiceError('production_animatic_pose_sequence_empty', 422)
+    return segments
+
+
 def render_variant(image_paths, durations, audio_path, offset_seconds, duration_seconds,
-                   output_path, *, ffmpeg='ffmpeg', width=1280, height=720):
+                   output_path, *, ffmpeg='ffmpeg', width=1280, height=720,
+                   background_path=None):
     if not image_paths or len(image_paths) != len(durations):
         raise ServiceError('production_animatic_render_inputs_invalid', 422)
     command = [ffmpeg, '-nostdin', '-y', '-loglevel', 'error']
     for path, duration in zip(image_paths, durations):
         command += ['-loop', '1', '-t', f'{duration:.9f}', '-i', str(path)]
+    if background_path is not None:
+        for duration in durations:
+            command += ['-loop', '1', '-t', f'{duration:.9f}', '-i',
+                str(background_path)]
     command += ['-ss', f'{offset_seconds:.9f}', '-t', f'{duration_seconds:.9f}',
         '-i', str(audio_path)]
+    audio_index = len(image_paths) * (2 if background_path is not None else 1)
     filters = []
     for index, duration in enumerate(durations):
         filters.append(f'[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,'
             f'format=rgba[p{index}]')
-        filters.append(f'color=c=white:s={width}x{height}:r=24:d={duration:.9f}[bg{index}]')
+        if background_path is None:
+            filters.append(f'color=c=white:s={width}x{height}:r=24:d={duration:.9f}[bg{index}]')
+        else:
+            filters.append(f'[{len(image_paths) + index}:v]scale={width}:{height},'
+                f'format=rgba[bg{index}]')
         filters.append(f'[bg{index}][p{index}]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1[v{index}]')
     filters.append(''.join(f'[v{index}]' for index in range(len(image_paths)))
         + f'concat=n={len(image_paths)}:v=1:a=0[v]')
     command += ['-filter_complex', ';'.join(filters), '-map', '[v]',
-        '-map', f'{len(image_paths)}:a', '-t', f'{duration_seconds:.9f}',
+        '-map', f'{audio_index}:a', '-t', f'{duration_seconds:.9f}',
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', str(output_path)]
     try:

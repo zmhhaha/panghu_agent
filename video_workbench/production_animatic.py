@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
-from .production_animatic_render import pose_durations, render_variant
+from .production_animatic_render import pose_durations, pose_sequence, render_variant
 from .speech import inspect_wav
 
 
@@ -22,7 +22,7 @@ SCHEMA = 'video.production-animatic-comparison.v1'
 SELECTION_SCHEMA = 'video.production-animatic-selection.v1'
 RENDER_BATCH_SCHEMA = 'video.production-animatic-render-batch.v1'
 RENDER_SCHEMA = 'video.production-animatic-render.v1'
-RENDER_VERSION = 1
+RENDER_VERSION = 2
 MIN_POSES, MAX_POSES = 3, 5
 MAX_FRAMES = 24 * 600
 _SHA = re.compile(r'[0-9a-f]{64}')
@@ -98,17 +98,37 @@ def _background(value):
     return deepcopy(value)
 
 
-def _beats(value, window):
+def _canvas(value):
+    require(type(value) is dict and {'width', 'height'} <= set(value)
+        <= {'width', 'height', 'font_size_px'}
+        and type(value['width']) is int and type(value['height']) is int
+        and 320 <= value['width'] <= 1920 and 180 <= value['height'] <= 1080
+        and value['width'] % 2 == 0 and value['height'] % 2 == 0,
+        'production_animatic_canvas_invalid')
+    if 'font_size_px' in value:
+        require(type(value['font_size_px']) is int
+            and 8 <= value['font_size_px'] <= 256,
+            'production_animatic_canvas_invalid')
+    return deepcopy(value)
+
+
+def _beats(value, window, pose_ids):
     require(type(value) is list and 1 <= len(value) <= 16, 'production_animatic_beats_invalid')
     seen, result = set(), []
     for beat in value:
-        require(type(beat) is dict and set(beat) == {'beat_id', 'start_frame', 'end_frame',
-            'description'}, 'production_animatic_beat_invalid')
+        require(type(beat) is dict
+            and {'beat_id', 'start_frame', 'end_frame', 'description'} <= set(beat)
+            <= {'beat_id', 'start_frame', 'end_frame', 'description', 'pose_id'},
+            'production_animatic_beat_invalid')
         beat_id = _identity(beat['beat_id'])
         require(beat_id not in seen, 'production_animatic_beat_duplicate')
         seen.add(beat_id)
         _require_frames(beat, window)
         _text(beat['description'], 1000, empty=True)
+        if 'pose_id' in beat:
+            _identity(beat['pose_id'])
+            require(beat['pose_id'] in pose_ids,
+                'production_animatic_beat_pose_missing')
         result.append(deepcopy(beat))
     return result
 
@@ -130,9 +150,14 @@ def _variants(value, window):
         require(identifier in {'A', 'B'} and identifier not in seen,
             'production_animatic_variant_id_invalid')
         seen.add(identifier)
-        result.append(dict(id=identifier, key_poses=_poses(variant['key_poses']),
-            background=_background(variant['background']),
-            beats=_beats(variant['beats'], window)))
+        poses = _poses(variant['key_poses'])
+        beats = _beats(variant['beats'], window,
+            {pose['pose_id'] for pose in poses})
+        associated = ['pose_id' in beat for beat in beats]
+        require(not any(associated) or all(associated),
+            'production_animatic_pose_association_incomplete')
+        result.append(dict(id=identifier, key_poses=poses,
+            background=_background(variant['background']), beats=beats))
     if len(result) == 2:
         require(digest(result[0]['beats']) != digest(result[1]['beats']),
             'production_animatic_arrangement_unchanged')
@@ -140,9 +165,10 @@ def _variants(value, window):
 
 
 def validate_request(value):
-    require(type(value) is dict and set(value) == {'shot_id', 'segment_id', 'problem',
-        'risk_reasons', 'audio', 'frame_window', 'content_sha256', 'budget_sha256',
-        'variants'}, 'production_animatic_request_invalid')
+    fields = {'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio',
+        'frame_window', 'content_sha256', 'budget_sha256', 'variants'}
+    require(type(value) is dict and fields <= set(value) <= fields | {'canvas'},
+        'production_animatic_request_invalid')
     _identity(value['shot_id']); _identity(value['segment_id'])
     _text(value['problem'], 2000)
     reasons = value['risk_reasons']
@@ -150,24 +176,30 @@ def validate_request(value):
         and all(type(reason) is str and 0 < len(reason) <= 500 for reason in reasons),
         'production_animatic_risk_reasons_invalid')
     window = _frame_window(value['frame_window'])
-    return dict(shot_id=value['shot_id'], segment_id=value['segment_id'],
+    result = dict(shot_id=value['shot_id'], segment_id=value['segment_id'],
         problem=value['problem'], risk_reasons=deepcopy(reasons),
         audio=_audio(value['audio']), frame_window=window,
         content_sha256=_checksum(value['content_sha256']),
         budget_sha256=_checksum(value['budget_sha256']),
         variants=_variants(value['variants'], window))
+    if 'canvas' in value:
+        result['canvas'] = _canvas(value['canvas'])
+    return result
 
 
 def validate_comparison(value):
-    require(type(value) is dict and set(value) == {'schema', 'shot_id', 'segment_id',
-        'problem', 'risk_reasons', 'audio', 'frame_window', 'content_sha256',
-        'budget_sha256', 'variants', 'status', 'formal_source_eligible', 'sha256'}
+    fields = {'schema', 'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio',
+        'frame_window', 'content_sha256', 'budget_sha256', 'variants', 'status',
+        'formal_source_eligible', 'sha256'}
+    require(type(value) is dict and fields <= set(value) <= fields | {'canvas'}
         and value['schema'] == SCHEMA and value['status'] == 'unreviewed'
         and value['formal_source_eligible'] is False,
         'production_animatic_comparison_invalid')
-    request = validate_request({key: value[key] for key in (
+    keys = (
         'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio', 'frame_window',
-        'content_sha256', 'budget_sha256', 'variants')})
+        'content_sha256', 'budget_sha256', 'variants')
+    request = validate_request({key: value[key] for key in keys + (
+        ('canvas',) if 'canvas' in value else ())})
     require(value['sha256'] == digest({key: item for key, item in value.items()
         if key != 'sha256'}), 'production_animatic_comparison_changed', 409)
     return dict(request, schema=SCHEMA, status='unreviewed',
@@ -331,6 +363,7 @@ class ProductionAnimaticStore:
                 comparison_id=selection['comparison_id'], shot_id=comparison['shot_id'],
                 segment_id=comparison['segment_id'], problem=comparison['problem'],
                 frame_window=deepcopy(comparison['frame_window']),
+                canvas=deepcopy(comparison.get('canvas')),
                 content_sha256=comparison['content_sha256'],
                 budget_sha256=comparison['budget_sha256'],
                 variant_id=selection['variant_id'],
@@ -387,14 +420,17 @@ class ProductionAnimaticStore:
                     identity=existing['id'], project_id=project_id)
             assets = {}
             for variant in comparison['variants']:
-                for pose in variant['key_poses']:
-                    if pose['sha256'] in assets:
+                shas = [pose['sha256'] for pose in variant['key_poses']]
+                if 'sha256' in variant['background']:
+                    shas.append(variant['background']['sha256'])
+                for checksum in shas:
+                    if checksum in assets:
                         continue
                     asset = db.execute('SELECT mime_type, data '
                         'FROM production_animatic_assets WHERE owner=? AND project_id=? '
-                        'AND sha256=?', (owner, project_id, pose['sha256'])).fetchone()
+                        'AND sha256=?', (owner, project_id, checksum)).fetchone()
                     require(asset is not None, 'production_animatic_asset_missing', 404)
-                    assets[pose['sha256']] = (asset['mime_type'], bytes(asset['data']))
+                    assets[checksum] = (asset['mime_type'], bytes(asset['data']))
         audio = self.store.audio_version(owner, comparison['audio']['audio_version_id'])
         require(audio.get('project_id') == project_id,
             'production_animatic_audio_project_mismatch', 409)
@@ -408,24 +444,42 @@ class ProductionAnimaticStore:
         offset = comparison['audio']['offset_seconds']
         require(offset + clip_duration <= audio_seconds + 1e-6,
             'production_animatic_audio_window_invalid', 409)
+        canvas = deepcopy(comparison.get('canvas') or dict(width=1280, height=720))
+        width, height = canvas['width'], canvas['height']
         rendered = []
         with TemporaryDirectory() as folder:
             folder = Path(folder)
             audio_path = folder / 'audio.wav'
             audio_path.write_bytes(audio['data'])
             for variant in comparison['variants']:
-                images = []
+                pose_paths = {}
                 for pose in variant['key_poses']:
                     mime, data = assets[pose['sha256']]
                     path = folder / (pose['sha256'] + (
                         '.png' if mime == 'image/png' else '.jpg'))
                     if not path.exists():
                         path.write_bytes(data)
-                    images.append(path)
-                durations = pose_durations(variant, comparison['frame_window'])
+                    pose_paths[pose['pose_id']] = path
+                if variant.get('beats') and all('pose_id' in beat
+                        for beat in variant['beats']):
+                    segments = pose_sequence(variant, comparison['frame_window'])
+                    images = [pose_paths[pose_id] for pose_id, _ in segments]
+                    durations = [duration for _, duration in segments]
+                else:
+                    images = [pose_paths[pose['pose_id']]
+                        for pose in variant['key_poses']]
+                    durations = pose_durations(variant, comparison['frame_window'])
+                background_path = None
+                if 'sha256' in variant['background']:
+                    mime, data = assets[variant['background']['sha256']]
+                    background_path = folder / (variant['background']['sha256'] + (
+                        '.png' if mime == 'image/png' else '.jpg'))
+                    if not background_path.exists():
+                        background_path.write_bytes(data)
                 output_path = folder / (variant['id'] + '.mp4')
                 self.renderer(images, durations, audio_path, offset, clip_duration,
-                    output_path)
+                    output_path, width=width, height=height,
+                    background_path=background_path)
                 require(output_path.is_file(), 'production_animatic_render_failed', 503)
                 video = output_path.read_bytes()
                 require(0 < len(video) <= 64 * 1024 * 1024,
@@ -451,8 +505,10 @@ class ProductionAnimaticStore:
                     mime_type='video/mp4', bytes=len(item['video']),
                     duration_seconds=clip_duration,
                     frame_window=deepcopy(comparison['frame_window']),
+                    canvas=deepcopy(canvas),
                     audio_sha256=comparison['audio']['audio_sha256'],
                     audio_offset_seconds=offset,
+                    background_sha256=item['variant']['background'].get('sha256'),
                     content_sha256=comparison['content_sha256'],
                     budget_sha256=comparison['budget_sha256'],
                     formal_source_eligible=False,
@@ -468,10 +524,13 @@ class ProductionAnimaticStore:
                     mime_type='video/mp4', bytes=len(item['video']),
                     duration_seconds=clip_duration, media_url=metadata['media_url'],
                     audio_sha256=comparison['audio']['audio_sha256'],
+                    canvas=deepcopy(canvas),
+                    background_sha256=item['variant']['background'].get('sha256'),
                     formal_source_eligible=False))
             document = dict(schema=RENDER_BATCH_SCHEMA, comparison_id=comparison_id,
                 comparison_sha256=comparison['sha256'], variants=variants,
                 audio_sha256=comparison['audio']['audio_sha256'],
+                canvas=deepcopy(canvas),
                 content_sha256=comparison['content_sha256'],
                 budget_sha256=comparison['budget_sha256'],
                 formal_source_eligible=False, status='rendered')
