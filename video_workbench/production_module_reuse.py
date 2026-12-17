@@ -87,10 +87,14 @@ def _failed_render(db, source, intent):
     receipt = source.get('source_runtime_admission_receipt')
     request_fields = {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
         'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'}
+    if 'production_timeline_sha256' in request:
+        request_fields.add('production_timeline_sha256')
     if receipt is not None:
         request_fields.add('source_runtime_admission_receipt')
     _require(type(configuration) is dict and type(request) is dict
         and set(request) == request_fields
+        and ('production_timeline_sha256' not in request
+            or request['production_timeline_sha256'] == source.get('production_timeline_sha256'))
         and digest({key: value for key, value in configuration.items() if key != 'sha256'})
             == configuration.get('sha256') == child.get('configuration_sha256')
         and child.get('configuration_sha256') == source['film_creation_configuration']['configuration_sha256'])

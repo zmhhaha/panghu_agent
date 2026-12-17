@@ -84,7 +84,11 @@ def _render(db, run, intent):
     child = json.loads(row[5]); request = child.get('request'); configuration = child.get('configuration')
     fields = {'expected_revision', 'film', 'film_sha256', 'module_version_ids', 'module_targets',
         'production_run_id', 'timeout_seconds', 'configuration_sha256'}
-    require(type(request) is dict and set(request) == fields and type(configuration) is dict
+    require(type(request) is dict
+        and fields <= set(request) <= fields | {'production_timeline_sha256'}
+        and ('production_timeline_sha256' not in request
+            or request['production_timeline_sha256'] == run.get('production_timeline_sha256'))
+        and type(configuration) is dict
         and configuration.get('sha256') == child.get('configuration_sha256') == request['configuration_sha256']
         and digest({k: v for k, v in configuration.items() if k != 'sha256'}) == configuration['sha256']
         and configuration['sha256'] == run['film_creation_configuration']['configuration_sha256'])
@@ -265,6 +269,8 @@ def validate_child_request(creation, db, owner, project_id, request, idem):
         module_targets=run['module_targets'], production_run_id=run['id'],
         timeout_seconds=value['request']['timeout_seconds'], execution_mode=value['request']['execution_mode'],
         configuration_sha256=settings.configuration['sha256'], source_runtime_admission_receipt=runtime_receipt)
+    if run.get('production_timeline_sha256') and 'production_timeline_sha256' in request:
+        expected['production_timeline_sha256'] = run['production_timeline_sha256']
     if 'word_keywords' in run:
         expected['word_keywords'] = run['word_keywords']
     require(request == expected and value['runtime_admission_receipt'] == runtime_receipt

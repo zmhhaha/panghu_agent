@@ -995,7 +995,12 @@ class FilmCreationStore:
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'module_version_ids',
             'module_targets', 'production_run_id', 'timeout_seconds', 'configuration_sha256'},
             optional={'source_runtime_admission_receipt', 'execution_mode', 'word_keywords', 'final_cut_placement',
-                      'shot_cut_placements'})
+                      'shot_cut_placements', 'production_timeline_sha256'})
+        if 'production_timeline_sha256' in request:
+            require(type(request['production_timeline_sha256']) is str
+                and re.fullmatch(r'[0-9a-f]{64}',
+                    request['production_timeline_sha256']),
+                'film_production_timeline_invalid')
         fingerprint = digest(dict(project_id=project_id, request=request))
         with self.store.transaction() as db:
             if replay := self._replay(db, owner, idem, 'render', fingerprint):

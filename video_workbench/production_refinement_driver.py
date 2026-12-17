@@ -150,6 +150,9 @@ class ProductionRefinementDriver:
             library_binding=deepcopy(binding), snapshot_sha256=snapshot['sha256'],
             review_profile=self.reviewer.profile, review_deadline_at=time.time() + self.review_timeout,
             render_timeout_seconds=request['timeout_seconds'])
+        if request.get('production_timeline_sha256'):
+            result['production_timeline_sha256'] = deepcopy(
+                request['production_timeline_sha256'])
         if goals:
             result['shot_objectives'] = goals
         if len(overlays) == 1:
@@ -630,6 +633,9 @@ class ProductionRefinementDriver:
             module_targets=deepcopy(context['module_targets']), production_run_id=context['source']['run_id'],
             timeout_seconds=context.get('render_timeout_seconds', 600),
             configuration_sha256=context['configuration_sha256'])
+        if context.get('production_timeline_sha256'):
+            request['production_timeline_sha256'] = deepcopy(
+                context['production_timeline_sha256'])
         retained = [module['cut_placement'] for index, module in enumerate(context['modules'])
             if 'cut_placement' in module and state['module_version_ids'][index] == module['version_id']]
         if retained:

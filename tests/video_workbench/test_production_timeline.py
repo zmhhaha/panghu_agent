@@ -79,3 +79,27 @@ def test_module_request_reuses_the_canonical_timeline_digest(env):
     journal['film_creation_configuration'] = dict(configuration_sha256='b' * 64)
     request = ProductionRunStore._film_module_request(journal, 0, 1)
     assert request['production_timeline_sha256'] == journal['production_timeline_sha256']
+
+
+def test_render_request_reuses_the_canonical_timeline_digest(env):
+    project = env.store.project(OWNER, env.project['id'])
+    run = env.runs.start(OWNER, project['id'], dict(
+        expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1',
+        audio_mode='silent'), 'canonical-timeline-render')
+    with env.store.transaction() as db:
+        journal = env.runs._read(db, run['id'])
+    journal['module_targets'] = [{} for _ in journal['items']]
+    journal['film_creation_configuration'] = dict(configuration_sha256='b' * 64)
+    for index, item in enumerate(journal['items']):
+        item['module_version_id'] = f'module-{index}'
+    request = ProductionRunStore._film_render_request(journal, 1)
+    assert request['production_timeline_sha256'] == journal['production_timeline_sha256']
+    assert request['module_version_ids'] == [
+        f'module-{index}' for index in range(len(journal['items']))]
+
+
+def test_film_draft_validation_binds_the_export_to_the_timeline_digest():
+    run = dict(production_timeline_sha256='a' * 64)
+    with pytest.raises(ServiceError, match='production_run_timeline_changed'):
+        ProductionRunStore._validate_film_draft(run, dict(
+            request=dict(production_timeline_sha256='b' * 64), result={}))

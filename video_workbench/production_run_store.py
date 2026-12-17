@@ -104,6 +104,8 @@ class ProductionRunStore:
         if 'production_timeline' in run:
             result['production_timeline'] = deepcopy(run['production_timeline'])
             result['production_timeline_sha256'] = run['production_timeline_sha256']
+        if 'film_export_timeline_sha256' in run:
+            result['film_export_timeline_sha256'] = run['film_export_timeline_sha256']
         if run.get('animatic_handoffs'):
             result['animatic_handoffs'] = deepcopy(run['animatic_handoffs'])
         if run.get('cross_shot_references'):
@@ -2682,6 +2684,12 @@ class ProductionRunStore:
     @staticmethod
     def _validate_film_draft(run, child):
         metadata = child.get('result')
+        if (run.get('production_timeline_sha256')
+                and 'production_timeline_sha256' in (child.get('request') or {})):
+            require((child.get('request') or {}).get('production_timeline_sha256')
+                == run['production_timeline_sha256'],
+                'production_run_timeline_changed', 409)
+            run['film_export_timeline_sha256'] = run['production_timeline_sha256']
         require(type(metadata) is dict, 'production_run_film_result_invalid', 409)
         if run.get('audio_mode') == 'silent':
             require(metadata.get('silent') is True and metadata.get('contains_narration') is False,
@@ -2880,7 +2888,6 @@ class ProductionRunStore:
         with self.store.transaction() as db:
             exported = verify_export(self, db, run)
         require(exported is None or phase == 'draft', 'production_run_export_retry_authoring_forbidden', 409)
-        configuration_sha256 = run['film_creation_configuration']['configuration_sha256']
         if phase == 'audio':
             return dict(expected_revision=revision)
         if phase == 'module':
@@ -2890,29 +2897,7 @@ class ProductionRunStore:
             return self._film_module_request(run, index, revision)
         for module_index in range(len(run['items'])):
             self._frozen_module_package(run, module_index)
-        result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
-            module_version_ids=[item['module_version_id'] for item in run['items']],
-            module_targets=deepcopy(run['module_targets']), production_run_id=run['id'],
-            timeout_seconds=ordinary_render_timeout(round(run['film']['total_seconds'] * 24),
-                run['film_creation_configuration'].get('capture_policy')),
-            configuration_sha256=configuration_sha256)
-        if 'word_keywords' in run:
-            result['word_keywords'] = deepcopy(run['word_keywords'])
-        placements = [item['cut_placement'] for item in run['items'] if 'cut_placement' in item]
-        if placements:
-            from .film_cut_placement import SCHEMA
-            if placements[0]['schema'] == SCHEMA:
-                result['final_cut_placement'] = deepcopy(placements[0])
-            else:
-                result['shot_cut_placements'] = deepcopy(placements)
-        if 'source_runtime_admission_receipt' in run:
-            result['source_runtime_admission_receipt'] = deepcopy(run['source_runtime_admission_receipt'])
-        if exported is not None:
-            result.update(timeout_seconds=exported['request']['timeout_seconds'],
-                execution_mode=exported['request']['execution_mode'],
-                configuration_sha256=exported['target_configuration']['sha256'],
-                source_runtime_admission_receipt=deepcopy(exported['runtime_admission_receipt']))
-        return result
+        return self._film_render_request(run, revision, exported)
 
     @staticmethod
     def _scope_preview_blockers(run, authorized):
@@ -3159,6 +3144,44 @@ class ProductionRunStore:
         layer_manifests = (run.get('layer_manifests') or {}).get(run['items'][index]['scene_id'])
         if layer_manifests:
             result['layer_manifests'] = deepcopy(layer_manifests)
+        return result
+
+    @staticmethod
+    def _film_render_request(run, revision, exported=None):
+        result = dict(expected_revision=revision, film=deepcopy(run['film']),
+            film_sha256=run['film_sha256'],
+            module_version_ids=[item['module_version_id'] for item in run['items']],
+            module_targets=deepcopy(run['module_targets']),
+            production_run_id=run['id'],
+            timeout_seconds=ordinary_render_timeout(
+                round(run['film']['total_seconds'] * 24),
+                run['film_creation_configuration'].get('capture_policy')),
+            configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if run.get('production_timeline_sha256'):
+            timeline = run.get('production_timeline')
+            require(type(timeline) is dict
+                and timeline.get('sha256') == run['production_timeline_sha256'],
+                'production_run_timeline_changed', 409)
+            result['production_timeline_sha256'] = run['production_timeline_sha256']
+        if 'word_keywords' in run:
+            result['word_keywords'] = deepcopy(run['word_keywords'])
+        placements = [item['cut_placement'] for item in run['items']
+            if 'cut_placement' in item]
+        if placements:
+            from .film_cut_placement import SCHEMA
+            if placements[0]['schema'] == SCHEMA:
+                result['final_cut_placement'] = deepcopy(placements[0])
+            else:
+                result['shot_cut_placements'] = deepcopy(placements)
+        if 'source_runtime_admission_receipt' in run:
+            result['source_runtime_admission_receipt'] = deepcopy(
+                run['source_runtime_admission_receipt'])
+        if exported is not None:
+            result.update(timeout_seconds=exported['request']['timeout_seconds'],
+                execution_mode=exported['request']['execution_mode'],
+                configuration_sha256=exported['target_configuration']['sha256'],
+                source_runtime_admission_receipt=deepcopy(
+                    exported['runtime_admission_receipt']))
         return result
 
     def _start_narration_child(self, run, intent, request):
