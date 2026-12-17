@@ -43,6 +43,13 @@ def staged_preview(tmp_path):
     return store, previews, run
 
 
+def test_preview_binding_reuses_the_canonical_timeline_digest(staged_preview):
+    store, previews, run = staged_preview
+    run['production_timeline_sha256'] = 'f' * 64
+    preview = previews.reserve(run, 0, 'module')
+    assert preview['staged_review_binding']['production_timeline_sha256'] == 'f' * 64
+
+
 @pytest.mark.parametrize(('visual', 'technique', 'expected'), [
     ('passed', 'passed', 'insufficient_evidence'),
     ('needs_revision', 'passed', 'needs_revision'),

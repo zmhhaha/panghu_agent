@@ -141,13 +141,16 @@ def preview_binding(run, index, *, module=None):
     start_frame = round(film_scene['start_seconds'] * FPS)
     end_frame = round(film_scene['end_seconds'] * FPS)
     _require(start_frame < end_frame and bool(staged['beats'].get(scene_id)))
-    return _sealed(dict(candidate_version_id=staged['candidate_version_id'], run_id=run['id'],
+    body = dict(candidate_version_id=staged['candidate_version_id'], run_id=run['id'],
         film_sha256=run['film_sha256'], scene_id=scene_id, module_version_id=actual['module_version_id'],
         module_sha256=actual['module_sha256'], package_sha256=actual['module_package_sha256'],
         selected_engine=actual['module_engine'], selected_option_sha256=digest(selection[0]),
         rendering_configuration_sha256=run['rendering_route'].get('configuration_sha256'),
         frame_scope='planned_shot_fractions_on_frozen_film_clock',
-        start_frame=start_frame, end_frame=end_frame, beats=deepcopy(staged['beats'][scene_id])))
+        start_frame=start_frame, end_frame=end_frame, beats=deepcopy(staged['beats'][scene_id]))
+    if run.get('production_timeline_sha256'):
+        body['production_timeline_sha256'] = run['production_timeline_sha256']
+    return _sealed(body)
 
 
 def required_beat_checks(binding, visual_relation, available, *, clip_start_frame):

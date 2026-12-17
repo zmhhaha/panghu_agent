@@ -3,6 +3,7 @@ import pytest
 
 from agent_service.contracts import ServiceError
 from video_workbench import production_timeline
+from video_workbench.production_run_store import ProductionRunStore
 from test_production_film_runs import env
 from test_production_runs import OWNER
 
@@ -65,3 +66,16 @@ def test_production_run_freezes_the_same_canonical_timeline(env):
         journal = env.runs._read(db, run['id'])
     assert journal['film']['total_seconds'] == timeline['total_seconds']
     assert journal['production_timeline'] == timeline
+
+
+def test_module_request_reuses_the_canonical_timeline_digest(env):
+    project = env.store.project(OWNER, env.project['id'])
+    run = env.runs.start(OWNER, project['id'], dict(
+        expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1',
+        audio_mode='silent'), 'canonical-timeline-module')
+    with env.store.transaction() as db:
+        journal = env.runs._read(db, run['id'])
+    journal['module_targets'] = [{} for _ in journal['items']]
+    journal['film_creation_configuration'] = dict(configuration_sha256='b' * 64)
+    request = ProductionRunStore._film_module_request(journal, 0, 1)
+    assert request['production_timeline_sha256'] == journal['production_timeline_sha256']

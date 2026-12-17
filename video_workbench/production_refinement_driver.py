@@ -617,6 +617,9 @@ class ProductionRefinementDriver:
                 request['cross_shot_references'] = deepcopy(original['cross_shot_references'])
             if original.get('layer_manifests'):
                 request['layer_manifests'] = deepcopy(original['layer_manifests'])
+            if original.get('production_timeline_sha256'):
+                request['production_timeline_sha256'] = deepcopy(
+                    original['production_timeline_sha256'])
             if context['library_binding'] is not None:
                 request['library_binding'] = deepcopy(context['library_binding'])
             # Reuse the exact already-generated Manim assets inherited through

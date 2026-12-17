@@ -742,7 +742,7 @@ class FilmCreationStore:
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
              'predecessor_cut_placement', 'art_lock', 'cross_shot_references',
-             'layer_manifests'})
+             'layer_manifests', 'production_timeline_sha256'})
         if 'cross_shot_references' in request:
             references = request['cross_shot_references']
             require(type(references) is list and len(references) <= 16
@@ -756,6 +756,11 @@ class FilmCreationStore:
                 and all(type(row) is dict and type(row.get('scope')) is dict
                     and type(row.get('layers')) is list for row in manifests),
                 'film_layer_manifests_invalid')
+        if 'production_timeline_sha256' in request:
+            require(type(request['production_timeline_sha256']) is str
+                and re.fullmatch(r'[0-9a-f]{64}',
+                    request['production_timeline_sha256']),
+                'film_production_timeline_invalid')
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
         art_lock = request.get('art_lock')

@@ -3116,6 +3116,12 @@ class ProductionRunStore:
                 'shape what the viewer should understand and what the frame must show.'
                 if 'communication_objective' in run['film']['scenes'][index] else ''),
             configuration_sha256=run['film_creation_configuration']['configuration_sha256'])
+        if run.get('production_timeline_sha256'):
+            timeline = run.get('production_timeline')
+            require(type(timeline) is dict
+                and timeline.get('sha256') == run['production_timeline_sha256'],
+                'production_run_timeline_changed', 409)
+            result['production_timeline_sha256'] = run['production_timeline_sha256']
         if index and (placement := run['items'][index - 1].get('cut_placement')):
             result['predecessor_cut_placement'] = deepcopy(placement)
         if 'staged_narration' in run:
