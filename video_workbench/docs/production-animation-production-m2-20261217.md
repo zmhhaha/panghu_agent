@@ -74,6 +74,29 @@ GET  /api/visual-reference-uses/{use_id}
 - 运行和公开接口都会返回冻结的入选节拍，便于追踪。粗样仍标记为未审素材，不能作为正式跨段来源。
 - 写入流程、技术分镜阶段和“技术无法保留关键效果时退回 4.1”的返回路径尚未接通。
 
+## 动态分镜渲染
+
+动态分镜比较现在可以渲染为可播放的两版短视频：
+
+- 关键姿态以图片资产保存（PNG/JPEG，单张不超过 2 MiB），按 SHA-256 绑定到比较记录中的姿态摘要。
+- 渲染使用比较记录中的原速 WAV 录音（可按 `offset_seconds` 截取窗口），并把录音截取到统一帧窗时长。
+- 关键姿态在帧窗内切换：节拍数不少于姿态数时按节拍分组边界切换，否则按姿态数等分；两版共享同一段录音、帧窗、内容和预算。
+- ffmpeg 输出 1280x720、24 fps、H.264/AAC MP4，默认使用白色简化背景。
+- 渲染结果同样标记 `formal_source_eligible=false`，比较记录仍保持 `unreviewed`；不能作为已审素材或正式镜头。
+- 渲染批次和每个方案的视频均持久化、可幂等重放，并通过媒体接口读取。
+
+接口同时注册 `/api/...` 与 `/api/v1/...`：
+
+```text
+POST /api/projects/{project_id}/animatic-assets
+POST /api/projects/{project_id}/animatic-comparisons/{comparison_id}/render
+GET  /api/animatic-renders/{render_id}
+GET  /api/animatic-renders/{render_id}/media
+GET  /api/animatic-render-batches/{batch_id}
+```
+
+当前渲染不包含显式留白事件、逐节拍到姿态的显式关联、最终成片画布尺寸/字体尺寸约束、独立背景图，也不自动生成关键姿态图片；这些留给后续任务。
+
 ## 本地验证
 
 新增 `tests/video_workbench/test_production_animatic.py`：
@@ -100,4 +123,11 @@ GET  /api/visual-reference-uses/{use_id}
 - HTTP 接口验证无 Method Lab 时的来源可用性和原创记录。
 - 制作运行启动时冻结入选节拍，模块作者指令包含节拍帧窗、描述和验收条件。
 
-当前 M2 记录 16 项相关测试通过。尚未实现真实关键姿态绘制、动画合成、两版可播放粗样生成、模型审阅网关接线、问题路由到实际修订流程、技术分镜集成和工作台入口；因此 M2 任务 2.1.2b、2.1.3b、2.1.4b、2.1.5b、2.1.6b 仍保持未勾选。
+新增 `tests/video_workbench/test_production_animatic_render.py`：
+
+- 节拍边界分组的姿态时长计算。
+- 关键姿态资产、两版渲染批次、媒体读取、幂等和未审状态。
+- 真实 ffmpeg 生成可播放 MP4。
+- 资产上传、比较渲染、媒体和渲染批次 HTTP 路径。
+
+当前 M2 记录 20 项相关测试通过。尚未实现显式留白、逐节拍姿态关联、最终画布/文字尺寸约束、独立背景图、关键姿态自动绘制、模型审阅网关接线、问题路由到实际修订流程、技术分镜集成和工作台入口；因此 M2 任务 2.1.2c、2.1.3b、2.1.4b、2.1.5b、2.1.6b 仍保持未勾选。

@@ -5,15 +5,24 @@ backgrounds, the exact recording, frame windows, content and budget before an
 arrangement can be selected for technical planning.
 """
 from copy import deepcopy
+import hashlib
 import json
+import math
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
+from .production_animatic_render import pose_durations, render_variant
+from .speech import inspect_wav
 
 
 SCHEMA = 'video.production-animatic-comparison.v1'
 SELECTION_SCHEMA = 'video.production-animatic-selection.v1'
+RENDER_BATCH_SCHEMA = 'video.production-animatic-render-batch.v1'
+RENDER_SCHEMA = 'video.production-animatic-render.v1'
+RENDER_VERSION = 1
 MIN_POSES, MAX_POSES = 3, 5
 MAX_FRAMES = 24 * 600
 _SHA = re.compile(r'[0-9a-f]{64}')
@@ -51,13 +60,17 @@ def _frame_window(value):
 
 
 def _audio(value):
-    require(type(value) is dict and set(value) == {'audio_version_id', 'audio_sha256',
-        'audio_seconds'}, 'production_animatic_audio_invalid')
+    require(type(value) is dict and {'audio_version_id', 'audio_sha256',
+        'audio_seconds'} <= set(value) <= {'audio_version_id', 'audio_sha256',
+        'audio_seconds', 'offset_seconds'}, 'production_animatic_audio_invalid')
     require(type(value['audio_version_id']) is str and 0 < len(value['audio_version_id']) <= 100
         and type(value['audio_seconds']) in (int, float)
         and 0 < value['audio_seconds'] <= 600, 'production_animatic_audio_invalid')
     _checksum(value['audio_sha256'])
-    return deepcopy(value)
+    offset = value.get('offset_seconds', 0)
+    require(type(offset) in (int, float) and math.isfinite(offset)
+        and 0 <= offset < value['audio_seconds'], 'production_animatic_audio_invalid')
+    return dict(deepcopy(value), offset_seconds=offset)
 
 
 def _poses(value):
@@ -183,8 +196,9 @@ def validate_selection_request(value, comparison):
 
 
 class ProductionAnimaticStore:
-    def __init__(self, store):
+    def __init__(self, store, *, renderer=None):
         self.store = store
+        self.renderer = renderer or render_variant
         with store.transaction() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS production_animatic_comparisons (
@@ -197,7 +211,21 @@ class ProductionAnimaticStore:
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                     comparison_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
                     request_sha256 TEXT NOT NULL, document TEXT NOT NULL,
-                    UNIQUE(owner, idempotency_key));''')
+                    UNIQUE(owner, idempotency_key));
+                CREATE TABLE IF NOT EXISTS production_animatic_assets (
+                    owner TEXT NOT NULL, project_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    mime_type TEXT NOT NULL, data BLOB NOT NULL,
+                    PRIMARY KEY(owner, project_id, sha256));
+                CREATE TABLE IF NOT EXISTS production_animatic_render_batches (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    comparison_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                    request_sha256 TEXT NOT NULL, document TEXT NOT NULL,
+                    UNIQUE(owner, idempotency_key));
+                CREATE TABLE IF NOT EXISTS production_animatic_renders (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    comparison_id TEXT NOT NULL, variant_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL, mime_type TEXT NOT NULL,
+                    document TEXT NOT NULL, video BLOB NOT NULL);''')
 
     @staticmethod
     def _public(document, *, identity=None, project_id=None):
@@ -315,3 +343,159 @@ class ProductionAnimaticStore:
                 review_ref=selection['review_ref'], review_kind=selection['review_kind'],
                 formal_review_approved=False))
         return result
+
+    def store_asset(self, owner, project_id, mime_type, data):
+        require(mime_type in {'image/png', 'image/jpeg'},
+            'production_animatic_asset_mime_invalid', 422)
+        require(type(data) is bytes and 0 < len(data) <= 2 * 1024 * 1024,
+            'production_animatic_asset_invalid', 422)
+        magic = b'\x89PNG\r\n\x1a\n' if mime_type == 'image/png' else b'\xff\xd8\xff'
+        require(data.startswith(magic), 'production_animatic_asset_invalid', 422)
+        checksum = hashlib.sha256(data).hexdigest()
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            row = db.execute('SELECT mime_type, data FROM production_animatic_assets '
+                'WHERE owner=? AND project_id=? AND sha256=?',
+                (owner, project_id, checksum)).fetchone()
+            if row is not None:
+                require(row['mime_type'] == mime_type and bytes(row['data']) == data,
+                    'production_animatic_asset_changed', 409)
+            else:
+                db.execute('INSERT INTO production_animatic_assets VALUES (?,?,?,?,?)',
+                    (owner, project_id, checksum, mime_type, data))
+        return dict(sha256=checksum, mime_type=mime_type, bytes=len(data))
+
+    def render(self, owner, project_id, comparison_id, idem):
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_animatic_idempotency_invalid')
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            row = db.execute('SELECT document FROM production_animatic_comparisons '
+                'WHERE id=? AND owner=? AND project_id=?',
+                (comparison_id, owner, project_id)).fetchone()
+            require(row is not None, 'production_animatic_not_found', 404)
+            comparison = validate_comparison(json.loads(row['document']))
+            fingerprint = digest(dict(project_id=project_id, comparison_id=comparison_id,
+                comparison_sha256=comparison['sha256'], renderer=RENDER_VERSION))
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_animatic_render_batches WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_animatic_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']),
+                    identity=existing['id'], project_id=project_id)
+            assets = {}
+            for variant in comparison['variants']:
+                for pose in variant['key_poses']:
+                    if pose['sha256'] in assets:
+                        continue
+                    asset = db.execute('SELECT mime_type, data '
+                        'FROM production_animatic_assets WHERE owner=? AND project_id=? '
+                        'AND sha256=?', (owner, project_id, pose['sha256'])).fetchone()
+                    require(asset is not None, 'production_animatic_asset_missing', 404)
+                    assets[pose['sha256']] = (asset['mime_type'], bytes(asset['data']))
+        audio = self.store.audio_version(owner, comparison['audio']['audio_version_id'])
+        require(audio.get('project_id') == project_id,
+            'production_animatic_audio_project_mismatch', 409)
+        require(audio.get('sha256') == comparison['audio']['audio_sha256'],
+            'production_animatic_audio_changed', 409)
+        audio_seconds = inspect_wav(audio['data']).duration_seconds
+        require(abs(audio_seconds - comparison['audio']['audio_seconds']) <= 1e-6,
+            'production_animatic_audio_changed', 409)
+        clip_duration = (comparison['frame_window']['end_frame']
+            - comparison['frame_window']['start_frame']) / 24
+        offset = comparison['audio']['offset_seconds']
+        require(offset + clip_duration <= audio_seconds + 1e-6,
+            'production_animatic_audio_window_invalid', 409)
+        rendered = []
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            audio_path = folder / 'audio.wav'
+            audio_path.write_bytes(audio['data'])
+            for variant in comparison['variants']:
+                images = []
+                for pose in variant['key_poses']:
+                    mime, data = assets[pose['sha256']]
+                    path = folder / (pose['sha256'] + (
+                        '.png' if mime == 'image/png' else '.jpg'))
+                    if not path.exists():
+                        path.write_bytes(data)
+                    images.append(path)
+                durations = pose_durations(variant, comparison['frame_window'])
+                output_path = folder / (variant['id'] + '.mp4')
+                self.renderer(images, durations, audio_path, offset, clip_duration,
+                    output_path)
+                require(output_path.is_file(), 'production_animatic_render_failed', 503)
+                video = output_path.read_bytes()
+                require(0 < len(video) <= 64 * 1024 * 1024,
+                    'production_animatic_render_video_invalid', 413)
+                rendered.append(dict(variant=variant, video=video,
+                    sha256=hashlib.sha256(video).hexdigest()))
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_animatic_render_batches WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_animatic_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']),
+                    identity=existing['id'], project_id=project_id)
+            variants = []
+            for item in rendered:
+                render_id = str(uuid4())
+                metadata = dict(schema=RENDER_SCHEMA, comparison_id=comparison_id,
+                    comparison_sha256=comparison['sha256'],
+                    variant_id=item['variant']['id'], sha256=item['sha256'],
+                    mime_type='video/mp4', bytes=len(item['video']),
+                    duration_seconds=clip_duration,
+                    frame_window=deepcopy(comparison['frame_window']),
+                    audio_sha256=comparison['audio']['audio_sha256'],
+                    audio_offset_seconds=offset,
+                    content_sha256=comparison['content_sha256'],
+                    budget_sha256=comparison['budget_sha256'],
+                    formal_source_eligible=False,
+                    status='rendered',
+                    media_url='/api/animatic-renders/' + render_id + '/media')
+                db.execute('INSERT INTO production_animatic_renders VALUES (?,?,?,?,?,?,?,?,?)',
+                    (render_id, owner, project_id, comparison_id, item['variant']['id'],
+                     item['sha256'], 'video/mp4',
+                     json.dumps(metadata, ensure_ascii=False, sort_keys=True,
+                         separators=(',', ':')), item['video']))
+                variants.append(dict(render_id=render_id,
+                    variant_id=item['variant']['id'], sha256=item['sha256'],
+                    mime_type='video/mp4', bytes=len(item['video']),
+                    duration_seconds=clip_duration, media_url=metadata['media_url'],
+                    audio_sha256=comparison['audio']['audio_sha256'],
+                    formal_source_eligible=False))
+            document = dict(schema=RENDER_BATCH_SCHEMA, comparison_id=comparison_id,
+                comparison_sha256=comparison['sha256'], variants=variants,
+                audio_sha256=comparison['audio']['audio_sha256'],
+                content_sha256=comparison['content_sha256'],
+                budget_sha256=comparison['budget_sha256'],
+                formal_source_eligible=False, status='rendered')
+            identity = str(uuid4())
+            db.execute('INSERT INTO production_animatic_render_batches VALUES (?,?,?,?,?,?,?)',
+                (identity, owner, project_id, comparison_id, idem, fingerprint,
+                 json.dumps(document, ensure_ascii=False, sort_keys=True,
+                     separators=(',', ':'))))
+            return self._public(document, identity=identity, project_id=project_id)
+
+    def render_media(self, owner, render_id):
+        with self.store.transaction() as db:
+            row = db.execute('SELECT id, project_id, document, video '
+                'FROM production_animatic_renders WHERE id=? AND owner=?',
+                (render_id, owner)).fetchone()
+            require(row is not None, 'production_animatic_render_not_found', 404)
+            return dict(document=json.loads(row['document']), video=bytes(row['video']),
+                id=row['id'], project_id=row['project_id'])
+
+    def render_batch(self, owner, batch_id):
+        with self.store.transaction() as db:
+            row = db.execute('SELECT id, project_id, document '
+                'FROM production_animatic_render_batches WHERE id=? AND owner=?',
+                (batch_id, owner)).fetchone()
+            require(row is not None, 'production_animatic_render_not_found', 404)
+            return self._public(json.loads(row['document']), identity=row['id'],
+                project_id=row['project_id'])

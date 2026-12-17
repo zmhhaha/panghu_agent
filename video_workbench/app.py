@@ -5,6 +5,7 @@ import hashlib
 import html
 import io
 import json
+import base64
 import os
 import re
 import sqlite3
@@ -1924,6 +1925,43 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         return production_animatic_store.select(owner, comparison_id, body,
             idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/animatic-assets', status_code=201)
+    @app.post('/api/projects/{project_id}/animatic-assets', status_code=201)
+    def upload_animatic_asset(project_id: str, body: dict, owner=Depends(mutation)):
+        if type(body) is not dict or set(body) != {'mime_type', 'data_base64'}:
+            raise ServiceError('production_animatic_asset_request_invalid', 422)
+        try:
+            data = base64.b64decode(body['data_base64'], validate=True)
+        except Exception:
+            raise ServiceError('production_animatic_asset_data_invalid', 422) from None
+        return production_animatic_store.store_asset(owner, project_id, body['mime_type'],
+            data)
+
+    @app.post('/api/v1/projects/{project_id}/animatic-comparisons/{comparison_id}/render')
+    @app.post('/api/projects/{project_id}/animatic-comparisons/{comparison_id}/render')
+    def render_animatic_comparison(project_id: str, comparison_id: str,
+                                   owner=Depends(mutation),
+                                   idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_animatic_store.render(owner, project_id, comparison_id,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/animatic-renders/{render_id}')
+    @app.get('/api/animatic-renders/{render_id}')
+    def read_animatic_render(render_id: str, owner=Depends(identity)):
+        media = production_animatic_store.render_media(owner, render_id)
+        return dict(media['document'], id=media['id'], project_id=media['project_id'])
+
+    @app.get('/api/v1/animatic-renders/{render_id}/media')
+    @app.get('/api/animatic-renders/{render_id}/media')
+    def read_animatic_render_media(render_id: str, owner=Depends(identity)):
+        media = production_animatic_store.render_media(owner, render_id)
+        return Response(media['video'], media_type=media['document']['mime_type'])
+
+    @app.get('/api/v1/animatic-render-batches/{batch_id}')
+    @app.get('/api/animatic-render-batches/{batch_id}')
+    def read_animatic_render_batch(batch_id: str, owner=Depends(identity)):
+        return production_animatic_store.render_batch(owner, batch_id)
 
     @app.post('/api/v1/projects/{project_id}/review-passes', status_code=201)
     @app.post('/api/projects/{project_id}/review-passes', status_code=201)
