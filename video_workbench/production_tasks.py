@@ -261,6 +261,12 @@ class ProductionTaskStore:
             return [self._public(document, identity=identity, project_id=project_id)
                 for identity, _, document in self._rows(db, owner, project_id, run_id)]
 
+    def plan_split(self, owner, project_id, request):
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+        from .production_task_split import build_split_plan
+        return build_split_plan(request)
+
     def graph(self, owner, project_id, run_id):
         _text(run_id)
         with self.store.transaction() as db:

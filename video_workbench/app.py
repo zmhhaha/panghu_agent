@@ -2126,6 +2126,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def production_task_graph(project_id: str, run_id: str, owner=Depends(identity)):
         return production_task_store.graph(owner, project_id, run_id)
 
+    @app.post('/api/v1/projects/{project_id}/production-task-plans')
+    @app.post('/api/projects/{project_id}/production-task-plans')
+    def plan_production_tasks(project_id: str, body: dict, owner=Depends(identity)):
+        return production_task_store.plan_split(owner, project_id, body)
+
     @app.get('/api/v1/production-tasks/{record_id}')
     @app.get('/api/production-tasks/{record_id}')
     def read_production_task(record_id: str, owner=Depends(identity)):

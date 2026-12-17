@@ -27,6 +27,19 @@ M4.1.1 现在有一个持久化的、不可变的任务信封，供后续角色�
 
 文件冲突目前只报告，尚未由调度器在派单前阻断；并行上限、节点重试和隔离执行留给 M4.1.3 和 M4.1.5。
 
+## 角色拆分计划
+
+新增角色拆分计划，把单个镜头的工作按复杂度和角色需求拆成任务信封请求：
+
+- 复杂模式：按角色主体拆分 `performance`，并加入 `scene_props`、`effects`、`text` 任务；再创建一个 `composition` 任务依赖全部角色任务。
+- 简单模式：保留单一 `composition` Agent，任务写入全部角色文件和最终模块文件。
+- 自动模式：按角色单元数判断，至少 3 个单元（角色主体、场景道具、特效、文字各计 1）时拆分，否则保持单 Agent。
+- 任务 ID 由稳定前缀派生；角色文件按工作区前缀分开，合成任务写最终模块文件。
+- 每个任务的输入摘要绑定镜头输入、角色需求和规范时间轴摘要；合成任务的输入摘要绑定全部角色任务的输出契约摘要。
+- 支持 `POST /api/projects/{project_id}/production-task-plans` 返回拆分计划；生成的 `task_requests` 可直接提交到任务信封接口。
+
+当前拆分计划是预览，不写数据库；合成负责人的按版本合并和实际预演提交、任务派发与并行调度尚未接通。
+
 ## 接口
 
 接口同时注册 `/api/...` 与 `/api/v1/...`：
@@ -36,8 +49,9 @@ POST /api/projects/{project_id}/production-tasks
 GET  /api/projects/{project_id}/production-tasks?run_id=...
 GET  /api/projects/{project_id}/production-tasks/graph?run_id=...
 GET  /api/production-tasks/{record_id}
+POST /api/projects/{project_id}/production-task-plans
 ```
 
 ## 限制
 
-任务信封尚未接入实际多 Agent 派发、重试、角色拆分、统一预制协议、能力准入或引擎组合对照；这些任务继续保持未勾选。
+任务信封和拆分计划尚未接入实际多 Agent 派发、版本化合成与预演提交、节点重试、统一预制协议、能力准入或引擎组合对照；4.1.2b 及后续任务继续保持未勾选。
