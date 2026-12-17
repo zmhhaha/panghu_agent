@@ -29,6 +29,11 @@ def request(layer_id='role', order=1, *, shot_id='shot-1', version_id='v1',
         layer=layer(layer_id, order, dependencies), shot_frame_count=96)
 
 
+def shot():
+    return dict(run_id='run-1', scene_id='scene-1', shot_id='shot-1',
+        version_id='v1', input_sha256='a' * 64)
+
+
 def setup(tmp_path):
     store = Store(tmp_path / 'layers.db')
     layers = ProductionLayerStore(store)
@@ -128,3 +133,106 @@ def test_layer_routes_create_list_read_and_graph(tmp_path):
         graph = client.get(f"/api/v1/projects/{project['id']}/production-layers/graph",
             params=dict(run_id='run-1', scene_id='scene-1', shot_id='shot-1', version_id='v1'))
         assert graph.status_code == 200 and graph.json()['layers'][0]['layer_id'] == 'role'
+
+
+def test_split_scope_reports_dependents_and_whole_shot_scope(tmp_path):
+    layers, project = setup(tmp_path)
+    layers.create(OWNER, project['id'], request(layer_id='a', order=1), 'layer-split-a')
+    layers.create(OWNER, project['id'], request(layer_id='b', order=2,
+        dependencies=[dict(kind='layer', id='a')]), 'layer-split-b')
+    layers.create(OWNER, project['id'], request(layer_id='c', order=3), 'layer-split-c')
+    split = layers.split_scope(OWNER, project['id'], shot(), 'a')
+    assert split['independent'] is False
+    assert split['dependent_layer_ids'] == ['b']
+    assert split['affected_layer_ids'] == ['a', 'b']
+    assert split['affected_frame_count'] == 96
+    assert split['shot_frame_count'] == 96
+    assert split['requires_whole_shot_redraw'] is True
+    assert layers.split_scope(OWNER, project['id'], shot(), 'c')['independent'] is True
+
+
+def test_hide_and_rollback_create_immutable_layer_revisions(tmp_path):
+    layers, project = setup(tmp_path)
+    layers.create(OWNER, project['id'], request(layer_id='a', order=1), 'layer-hide-a')
+    layers.create(OWNER, project['id'], request(layer_id='b', order=2,
+        dependencies=[dict(kind='layer', id='a')]), 'layer-hide-b')
+    hidden = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
+        target_layer_id='a'), 'layer-revision-hide')
+    manifest = {row['layer_id']: row for row in hidden['manifest']}
+    assert manifest['a']['visible'] is False and manifest['b']['visible'] is False
+    assert hidden['affected_layer_ids'] == ['a', 'b']
+    assert hidden['requires_recheck'] is True
+    assert hidden['split_scope']['requires_whole_shot_redraw'] is True
+    assert layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
+        target_layer_id='a'), 'layer-revision-hide') == hidden
+    rolled = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='rollback',
+        rollback_revision_id=None), 'layer-revision-rollback')
+    assert all(row['visible'] for row in rolled['manifest'])
+    assert rolled['affected_layer_ids'] == ['a', 'b']
+    assert len(layers.list(OWNER, project['id'])) == 2
+    assert layers.revisions(OWNER, project['id']) == [hidden, rolled]
+
+
+def test_replace_uses_a_new_layer_record_without_mutating_the_base_layer(tmp_path):
+    layers, project = setup(tmp_path)
+    original = layers.create(OWNER, project['id'], request(layer_id='a', order=1),
+        'layer-replace-a')
+    layers.create(OWNER, project['id'], request(layer_id='b', order=2,
+        dependencies=[dict(kind='layer', id='a')]), 'layer-replace-b')
+    replacement_request = request(layer_id='a', order=1, version_id='v2')
+    replacement_request['layer']['anchors'][0]['point'] = [1.0, 2.0]
+    replacement = layers.create(OWNER, project['id'], replacement_request,
+        'layer-replacement-record')
+    replaced = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='replace',
+        target_layer_id='a', replacement_layer_record_id=replacement['id']),
+        'layer-revision-replace')
+    entry = next(row for row in replaced['manifest'] if row['layer_id'] == 'a')
+    assert entry['record_id'] == replacement['id']
+    assert entry['source'] == 'replacement'
+    assert entry['anchors'][0]['point'] == [1.0, 2.0]
+    assert replaced['affected_layer_ids'] == ['a', 'b']
+    assert layers.get(OWNER, original['id'])['layer']['anchors'][0]['point'] == [100.0, 200.0]
+
+
+def test_layer_revision_rejects_missing_and_mismatched_operations(tmp_path):
+    layers, project = setup(tmp_path)
+    layers.create(OWNER, project['id'], request(layer_id='a', order=1), 'layer-invalid-a')
+    with pytest.raises(ServiceError, match='production_layer_not_found'):
+        layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
+            target_layer_id='missing'), 'layer-revision-missing-target')
+    bad_shot = shot()
+    bad_shot['input_sha256'] = 'f' * 64
+    with pytest.raises(ServiceError, match='production_layer_input_changed'):
+        layers.apply(OWNER, project['id'], dict(shot=bad_shot, kind='rollback',
+            rollback_revision_id=None), 'layer-revision-bad-input')
+    with pytest.raises(ServiceError, match='production_layer_revision_not_found'):
+        layers.apply(OWNER, project['id'], dict(shot=shot(), kind='rollback',
+            rollback_revision_id='missing-revision'), 'layer-revision-bad-rollback')
+
+
+def test_layer_revision_routes_list_read_and_split_scope(tmp_path):
+    app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver',
+                    headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='layers', script='write')).json()
+        layer_response = client.post(f"/api/v1/projects/{project['id']}/production-layers",
+            json=request(layer_id='a'), headers={'Idempotency-Key': 'layer-http-a'})
+        assert layer_response.status_code == 201, layer_response.text
+        client.post(f"/api/v1/projects/{project['id']}/production-layers",
+            json=request(layer_id='b', order=2,
+                dependencies=[dict(kind='layer', id='a')]),
+            headers={'Idempotency-Key': 'layer-http-b'})
+        split = client.post(f"/api/v1/projects/{project['id']}/production-layer-split-scope",
+            json=dict(shot=shot(), layer_id='a'))
+        assert split.status_code == 200 and split.json()['independent'] is False
+        created = client.post(f"/api/v1/projects/{project['id']}/production-layer-revisions",
+            json=dict(shot=shot(), kind='hide', target_layer_id='a'),
+            headers={'Idempotency-Key': 'layer-http-hide'})
+        assert created.status_code == 201, created.text
+        revision = created.json()
+        listed = client.get(f"/api/v1/projects/{project['id']}/production-layer-revisions")
+        assert listed.status_code == 200 and listed.json()['revisions'] == [revision]
+        read = client.get(f"/api/v1/production-layer-revisions/{revision['id']}")
+        assert read.status_code == 200 and read.json() == revision

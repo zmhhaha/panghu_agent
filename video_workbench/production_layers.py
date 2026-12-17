@@ -10,6 +10,8 @@ from agent_service.contracts import ServiceError, digest
 
 SCHEMA = 'video.production-layer.v1'
 GRAPH_SCHEMA = 'video.production-layer-graph.v1'
+REVISION_SCHEMA = 'video.production-layer-revision.v1'
+SPLIT_SCHEMA = 'video.production-layer-split-scope.v1'
 COORDINATES = frozenset({'screen', 'world'})
 SPACES = frozenset({'screen', 'world'})
 DEPENDENCY_KINDS = frozenset({'layer', 'resource'})
@@ -143,6 +145,86 @@ def _scope(document):
     return (shot['run_id'], shot['scene_id'], shot['shot_id'], shot['version_id'])
 
 
+def _dependents(manifest, layer_id):
+    dependents = set()
+    changed = True
+    while changed:
+        changed = False
+        for entry in manifest:
+            if entry['layer_id'] == layer_id or entry['layer_id'] in dependents:
+                continue
+            if any(dependency['kind'] == 'layer'
+                    and dependency['id'] in ({layer_id} | dependents)
+                    for dependency in entry['dependencies']):
+                dependents.add(entry['layer_id'])
+                changed = True
+    return sorted(dependents)
+
+
+def _base_manifest(rows):
+    manifest = []
+    for record_id, document in sorted(rows, key=lambda row: (
+            row[1]['layer']['occlusion_order'], row[1]['layer']['layer_id'])):
+        layer = document['layer']
+        manifest.append(dict(layer_id=layer['layer_id'], record_id=record_id,
+            visible=True, source='base', occlusion_order=layer['occlusion_order'],
+            frame_range=deepcopy(layer['frame_range']),
+            coordinate_system=deepcopy(layer['coordinate_system']),
+            anchors=deepcopy(layer['anchors']), masks=deepcopy(layer['masks']),
+            dependencies=deepcopy(layer['dependencies'])))
+    return manifest
+
+
+def _split_scope(manifest, layer_id, shot_frame_count):
+    entry = next((row for row in manifest if row['layer_id'] == layer_id), None)
+    require(entry is not None, 'production_layer_not_found', 404)
+    dependents = _dependents(manifest, layer_id)
+    affected = [layer_id, *dependents]
+    affected_frames = sum(
+        row['frame_range']['end_frame'] - row['frame_range']['start_frame']
+        for row in manifest if row['layer_id'] in set(affected))
+    return dict(schema=SPLIT_SCHEMA, layer_id=layer_id,
+        independent=not dependents, dependent_layer_ids=dependents,
+        affected_layer_ids=affected, affected_frame_count=affected_frames,
+        shot_frame_count=shot_frame_count,
+        requires_whole_shot_redraw=bool(dependents),
+        reason='layer_has_dependents' if dependents else None)
+
+
+def _revision_request(value):
+    require(type(value) is dict and 'shot' in value and 'kind' in value,
+        'production_layer_revision_request_invalid')
+    kind = value['kind']
+    require(kind in {'hide', 'replace', 'rollback'},
+        'production_layer_revision_kind_invalid')
+    fields = {'shot', 'kind'}
+    if kind in {'hide', 'replace'}:
+        fields |= {'target_layer_id'}
+        layer_id = value['target_layer_id']
+        require(type(layer_id) is str and _LAYER_ID.fullmatch(layer_id),
+            'production_layer_id_invalid')
+    if kind == 'replace':
+        fields.add('replacement_layer_record_id')
+        _text(value['replacement_layer_record_id'])
+    if kind == 'rollback':
+        fields.add('rollback_revision_id')
+        revision_id = value['rollback_revision_id']
+        require(revision_id is None or (type(revision_id) is str and revision_id),
+            'production_layer_revision_id_invalid')
+    require(set(value) == fields, 'production_layer_revision_request_invalid')
+    return dict(shot=_shot(value['shot']), kind=kind,
+        target_layer_id=value.get('target_layer_id'),
+        replacement_layer_record_id=value.get('replacement_layer_record_id'),
+        rollback_revision_id=value.get('rollback_revision_id'))
+
+
+def _manifest_diff(current, target):
+    current_map = {row['layer_id']: row for row in current}
+    target_map = {row['layer_id']: row for row in target}
+    return sorted(layer_id for layer_id in set(current_map) | set(target_map)
+        if current_map.get(layer_id) != target_map.get(layer_id))
+
+
 def _cycle(adjacency):
     visiting, visited = set(), set()
     def visit(node):
@@ -170,7 +252,11 @@ class ProductionLayerStore:
                     idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
                     document TEXT NOT NULL, UNIQUE(owner, idempotency_key));
                 CREATE INDEX IF NOT EXISTS production_layer_project
-                    ON production_layers(project_id);''')
+                    ON production_layers(project_id);
+                CREATE TABLE IF NOT EXISTS production_layer_revisions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+                    document TEXT NOT NULL, UNIQUE(owner, idempotency_key));''')
 
     @staticmethod
     def _public(document, *, identity=None, project_id=None):
@@ -207,6 +293,10 @@ class ProductionLayerStore:
             same = [document for _, _, document in self._documents(db, owner, project_id)
                 if _scope(document) == scope]
             require(len(same) < 256, 'production_layer_scope_limit', 409)
+            require(all(row['shot']['input_sha256'] == checked['shot']['input_sha256']
+                for row in same), 'production_layer_input_changed', 409)
+            require(all(row['shot_frame_count'] == checked['shot_frame_count']
+                for row in same), 'production_layer_frame_count_changed', 409)
             layer = checked['layer']
             require(all(row['layer']['layer_id'] != layer['layer_id'] for row in same),
                 'production_layer_id_duplicate', 409)
@@ -278,3 +368,142 @@ class ProductionLayerStore:
         return dict(schema=GRAPH_SCHEMA, scope=dict(run_id=run_id, scene_id=scene_id,
             shot_id=shot_id, version_id=version_id), layers=layers, layer_edges=edges,
             resource_dependencies=resources, missing_layer_dependencies=missing)
+
+    def _scope_rows(self, db, owner, project_id, scope):
+        return [(identity, document) for identity, _, document in
+            self._documents(db, owner, project_id) if _scope(document) == scope]
+
+    @staticmethod
+    def _revision_rows(db, owner, project_id):
+        return [(row['id'], row['project_id'], json.loads(row['document']))
+            for row in db.execute('SELECT id, project_id, document '
+                'FROM production_layer_revisions WHERE owner=? AND project_id=? ORDER BY rowid',
+                (owner, project_id))]
+
+    def revisions(self, owner, project_id):
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            return [self._public(document, identity=identity, project_id=row_project)
+                for identity, row_project, document in
+                self._revision_rows(db, owner, project_id)]
+
+    def revision(self, owner, revision_id):
+        with self.store.transaction() as db:
+            row = db.execute('SELECT id, project_id, document '
+                'FROM production_layer_revisions WHERE id=? AND owner=?',
+                (revision_id, owner)).fetchone()
+            require(row is not None, 'production_layer_revision_not_found', 404)
+            return self._public(json.loads(row['document']), identity=row['id'],
+                project_id=row['project_id'])
+
+    def split_scope(self, owner, project_id, shot, layer_id):
+        shot = _shot(shot)
+        require(type(layer_id) is str and _LAYER_ID.fullmatch(layer_id),
+            'production_layer_id_invalid')
+        scope = (shot['run_id'], shot['scene_id'], shot['shot_id'], shot['version_id'])
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            rows = self._scope_rows(db, owner, project_id, scope)
+            require(rows, 'production_layer_scope_missing', 404)
+            require(all(document['shot']['input_sha256'] == shot['input_sha256']
+                for _, document in rows), 'production_layer_input_changed', 409)
+            revisions = self._revision_rows(db, owner, project_id)
+            current = next(((identity, document) for identity, _, document in reversed(revisions)
+                if _scope(document) == scope), None)
+            manifest = (deepcopy(current[1]['manifest']) if current is not None
+                else _base_manifest(rows))
+            frame_count = rows[0][1]['shot_frame_count']
+        return _split_scope(manifest, layer_id, frame_count)
+
+    def apply(self, owner, project_id, request, idem):
+        checked = _revision_request(request)
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_layer_idempotency_invalid')
+        fingerprint = digest(dict(project_id=project_id, request=checked))
+        shot = checked['shot']
+        scope = (shot['run_id'], shot['scene_id'], shot['shot_id'], shot['version_id'])
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_layer_revisions WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_layer_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']),
+                    identity=existing['id'], project_id=project_id)
+            rows = self._scope_rows(db, owner, project_id, scope)
+            require(rows, 'production_layer_scope_missing', 404)
+            require(all(document['shot']['input_sha256'] == shot['input_sha256']
+                for _, document in rows), 'production_layer_input_changed', 409)
+            frame_count = rows[0][1]['shot_frame_count']
+            revisions = self._revision_rows(db, owner, project_id)
+            current = next(((identity, document) for identity, _, document in reversed(revisions)
+                if _scope(document) == scope), None)
+            current_manifest = (deepcopy(current[1]['manifest']) if current is not None
+                else _base_manifest(rows))
+            document = dict(schema=REVISION_SCHEMA, shot=shot, kind=checked['kind'],
+                parent_revision_id=current[0] if current is not None else None,
+                shot_frame_count=frame_count)
+            kind = checked['kind']
+            if kind == 'hide':
+                target = checked['target_layer_id']
+                require(any(row['layer_id'] == target for row in current_manifest),
+                    'production_layer_not_found', 404)
+                dependents = _dependents(current_manifest, target)
+                affected = [target, *dependents]
+                manifest = deepcopy(current_manifest)
+                for entry in manifest:
+                    if entry['layer_id'] in set(affected):
+                        entry['visible'] = False
+                document.update(target_layer_id=target, manifest=manifest,
+                    affected_layer_ids=affected, requires_recheck=bool(dependents),
+                    split_scope=_split_scope(manifest, target, frame_count))
+            elif kind == 'replace':
+                target = checked['target_layer_id']
+                require(any(row['layer_id'] == target for row in current_manifest),
+                    'production_layer_not_found', 404)
+                replacement_id = checked['replacement_layer_record_id']
+                replacement_row = db.execute('SELECT id, project_id, document '
+                    'FROM production_layers WHERE id=? AND owner=?',
+                    (replacement_id, owner)).fetchone()
+                require(replacement_row is not None and replacement_row['project_id'] == project_id,
+                    'production_layer_not_found', 404)
+                replacement = json.loads(replacement_row['document'])
+                require(replacement['layer']['layer_id'] == target,
+                    'production_layer_replacement_id_mismatch', 409)
+                require(replacement['layer']['frame_range']['end_frame'] <= frame_count,
+                    'production_layer_replacement_range_invalid', 409)
+                dependents = _dependents(current_manifest, target)
+                affected = [target, *dependents]
+                manifest = deepcopy(current_manifest)
+                entry = next(row for row in manifest if row['layer_id'] == target)
+                entry.update(record_id=replacement_row['id'], source='replacement',
+                    frame_range=deepcopy(replacement['layer']['frame_range']),
+                    coordinate_system=deepcopy(replacement['layer']['coordinate_system']),
+                    anchors=deepcopy(replacement['layer']['anchors']),
+                    masks=deepcopy(replacement['layer']['masks']),
+                    dependencies=deepcopy(replacement['layer']['dependencies']))
+                document.update(target_layer_id=target,
+                    replacement_layer_record_id=replacement_id, manifest=manifest,
+                    affected_layer_ids=affected, requires_recheck=bool(dependents),
+                    split_scope=_split_scope(manifest, target, frame_count))
+            else:
+                rollback_id = checked['rollback_revision_id']
+                if rollback_id is None:
+                    manifest = _base_manifest(rows)
+                else:
+                    previous = next((document for identity, _, document in revisions
+                        if identity == rollback_id and _scope(document) == scope), None)
+                    require(previous is not None, 'production_layer_revision_not_found', 404)
+                    manifest = deepcopy(previous['manifest'])
+                affected = _manifest_diff(current_manifest, manifest)
+                document.update(rollback_revision_id=rollback_id, manifest=manifest,
+                    affected_layer_ids=affected, requires_recheck=bool(affected))
+            document['sha256'] = digest(document)
+            identity = str(uuid4())
+            db.execute('INSERT INTO production_layer_revisions VALUES (?,?,?,?,?,?)',
+                (identity, owner, project_id, idem, fingerprint,
+                 json.dumps(document, ensure_ascii=False, sort_keys=True,
+                     separators=(',', ':'))))
+            return self._public(document, identity=identity, project_id=project_id)

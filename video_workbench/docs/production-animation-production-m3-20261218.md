@@ -107,4 +107,25 @@ GET  /api/projects/{project_id}/production-layers/graph
 GET  /api/production-layers/{layer_record_id}
 ```
 
-当前只完成图层接口、存储和依赖图；尚未把这些图层接入技术分镜、模块作者、组合清单、实际渲染或独立图层预览、隐藏、替换和回退。
+当前只完成图层接口、存储和依赖图；尚未把这些图层接入技术分镜、模块作者、组合清单和实际渲染。清单级隐藏、替换和回退见下一节。
+
+## 图层清单修订
+
+图层修订以不可变修订记录保存完整清单，不修改基础图层记录：
+
+- `hide` 隐藏目标图层及其全部传递依赖层，并记录受影响图层和待复验标记。
+- `replace` 使用同稳定图层 ID 的另一图层记录替换目标，保留原图层 ID 和遮挡次序，记录受影响的依赖层和待复验标记；基础图层记录保持不变。
+- `rollback` 可回到指定修订或基础清单，生成新的修订记录，不删除历史。
+- 拆分范围报告列出独立图层、依赖层、受影响帧数、镜头总帧数和整镜重绘提示。
+- 修订使用请求幂等键持久化，并按运行、场景、镜头和版本校验输入摘要。
+
+接口同时注册 `/api/...` 与 `/api/v1/...`：
+
+```text
+POST /api/projects/{project_id}/production-layer-revisions
+GET  /api/projects/{project_id}/production-layer-revisions
+GET  /api/production-layer-revisions/{revision_id}
+POST /api/projects/{project_id}/production-layer-split-scope
+```
+
+当前只完成修订清单、拆分范围报告和接口；尚未把修订清单交给实际渲染器生成独立预览或合成结果，也没有货币成本估算和整镜重绘执行入口。

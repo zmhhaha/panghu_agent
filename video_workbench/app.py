@@ -2040,6 +2040,33 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def read_production_layer(layer_record_id: str, owner=Depends(identity)):
         return production_layer_store.get(owner, layer_record_id)
 
+    @app.post('/api/v1/projects/{project_id}/production-layer-revisions', status_code=201)
+    @app.post('/api/projects/{project_id}/production-layer-revisions', status_code=201)
+    def apply_production_layer_revision(project_id: str, body: dict, owner=Depends(mutation),
+                                        idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_layer_store.apply(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-layer-revisions')
+    @app.get('/api/projects/{project_id}/production-layer-revisions')
+    def list_production_layer_revisions(project_id: str, owner=Depends(identity)):
+        return dict(revisions=production_layer_store.revisions(owner, project_id))
+
+    @app.get('/api/v1/production-layer-revisions/{revision_id}')
+    @app.get('/api/production-layer-revisions/{revision_id}')
+    def read_production_layer_revision(revision_id: str, owner=Depends(identity)):
+        return production_layer_store.revision(owner, revision_id)
+
+    @app.post('/api/v1/projects/{project_id}/production-layer-split-scope')
+    @app.post('/api/projects/{project_id}/production-layer-split-scope')
+    def production_layer_split_scope(project_id: str, body: dict, owner=Depends(identity)):
+        if type(body) is not dict or set(body) != {'shot', 'layer_id'}:
+            raise ServiceError('production_layer_split_scope_request_invalid', 422)
+        with store.transaction() as db:
+            store._project(db, owner, project_id)
+        return production_layer_store.split_scope(owner, project_id, body['shot'],
+            body['layer_id'])
+
     @app.get('/api/v1/production-references/{reference_id}')
     @app.get('/api/production-references/{reference_id}')
     def read_production_reference(reference_id: str, owner=Depends(identity)):
