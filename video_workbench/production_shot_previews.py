@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from agent_service.contracts import ServiceError, digest
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
+from .production_revision_evidence import select_revision_frames
 from .staged_preview_evidence import (
     assess_preview, preview_binding, required_beat_checks, staged_beats,
 )
@@ -382,8 +383,14 @@ class ProductionShotPreviews:
         beat_issues = [dict(status='needs_revision', frame_ids=row['evidence_frame_ids'])
                        for row in staged.get('beats', ()) if row['beat_status'] == 'needs_revision']
         issues = [*beat_issues, *issues]
-        frame_ids = list(dict.fromkeys(frame for issue in issues if issue.get('status', 'needs_revision')
-                                      == 'needs_revision' for frame in issue['frame_ids']))[:4]
+        selection = select_revision_frames(issues)
+        frame_ids = selection['frame_ids']
+        state = item.setdefault('shot_preview', {})
+        state['revision_evidence'] = dict(frame_ids=list(frame_ids),
+            covered_issue_indices=selection['covered_issue_indices'],
+            unassessed_issue_indices=selection['unassessed_issue_indices'],
+            blocking_unassessed_issue_indices=selection['blocking_unassessed_issue_indices'],
+            insufficient_evidence_issue_indices=selection['insufficient_evidence_issue_indices'])
         frames = self.review.author_frames(first['review_intent'], output, frame_ids=frame_ids or None)
         source = dict(run_id=run['id'], scene_id=item['scene_id'], module_version_id=first['version_id'],
             film_sha256=first['original_film_sha256'], preview_id=first['id'], preview_sha256=first['clip']['sha256'],
