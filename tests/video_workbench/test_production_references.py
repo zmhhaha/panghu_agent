@@ -221,3 +221,18 @@ def test_reference_routes_record_and_read_a_reference(tmp_path):
                 'project_id', 'run_id', 'version_id', 'segment_id', 'shot_id')},
                 new_input_sha256='f' * 64))
         assert upgraded.status_code == 200 and upgraded.json()['changed'] is True
+        object_payload = request('object_reentry', source_project=project['id'],
+            target_project=project['id'], target_shot='target-object')
+        object_payload['source']['mode_data']['allowed_changes'] = ['scale']
+        object_reference = client.post(
+            f"/api/v1/projects/{project['id']}/production-references",
+            json=object_payload, headers={'Idempotency-Key': 'reference-http-object'})
+        assert object_reference.status_code == 201, object_reference.text
+        rejected = client.post(
+            f"/api/v1/production-references/{object_reference.json()['id']}/check-change",
+            json=dict(changes={'color': 'red'}))
+        assert rejected.status_code == 409
+        accepted = client.post(
+            f"/api/v1/production-references/{object_reference.json()['id']}/check-change",
+            json=dict(changes={'scale': 1.1}))
+        assert accepted.status_code == 200 and accepted.json()['accepted'] is True

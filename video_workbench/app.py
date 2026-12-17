@@ -2067,6 +2067,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_layer_store.split_scope(owner, project_id, body['shot'],
             body['layer_id'])
 
+    @app.post('/api/v1/production-references/{reference_id}/check-change')
+    @app.post('/api/production-references/{reference_id}/check-change')
+    def check_production_reference_change(reference_id: str, body: dict,
+                                          owner=Depends(identity)):
+        if type(body) is not dict or set(body) != {'changes'}:
+            raise ServiceError('production_reference_change_invalid', 422)
+        return production_reference_store.check_object_changes(owner, reference_id,
+            body['changes'])
+
     @app.get('/api/v1/production-references/{reference_id}')
     @app.get('/api/production-references/{reference_id}')
     def read_production_reference(reference_id: str, owner=Depends(identity)):

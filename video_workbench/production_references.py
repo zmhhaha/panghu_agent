@@ -10,6 +10,7 @@ from agent_service.contracts import ServiceError, digest
 SCHEMA = 'video.production-reference.v1'
 GRAPH_SCHEMA = 'video.production-reference-graph.v1'
 IMPACT_SCHEMA = 'video.production-reference-impact.v1'
+CHANGE_SCHEMA = 'video.production-reference-change.v1'
 MODES = frozenset({'frame_replay', 'action_replay', 'object_reentry'})
 APPROVAL_STATUSES = frozenset({'approved', 'draft', 'continued', 'unselected'})
 SOURCE_IDENTITY_FIELDS = ('project_id', 'run_id', 'version_id', 'segment_id', 'shot_id')
@@ -171,6 +172,18 @@ def _source_identity(value):
         'production_reference_source_identity_invalid')
     for key in SOURCE_IDENTITY_FIELDS:
         _text(value[key])
+    return deepcopy(value)
+
+
+def _changes(value):
+    require(type(value) is dict and all(type(key) is str and key for key in value),
+        'production_reference_change_invalid')
+    try:
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
+            separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise ServiceError('production_reference_change_invalid', 422) from None
+    require(len(raw) <= 4096, 'production_reference_change_invalid', 413)
     return deepcopy(value)
 
 
@@ -357,3 +370,18 @@ class ProductionReferenceStore:
         return dict(report, new_input_sha256=new_input_sha256,
             current_input_sha256=current,
             changed=bool(report['count'] and current != new_input_sha256))
+
+    def check_object_changes(self, owner, reference_id, changes):
+        changes = _changes(changes)
+        with self.store.transaction() as db:
+            row = db.execute('SELECT document FROM production_shot_references '
+                'WHERE id=? AND owner=?', (reference_id, owner)).fetchone()
+            require(row is not None, 'production_reference_not_found', 404)
+            document = json.loads(row['document'])
+        require(document['mode'] == 'object_reentry',
+            'production_reference_mode_invalid', 409)
+        allowed = set(document['source']['mode_data']['allowed_changes'])
+        rejected = sorted(set(changes) - allowed)
+        require(not rejected, 'production_reference_change_not_allowed', 409)
+        return dict(schema=CHANGE_SCHEMA, reference_id=reference_id,
+            changes=changes, allowed_changes=sorted(allowed), accepted=True)

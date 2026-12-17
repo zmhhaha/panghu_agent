@@ -129,3 +129,14 @@ POST /api/projects/{project_id}/production-layer-split-scope
 ```
 
 当前只完成修订清单、拆分范围报告和接口；尚未把修订清单交给实际渲染器生成独立预览或合成结果，也没有货币成本估算和整镜重绘执行入口。
+
+## M3 回归
+
+新增 `tests/video_workbench/test_production_m3_regressions.py`，在契约和存储层覆盖四个 M3 场景：
+
+- 第九段引用第三段：画面回放引用不携带音轨字段，来源和目标都没有重复的音频身份。
+- 只移回忆框不重渲来源：只隐藏第九段回忆框图层时，第三段来源图层记录和跨段引用保持不变，修订记录只出现在第九段作用域。
+- 换鞋色被拒绝：对象再登场引用只允许 `scale` 时，`color` 变化被拒绝，`scale` 变化通过；对象引用同时提供 `POST /api/production-references/{reference_id}/check-change` 入口。
+- 故意跳位、换手和光照突变：连续性检查逐字段定位 `stance`、`props`、`lighting` 的未声明变化，补充说明后记为已声明。
+
+这些回归验证的是契约、存储和当前接线，不是第九段真实渲染、真实跨段引用或实际用户的观看质量。
