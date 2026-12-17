@@ -108,6 +108,8 @@ class ProductionRunStore:
             result['animatic_handoffs'] = deepcopy(run['animatic_handoffs'])
         if run.get('cross_shot_references'):
             result['cross_shot_references'] = deepcopy(run['cross_shot_references'])
+        if run.get('prefab_cache_plan'):
+            result['prefab_cache_plan'] = deepcopy(run['prefab_cache_plan'])
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',

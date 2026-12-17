@@ -17,7 +17,7 @@ from .film_authoring_resources import expected_scope
 from .manim_method_coordinator import authoring_request
 from .manim_method_resources import method_resource
 from .manim_resource import MAX_DECODED_BYTES
-from .production_prefabs import prefab_cache_key
+from .production_prefabs import CACHE_PLAN_SCHEMA, prefab_cache_key
 from .resource_plan import validate_request, verify_producer
 from .speech import inspect_wav
 
@@ -405,6 +405,7 @@ class ProductionResourceStage:
                 identity_source, source_sha)
             return keys[node_id]
 
+        plan = []
         for node in view['nodes'].values():
             definition, output = node['definition'], node.get('output')
             if output is None:
@@ -429,14 +430,33 @@ class ProductionResourceStage:
             rebuild = (['source_changed', 'timeline_changed']
                 if definition['producer'] == 'verified-recording' else
                 ['inputs_changed', 'producer_changed', 'dependencies_changed'])
+            fields = {key: output[key] for key in
+                ('content', 'local_timing', 'capabilities', 'key_effects')}
+            node_cache_key = cache_key(definition['id'])
+            existing = self.prefab_store.find(run['owner'], run['project_id'],
+                node_cache_key)
+            if existing is not None:
+                require(existing.get('output') == fields,
+                    'production_prefab_changed', 409)
+                plan.append(dict(node_id=definition['id'],
+                    kind=definition['kind'], producer=definition['producer'],
+                    cache_key=node_cache_key, hit=True,
+                    prefab_id=existing.get('id')))
+                continue
             request = dict(definition=definition,
-                output={key: output[key] for key in
-                    ('content', 'local_timing', 'capabilities', 'key_effects')},
+                output=fields,
                 dependencies=dependencies, identity_source=identity_source,
                 source_sha256=source_sha, rebuild_conditions=rebuild,
                 built_at=built_at,
                 composition_quality=dict(status='pending',
                     notes='resource custody and basic checks; expression acceptance not assessed'),
                 cost=dict(wall_seconds=wall_seconds, cost_micros=0))
-            self.prefab_store.record(run['owner'], run['project_id'], request,
+            recorded = self.prefab_store.record(run['owner'], run['project_id'], request,
                 'p:' + digest(dict(run_id=run['id'], node_id=definition['id'])))
+            plan.append(dict(node_id=definition['id'],
+                kind=definition['kind'], producer=definition['producer'],
+                cache_key=node_cache_key, hit=False,
+                prefab_id=(recorded.get('prefab') or {}).get('id')))
+        run['prefab_cache_plan'] = dict(schema=CACHE_PLAN_SCHEMA, nodes=plan,
+            hits=sum(1 for row in plan if row['hit']),
+            misses=sum(1 for row in plan if not row['hit']))

@@ -170,3 +170,12 @@ def test_prefab_http_routes_record_read_compose_and_list(tmp_path):
             'compositions')
         assert compositions.status_code == 200
         assert len(compositions.json()['compositions']) == 2
+
+
+def test_find_returns_the_prefab_for_a_cache_key(tmp_path):
+    prefabs, project = setup(tmp_path)
+    recorded = prefabs.record(OWNER, project['id'], prefab_request(),
+        'prefab-find-1')
+    cache_key = recorded['prefab']['cache_key']
+    assert prefabs.find(OWNER, project['id'], cache_key) == recorded['prefab']
+    assert prefabs.find(OWNER, project['id'], '0' * 64) is None

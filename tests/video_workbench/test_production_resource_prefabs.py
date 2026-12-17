@@ -4,8 +4,12 @@ from video_workbench.production_resource_stage import ProductionResourceStage
 
 
 class Prefabs:
-    def __init__(self):
+    def __init__(self, found=None):
         self.calls = []
+        self.found = found or {}
+
+    def find(self, owner, project_id, cache_key):
+        return self.found.get(cache_key)
 
     def record(self, owner, project_id, request, idem):
         self.calls.append(dict(owner=owner, project_id=project_id,
@@ -95,3 +99,25 @@ def test_module_references_registers_adopted_recording_prefab():
     assert len(prefabs.calls) == 1
     assert prefabs.calls[0]['request']['definition']['id'] == 'audio_scene-1'
     assert prefabs.calls[0]['request']['identity_source'] == 'imported'
+
+
+def test_reference_stage_reports_cache_hits_without_reregistering():
+    recording_key = prefab_cache_key(recording_definition(), {}, 'imported',
+        'b' * 64)
+    picture_key = prefab_cache_key(picture_definition(),
+        {'audio_scene-1': recording_key}, 'generated', None)
+    prefabs = Prefabs({recording_key: dict(id='prefab-recording',
+        output=output('recording'))})
+    stage = ProductionResourceStage(None, None, ledger=object(),
+        prefab_store=prefabs)
+    run_document = run()
+    stage._register_prefabs(run_document, view())
+    assert [call['request']['definition']['id']
+        for call in prefabs.calls] == ['picture']
+    plan = run_document['prefab_cache_plan']
+    assert plan['hits'] == 1 and plan['misses'] == 1
+    rows = {row['node_id']: row for row in plan['nodes']}
+    assert rows['audio_scene-1']['hit'] is True
+    assert rows['audio_scene-1']['prefab_id'] == 'prefab-recording'
+    assert rows['picture']['hit'] is False
+    assert rows['picture']['cache_key'] == picture_key

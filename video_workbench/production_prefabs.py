@@ -14,6 +14,7 @@ from .resource_plan import (NODE_FIELDS, content_definition, identifier, labels,
 SCHEMA = 'video.production-prefab.v1'
 COMPOSITION_SCHEMA = 'video.production-prefab-composition.v1'
 RECORD_SCHEMA = 'video.production-prefab-record.v1'
+CACHE_PLAN_SCHEMA = 'video.production-prefab-cache-plan.v1'
 IDENTITY_SOURCES = frozenset({'authored', 'generated', 'imported', 'reused'})
 REBUILD_CONDITIONS = frozenset({'source_changed', 'producer_changed',
     'inputs_changed', 'dependencies_changed', 'timeline_changed',
@@ -274,6 +275,18 @@ class ProductionPrefabStore:
                     'SELECT id, project_id, document FROM production_prefabs '
                     'WHERE owner=? AND project_id=? ORDER BY rowid',
                     (owner, project_id))]
+
+    def find(self, owner, project_id, cache_key):
+        cache_key = _checksum(cache_key)
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            row = db.execute('SELECT id, project_id, document FROM production_prefabs '
+                'WHERE owner=? AND project_id=? AND cache_key=?',
+                (owner, project_id, cache_key)).fetchone()
+            if row is None:
+                return None
+            return self._public(json.loads(row['document']), identity=row['id'],
+                project_id=row['project_id'])
 
     def compose(self, owner, project_id, prefab_id, request, idem):
         idem = _idempotency(idem)
