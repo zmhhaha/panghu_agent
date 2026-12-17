@@ -147,6 +147,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const lists = new Map(), selected = new Map(), sequences = new Map(), errors = new Map();
   const historySelections = new Map();
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
+  const scopePending = new Set();
   const audioChoices = new Map();
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
   let historyItemsKey = null, archivedAudio = [];
@@ -181,7 +182,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     ?? rowsFor(id).find(productionRunUnresolved) ?? ordered(rowsFor(id)).at(-1) ?? null;
   const historyRun = id => rowsFor(id).find(run => run.id === historySelections.get(id)) ?? selectedRun(id);
   const hasUnresolvedOperation = (id = context().project?.id) => Boolean(id &&
-    (busy.has(id) || unresolvedStarts.has(id) || rowsFor(id).some(productionRunUnresolved)));
+    (busy.has(id) || scopePending.has(id) || unresolvedStarts.has(id)
+      || rowsFor(id).some(productionRunUnresolved)));
   const text = (tag, content, className) => {
     const node = document.createElement(tag);
     if (content != null) node.textContent = String(content);
@@ -271,6 +273,63 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     : ordered(rowsFor(project.id).filter(run => run.current === true
       && run.joint_plan_version_id === project.joint_plan?.version_id)).at(-1) ?? null;
 
+  function renderScope(run, history, value, project, id) {
+    const panel = $('production-scope');
+    const scope = run?.production_scope;
+    panel.hidden = history || !scope;
+    if (!run || !scope) return;
+    const authorized = Array.isArray(scope.authorized_indices) ? scope.authorized_indices : [];
+    const total = run.items?.length ?? 0;
+    const blocked = Array.isArray(scope.blockers) ? scope.blockers : [];
+    const active = !TERMINAL.has(run.status);
+    const pending = scopePending.has(run.id) || busy.has(id);
+    const status = [];
+    if (scope.paused) status.push('已暂停新的镜头派发');
+    else if (scope.awaiting_decision) status.push('当前批次已就绪，等待确认');
+    else if (active) status.push('镜头制作进行中');
+    else status.push('镜头制作已结束');
+    if (authorized.length) status.push(`已授权：第 ${authorized.map(index => index + 1).join('、')} 段`);
+    if (blocked.length) status.push(`待解决预演问题 ${blocked.length} 项`);
+    $('production-scope-status').textContent = status.join(' · ');
+    const remaining = Math.max(0, total - authorized.length);
+    const options = [];
+    for (let count = 1; count <= Math.min(3, remaining); count++) {
+      const option = text('option', `再做 ${count} 段`);
+      option.value = `count:${count}`;
+      options.push(option);
+    }
+    const next = Math.max(-1, ...authorized) + 1;
+    for (let index = next + 1; index <= total; index++) {
+      const option = text('option', `做到第 ${index} 段`);
+      option.value = `through:${index}`;
+      options.push(option);
+    }
+    if (remaining) {
+      const option = text('option', `完成本章剩余 ${remaining} 段`);
+      option.value = 'all';
+      options.push(option);
+    }
+    const canContinue = active && scope.awaiting_decision && !scope.paused
+      && !blocked.length && !pending && options.length > 0;
+    const canAdopt = active && scope.awaiting_decision && !scope.paused
+      && !blocked.length && !pending;
+    $('production-scope-next').replaceChildren(...options);
+    $('production-scope-next').disabled = !canContinue;
+    $('production-scope-next-label').hidden = !canContinue;
+    $('production-scope-continue').hidden = !canContinue;
+    $('production-scope-adopt').hidden = !canAdopt;
+    $('production-scope-adopt-continue').hidden = !canContinue;
+    $('production-scope-pause').hidden = !active || scope.paused || pending;
+    $('production-scope-resume').hidden = !scope.paused || pending;
+    $('production-scope-style-label').hidden = !active;
+    $('production-scope-style-action').hidden = !active;
+    for (const key of ['production-scope-continue', 'production-scope-adopt',
+      'production-scope-adopt-continue', 'production-scope-pause', 'production-scope-resume',
+      'production-scope-style-action']) {
+      $(key).disabled = pending;
+    }
+  }
+
   function render() {
     const value = context(), project = value.project, id = project?.id;
     const history = value.workflowView === 'history';
@@ -359,7 +418,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const steps = Number.isInteger(run.progress?.total) && run.progress.total > 0;
     const progress = steps ? `${run.progress.done}/${run.progress.total} 步`
       : total ? `${run.items.filter(item => animationReady(run, item)).length}/${total} 段动画` : '';
-    const status = run.workflow_checkpoint ? '等待阶段确认' : STATUS[run.status] ?? '状态待确认';
+    const scope = run.production_scope;
+    const awaitingScope = scope?.batches?.find(batch => batch.state === 'awaiting_decision');
+    const scopeLabel = awaitingScope
+      ? `镜头制作 · 第 ${awaitingScope.indices.map(index => index + 1).join('、')} 段待确认` : null;
+    const status = scope?.paused ? '镜头制作已暂停'
+      : scopeLabel ?? (run.workflow_checkpoint ? '等待阶段确认' : STATUS[run.status] ?? '状态待确认');
     const labels = [status];
     const showPhase = !TERMINAL.has(run.status) || run.status === 'failed' || run.status === 'cancelled';
     if (showPhase && PHASE[run.phase] && PHASE[run.phase] !== status) labels.push(PHASE[run.phase]);
@@ -387,6 +451,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (deliveryBlocked) problems.push('正式版本登记遇到问题，暂时无法确认审阅。已生成的草稿仍可查看，请重新读取制作状态。');
     $('production-run-problem').hidden = problems.length === 0;
     $('production-run-problem').textContent = problems.join(' ');
+    renderScope(run, history, value, project, id);
     const publicPrefix=`/api/v1/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const storedPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const publicPreview=item=>{
@@ -632,6 +697,51 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
   }
 
+  async function scopeAction(action) {
+    const value = context(), project = value.project, id = project?.id;
+    if (!id || value.workflowView === 'history') return;
+    const run = value.workflowView && value.workflowView !== 'tools'
+      ? workflowRun(project) : selectedRun(id);
+    const scope = run?.production_scope;
+    if (!run || !scope || scopePending.has(run.id)) return;
+    const body = { action, expected_sha256: scope.sha256 };
+    if (action === 'continue' || action === 'adopt_and_continue') {
+      const choice = $('production-scope-next').value;
+      if (choice === 'all') body.all = true;
+      else if (choice.startsWith('through:')) body.through_index = Number(choice.slice(8));
+      else if (choice.startsWith('count:')) body.count = Number(choice.slice(6));
+      else return;
+    } else if (action === 'change_style') {
+      body.style = $('production-scope-style').value.trim();
+      if (!body.style) return;
+    }
+    scopePending.add(run.id);
+    errors.delete(id);
+    notify();
+    try {
+      const result = await request(
+        `/api/v1/production-runs/${encodeURIComponent(run.id)}/production-scope`,
+        { method: 'POST', body, idempotencyKey: makeRequestKey() });
+      if (typeof result?.id !== 'string' || result.project_id !== id) {
+        throw new Error('production_scope_response_unconfirmed');
+      }
+      lists.set(id, rowsFor(id).map(row => row.id === result.id ? result : row));
+      if (same(value)) onSuccess(action === 'pause' ? '已暂停新的镜头派发，已有任务仍会收尾。'
+        : action === 'resume' ? '已恢复镜头制作。'
+        : action === 'change_style' ? '已保留配音并回到画面策划，请审阅新的画风候选。'
+        : action === 'adopt' ? '已记录采用当前镜头。'
+        : action === 'adopt_and_continue' ? '已记录采用并授权下一批镜头。'
+        : '已授权下一批镜头。');
+    } catch (error) {
+      errors.set(id, mutationErrorLabel(error));
+      if (same(value)) onError(error);
+    } finally {
+      scopePending.delete(run.id);
+      if (same(value)) { try { await refresh(); } catch (error) { onError(error); } }
+      notify();
+    }
+  }
+
   $('start-production-run').addEventListener('click', start);
   $('production-run-audio-mode').addEventListener('change', event => {
     const value = context(), id = value.project?.id;
@@ -641,6 +751,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     notify();
   });
   $('cancel-production-run').addEventListener('click', cancel);
+  $('production-scope-continue').addEventListener('click', () => scopeAction('continue'));
+  $('production-scope-adopt').addEventListener('click', () => scopeAction('adopt'));
+  $('production-scope-adopt-continue').addEventListener('click', () => scopeAction('adopt_and_continue'));
+  $('production-scope-pause').addEventListener('click', () => scopeAction('pause'));
+  $('production-scope-resume').addEventListener('click', () => scopeAction('resume'));
+  $('production-scope-style-action').addEventListener('click', () => scopeAction('change_style'));
   $('reload-production-runs').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
   $('production-run-select').addEventListener('change', event => {
     const value = context(), id = value.project?.id;

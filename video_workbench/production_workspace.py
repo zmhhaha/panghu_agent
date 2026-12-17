@@ -38,9 +38,13 @@ def _archive_files(snapshot):
 
 def _plan(run):
     frozen = run['frozen']
-    return dict(title=frozen['title'], script=frozen['script'], style=frozen.get('style', ''),
+    plan = dict(title=frozen['title'], script=frozen['script'], style=frozen.get('style', ''),
                 adopted_plan=frozen.get('joint_plan'), scenes=frozen['scenes'],
                 joint_plan_version_id=run['joint_plan_version_id'], input_sha256=run['binding_sha256'])
+    if 'art_lock' in run:
+        plan['art_lock'] = run['art_lock']
+        plan['art_lock_sha256'] = run['art_lock_sha256']
+    return plan
 
 
 class ProductionWorkspace:

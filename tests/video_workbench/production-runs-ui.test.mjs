@@ -1101,3 +1101,29 @@ test('reload previews and downloads the adopted version while allowing fixed dra
   assert.equal(video.src,gitShot);
   assert.equal(posts(h).length,0);
 });
+
+test('a first-shot trial offers the exact next batch without adopting it', async () => {
+  const h = harness();
+  const scope = { schema:'video.production-shot-scope.v1', mode:'trial', authorized_indices:[0],
+    batches:[{ id:'batch-1', indices:[0], state:'awaiting_decision' }],
+    awaiting_decision:true, paused:false, blockers:[], adopted:{}, sha256:'a'.repeat(64) };
+  const first = run({ id:'scoped-run', status:'running', phase:'module', renderer_mode:'hyperframes-film',
+    production_scope:scope, items:[run().items[0], { ...run().items[0], scene_id:'p1-scene-2', title:'第二段' }] });
+  h.state.data = { runs:[first] };
+  h.state.transport = (path, options) => options.method === 'POST'
+    ? { ...first, production_scope:{ ...scope, authorized_indices:[0, 1], sha256:'b'.repeat(64) } }
+    : h.state.data;
+  await h.load();
+  assert.equal(h.$('production-scope').hidden, false);
+  assert.equal(h.$('production-scope-continue').hidden, false);
+  assert.match(h.$('production-scope-status').textContent, /等待确认/);
+  assert.match(h.$('production-run-status').textContent, /镜头制作 · 第 1 段待确认/);
+  const select = h.$('production-scope-next');
+  assert.ok([...select.children].some(option => option.value === 'count:1'));
+  select.value = 'count:1';
+  await h.$('production-scope-continue').emit('click');
+  const [post] = posts(h).filter(row => row.path.endsWith('/production-scope'));
+  assert.equal(post.options.body.action, 'continue');
+  assert.equal(post.options.body.count, 1);
+  assert.equal(post.options.body.expected_sha256, 'a'.repeat(64));
+});

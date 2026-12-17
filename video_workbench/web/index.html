@@ -195,6 +195,20 @@
               <p id="production-run-status" class="production-run-status" role="status" aria-live="polite"></p>
               <p id="production-run-voice" class="field-note"></p>
               <p id="production-run-problem" class="message error-message" role="alert" hidden></p>
+              <section id="production-scope" hidden>
+                <h3>镜头制作范围</h3>
+                <p id="production-scope-status" class="field-note" role="status" aria-live="polite"></p>
+                <label id="production-scope-next-label">下一批<select id="production-scope-next"></select></label>
+                <div id="production-scope-buttons">
+                  <button class="button secondary" id="production-scope-continue" type="button">继续</button>
+                  <button class="button secondary" id="production-scope-adopt" type="button">采用当前镜头</button>
+                  <button class="button primary" id="production-scope-adopt-continue" type="button">采用并继续</button>
+                  <button class="text-button" id="production-scope-pause" type="button">暂停</button>
+                  <button class="text-button" id="production-scope-resume" type="button">恢复</button>
+                </div>
+                <label id="production-scope-style-label">换画风<input id="production-scope-style" type="text" maxlength="1200" placeholder="保留配音，只调整画风"></label>
+                <button class="button secondary" id="production-scope-style-action" type="button">改画风并回到画面策划</button>
+              </section>
               <section id="production-run-previews" hidden><h3>制作预演</h3><p class="field-note">这里保留关键画面、短片预演和修正前的画面，完整视频请在完成后查看。</p><div id="production-run-preview-images" class="production-run-preview-images"></div></section>
               <details class="production-run-details" id="workflow-shot-previews"><summary>查看逐段制作进度</summary><ol id="production-run-items"></ol></details>
               <button id="cancel-production-run" class="text-button" type="button" hidden>申请取消本次制作</button>
@@ -412,6 +426,7 @@
 准确表达参考资料中的事实和术语含义，密集内容分段讲解。
 使用清晰布局和大字号，让图形、对象与关系逐步展开。
 每个变化都服务于理解，不堆叠装饰动画，不把整段旁白逐字展示。</textarea></label>
+      <label>系列 ID <span class="optional">可选；同一系列的角色和场景可复用</span><input id="new-series-id" name="series_id" maxlength="100" pattern="[a-z0-9][a-z0-9_-]{0,99}" placeholder="例如：yiming-chinese-adventure"></label>
       <fieldset id="workflow-mode-choices" class="workflow-mode-choices" hidden>
         <legend>推进方式</legend>
         <label><input type="radio" name="workflow_mode" id="workflow-manual" value="manual" checked><span><strong>逐步确认（默认）</strong><small>每阶段完成后暂停，等待你确认。</small></span></label>

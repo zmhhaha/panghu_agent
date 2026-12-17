@@ -90,6 +90,12 @@ MESSAGES = {
     'production_run_in_progress': '项目已有整片制作任务，或上次任务尚未确认停止。',
     'production_run_project_busy': '项目仍有其他制作任务，请等待结束后再制作整片草稿。',
     'production_run_inputs_changed': '已确认方案、文稿或配音设置已变化，已停止后续制作。',
+    'production_run_scope_requires_confirmed_audio': '分批制作需要先确认本批及必要段落的原音，尚未开始新的制作任务。',
+    'production_run_scope_requires_resources': '当前批次包含未授权的预制资源。请先授权相关段落或改用整章制作，尚未开始付费预制。',
+    'production_run_art_series_mismatch': '所选美术模块锁不属于当前项目系列，尚未开始新的制作任务。',
+    'production_shot_scope_changed': '制作范围已更新，请按最新范围和版本重新确认。',
+    'production_shot_scope_paused': '制作已暂停，请先恢复后再继续。',
+    'production_shot_scope_blockers_unresolved': '当前试片仍有未解决的预演问题，不能继续下一批。',
     'production_run_cancellation_pending': '已申请取消，正在等待制作任务确认停止。',
     'production_run_sequence_registration_pending': '正在保存成片的制作关联记录，请稍后再继续制作。',
     'production_run_sequence_source_not_completed': '来源成片尚未完整制作完成，暂不能复用。',
@@ -276,6 +282,7 @@ class ProjectFields(Fields):
     title: str = Field(min_length=1, max_length=300)
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(default='', max_length=4000)
+    series_id: str | None = Field(default=None, pattern=r'^[a-z0-9][a-z0-9_-]{0,99}$')
     production_mode: Literal['static', 'motion'] | None = None
     workflow_mode: Literal['manual', 'automatic'] | None = None
     audio_mode: Literal['narration', 'silent'] | None = None
@@ -315,6 +322,7 @@ class WorkflowBriefEdit(WorkflowBriefConfirmation):
         Annotated[float, Field(gt=0, allow_inf_nan=False)],
         Annotated[float, Field(gt=0, allow_inf_nan=False)],
     ] | None = None
+    duration_range_mode: Literal['reference', 'hard'] | None = None
 
 
 class SceneFields(Fields):
@@ -584,6 +592,17 @@ class ProductionRunRequest(Revision):
     reuse_completed_prefix_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     resource_authoring: dict[str, dict] | None = Field(default=None, min_length=1, max_length=8)
     resource_plan: dict | None = Field(default=None)
+    production_scope: dict | None = Field(default=None)
+    art_lock: dict | None = Field(default=None)
+
+
+class ProductionScopeAction(Fields):
+    action: Literal['continue', 'adopt', 'adopt_and_continue', 'pause', 'resume', 'change_style']
+    expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    count: int | None = Field(default=None, ge=1, le=24, strict=True)
+    through_index: int | None = Field(default=None, ge=1, le=24, strict=True)
+    all: bool | None = Field(default=None, strict=True)
+    style: str | None = Field(default=None, min_length=1, max_length=1200)
 
 
 class Generation(Revision):
@@ -1564,6 +1583,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/projects')
     def create_project(body: ProjectFields, owner=Depends(mutation)):
         fields = body.model_dump(exclude={'workflow_mode', 'audio_mode'})
+        if fields.get('series_id') is None:
+            fields.pop('series_id', None)
         fields['production_mode'] = body.production_mode or ('motion' if motion_gate else 'static')
         if fields['production_mode'] == 'motion' and not motion_gate:
             raise ServiceError('motion_disabled', 503)
@@ -1628,6 +1649,18 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     raise ServiceError('joint_plan_brief_duration_range_invalid', 422)
                 if bounds is not None or 'workflow_brief_duration_range_seconds' in project:
                     values['workflow_brief_duration_range_seconds'] = list(bounds) if bounds is not None else None
+                if bounds is not None:
+                    values['workflow_brief_duration_mode'] = project.get('workflow_brief_duration_mode', 'hard')
+                elif 'workflow_brief_duration_mode' in project:
+                    values['workflow_brief_duration_mode'] = None
+            if 'duration_range_mode' in body.model_fields_set:
+                mode = body.duration_range_mode
+                bounds = values.get('workflow_brief_duration_range_seconds',
+                    project.get('workflow_brief_duration_range_seconds'))
+                if mode is not None and bounds is None:
+                    raise ServiceError('joint_plan_brief_duration_mode_requires_range', 422)
+                if mode is not None or 'workflow_brief_duration_mode' in project:
+                    values['workflow_brief_duration_mode'] = mode
             changed = any(project.get(key, '') != value for key, value in values.items())
             if changed:
                 if not brief_can_apply(db, owner, project_id):
@@ -1853,6 +1886,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.get('/api/production-runs/{run_id}')
     def read_production_run(run_id: str, owner=Depends(identity)):
         return production_run_store.get(owner, run_id)
+
+    @app.post('/api/production-runs/{run_id}/production-scope')
+    def apply_production_scope(run_id: str, body: ProductionScopeAction,
+                               owner=Depends(human_mutation),
+                               idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        production_run_workflow.require_enabled()
+        return production_run_store.scope_action(owner, run_id,
+            body.model_dump(exclude_none=True), idempotency(idempotency_key))
 
     @app.post('/api/production-runs/{run_id}/workflow/confirm')
     def confirm_workflow_checkpoint(run_id: str, body: WorkflowConfirmation, owner=Depends(human_mutation)):

@@ -21,6 +21,7 @@ from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
 from .hyperframes_film_limits import MAX_SECONDS, ordinary_render_timeout
+from . import production_shot_scope as shot_scope
 from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording_duration, resolve_recording_cues
 
 
@@ -88,6 +89,11 @@ class ProductionRunStore:
                 workflow_stages=list(run['workflow_stages']),
                 workflow_approved=list(run['workflow_approved']),
                 workflow_checkpoint=ProductionRunStore._checkpoint(run) if current else None)
+        if 'production_scope' in run:
+            result['production_scope'] = shot_scope.public(run['production_scope'])
+        if 'art_lock' in run:
+            result['art_lock'] = deepcopy(run['art_lock'])
+            result['art_lock_sha256'] = run['art_lock_sha256']
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',
@@ -579,6 +585,165 @@ class ProductionRunStore:
             self._write(db, run)
             return self.public(run, current=True)
 
+    def scope_action(self, owner, run_id, request, idem):
+        """Apply one explicit trial/batch, adoption or pause decision."""
+        allowed = {'action', 'expected_sha256', 'count', 'through_index', 'all', 'style'}
+        require(type(request) is dict and set(request) <= allowed
+            and type(request.get('action')) is str
+            and request['action'] in shot_scope.ACTIONS
+            and type(request.get('expected_sha256')) is str
+            and re.fullmatch(r'[0-9a-f]{64}', request['expected_sha256'])
+            and (('style' in request) == (request['action'] == 'change_style'))
+            and type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_shot_scope_action_invalid')
+        action = request['action']
+        if action == 'change_style':
+            return self.change_style(owner, run_id, request, idem)
+        range_keys = {'count', 'through_index', 'all'} & set(request)
+        if action not in {'continue', 'adopt_and_continue'}:
+            require(not range_keys, 'production_shot_scope_range_unexpected')
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            require(run['status'] in ACTIVE and not (run.get('cancel_requested') or run.get('draining')),
+                'production_shot_scope_unavailable', 409)
+            scope = run.get('production_scope')
+            require(type(scope) is dict, 'production_shot_scope_unavailable', 409)
+            fingerprint = digest(request)
+            for row in scope.get('decisions', []):
+                if row.get('idempotency_key') != idem:
+                    continue
+                require(row.get('request_sha256') == fingerprint,
+                    'production_shot_scope_request_conflict', 409)
+                return self.public(run, current=True)
+            before = shot_scope.scope_sha256(scope)
+            require(request['expected_sha256'] == before, 'production_shot_scope_changed', 409)
+            now = time.time()
+            updated = deepcopy(scope)
+            adopted = []
+            if action in {'continue', 'adopt', 'adopt_and_continue'}:
+                require(scope.get('awaiting_decision') is True, 'production_shot_scope_not_awaiting', 409)
+                require(not scope.get('paused'), 'production_shot_scope_paused', 409)
+                require(not scope.get('blockers'), 'production_shot_scope_blockers_unresolved', 409)
+                if action in {'adopt', 'adopt_and_continue'}:
+                    batch = next((row for row in reversed(scope.get('batches', []))
+                        if row.get('state') == 'awaiting_decision'), None)
+                    require(batch is not None, 'production_shot_scope_batch_missing', 409)
+                    for index in batch['indices']:
+                        item = run['items'][index]
+                        require(item.get('module_version_id') and item.get('module_sha256'),
+                            'production_shot_scope_module_missing', 409)
+                        adopted.append(dict(scene_id=item['scene_id'],
+                            module_version_id=item['module_version_id'],
+                            module_sha256=item['module_sha256'],
+                            module_package_sha256=item.get('module_package_sha256')))
+                    updated = shot_scope.adopt(updated, adopted, now=now)
+                if action in {'continue', 'adopt_and_continue'}:
+                    updated, _ = shot_scope.expand(updated, len(run['items']),
+                        count=request.get('count'), through_index=request.get('through_index'),
+                        all_indices=request.get('all', False), now=now)
+                    self._refresh_scope_previews(run, updated)
+            elif action == 'pause':
+                if not scope.get('paused'):
+                    updated['paused'] = True
+                    updated['pause_reason'] = 'user_paused'
+            elif action == 'resume':
+                if scope.get('paused'):
+                    updated['paused'] = False
+                    updated['pause_reason'] = None
+            else:
+                raise ServiceError('production_shot_scope_action_invalid', 422)
+            updated = shot_scope.append_decision(updated, dict(
+                id=uuid4().hex, action=action, idempotency_key=idem,
+                request_sha256=fingerprint, owner=owner, at=now,
+                before_sha256=before, authorized_indices=list(updated['authorized_indices']),
+                adopted=[row['scene_id'] for row in adopted]))
+            run['production_scope'] = updated
+            self._write(db, run)
+            return self.public(run, current=True)
+
+    def change_style(self, owner, run_id, request, idem):
+        """Fork stage-four visual planning while preserving confirmed audio."""
+        style = request.get('style')
+        require(set(request) == {'action', 'expected_sha256', 'style'}
+            and type(style) is str and 0 < len(style.strip()) <= 1200,
+            'production_shot_scope_style_invalid')
+        style = style.strip()
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            scope = run.get('production_scope')
+            require(type(scope) is dict, 'production_shot_scope_unavailable', 409)
+            fingerprint = digest(request)
+            for row in scope.get('decisions', []):
+                if row.get('idempotency_key') != idem:
+                    continue
+                require(row.get('request_sha256') == fingerprint,
+                    'production_shot_scope_request_conflict', 409)
+                return self.public(run, current=self._matches(run, project, db))
+            require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            require(run['status'] in ACTIVE and not (run.get('cancel_requested') or run.get('draining')),
+                'production_shot_scope_unavailable', 409)
+            before = shot_scope.scope_sha256(scope)
+            require(request['expected_sha256'] == before, 'production_shot_scope_changed', 409)
+            row = db.execute('SELECT document FROM joint_plan_versions WHERE id=? AND owner=? AND project_id=?',
+                (run['joint_plan_version_id'], owner, run['project_id'])).fetchone()
+            require(row is not None, 'production_shot_scope_style_change_unavailable', 409)
+            source_version = json.loads(row[0])
+            operation_id = source_version.get('operation_id')
+            require(type(operation_id) is str and operation_id,
+                'production_shot_scope_style_change_unavailable', 409)
+            operation = self.joint._op(db, operation_id, owner)
+            head = self.joint._head(db, owner, run['project_id'])
+            visual = self.joint._visual_planning(db, project, operation,
+                self.joint._binding(project), head)
+            require(visual and visual.get('token'),
+                'production_shot_scope_style_change_unavailable', 409)
+            token = visual['token']
+        planned = self.joint.start_visual_planning(owner, operation_id, token, style)
+        require(type(planned) is dict and type(planned.get('id')) is str,
+            'production_shot_scope_style_change_unavailable', 409)
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            scope = run.get('production_scope')
+            require(type(scope) is dict, 'production_shot_scope_unavailable', 409)
+            for row in scope.get('decisions', []):
+                if row.get('idempotency_key') == idem:
+                    require(row.get('request_sha256') == digest(request),
+                        'production_shot_scope_request_conflict', 409)
+                    return self.public(run, current=self._matches(run, project, db))
+            updated = deepcopy(scope)
+            updated['paused'] = True
+            updated['pause_reason'] = 'style_change_requested'
+            updated = shot_scope.append_decision(updated, dict(
+                id=uuid4().hex, action='change_style', idempotency_key=idem,
+                request_sha256=digest(request), owner=owner, at=time.time(),
+                before_sha256=before, authorized_indices=list(updated['authorized_indices']),
+                style=style, style_change_operation_id=planned['id'], adopted=[]))
+            run['production_scope'] = updated
+            self._write(db, run)
+            return self.public(run, current=self._matches(run, project, db))
+
+    def _refresh_scope_previews(self, run, scope):
+        if (self.shot_previews is None or not self.shot_previews.available
+                or not self._uses_film(run)):
+            return
+        authorized = set(scope['authorized_indices'])
+        selected = {index for index in self.shot_previews.select(run) if index in authorized}
+        selected.update(index for index in run.get('shot_preview_indices', []) if index in authorized)
+        if not shot_scope.complete(scope, len(run['items'])):
+            selected.add(min(authorized))
+        run['shot_preview_indices'] = sorted(selected)
+        stages = list(run.get('workflow_stages', []))
+        if run['shot_preview_indices'] and 'preview' not in stages:
+            if 'draft' in stages:
+                stages.insert(stages.index('draft'), 'preview')
+            else:
+                stages.append('preview')
+            run['workflow_stages'] = stages
+
     def get(self, owner, run_id):
         with self.store.transaction() as db:
             run = self._read(db, run_id, owner)
@@ -1046,7 +1211,7 @@ class ProductionRunStore:
         require(type(request) is dict and required <= set(request) <= required | {
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
-            'reuse_staged_final_cut_from_run_id'}
+            'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -1128,6 +1293,14 @@ class ProductionRunStore:
         require(not any(scene_choices.values()) or has_scene_choices, 'production_rendering_choices_required', 409)
         if self.film_creation is not None or self.scene_space_adapter is not None:
             require(has_scene_choices, 'production_rendering_choices_required', 409)
+        scope = shot_scope.initial(request.get('production_scope'), len(rendering_project['scenes']),
+            default_mode='trial' if rendering_project.get('series_id') else 'chapter')
+        art_lock = request.get('art_lock')
+        if art_lock is not None:
+            from .art_library import validate_lock
+            art_lock = validate_lock(art_lock)
+            require(rendering_project.get('series_id') == art_lock['series_id'],
+                'production_run_art_series_mismatch', 409)
         rendering_route = None
         if has_scene_choices:
             require(self.film_creation is not None, 'spatial_rendering_route_unavailable', 503)
@@ -1219,6 +1392,12 @@ class ProductionRunStore:
                     deadline_at=time.time() + RESOURCE_PLAN_SECONDS,
                     library_binding=planning_project.get('joint_plan', {}).get('library_binding'),
                     audio_mode=audio_mode)
+                if resource_plan is not None and not shot_scope.complete(scope, len(rendering_project['scenes'])):
+                    authorized = {rendering_project['scenes'][index]['id']
+                        for index in scope['authorized_indices']}
+                    require(all(node['producer'] == 'verified-recording'
+                        or node['placement']['scene_id'] in authorized for node in resource_plan['nodes']),
+                        'production_run_scope_requires_resources', 409)
                 if resource_plan is not None:
                     self.resource_stage.preflight(owner, resource_plan)
         require(resource_authoring is None or self.film_creation is not None,
@@ -1310,7 +1489,10 @@ class ProductionRunStore:
                 items=[dict(scene_id=scene['id'], title=scene['title'], status='queued', error=None,
                     audio_operation_id=None, audio_version_id=None, audio_sha256=None,
                     audio_seconds=None, motion_operation_id=None, motion_version_id=None)
-                    for scene in frozen['scenes']])
+                    for scene in frozen['scenes']], production_scope=deepcopy(scope))
+            if art_lock is not None:
+                run['art_lock'] = deepcopy(art_lock)
+                run['art_lock_sha256'] = art_lock['manifest_sha256']
             if 'audio_mode' in request or silent_handoff is not None:
                 run['audio_mode'] = audio_mode
             adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}
@@ -1377,6 +1559,12 @@ class ProductionRunStore:
                 require(self._uses_film(run), 'production_word_keywords_renderer_unsupported', 409)
                 from .production_word_keywords import freeze_keywords
                 run['word_keywords'] = freeze_keywords(self.store, db, project, run, request['word_keywords'])
+            if not shot_scope.complete(scope, len(run['items'])):
+                # A scoped trial must not launch paid narration for later,
+                # unauthorized segments. Recording adoption and recording
+                # reuse already supply the complete confirmed input here.
+                require(audio_mode == 'silent' or self._audio_ready(run),
+                    'production_run_scope_requires_confirmed_audio', 409)
             if 'reuse_completed_prefix_from_run_id' in request:
                 from .production_module_reuse import attach
                 attach(self, db, run, request['reuse_completed_prefix_from_run_id'])
@@ -1406,6 +1594,13 @@ class ProductionRunStore:
                                               if scene.get('spatial_review')]
             elif shot_review_ready and 'module_reuse' not in run:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
+            if (shot_review_ready and not shot_scope.complete(scope, len(run['items']))):
+                authorized = set(scope['authorized_indices'])
+                run['shot_preview_indices'] = sorted(
+                    index for index in run.get('shot_preview_indices', []) if index in authorized)
+                first = min(authorized)
+                if first not in run['shot_preview_indices']:
+                    run['shot_preview_indices'] = sorted(set(run['shot_preview_indices']) | {first})
             if project.get('workflow_mode') in {'manual', 'automatic'}:
                 run.update(workflow_mode=project['workflow_mode'], workflow_stages=self._workflow_stages(run),
                            workflow_approved=[])
@@ -2519,6 +2714,10 @@ class ProductionRunStore:
                 or any(i.get('active') for i in run['intents'].values())):
             self._save(run)
             return
+        scope = run.get('production_scope')
+        if scope and (scope.get('paused') or scope.get('awaiting_decision')):
+            self._save(run)
+            return
         if 'staged_narration' in run and run['phase'] == 'audio' and self._audio_ready(run):
             if self._wait_for_staged_narration(run, project):
                 return
@@ -2654,6 +2853,23 @@ class ProductionRunStore:
         return result
 
     @staticmethod
+    def _scope_preview_blockers(run, authorized):
+        blockers = []
+        for index in authorized:
+            if index not in run.get('shot_preview_indices', []):
+                continue
+            item = run['items'][index]
+            state = item.get('shot_preview')
+            if not state:
+                blockers.append(dict(scene_id=item['scene_id'], reason='shot_preview_missing'))
+                continue
+            if state.get('selected_version_id') is None:
+                decision = state.get('spatial_review') or {}
+                blockers.append(dict(scene_id=item['scene_id'],
+                    reason=state.get('error') or decision.get('status') or 'shot_preview_not_selected'))
+        return blockers
+
+    @staticmethod
     def _staged_cue_instruction(run, index):
         evidence = run['staged_narration']
         require(evidence['status'] == 'ready' and evidence['approved_sha256'] == digest(evidence['scenes']),
@@ -2761,6 +2977,9 @@ class ProductionRunStore:
                     self._save(run)
                     return
             run['phase'] = 'module'
+            scope = run.get('production_scope')
+            authorized = list(range(len(run['items']))) if scope is None else list(scope['authorized_indices'])
+            authorized_ready = all(run['items'][index]['module_version_id'] for index in authorized)
             all_modules_ready = all(item['module_version_id'] for item in run['items'])
             if all_modules_ready and self._wait_for_checkpoint(run, 'shots'):
                 self._save(run)
@@ -2788,6 +3007,14 @@ class ProductionRunStore:
                     run['phase'] = 'shot_preview'
                     self._save(run)
                     return
+            if (scope is not None and not shot_scope.complete(scope, len(run['items']))
+                    and authorized_ready):
+                blockers = self._scope_preview_blockers(run, authorized)
+                run['production_scope'] = shot_scope.awaiting(scope, blockers, now=time.time())
+                run['phase'] = 'module'
+                run['status'] = 'running'
+                self._save(run)
+                return
             if all_modules_ready:
                 if self._wait_for_checkpoint(run, 'preview'):
                     run['phase'] = 'shot_preview'
@@ -2801,7 +3028,9 @@ class ProductionRunStore:
             return
         phase = run['phase']
         version_field = 'audio_version_id' if phase == 'audio' else 'module_version_id'
-        index = next((i for i, item in enumerate(run['items']) if not item[version_field]), None)
+        scope = run.get('production_scope')
+        allowed = (range(len(run['items'])) if scope is None else scope['authorized_indices'])
+        index = next((i for i in allowed if not run['items'][i][version_field]), None)
         if phase == 'draft':
             index = None
         name = phase + (':' + str(index) if index is not None else '')

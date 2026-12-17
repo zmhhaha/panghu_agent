@@ -78,7 +78,10 @@ class WorkspaceGit:
 
     def publish(self, path, files):
         prefix = worktree_path(path)
-        if not prefix.startswith('projects/') or 'workspace.json' not in files:
+        if prefix.startswith('art/'):
+            if 'manifest.json' not in files:
+                raise ServiceError('production_workspace_path_invalid', 422)
+        elif not prefix.startswith('projects/') or 'workspace.json' not in files:
             raise ServiceError('production_workspace_path_invalid', 422)
         with TemporaryDirectory(prefix='video-workspace-') as root:
             self._initialize(root)
@@ -87,34 +90,40 @@ class WorkspaceGit:
                     self._git(root, 'hash-object', '-w', '--stdin', data=data).stdout.strip()
                 for name, data in files.items()
             }
-            for _ in range(3):
-                head = self._head(root)
-                if head:
-                    existing = self._tree(root, head, prefix)
-                    if existing:
-                        if existing != entries:
-                            raise ServiceError('production_workspace_remote_version_conflict', 409)
-                        history = self._git(root, 'log', '-1', '--format=%H', '--diff-filter=A',
-                                            head, '--', prefix + '/workspace.json').stdout.strip()
-                        if not _COMMIT.fullmatch(history) or self._tree(root, history.decode(), prefix) != entries:
-                            raise ServiceError('production_workspace_remote_version_conflict', 409)
-                        return history.decode()
-                    if self._git(root, 'cat-file', '-e', f'{head}:{prefix}', allowed=(0, 128)).returncode == 0:
-                        raise ServiceError('production_workspace_remote_path_conflict', 409)
-                self._git(root, 'read-tree', head) if head else self._git(root, 'read-tree', '--empty')
-                index = b''.join(b'100644 ' + identity + b'\t' + name.encode() + b'\0'
-                                 for name, identity in sorted(entries.items()))
-                self._git(root, 'update-index', '-z', '--index-info', data=index)
-                tree = self._git(root, 'write-tree').stdout.strip().decode()
-                parent = ['-p', head] if head else []
-                commit = self._git(root, 'commit-tree', tree, *parent, '-m', 'Record ' + prefix).stdout.strip().decode()
-                result = self._git(root, 'push', '--porcelain', '--', self.remote, f'{commit}:{_REF}', allowed=(0, 1, 128))
-                if result.returncode == 0:
-                    return commit
-                # A concurrent fast-forward or lost response is reconciled against
-                # the new remote head before another non-forced push.
-                if self._head(root) == head:
-                    raise ServiceError('production_workspace_git_failed', 503)
+            return self._publish_entries(root, prefix, entries, immutable=not prefix.startswith('art/'))
+
+    def _publish_entries(self, root, prefix, entries, *, immutable):
+        for _ in range(3):
+            head = self._head(root)
+            existing = self._tree(root, head, prefix) if head else {}
+            if existing:
+                if immutable:
+                    if existing != entries:
+                        raise ServiceError('production_workspace_remote_version_conflict', 409)
+                    history = self._git(root, 'log', '-1', '--format=%H', '--diff-filter=A',
+                                        head, '--', prefix + '/workspace.json').stdout.strip()
+                    if not _COMMIT.fullmatch(history) or self._tree(root, history.decode(), prefix) != entries:
+                        raise ServiceError('production_workspace_remote_version_conflict', 409)
+                    return history.decode()
+                if all(existing.get(name) == identity for name, identity in entries.items()):
+                    return head
+            elif head and self._git(root, 'cat-file', '-e', f'{head}:{prefix}',
+                    allowed=(0, 128)).returncode == 0:
+                raise ServiceError('production_workspace_remote_path_conflict', 409)
+            self._git(root, 'read-tree', head) if head else self._git(root, 'read-tree', '--empty')
+            index = b''.join(b'100644 ' + identity + b'\t' + name.encode() + b'\0'
+                             for name, identity in sorted(entries.items()))
+            self._git(root, 'update-index', '-z', '--index-info', data=index)
+            tree = self._git(root, 'write-tree').stdout.strip().decode()
+            parent = ['-p', head] if head else []
+            commit = self._git(root, 'commit-tree', tree, *parent, '-m', 'Record ' + prefix).stdout.strip().decode()
+            result = self._git(root, 'push', '--porcelain', '--', self.remote, f'{commit}:{_REF}', allowed=(0, 1, 128))
+            if result.returncode == 0:
+                return commit
+            # A concurrent fast-forward or lost response is reconciled against
+            # the new remote head before another non-forced push.
+            if self._head(root) == head:
+                raise ServiceError('production_workspace_git_failed', 503)
         raise ServiceError('production_workspace_git_busy', 503)
 
     def read_files(self, commit, path):

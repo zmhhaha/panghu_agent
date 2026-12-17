@@ -41,6 +41,7 @@ def writing_draft(op):
             dict(scene_id=row['scene_id'], narration=row['narration']) for row in op['document']['scenes']],
         locked_facts=staged['binding'].get('locked_facts', []),
         duration_range_seconds=staged['binding'].get('duration_range_seconds'),
+        duration_range_mode=staged['binding'].get('duration_range_mode', 'hard'),
         duration_policy=staged.get('recording_first', {}).get('duration_policy'))
     for step in (('script',) if silent else ('script', 'narration')):
         row = stages[step]['stage']

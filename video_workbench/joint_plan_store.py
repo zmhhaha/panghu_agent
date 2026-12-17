@@ -214,7 +214,8 @@ class JointPlanStore:
         if 'workflow_brief_generation' in project:
             # Restoring old wording still starts a new production cycle.
             content['workflow_brief_generation'] = project['workflow_brief_generation']
-        for key in ('workflow_brief_locked_facts', 'workflow_brief_duration_range_seconds', 'workflow_brief_audio_mode'):
+        for key in ('workflow_brief_locked_facts', 'workflow_brief_duration_range_seconds',
+                'workflow_brief_duration_mode', 'workflow_brief_audio_mode'):
             if key in project:
                 content[key] = project[key]
         return digest(content)
@@ -768,6 +769,8 @@ class JointPlanStore:
                     op['staged']['binding']['locked_facts'] = deepcopy(locked_facts)
                 if duration_range:
                     op['staged']['binding']['duration_range_seconds'] = deepcopy(duration_range)
+                    op['staged']['binding']['duration_range_mode'] = project.get(
+                        'workflow_brief_duration_mode', 'hard')
                 if silent:
                     limits = duration_range or (1 / FPS, MAX_SECONDS)
                     silent_brief = dict(audio_mode='silent',
@@ -1916,7 +1919,10 @@ class JointPlanStore:
                             self._validate_targeted_technical_revision(db, op, result, adaptation)
                         planned_seconds = sum(scene['duration_seconds'] for scene in result['scenes'])
                         low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
-                        if not low - 1e-6 <= planned_seconds <= high + 1e-6:
+                        policy = (staged.get('recording_first') or {}).get('duration_policy')
+                        hard = (staged['binding'].get('duration_range_mode', 'hard') != 'reference'
+                                or bool(policy and policy['mode'] == 'maximum'))
+                        if hard and not low - 1e-6 <= planned_seconds <= high + 1e-6:
                             error = ServiceError('joint_plan_staged_duration_outside_brief', 422)
                             error.details = dict(step='storyboard', planned_seconds=planned_seconds,
                                                  duration_range_seconds=[low, high])
@@ -2280,7 +2286,11 @@ class JointPlanStore:
         policy = staged['recording_first']['duration_policy']
         if policy and policy['mode'] == 'maximum':
             high = min(high, policy['seconds'])
-        _require(low <= frames / FPS <= min(high, MAX_SECONDS), 'joint_plan_trailing_duration_exceeded', 409)
+        hard = (staged['binding'].get('duration_range_mode', 'hard') != 'reference'
+                or bool(policy and policy['mode'] == 'maximum'))
+        if hard:
+            _require(low <= frames / FPS <= min(high, MAX_SECONDS),
+                'joint_plan_trailing_duration_exceeded', 409)
 
     def adopt(self, owner, project_id, request):
         fields = {'expected_revision', 'version_id', 'expected_head_version_id'}

@@ -1636,6 +1636,8 @@ $('create-project-form').addEventListener('submit', async event => {
   const body = { title: $('new-title').value.trim(), script: $('new-script').value.trim(), style: $('new-style').value.trim(),
     production_mode: 'motion', workflow_mode: sessionSettings.recording_first_enabled !== true
       && $('workflow-automatic').checked ? 'automatic' : 'manual' };
+  const seriesId = $('new-series-id').value.trim();
+  if (seriesId) body.series_id = seriesId;
   if (sessionSettings.staged_silent_joint_plan_enabled && $('new-brief-audio-mode').value === 'silent') {
     body.audio_mode = 'silent';
   }

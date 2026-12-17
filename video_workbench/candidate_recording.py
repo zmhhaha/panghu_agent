@@ -283,7 +283,17 @@ def _settle(staged):
         policy=state['duration_policy']
         if policy and policy['mode']=='maximum':
             high=min(high, policy['seconds'])
-        state['status']='awaiting_confirmation' if low <= frames/FPS <= min(high, MAX_SECONDS) else 'duration_exceeded'
+        upper=min(high, MAX_SECONDS)
+        actual=frames/FPS
+        # The requirement range may be a reference target. A separately
+        # requested maximum recording policy stays a hard limit.
+        hard=(staged['binding'].get('duration_range_mode', 'hard') != 'reference'
+              or bool(policy and policy['mode']=='maximum'))
+        within=low <= actual <= upper
+        state['duration_check']=dict(mode='hard' if hard else 'reference',
+            range_seconds=[low, upper], actual_seconds=actual, within=within,
+            deviation_seconds=max(low-actual, actual-upper, 0.0))
+        state['status']='awaiting_confirmation' if within or not hard else 'duration_exceeded'
 
 
 def _evidence(wav, inp, alignment, *, info=None):
