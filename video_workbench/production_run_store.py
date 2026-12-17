@@ -3007,6 +3007,7 @@ class ProductionRunStore:
                 pose_id=beat.get('pose_id'))
                 for beat in (row.get('selected_beat_details') or ())],
             canvas=row.get('canvas'),
+            holds=row.get('holds') or [],
             acceptance_conditions=row.get('acceptance_conditions'),
             review_ref=row.get('review_ref'), review_kind=row.get('review_kind'))
             for row in selected]

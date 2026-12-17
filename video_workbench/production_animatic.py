@@ -14,7 +14,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
-from .production_animatic_render import pose_durations, pose_sequence, render_variant
+from .production_animatic_render import (audio_with_holds, pose_durations, pose_sequence,
+    render_variant)
 from .speech import inspect_wav
 
 
@@ -22,7 +23,7 @@ SCHEMA = 'video.production-animatic-comparison.v1'
 SELECTION_SCHEMA = 'video.production-animatic-selection.v1'
 RENDER_BATCH_SCHEMA = 'video.production-animatic-render-batch.v1'
 RENDER_SCHEMA = 'video.production-animatic-render.v1'
-RENDER_VERSION = 2
+RENDER_VERSION = 3
 MIN_POSES, MAX_POSES = 3, 5
 MAX_FRAMES = 24 * 600
 _SHA = re.compile(r'[0-9a-f]{64}')
@@ -133,6 +134,29 @@ def _beats(value, window, pose_ids):
     return result
 
 
+def _holds(value, window):
+    require(type(value) is list and len(value) <= 32,
+        'production_animatic_holds_invalid')
+    seen, previous_end, frames = set(), window['start_frame'], 0
+    result = []
+    for hold in value:
+        require(type(hold) is dict and set(hold) == {
+            'event_id', 'start_frame', 'end_frame'},
+            'production_animatic_hold_invalid')
+        event_id = _identity(hold['event_id'])
+        require(event_id not in seen, 'production_animatic_hold_duplicate')
+        seen.add(event_id)
+        _require_frames(hold, window)
+        require(hold['start_frame'] >= previous_end,
+            'production_animatic_holds_overlap')
+        previous_end = hold['end_frame']
+        frames += hold['end_frame'] - hold['start_frame']
+        result.append(deepcopy(hold))
+    require(frames < window['end_frame'] - window['start_frame'],
+        'production_animatic_holds_cover_whole_window')
+    return result
+
+
 def _require_frames(beat, window):
     start, end = beat['start_frame'], beat['end_frame']
     require(type(start) is int and type(end) is int
@@ -167,7 +191,7 @@ def _variants(value, window):
 def validate_request(value):
     fields = {'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio',
         'frame_window', 'content_sha256', 'budget_sha256', 'variants'}
-    require(type(value) is dict and fields <= set(value) <= fields | {'canvas'},
+    require(type(value) is dict and fields <= set(value) <= fields | {'canvas', 'holds'},
         'production_animatic_request_invalid')
     _identity(value['shot_id']); _identity(value['segment_id'])
     _text(value['problem'], 2000)
@@ -184,6 +208,8 @@ def validate_request(value):
         variants=_variants(value['variants'], window))
     if 'canvas' in value:
         result['canvas'] = _canvas(value['canvas'])
+    if 'holds' in value:
+        result['holds'] = _holds(value['holds'], window)
     return result
 
 
@@ -191,7 +217,7 @@ def validate_comparison(value):
     fields = {'schema', 'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio',
         'frame_window', 'content_sha256', 'budget_sha256', 'variants', 'status',
         'formal_source_eligible', 'sha256'}
-    require(type(value) is dict and fields <= set(value) <= fields | {'canvas'}
+    require(type(value) is dict and fields <= set(value) <= fields | {'canvas', 'holds'}
         and value['schema'] == SCHEMA and value['status'] == 'unreviewed'
         and value['formal_source_eligible'] is False,
         'production_animatic_comparison_invalid')
@@ -199,7 +225,8 @@ def validate_comparison(value):
         'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio', 'frame_window',
         'content_sha256', 'budget_sha256', 'variants')
     request = validate_request({key: value[key] for key in keys + (
-        ('canvas',) if 'canvas' in value else ())})
+        ('canvas',) if 'canvas' in value else ()
+    ) + (('holds',) if 'holds' in value else ())})
     require(value['sha256'] == digest({key: item for key, item in value.items()
         if key != 'sha256'}), 'production_animatic_comparison_changed', 409)
     return dict(request, schema=SCHEMA, status='unreviewed',
@@ -364,6 +391,7 @@ class ProductionAnimaticStore:
                 segment_id=comparison['segment_id'], problem=comparison['problem'],
                 frame_window=deepcopy(comparison['frame_window']),
                 canvas=deepcopy(comparison.get('canvas')),
+                holds=deepcopy(comparison.get('holds') or []),
                 content_sha256=comparison['content_sha256'],
                 budget_sha256=comparison['budget_sha256'],
                 variant_id=selection['variant_id'],
@@ -442,7 +470,12 @@ class ProductionAnimaticStore:
         clip_duration = (comparison['frame_window']['end_frame']
             - comparison['frame_window']['start_frame']) / 24
         offset = comparison['audio']['offset_seconds']
-        require(offset + clip_duration <= audio_seconds + 1e-6,
+        holds = comparison.get('holds') or []
+        hold_seconds = sum((hold['end_frame'] - hold['start_frame']) / 24
+            for hold in holds)
+        non_hold_duration = clip_duration - hold_seconds
+        require(non_hold_duration > 0, 'production_animatic_holds_invalid', 409)
+        require(offset + non_hold_duration <= audio_seconds + 1e-6,
             'production_animatic_audio_window_invalid', 409)
         canvas = deepcopy(comparison.get('canvas') or dict(width=1280, height=720))
         width, height = canvas['width'], canvas['height']
@@ -450,7 +483,14 @@ class ProductionAnimaticStore:
         with TemporaryDirectory() as folder:
             folder = Path(folder)
             audio_path = folder / 'audio.wav'
-            audio_path.write_bytes(audio['data'])
+            if holds:
+                audio_path.write_bytes(audio_with_holds(audio['data'],
+                    frame_window=comparison['frame_window'],
+                    offset_seconds=offset, holds=holds))
+                render_offset = 0.0
+            else:
+                audio_path.write_bytes(audio['data'])
+                render_offset = offset
             for variant in comparison['variants']:
                 pose_paths = {}
                 for pose in variant['key_poses']:
@@ -477,7 +517,7 @@ class ProductionAnimaticStore:
                     if not background_path.exists():
                         background_path.write_bytes(data)
                 output_path = folder / (variant['id'] + '.mp4')
-                self.renderer(images, durations, audio_path, offset, clip_duration,
+                self.renderer(images, durations, audio_path, render_offset, clip_duration,
                     output_path, width=width, height=height,
                     background_path=background_path)
                 require(output_path.is_file(), 'production_animatic_render_failed', 503)
@@ -506,6 +546,7 @@ class ProductionAnimaticStore:
                     duration_seconds=clip_duration,
                     frame_window=deepcopy(comparison['frame_window']),
                     canvas=deepcopy(canvas),
+                    holds=deepcopy(holds),
                     audio_sha256=comparison['audio']['audio_sha256'],
                     audio_offset_seconds=offset,
                     background_sha256=item['variant']['background'].get('sha256'),
@@ -525,12 +566,14 @@ class ProductionAnimaticStore:
                     duration_seconds=clip_duration, media_url=metadata['media_url'],
                     audio_sha256=comparison['audio']['audio_sha256'],
                     canvas=deepcopy(canvas),
+                    holds=deepcopy(holds),
                     background_sha256=item['variant']['background'].get('sha256'),
                     formal_source_eligible=False))
             document = dict(schema=RENDER_BATCH_SCHEMA, comparison_id=comparison_id,
                 comparison_sha256=comparison['sha256'], variants=variants,
                 audio_sha256=comparison['audio']['audio_sha256'],
                 canvas=deepcopy(canvas),
+                holds=deepcopy(holds),
                 content_sha256=comparison['content_sha256'],
                 budget_sha256=comparison['budget_sha256'],
                 formal_source_eligible=False, status='rendered')

@@ -925,6 +925,7 @@ def test_selected_animatic_beats_are_frozen_and_reach_the_module_instruction(env
         selected_beat_details=[dict(beat_id='beat-1', start_frame=0, end_frame=12,
             description='the drop lands', pose_id='pose-1')],
         canvas=dict(width=960, height=540, font_size_px=40),
+        holds=[dict(event_id='hold-1', start_frame=6, end_frame=12)],
         acceptance_conditions=['the drop lands before the sentence'],
         review_ref='review-1', review_kind='human')
     env.runs.animatic_store = SimpleNamespace(
@@ -941,3 +942,4 @@ def test_selected_animatic_beats_are_frozen_and_reach_the_module_instruction(env
     assert 'the drop lands before the sentence' in request['instruction']
     assert 'pose-1' in request['instruction']
     assert '"width":960' in request['instruction']
+    assert 'hold-1' in request['instruction']

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import shutil
+import wave
 
 import pytest
 
@@ -67,8 +68,11 @@ def test_pose_sequence_uses_beat_pose_association():
 
 def test_comparison_accepts_canvas_and_pose_association_in_selection(tmp_path):
     store, project, audio, animatics, request, _, _, canvas = setup(tmp_path)
+    holds = [dict(event_id='hold-1', start_frame=12, end_frame=24)]
+    request['holds'] = holds
     created = animatics.create(OWNER, project['id'], request, 'constraint-compare-1')
     assert created['canvas'] == canvas
+    assert created['holds'] == holds
     assert created['variants'][0]['beats'][0]['pose_id'] == 'pose-0'
     selection = animatics.select(OWNER, created['id'], dict(variant_id='A',
         selected_beats=['A-1', 'A-2'], acceptance_conditions=['show the drop first'],
@@ -76,6 +80,7 @@ def test_comparison_accepts_canvas_and_pose_association_in_selection(tmp_path):
     assert selection['formal_source_eligible'] is False
     handoffs = animatics.selected_for_project(OWNER, project['id'])
     assert handoffs[0]['canvas'] == canvas
+    assert handoffs[0]['holds'] == holds
     assert handoffs[0]['selected_beat_details'][0]['pose_id'] == 'pose-0'
     bad = deepcopy(request)
     bad['canvas']['width'] = 961
@@ -117,6 +122,63 @@ def test_render_uses_pose_sequence_canvas_and_background(tmp_path):
     assert captured[0]['options']['width'] == 960
     assert captured[0]['options']['height'] == 540
     assert captured[0]['background_exists'] is True
+
+
+def test_render_inserts_holds_into_audio_and_preserves_pose_timeline(tmp_path):
+    captured = []
+
+    def renderer(image_paths, durations, audio_path, offset, duration, output_path,
+                 **options):
+        with wave.open(str(audio_path), 'rb') as stream:
+            rate = stream.getframerate()
+            width = stream.getsampwidth()
+            channels = stream.getnchannels()
+            frames = stream.readframes(stream.getnframes())
+        frame_bytes = width * channels
+        silence = bytes([0x80 if width == 1 else 0]) * frame_bytes
+        start, end = round(0.5 * rate), round(1.0 * rate)
+        hold_silent = all(frames[index * frame_bytes:(index + 1) * frame_bytes] == silence
+            for index in range(start, end))
+        captured.append(dict(offset=offset, duration=duration,
+            audio_seconds=len(frames) / frame_bytes / rate,
+            durations=list(durations), hold_silent=hold_silent))
+        Path(output_path).write_bytes(b'fake-mp4')
+
+    store, project, audio, animatics, request, _, _, _ = setup(tmp_path,
+        renderer=renderer)
+    holds = [dict(event_id='hold-1', start_frame=12, end_frame=24)]
+    request['holds'] = holds
+    created = animatics.create(OWNER, project['id'], request,
+        'constraint-holds-compare')
+    batch = animatics.render(OWNER, project['id'], created['id'],
+        'constraint-holds-render')
+    assert batch['holds'] == holds
+    assert all(row['holds'] == holds for row in batch['variants'])
+    assert len(captured) == 2
+    assert captured[0]['offset'] == 0.0
+    assert captured[0]['duration'] == 2.0
+    assert captured[0]['audio_seconds'] == pytest.approx(2.0)
+    assert captured[0]['hold_silent'] is True
+    assert captured[0]['durations'] == pytest.approx([1.0, 16 / 24, 8 / 24])
+
+
+def test_holds_validation_rejects_overlap_duplicate_and_full_window(tmp_path):
+    store, project, audio, animatics, request, _, _, _ = setup(tmp_path)
+    bad = deepcopy(request)
+    bad['holds'] = [dict(event_id='a', start_frame=0, end_frame=24),
+        dict(event_id='b', start_frame=12, end_frame=36)]
+    with pytest.raises(ServiceError, match='production_animatic_holds_overlap'):
+        animatics.create(OWNER, project['id'], bad, 'constraint-holds-overlap')
+    bad = deepcopy(request)
+    bad['holds'] = [dict(event_id='a', start_frame=0, end_frame=12),
+        dict(event_id='a', start_frame=24, end_frame=36)]
+    with pytest.raises(ServiceError, match='production_animatic_hold_duplicate'):
+        animatics.create(OWNER, project['id'], bad, 'constraint-holds-duplicate')
+    bad = deepcopy(request)
+    bad['holds'] = [dict(event_id='a', start_frame=0, end_frame=24),
+        dict(event_id='b', start_frame=24, end_frame=48)]
+    with pytest.raises(ServiceError, match='production_animatic_holds_cover_whole_window'):
+        animatics.create(OWNER, project['id'], bad, 'constraint-holds-full-window')
 
 
 @pytest.mark.skipif(shutil.which('ffmpeg') is None, reason='ffmpeg is required')

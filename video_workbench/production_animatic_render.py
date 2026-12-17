@@ -1,5 +1,7 @@
 """Low-cost animatic rendering from key poses and the original recording."""
+import io
 import subprocess
+import wave
 
 from agent_service.contracts import ServiceError
 
@@ -51,6 +53,59 @@ def pose_sequence(variant, frame_window):
     if not segments:
         raise ServiceError('production_animatic_pose_sequence_empty', 422)
     return segments
+
+
+def audio_with_holds(data, *, frame_window, offset_seconds, holds):
+    try:
+        source = wave.open(io.BytesIO(data), 'rb')
+    except (wave.Error, EOFError):
+        raise ServiceError('production_animatic_audio_invalid', 422) from None
+    with source:
+        channels = source.getnchannels()
+        width = source.getsampwidth()
+        rate = source.getframerate()
+        frames = source.readframes(source.getnframes())
+    frame_bytes = width * channels
+    if frame_bytes <= 0 or rate <= 0 or len(frames) % frame_bytes:
+        raise ServiceError('production_animatic_audio_invalid', 422)
+    frame_count = len(frames) // frame_bytes
+    silence_byte = b'\x80' if width == 1 else b'\x00'
+    silence_frame = silence_byte * width * channels
+    clip_duration = (frame_window['end_frame'] - frame_window['start_frame']) / 24
+    target_samples = round(clip_duration * rate)
+    output = bytearray()
+
+    def append_audio(start_seconds, duration):
+        start = round(start_seconds * rate)
+        end = round((start_seconds + duration) * rate)
+        if start < 0 or end > frame_count or end < start:
+            raise ServiceError('production_animatic_audio_window_invalid', 409)
+        output.extend(frames[start * frame_bytes:end * frame_bytes])
+
+    film_cursor = frame_window['start_frame']
+    audio_cursor = offset_seconds
+    for hold in sorted(holds, key=lambda row: row['start_frame']):
+        duration = (hold['start_frame'] - film_cursor) / 24
+        if duration > 0:
+            append_audio(audio_cursor, duration)
+            audio_cursor += duration
+        silence_samples = round((hold['end_frame'] - hold['start_frame']) / 24 * rate)
+        output.extend(silence_frame * silence_samples)
+        film_cursor = hold['end_frame']
+    duration = (frame_window['end_frame'] - film_cursor) / 24
+    if duration > 0:
+        append_audio(audio_cursor, duration)
+    if len(output) < target_samples * frame_bytes:
+        output.extend(silence_frame * (target_samples - len(output) // frame_bytes))
+    elif len(output) > target_samples * frame_bytes:
+        del output[target_samples * frame_bytes:]
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as target:
+        target.setnchannels(channels)
+        target.setsampwidth(width)
+        target.setframerate(rate)
+        target.writeframes(bytes(output))
+    return buffer.getvalue()
 
 
 def render_variant(image_paths, durations, audio_path, offset_seconds, duration_seconds,
