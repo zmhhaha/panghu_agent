@@ -99,7 +99,14 @@ def test_render_request_reuses_the_canonical_timeline_digest(env):
 
 
 def test_film_draft_validation_binds_the_export_to_the_timeline_digest():
-    run = dict(production_timeline_sha256='a' * 64)
+    run = dict(production_timeline_sha256='a' * 64,
+        film=dict(total_seconds=1), film_sha256='f' * 64)
+    child = dict(snapshot_sha256='b' * 64, result=dict(
+        visual_mode='hyperframes-film', quality='draft', subtitles=False, fps=24,
+        audio_sample_rate=48000, audio_channels=2, snapshot_sha256='b' * 64,
+        film_export=dict(film_sha256='f' * 64, concatenated_scene_videos=False,
+            clock=dict(fps=24, frame_count=24, sample_rate=48000,
+                sample_count=24 * 2000),
+            production_timeline_sha256='b' * 64)))
     with pytest.raises(ServiceError, match='production_run_timeline_changed'):
-        ProductionRunStore._validate_film_draft(run, dict(
-            request=dict(production_timeline_sha256='b' * 64), result={}))
+        ProductionRunStore._validate_film_draft(run, child)

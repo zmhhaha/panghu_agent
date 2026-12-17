@@ -264,7 +264,8 @@ def _source_prefix(runs, db, source):
             source_runtime_admission=configuration.get('source_runtime_admission')
                 if request.get('source_runtime_admission_receipt') is not None else None,
             source_runtime_admission_receipt=request.get('source_runtime_admission_receipt'),
-            target_configuration_sha256=configuration['sha256'])
+            target_configuration_sha256=configuration['sha256'],
+            production_timeline_sha256=request.get('production_timeline_sha256'))
         _require(assembled['snapshot'] == snapshot and assembled['manifest'] == child.get('assembly_manifest'))
     if 'module_reuse' not in source:
         _require(source['module_targets'] == runs._module_targets(source['id'], len(source['items'])))

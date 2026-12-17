@@ -70,6 +70,11 @@ def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint, oper
             sample_rate=48000, sample_count=count * 2000))
     for name in ('export_receipt_sha256', 'capture_sha256', 'audio_mix_sha256', 'job_result_sha256'):
         _require(type(export.get(name)) is str and _SHA.fullmatch(export[name]))
+    if snapshot.get('production_timeline_sha256'):
+        _require(export.get('production_timeline_sha256')
+            == snapshot['production_timeline_sha256'])
+    else:
+        _require('production_timeline_sha256' not in export)
     if operator_receipt_sha256 is None:
         _require('corrective_registration' not in export)
         for name in ('job_binding', 'admission_sha256'):

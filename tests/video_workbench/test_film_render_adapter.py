@@ -48,7 +48,9 @@ def result_metadata(snapshot):
             clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
             export_receipt_sha256='1' * 64, capture_sha256='2' * 64, audio_mix_sha256='3' * 64,
             job_result_sha256='4' * 64, job_binding='5' * 64, admission_sha256='6' * 64,
-            concatenated_scene_videos=False))
+            concatenated_scene_videos=False,
+            **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
+               if snapshot.get('production_timeline_sha256') else {})))
 
 
 class Peer:

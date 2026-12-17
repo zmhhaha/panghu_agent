@@ -33,7 +33,8 @@ def _sha(raw):
 def assemble_film_shot_preview(*, packages, film, film_sha256, recordings, assets,
         runtime_fingerprint, runtime_identity, module_targets, host_files,
         trusted_host_sha256, image, project_revision, production_run_id, preview_release,
-        timeout_seconds=600, word_keywords=None, ordinary_capture_policy=None, cut_placements=None):
+        timeout_seconds=600, word_keywords=None, ordinary_capture_policy=None,
+        cut_placements=None, production_timeline_sha256=None):
     """Freeze the last stopped shot and its incoming transition for range rendering."""
     _require(type(preview_release) is dict, 'film_shot_preview_release_unavailable', 503)
     return assemble_film_production(packages=packages, film=film, film_sha256=film_sha256,
@@ -42,7 +43,8 @@ def assemble_film_shot_preview(*, packages, film, film_sha256, recordings, asset
         trusted_host_sha256=trusted_host_sha256, image=image, project_revision=project_revision,
         production_run_id=production_run_id, timeout_seconds=timeout_seconds,
         word_keywords=word_keywords, ordinary_capture_policy=ordinary_capture_policy,
-        cut_placements=cut_placements, _preview_release=preview_release)
+        cut_placements=cut_placements, _preview_release=preview_release,
+        production_timeline_sha256=production_timeline_sha256)
 
 
 def _preview_projection(film, film_sha256, modules, boundaries, recordings, count):
@@ -109,7 +111,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
         target_configuration_sha256=None, execution_mode=None, word_keywords=None, ordinary_capture_policy=None,
-        cut_placements=None, _preview_release=None):
+        cut_placements=None, _preview_release=None, production_timeline_sha256=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -272,7 +274,8 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         expected_bundle_sha256=_sha(bundle['browser-manifest.json']), runtime_fingerprint=runtime,
         trusted_host_sha256=trusted_host_sha256, image=image, project_revision=project_revision,
         production_run_id=production_run_id, timeout_seconds=timeout_seconds,
-        frame_window=window['frame_window'] if window is not None else None)
+        frame_window=window['frame_window'] if window is not None else None,
+        production_timeline_sha256=production_timeline_sha256)
     manifest = dict(schema=SCHEMA, project_id=film['project_id'], project_revision=project_revision,
         production_run_id=production_run_id, film_sha256=film_sha256,
         snapshot_sha256=snapshot['sha256'], bundle_sha256=snapshot['bundle_sha256'],
@@ -284,6 +287,8 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         recording_sha256=deepcopy(snapshot['recording_sha256']), clock=deepcopy(snapshot['clock']),
         execution=dict(status='not_submitted', concatenated_scene_videos=False,
             evidence_scope='verified_stopped_modules_and_frozen_whole_project_not_render_or_adoption'))
+    if production_timeline_sha256 is not None:
+        manifest['production_timeline_sha256'] = production_timeline_sha256
     if preview:
         manifest.update(window, schema=SHOT_PREVIEW_SCHEMA,
             projection_film_sha256=project_film_sha256,

@@ -66,7 +66,8 @@ def _compile(snapshot, files, manifest, modules, boundaries, revision, release, 
         expected_bundle_sha256=sha256(bundle['browser-manifest.json']).hexdigest(),
         project_revision=revision, production_run_id=snapshot['production_run_id'],
         timeout_seconds=snapshot['timeout_seconds'], **release,
-        **({'frame_window': frame_window} if frame_window is not None else {}))
+        **({'frame_window': frame_window} if frame_window is not None else {}),
+        production_timeline_sha256=snapshot.get('production_timeline_sha256'))
 
 
 def overlay_git_source(snapshot, files, scene_index, source_path, candidate_bytes, project_revision):

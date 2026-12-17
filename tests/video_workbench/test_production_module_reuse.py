@@ -96,7 +96,9 @@ class SilentCustodyRenderer:
                 project_manifest_sha256=snapshot['project_manifest_sha256'], concatenated_scene_videos=False,
                 clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
                 **{name: 'b' * 64 for name in ('export_receipt_sha256', 'capture_sha256', 'audio_mix_sha256',
-                    'job_result_sha256', 'job_binding', 'admission_sha256')}))
+                    'job_result_sha256', 'job_binding', 'admission_sha256')},
+                **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
+                   if snapshot.get('production_timeline_sha256') else {})))
 
 
 def real_film_facade(env):

@@ -252,7 +252,9 @@ def finish_render(env, operation_id):
             project_manifest_sha256=snapshot['project_manifest_sha256'], concatenated_scene_videos=False,
             clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
             **{name: 'b' * 64 for name in ('export_receipt_sha256', 'capture_sha256', 'audio_mix_sha256',
-                'job_result_sha256', 'job_binding', 'admission_sha256')}))
+                'job_result_sha256', 'job_binding', 'admission_sha256')},
+            **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
+               if snapshot.get('production_timeline_sha256') else {})))
     return env.creation.complete_render(operation_id, metadata, data)
 
 
@@ -278,7 +280,9 @@ def test_all_recordings_then_exact_native_modules_then_one_film_without_old_moti
     finish_module(env, second['id'])
     env.runs.tick()
     render = children(env, 'film_render_operations')[0]
+    assert render['request']['production_timeline_sha256'] == state['production_timeline_sha256']
     snapshot = env.creation.render_snapshot(render['id'])
+    assert snapshot['production_timeline_sha256'] == state['production_timeline_sha256']
     files = decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'],
         runtime_fingerprint=RUNTIME, trusted_host_sha256=env.creation.hosts, image=env.creation.image)
     assert len(snapshot['module_sha256']) == 2 and len(snapshot['recording_sha256']) == 2
@@ -289,6 +293,10 @@ def test_all_recordings_then_exact_native_modules_then_one_film_without_old_moti
     finish_render(env, render['id'])
     env.runs.tick()
     result = env.runs.get(OWNER, run['id'])
+    completed_render = env.creation.operation('render', render['id'])
+    assert completed_render['result']['film_export']['production_timeline_sha256'] == \
+        state['production_timeline_sha256']
+    assert result['film_export_timeline_sha256'] == state['production_timeline_sha256']
     assert result['status'] == result['phase'] == 'completed'
     assert result['draft_render_id'] == render['id'] and result['review_status'] == 'not_reviewed'
     assert result['selection'] == 'draft_only' and result['progress'] == {'done': 5, 'total': 5}

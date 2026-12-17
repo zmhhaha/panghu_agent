@@ -183,7 +183,8 @@ def unpack_film_archive(raw):
 
 
 def _metadata(files, bundle, project, *, project_revision, production_run_id,
-              image, runtime, hosts, timeout_seconds, archive, frame_window=None):
+              image, runtime, hosts, timeout_seconds, archive, frame_window=None,
+              production_timeline_sha256=None):
     require(type(project_revision) is int and project_revision >= 1
         and type(production_run_id) is str and _RUN.fullmatch(production_run_id)
         and type(timeout_seconds) is int
@@ -207,17 +208,22 @@ def _metadata(files, bundle, project, *, project_revision, production_run_id,
         _, tracks = _schedule(project)
         value.update(frame_window=deepcopy(frame_window),
                      window_contains_narration=audio_window_has_narration(frames, tracks))
+    if production_timeline_sha256 is not None:
+        _checksum(production_timeline_sha256)
+        value['production_timeline_sha256'] = production_timeline_sha256
     return value
 
 
 def freeze_film_execution_snapshot(files, *, expected_bundle_sha256, runtime_fingerprint,
-        trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600, frame_window=None):
+        trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
+        frame_window=None, production_timeline_sha256=None):
     runtime, hosts = _release(runtime_fingerprint, image, trusted_host_sha256)
     bundle, project = _bundle(files, expected_bundle_sha256, runtime, hosts)
     archive = pack_film_archive(files)
     result = _metadata(files, bundle, project, project_revision=project_revision,
         production_run_id=production_run_id, image=image, runtime=runtime, hosts=hosts,
-        timeout_seconds=timeout_seconds, archive=archive, frame_window=frame_window)
+        timeout_seconds=timeout_seconds, archive=archive, frame_window=frame_window,
+        production_timeline_sha256=production_timeline_sha256)
     require(len(canonical_bytes(result)) <= MAX_METADATA_BYTES,
             'hyperframes_film_snapshot_metadata_budget', 413)
     result['archive_base64'] = base64.b64encode(archive).decode('ascii')
@@ -257,7 +263,9 @@ def decode_film_execution_snapshot(snapshot, *, expected_snapshot_sha256,
     try:
         expected = _metadata(files, bundle, project, project_revision=metadata['project_revision'],
             production_run_id=metadata['production_run_id'], image=image, runtime=runtime, hosts=hosts,
-            timeout_seconds=metadata['timeout_seconds'], archive=archive, frame_window=metadata.get('frame_window'))
+            timeout_seconds=metadata['timeout_seconds'], archive=archive,
+            frame_window=metadata.get('frame_window'),
+            production_timeline_sha256=metadata.get('production_timeline_sha256'))
     except (KeyError, ValueError, TypeError):
         raise ServiceError('hyperframes_film_snapshot_invalid', 422) from None
     require(metadata == expected, 'hyperframes_film_snapshot_metadata_changed', 409)

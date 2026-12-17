@@ -1066,7 +1066,8 @@ class FilmCreationStore:
                 target_configuration_sha256=configuration['sha256'] if source_receipt is not None else None,
                 execution_mode=request.get('execution_mode'), word_keywords=keywords,
                 ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None,
-                cut_placements=cuts or None)
+                cut_placements=cuts or None,
+                production_timeline_sha256=request.get('production_timeline_sha256'))
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)
             now = time.time()

@@ -460,7 +460,8 @@ class ProductionShotPreviews:
             host_files=creation.host_files, trusted_host_sha256=creation.hosts, image=creation.image,
             project_revision=row['project_revision'], production_run_id=row['run_id'],
             preview_release=row['release'], word_keywords=run.get('word_keywords'),
-            ordinary_capture_policy=creation.configuration.get('capture_policy'), cut_placements=cuts)
+            ordinary_capture_policy=creation.configuration.get('capture_policy'), cut_placements=cuts,
+            production_timeline_sha256=run.get('production_timeline_sha256'))
 
     def _render(self, row, run, project):
         cancellation = self._cancel_event(row['id'])

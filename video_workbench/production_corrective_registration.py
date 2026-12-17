@@ -220,7 +220,9 @@ def verify_bundle(artifact_dir, snapshot, receipt, receipt_sha256):
             capture_sha256=export['capture_sha256'], audio_mix_sha256=export['audio_mix_sha256'],
             job_result_sha256=job_result['sha256'], concatenated_scene_videos=False,
             corrective_registration=dict(receipt_sha256=receipt_sha256, execution_sha256=digest(execution)),
-            clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000)))
+            clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
+            **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
+               if snapshot.get('production_timeline_sha256') else {})))
     return result, data
 
 

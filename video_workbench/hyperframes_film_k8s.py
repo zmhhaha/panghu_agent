@@ -266,7 +266,9 @@ class KubeFilmRenderer:
                 job_result_sha256=job_result['sha256'], job_binding=resources['binding'],
                 admission_sha256=self.admission['sha256'], concatenated_scene_videos=False,
                 clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
-                **({'frame_window': frame_window} if frame_window is not None else {})))
+                **({'frame_window': frame_window} if frame_window is not None else {}),
+                **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
+                   if snapshot.get('production_timeline_sha256') else {})))
 
     def _publish(self, source, output_dir, result):
         target = Path(output_dir)

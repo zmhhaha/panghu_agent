@@ -2684,12 +2684,6 @@ class ProductionRunStore:
     @staticmethod
     def _validate_film_draft(run, child):
         metadata = child.get('result')
-        if (run.get('production_timeline_sha256')
-                and 'production_timeline_sha256' in (child.get('request') or {})):
-            require((child.get('request') or {}).get('production_timeline_sha256')
-                == run['production_timeline_sha256'],
-                'production_run_timeline_changed', 409)
-            run['film_export_timeline_sha256'] = run['production_timeline_sha256']
         require(type(metadata) is dict, 'production_run_film_result_invalid', 409)
         if run.get('audio_mode') == 'silent':
             require(metadata.get('silent') is True and metadata.get('contains_narration') is False,
@@ -2706,6 +2700,11 @@ class ProductionRunStore:
             and export.get('concatenated_scene_videos') is False
             and export.get('clock') == dict(fps=24, frame_count=frames, sample_rate=48000, sample_count=frames * 2000),
             'production_run_film_result_invalid', 409)
+        if run.get('production_timeline_sha256'):
+            require(export.get('production_timeline_sha256')
+                == run['production_timeline_sha256'],
+                'production_run_timeline_changed', 409)
+            run['film_export_timeline_sha256'] = run['production_timeline_sha256']
         run['render_snapshot_sha256'] = child['snapshot_sha256']
 
     def _stop(self, run):
