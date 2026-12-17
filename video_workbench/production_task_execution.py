@@ -219,6 +219,7 @@ class ProductionTaskExecutionStore:
                     or derived(dependency) in {'failed', 'blocked', 'cancelled'}]
             summaries.append(dict(record_id=record_id, task_id=task_id,
                 role=document['role'], dependencies=deepcopy(document['dependencies']),
+                writable_files=deepcopy(document['writable_files']),
                 derived_status=task_status,
                 base_status=state.get('status', 'pending'),
                 attempts=state.get('attempts', 0),
@@ -322,6 +323,13 @@ class ProductionTaskExecutionStore:
                 errors.get(summary['derived_status'], 'production_task_not_ready'), 409)
             require(summary['attempts'] < summary['max_attempts'],
                 'production_task_attempts_exhausted', 409)
+            conflicts = [row['task_id'] for row in status['tasks']
+                if row['derived_status'] == 'running'
+                and set(row['writable_files']) & set(summary['writable_files'])]
+            if conflicts:
+                error = ServiceError('production_task_file_conflict', 409)
+                error.details = dict(task_ids=sorted(conflicts))
+                raise error
             require(len(status['running']) < status['max_parallel'],
                 'production_task_parallel_limit', 409)
             started_at = time.time()
