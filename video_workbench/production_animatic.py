@@ -270,6 +270,10 @@ class ProductionAnimaticStore:
             document = dict(schema=SELECTION_SCHEMA, comparison_id=comparison_id,
                 comparison_sha256=comparison['sha256'], variant_id=checked['variant_id'],
                 selected_beats=checked['selected_beats'],
+                selected_beat_details=[deepcopy(row) for row in
+                    next(variant for variant in comparison['variants']
+                        if variant['id'] == checked['variant_id'])['beats']
+                    if row['beat_id'] in set(checked['selected_beats'])],
                 acceptance_conditions=checked['acceptance_conditions'],
                 review_ref=checked['review_ref'], review_kind=checked['review_kind'],
                 formal_source_eligible=False)
@@ -279,3 +283,35 @@ class ProductionAnimaticStore:
                 (identity, owner, row['project_id'], comparison_id, idem, fingerprint,
                  json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':'))))
             return self._public(document, identity=identity)
+
+    def selected_for_project(self, owner, project_id):
+        """Selected beats and conditions, with their source shot and frame window."""
+        with self.store.transaction() as db:
+            return self.selected_with_db(db, owner, project_id)
+
+    def selected_with_db(self, db, owner, project_id):
+        self.store._project(db, owner, project_id)
+        rows = db.execute('SELECT s.id, s.document, c.document '
+            'FROM production_animatic_selections s '
+            'JOIN production_animatic_comparisons c ON c.id=s.comparison_id '
+            'WHERE s.owner=? AND s.project_id=? ORDER BY s.rowid', (owner, project_id))
+        result = []
+        for selection_id, selection_row, comparison_row in rows:
+            selection = json.loads(selection_row)
+            comparison = validate_comparison(json.loads(comparison_row))
+            result.append(dict(selection_id=selection_id,
+                comparison_id=selection['comparison_id'], shot_id=comparison['shot_id'],
+                segment_id=comparison['segment_id'], problem=comparison['problem'],
+                frame_window=deepcopy(comparison['frame_window']),
+                content_sha256=comparison['content_sha256'],
+                budget_sha256=comparison['budget_sha256'],
+                variant_id=selection['variant_id'],
+                selected_beats=deepcopy(selection['selected_beats']),
+                selected_beat_details=deepcopy(selection.get('selected_beat_details') or
+                    [row for row in next(variant for variant in comparison['variants']
+                        if variant['id'] == selection['variant_id'])['beats']
+                     if row['beat_id'] in set(selection['selected_beats'])]),
+                acceptance_conditions=deepcopy(selection['acceptance_conditions']),
+                review_ref=selection['review_ref'], review_kind=selection['review_kind'],
+                formal_review_approved=False))
+        return result

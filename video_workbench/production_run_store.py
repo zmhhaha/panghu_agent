@@ -50,12 +50,13 @@ def packed(value):
 
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
-            resource_stage=None, scene_space_adapter=None, workspace=None):
+            resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
         self.scene_space_adapter = scene_space_adapter
         self.workspace = workspace
+        self.animatic_store = animatic_store
         self.shot_previews = None
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
@@ -99,6 +100,8 @@ class ProductionRunStore:
         if 'production_timeline' in run:
             result['production_timeline'] = deepcopy(run['production_timeline'])
             result['production_timeline_sha256'] = run['production_timeline_sha256']
+        if run.get('animatic_handoffs'):
+            result['animatic_handoffs'] = deepcopy(run['animatic_handoffs'])
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',
@@ -1534,6 +1537,10 @@ class ProductionRunStore:
             if project.get('workflow_brief_duration_range_seconds') is not None:
                 run['timeline_policy'] = dict(mode=project.get('workflow_brief_duration_mode', 'hard'),
                     range_seconds=list(project['workflow_brief_duration_range_seconds']))
+            if self.animatic_store is not None:
+                handoffs = self.animatic_store.selected_with_db(db, owner, project_id)
+                if handoffs:
+                    run['animatic_handoffs'] = handoffs
             if 'audio_mode' in request or silent_handoff is not None:
                 run['audio_mode'] = audio_mode
             adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}
@@ -2979,6 +2986,33 @@ class ProductionRunStore:
                 + packed(cues))
 
     @staticmethod
+    def _animatic_instruction(run, index):
+        handoffs = run.get('animatic_handoffs') or []
+        if not handoffs:
+            return ''
+        scene_id = run['items'][index]['scene_id']
+        adaptation = ((run.get('frozen') or {}).get('joint_plan') or {}).get('scene_adaptation') or {}
+        mapping = next((row for row in adaptation.get('scenes', ())
+            if row.get('project_scene_id') == scene_id), None)
+        shot_ids = set(mapping.get('shot_ids', ())) if mapping else set()
+        selected = [row for row in handoffs if row.get('shot_id') in shot_ids]
+        if not selected:
+            return ''
+        rows = [dict(shot_id=row.get('shot_id'), selection_id=row.get('selection_id'),
+            variant_id=row.get('variant_id'), problem=row.get('problem'),
+            beats=[dict(beat_id=beat.get('beat_id'), start_frame=beat.get('start_frame'),
+                end_frame=beat.get('end_frame'), description=beat.get('description'))
+                for beat in (row.get('selected_beat_details') or ())],
+            acceptance_conditions=row.get('acceptance_conditions'),
+            review_ref=row.get('review_ref'), review_kind=row.get('review_kind'))
+            for row in selected]
+        block = ('Use these selected dynamic storyboard beats and acceptance conditions for the matching shot. '
+                 'The animatic itself is unreviewed and cannot be used as a formal cross-shot source.\n'
+                 + packed(rows))
+        require(len(block) <= 6000, 'production_run_animatic_instruction_too_large', 413)
+        return block
+
+    @staticmethod
     def _film_module_request(run, index, revision):
         """Pure request bytes shared by admission and read-only recovery checks."""
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
@@ -2994,6 +3028,9 @@ class ProductionRunStore:
         if 'staged_narration' in run:
             result['instruction'] = '\n\n'.join(filter(None, (
                 result['instruction'], ProductionRunStore._staged_cue_instruction(run, index))))
+        animatic = ProductionRunStore._animatic_instruction(run, index)
+        if animatic:
+            result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], animatic)))
         if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
             route = run['rendering_route']['scenes'][index]
             require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)

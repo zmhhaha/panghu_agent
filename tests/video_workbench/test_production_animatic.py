@@ -80,6 +80,11 @@ def test_selection_binds_review_and_beats_without_promoting_the_animatic(tmp_pat
     assert result['formal_source_eligible'] is False
     assert result['variant_id'] == 'B'
     assert result['selected_beats'] == ['B-beat-0', 'B-beat-1']
+    assert [row['beat_id'] for row in result['selected_beat_details']] == [
+        'B-beat-0', 'B-beat-1']
+    handoffs = animatics.selected_for_project(OWNER, project['id'])
+    assert handoffs[0]['shot_id'] == 'shot-1'
+    assert handoffs[0]['selected_beat_details'][0]['beat_id'] == 'B-beat-0'
     assert animatics.select(OWNER, comparison['id'], selection, 'animatic-select-1') == result
     with pytest.raises(ServiceError, match='production_animatic_variant_missing'):
         animatics.select(OWNER, comparison['id'],

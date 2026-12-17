@@ -1193,6 +1193,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace)
     production_animatic_store = ProductionAnimaticStore(store)
+    production_run_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
     if production_workspace is not None and film_creation is not None:

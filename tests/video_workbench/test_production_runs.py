@@ -917,3 +917,24 @@ def test_owner_csrf_request_key_and_gate_api(tmp_path, monkeypatch):
         trusted_hosts={'testserver'})
     with TestClient(disabled, base_url='https://testserver', headers={'Origin': 'https://testserver'}) as client:
         assert client.get('/api/session').json()['production_runs_enabled'] is False
+
+
+def test_selected_animatic_beats_are_frozen_and_reach_the_module_instruction(env):
+    handoff = dict(selection_id='selection-1', shot_id='shot-0', variant_id='B',
+        problem='show the drop', selected_beats=['beat-1'],
+        selected_beat_details=[dict(beat_id='beat-1', start_frame=0, end_frame=12,
+            description='the drop lands')],
+        acceptance_conditions=['the drop lands before the sentence'],
+        review_ref='review-1', review_kind='human')
+    env.runs.animatic_store = SimpleNamespace(
+        selected_with_db=lambda db, owner, project_id: [deepcopy(handoff)])
+    run = begin(env)
+    assert run['animatic_handoffs'] == [handoff]
+    run.update(film=dict(scenes=[dict(id=run['items'][0]['scene_id'])]),
+        film_sha256='a' * 64, module_targets=[{}],
+        film_creation_configuration=dict(configuration_sha256='b' * 64))
+    run.setdefault('frozen', {}).setdefault('joint_plan', {})['scene_adaptation'] = dict(
+        scenes=[dict(project_scene_id=run['items'][0]['scene_id'], shot_ids=['shot-0'])])
+    request = ProductionRunStore._film_module_request(run, 0, 1)
+    assert 'beat-1' in request['instruction']
+    assert 'the drop lands before the sentence' in request['instruction']
