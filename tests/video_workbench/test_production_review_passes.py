@@ -31,6 +31,12 @@ def materials():
         frame_evidence=[dict(frame_id='frame-1', sha256='c' * 64)])
 
 
+def finding(identifier='finding-1', cause='attention', severity='major'):
+    return dict(finding_id=identifier, cause=cause, severity=severity,
+        reason='The drop competes with the sentence', frame_range=dict(start_frame=10, end_frame=30),
+        objects=['shoe'], layers=['droplet'], evidence=['frame-1'], expected='Look at the drop first.')
+
+
 def setup(tmp_path):
     reviews = ProductionReviewStore(Store(tmp_path / 'workbench.db'))
     project = reviews.store.create_project(OWNER, dict(title='review', script='write'))
@@ -117,3 +123,33 @@ def test_review_routes_keep_the_recall_gate_and_separate_rows(tmp_path):
             headers={'Idempotency-Key': 'review-http-professional'})
         assert professional.status_code == 200, professional.text
         assert professional.json()['id'] != first['id']
+
+
+def test_professional_findings_keep_routes_server_side_and_do_not_pass_automatically(tmp_path):
+    reviews, project = setup(tmp_path)
+    first = reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='human', subject_id='human-1'), 'review-first-findings')
+    reviews.submit_recall(OWNER, first['id'], recall(), 'review-recall-findings')
+    professional = reviews.open_professional(OWNER, first['id'], dict(
+        reviewer_kind='human', subject_id='professional-1', materials=materials()),
+        'review-professional-findings')
+    request = dict(verdict='needs_revision', findings=[finding(),
+        finding('finding-2', cause='occlusion', severity='blocker')])
+    saved = reviews.submit_findings(OWNER, professional['id'], request, 'review-findings-1')
+    assert saved['status'] == 'findings_saved'
+    assert saved['verdict'] == 'needs_revision'
+    assert [row['route'] for row in saved['findings']] == ['creative_replan', 'stage5_local']
+    assert saved['formal_review_approved'] is False
+    assert reviews.submit_findings(OWNER, professional['id'], request, 'review-findings-1') == saved
+    with pytest.raises(ServiceError, match='production_review_findings_closed'):
+        reviews.submit_findings(OWNER, professional['id'],
+            dict(request, verdict='pass', findings=[]), 'review-findings-2')
+    with pytest.raises(ServiceError, match='production_review_finding_invalid'):
+        reviews.submit_findings(OWNER, first['id'], dict(request, findings=[
+            dict(finding(), route='creative_replan')]), 'review-findings-extra')
+    with pytest.raises(ServiceError, match='production_review_finding_duplicate'):
+        reviews.submit_findings(OWNER, first['id'], dict(request, findings=[
+            finding('a'), finding('b')]), 'review-findings-duplicate')
+    with pytest.raises(ServiceError, match='production_review_findings_required'):
+        reviews.submit_findings(OWNER, first['id'],
+            dict(verdict='needs_revision', findings=[]), 'review-findings-empty')

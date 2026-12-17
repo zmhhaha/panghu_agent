@@ -25,6 +25,23 @@ _SHA = re.compile(r'[0-9a-f]{64}')
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
 PROFESSIONAL_KEYS = frozenset({'goal', 'beat_sheet', 'teaching_objective',
     'adjacent_shots', 'word_points', 'frame_evidence'})
+SEVERITIES = frozenset({'blocker', 'major', 'minor'})
+VERDICTS = frozenset({'pass', 'needs_revision', 'insufficient_evidence'})
+CAUSE_ROUTES = {
+    'attention': 'creative_replan',
+    'arrangement': 'creative_replan',
+    'timing': 'creative_replan',
+    'clarity': 'creative_replan',
+    'style': 'creative_replan',
+    'composition': 'stage5_local',
+    'occlusion': 'stage5_local',
+    'text': 'stage5_local',
+    'lighting': 'stage5_local',
+    'local_motion': 'stage5_local',
+    'performance': 'stage5_performance',
+    'technical': 'technical_replan',
+    'evidence': 'needs_evidence',
+}
 
 
 def require(value, code='production_review_invalid', status=422):
@@ -105,6 +122,61 @@ def validate_professional_request(value):
     _identity(value['subject_id'])
     return dict(reviewer_kind=value['reviewer_kind'], subject_id=value['subject_id'],
         materials=_materials(value['materials']))
+
+
+def _frame_range(value):
+    require(type(value) is dict and set(value) == {'start_frame', 'end_frame'}
+        and type(value['start_frame']) is int and type(value['end_frame']) is int
+        and 0 <= value['start_frame'] < value['end_frame'] <= 24 * 600,
+        'production_review_frame_range_invalid')
+    return deepcopy(value)
+
+
+def _finding(value):
+    require(type(value) is dict and set(value) == {'finding_id', 'cause', 'severity',
+        'reason', 'frame_range', 'objects', 'layers', 'evidence', 'expected'},
+        'production_review_finding_invalid')
+    _identity(value['finding_id'])
+    require(type(value['cause']) is str and value['cause'] in CAUSE_ROUTES,
+        'production_review_finding_cause_invalid')
+    require(value['severity'] in SEVERITIES, 'production_review_finding_severity_invalid')
+    _text(value['reason'], 4000)
+    _text(value['expected'], 4000)
+    window = _frame_range(value['frame_range'])
+    for key in ('objects', 'layers'):
+        require(type(value[key]) is list and len(value[key]) <= 32
+            and all(type(row) is str and 0 < len(row) <= 200 for row in value[key]),
+            'production_review_finding_invalid')
+    evidence = value['evidence']
+    require(type(evidence) is list and 1 <= len(evidence) <= 16
+        and all(type(row) is str and 0 < len(row) <= 400 for row in evidence),
+        'production_review_finding_evidence_invalid')
+    normalized = dict(cause=value['cause'], severity=value['severity'],
+        reason=value['reason'].strip().casefold(), frame_range=window,
+        objects=sorted(value['objects']), layers=sorted(value['layers']))
+    return dict(finding_id=value['finding_id'], cause=value['cause'],
+        severity=value['severity'], reason=value['reason'], frame_range=window,
+        objects=deepcopy(value['objects']), layers=deepcopy(value['layers']),
+        evidence=deepcopy(evidence), expected=value['expected'],
+        route=CAUSE_ROUTES[value['cause']], finding_key=digest(normalized),
+        status='open')
+
+
+def validate_findings_request(value):
+    require(type(value) is dict and set(value) == {'verdict', 'findings'},
+        'production_review_findings_request_invalid')
+    require(value['verdict'] in VERDICTS, 'production_review_verdict_invalid')
+    require(type(value['findings']) is list and len(value['findings']) <= 64,
+        'production_review_findings_invalid')
+    findings = [_finding(row) for row in value['findings']]
+    keys = [row['finding_key'] for row in findings]
+    require(len(set(keys)) == len(keys), 'production_review_finding_duplicate')
+    if value['verdict'] == 'needs_revision':
+        require(findings, 'production_review_findings_required')
+    else:
+        require(not any(row['severity'] in {'blocker', 'major'} for row in findings),
+            'production_review_findings_contradict_verdict')
+    return dict(verdict=value['verdict'], findings=findings)
 
 
 class ProductionReviewStore:
@@ -217,6 +289,8 @@ class ProductionReviewStore:
                 reviewer_kind=checked['reviewer_kind'], subject_id=checked['subject_id'],
                 materials=checked['materials'], first_recall=deepcopy(first['recall']),
                 first_recall_sha256=first['recall_sha256'], status='opened',
+                verdict=None, findings=None, findings_sha256=None,
+                findings_idempotency_key=None, findings_request_sha256=None,
                 formal_review_approved=False)
             self._insert(db, identity, owner, row['project_id'], idem, fingerprint, document)
             first.update(status='professional_released', professional_pass_id=identity)
@@ -224,6 +298,31 @@ class ProductionReviewStore:
                 (json.dumps(first, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
                  review_id, owner))
             return self._public(document, identity=identity, project_id=row['project_id'])
+
+    def submit_findings(self, owner, review_id, request, idem):
+        checked = validate_findings_request(request)
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_review_idempotency_invalid')
+        fingerprint = digest(dict(review_id=review_id, request=checked))
+        with self.store.transaction() as db:
+            row, document = self._read(db, review_id, owner)
+            require(document.get('pass_kind') == 'professional',
+                'production_review_pass_invalid', 409)
+            if document.get('findings') is not None:
+                require(document.get('findings_idempotency_key') == idem
+                    and document.get('findings_request_sha256') == fingerprint,
+                    'production_review_findings_closed', 409)
+                return self._public(document, identity=row['id'],
+                    project_id=row['project_id'])
+            require(document['status'] == 'opened', 'production_review_findings_closed', 409)
+            document.update(verdict=checked['verdict'], findings=checked['findings'],
+                findings_sha256=digest(checked['findings']),
+                findings_idempotency_key=idem, findings_request_sha256=fingerprint,
+                status='findings_saved')
+            db.execute('UPDATE production_review_passes SET document=? WHERE id=? AND owner=?',
+                (json.dumps(document, ensure_ascii=False, sort_keys=True,
+                    separators=(',', ':')), review_id, owner))
+            return self._public(document, identity=row['id'], project_id=row['project_id'])
 
     def get(self, owner, review_id):
         with self.store.transaction() as db:

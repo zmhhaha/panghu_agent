@@ -1932,6 +1932,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_review_store.open_professional(owner, review_id, body,
             idempotency(idempotency_key))
 
+    @app.post('/api/v1/review-passes/{review_id}/findings')
+    @app.post('/api/review-passes/{review_id}/findings')
+    def submit_review_findings(review_id: str, body: dict, owner=Depends(mutation),
+                               idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_review_store.submit_findings(owner, review_id, body,
+            idempotency(idempotency_key))
+
     @app.get('/api/v1/projects/{project_id}/review-passes')
     @app.get('/api/projects/{project_id}/review-passes')
     def list_review_passes(project_id: str, owner=Depends(identity)):
