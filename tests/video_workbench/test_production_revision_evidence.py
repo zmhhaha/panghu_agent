@@ -1,7 +1,11 @@
 """Revision evidence budgets frames per blocking issue without dropping the rest."""
 from types import SimpleNamespace
 
-from video_workbench.production_revision_evidence import select_revision_frames
+import pytest
+
+from agent_service.contracts import ServiceError
+from video_workbench.production_revision_evidence import (GROUP_ITEM_SCHEMA, GROUP_SCHEMA,
+    group_revision_frames, select_revision_frames)
 from video_workbench.production_shot_previews import ProductionShotPreviews
 
 
@@ -47,6 +51,81 @@ def test_a_blocking_issue_without_frames_stays_insufficient():
     assert selected['frame_ids'] == ['frame-1']
     assert selected['insufficient_evidence_issue_indices'] == [0]
     assert selected['blocking_unassessed_issue_indices'] == []
+
+
+def test_grouped_revision_plan_covers_remaining_blocking_issues():
+    issues = [dict(severity='major', frame_ids=[f'frame-{index}'])
+        for index in range(6)]
+    plan = group_revision_frames(issues)
+    assert plan['schema'] == GROUP_SCHEMA
+    assert [group['frame_ids'] for group in plan['groups']] == [
+        ['frame-0', 'frame-1', 'frame-2', 'frame-3'], ['frame-4', 'frame-5']]
+    assert all(group['schema'] == GROUP_ITEM_SCHEMA for group in plan['groups'])
+    assert plan['groups'][0]['covered_issue_indices'] == [0, 1, 2, 3]
+    assert plan['groups'][0]['blocking_unassessed_issue_indices'] == [4, 5]
+    assert plan['groups'][1]['covered_issue_indices'] == [4, 5]
+    assert plan['covered_issue_indices'] == [0, 1, 2, 3, 4, 5]
+    assert plan['unassessed_issue_indices'] == []
+    assert plan['blocking_unassessed_issue_indices'] == []
+    assert plan['exhausted'] is False
+
+
+def test_groups_preserve_missing_evidence_and_attach_short_clips():
+    issues = [
+        dict(severity='major', frame_ids=['a', 'b']),
+        dict(severity='major', frame_ids=[]),
+        dict(severity='major', frame_ids=['c']),
+        dict(severity='major', frame_ids=['d']),
+        dict(severity='major', frame_ids=['e']),
+        dict(severity='major', frame_ids=['f']),
+    ]
+    def clip(clip_id, issue_indices):
+        return dict(clip_id=clip_id, start_frame=0, end_frame=24,
+            sha256='a' * 64, mime_type='video/mp4', bytes=1000,
+            issue_indices=issue_indices)
+    plan = group_revision_frames(issues, clips=[
+        clip('clip-a', [0]), clip('clip-b', [5]), clip('clip-c', [1])])
+    assert plan['insufficient_evidence_issue_indices'] == [1]
+    assert plan['groups'][0]['covered_issue_indices'] == [0, 2, 3, 4]
+    assert plan['groups'][0]['clip_ids'] == ['clip-a']
+    assert plan['groups'][1]['covered_issue_indices'] == [5]
+    assert plan['groups'][1]['clip_ids'] == ['clip-b']
+    assert plan['unassigned_clip_ids'] == ['clip-c']
+    assert plan['blocking_unassessed_issue_indices'] == [1]
+    assert plan['unassessed_issue_indices'] == [1]
+    assert plan['unresolved_blocking_issue_indices'] == []
+    assert plan['exhausted'] is False
+    assert plan['clips'][0]['clip_id'] == 'clip-a'
+
+
+def test_group_cap_reports_unresolved_blocking_issues():
+    issues = [dict(severity='major', frame_ids=[f'frame-{index}'])
+        for index in range(6)]
+    plan = group_revision_frames(issues, max_frames=1, max_groups=2)
+    assert len(plan['groups']) == 2
+    assert plan['groups'][0]['frame_ids'] == ['frame-0']
+    assert plan['groups'][1]['frame_ids'] == ['frame-1']
+    assert plan['unresolved_blocking_issue_indices'] == [2, 3, 4, 5]
+    assert plan['blocking_unassessed_issue_indices'] == [2, 3, 4, 5]
+    assert plan['exhausted'] is True
+
+
+def test_grouped_revision_plan_rejects_invalid_clip_evidence():
+    issues = [dict(severity='major', frame_ids=['a'])]
+    with pytest.raises(ServiceError, match='production_revision_clip_invalid'):
+        group_revision_frames(issues, clips=[dict(clip_id='clip-1',
+            start_frame=0, end_frame=24, sha256='a' * 64, mime_type='video/mp4',
+            bytes=1000, issue_indices=[3])])
+    with pytest.raises(ServiceError, match='production_revision_clip_duplicate'):
+        group_revision_frames(issues, clips=[dict(clip_id='clip-1', start_frame=0,
+            end_frame=24, sha256='a' * 64, mime_type='video/mp4', bytes=1000,
+            issue_indices=[0]), dict(clip_id='clip-1', start_frame=24,
+            end_frame=48, sha256='b' * 64, mime_type='video/mp4', bytes=1000,
+            issue_indices=[0])])
+    with pytest.raises(ServiceError, match='production_revision_clip_invalid'):
+        group_revision_frames(issues, clips=[dict(clip_id='clip-1',
+            start_frame=0, end_frame=24, sha256='a' * 64, mime_type='video/mp4',
+            bytes=1000, issue_indices=[])])
 
 
 def test_correction_uses_selected_frames_and_records_unassessed_issues(monkeypatch):
