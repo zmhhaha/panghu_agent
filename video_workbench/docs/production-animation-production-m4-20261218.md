@@ -86,9 +86,34 @@ GET  /api/projects/{project_id}/production-prefabs
 GET  /api/production-prefabs/{prefab_id}
 POST /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
 GET  /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
+POST /api/projects/{project_id}/production-engine-comparisons
+GET  /api/projects/{project_id}/production-engine-comparisons
+GET  /api/production-engine-comparisons/{comparison_id}
 ```
 
 当前预制协议是独立契约和存储，尚未接入生产资源计划执行、实际渲染缓存或放置后的合成管线。
+
+## 引擎组合对照
+
+新增单引擎与引擎组合的对照记录：
+
+- 两侧共享内容、音轨、时长、美术和预算摘要。
+- 单引擎侧只有一个引擎；组合侧包含 2–3 个引擎。
+- 两侧分别记录输出摘要、理解测试通过数/总数、可读性测试通过数/总数、工程成本和失败列表。
+- 服务端计算理解/可读性提升轴、失败回归、成本回归和推荐结果。
+- `prefer_combined` 必须存在理解或可读性提升且失败数没有增加；无收益的组合选择被拒绝。
+- 成本增加会被记录并推荐复核，但决策和理由仍由调用方明确记录；`keep_single` 始终可作为保留单引擎的决定。
+- 对照记录按幂等键持久化。
+
+接口同时注册 `/api/...` 与 `/api/v1/...`：
+
+```text
+POST /api/projects/{project_id}/production-engine-comparisons
+GET  /api/projects/{project_id}/production-engine-comparisons
+GET  /api/production-engine-comparisons/{comparison_id}
+```
+
+当前只记录对照和决定，尚未实际以同一预算运行两侧、比较真实成片或把决定接入正式引擎选择/发布。
 
 ## M4 回归
 
@@ -97,8 +122,9 @@ GET  /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
 - 并行任务不覆盖他人文件：两个独立任务声明同一可写文件时，运行中的任务会阻止另一个任务领取；前者完成后后者可以领取。
 - 失败只重试本节点：失败任务重试不会重跑其他任务；依赖它的节点仍在等待；未申领的重试不增加尝试次数。
 - 只改文案复用三维预制、改机位重建投影：另一个文案预制变化不改变三维预制的缓存键；三维预制仍只有一个；更换机位只新增合成记录，缓存键保持不变。
+- 组合无收益不推广：无理解/可读性提升的组合不能选 `prefer_combined`；保留单引擎的决定被记录；有收益的组合可以选 `prefer_combined`。
 
-“改机位重建投影”在这里表示为新的 placement 合成记录，不是实际三维渲染器重新投影；组合无收益不推广的回归待执行引擎组合对照实现。
+“改机位重建投影”在这里表示为新的 placement 合成记录，不是实际三维渲染器重新投影；引擎组合对照也只记录契约和决定，不代表真实同预算成片对照。
 
 ## 接口
 
@@ -126,4 +152,4 @@ GET  /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
 
 ## 限制
 
-任务信封、拆分计划、执行账本和预制协议尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 的实际任务创建、生产资源计划执行后的预制登记、实际渲染缓存、能力准入或引擎组合对照；4.1.2b、4.1.4b、4.1.7b 及后续任务继续保持未勾选。
+任务信封、拆分计划、执行账本、预制协议和引擎组合对照尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 的实际任务创建、生产资源计划执行后的预制登记、实际渲染缓存、能力准入或真实同预算引擎组合执行与发布；4.1.2b、4.1.4b、4.1.6b 及后续任务继续保持未勾选。

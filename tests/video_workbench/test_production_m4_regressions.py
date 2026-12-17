@@ -6,6 +6,8 @@ from test_production_task_execution import (complete_request, fail_request,
     setup as execution_setup)
 from test_production_tasks import OWNER, request as envelope_request
 from test_production_prefabs import node, prefab_request, setup as prefab_setup
+from test_production_engine_comparisons import (no_benefit_request,
+    request as engine_request, setup as engine_setup)
 
 
 def test_parallel_tasks_cannot_claim_a_shared_writable_file(tmp_path):
@@ -69,3 +71,16 @@ def test_copy_change_reuses_3d_prefab_and_camera_change_only_recomposes(tmp_path
     assert composed['placement']['camera'] == new_camera
     assert len(prefabs.compositions(OWNER, project['id'], prefab_id)) == 2
     assert len(prefabs.list(OWNER, project['id'])) == 3
+
+
+def test_no_benefit_combination_is_not_promoted(tmp_path):
+    comparisons, project = engine_setup(tmp_path)
+    with pytest.raises(ServiceError, match='production_engine_comparison_no_benefit'):
+        comparisons.create(OWNER, project['id'], no_benefit_request('prefer_combined'),
+            'm4-no-benefit-combination')
+    kept = comparisons.create(OWNER, project['id'], no_benefit_request(),
+        'm4-keep-single')
+    assert kept['decision'] == 'keep_single' and kept['benefit'] is False
+    preferred = comparisons.create(OWNER, project['id'],
+        engine_request('prefer_combined'), 'm4-benefit-combination')
+    assert preferred['decision'] == 'prefer_combined' and preferred['benefit'] is True
