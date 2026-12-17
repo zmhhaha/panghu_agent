@@ -16,7 +16,8 @@ from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.motion_store import MotionStore
 from video_workbench.production import Production
 from video_workbench.production_layers import ProductionLayerStore
-from video_workbench.production_references import ProductionReferenceStore
+from video_workbench.production_references import (SOURCE_IDENTITY_FIELDS,
+    ProductionReferenceStore)
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_run_workflow import ProductionRunWorkflow
 from video_workbench.speech import inspect_wav
@@ -1014,3 +1015,28 @@ def test_layer_manifests_reach_the_matching_scene_module_request(env):
     assert first['layer_manifests'][0]['layers'][0]['layer_id'] == 'role'
     assert 'shot-0' in first['instruction']
     assert 'layer_manifests' not in second
+
+
+def test_reference_follow_up_plan_lists_affected_runs_and_continuity_seams(env):
+    references = ProductionReferenceStore(env.store)
+    reference = references.create(OWNER, env.project['id'],
+        reference_request(env.project['id']), 'reference-reopen-plan-1')
+    source = {key: reference['source'][key] for key in SOURCE_IDENTITY_FIELDS}
+    follow_up = references.follow_up(OWNER, env.project['id'], dict(
+        source=source, new_input_sha256='f' * 64,
+        reason='Review approved the new source.'), 'reference-reopen-plan-follow-up')
+    seed_storyboard(env)
+    run = begin(env)
+    plan = env.runs.reference_follow_up_plan(OWNER, env.project['id'],
+        follow_up)
+    assert plan['schema'] == 'video.production-reference-reopen-plan.v1'
+    assert plan['reopen_required'] is True
+    assert plan['reopen_allowed'] is False
+    row, = plan['runs']
+    assert row['run_id'] == run['id']
+    assert row['affected_scenes'][0]['scene_id'] == run['items'][0]['scene_id']
+    assert row['affected_scenes'][0]['shot_ids'] == ['shot-0']
+    assert row['references'][0]['reference_id'] == reference['id']
+    assert row['reference_seams'][0]['shot_id'] == 'shot-0'
+    assert row['continuity_seams'][0]['from_shot'] == 'shot-0'
+    assert row['continuity_seams'][0]['status'] == 'pending'

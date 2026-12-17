@@ -28,6 +28,7 @@ from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording
 
 ACTIVE = frozenset({'queued', 'running'})
 CHILD_ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
+REFERENCE_REOPEN_SCHEMA = 'video.production-reference-reopen-plan.v1'
 CHILD_TERMINAL = frozenset({'completed', 'failed', 'needs_input', 'cancelled', 'timed_out'})
 TABLES = {'audio': 'audio_operations', 'motion': 'motion_operations', 'draft': 'video_renders'}
 PUBLIC_ITEM = ('scene_id', 'title', 'audio_operation_id', 'audio_version_id', 'audio_sha256',
@@ -3055,6 +3056,69 @@ class ProductionRunStore:
                  'cross_shot_references.\n' + packed(rows))
         require(len(block) <= 6000, 'production_run_reference_instruction_too_large', 413)
         return block
+
+    def reference_follow_up_plan(self, owner, project_id, follow_up):
+        from agent_service.production_continuity import check_seams
+        from .production_references import FOLLOW_UP_SCHEMA
+
+        require(type(follow_up) is dict
+            and follow_up.get('schema') == FOLLOW_UP_SCHEMA
+            and follow_up.get('project_id') == project_id
+            and type(follow_up.get('references')) is list
+            and type(follow_up.get('seams')) is list,
+            'production_reference_reopen_plan_invalid', 409)
+        target_shots = {row.get('shot_id') for row in follow_up.get('targets') or ()
+            if type(row) is dict}
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            rows = db.execute('SELECT document FROM production_runs '
+                'WHERE owner=? AND project_id=? ORDER BY rowid',
+                (owner, project_id)).fetchall()
+        runs = []
+        for row in rows:
+            run = json.loads(row['document'])
+            adaptation = ((run.get('frozen') or {}).get('joint_plan') or {}).get(
+                'scene_adaptation') or {}
+            mapping = {scene.get('project_scene_id'): set(scene.get('shot_ids', ()))
+                for scene in adaptation.get('scenes') or ()}
+            storyboard = adaptation.get('storyboard_shots') or []
+            affected_scenes = []
+            for item in run.get('items') or []:
+                hits = sorted(mapping.get(item.get('scene_id'), set()) & target_shots)
+                if hits:
+                    affected_scenes.append(dict(scene_id=item['scene_id'],
+                        shot_ids=hits, module_version_id=item.get('module_version_id'),
+                        title=item.get('title')))
+            if not affected_scenes:
+                continue
+            affected_shots = {shot for scene in affected_scenes
+                for shot in scene['shot_ids']}
+            references = [deepcopy(reference) for reference in
+                follow_up.get('references') or ()
+                if (reference.get('target') or {}).get('shot_id') in affected_shots]
+            reference_seams = [deepcopy(seam) for seam in
+                follow_up.get('seams') or ()
+                if seam.get('shot_id') in affected_shots]
+            continuity_seams = []
+            if storyboard:
+                continuity_seams = [seam for seam in check_seams(storyboard)
+                    if seam.get('from_shot') in affected_shots
+                    or seam.get('to_shot') in affected_shots]
+            runs.append(dict(run_id=run['id'], status=run.get('status'),
+                phase=run.get('phase'),
+                reopen_allowed=run.get('status') not in ACTIVE
+                    and not run.get('cancel_requested') and not run.get('draining'),
+                affected_scenes=affected_scenes, references=references,
+                reference_seams=reference_seams,
+                continuity_seams=continuity_seams))
+        return dict(schema=REFERENCE_REOPEN_SCHEMA,
+            follow_up_id=follow_up.get('id'), project_id=project_id,
+            source=deepcopy(follow_up.get('source')),
+            current_input_sha256=follow_up.get('current_input_sha256'),
+            new_input_sha256=follow_up.get('new_input_sha256'),
+            follow_up_status=follow_up.get('status'), runs=runs,
+            reopen_required=bool(runs),
+            reopen_allowed=any(row['reopen_allowed'] for row in runs))
 
     def _refresh_layer_manifests(self, run, index):
         scene_id = run['items'][index]['scene_id']

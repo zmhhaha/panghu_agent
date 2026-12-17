@@ -2131,6 +2131,14 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                            owner=Depends(identity)):
         return production_reference_store.get_follow_up(owner, follow_up_id)
 
+    @app.get('/api/v1/projects/{project_id}/production-reference-follow-ups/{follow_up_id}/reopen-plan')
+    @app.get('/api/projects/{project_id}/production-reference-follow-ups/{follow_up_id}/reopen-plan')
+    def production_reference_reopen_plan(project_id: str, follow_up_id: str,
+                                         owner=Depends(identity)):
+        follow_up = production_reference_store.get_follow_up(owner, follow_up_id)
+        return production_run_store.reference_follow_up_plan(owner, project_id,
+            follow_up)
+
     @app.post('/api/v1/projects/{project_id}/production-layers', status_code=201)
     @app.post('/api/projects/{project_id}/production-layers', status_code=201)
     def create_production_layer(project_id: str, body: dict, owner=Depends(mutation),

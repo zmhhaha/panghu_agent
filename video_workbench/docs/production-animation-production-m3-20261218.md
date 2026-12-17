@@ -115,7 +115,17 @@ GET  /api/production-references/{reference_id}
 - 相同幂等键和相同决定返回原记录；相同幂等键但决定变化时拒绝。
 - 提供创建、按项目列表和按 ID 读取的 HTTP 路由。
 
-`tests/video_workbench/test_production_references.py` 覆盖跟进决定、幂等/冲突、目标项目过滤和 HTTP 路径。实际重开生产运行、重验接缝和来源未入选时的部分推进仍待后续任务。
+`tests/video_workbench/test_production_references.py` 覆盖跟进决定、幂等/冲突、目标项目过滤和 HTTP 路径。
+
+## 跟进重开计划
+
+`ProductionRunStore.reference_follow_up_plan` 根据已保存的跟进决定生成只读重开计划：
+
+- 按目标镜头匹配生产运行冻结的场景到镜头映射，列出受影响运行、场景和镜头。
+- 附上跟进决定中的受影响引用、目标接缝范围，以及根据运行内冻结分镜状态重新计算的相关连续性接缝。
+- 每个运行标记 `reopen_allowed`；活动中的运行不可直接重开。
+- 提供 `GET /api/projects/{project_id}/production-reference-follow-ups/{follow_up_id}/reopen-plan` 和 `/api/v1/...` 路径。
+- 计划只读取现有运行，不创建新运行，也不执行下游修订；实际重开和来源未入选时的部分推进仍待后续任务。
 
 ## 最小图层接口
 
