@@ -1189,6 +1189,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace)
+    if production_workspace is not None and film_creation is not None:
+        from .art_library import ArtRepository
+        film_creation.art_repository = ArtRepository(production_workspace.git)
     author_configured = ((skill_gateway is not None and skill_adapter is not None) if skill_production
                          else (creative_gateway is not None and method_adapter is not None))
     run_dependencies = (joint_gate and motion_gate and speech_client is not None and creative_gate

@@ -3004,6 +3004,8 @@ class ProductionRunStore:
             result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
         if 'library_binding' in run:
             result['library_binding'] = deepcopy(run['library_binding'])
+        if 'art_lock' in run:
+            result['art_lock'] = deepcopy(run['art_lock'])
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
         if references:
             result['resource_references'] = deepcopy(references)

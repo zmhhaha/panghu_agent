@@ -54,6 +54,7 @@ class FilmCreationStore:
             execution_admission_sha256=None, recorded_export=None, capture_policy=None, _mode='configured'):
         require(type(enabled) is bool)
         self.store, self.enabled, self.recorded_export = store, enabled, recorded_export
+        self.art_repository = None
         require(_mode in {'configured', 'recovery'}, 'film_creation_configuration_invalid')
         if _mode == 'recovery':
             require(not enabled and all(value is None for value in (runtime_capabilities,
@@ -268,7 +269,39 @@ class FilmCreationStore:
 
     def _assets_for_operations(self, db, owner, operation_ids):
         from .film_authoring_resources import merge_film_resources
-        return merge_film_resources(self.assets, self._resource_records(db, owner, operation_ids))
+        assets = merge_film_resources(self.assets, self._resource_records(db, owner, operation_ids))
+        for name, raw in self._art_assets_for_operations(db, owner, operation_ids).items():
+            if name in assets and assets[name] != raw:
+                require(False, 'series_art_file_collision', 409)
+            assets[name] = raw
+        return assets
+
+    def _art_assets_for_lock(self, lock):
+        require(self.art_repository is not None, 'series_art_repository_unavailable', 503)
+        from .art_library import module_assets, validate_lock
+        return module_assets(validate_lock(lock), self.art_repository.locked_files(lock))
+
+    def _art_assets_for_operations(self, db, owner, operation_ids):
+        assets = {}
+        seen = set()
+        for operation_id in operation_ids:
+            row = db.execute('SELECT document FROM film_module_operations WHERE id=? AND owner=?',
+                (operation_id, owner)).fetchone()
+            if row is None:
+                continue
+            request = json.loads(row[0]).get('request') or {}
+            lock = request.get('art_lock')
+            if lock is None:
+                continue
+            digest = lock.get('manifest_sha256')
+            if digest in seen:
+                continue
+            seen.add(digest)
+            for name, raw in self._art_assets_for_lock(lock).items():
+                if name in assets and assets[name] != raw:
+                    require(False, 'series_art_file_collision', 409)
+                assets[name] = raw
+        return assets
 
     def claim_resource(self, operation_id):
         from .film_authoring_resources import resource_request
@@ -708,9 +741,13 @@ class FilmCreationStore:
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
-             'predecessor_cut_placement'})
+             'predecessor_cut_placement', 'art_lock'})
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
+        art_lock = request.get('art_lock')
+        if art_lock is not None:
+            from .art_library import validate_lock
+            art_lock = validate_lock(art_lock)
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
         identity = dict(project_id=project_id, scene_id=scene_id, request=request)
@@ -727,6 +764,9 @@ class FilmCreationStore:
                 'production_rendering_choices_required', 409)
             spatial_offer = self._spatial_offer(request, self.runtime_capabilities)
             project, film = self._film(db, owner, project_id, request)
+            if art_lock is not None:
+                require(project.get('series_id') == art_lock['series_id'],
+                    'series_art_series_changed', 409)
             library_binding = deepcopy(request.get('library_binding', project.get('joint_plan', {}).get('library_binding')))
             if library_binding is not None:
                 require(library_binding == project.get('joint_plan', {}).get('library_binding'),
@@ -808,6 +848,12 @@ class FilmCreationStore:
                     'understand and what the frame must show. Return the full module path in both module.entry '
                     f'and the corresponding module.files key, for example {path}.')
                 instruction = '\n\n'.join(filter(None, (instruction, guidance)))
+            available_assets = self._assets_for_operations(db, owner, resource_dependencies)
+            if art_lock is not None:
+                for name, raw in self._art_assets_for_lock(art_lock).items():
+                    if name in available_assets and available_assets[name] != raw:
+                        require(False, 'series_art_file_collision', 409)
+                    available_assets[name] = raw
             core = prepare_core_task(scene_id=scene_id, title=row['title'], visual_description=row['visual_intent'],
                 narration=row['narration'], beats=beats,
                 alignment=None if silent else estimated_alignment(beats, row['audio_sha256'], row['audio_seconds']),
@@ -820,7 +866,7 @@ class FilmCreationStore:
                 runtime_identity=caps['runtime_identity'],
                 allowed_engines=choice_engines(spatial_offer['choices']),
                 assets={name: hashlib.sha256(raw).hexdigest() for name, raw in
-                    self._assets_for_operations(db, owner, resource_dependencies).items()}, style=film['style'],
+                    available_assets.items()}, style=film['style'],
                 base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective)
             from .film_authoring_resources import attach_authoring_libraries
             core = attach_authoring_libraries(core, caps)
@@ -837,6 +883,9 @@ class FilmCreationStore:
                     resource_version_id=resource['reference']['resource_version_id'])
             from .film_composition_library import attach_composition_library
             core = attach_composition_library(core, caps)
+            if art_lock is not None:
+                from .art_library import attach_series_art
+                core = attach_series_art(core, art_lock)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)

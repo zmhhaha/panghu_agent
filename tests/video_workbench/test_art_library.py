@@ -12,7 +12,7 @@ from video_workbench.art_library import (
 from video_workbench.production_workspace_git import WorkspaceGit
 from video_workbench.production_workspace import _plan
 from test_production_film_runs import env
-from test_production_runs import OWNER
+from test_production_runs import OWNER, children
 
 
 SERIES = 'yiming-chinese-adventure'
@@ -151,3 +151,33 @@ def test_production_run_keeps_the_locked_series_art(env):
     with env.store.transaction() as db:
         journal = env.runs._read(db, run['id'])
     assert _plan(journal)['art_lock'] == lock
+
+
+def test_locked_art_files_enter_the_module_input_and_render_asset_inventory(env):
+    manifest, files = consistent([module('yiming', b'A')])
+    lock = build_lock(manifest, files, commit='a' * 40, repository='https://example.test/art.git')
+    class ArtRepo:
+        def locked_files(self, value):
+            assert value == lock
+            return {'yiming': {'characters/yiming.mjs': files['characters/yiming.mjs']}}
+    env.creation.art_repository = ArtRepo()
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        project['series_id'] = SERIES
+        env.store._save(db, project)
+        db.execute('UPDATE joint_plan_heads SET applied_binding_sha256=? WHERE project_id=?',
+            (env.joint._binding(project), project['id']))
+    project = env.store.project(OWNER, env.project['id'])
+    run = env.runs.start(OWNER, project['id'], dict(
+        expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1',
+        audio_mode='silent', production_scope={'mode': 'trial'}, art_lock=lock), 'art-runtime-run')
+    env.runs.tick()
+    operation, = children(env, 'film_module_operations')
+    task = operation['document']['core_task']
+    asset = f'assets/art/{SERIES}/yiming/characters/yiming.mjs'
+    assert asset in task['assets']
+    assert 'Frozen series art library' in task['scene']['instruction']
+    assert 'yiming' in task['scene']['instruction']
+    with env.store.transaction() as db:
+        available = env.creation._assets_for_operations(db, OWNER, [operation['id']])
+    assert available[asset] == files['characters/yiming.mjs']

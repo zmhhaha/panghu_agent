@@ -16,13 +16,16 @@
 - 留白按段 ID、事件 ID 和位置（段前/段后）去重；同一事件重复登记且数值一致时只计一次，数值冲突时明确拒绝。
 - 记录采用和视觉改版使用记录保存留白事件 ID；视觉改版保留原音、词点、留白事件和录音时间轴。
 - `ProductionRunStore._freeze_film` 先构建规范时间轴，再由它生成整片镜头时钟。单段预演、整片草稿和导出读取的 `run['film']` 现在由同一时间轴派生，取整产生的尾帧余量单列并可追溯。
+- 改正文或读音只重开相关写作、朗读和对齐步骤；输入相同的录音单元继续复用。改画风保留已确认录音、词点、留白事件和时间轴。
 
 ### 系列美术模块锁
 
 - 新增 `video_workbench/art_library.py`：系列美术清单校验、模块版本/文件摘要、依赖闭包与依赖摘要、整清单摘要、按模块锁定的 `art_lock`。
 - 支持只追加新模块、显式升级、依赖冲突暂停并提示、原锁回退，以及已经锁定模块的重复使用。追加新提交时，旧模块保持原提交，不因同批其他模块变化而漂移。
 - `production_workspace_git.py` 允许在视频工作区发布 `art/<series-id>/`；同一路径的新美术提交形成新 Git 提交，项目版本目录仍保持不可变。
-- `ProductionRunStore` 接受经校验的 `art_lock`，并在运行清单和发布工作区的 `workspace.json` 中保留系列 ID、仓库、整清单摘要和模块锁。当前实现尚未把锁定的美术文件注入镜头作者运行时的资产清单；该接线仍需在 M1 后续或 M3 图层/复用任务中完成。
+- `ProductionRunStore` 接受经校验的 `art_lock`，并在运行清单和发布工作区的 `workspace.json` 中保留系列 ID、仓库、整清单摘要和模块锁。
+- 锁定模块的源码按 `assets/art/<series>/<module_id>/...` 进入镜头作者的可用资产清单和指令；作者只导入并声明实际使用的文件。镜头模块版本、整片编译和冻结渲染快照保留这些资产，渲染时不访问 GitHub。实际使用范围可从镜头模块声明的资产路径和冻结工程清单核对。
+- 镜头作者、修正模块和后续渲染共用同一份 `art_lock`；Git 读取失败时映射为明确的可用性错误，不会改用最新分支。
 
 ### 首段试制、分批授权、暂停与恢复
 
@@ -58,7 +61,7 @@ python -m pytest tests/video_workbench/test_art_library.py \
   tests/video_workbench/test_staged_joint_plan_api.py \
   tests/video_workbench/test_production_film_runs.py \
   tests/video_workbench/test_recording_adoption.py -q
-# 145 passed
+# 146 passed
 
 node --test tests/video_workbench/production-runs-ui.test.mjs \
   tests/video_workbench/app-bootstrap.test.mjs \
@@ -68,9 +71,11 @@ node --test tests/video_workbench/production-runs-ui.test.mjs \
 
 核对基线时，`test_production_status_http.py::test_failed_preparation_links_only_locally_verified_recovery` 在未修改的 `9461437` 检出上也以相同的 `production_rendering_choices_required` 失败；本次未把它算作新增回归。该失败与本次改动无关，未擅自绕过。
 
+补充运行的生产资源回归中，`test_film_authoring_resources.py::test_resource_assets_follow_exact_predecessor_and_survive_single_film_assembly` 与 `test_oversized_frozen_resource_request_is_rejected_before_local_claim` 也在未修改的 `9461437` 检出上失败（分别涉及旧的 predecessor 外观文本断言和 instruction 长度校验），不是本次改动引入。
+
 ## 尚未完成
 
 - 生产镜头时钟已经由规范时间轴派生，留白事件可追溯；编审和分镜仍读取各自的候选时间轴，尚未全部切换为同一份规范时间轴对象。
-- 系列美术锁尚未注入镜头作者的运行时资产与指令；当前只完成锁定、归档、清单和依赖校验。
+- 美术锁已接入镜头作者资产和冻结渲染清单；尚未实现 Git 中断时的显式只读快照缓存，也未提供单模块样张验证界面。
 - 批次授权列出资源任务和帧数成本，但没有货币预算估算；自动模式可保存为整章授权，尚未实现独立的按授权策略自动推进和风险暂停。
 - 真实 GPU/模型制作、浏览器验收和用户质量判断均未执行；本记录不把这些能力标为已发布。
