@@ -412,12 +412,20 @@ class ExplanationAdoption(Revision):
     expected_head_version_id: str | None = Field(max_length=100)
 
 
+class ProductionHold(Fields):
+    segment_id: str = Field(min_length=1, max_length=40, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    event_id: str = Field(min_length=1, max_length=100)
+    position: Literal['before', 'after']
+    seconds: float = Field(strict=True, ge=0, le=60, allow_inf_nan=False)
+
+
 class JointPlanAdoption(ExplanationAdoption):
     communication_objectives: dict[str, dict[str, str]] = Field(default_factory=dict, max_length=24)
     trailing_seconds_by_segment: dict[
         Annotated[str, Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')],
         Annotated[float, Field(strict=True, ge=0, le=10, allow_inf_nan=False)],
     ] = Field(default_factory=dict, max_length=24)
+    holds: list[ProductionHold] = Field(default_factory=list, max_length=96)
 
 
 class JointPlanRefinement(Fields):

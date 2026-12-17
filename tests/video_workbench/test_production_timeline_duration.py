@@ -4,6 +4,8 @@ import pytest
 from agent_service.contracts import ServiceError
 from video_workbench import candidate_recording
 from video_workbench.joint_plan_store import JointPlanStore
+from test_recording_adoption import adopt
+from test_production_film_runs import env
 
 
 def settled(mode, *, seconds=13, bounds=(1, 12), policy=None):
@@ -47,3 +49,45 @@ def test_hard_mode_still_rejects_the_same_explicit_hold():
         recording_first=dict(duration_policy=None))
     with pytest.raises(ServiceError, match='joint_plan_trailing_duration_exceeded'):
         JointPlanStore._apply_recording_tails(staged, recordings, {'guess': 4})
+
+
+def test_explicit_hold_and_legacy_tail_are_counted_once():
+    recordings = [dict(segment_id='guess', alignment=dict(audio_seconds=9.12),
+        leading_seconds=0, trailing_seconds=0)]
+    staged = dict(binding=dict(duration_range_seconds=[1, 60], duration_range_mode='reference'),
+        recording_first=dict(duration_policy=None))
+    JointPlanStore._apply_recording_tails(staged, recordings, {'guess': 4}, holds=[
+        dict(segment_id='guess', event_id='trailing', position='after', seconds=4)])
+    assert recordings[0]['leading_seconds'] == 0
+    assert recordings[0]['trailing_seconds'] == 4
+    assert recordings[0]['holds'] == [
+        dict(event_id='trailing', position='after', seconds=4)]
+
+
+def test_explicit_leading_and_after_holds_keep_event_identity_and_conflict_fails():
+    recordings = [dict(segment_id='guess', alignment=dict(audio_seconds=9.12),
+        leading_seconds=0, trailing_seconds=0)]
+    staged = dict(binding=dict(duration_range_seconds=[1, 60], duration_range_mode='reference'),
+        recording_first=dict(duration_policy=None))
+    JointPlanStore._apply_recording_tails(staged, recordings, {}, holds=[
+        dict(segment_id='guess', event_id='question', position='before', seconds=1.0),
+        dict(segment_id='guess', event_id='rumination', position='after', seconds=4.0)])
+    assert recordings[0]['leading_seconds'] == 1
+    assert recordings[0]['trailing_seconds'] == 4
+    assert [row['event_id'] for row in recordings[0]['holds']] == ['question', 'rumination']
+    with pytest.raises(ServiceError, match='production_timeline_hold_conflict'):
+        JointPlanStore._apply_recording_tails(staged, recordings, {'guess': 4}, holds=[
+            dict(segment_id='guess', event_id='trailing', position='after', seconds=3)])
+
+
+def test_recording_adoption_receipt_preserves_explicit_hold_ids(env):
+    def change(recordings, shots, rows):
+        recordings[0]['holds'] = [
+            dict(event_id='question', position='before', seconds=.25),
+            dict(event_id='rumination', position='after', seconds=.1)]
+
+    project = adopt(env, change=change)
+    row = project['joint_plan']['recording_adoption']['recordings'][0]
+    assert row['holds'] == [
+        dict(event_id='question', position='before', seconds=.25),
+        dict(event_id='rumination', position='after', seconds=.1)]

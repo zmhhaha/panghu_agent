@@ -30,7 +30,7 @@ from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
 from .hyperframes_film_limits import FPS, MAX_SECONDS
-from . import candidate_recording, joint_plan_editorial_stages as reviews, visual_planning
+from . import candidate_recording, joint_plan_editorial_stages as reviews, production_timeline, visual_planning
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
@@ -1955,6 +1955,8 @@ class JointPlanStore:
                     version['staged_revision'] = op['staged_revision']
                 if op.get('visual_replan', {}).get('trailing_seconds_by_segment'):
                     version['trailing_seconds_by_segment'] = op['visual_replan']['trailing_seconds_by_segment']
+                if op.get('visual_replan', {}).get('holds'):
+                    version['holds'] = deepcopy(op['visual_replan']['holds'])
                 if staged:
                     version['staged'] = self._public_staged(staged)
                     if adaptation is not None:
@@ -2273,12 +2275,41 @@ class JointPlanStore:
             return adaptation['confirmation']
 
     @staticmethod
-    def _apply_recording_tails(staged, recordings, tails):
+    def _apply_recording_tails(staged, recordings, tails, *, holds=None):
         """Add production-only holds to the verified handoff, keeping the WAV clock intact."""
-        _require(tails.keys() <= {row['segment_id'] for row in recordings}, 'joint_plan_trailing_invalid')
+        segment_ids = {row['segment_id'] for row in recordings}
+        _require(tails.keys() <= segment_ids, 'joint_plan_trailing_invalid')
+        holds = [] if holds is None else holds
+        _require(type(holds) is list and len(holds) <= 96, 'joint_plan_holds_invalid')
+        by_segment = {}
+        for hold in holds:
+            _require(type(hold) is dict
+                and set(hold) == {'segment_id', 'event_id', 'position', 'seconds'}
+                and type(hold['segment_id']) is str and hold['segment_id'] in segment_ids
+                and type(hold['event_id']) is str and 0 < len(hold['event_id']) <= 100
+                and hold['position'] in {'before', 'after'}
+                and _finite_number(hold['seconds']) and 0 <= hold['seconds'] <= 60,
+                'joint_plan_holds_invalid')
+            by_segment.setdefault(hold['segment_id'], []).append(dict(
+                event_id=hold['event_id'], position=hold['position'], seconds=hold['seconds']))
         frames = 0
         for row in recordings:
-            row['trailing_seconds'] = tails.get(row['segment_id'], 0)
+            candidates = list(by_segment.get(row['segment_id'], ()))
+            if row['segment_id'] in tails:
+                candidates.append(dict(event_id='trailing', position='after',
+                    seconds=tails[row['segment_id']]))
+            if not any(hold['position'] == 'before' for hold in candidates) and row.get('leading_seconds'):
+                candidates.append(dict(event_id='leading', position='before',
+                    seconds=row['leading_seconds']))
+            if not any(hold['position'] == 'after' for hold in candidates) and row.get('trailing_seconds'):
+                candidates.append(dict(event_id='trailing', position='after',
+                    seconds=row['trailing_seconds']))
+            canonical = production_timeline.normalize_holds(dict(holds=candidates))
+            row['leading_seconds'] = sum(hold['seconds'] for hold in canonical
+                if hold['position'] == 'before')
+            row['trailing_seconds'] = sum(hold['seconds'] for hold in canonical
+                if hold['position'] == 'after')
+            row['holds'] = canonical
             seconds = row['alignment']['audio_seconds'] + row['leading_seconds'] + row['trailing_seconds']
             _require(seconds <= 60, 'joint_plan_trailing_duration_exceeded', 409)
             frames += ceil(seconds * FPS)
@@ -2294,7 +2325,7 @@ class JointPlanStore:
 
     def adopt(self, owner, project_id, request):
         fields = {'expected_revision', 'version_id', 'expected_head_version_id'}
-        optional = {'communication_objectives', 'trailing_seconds_by_segment'}
+        optional = {'communication_objectives', 'trailing_seconds_by_segment', 'holds'}
         _require(type(request) is dict and fields <= set(request) <= fields | optional
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1
                  and (request['expected_head_version_id'] is None or
@@ -2303,6 +2334,8 @@ class JointPlanStore:
         _require(type(tails) is dict and len(tails) <= 24
                  and all(type(key) is str and _finite_number(value) and 0 <= value <= 10
                          for key, value in tails.items()), 'joint_plan_trailing_invalid')
+        holds = request.get('holds', [])
+        _require(type(holds) is list and len(holds) <= 96, 'joint_plan_holds_invalid')
         capabilities = self._rendering_capabilities(owner, project_id)
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
@@ -2311,6 +2344,10 @@ class JointPlanStore:
             _require(version['project_id'] == project_id, 'not_found', 404)
             if 'trailing_seconds_by_segment' not in request:
                 tails = version.get('trailing_seconds_by_segment', {})
+            if 'holds' not in request and version.get('holds'):
+                holds = deepcopy(version['holds'])
+                if 'trailing_seconds_by_segment' not in request:
+                    tails = {}
             if self.recording_first_enabled and project.get('production_mode') == 'motion':
                 _require(version['result'].get('schema_version') == SILENT_VIEW_SCHEMA
                          or 'recording_first' in version.get('staged', {}),
@@ -2348,7 +2385,7 @@ class JointPlanStore:
                          and checked['handoff']['film']['joint_plan_version_id'] == version['id'],
                          'joint_plan_silent_stage_chain_invalid', 409)
             editing_adopted = version['id'] == head['version_id']
-            if tails:
+            if tails or holds:
                 _require(not editing_adopted and 'recording_first' in version.get('staged', {}),
                          'joint_plan_trailing_unavailable', 409)
             if edits:
@@ -2430,8 +2467,8 @@ class JointPlanStore:
                     key, records = candidate_recording.for_adoption(db, source, owner, project_id)
                     _require(version['staged']['recording_first']['timeline_sha256'] == key,
                              'candidate_timeline_changed', 409)
-                    if tails:
-                        self._apply_recording_tails(source['staged'], records, tails)
+                    if tails or holds:
+                        self._apply_recording_tails(source['staged'], records, tails, holds=holds)
                     adopt_recordings(self.store, db, owner, project, version, key, records)
                     project['joint_plan']['recording_first'] = True
                 applied_binding = self._binding(project)

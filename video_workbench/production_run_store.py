@@ -22,6 +22,7 @@ from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
 from .hyperframes_film_limits import MAX_SECONDS, ordinary_render_timeout
 from . import production_shot_scope as shot_scope
+from . import production_timeline
 from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording_duration, resolve_recording_cues
 
 
@@ -94,6 +95,9 @@ class ProductionRunStore:
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
             result['art_lock_sha256'] = run['art_lock_sha256']
+        if 'production_timeline' in run:
+            result['production_timeline'] = deepcopy(run['production_timeline'])
+            result['production_timeline_sha256'] = run['production_timeline_sha256']
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',
@@ -992,9 +996,13 @@ class ProductionRunStore:
         """
         if not run.get('continuity_schema') or run.get('film') is not None:
             return
-        frozen, rows, cursor = run['frozen'], [], 0
+        frozen = run['frozen']
         silent, cursor_frames = run.get('audio_mode') == 'silent', 0
+        adopted = ((frozen.get('joint_plan') or {}).get('recording_adoption') or {}).get('recordings', [])
+        adopted_by_scene = {row['scene_id']: row for row in adopted}
+        timeline_segments = []
         for item, scene in zip(run['items'], frozen['scenes']):
+            segment_id = (scene.get('joint_plan') or {}).get('segment_id') or item['scene_id']
             if silent:
                 ProductionRunStore._require_silent_item(item)
                 seconds = scene['duration_seconds']
@@ -1005,31 +1013,60 @@ class ProductionRunStore:
                     interval = scene['silent_interval']
                     require(interval['start_frame'] == cursor_frames, 'joint_plan_silent_source_changed', 409)
                     frames = interval['end_frame'] - interval['start_frame']
-                rows.append(dict(scene_id=item['scene_id'], title=scene['title'], narration='',
-                    visual_intent=scene['visual_intent'], clock_source='silent',
-                    audio_version_id=None, audio_sha256=None, audio_seconds=0,
-                    start_seconds=cursor_frames / 24, end_seconds=(cursor_frames + frames) / 24,
-                    leading_silence_seconds=0, trailing_silence_seconds=frames / 24))
                 cursor_frames += frames
-                cursor = cursor_frames / 24
+                timeline_segments.append(dict(segment_id=segment_id, scene_id=item['scene_id'],
+                    title=scene['title'], clock_source='silent', audio_seconds=0,
+                    frame_count=frames))
                 continue
             seconds = item['audio_seconds']
             require(seconds is not None and item['audio_version_id'] and item['audio_sha256'],
                     'production_run_film_requires_recordings', 409)
-            frames = math.ceil((seconds + scene['leading_seconds'] + scene['trailing_seconds']) * 24)
-            end = cursor + frames / 24
-            rows.append(dict(scene_id=item['scene_id'], title=scene['title'],
-                narration=scene['audio_input']['narration'], visual_intent=scene['visual_intent'],
+            holds = []
+            source_holds = adopted_by_scene.get(item['scene_id'], {}).get('holds')
+            if source_holds:
+                holds = [dict(event_id=row['event_id'], position=row['position'],
+                    seconds=row['seconds']) for row in source_holds]
+            else:
+                if scene['leading_seconds']:
+                    holds.append(dict(event_id='leading', position='before',
+                        seconds=scene['leading_seconds']))
+                if scene['trailing_seconds']:
+                    holds.append(dict(event_id='trailing', position='after',
+                        seconds=scene['trailing_seconds']))
+            timeline_segments.append(dict(segment_id=segment_id, scene_id=item['scene_id'],
+                title=scene['title'], clock_source='recording',
                 audio_version_id=item['audio_version_id'], audio_sha256=item['audio_sha256'],
-                audio_seconds=seconds, start_seconds=cursor, end_seconds=end,
-                leading_silence_seconds=scene['leading_seconds'],
-                trailing_silence_seconds=frames / 24 - seconds - scene['leading_seconds']))
-            cursor = end
+                audio_seconds=seconds, holds=holds))
+        timeline = production_timeline.build(timeline_segments, policy=run.get('timeline_policy'))
+        rows = []
+        for item, scene, segment in zip(run['items'], frozen['scenes'],
+                timeline['segments'], strict=True):
+            if silent:
+                rows.append(dict(scene_id=item['scene_id'], title=scene['title'], narration='',
+                    visual_intent=scene['visual_intent'], clock_source='silent',
+                    audio_version_id=None, audio_sha256=None, audio_seconds=0,
+                    start_seconds=segment['start_frame'] / 24,
+                    end_seconds=segment['end_frame'] / 24,
+                    leading_silence_seconds=0,
+                    trailing_silence_seconds=segment['frame_count'] / 24))
+            else:
+                rows.append(dict(scene_id=item['scene_id'], title=scene['title'],
+                    narration=scene['audio_input']['narration'], visual_intent=scene['visual_intent'],
+                    audio_version_id=item['audio_version_id'], audio_sha256=item['audio_sha256'],
+                    audio_seconds=segment['audio_seconds'],
+                    start_seconds=segment['start_frame'] / 24,
+                    end_seconds=segment['end_frame'] / 24,
+                    leading_silence_seconds=segment['leading_seconds'],
+                    trailing_silence_seconds=segment['frame_count'] / 24
+                        - segment['audio_seconds'] - segment['leading_seconds']))
+        run['production_timeline'] = timeline
+        run['production_timeline_sha256'] = timeline['sha256']
         joint = frozen.get('joint_plan') or {}
         run['film'] = dict(project_id=run['project_id'], joint_plan_version_id=run['joint_plan_version_id'],
             content_binding_sha256=run['binding_sha256'], title=frozen['title'], script=frozen['script'],
             understanding_goal=joint.get('understanding_goal') or joint.get('summary') or frozen['title'],
-            style=joint.get('visual_style') or frozen['style'], scenes=rows, total_seconds=cursor)
+            style=joint.get('visual_style') or frozen['style'], scenes=rows,
+            total_seconds=timeline['total_seconds'])
         if silent:
             run['film']['schema'] = SILENT_FILM_CLOCK
         run['film_sha256'] = digest(run['film'])
@@ -1493,6 +1530,9 @@ class ProductionRunStore:
             if art_lock is not None:
                 run['art_lock'] = deepcopy(art_lock)
                 run['art_lock_sha256'] = art_lock['manifest_sha256']
+            if project.get('workflow_brief_duration_range_seconds') is not None:
+                run['timeline_policy'] = dict(mode=project.get('workflow_brief_duration_mode', 'hard'),
+                    range_seconds=list(project['workflow_brief_duration_range_seconds']))
             if 'audio_mode' in request or silent_handoff is not None:
                 run['audio_mode'] = audio_mode
             adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}

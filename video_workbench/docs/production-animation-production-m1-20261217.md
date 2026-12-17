@@ -10,6 +10,13 @@
 - `video_workbench/joint_plan_store.py` 在分镜完成、技术方案校验和显式留白采用时按同一模式判断。`reference` 模式只记录偏差，不阻止继续；`hard` 模式继续在进入画面策划前阻断。
 - `video_workbench/app.py` 的需求编辑接口增加 `duration_range_mode`，项目绑定摘要包含该字段，视觉改版保留录音的既有路径不变。
 
+### 规范制作时间轴与留白事件
+
+- 新增 `video_workbench/production_timeline.py`：从确认录音、显式留白、词点和帧策略生成一份 `video.production-timeline.v1`，逐段记录录音秒数、留白事件、帧区间、取整余量和总帧数。
+- 留白按段 ID、事件 ID 和位置（段前/段后）去重；同一事件重复登记且数值一致时只计一次，数值冲突时明确拒绝。
+- 记录采用和视觉改版使用记录保存留白事件 ID；视觉改版保留原音、词点、留白事件和录音时间轴。
+- `ProductionRunStore._freeze_film` 先构建规范时间轴，再由它生成整片镜头时钟。单段预演、整片草稿和导出读取的 `run['film']` 现在由同一时间轴派生，取整产生的尾帧余量单列并可追溯。
+
 ### 系列美术模块锁
 
 - 新增 `video_workbench/art_library.py`：系列美术清单校验、模块版本/文件摘要、依赖闭包与依赖摘要、整清单摘要、按模块锁定的 `art_lock`。
@@ -41,13 +48,16 @@
 python -m pytest tests/video_workbench/test_art_library.py \
   tests/video_workbench/test_production_shot_scope.py \
   tests/video_workbench/test_production_timeline_duration.py \
+  tests/video_workbench/test_production_timeline.py \
   tests/video_workbench/test_production_workspace.py \
   tests/video_workbench/test_production_runs.py \
   tests/video_workbench/test_production_run_silent.py \
   tests/video_workbench/test_recording_first_api.py \
   tests/video_workbench/test_visual_planning_api.py \
-  tests/video_workbench/test_staged_joint_plan_api.py -q
-# 101 passed
+  tests/video_workbench/test_staged_joint_plan_api.py \
+  tests/video_workbench/test_production_film_runs.py \
+  tests/video_workbench/test_recording_adoption.py -q
+# 144 passed
 
 node --test tests/video_workbench/production-runs-ui.test.mjs \
   tests/video_workbench/app-bootstrap.test.mjs \
@@ -59,7 +69,7 @@ node --test tests/video_workbench/production-runs-ui.test.mjs \
 
 ## 尚未完成
 
-- 统一时间轴仍主要是现有候选时间轴、录音采用和制作时钟的集合；“一份可版本化摘要供所有阶段直接读取”尚未完全拆出。事件级留白去重也还未推广到所有来源。
+- 生产镜头时钟已经由规范时间轴派生，留白事件可追溯；编审和分镜仍读取各自的候选时间轴，尚未全部切换为同一份规范时间轴对象。
 - 系列美术锁尚未注入镜头作者的运行时资产与指令；当前只完成锁定、归档、清单和依赖校验。
 - 批次授权没有预算/费用估算，也没有在 UI 中列出预计资源成本。
 - 自动模式仅能存储为整章范围，尚未实现按授权策略自动推进和风险暂停。

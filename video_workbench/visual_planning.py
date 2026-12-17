@@ -96,11 +96,15 @@ def revise(db, source, project, binding, style, *, fork):
         reviews.require_writing(op)
     adoption = project.get('joint_plan', {}).get('recording_adoption', {})
     tails = source.get('visual_replan', {}).get('trailing_seconds_by_segment', {})
+    holds = deepcopy(source.get('visual_replan', {}).get('holds', []))
     if adoption.get('timeline_sha256') == timeline:
         tails = {r['segment_id']: r['trailing_seconds'] for r in adoption['recordings'] if r['trailing_seconds']}
+        holds = [dict(segment_id=r['segment_id'], event_id=hold['event_id'],
+            position=hold['position'], seconds=hold['seconds'])
+            for r in adoption['recordings'] for hold in r.get('holds', [])]
     op['visual_replan'] = dict(parent_operation_id=source['id'], parent_version_id=source['version_id'],
         parent_timeline_sha256=timeline, trailing_seconds_by_segment=tails, style=style,
-        recheck_writing=needs_recheck(source))
+        holds=holds, recheck_writing=needs_recheck(source))
     if fork:
         candidate_recording.reuse_visual_timeline(db, op, original)
     bind_storyboard(op)

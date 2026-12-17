@@ -1,4 +1,5 @@
 """Transaction-local handoff of a confirmed recording-first candidate."""
+from copy import deepcopy
 import hashlib
 import json
 import re
@@ -9,6 +10,7 @@ from agent_service.contracts import ServiceError, digest
 from .audio_store import _wav, narration_binding, narration_document, speech_options
 from .recording_evidence import verify_recording_evidence
 from . import gpu_speech
+from . import production_timeline
 
 
 def _require(ok):
@@ -70,9 +72,17 @@ def adopt_recordings(store, db, owner, project, version, timeline_sha256, record
         data, alignment = recording['wav'], recording['alignment']
         info = _wav(data)
         lead, tail = recording['leading_seconds'], recording['trailing_seconds']
+        holds = recording.get('holds')
+        if holds:
+            holds = production_timeline.normalize_holds(dict(holds=holds))
+        else:
+            holds = production_timeline.normalize_holds(dict(
+                leading_seconds=lead, trailing_seconds=tail))
         estimate = recording['estimated_seconds']
         _require(all(type(x) in (int, float) and 0 <= x <= 60 for x in (lead, tail, estimate))
                  and estimate > 0 and info.duration_seconds + lead + tail <= 60)
+        _require(sum(hold['seconds'] for hold in holds if hold['position'] == 'before') == lead
+                 and sum(hold['seconds'] for hold in holds if hold['position'] == 'after') == tail)
         starts = verify_recording_evidence(data, audio_input, alignment, [s['cue'] for s in shots])
         cursor = 0
         for shot, onset in zip(shots, starts, strict=True):
@@ -98,7 +108,8 @@ def adopt_recordings(store, db, owner, project, version, timeline_sha256, record
         bound.append(dict(scene_id=scene['id'], segment_id=recording['segment_id'], unit_id=recording['unit_id'],
             audio_version_id=audio_id, audio_sha256=alignment['audio_sha256'], audio_seconds=info.duration_seconds,
             audio_input_sha256=digest(audio_input), alignment_sha256=digest(alignment), estimated_seconds=estimate,
-            leading_seconds=lead, trailing_seconds=tail, operation_sha256=digest(operation)))
+            leading_seconds=lead, trailing_seconds=tail, holds=deepcopy(holds),
+            operation_sha256=digest(operation)))
     receipt = dict(version_id=version['id'], timeline_sha256=timeline_sha256, recordings=bound,
                    mapping_sha256=digest(joint['scene_adaptation']))
     joint['recording_adoption'] = dict(receipt, sha256=digest(receipt))
