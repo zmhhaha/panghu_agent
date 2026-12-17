@@ -56,6 +56,7 @@ from .batch_workflow import BatchWorkflow
 from .production_run_store import ProductionRunStore
 from .production_animatic import ProductionAnimaticStore
 from .production_review_passes import ProductionReviewStore
+from .production_references import ProductionReferenceStore
 from .visual_reference import ProductionReferenceUseStore, VisualReferenceSearch
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
@@ -1197,6 +1198,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_run_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
+    production_reference_store = ProductionReferenceStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1357,6 +1359,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_animatic_store = production_animatic_store
     app.state.production_review_store = production_review_store
     app.state.reference_use_store = reference_use_store
+    app.state.production_reference_store = production_reference_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -1972,6 +1975,30 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.get('/api/visual-reference-uses/{use_id}')
     def read_visual_reference_use(use_id: str, owner=Depends(identity)):
         return reference_use_store.get(owner, use_id)
+
+    @app.post('/api/v1/projects/{project_id}/production-references', status_code=201)
+    @app.post('/api/projects/{project_id}/production-references', status_code=201)
+    def create_production_reference(project_id: str, body: dict, owner=Depends(mutation),
+                                    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_reference_store.create(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-references')
+    @app.get('/api/projects/{project_id}/production-references')
+    def list_production_references(project_id: str, owner=Depends(identity)):
+        return dict(references=production_reference_store.list(owner, project_id))
+
+    @app.get('/api/v1/projects/{project_id}/production-references/graph')
+    @app.get('/api/projects/{project_id}/production-references/graph')
+    def production_reference_graph(project_id: str, owner=Depends(identity)):
+        with store.transaction() as db:
+            store._project(db, owner, project_id)
+        return production_reference_store.graph(owner, project_id)
+
+    @app.get('/api/v1/production-references/{reference_id}')
+    @app.get('/api/production-references/{reference_id}')
+    def read_production_reference(reference_id: str, owner=Depends(identity)):
+        return production_reference_store.get(owner, reference_id)
 
     @app.get('/api/v1/projects/{project_id}/review-passes')
     @app.get('/api/projects/{project_id}/review-passes')

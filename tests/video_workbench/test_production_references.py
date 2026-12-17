@@ -1,0 +1,187 @@
+"""Cross-shot references keep source identity, ranges and a dependency graph."""
+from copy import deepcopy
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_service.contracts import ServiceError
+from video_workbench.app import create_app
+from video_workbench.production_references import ProductionReferenceStore
+from video_workbench.store import Store
+
+
+OWNER = 'local-developer'
+
+
+def mode_data(mode):
+    if mode == 'frame_replay':
+        return dict(clip_sha256='b' * 64, crop=None)
+    if mode == 'action_replay':
+        return dict(parameters_sha256='c' * 64, seed='seed-1', anchors=['anchor-1'])
+    return dict(object_id='shoe', art_pack_sha256='d' * 64,
+        state_sha256='e' * 64, allowed_changes=['color'])
+
+
+def request(mode='frame_replay', *, source_project='project-1', target_project=None,
+            source_shot='shot-1', target_shot='shot-2', source_segment='segment-a',
+            target_segment='segment-b', approval='approved',
+            input_sha256='a' * 64, source_end=24, target_end=24,
+            mapping=None, grant_id='grant-1'):
+    target_project = target_project or source_project
+    cross = source_project != target_project
+    return dict(mode=mode,
+        source=dict(project_id=source_project, run_id='run-1', version_id='module-1',
+            segment_id=source_segment, shot_id=source_shot, input_sha256=input_sha256,
+            approval=dict(status=approval, ref='selection-1'),
+            source_range=dict(start_frame=0, end_frame=source_end, clock='shot'),
+            mode_data=mode_data(mode)),
+        target=dict(project_id=target_project, segment_id=target_segment, shot_id=target_shot,
+            target_range=dict(start_frame=0, end_frame=target_end, clock='shot'),
+            event_mapping=mapping or [dict(source_frame=0, target_frame=0),
+                dict(source_frame=min(12, source_end - 1),
+                    target_frame=min(12, target_end - 1))]),
+        bounds=dict(source_frame_count=48, target_frame_count=48),
+        authorization=dict(cross_project=cross,
+            grant_id=grant_id if cross else None))
+
+
+def setup(tmp_path, projects=1):
+    store = Store(tmp_path / 'references.db')
+    references = ProductionReferenceStore(store)
+    created = []
+    for index in range(projects):
+        created.append(store.create_project(OWNER, dict(title=f'project-{index + 1}',
+            script='write')))
+    return references, created
+
+
+def for_project(project, mode='frame_replay', **kwargs):
+    kwargs.setdefault('source_project', project['id'])
+    kwargs.setdefault('target_project', project['id'])
+    return request(mode, **kwargs)
+
+
+def test_all_three_modes_are_recorded_with_ranges_and_event_mapping(tmp_path):
+    references, (project,) = setup(tmp_path)
+    created = []
+    for mode in ('frame_replay', 'action_replay', 'object_reentry'):
+        reference = references.create(OWNER, project['id'],
+            for_project(project, mode, target_shot='target-' + mode), 'reference-' + mode)
+        assert reference['mode'] == mode and reference['available'] is True
+        assert reference['source']['source_range']['clock'] == 'shot'
+        assert reference['target']['target_range']['end_frame'] == 24
+        assert reference['target']['event_mapping'][0] == dict(source_frame=0, target_frame=0)
+        created.append(reference)
+    assert references.get(OWNER, created[0]['id']) == created[0]
+    assert references.list(OWNER, project['id']) == created
+
+
+def test_unapproved_and_continued_sources_cannot_be_formal_references(tmp_path):
+    references, (project,) = setup(tmp_path)
+    for index, status in enumerate(('draft', 'continued', 'unselected')):
+        with pytest.raises(ServiceError, match='production_reference_source_not_approved'):
+            references.create(OWNER, project['id'],
+                for_project(project, approval=status), f'reference-unapproved-{index}')
+
+
+def test_cross_project_reference_requires_a_grant_and_project_ownership(tmp_path):
+    references, (first, second) = setup(tmp_path, projects=2)
+    with pytest.raises(ServiceError, match='production_reference_cross_project_grant_required'):
+        references.create(OWNER, second['id'],
+            request(source_project=first['id'], target_project=second['id'], grant_id=None),
+            'reference-cross-missing')
+    same = request(source_project=first['id'], target_project=first['id'])
+    same['authorization'] = dict(cross_project=True, grant_id='grant-1')
+    with pytest.raises(ServiceError, match='production_reference_authorization_invalid'):
+        references.create(OWNER, first['id'], same, 'reference-same-grant')
+    created = references.create(OWNER, second['id'],
+        request(source_project=first['id'], target_project=second['id'], grant_id='grant-1'),
+        'reference-cross')
+    assert created['authorization']['grant_id'] == 'grant-1'
+    graph = references.graph(OWNER, second['id'])
+    assert len(graph['nodes']) == 2
+
+
+def test_out_of_bounds_ranges_and_non_monotonic_mapping_are_rejected(tmp_path):
+    references, (project,) = setup(tmp_path)
+    with pytest.raises(ServiceError, match='production_reference_range_invalid'):
+        references.create(OWNER, project['id'],
+            for_project(project, source_end=49), 'reference-source-over')
+    with pytest.raises(ServiceError, match='production_reference_range_invalid'):
+        references.create(OWNER, project['id'],
+            for_project(project, target_end=49), 'reference-target-over')
+    with pytest.raises(ServiceError, match='production_reference_event_mapping_invalid'):
+        references.create(OWNER, project['id'],
+            for_project(project, mapping=[dict(source_frame=20, target_frame=20),
+                dict(source_frame=10, target_frame=24)]), 'reference-mapping-order')
+    with pytest.raises(ServiceError, match='production_reference_event_mapping_invalid'):
+        references.create(OWNER, project['id'],
+            for_project(project, mapping=[dict(source_frame=30, target_frame=30)]),
+            'reference-mapping-range')
+    missing = for_project(project)
+    missing['source']['mode_data'].pop('clip_sha256')
+    with pytest.raises(ServiceError, match='production_reference_mode_data_invalid'):
+        references.create(OWNER, project['id'], missing, 'reference-mode-data')
+
+
+def test_self_reference_and_dependency_cycles_are_rejected(tmp_path):
+    references, (project,) = setup(tmp_path)
+    with pytest.raises(ServiceError, match='production_reference_cycle'):
+        references.create(OWNER, project['id'], for_project(project, source_shot='same',
+            target_shot='same',
+            target_segment='segment-a'),
+            'reference-self')
+    references.create(OWNER, project['id'], for_project(project, source_shot='a',
+        target_shot='b'),
+        'reference-a-b')
+    references.create(OWNER, project['id'], for_project(project, source_shot='b',
+        target_shot='c',
+        source_segment='segment-b', target_segment='segment-c'), 'reference-b-c')
+    with pytest.raises(ServiceError, match='production_reference_cycle'):
+        references.create(OWNER, project['id'], for_project(project, source_shot='c',
+            target_shot='a',
+            source_segment='segment-c', target_segment='segment-a'),
+            'reference-c-a')
+
+
+def test_same_source_version_cannot_change_its_input_digest_between_references(tmp_path):
+    references, (project,) = setup(tmp_path)
+    references.create(OWNER, project['id'], for_project(project), 'reference-source-one')
+    with pytest.raises(ServiceError, match='production_reference_source_changed'):
+        references.create(OWNER, project['id'], for_project(project, target_shot='shot-3',
+            input_sha256='f' * 64), 'reference-source-two')
+
+
+def test_project_graph_returns_edges_and_topological_order(tmp_path):
+    references, (project,) = setup(tmp_path)
+    references.create(OWNER, project['id'], for_project(project, source_shot='a',
+        target_shot='b'),
+        'reference-graph-a')
+    references.create(OWNER, project['id'], for_project(project, source_shot='b',
+        target_shot='c',
+        source_segment='segment-b', target_segment='segment-c'), 'reference-graph-b')
+    graph = references.graph(OWNER, project['id'])
+    assert graph['schema'] == 'video.production-reference-graph.v1'
+    assert len(graph['edges']) == 2
+    order = [row['shot_id'] for row in graph['order']]
+    assert order.index('a') < order.index('b') < order.index('c')
+
+
+def test_reference_routes_record_and_read_a_reference(tmp_path):
+    app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver',
+                    headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='reference', script='write')).json()
+        created = client.post(f"/api/v1/projects/{project['id']}/production-references",
+            json=for_project(project),
+            headers={'Idempotency-Key': 'reference-http-create'})
+        assert created.status_code == 201, created.text
+        reference = created.json()
+        listed = client.get(f"/api/v1/projects/{project['id']}/production-references")
+        assert listed.status_code == 200 and listed.json()['references'] == [reference]
+        read = client.get(f"/api/v1/production-references/{reference['id']}")
+        assert read.status_code == 200 and read.json() == reference
+        graph = client.get(f"/api/v1/projects/{project['id']}/production-references/graph")
+        assert graph.status_code == 200 and graph.json()['edges'][0]['reference_id'] == reference['id']

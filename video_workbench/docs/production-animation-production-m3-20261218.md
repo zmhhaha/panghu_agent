@@ -39,3 +39,27 @@
 - 范围记录保留每次决定、批次和已授权段，后续制作继续使用已有模块版本。
 
 该回归没有改变生产行为，只验证现有的跨批授权、范围和去重派单逻辑。授权范围目前绑定在同一次制作运行；新建制作运行如何继承上一运行的范围仍需在后续任务中明确。
+
+## 跨段引用契约
+
+新增 `video_workbench/production_references.py`，建立不可变的跨段引用记录和依赖图：
+
+- 三种模式：画面回放 `frame_replay`、动作回放 `action_replay`、对象再登场 `object_reentry`。
+- 每条记录保存来源项目、制作运行、版本、段 ID、镜头 ID、输入摘要、审阅入选状态、来源帧区间、受控模式数据；目标项目、段 ID、镜头 ID、目标帧区间和源/目标事件映射。
+- 画面回放记录无声画面摘要和裁切框；动作回放记录参数摘要、种子和锚点；对象再登场记录对象 ID、美术包摘要、状态快照和允许变化的属性。
+- 只有 `approved` 来源可以作为正式跨段引用；`draft`、`continued`、`unselected` 都被拒绝。
+- 源/目标帧区间使用镜头相对时钟；帧数和事件映射必须落在声明的边界内，映射必须按源和目标帧单调递增。
+- 跨项目引用必须显式带授权 ID；同项目引用不接受多余授权。记录同时验证两个项目属于同一所有者。
+- 依赖图以 `(项目, 段, 镜头)` 为节点，引用为有向边；拒绝自引用和成环引用，并返回拓扑顺序。
+- 同一来源版本在不同引用中的输入摘要必须一致。
+
+接口：
+
+```text
+POST /api/projects/{project_id}/production-references
+GET  /api/projects/{project_id}/production-references
+GET  /api/projects/{project_id}/production-references/graph
+GET  /api/production-references/{reference_id}
+```
+
+这些接口同时注册 `/api/...` 与 `/api/v1/...`。当前契约尚未接入技术分镜、模块作者、渲染或生产运行；来源入选和待引用镜头帧数仍由调用方声明，跨项目授权也未接入授权服务。上述限制留给对应后续任务。
