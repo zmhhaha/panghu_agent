@@ -193,6 +193,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   let sequence = 0, reviewKey = null, confirmationKey = null, admissionKey = null, operationCasesKey = null;
   let creativeReviewKey = null;
   let objectiveEditors = [];
+  let tailEditors = [];
   const current = () => getContext();
   const same = context => current().project?.id === context.project?.id && current().epoch === context.epoch;
   const dataFor = id => cache.get(id);
@@ -602,10 +603,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
   }
 
-  function review(project, version, key, editable, returnedPlan) {
+  function review(project, version, key, editable, returnedPlan, allowPauses) {
     if (reviewKey === key) return;
     reviewKey = key;
     objectiveEditors = [];
+    tailEditors = [];
     const target = $('joint-plan-review'); target.replaceChildren();
     if (!version) return;
     const result = version.result ?? {}, estimate = jointPlanEstimate(version);
@@ -834,6 +836,29 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       }
       details.append(content); target.append(details);
     }
+    const recording = version.staged?.recording_first;
+    if (allowPauses && recording?.status === 'confirmed' && recording.units?.length) {
+      const pauses = text('details', undefined, 'joint-plan-method');
+      const heading = text('summary', '段尾留白（可选）');
+      pauses.append(heading, text('p', '在录音结束后保留画面，给观众留出思考时间。每段最多 10 秒，原录音和词点保持不变。', 'field-note'));
+      const titles = new Map(result.scenes.map(scene => [scene.segment_id, scene.title]));
+      for (const [index, unit] of recording.units.entries()) {
+        const row = text('label', '第 ' + (index + 1) + ' 段 · ' + (titles.get(unit.segment_id) || unit.segment_id) + ' · 段尾留白（秒）');
+        const input = text('input');
+        Object.assign(input, { type: 'number', min: '0', max: '10', step: 'any', value: '0' });
+        tailEditors.push({ unit, input });
+        input.addEventListener('input', () => {
+          $('confirm-joint-plan-adoption').checked = false;
+          $('adopt-joint-plan').disabled = true;
+          const frames = tailEditors.reduce((sum, { unit, input }) =>
+            sum + Math.ceil((unit.duration_seconds + Number(input.value)) * 24), 0);
+          heading.textContent = '段尾留白 · 制作总时长 ' + (frames / 24).toFixed(2) + ' 秒';
+        });
+        row.append(input);
+        pauses.append(row);
+      }
+      target.append(pauses);
+    }
   }
 
   function render() {
@@ -1044,9 +1069,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       context.readOnly,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]),
-      eligible && !selected?.staged_adaptation, returnedPlan);
+      eligible && !selected?.staged_adaptation, returnedPlan, eligible);
     renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
+    for (const { input } of tailEditors) input.disabled = blocked || unresolved || submitting;
     $('joint-plan-adoption').hidden = !selected;
     $('joint-plan-adoption-note').textContent = !context.configured ? '当前仅能查看已有方案。'
       : context.unsaved ? '先处理未保存的项目修改，再采用方案。你的输入不会被覆盖。'
@@ -1303,6 +1329,16 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       intent = createJointPlanAdoption(project, data, version, {
         ...context, communicationObjectives: changes && Object.fromEntries(changes),
       });
+      const tails = {};
+      for (const { unit, input } of tailEditors) {
+        const seconds = Number(input.value);
+        if (input.validity?.badInput || !Number.isFinite(seconds) || seconds < 0 || seconds > 10
+            || unit.duration_seconds + seconds > 60) {
+          throw new Error('段尾留白应为 0 至 10 秒，录音与留白合计不能超过 60 秒。');
+        }
+        if (seconds) tails[unit.segment_id] = seconds;
+      }
+      if (Object.keys(tails).length) intent = { ...intent, body: { ...intent.body, trailing_seconds_by_segment: tails } };
     } catch (error) {
       writeErrors.set(project.id, error.message);
       render();

@@ -3,9 +3,10 @@ from contextlib import contextmanager
 from hashlib import sha256
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
-from agent_service.contracts import digest
+from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_joint_plan_staged import creative_step_task, technical_task
 from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
 from test_joint_plan_api import Gateway, adopt, start
@@ -13,6 +14,7 @@ from test_production_runs import wav
 from test_staged_joint_plan_api import StagedGateway, creative_result
 from test_staged_joint_plan_independent_api import IndependentGateway
 from video_workbench.app import create_app
+from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.staged_narration_cues import staged_recording_alignment_beats
 from video_workbench.word_alignment import build_word_alignment
 
@@ -190,3 +192,71 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
         audio = run.client.get(f'/api/audio-versions/{scene["head_audio_version_id"]}/audio')
         assert audio.status_code == 200 and audio.content == preview.content
         assert len(run.speech.calls) == 1
+
+
+@pytest.mark.parametrize('policy,hold', [('target', 4), ('maximum', 0)])
+def test_recorded_tail_only_changes_the_production_handoff(tmp_path, policy, hold):
+    with recording_run(tmp_path, duration_policy=dict(mode=policy, seconds=13)) as run:
+        assert run.action('start').status_code == 200
+        run.workflow.tick()
+        run.workflow.tick()
+        assert run.action('confirm_timeline').status_code == 200
+        run.workflow.tick()
+        run.confirm('storyboard')
+        run.workflow.tick()
+        path = f'/api/v1/projects/{run.project["id"]}/joint-plan'
+        version, = run.client.get(path).json()['versions']
+        facts = version['fact_review']
+        revision = run.client.get(f'/api/projects/{run.project["id"]}').json()['revision']
+        checked = run.client.post(f'{path}/{version["id"]}/confirm-facts', json=dict(
+            expected_revision=revision, review_sha256=facts['review_sha256'],
+            fact_ids=[row['id'] for row in facts['facts']]))
+        assert checked.status_code == 200, checked.text
+        before = run.recording()
+        unit, = before['units']
+        segment = unit['segment_id']
+        revision = run.client.get(f'/api/projects/{run.project["id"]}').json()['revision']
+        body = dict(version_id=version['id'], expected_revision=revision, expected_head_version_id=None)
+
+        def apply(tails, **changes):
+            return run.client.post(path + '/adopt', json=dict(body, trailing_seconds_by_segment=tails, **changes))
+
+        for invalid in ({'unknown': 4}, {segment: -1}, {segment: 10.1}, {segment: True}, {segment: '4'}):
+            assert apply(invalid).status_code == 422
+        assert apply({segment: 4}, version_id='missing').status_code == 404
+        if policy == 'maximum':
+            blocked = apply({segment: .001})
+            assert blocked.status_code == 409 and 'joint_plan_trailing_duration_exceeded' in blocked.text
+        assert not run.client.get(f'/api/projects/{run.project["id"]}').json()['scenes']
+        accepted = apply({segment: hold})
+        assert accepted.status_code == 200, accepted.text
+        project = accepted.json()
+        scene, = project['scenes']
+        receipt = project['joint_plan']['recording_adoption']
+        row, = receipt['recordings']
+        assert row['trailing_seconds'] == scene['trailing_seconds'] == hold
+        assert row['audio_seconds'] == scene['duration_seconds'] == 13
+        assert row['unit_id'] == unit['recording_unit_id']
+        assert row['audio_sha256'] == unit['audio_sha256']
+        assert row['alignment_sha256'] == unit['alignment_sha256']
+        assert receipt['timeline_sha256'] == before['timeline_sha256']
+        assert receipt['sha256'] == digest({k: v for k, v in receipt.items() if k != 'sha256'})
+        assert run.recording() == before and len(run.speech.calls) == 1
+        repeat = apply({segment: 3}, expected_revision=project['revision'], expected_head_version_id=version['id'])
+        assert repeat.status_code == 409 and 'joint_plan_trailing_unavailable' in repeat.text
+
+
+def test_recording_tail_respects_the_per_scene_and_rounded_film_clock():
+    staged = dict(binding=dict(duration_range_seconds=[0, 60]), recording_first=dict(duration_policy=None))
+    def row(key, seconds):
+        return dict(segment_id=key, alignment=dict(audio_seconds=seconds), leading_seconds=0, trailing_seconds=0)
+
+    apply = JointPlanStore._apply_recording_tails
+    apply(staged, [row('question', 56)], {'question': 4})
+    # Each 28.001 second track consumes 673 frames. The extra 3.99 seconds
+    # still fit in 60 raw seconds but cannot fit in a 1440-frame delivery.
+    with pytest.raises(ServiceError, match='joint_plan_trailing_duration_exceeded'):
+        apply(staged, [row('question', 28.001), row('answer', 28.001)], {'question': 3.99})
+    staged['binding'].clear()
+    with pytest.raises(ServiceError, match='joint_plan_trailing_duration_exceeded'):
+        apply(staged, [row('question', 56.01)], {'question': 4})

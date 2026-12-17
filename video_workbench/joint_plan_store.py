@@ -2181,12 +2181,33 @@ class JointPlanStore:
                 db.execute('UPDATE joint_plan_versions SET document=? WHERE id=?', (_json(version), version_id))
             return adaptation['confirmation']
 
+    @staticmethod
+    def _apply_recording_tails(staged, recordings, tails):
+        """Add production-only holds to the verified handoff, keeping the WAV clock intact."""
+        _require(tails.keys() <= {row['segment_id'] for row in recordings}, 'joint_plan_trailing_invalid')
+        frames = 0
+        for row in recordings:
+            row['trailing_seconds'] = tails.get(row['segment_id'], 0)
+            seconds = row['alignment']['audio_seconds'] + row['leading_seconds'] + row['trailing_seconds']
+            _require(seconds <= 60, 'joint_plan_trailing_duration_exceeded', 409)
+            frames += ceil(seconds * FPS)
+        low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
+        policy = staged['recording_first']['duration_policy']
+        if policy and policy['mode'] == 'maximum':
+            high = min(high, policy['seconds'])
+        _require(low <= frames / FPS <= min(high, MAX_SECONDS), 'joint_plan_trailing_duration_exceeded', 409)
+
     def adopt(self, owner, project_id, request):
         fields = {'expected_revision', 'version_id', 'expected_head_version_id'}
-        _require(type(request) is dict and fields <= set(request) <= fields | {'communication_objectives'}
+        optional = {'communication_objectives', 'trailing_seconds_by_segment'}
+        _require(type(request) is dict and fields <= set(request) <= fields | optional
                  and type(request['expected_revision']) is int and request['expected_revision'] >= 1
                  and (request['expected_head_version_id'] is None or
                       type(request['expected_head_version_id']) is str))
+        tails = request.get('trailing_seconds_by_segment', {})
+        _require(type(tails) is dict and len(tails) <= 24
+                 and all(type(key) is str and _finite_number(value) and 0 <= value <= 10
+                         for key, value in tails.items()), 'joint_plan_trailing_invalid')
         capabilities = self._rendering_capabilities(owner, project_id)
         with self.store.transaction() as db:
             project = self.store._project(db, owner, project_id)
@@ -2230,6 +2251,9 @@ class JointPlanStore:
                          and checked['handoff']['film']['joint_plan_version_id'] == version['id'],
                          'joint_plan_silent_stage_chain_invalid', 409)
             editing_adopted = version['id'] == head['version_id']
+            if tails:
+                _require(not editing_adopted and 'recording_first' in version.get('staged', {}),
+                         'joint_plan_trailing_unavailable', 409)
             if edits:
                 _require('staged_adaptation' not in version, 'joint_plan_staged_objective_refinement_required', 409)
                 version = self._with_edited_objectives(db, owner, project_id, version, edits)
@@ -2309,6 +2333,8 @@ class JointPlanStore:
                     key, records = candidate_recording.for_adoption(db, source, owner, project_id)
                     _require(version['staged']['recording_first']['timeline_sha256'] == key,
                              'candidate_timeline_changed', 409)
+                    if tails:
+                        self._apply_recording_tails(source['staged'], records, tails)
                     adopt_recordings(self.store, db, owner, project, version, key, records)
                     project['joint_plan']['recording_first'] = True
                 applied_binding = self._binding(project)

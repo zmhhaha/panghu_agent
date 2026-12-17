@@ -103,6 +103,17 @@ def test_confirmed_voice_goes_directly_to_modules_with_measured_timing(env, curr
     assert len(children(env, 'film_module_operations')) == 1
 
 
+def test_tail_adds_exactly_four_seconds_before_the_next_scene(env, current):
+    def pause(recordings, shots, rows):
+        env.joint._apply_recording_tails(dict(binding={}, recording_first=dict(duration_policy=None)),
+                                         recordings, {'segment-0': 4})
+    adopt(env, change=pause)
+    run = begin(env)
+    current.assert_called_once()
+    assert [row['cues'][0]['production_seconds'] for row in run['staged_narration']['scenes']] == [.5, 5.875]
+    assert all(op['kind'] == 'recording_adoption' for op in children(env, 'audio_operations'))
+
+
 @pytest.mark.parametrize('change', [
     lambda units, shots, rows: units[1].update(unit_id=units[0]['unit_id']),
     lambda units, shots, rows: units[1].update(wav=wav(seconds=3)),

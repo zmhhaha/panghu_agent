@@ -1383,6 +1383,31 @@ test('resource sidecar updates the same candidate before overall confirmation an
   assert.equal(posts(h).length,0);
 });
 
+test('recording adoption applies only explicit silent tails, with renewed consent and frame rounding', async () => {
+  const h = harness();
+  const plan = version();
+  plan.staged = { recording_first: { status: 'confirmed', units: plan.result.scenes.map(scene => ({
+    segment_id: scene.segment_id, status: 'confirmed', duration_seconds: 1.01,
+  })) } };
+  h.state.data = response([plan]);
+  await h.load();
+  const walk = el => [el, ...el.children.flatMap(walk)];
+  const rows = walk(h.$('joint-plan-review')).filter(el => el.tagName === 'label' && el.textContent.includes('段尾留白'));
+  assert.equal(rows.length, 2);
+  const input = rows[1].children[0], consent = h.$('confirm-joint-plan-adoption');
+  consent.checked = true;
+  input.value = '4';
+  await input.emit('input');
+  assert.equal(consent.checked, false);
+  assert.match(h.$('joint-plan-review').textContent, /6\.08 秒/);
+  await h.panel.adopt();
+  assert.equal(posts(h).length, 0);
+  consent.checked = true;
+  await consent.emit('change');
+  await h.panel.adopt();
+  assert.deepEqual(posts(h)[0].options.body.trailing_seconds_by_segment, { 'worker-takes': 4 });
+});
+
 test('whole-plan adoption requires explicit confirmation and exact revision/head; no media production follows', async () => {
   const h = harness(); h.state.data = response([version()], null, 'old-head'); await h.load();
   await h.panel.adopt(); assert.equal(posts(h).length, 0);

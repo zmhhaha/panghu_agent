@@ -131,6 +131,9 @@ MESSAGES = {
     'joint_plan_operation_in_progress': '项目已有规划任务，请等待完成或申请取消。',
     'joint_plan_technical_retry_unavailable': '本次技术策划已更新或无法重试，请刷新查看当前进度。',
     'joint_plan_stale': '文稿、镜头或配音设置已变化，请基于当前项目重新生成方案。',
+    'joint_plan_trailing_invalid': '请核对分段和结尾留白，每段可设置 0 到 10 秒。',
+    'joint_plan_trailing_unavailable': '只能在首次采用已确认录音的方案时设置段尾留白。',
+    'joint_plan_trailing_duration_exceeded': '加入留白后超出单段或全片时长限制，请缩短留白。',
     'joint_plan_head_conflict': '已采用方案发生变化，请重新读取后核对。',
     'joint_plan_shot_objective_invalid': '请检查逐镜表达目标，旁白摘录须逐字来自本镜旁白。',
     'joint_plan_visual_requires_split': '规划的画面说明过长，请缩短说明或拆分为更短的片段。',
@@ -403,6 +406,10 @@ class ExplanationAdoption(Revision):
 
 class JointPlanAdoption(ExplanationAdoption):
     communication_objectives: dict[str, dict[str, str]] = Field(default_factory=dict, max_length=24)
+    trailing_seconds_by_segment: dict[
+        Annotated[str, Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')],
+        Annotated[float, Field(strict=True, ge=0, le=10, allow_inf_nan=False)],
+    ] = Field(default_factory=dict, max_length=24)
 
 
 class JointPlanRefinement(Fields):
