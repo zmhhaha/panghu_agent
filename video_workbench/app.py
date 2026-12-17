@@ -2161,6 +2161,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_layer_store.graph(owner, project_id, run_id, scene_id, shot_id,
             version_id)
 
+    @app.post('/api/v1/projects/{project_id}/production-layers/composition')
+    @app.post('/api/projects/{project_id}/production-layers/composition')
+    def production_layer_composition(project_id: str, body: dict,
+                                     owner=Depends(identity)):
+        return production_layer_store.composition(owner, project_id,
+            body.get('shot'))
+
     @app.get('/api/v1/production-layers/{layer_record_id}')
     @app.get('/api/production-layers/{layer_record_id}')
     def read_production_layer(layer_record_id: str, owner=Depends(identity)):

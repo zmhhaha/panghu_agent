@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import ServiceError
 from video_workbench.app import create_app
-from video_workbench.production_layers import ProductionLayerStore
+from video_workbench.production_layers import COMPOSITION_SCHEMA, ProductionLayerStore
 from video_workbench.store import Store
 
 
@@ -210,6 +210,36 @@ def test_layer_revision_rejects_missing_and_mismatched_operations(tmp_path):
             rollback_revision_id='missing-revision'), 'layer-revision-bad-rollback')
 
 
+def test_composition_exposes_current_layers_and_redraw_summary(tmp_path):
+    layers, project = setup(tmp_path)
+    layers.create(OWNER, project['id'], request(layer_id='a', order=1),
+        'layer-composition-a')
+    layers.create(OWNER, project['id'], request(layer_id='b', order=2,
+        dependencies=[dict(kind='layer', id='a')]), 'layer-composition-b')
+    base = layers.composition(OWNER, project['id'], shot())
+    assert base['schema'] == COMPOSITION_SCHEMA
+    assert base['revision_id'] is None and base['redraw'] is None
+    assert [row['layer_id'] for row in base['layers']] == ['a', 'b']
+    hidden = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
+        target_layer_id='a'), 'layer-composition-hide')
+    composition = layers.composition(OWNER, project['id'], shot())
+    assert composition['revision_id'] == hidden['id']
+    assert composition['revision_kind'] == 'hide'
+    assert composition['requires_recheck'] is True
+    assert all(row['visible'] is False for row in composition['layers'])
+    assert composition['redraw']['affected_layer_ids'] == ['a', 'b']
+    assert composition['redraw']['affected_frame_count'] == 96
+    assert composition['redraw']['estimated_layer_frame_renders'] == 0
+    assert composition['redraw']['full_shot_redraw'] is True
+    layers.apply(OWNER, project['id'], dict(shot=shot(), kind='rollback',
+        rollback_revision_id=None), 'layer-composition-rollback')
+    restored = layers.composition(OWNER, project['id'], shot())
+    assert restored['revision_kind'] == 'rollback'
+    assert all(row['visible'] for row in restored['layers'])
+    assert restored['redraw']['affected_layer_ids'] == ['a', 'b']
+    assert restored['redraw']['estimated_layer_frame_renders'] == 96
+
+
 def test_layer_revision_routes_list_read_and_split_scope(tmp_path):
     app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
         trusted_hosts={'testserver'})
@@ -236,3 +266,10 @@ def test_layer_revision_routes_list_read_and_split_scope(tmp_path):
         assert listed.status_code == 200 and listed.json()['revisions'] == [revision]
         read = client.get(f"/api/v1/production-layer-revisions/{revision['id']}")
         assert read.status_code == 200 and read.json() == revision
+        composition = client.post(
+            f"/api/v1/projects/{project['id']}/production-layers/composition",
+            json=dict(shot=shot()))
+        assert composition.status_code == 200, composition.text
+        assert composition.json()['revision_id'] == revision['id']
+        assert all(not row['visible'] for row in composition.json()['layers'])
+        assert composition.json()['redraw']['full_shot_redraw'] is True

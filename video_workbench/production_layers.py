@@ -12,6 +12,7 @@ SCHEMA = 'video.production-layer.v1'
 GRAPH_SCHEMA = 'video.production-layer-graph.v1'
 REVISION_SCHEMA = 'video.production-layer-revision.v1'
 SPLIT_SCHEMA = 'video.production-layer-split-scope.v1'
+COMPOSITION_SCHEMA = 'video.production-layer-composition.v1'
 COORDINATES = frozenset({'screen', 'world'})
 SPACES = frozenset({'screen', 'world'})
 DEPENDENCY_KINDS = frozenset({'layer', 'resource'})
@@ -529,3 +530,43 @@ class ProductionLayerStore:
                  json.dumps(document, ensure_ascii=False, sort_keys=True,
                      separators=(',', ':'))))
             return self._public(document, identity=identity, project_id=project_id)
+
+    def composition(self, owner, project_id, shot):
+        shot = _shot(shot)
+        scope = (shot['run_id'], shot['scene_id'], shot['shot_id'], shot['version_id'])
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            rows = self._scope_rows(db, owner, project_id, scope)
+            require(rows, 'production_layer_scope_missing', 404)
+            require(all(document['shot']['input_sha256'] == shot['input_sha256']
+                for _, document in rows), 'production_layer_input_changed', 409)
+            revisions = self._revision_rows(db, owner, project_id)
+            current = next(((identity, document) for identity, _, document in reversed(revisions)
+                if _scope(document) == scope), None)
+            manifest = (deepcopy(current[1]['manifest']) if current is not None
+                else _base_manifest(rows))
+            frame_count = rows[0][1]['shot_frame_count']
+        latest = current[1] if current is not None else None
+        redraw = None
+        if latest is not None:
+            affected_ids = list(latest.get('affected_layer_ids') or ())
+            split = latest.get('split_scope') or {}
+            visible = {row['layer_id']: row for row in manifest if row['visible']}
+            affected_visible = [visible[layer_id] for layer_id in affected_ids
+                if layer_id in visible]
+            affected_frames = sum(row['frame_range']['end_frame']
+                - row['frame_range']['start_frame'] for row in affected_visible)
+            independent = split.get('independent', len(affected_ids) <= 1)
+            redraw = dict(affected_layer_ids=affected_ids,
+                affected_frame_count=split.get('affected_frame_count',
+                    sum(row['frame_range']['end_frame'] - row['frame_range']['start_frame']
+                        for row in manifest if row['layer_id'] in set(affected_ids))),
+                shot_frame_count=frame_count, independent=independent,
+                estimated_layer_frame_renders=affected_frames,
+                full_shot_redraw=not independent)
+        return dict(schema=COMPOSITION_SCHEMA, shot=shot,
+            revision_id=current[0] if current is not None else None,
+            revision_kind=latest.get('kind') if latest is not None else None,
+            requires_recheck=bool(latest.get('requires_recheck'))
+                if latest is not None else False,
+            shot_frame_count=frame_count, layers=manifest, redraw=redraw)

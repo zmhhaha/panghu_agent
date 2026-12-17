@@ -169,7 +169,17 @@ GET  /api/production-layer-revisions/{revision_id}
 POST /api/projects/{project_id}/production-layer-split-scope
 ```
 
-当前只完成修订清单、拆分范围报告和接口；尚未把修订清单交给实际渲染器生成独立预览或合成结果，也没有货币成本估算和整镜重绘执行入口。
+当前只完成修订清单、拆分范围报告、合成视图和接口；尚未把修订清单交给实际渲染器生成独立预览或合成结果，也没有货币成本估算和整镜重绘执行入口。
+
+## 图层合成视图与重绘摘要
+
+`ProductionLayerStore.composition` 按镜头作用域返回当前图层清单和重绘摘要：
+
+- 清单按遮挡次序返回图层 ID、可见性、来源、记录 ID、帧区间、坐标系、锚点、遮罩和依赖，并带上最新修订 ID、修订类型和待复验标记。
+- 重绘摘要列出受影响图层、声明的受影响帧数、镜头总帧数、是否独立、可见受影响图层的预计帧渲染数和整镜重绘提示。
+- 视图只读，不执行实际渲染或独立预览。
+- 提供 `POST /api/projects/{project_id}/production-layers/composition` 和 `/api/v1/...` 路径。
+- `tests/video_workbench/test_production_layers.py` 覆盖基础视图、隐藏/回退后的视图与重绘摘要，以及 HTTP 路径。
 
 ## M3 回归
 
