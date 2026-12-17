@@ -124,7 +124,9 @@ GET  /api/projects/{project_id}/production-layers/graph
 GET  /api/production-layers/{layer_record_id}
 ```
 
-当前只完成图层接口、存储和依赖图；尚未把这些图层接入技术分镜、模块作者、组合清单和实际渲染。清单级隐藏、替换和回退见下一节。
+当前尚未把这些图层接入技术分镜、组合清单、实际渲染和独立图层预览；模块作者交接已完成。清单级隐藏、替换和回退见下一节。
+
+`ProductionLayerStore.scene_graphs` 可按运行、场景和模块版本返回所有镜头的依赖图。生产运行在构建模块作者请求前，用当前模块版本刷新对应场景的 `layer_manifests`，并冻结在运行中；每个场景最多 32 个镜头图。模块作者请求增加 `layer_manifests` 字段，并附带镜头 ID、图层 ID、图层边、资源依赖和缺失依赖的摘要指令。镜头修正流程会先刷新图层的当前版本，修正驱动会保留该字段。没有模块版本时（例如首次模块作者）不携带图层清单。
 
 ## 图层清单修订
 
@@ -156,5 +158,6 @@ POST /api/projects/{project_id}/production-layer-split-scope
 - 换鞋色被拒绝：对象再登场引用只允许 `scale` 时，`color` 变化被拒绝，`scale` 变化通过；对象引用同时提供 `POST /api/production-references/{reference_id}/check-change` 入口。
 - 故意跳位、换手和光照突变：连续性检查逐字段定位 `stance`、`props`、`lighting` 的未声明变化，补充说明后记为已声明。
 - 跨段引用交接：生产运行按场景镜头冻结引用，第一个场景的模块作者请求包含完整引用和摘要指令，第二个场景不包含；修正驱动保留该字段。
+- 图层作者交接：生产运行按场景和当前模块版本冻结图层图，匹配场景的模块作者请求包含 `layer_manifests` 和摘要指令，其他场景不携带。
 
 这些回归验证的是契约、存储和当前接线，不是第九段真实渲染、真实跨段引用或实际用户的观看质量。

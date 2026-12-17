@@ -15,6 +15,7 @@ from video_workbench.app import create_app
 from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.motion_store import MotionStore
 from video_workbench.production import Production
+from video_workbench.production_layers import ProductionLayerStore
 from video_workbench.production_references import ProductionReferenceStore
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_run_workflow import ProductionRunWorkflow
@@ -981,3 +982,35 @@ def test_cross_shot_references_are_frozen_into_the_matching_scene_request(env):
     assert reference['id'] in first['instruction']
     assert 'cross_shot_references' not in second
     assert reference['id'] not in second['instruction']
+
+
+def layer_request(run, shot_id='shot-0', version_id='module-v1'):
+    return dict(shot=dict(run_id=run['id'],
+        scene_id=run['items'][0]['scene_id'], shot_id=shot_id,
+        version_id=version_id, input_sha256='a' * 64),
+        layer=dict(layer_id='role',
+            frame_range=dict(start_frame=0, end_frame=24, clock='shot'),
+            coordinate_system=dict(name='screen',
+                viewport=dict(width=1080, height=1920)),
+            anchors=[dict(id='eye', space='screen', point=[100.0, 200.0])],
+            occlusion_order=1, masks=['mask-1'], dependencies=[]),
+        shot_frame_count=96)
+
+
+def test_layer_manifests_reach_the_matching_scene_module_request(env):
+    layers = ProductionLayerStore(env.store)
+    env.runs.layer_store = layers
+    run = begin(env)
+    run['owner'] = OWNER
+    run['items'][0]['module_version_id'] = 'module-v1'
+    layers.create(OWNER, env.project['id'], layer_request(run), 'layer-run-1')
+    env.runs._refresh_layer_manifests(run, 0)
+    run.update(film=dict(scenes=[dict(id=item['scene_id']) for item in run['items']]),
+        film_sha256='a' * 64, module_targets=[{} for _ in run['items']],
+        film_creation_configuration=dict(configuration_sha256='b' * 64))
+    first = ProductionRunStore._film_module_request(run, 0, 1)
+    second = ProductionRunStore._film_module_request(run, 1, 1)
+    assert first['layer_manifests'][0]['scope']['shot_id'] == 'shot-0'
+    assert first['layer_manifests'][0]['layers'][0]['layer_id'] == 'role'
+    assert 'shot-0' in first['instruction']
+    assert 'layer_manifests' not in second

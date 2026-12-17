@@ -741,7 +741,8 @@ class FilmCreationStore:
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
-             'predecessor_cut_placement', 'art_lock', 'cross_shot_references'})
+             'predecessor_cut_placement', 'art_lock', 'cross_shot_references',
+             'layer_manifests'})
         if 'cross_shot_references' in request:
             references = request['cross_shot_references']
             require(type(references) is list and len(references) <= 16
@@ -749,6 +750,12 @@ class FilmCreationStore:
                     and type(row.get('mode')) is str and type(row.get('source')) is dict
                     and type(row.get('target')) is dict for row in references),
                 'film_cross_shot_references_invalid')
+        if 'layer_manifests' in request:
+            manifests = request['layer_manifests']
+            require(type(manifests) is list and len(manifests) <= 32
+                and all(type(row) is dict and type(row.get('scope')) is dict
+                    and type(row.get('layers')) is list for row in manifests),
+                'film_layer_manifests_invalid')
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
         art_lock = request.get('art_lock')

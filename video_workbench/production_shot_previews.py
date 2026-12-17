@@ -290,6 +290,9 @@ class ProductionShotPreviews:
             if 'correction_revision' not in state:
                 state.update(correction_revision=project['revision'], status='correction_queued')
                 runs._save(run)
+            refresh_layers = getattr(runs, '_refresh_layer_manifests', None)
+            if refresh_layers is not None:
+                refresh_layers(run, index)
             request = runs._film_module_request(run, index, state['correction_revision'])
             if not placed:
                 request['base_module_version_id'] = state['original_version_id']

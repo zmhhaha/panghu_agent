@@ -1200,16 +1200,16 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                                        os.environ.get('VIDEO_PROJECT_HISTORY_SCOPE'))
     production_prefab_store = ProductionPrefabStore(store)
     production_reference_store = ProductionReferenceStore(store)
+    production_layer_store = ProductionLayerStore(store)
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace, resource_prefab_store=production_prefab_store,
-        reference_store=production_reference_store)
+        reference_store=production_reference_store, layer_store=production_layer_store)
     production_animatic_store = ProductionAnimaticStore(store)
     production_run_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
     production_revision_budget_store = ProductionRevisionBudgetStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
-    production_layer_store = ProductionLayerStore(store)
     production_task_store = ProductionTaskStore(store)
     production_task_execution_store = ProductionTaskExecutionStore(store)
     production_engine_comparison_store = ProductionEngineComparisonStore(store)

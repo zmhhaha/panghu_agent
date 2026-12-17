@@ -51,7 +51,7 @@ def packed(value):
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
             resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None,
-            resource_prefab_store=None, reference_store=None):
+            resource_prefab_store=None, reference_store=None, layer_store=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
@@ -59,6 +59,7 @@ class ProductionRunStore:
         self.workspace = workspace
         self.animatic_store = animatic_store
         self.reference_store = reference_store
+        self.layer_store = layer_store
         self.shot_previews = None
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
@@ -2881,6 +2882,7 @@ class ProductionRunStore:
         if phase == 'audio':
             return dict(expected_revision=revision)
         if phase == 'module':
+            self._refresh_layer_manifests(run, index)
             if index:
                 self._frozen_module_package(run, index - 1)
             return self._film_module_request(run, index, revision)
@@ -3068,6 +3070,41 @@ class ProductionRunStore:
         require(len(block) <= 6000, 'production_run_reference_instruction_too_large', 413)
         return block
 
+    def _refresh_layer_manifests(self, run, index):
+        scene_id = run['items'][index]['scene_id']
+        version_id = run['items'][index].get('module_version_id')
+        manifests = run.get('layer_manifests')
+        if self.layer_store is None or not version_id:
+            if manifests:
+                manifests.pop(scene_id, None)
+            return
+        graphs = self.layer_store.scene_graphs(run['owner'], run['project_id'],
+            run['id'], scene_id, version_id)
+        require(len(graphs) <= 32, 'production_run_layer_manifest_limit', 413)
+        if graphs:
+            run.setdefault('layer_manifests', {})[scene_id] = graphs
+        elif manifests:
+            manifests.pop(scene_id, None)
+
+    @staticmethod
+    def _layer_instruction(run, index):
+        manifests = (run.get('layer_manifests') or {}).get(
+            run['items'][index]['scene_id']) or []
+        if not manifests:
+            return ''
+        rows = []
+        for row in manifests:
+            rows.append(dict(shot_id=row['scope']['shot_id'],
+                layer_ids=[layer['layer_id'] for layer in row.get('layers', [])],
+                layer_edges=row.get('layer_edges', []),
+                resource_dependencies=row.get('resource_dependencies', []),
+                missing_layer_dependencies=row.get('missing_layer_dependencies', [])))
+        block = ('Use these layer manifests for the matching shots. Their geometry, '
+                 'coordinate systems, anchors, occlusion, masks and dependencies are in '
+                 'layer_manifests.\n' + packed(rows))
+        require(len(block) <= 6000, 'production_run_layer_instruction_too_large', 413)
+        return block
+
     @staticmethod
     def _film_module_request(run, index, revision):
         """Pure request bytes shared by admission and read-only recovery checks."""
@@ -3090,6 +3127,9 @@ class ProductionRunStore:
         reference_instruction = ProductionRunStore._reference_instruction(run, index)
         if reference_instruction:
             result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], reference_instruction)))
+        layer_instruction = ProductionRunStore._layer_instruction(run, index)
+        if layer_instruction:
+            result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], layer_instruction)))
         if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
             route = run['rendering_route']['scenes'][index]
             require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)
@@ -3108,6 +3148,9 @@ class ProductionRunStore:
         cross_shot = (run.get('cross_shot_references') or {}).get(run['items'][index]['scene_id'])
         if cross_shot:
             result['cross_shot_references'] = deepcopy(cross_shot)
+        layer_manifests = (run.get('layer_manifests') or {}).get(run['items'][index]['scene_id'])
+        if layer_manifests:
+            result['layer_manifests'] = deepcopy(layer_manifests)
         return result
 
     def _start_narration_child(self, run, intent, request):

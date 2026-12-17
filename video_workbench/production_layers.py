@@ -339,14 +339,8 @@ class ProductionLayerStore:
             return [self._public(document, identity=identity, project_id=row_project)
                 for identity, row_project, document in self._documents(db, owner, project_id)]
 
-    def graph(self, owner, project_id, run_id, scene_id, shot_id, version_id):
-        require(all(type(value) is str and value for value in
-            (run_id, scene_id, shot_id, version_id)), 'production_layer_scope_invalid')
-        scope = (run_id, scene_id, shot_id, version_id)
-        with self.store.transaction() as db:
-            self.store._project(db, owner, project_id)
-            documents = [document for _, _, document in self._documents(db, owner, project_id)
-                if _scope(document) == scope]
+    @staticmethod
+    def _graph_documents(documents, scope):
         layers = []
         edges, resources, missing = [], [], []
         layer_ids = {document['layer']['layer_id'] for document in documents}
@@ -365,9 +359,37 @@ class ProductionLayerStore:
                 else:
                     missing.append(dict(layer=layer['layer_id'],
                         dependency=dependency['id']))
-        return dict(schema=GRAPH_SCHEMA, scope=dict(run_id=run_id, scene_id=scene_id,
-            shot_id=shot_id, version_id=version_id), layers=layers, layer_edges=edges,
-            resource_dependencies=resources, missing_layer_dependencies=missing)
+        return dict(schema=GRAPH_SCHEMA, scope=scope, layers=layers,
+            layer_edges=edges, resource_dependencies=resources,
+            missing_layer_dependencies=missing)
+
+    def graph(self, owner, project_id, run_id, scene_id, shot_id, version_id):
+        require(all(type(value) is str and value for value in
+            (run_id, scene_id, shot_id, version_id)), 'production_layer_scope_invalid')
+        scope = (run_id, scene_id, shot_id, version_id)
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            documents = [document for _, _, document in self._documents(db, owner, project_id)
+                if _scope(document) == scope]
+        return self._graph_documents(documents, dict(run_id=run_id, scene_id=scene_id,
+            shot_id=shot_id, version_id=version_id))
+
+    def scene_graphs(self, owner, project_id, run_id, scene_id, version_id):
+        require(all(type(value) is str and value for value in
+            (run_id, scene_id, version_id)), 'production_layer_scope_invalid')
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            documents = [document for _, _, document in self._documents(db, owner, project_id)
+                if document['shot']['run_id'] == run_id
+                and document['shot']['scene_id'] == scene_id
+                and document['shot']['version_id'] == version_id]
+        result = []
+        for shot_id in sorted({document['shot']['shot_id'] for document in documents}):
+            result.append(self._graph_documents([document for document in documents
+                if document['shot']['shot_id'] == shot_id],
+                dict(run_id=run_id, scene_id=scene_id, shot_id=shot_id,
+                    version_id=version_id)))
+        return result
 
     def _scope_rows(self, db, owner, project_id, scope):
         return [(identity, document) for identity, _, document in
