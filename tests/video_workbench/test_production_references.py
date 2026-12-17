@@ -6,7 +6,8 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import ServiceError
 from video_workbench.app import create_app
-from video_workbench.production_references import ProductionReferenceStore
+from video_workbench.production_references import (FOLLOW_UP_SCHEMA,
+    SOURCE_IDENTITY_FIELDS, ProductionReferenceStore)
 from video_workbench.store import Store
 
 
@@ -236,3 +237,100 @@ def test_reference_routes_record_and_read_a_reference(tmp_path):
             f"/api/v1/production-references/{object_reference.json()['id']}/check-change",
             json=dict(changes={'scale': 1.1}))
         assert accepted.status_code == 200 and accepted.json()['accepted'] is True
+
+
+def test_reference_follow_up_records_explicit_decision_and_keeps_references(tmp_path):
+    references, (project,) = setup(tmp_path)
+    created = references.create(OWNER, project['id'], for_project(project),
+        'reference-follow-up-1')
+    source = {key: created['source'][key] for key in SOURCE_IDENTITY_FIELDS}
+    follow = references.follow_up(OWNER, project['id'], dict(source=source,
+        new_input_sha256='f' * 64,
+        reason='Review approved the new source.'), 'reference-follow-up-1')
+    assert follow['schema'] == FOLLOW_UP_SCHEMA
+    assert follow['source'] == source
+    assert follow['current_input_sha256'] == 'a' * 64
+    assert follow['new_input_sha256'] == 'f' * 64
+    assert follow['changed'] is True
+    assert follow['reference_ids'] == [created['id']]
+    assert follow['targets'][0]['shot_id'] == created['target']['shot_id']
+    assert follow['seams'][0]['target_range'] == created['target']['target_range']
+    assert follow['reason'] == 'Review approved the new source.'
+    assert follow['status'] == 'recorded'
+    assert references.get(OWNER, created['id']) == created
+    assert references.get_follow_up(OWNER, follow['id']) == follow
+    assert references.list_follow_ups(OWNER, project['id']) == [follow]
+
+
+def test_reference_follow_up_is_idempotent_and_rejects_unchanged_source(tmp_path):
+    references, (project,) = setup(tmp_path)
+    created = references.create(OWNER, project['id'], for_project(project),
+        'reference-follow-up-idem')
+    source = {key: created['source'][key] for key in SOURCE_IDENTITY_FIELDS}
+    payload = dict(source=source, new_input_sha256='f' * 64,
+        reason='Review approved the new source.')
+    first = references.follow_up(OWNER, project['id'], payload,
+        'reference-follow-up-idem')
+    again = references.follow_up(OWNER, project['id'], payload,
+        'reference-follow-up-idem')
+    assert again['id'] == first['id']
+    with pytest.raises(ServiceError, match='production_reference_idempotency_conflict'):
+        references.follow_up(OWNER, project['id'], dict(payload,
+            reason='A different decision.'), 'reference-follow-up-idem')
+    with pytest.raises(ServiceError, match='production_reference_follow_up_unchanged'):
+        references.follow_up(OWNER, project['id'], dict(payload,
+            new_input_sha256='a' * 64), 'reference-follow-up-unchanged')
+    with pytest.raises(ServiceError, match='production_reference_follow_up_nothing'):
+        references.follow_up(OWNER, project['id'], dict(payload,
+            source=dict(source, shot_id='shot-unused')), 'reference-follow-up-none')
+
+
+def test_reference_follow_up_only_includes_the_requested_target_project(tmp_path):
+    references, (first, second) = setup(tmp_path, projects=2)
+    first_ref = references.create(OWNER, first['id'], for_project(first),
+        'reference-follow-up-scope-1')
+    second_ref = references.create(OWNER, second['id'], request('frame_replay',
+        source_project=first['id'], target_project=second['id'],
+        target_shot='target-2', grant_id='grant-1'),
+        'reference-follow-up-scope-2')
+    source = {key: first_ref['source'][key] for key in SOURCE_IDENTITY_FIELDS}
+    first_follow = references.follow_up(OWNER, first['id'], dict(source=source,
+        new_input_sha256='f' * 64, reason='Follow up the first target.'),
+        'reference-follow-up-scope-1')
+    second_follow = references.follow_up(OWNER, second['id'], dict(source=source,
+        new_input_sha256='e' * 64, reason='Follow up the second target.'),
+        'reference-follow-up-scope-2')
+    assert first_follow['reference_ids'] == [first_ref['id']]
+    assert {row['project_id'] for row in first_follow['targets']} == {first['id']}
+    assert second_follow['reference_ids'] == [second_ref['id']]
+    assert {row['project_id'] for row in second_follow['targets']} == {second['id']}
+
+
+def test_reference_follow_up_http_routes(tmp_path):
+    app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver',
+                    headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='references',
+            script='write')).json()
+        created = client.post(
+            f"/api/v1/projects/{project['id']}/production-references",
+            json=for_project(project),
+            headers={'Idempotency-Key': 'reference-follow-up-http-create'})
+        assert created.status_code == 201, created.text
+        reference = created.json()
+        source = {key: reference['source'][key] for key in SOURCE_IDENTITY_FIELDS}
+        follow = client.post(
+            f"/api/v1/projects/{project['id']}/production-references/follow-up",
+            json=dict(source=source, new_input_sha256='f' * 64,
+                reason='Review approved the new source.'),
+            headers={'Idempotency-Key': 'reference-follow-up-http-1'})
+        assert follow.status_code == 201, follow.text
+        listed = client.get(
+            f"/api/v1/projects/{project['id']}/production-reference-follow-ups")
+        assert listed.status_code == 200
+        assert listed.json()['follow_ups'] == [follow.json()]
+        read = client.get(
+            f"/api/v1/production-reference-follow-ups/{follow.json()['id']}")
+        assert read.status_code == 200 and read.json() == follow.json()

@@ -10,6 +10,7 @@ from agent_service.contracts import ServiceError, digest
 SCHEMA = 'video.production-reference.v1'
 GRAPH_SCHEMA = 'video.production-reference-graph.v1'
 IMPACT_SCHEMA = 'video.production-reference-impact.v1'
+FOLLOW_UP_SCHEMA = 'video.production-reference-follow-up.v1'
 CHANGE_SCHEMA = 'video.production-reference-change.v1'
 MODES = frozenset({'frame_replay', 'action_replay', 'object_reentry'})
 APPROVAL_STATUSES = frozenset({'approved', 'draft', 'continued', 'unselected'})
@@ -228,7 +229,13 @@ class ProductionReferenceStore:
                     idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
                     document TEXT NOT NULL, UNIQUE(owner, idempotency_key));
                 CREATE INDEX IF NOT EXISTS production_shot_reference_project
-                    ON production_shot_references(project_id);''')
+                    ON production_shot_references(project_id);
+                CREATE TABLE IF NOT EXISTS production_reference_follow_ups (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+                    document TEXT NOT NULL, UNIQUE(owner, idempotency_key));
+                CREATE INDEX IF NOT EXISTS production_reference_follow_up_project
+                    ON production_reference_follow_ups(owner, project_id);''')
 
     @staticmethod
     def _public(document, *, identity=None, project_id=None):
@@ -374,6 +381,75 @@ class ProductionReferenceStore:
         return dict(report, new_input_sha256=new_input_sha256,
             current_input_sha256=current,
             changed=bool(report['count'] and current != new_input_sha256))
+
+    def follow_up(self, owner, project_id, request, idem):
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_reference_idempotency_invalid')
+        require(type(request) is dict and set(request) == {
+            'source', 'new_input_sha256', 'reason'},
+            'production_reference_follow_up_invalid')
+        source = _source_identity(request['source'])
+        new_input_sha256 = _sha(request['new_input_sha256'])
+        reason = _text(request['reason'], 4000)
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+        report = self.upgrade_impact(owner, source, new_input_sha256)
+        references = [row for row in report['references']
+            if row['target']['project_id'] == project_id]
+        targets = [row for row in report['targets']
+            if row['project_id'] == project_id]
+        require(references, 'production_reference_follow_up_nothing', 409)
+        require(report['changed'], 'production_reference_follow_up_unchanged', 409)
+        document = dict(schema=FOLLOW_UP_SCHEMA, project_id=project_id,
+            source=source,
+            current_input_sha256=report['current_input_sha256'],
+            new_input_sha256=new_input_sha256, changed=True,
+            reference_ids=[row['reference_id'] for row in references],
+            references=deepcopy(references), targets=deepcopy(targets),
+            seams=[dict(project_id=row['target']['project_id'],
+                segment_id=row['target']['segment_id'],
+                shot_id=row['target']['shot_id'],
+                target_range=deepcopy(row['target_range']),
+                event_mapping=deepcopy(row['event_mapping']))
+                for row in references],
+            reason=reason, status='recorded')
+        fingerprint = digest(dict(project_id=project_id, request=dict(
+            source=source, new_input_sha256=new_input_sha256, reason=reason)))
+        with self.store.transaction() as db:
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_reference_follow_ups '
+                'WHERE owner=? AND idempotency_key=?', (owner, idem)).fetchone()
+            if existing is not None:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_reference_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']),
+                    identity=existing['id'], project_id=project_id)
+            identity = str(uuid4())
+            db.execute('INSERT INTO production_reference_follow_ups VALUES '
+                '(?,?,?,?,?,?)', (identity, owner, project_id, idem,
+                    fingerprint, json.dumps(document, ensure_ascii=False,
+                        sort_keys=True, separators=(',', ':'))))
+            return self._public(document, identity=identity,
+                project_id=project_id)
+
+    def list_follow_ups(self, owner, project_id):
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            rows = db.execute('SELECT id, project_id, document '
+                'FROM production_reference_follow_ups '
+                'WHERE owner=? AND project_id=? ORDER BY rowid',
+                (owner, project_id)).fetchall()
+        return [self._public(json.loads(row['document']), identity=row['id'],
+            project_id=row['project_id']) for row in rows]
+
+    def get_follow_up(self, owner, follow_up_id):
+        with self.store.transaction() as db:
+            row = db.execute('SELECT id, project_id, document '
+                'FROM production_reference_follow_ups WHERE id=? AND owner=?',
+                (follow_up_id, owner)).fetchone()
+        require(row is not None, 'production_reference_follow_up_not_found', 404)
+        return self._public(json.loads(row['document']), identity=row['id'],
+            project_id=row['project_id'])
 
     def check_object_changes(self, owner, reference_id, changes):
         changes = _changes(changes)

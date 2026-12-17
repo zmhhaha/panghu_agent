@@ -2106,6 +2106,31 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 body['new_input_sha256'])
         return production_reference_store.impact(owner, body['source'])
 
+    @app.post('/api/v1/projects/{project_id}/production-references/follow-up',
+              status_code=201)
+    @app.post('/api/projects/{project_id}/production-references/follow-up',
+              status_code=201)
+    def production_reference_follow_up(project_id: str, body: dict,
+                                       owner=Depends(mutation),
+                                       idempotency_key: str | None = Header(
+                                           default=None,
+                                           alias='Idempotency-Key')):
+        return production_reference_store.follow_up(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-reference-follow-ups')
+    @app.get('/api/projects/{project_id}/production-reference-follow-ups')
+    def production_reference_follow_ups(project_id: str,
+                                        owner=Depends(identity)):
+        return dict(follow_ups=production_reference_store.list_follow_ups(
+            owner, project_id))
+
+    @app.get('/api/v1/production-reference-follow-ups/{follow_up_id}')
+    @app.get('/api/production-reference-follow-ups/{follow_up_id}')
+    def production_reference_follow_up_get(follow_up_id: str,
+                                           owner=Depends(identity)):
+        return production_reference_store.get_follow_up(owner, follow_up_id)
+
     @app.post('/api/v1/projects/{project_id}/production-layers', status_code=201)
     @app.post('/api/projects/{project_id}/production-layers', status_code=201)
     def create_production_layer(project_id: str, body: dict, owner=Depends(mutation),
