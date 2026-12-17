@@ -9,8 +9,10 @@ from agent_service.contracts import ServiceError, digest
 
 SCHEMA = 'video.production-reference.v1'
 GRAPH_SCHEMA = 'video.production-reference-graph.v1'
+IMPACT_SCHEMA = 'video.production-reference-impact.v1'
 MODES = frozenset({'frame_replay', 'action_replay', 'object_reentry'})
 APPROVAL_STATUSES = frozenset({'approved', 'draft', 'continued', 'unselected'})
+SOURCE_IDENTITY_FIELDS = ('project_id', 'run_id', 'version_id', 'segment_id', 'shot_id')
 _SHA = re.compile(r'[0-9a-f]{64}')
 
 
@@ -164,6 +166,14 @@ def validate_request(value):
         authorization=_authorization(value['authorization'], source, target))
 
 
+def _source_identity(value):
+    require(type(value) is dict and set(value) == set(SOURCE_IDENTITY_FIELDS),
+        'production_reference_source_identity_invalid')
+    for key in SOURCE_IDENTITY_FIELDS:
+        _text(value[key])
+    return deepcopy(value)
+
+
 def _node(reference):
     return (reference['project_id'], reference['segment_id'], reference['shot_id'])
 
@@ -314,3 +324,36 @@ class ProductionReferenceStore:
         require(len(order) == len(nodes), 'production_reference_cycle', 409)
         return dict(schema=GRAPH_SCHEMA, nodes=[_node_dict(node) for node in nodes],
             edges=edges, order=[_node_dict(node) for node in order])
+
+    def impact(self, owner, source):
+        identity = _source_identity(source)
+        with self.store.transaction() as db:
+            rows = self._documents(db, owner)
+        matches = [(reference_id, document) for reference_id, _, document in rows
+            if all(document['source'][key] == identity[key] for key in SOURCE_IDENTITY_FIELDS)]
+        if not matches:
+            return dict(schema=IMPACT_SCHEMA, source=identity, input_sha256=None,
+                references=[], targets=[], count=0)
+        digests = {document['source']['input_sha256'] for _, document in matches}
+        require(len(digests) == 1, 'production_reference_source_changed', 409)
+        references, targets, seen = [], [], set()
+        for reference_id, document in matches:
+            references.append(dict(reference_id=reference_id, mode=document['mode'],
+                source_range=deepcopy(document['source']['source_range']),
+                target=deepcopy(document['target']),
+                target_range=deepcopy(document['target']['target_range']),
+                event_mapping=deepcopy(document['target']['event_mapping'])))
+            node = _node(document['target'])
+            if node not in seen:
+                seen.add(node)
+                targets.append(_node_dict(node))
+        return dict(schema=IMPACT_SCHEMA, source=identity, input_sha256=next(iter(digests)),
+            references=references, targets=targets, count=len(references))
+
+    def upgrade_impact(self, owner, source, new_input_sha256):
+        _sha(new_input_sha256)
+        report = self.impact(owner, source)
+        current = report.get('input_sha256')
+        return dict(report, new_input_sha256=new_input_sha256,
+            current_input_sha256=current,
+            changed=bool(report['count'] and current != new_input_sha256))

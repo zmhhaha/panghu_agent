@@ -167,6 +167,30 @@ def test_project_graph_returns_edges_and_topological_order(tmp_path):
     assert order.index('a') < order.index('b') < order.index('c')
 
 
+def test_source_impact_lists_all_targets_and_upgrade_does_not_rewrite_references(tmp_path):
+    references, (first, second) = setup(tmp_path, projects=2)
+    same = references.create(OWNER, first['id'], for_project(first, target_shot='shot-2'),
+        'reference-impact-same')
+    references.create(OWNER, second['id'],
+        request(source_project=first['id'], target_project=second['id'],
+            target_shot='shot-3', grant_id='grant-1'), 'reference-impact-cross')
+    identity = dict(project_id=first['id'], run_id='run-1', version_id='module-1',
+        segment_id='segment-a', shot_id='shot-1')
+    report = references.impact(OWNER, identity)
+    assert report['count'] == 2
+    assert {row['target']['project_id'] for row in report['references']} == {
+        first['id'], second['id']}
+    assert report['input_sha256'] == 'a' * 64
+    upgraded = references.upgrade_impact(OWNER, identity, 'f' * 64)
+    assert upgraded['changed'] is True
+    assert upgraded['current_input_sha256'] == 'a' * 64
+    assert upgraded['new_input_sha256'] == 'f' * 64
+    assert references.get(OWNER, same['id'])['source']['input_sha256'] == 'a' * 64
+    assert references.upgrade_impact(OWNER, identity, 'a' * 64)['changed'] is False
+    unused = references.impact(OWNER, dict(identity, shot_id='shot-unused'))
+    assert unused['count'] == 0 and unused['targets'] == []
+
+
 def test_reference_routes_record_and_read_a_reference(tmp_path):
     app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
         trusted_hosts={'testserver'})
@@ -185,3 +209,15 @@ def test_reference_routes_record_and_read_a_reference(tmp_path):
         assert read.status_code == 200 and read.json() == reference
         graph = client.get(f"/api/v1/projects/{project['id']}/production-references/graph")
         assert graph.status_code == 200 and graph.json()['edges'][0]['reference_id'] == reference['id']
+        impact = client.post(
+            f"/api/v1/projects/{project['id']}/production-references/impact",
+            json=dict(source={key: reference['source'][key] for key in (
+                'project_id', 'run_id', 'version_id', 'segment_id', 'shot_id')}))
+        assert impact.status_code == 200, impact.text
+        assert impact.json()['count'] == 1
+        upgraded = client.post(
+            f"/api/v1/projects/{project['id']}/production-references/impact",
+            json=dict(source={key: reference['source'][key] for key in (
+                'project_id', 'run_id', 'version_id', 'segment_id', 'shot_id')},
+                new_input_sha256='f' * 64))
+        assert upgraded.status_code == 200 and upgraded.json()['changed'] is True

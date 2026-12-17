@@ -1995,6 +1995,21 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             store._project(db, owner, project_id)
         return production_reference_store.graph(owner, project_id)
 
+    @app.post('/api/v1/projects/{project_id}/production-references/impact')
+    @app.post('/api/projects/{project_id}/production-references/impact')
+    def production_reference_impact(project_id: str, body: dict, owner=Depends(identity)):
+        if (type(body) is not dict or 'source' not in body
+                or set(body) - {'source', 'new_input_sha256'}
+                or type(body['source']) is not dict
+                or body['source'].get('project_id') != project_id):
+            raise ServiceError('production_reference_impact_invalid', 422)
+        with store.transaction() as db:
+            store._project(db, owner, project_id)
+        if 'new_input_sha256' in body:
+            return production_reference_store.upgrade_impact(owner, body['source'],
+                body['new_input_sha256'])
+        return production_reference_store.impact(owner, body['source'])
+
     @app.get('/api/v1/production-references/{reference_id}')
     @app.get('/api/production-references/{reference_id}')
     def read_production_reference(reference_id: str, owner=Depends(identity)):
