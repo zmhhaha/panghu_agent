@@ -61,6 +61,7 @@ from .production_references import ProductionReferenceStore
 from .production_layers import ProductionLayerStore
 from .production_tasks import ProductionTaskStore
 from .production_task_execution import ProductionTaskExecutionStore
+from .production_prefabs import ProductionPrefabStore
 from .visual_reference import ProductionReferenceUseStore, VisualReferenceSearch
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
@@ -1206,6 +1207,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_layer_store = ProductionLayerStore(store)
     production_task_store = ProductionTaskStore(store)
     production_task_execution_store = ProductionTaskExecutionStore(store)
+    production_prefab_store = ProductionPrefabStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1370,6 +1372,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_layer_store = production_layer_store
     app.state.production_task_store = production_task_store
     app.state.production_task_execution_store = production_task_execution_store
+    app.state.production_prefab_store = production_prefab_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -2198,6 +2201,42 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                          alias='Idempotency-Key')):
         return production_task_execution_store.collapse(owner, project_id, run_id, body,
             idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/production-prefabs', status_code=201)
+    @app.post('/api/projects/{project_id}/production-prefabs', status_code=201)
+    def record_production_prefab(project_id: str, body: dict, owner=Depends(mutation),
+                                 idempotency_key: str | None = Header(default=None,
+                                     alias='Idempotency-Key')):
+        return production_prefab_store.record(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-prefabs')
+    @app.get('/api/projects/{project_id}/production-prefabs')
+    def list_production_prefabs(project_id: str, owner=Depends(identity)):
+        return dict(prefabs=production_prefab_store.list(owner, project_id))
+
+    @app.get('/api/v1/production-prefabs/{prefab_id}')
+    @app.get('/api/production-prefabs/{prefab_id}')
+    def read_production_prefab(prefab_id: str, owner=Depends(identity)):
+        return production_prefab_store.get(owner, prefab_id)
+
+    @app.post('/api/v1/projects/{project_id}/production-prefabs/{prefab_id}/compositions',
+        status_code=201)
+    @app.post('/api/projects/{project_id}/production-prefabs/{prefab_id}/compositions',
+        status_code=201)
+    def compose_production_prefab(project_id: str, prefab_id: str, body: dict,
+                                  owner=Depends(mutation),
+                                  idempotency_key: str | None = Header(default=None,
+                                      alias='Idempotency-Key')):
+        return production_prefab_store.compose(owner, project_id, prefab_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-prefabs/{prefab_id}/compositions')
+    @app.get('/api/projects/{project_id}/production-prefabs/{prefab_id}/compositions')
+    def list_production_prefab_compositions(project_id: str, prefab_id: str,
+                                            owner=Depends(identity)):
+        return dict(compositions=production_prefab_store.compositions(
+            owner, project_id, prefab_id))
 
     @app.get('/api/v1/production-tasks/{record_id}')
     @app.get('/api/production-tasks/{record_id}')

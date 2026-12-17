@@ -67,6 +67,29 @@ M4.1.1 现在有一个持久化的、不可变的任务信封，供后续角色�
 
 当前只记录切换和取消状态，不会自动创建新的单 Agent 任务，也不会停止正在运行的 worker。
 
+## 统一预制协议
+
+资源计划节点现在可以按统一预制协议登记为不可变预制记录：
+
+- 预制使用资源计划节点定义和输出校验；节点定义中的 placement 不进入内容身份。
+- 缓存键包含节点内容定义、全部依赖预制键、身份来源和来源摘要，不包含 placement。
+- 记录身份来源、来源摘要、重建条件、构建时间、合成质量和成本。
+- 预制记录按缓存键去重；同一缓存键但内容或输出变化被拒绝。
+- placement 单独保存为不可变合成记录；更换 placement 只新增合成记录，不重建预制。
+- 合成记录按预制和 placement 去重；支持幂等键和按预制列出全部合成。
+
+接口同时注册 `/api/...` 与 `/api/v1/...`：
+
+```text
+POST /api/projects/{project_id}/production-prefabs
+GET  /api/projects/{project_id}/production-prefabs
+GET  /api/production-prefabs/{prefab_id}
+POST /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
+GET  /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
+```
+
+当前预制协议是独立契约和存储，尚未接入生产资源计划执行、实际渲染缓存或放置后的合成管线。
+
 ## 接口
 
 接口同时注册 `/api/...` 与 `/api/v1/...`：
@@ -84,8 +107,13 @@ POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/co
 POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/fail
 POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/retry
 POST /api/projects/{project_id}/production-task-runs/{run_id}/collapse
+POST /api/projects/{project_id}/production-prefabs
+GET  /api/projects/{project_id}/production-prefabs
+GET  /api/production-prefabs/{prefab_id}
+POST /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
+GET  /api/projects/{project_id}/production-prefabs/{prefab_id}/compositions
 ```
 
 ## 限制
 
-任务信封、拆分计划和执行账本尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 的实际任务创建、统一预制协议、能力准入或引擎组合对照；4.1.2b 及后续任务继续保持未勾选。
+任务信封、拆分计划、执行账本和预制协议尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 的实际任务创建、生产资源计划执行后的预制登记、实际渲染缓存、能力准入或引擎组合对照；4.1.2b、4.1.4b 及后续任务继续保持未勾选。
