@@ -46,6 +46,26 @@ POST /api/review-passes/{review_id}/findings
 
 这些接口同样同时注册 `/api/...` 与 `/api/v1/...`。当前没有把审阅调用接入模型网关，也没有实现工作台观看、复述和材料展示页面。
 
+## 视觉参考检索与采用记录
+
+新增 `video_workbench/visual_reference.py`：
+
+- 按问题检索图片库、视频库、效果库和 WikiSkill。图片/视频/效果经已配置的 Method Lab 客户端读取；WikiSkill 优先读取动画 WikiSkill 当前发布的技能包，没有该接口时回退到叙事分镜技能检索。未配置的来源返回 `available=false`，不会伪造结果。
+- 检索结果只给出候选来源、版本、标题、摘要和链接，不宣称授权；采用时必须单独登记来源 ID、版本或片段区间、授权范围、采用的经验和适用理由。
+- 支持 `used`、`rejected` 和 `original` 三种决定；`original` 表示没有合适参考，必须没有来源对象。当前只允许 `learning` 用途；直接使用参考代码或媒体仍被拒绝，必须走后续美术锁和来源隔离。
+- 采用记录使用请求幂等键并持久化，服务端始终标记直接代码/媒体使用未获授权。
+
+接口：
+
+```text
+GET  /api/projects/{project_id}/visual-reference-search?q=...&limit=...
+POST /api/projects/{project_id}/visual-reference-uses
+GET  /api/projects/{project_id}/visual-reference-uses
+GET  /api/visual-reference-uses/{use_id}
+```
+
+这些接口同样同时注册 `/api/...` 与 `/api/v1/...`。当前没有用真实生产学习库验证检索命中质量，也没有把检索入口接入工作台页面。
+
 ## 本地验证
 
 新增 `tests/video_workbench/test_production_animatic.py`：
@@ -63,4 +83,12 @@ POST /api/review-passes/{review_id}/findings
 - HTTP 接口验证复述门禁和独立记录。
 - 专业问题保留服务端责任阶段、重复问题拒绝、错误判定与不可覆盖。
 
-当前两项 M2 契约共记录 9 项测试通过。尚未实现真实关键姿态绘制、动画合成、两版可播放粗样生成、模型审阅网关接线、问题路由到实际修订流程和工作台入口；因此 M2 任务 2.1.2b、2.1.4b、2.1.5b、2.1.6b 仍保持未勾选。
+新增 `tests/video_workbench/test_visual_reference.py`：
+
+- 四个来源的候选项规范化和版本保留。
+- 单一来源失败不阻断其他来源。
+- 动画 WikiSkill 当前发布包优先于叙事检索回退。
+- 采用记录强制来源、版本/区间、授权、采用经验；原创记录和直接使用拒绝。
+- HTTP 接口验证无 Method Lab 时的来源可用性和原创记录。
+
+当前 M2 记录 15 项测试通过。尚未实现真实关键姿态绘制、动画合成、两版可播放粗样生成、模型审阅网关接线、问题路由到实际修订流程和工作台入口；因此 M2 任务 2.1.2b、2.1.4b、2.1.5b、2.1.6b 仍保持未勾选。

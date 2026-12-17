@@ -56,6 +56,7 @@ from .batch_workflow import BatchWorkflow
 from .production_run_store import ProductionRunStore
 from .production_animatic import ProductionAnimaticStore
 from .production_review_passes import ProductionReviewStore
+from .visual_reference import ProductionReferenceUseStore, VisualReferenceSearch
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
 from .film_production_config import FilmModuleAgentSettings, FilmProductionSettings, FilmManimSettings, execution_readiness
@@ -1193,6 +1194,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         workspace=production_workspace)
     production_animatic_store = ProductionAnimaticStore(store)
     production_review_store = ProductionReviewStore(store)
+    reference_use_store = ProductionReferenceUseStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1352,6 +1354,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
     app.state.production_animatic_store = production_animatic_store
     app.state.production_review_store = production_review_store
+    app.state.reference_use_store = reference_use_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -1520,6 +1523,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         except sqlite3.Error:
             return JSONResponse({'status': 'not_ready'}, status_code=503)
         return {'status': 'ready'}
+
+    reference_search = VisualReferenceSearch(method_client=method_client,
+        narrative_learning=narrative_learning)
 
     def silent_planning_available():
         return silent_gate and motion_gate and joint_gate and joint_plan_workflow.configured
@@ -1938,6 +1944,32 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         return production_review_store.submit_findings(owner, review_id, body,
             idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/visual-reference-search')
+    @app.get('/api/projects/{project_id}/visual-reference-search')
+    def search_visual_references(project_id: str, q: str = Query(min_length=1, max_length=4000),
+                                 limit: int = Query(default=5, ge=1, le=20),
+                                 owner=Depends(identity)):
+        with store.transaction() as db:
+            store._project(db, owner, project_id)
+        return reference_search.search(owner, q, limit=limit)
+
+    @app.post('/api/v1/projects/{project_id}/visual-reference-uses', status_code=201)
+    @app.post('/api/projects/{project_id}/visual-reference-uses', status_code=201)
+    def create_visual_reference_use(project_id: str, body: dict, owner=Depends(mutation),
+                                    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return reference_use_store.create(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/visual-reference-uses')
+    @app.get('/api/projects/{project_id}/visual-reference-uses')
+    def list_visual_reference_uses(project_id: str, owner=Depends(identity)):
+        return dict(uses=reference_use_store.list(owner, project_id))
+
+    @app.get('/api/v1/visual-reference-uses/{use_id}')
+    @app.get('/api/visual-reference-uses/{use_id}')
+    def read_visual_reference_use(use_id: str, owner=Depends(identity)):
+        return reference_use_store.get(owner, use_id)
 
     @app.get('/api/v1/projects/{project_id}/review-passes')
     @app.get('/api/projects/{project_id}/review-passes')
