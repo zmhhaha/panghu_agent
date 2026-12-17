@@ -54,6 +54,7 @@ from .continuity_store import ContinuityStore
 from .batch_store import BatchStore
 from .batch_workflow import BatchWorkflow
 from .production_run_store import ProductionRunStore
+from .production_animatic import ProductionAnimaticStore
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
 from .film_production_config import FilmModuleAgentSettings, FilmProductionSettings, FilmManimSettings, execution_readiness
@@ -1189,6 +1190,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace)
+    production_animatic_store = ProductionAnimaticStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1346,6 +1348,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.continuity_store = continuity_store
     app.state.batch_store, app.state.batch_workflow = batch_store, batch_workflow
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
+    app.state.production_animatic_store = production_animatic_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -1879,6 +1882,31 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.get('/api/projects/{project_id}/production-runs')
     def project_production_runs(project_id: str, owner=Depends(identity)):
         return dict(runs=production_run_store.list(owner, project_id))
+
+    @app.post('/api/v1/projects/{project_id}/animatic-comparisons', status_code=201)
+    @app.post('/api/projects/{project_id}/animatic-comparisons', status_code=201)
+    def create_animatic_comparison(project_id: str, body: dict, owner=Depends(mutation),
+                                   idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_animatic_store.create(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/animatic-comparisons')
+    @app.get('/api/projects/{project_id}/animatic-comparisons')
+    def list_animatic_comparisons(project_id: str, owner=Depends(identity)):
+        return dict(comparisons=production_animatic_store.list(owner, project_id))
+
+    @app.get('/api/v1/animatic-comparisons/{comparison_id}')
+    @app.get('/api/animatic-comparisons/{comparison_id}')
+    def read_animatic_comparison(comparison_id: str, owner=Depends(identity)):
+        return production_animatic_store.get(owner, comparison_id)
+
+    @app.post('/api/v1/animatic-comparisons/{comparison_id}/select')
+    @app.post('/api/animatic-comparisons/{comparison_id}/select')
+    def select_animatic_comparison(comparison_id: str, body: dict,
+                                   owner=Depends(human_mutation),
+                                   idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_animatic_store.select(owner, comparison_id, body,
+            idempotency(idempotency_key))
 
     @app.get('/api/projects/{project_id}/production-workspace')
     def project_production_workspace(project_id: str, owner=Depends(identity)):

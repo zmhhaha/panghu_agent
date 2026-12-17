@@ -1,0 +1,281 @@
+"""Durable comparison records for low-cost dynamic storyboards.
+
+An animatic is not a final shot. The store binds key poses, simplified
+backgrounds, the exact recording, frame windows, content and budget before an
+arrangement can be selected for technical planning.
+"""
+from copy import deepcopy
+import json
+import re
+from uuid import uuid4
+
+from agent_service.contracts import ServiceError, digest
+
+
+SCHEMA = 'video.production-animatic-comparison.v1'
+SELECTION_SCHEMA = 'video.production-animatic-selection.v1'
+MIN_POSES, MAX_POSES = 3, 5
+MAX_FRAMES = 24 * 600
+_SHA = re.compile(r'[0-9a-f]{64}')
+_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}')
+
+
+def require(value, code='production_animatic_invalid', status=422):
+    if not value:
+        raise ServiceError(code, status)
+
+
+def _text(value, maximum, *, empty=False):
+    require(type(value) is str and len(value) <= maximum and (empty or value.strip()),
+        'production_animatic_text_invalid')
+    return value
+
+
+def _identity(value):
+    require(type(value) is str and _ID.fullmatch(value), 'production_animatic_identity_invalid')
+    return value
+
+
+def _checksum(value):
+    require(type(value) is str and _SHA.fullmatch(value), 'production_animatic_digest_invalid')
+    return value
+
+
+def _frame_window(value):
+    require(type(value) is dict and set(value) == {'start_frame', 'end_frame', 'clock'},
+        'production_animatic_frame_window_invalid')
+    start, end = value['start_frame'], value['end_frame']
+    require(value['clock'] == 'film' and type(start) is int and type(end) is int
+        and 0 <= start < end <= MAX_FRAMES, 'production_animatic_frame_window_invalid')
+    return dict(start_frame=start, end_frame=end, clock='film')
+
+
+def _audio(value):
+    require(type(value) is dict and set(value) == {'audio_version_id', 'audio_sha256',
+        'audio_seconds'}, 'production_animatic_audio_invalid')
+    require(type(value['audio_version_id']) is str and 0 < len(value['audio_version_id']) <= 100
+        and type(value['audio_seconds']) in (int, float)
+        and 0 < value['audio_seconds'] <= 600, 'production_animatic_audio_invalid')
+    _checksum(value['audio_sha256'])
+    return deepcopy(value)
+
+
+def _poses(value):
+    require(type(value) is list and MIN_POSES <= len(value) <= MAX_POSES,
+        'production_animatic_key_pose_count_invalid')
+    seen, result = set(), []
+    for pose in value:
+        require(type(pose) is dict and set(pose) == {'pose_id', 'sha256', 'description'},
+            'production_animatic_key_pose_invalid')
+        pose_id = _identity(pose['pose_id'])
+        require(pose_id not in seen, 'production_animatic_key_pose_duplicate')
+        seen.add(pose_id)
+        _checksum(pose['sha256'])
+        _text(pose['description'], 1000, empty=True)
+        result.append(deepcopy(pose))
+    return result
+
+
+def _background(value):
+    require(type(value) is dict and set(value) <= {'simplified', 'description', 'sha256'}
+        and value.get('simplified') is True, 'production_animatic_background_invalid')
+    _text(value.get('description', ''), 1000, empty=True)
+    if 'sha256' in value:
+        _checksum(value['sha256'])
+    return deepcopy(value)
+
+
+def _beats(value, window):
+    require(type(value) is list and 1 <= len(value) <= 16, 'production_animatic_beats_invalid')
+    seen, result = set(), []
+    for beat in value:
+        require(type(beat) is dict and set(beat) == {'beat_id', 'start_frame', 'end_frame',
+            'description'}, 'production_animatic_beat_invalid')
+        beat_id = _identity(beat['beat_id'])
+        require(beat_id not in seen, 'production_animatic_beat_duplicate')
+        seen.add(beat_id)
+        _require_frames(beat, window)
+        _text(beat['description'], 1000, empty=True)
+        result.append(deepcopy(beat))
+    return result
+
+
+def _require_frames(beat, window):
+    start, end = beat['start_frame'], beat['end_frame']
+    require(type(start) is int and type(end) is int
+        and window['start_frame'] <= start < end <= window['end_frame'],
+        'production_animatic_beat_window_invalid')
+
+
+def _variants(value, window):
+    require(type(value) is list and 1 <= len(value) <= 2, 'production_animatic_variants_invalid')
+    seen, result = set(), []
+    for variant in value:
+        require(type(variant) is dict and set(variant) == {'id', 'key_poses',
+            'background', 'beats'}, 'production_animatic_variant_invalid')
+        identifier = variant['id']
+        require(identifier in {'A', 'B'} and identifier not in seen,
+            'production_animatic_variant_id_invalid')
+        seen.add(identifier)
+        result.append(dict(id=identifier, key_poses=_poses(variant['key_poses']),
+            background=_background(variant['background']),
+            beats=_beats(variant['beats'], window)))
+    if len(result) == 2:
+        require(digest(result[0]['beats']) != digest(result[1]['beats']),
+            'production_animatic_arrangement_unchanged')
+    return result
+
+
+def validate_request(value):
+    require(type(value) is dict and set(value) == {'shot_id', 'segment_id', 'problem',
+        'risk_reasons', 'audio', 'frame_window', 'content_sha256', 'budget_sha256',
+        'variants'}, 'production_animatic_request_invalid')
+    _identity(value['shot_id']); _identity(value['segment_id'])
+    _text(value['problem'], 2000)
+    reasons = value['risk_reasons']
+    require(type(reasons) is list and 1 <= len(reasons) <= 8
+        and all(type(reason) is str and 0 < len(reason) <= 500 for reason in reasons),
+        'production_animatic_risk_reasons_invalid')
+    window = _frame_window(value['frame_window'])
+    return dict(shot_id=value['shot_id'], segment_id=value['segment_id'],
+        problem=value['problem'], risk_reasons=deepcopy(reasons),
+        audio=_audio(value['audio']), frame_window=window,
+        content_sha256=_checksum(value['content_sha256']),
+        budget_sha256=_checksum(value['budget_sha256']),
+        variants=_variants(value['variants'], window))
+
+
+def validate_comparison(value):
+    require(type(value) is dict and set(value) == {'schema', 'shot_id', 'segment_id',
+        'problem', 'risk_reasons', 'audio', 'frame_window', 'content_sha256',
+        'budget_sha256', 'variants', 'status', 'formal_source_eligible', 'sha256'}
+        and value['schema'] == SCHEMA and value['status'] == 'unreviewed'
+        and value['formal_source_eligible'] is False,
+        'production_animatic_comparison_invalid')
+    request = validate_request({key: value[key] for key in (
+        'shot_id', 'segment_id', 'problem', 'risk_reasons', 'audio', 'frame_window',
+        'content_sha256', 'budget_sha256', 'variants')})
+    require(value['sha256'] == digest({key: item for key, item in value.items()
+        if key != 'sha256'}), 'production_animatic_comparison_changed', 409)
+    return dict(request, schema=SCHEMA, status='unreviewed',
+        formal_source_eligible=False, sha256=value['sha256'])
+
+
+def validate_selection_request(value, comparison):
+    require(type(value) is dict and set(value) == {'variant_id', 'selected_beats',
+        'acceptance_conditions', 'review_ref', 'review_kind'},
+        'production_animatic_selection_request_invalid')
+    variant = next((row for row in comparison['variants'] if row['id'] == value['variant_id']), None)
+    require(variant is not None, 'production_animatic_variant_missing', 404)
+    _text(value['review_ref'], 200)
+    require(value['review_kind'] in {'model', 'human'},
+        'production_animatic_review_kind_invalid')
+    selected = value['selected_beats']
+    require(type(selected) is list and 1 <= len(selected) <= 16
+        and len(set(selected)) == len(selected)
+        and set(selected) <= {row['beat_id'] for row in variant['beats']},
+        'production_animatic_selected_beats_invalid')
+    conditions = value['acceptance_conditions']
+    require(type(conditions) is list and 1 <= len(conditions) <= 16
+        and all(type(row) is str and 0 < len(row) <= 1000 for row in conditions),
+        'production_animatic_acceptance_conditions_invalid')
+    return deepcopy(value)
+
+
+class ProductionAnimaticStore:
+    def __init__(self, store):
+        self.store = store
+        with store.transaction() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS production_animatic_comparisons (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+                    document TEXT NOT NULL, UNIQUE(owner, idempotency_key));
+                CREATE INDEX IF NOT EXISTS production_animatic_project
+                    ON production_animatic_comparisons(project_id);
+                CREATE TABLE IF NOT EXISTS production_animatic_selections (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+                    comparison_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                    request_sha256 TEXT NOT NULL, document TEXT NOT NULL,
+                    UNIQUE(owner, idempotency_key));''')
+
+    @staticmethod
+    def _public(document, *, identity=None, project_id=None):
+        value = deepcopy(document)
+        if identity is not None:
+            value['id'] = identity
+        if project_id is not None:
+            value['project_id'] = project_id
+        return value
+
+    def create(self, owner, project_id, request, idem):
+        checked = validate_request(request)
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_animatic_idempotency_invalid')
+        fingerprint = digest(dict(project_id=project_id, request=checked))
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_animatic_comparisons WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_animatic_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']),
+                    identity=existing['id'], project_id=project_id)
+            document = dict(checked, schema=SCHEMA, status='unreviewed',
+                formal_source_eligible=False)
+            document['sha256'] = digest(document)
+            document = validate_comparison(document)
+            identity = str(uuid4())
+            db.execute('INSERT INTO production_animatic_comparisons VALUES (?,?,?,?,?,?)',
+                (identity, owner, project_id, idem, fingerprint,
+                 json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':'))))
+            return self._public(document, identity=identity, project_id=project_id)
+
+    def get(self, owner, comparison_id):
+        with self.store.transaction() as db:
+            row = db.execute('SELECT id, project_id, document FROM production_animatic_comparisons '
+                'WHERE id=? AND owner=?', (comparison_id, owner)).fetchone()
+            require(row is not None, 'production_animatic_not_found', 404)
+            return self._public(json.loads(row['document']), identity=row['id'],
+                project_id=row['project_id'])
+
+    def list(self, owner, project_id):
+        with self.store.transaction() as db:
+            self.store._project(db, owner, project_id)
+            rows = db.execute('SELECT id, project_id, document FROM production_animatic_comparisons '
+                'WHERE owner=? AND project_id=? ORDER BY rowid DESC', (owner, project_id))
+            return [self._public(json.loads(row['document']), identity=row['id'],
+                project_id=row['project_id']) for row in rows]
+
+    def select(self, owner, comparison_id, request, idem):
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
+            'production_animatic_idempotency_invalid')
+        with self.store.transaction() as db:
+            row = db.execute('SELECT owner, project_id, document '
+                'FROM production_animatic_comparisons WHERE id=? AND owner=?',
+                (comparison_id, owner)).fetchone()
+            require(row is not None, 'production_animatic_not_found', 404)
+            comparison = validate_comparison(json.loads(row['document']))
+            checked = validate_selection_request(request, comparison)
+            fingerprint = digest(dict(comparison_id=comparison_id, request=checked))
+            existing = db.execute('SELECT id, request_sha256, document '
+                'FROM production_animatic_selections WHERE owner=? AND idempotency_key=?',
+                (owner, idem)).fetchone()
+            if existing:
+                require(existing['request_sha256'] == fingerprint,
+                    'production_animatic_idempotency_conflict', 409)
+                return self._public(json.loads(existing['document']), identity=existing['id'])
+            document = dict(schema=SELECTION_SCHEMA, comparison_id=comparison_id,
+                comparison_sha256=comparison['sha256'], variant_id=checked['variant_id'],
+                selected_beats=checked['selected_beats'],
+                acceptance_conditions=checked['acceptance_conditions'],
+                review_ref=checked['review_ref'], review_kind=checked['review_kind'],
+                formal_source_eligible=False)
+            document['sha256'] = digest(document)
+            identity = str(uuid4())
+            db.execute('INSERT INTO production_animatic_selections VALUES (?,?,?,?,?,?,?)',
+                (identity, owner, row['project_id'], comparison_id, idem, fingerprint,
+                 json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':'))))
+            return self._public(document, identity=identity)
