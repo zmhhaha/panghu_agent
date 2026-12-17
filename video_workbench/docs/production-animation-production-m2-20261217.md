@@ -23,6 +23,27 @@ POST /api/animatic-comparisons/{comparison_id}/select
 
 这些接口与 `/api/v1/...` 形式同时注册。写入仍受现有项目归属、CSRF/Origin 和幂等键约束。
 
+## 两轮审阅凭证
+
+新增 `video_workbench/production_review_passes.py`：
+
+- 第一轮只接受固定中性提示、片段媒体身份和评审者类别/主体；请求中的剧本、意图、教学目标、参考答案或历史审阅不会被接受。第一轮先保存“发生了什么、先注意到什么、记住哪句话、哪些地方不确定”，保存后不能覆盖。
+- 第二轮必须等待第一轮的免费复述已保存，才能释放教学目标、节拍表、相邻镜头、词点、抽帧证据等材料。第二轮是独立记录，引用同一媒体和已锁定的第一轮复述。
+- 模型、人工和儿童评审分别记录 `reviewer_kind` 和 `subject_id`；任何一轮都不会自动标记为正式审阅通过。
+- 新建、第一轮复述和第二轮材料都有幂等约束；重启后从 SQLite 恢复。
+
+接口：
+
+```text
+POST /api/projects/{project_id}/review-passes
+GET  /api/projects/{project_id}/review-passes
+GET  /api/review-passes/{review_id}
+POST /api/review-passes/{review_id}/recall
+POST /api/review-passes/{review_id}/professional
+```
+
+这些接口同样同时注册 `/api/...` 与 `/api/v1/...`。当前没有把审阅调用接入模型网关，也没有实现工作台观看、复述和材料展示页面。
+
 ## 本地验证
 
 新增 `tests/video_workbench/test_production_animatic.py`：
@@ -32,4 +53,11 @@ POST /api/animatic-comparisons/{comparison_id}/select
 - 选择必须绑定审阅凭证和所选节拍；选择不会把粗样提升为正式来源。
 - HTTP 接口验证项目归属、列表和选择路径。
 
-当前记录 4 项测试通过。尚未实现真实关键姿态绘制、动画合成、两版可播放粗样生成和工作台入口；因此 M2 任务 2.1.2 仍保持未勾选。
+新增 `tests/video_workbench/test_production_review_passes.py`：
+
+- 第一轮中性提示、请求隔离和复述一次性保存。
+- 未保存复述不能释放专业材料；第二轮保留第一轮复述且不能覆盖。
+- 模型与儿童评审分开记录；缺少专业材料字段被拒绝。
+- HTTP 接口验证复述门禁和独立记录。
+
+当前两项 M2 契约共记录 8 项测试通过。尚未实现真实关键姿态绘制、动画合成、两版可播放粗样生成、模型审阅网关接线和工作台入口；因此 M2 任务 2.1.2b、2.1.4、2.1.5 仍保持未勾选。

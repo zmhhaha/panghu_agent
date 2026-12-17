@@ -55,6 +55,7 @@ from .batch_store import BatchStore
 from .batch_workflow import BatchWorkflow
 from .production_run_store import ProductionRunStore
 from .production_animatic import ProductionAnimaticStore
+from .production_review_passes import ProductionReviewStore
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
 from .film_production_config import FilmModuleAgentSettings, FilmProductionSettings, FilmManimSettings, execution_readiness
@@ -1191,6 +1192,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace)
     production_animatic_store = ProductionAnimaticStore(store)
+    production_review_store = ProductionReviewStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1349,6 +1351,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.batch_store, app.state.batch_workflow = batch_store, batch_workflow
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
     app.state.production_animatic_store = production_animatic_store
+    app.state.production_review_store = production_review_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -1907,6 +1910,37 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         return production_animatic_store.select(owner, comparison_id, body,
             idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/review-passes', status_code=201)
+    @app.post('/api/projects/{project_id}/review-passes', status_code=201)
+    def create_review_first_pass(project_id: str, body: dict, owner=Depends(mutation),
+                                 idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_review_store.create_first(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.post('/api/v1/review-passes/{review_id}/recall')
+    @app.post('/api/review-passes/{review_id}/recall')
+    def submit_review_recall(review_id: str, body: dict, owner=Depends(mutation),
+                             idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_review_store.submit_recall(owner, review_id, body,
+            idempotency(idempotency_key))
+
+    @app.post('/api/v1/review-passes/{review_id}/professional')
+    @app.post('/api/review-passes/{review_id}/professional')
+    def open_review_professional(review_id: str, body: dict, owner=Depends(mutation),
+                                 idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_review_store.open_professional(owner, review_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/review-passes')
+    @app.get('/api/projects/{project_id}/review-passes')
+    def list_review_passes(project_id: str, owner=Depends(identity)):
+        return dict(passes=production_review_store.list(owner, project_id))
+
+    @app.get('/api/v1/review-passes/{review_id}')
+    @app.get('/api/review-passes/{review_id}')
+    def read_review_pass(review_id: str, owner=Depends(identity)):
+        return production_review_store.get(owner, review_id)
 
     @app.get('/api/projects/{project_id}/production-workspace')
     def project_production_workspace(project_id: str, owner=Depends(identity)):

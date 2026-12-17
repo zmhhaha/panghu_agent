@@ -1,0 +1,119 @@
+"""Blind first-pass recall is stored before professional materials are released."""
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_service.contracts import ServiceError
+from video_workbench.app import create_app
+from video_workbench.production_review_passes import ProductionReviewStore
+from video_workbench.store import Store
+
+
+OWNER = 'local-developer'
+
+
+def media():
+    return dict(clip_sha256='a' * 64, duration_seconds=9.12, source_kind='shot-preview',
+        source_id='preview-1', source_sha256='b' * 64)
+
+
+def recall():
+    return dict(what_happened='The drop fell on the shoe, then the sentence appeared.',
+        noticed_first='the pink drop', remembered_sentence='啪嗒',
+        uncertainties=['I did not finish reading the last sentence'])
+
+
+def materials():
+    return dict(goal='Show that the drop lands before the sentence is read.',
+        beat_sheet=[dict(beat_id='drop', start_frame=10, end_frame=30)],
+        teaching_objective='notice the sound detail',
+        adjacent_shots=[dict(scene_id='scene-0'), dict(scene_id='scene-2')],
+        word_points=[dict(text='啪嗒', start_seconds=8.28)],
+        frame_evidence=[dict(frame_id='frame-1', sha256='c' * 64)])
+
+
+def setup(tmp_path):
+    reviews = ProductionReviewStore(Store(tmp_path / 'workbench.db'))
+    project = reviews.store.create_project(OWNER, dict(title='review', script='write'))
+    return reviews, project
+
+
+def test_first_pass_has_a_neutral_prompt_and_stores_recall_once(tmp_path):
+    reviews, project = setup(tmp_path)
+    first = reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='model', subject_id='reviewer-model'), 'review-first-1')
+    assert first['status'] == 'awaiting_recall'
+    assert 'No script' in first['neutral_prompt']
+    assert first['recall'] is None and first['formal_review_approved'] is False
+    assert reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='model', subject_id='reviewer-model'), 'review-first-1') == first
+    saved = reviews.submit_recall(OWNER, first['id'], recall(), 'review-recall-1')
+    assert saved['status'] == 'recall_saved'
+    assert saved['recall'] == recall()
+    assert reviews.submit_recall(OWNER, first['id'], recall(), 'review-recall-1') == saved
+    with pytest.raises(ServiceError, match='production_review_recall_closed'):
+        reviews.submit_recall(OWNER, first['id'],
+            dict(recall(), noticed_first='something else'), 'review-recall-2')
+
+
+def test_professional_materials_wait_for_recall_and_keep_the_first_answer(tmp_path):
+    reviews, project = setup(tmp_path)
+    first = reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='human', subject_id='reviewer-human'), 'review-first-2')
+    request = dict(reviewer_kind='human', subject_id='professional-1', materials=materials())
+    with pytest.raises(ServiceError, match='production_review_recall_required'):
+        reviews.open_professional(OWNER, first['id'], request, 'review-professional-early')
+    saved = reviews.submit_recall(OWNER, first['id'], recall(), 'review-recall-2')
+    with pytest.raises(ServiceError, match='production_review_materials_invalid'):
+        reviews.open_professional(OWNER, first['id'],
+            dict(request, materials={'goal': 'only a goal'}), 'review-professional-missing')
+    professional = reviews.open_professional(OWNER, first['id'], request,
+        'review-professional-1')
+    assert professional['id'] != first['id']
+    assert professional['first_pass_id'] == first['id']
+    assert professional['media'] == saved['media']
+    assert professional['first_recall'] == recall()
+    assert professional['formal_review_approved'] is False
+    assert reviews.open_professional(OWNER, first['id'], request,
+        'review-professional-1') == professional
+    with pytest.raises(ServiceError, match='production_review_professional_closed'):
+        reviews.open_professional(OWNER, first['id'],
+            dict(request, subject_id='another'), 'review-professional-2')
+
+
+def test_hidden_intent_cannot_enter_the_first_pass_and_reviewers_stay_separate(tmp_path):
+    reviews, project = setup(tmp_path)
+    with pytest.raises(ServiceError, match='production_review_first_request_invalid'):
+        reviews.create_first(OWNER, project['id'], dict(media=media(), reviewer_kind='model',
+            subject_id='reviewer', goal='the expected answer'), 'review-hidden-intent')
+    model = reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='model', subject_id='model-1'), 'review-first-model')
+    child = reviews.create_first(OWNER, project['id'], dict(media=media(),
+        reviewer_kind='child', subject_id='child-pseudonym-1'), 'review-first-child')
+    assert model['reviewer_kind'] == 'model' and child['reviewer_kind'] == 'child'
+    assert {row['id'] for row in reviews.list(OWNER, project['id'])} == {model['id'], child['id']}
+
+
+def test_review_routes_keep_the_recall_gate_and_separate_rows(tmp_path):
+    app = create_app(db_path=tmp_path / 'api.db', local_mode=True, background=False,
+        trusted_hosts={'testserver'})
+    with TestClient(app, base_url='https://testserver',
+                    headers={'Origin': 'https://testserver'}) as client:
+        client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
+        project = client.post('/api/projects', json=dict(title='review', script='write')).json()
+        created = client.post(f"/api/v1/projects/{project['id']}/review-passes",
+            json=dict(media=media(), reviewer_kind='human', subject_id='human-1'),
+            headers={'Idempotency-Key': 'review-http-first'})
+        assert created.status_code == 201, created.text
+        first = created.json()
+        early = client.post(f"/api/v1/review-passes/{first['id']}/professional",
+            json=dict(reviewer_kind='human', subject_id='professional-1', materials=materials()),
+            headers={'Idempotency-Key': 'review-http-early'})
+        assert early.status_code == 409
+        saved = client.post(f"/api/v1/review-passes/{first['id']}/recall",
+            json=recall(), headers={'Idempotency-Key': 'review-http-recall'})
+        assert saved.status_code == 200, saved.text
+        professional = client.post(f"/api/v1/review-passes/{first['id']}/professional",
+            json=dict(reviewer_kind='human', subject_id='professional-1', materials=materials()),
+            headers={'Idempotency-Key': 'review-http-professional'})
+        assert professional.status_code == 200, professional.text
+        assert professional.json()['id'] != first['id']
