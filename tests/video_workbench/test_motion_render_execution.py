@@ -531,6 +531,36 @@ def headers(owner=OWNER):
     return {'Authorization': 'Bearer ' + TOKEN, 'X-Video-Owner': owner}
 
 
+def test_render_capacity_counts_only_live_work_after_restart(tmp_path):
+    journal = ExecutionJournal(tmp_path / 'journal.db')
+    states = ('completed', 'failed', 'cancelled', 'timed_out')
+    for i in range(128):
+        row = journal.submit(OWNER, f'past-{i}', {'sha256': digest(i)})
+        journal.update(row['key'], state=states[i % len(states)])
+
+    service = make_service(tmp_path)
+    with TestClient(create_app(service, start_worker=False)) as client:
+        snapshot = freeze()
+
+        def submit(i):
+            return client.put(f'/v1/renders/new-{i}', json={'snapshot': snapshot}, headers=headers())
+
+        assert submit(0).status_code == 200
+        key = operation_key(OWNER, 'new-0')
+        service.journal.update(key, state='running')
+        for i in range(1, 8):
+            assert submit(i).status_code == 200
+        rejected = submit(8)
+        assert rejected.status_code == 429
+        assert rejected.json()['error'] == 'motion_render_capacity_exceeded'
+        assert submit(0).json()['state'] == 'running'
+        assert client.put('/v1/renders/new-0', json={'snapshot': freeze(quality='final')},
+                          headers=headers()).status_code == 409
+        service.journal.update(key, state='completed')
+        assert submit(8).status_code == 200
+        assert service.journal.operation(OWNER, 'past-0')['state'] == 'completed'
+
+
 def test_api_auth_owner_replay_conflict_and_no_arbitrary_output_path(tmp_path):
     service = make_service(tmp_path)
     with TestClient(create_app(service, start_worker=False)) as client:

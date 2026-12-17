@@ -85,6 +85,10 @@ class ExecutionJournal:
               CREATE TABLE IF NOT EXISTS motion_scenes(
                 key TEXT PRIMARY KEY,binding TEXT NOT NULL,name TEXT NOT NULL,
                 state TEXT NOT NULL,result TEXT,error TEXT,updated REAL NOT NULL);
+              CREATE INDEX IF NOT EXISTS motion_operations_pending ON motion_operations(state)
+                WHERE state IN ('queued','running');
+              CREATE INDEX IF NOT EXISTS motion_scenes_active ON motion_scenes(state,key)
+                WHERE state IN ('submitting','running','cleanup_pending');
             ''')
 
     @contextmanager
@@ -103,7 +107,7 @@ class ExecutionJournal:
             row = db.execute('SELECT * FROM motion_operations WHERE key=? AND owner=?', (key, owner)).fetchone()
         return dict(row) if row else None
 
-    def submit(self, owner, operation_id, snapshot, *, max_pending=8, max_records=128):
+    def submit(self, owner, operation_id, snapshot, *, max_pending=8):
         key = operation_key(owner, operation_id)
         with self.lock, self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -112,8 +116,8 @@ class ExecutionJournal:
                 require(row['snapshot_sha256'] == snapshot['sha256'], 'motion_operation_snapshot_conflict', 409)
                 return dict(row)
             pending = db.execute("SELECT count(*) FROM motion_operations WHERE state IN ('queued','running')").fetchone()[0]
-            count = db.execute('SELECT count(*) FROM motion_operations').fetchone()[0]
-            require(pending < max_pending and count < max_records, 'motion_render_capacity_exceeded', 429)
+            # Terminal records support replay. Their bytes count towards the service's storage budget.
+            require(pending < max_pending, 'motion_render_capacity_exceeded', 429)
             now = time.time()
             db.execute('INSERT INTO motion_operations(key,owner,operation_id,snapshot_sha256,snapshot,state,updated,created) '
                        'VALUES(?,?,?,?,?,?,?,?)', (key, owner, operation_id, snapshot['sha256'],
