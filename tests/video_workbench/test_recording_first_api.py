@@ -192,6 +192,13 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
         audio = run.client.get(f'/api/audio-versions/{scene["head_audio_version_id"]}/audio')
         assert audio.status_code == 200 and audio.content == preview.content
         assert len(run.speech.calls) == 1
+        # Preview admission must reconstruct the same recorded creative input.
+        production = run.app.state.production_run_store
+        preview_run = dict(owner=op['owner'], project_id=project['id'], joint_plan_version_id=candidate['id'],
+            frozen=dict(joint_plan=project['joint_plan']), rendering_route=dict(scenes=[dict(scene_id=scene['id'])]))
+        with production.store.transaction() as db:
+            production._freeze_staged_preview_review(db, preview_run)
+        assert preview_run['staged_review']['outstanding'][0]['shot_id'] == shot['shot_id']
 
 
 @pytest.mark.parametrize('policy,hold', [('target', 4), ('maximum', 0)])

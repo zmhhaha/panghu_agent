@@ -635,7 +635,8 @@ class ProductionRunStore:
             return
         original_mapping = dict(adaptation, scenes=[{key: value for key, value in scene.items()
             if key != 'project_scene_id'} for scene in adaptation['scenes']])
-        creative_input = make_creative_input(operation['document'], staged['binding'])
+        creative_input = make_creative_input(operation['document'], staged['binding'],
+                                             recording_timeline=staged.get('recording_timeline'))
         require(original_mapping == mapping
                 and digest(creative_input) == staged['creative_input_sha256'] == binding['creative_input_sha256']
                 and digest(creative) == staged['creative_result_sha256'] == binding['creative_result_sha256'], code, 409)
