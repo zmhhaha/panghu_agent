@@ -6,6 +6,7 @@ import re
 
 from ..contracts import digest
 from ..mixed_rendering_contract import COMPOSITION_ENGINES, validate_rendering_choices
+from ..production_continuity import check_cut
 from ..video_shot_objective import validate_communication_objective, validate_spatial_review
 from .video_explanation_contract import _fields, _number, _require, _strings, _text
 from .video_joint_plan_recording_contract import spoken_substitutions, validate_recording_timeline
@@ -44,8 +45,12 @@ def _validate_visual_transition(shot, previous_exit):
             _text(description, 160, prose=True)
     reason = shot['change_reason']
     _text(reason, 240, empty=True, prose=True)
-    changed = previous_exit is not None and previous_exit != shot['entry_state']
-    _require(bool(reason.strip()) if changed else reason == '', 'joint_plan_storyboard_visual_transition_invalid')
+    if previous_exit is None:
+        _require(reason == '', 'joint_plan_storyboard_visual_transition_invalid')
+    else:
+        result = check_cut(previous_exit, shot['entry_state'], change_reason=reason)
+        _require(result['status'] in {'passed', 'declared'},
+            'joint_plan_storyboard_visual_transition_invalid')
 
 
 def pin_storyboard_cue_offsets(storyboard, narration):
