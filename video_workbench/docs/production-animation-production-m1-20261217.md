@@ -58,7 +58,7 @@ python -m pytest tests/video_workbench/test_art_library.py \
   tests/video_workbench/test_staged_joint_plan_api.py \
   tests/video_workbench/test_production_film_runs.py \
   tests/video_workbench/test_recording_adoption.py -q
-# 144 passed
+# 145 passed
 
 node --test tests/video_workbench/production-runs-ui.test.mjs \
   tests/video_workbench/app-bootstrap.test.mjs \
