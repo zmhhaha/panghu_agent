@@ -57,6 +57,7 @@ from .batch_workflow import BatchWorkflow
 from .production_run_store import ProductionRunStore
 from .production_animatic import ProductionAnimaticStore
 from .production_review_passes import ProductionReviewStore
+from .production_revision_budgets import ProductionRevisionBudgetStore
 from .production_references import ProductionReferenceStore
 from .production_layers import ProductionLayerStore
 from .production_tasks import ProductionTaskStore
@@ -1204,6 +1205,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_animatic_store = ProductionAnimaticStore(store)
     production_run_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
+    production_revision_budget_store = ProductionRevisionBudgetStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
     production_reference_store = ProductionReferenceStore(store)
     production_layer_store = ProductionLayerStore(store)
@@ -1369,6 +1371,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
     app.state.production_animatic_store = production_animatic_store
     app.state.production_review_store = production_review_store
+    app.state.production_revision_budget_store = production_revision_budget_store
     app.state.reference_use_store = reference_use_store
     app.state.production_reference_store = production_reference_store
     app.state.production_layer_store = production_layer_store
@@ -2002,6 +2005,45 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
         return production_review_store.submit_findings(owner, review_id, body,
             idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/production-revision-budgets/{shot_id}',
+              status_code=201)
+    @app.post('/api/projects/{project_id}/production-revision-budgets/{shot_id}',
+              status_code=201)
+    def configure_revision_budget(project_id: str, shot_id: str, body: dict,
+                                  owner=Depends(mutation)):
+        return production_revision_budget_store.configure(owner, project_id,
+            shot_id, body)
+
+    @app.get('/api/v1/projects/{project_id}/production-revision-budgets/{shot_id}')
+    @app.get('/api/projects/{project_id}/production-revision-budgets/{shot_id}')
+    def read_revision_budget(project_id: str, shot_id: str,
+                             owner=Depends(identity)):
+        return production_revision_budget_store.get(owner, project_id, shot_id)
+
+    @app.post('/api/v1/projects/{project_id}/production-revision-budgets/{shot_id}/plan')
+    @app.post('/api/projects/{project_id}/production-revision-budgets/{shot_id}/plan')
+    def plan_revision_budget(project_id: str, shot_id: str, body: dict,
+                             owner=Depends(identity)):
+        return production_revision_budget_store.plan(owner, project_id, shot_id,
+            body.get('findings'), cost_micros=body.get('cost_micros'))
+
+    @app.post('/api/v1/projects/{project_id}/production-revision-budgets/{shot_id}/attempts',
+              status_code=201)
+    @app.post('/api/projects/{project_id}/production-revision-budgets/{shot_id}/attempts',
+              status_code=201)
+    def begin_revision_budget_attempt(project_id: str, shot_id: str, body: dict,
+                                      owner=Depends(mutation),
+                                      idempotency_key: str | None = Header(default=None,
+                                          alias='Idempotency-Key')):
+        return production_revision_budget_store.begin(owner, project_id, shot_id,
+            body, idempotency(idempotency_key))
+
+    @app.post('/api/v1/production-revision-attempts/{attempt_id}/finish')
+    @app.post('/api/production-revision-attempts/{attempt_id}/finish')
+    def finish_revision_budget_attempt(attempt_id: str, body: dict,
+                                       owner=Depends(mutation)):
+        return production_revision_budget_store.finish(owner, attempt_id, body)
 
     @app.get('/api/v1/projects/{project_id}/visual-reference-search')
     @app.get('/api/projects/{project_id}/visual-reference-search')
