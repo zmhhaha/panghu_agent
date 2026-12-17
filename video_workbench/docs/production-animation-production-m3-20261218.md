@@ -87,3 +87,24 @@ GET  /api/production-references/{reference_id}
 - `POST /api/projects/{project_id}/production-references/impact` 同时支持查询和传入 `new_input_sha256` 生成升级影响报告。
 
 尚未实现新交付与已审引用的工作流区分、来源未入选时自动只推进无依赖工作，以及用户明确跟随后重开受影响段和接缝。升级报告也不验证拟升级来源是否真实存在。
+
+## 最小图层接口
+
+新增 `video_workbench/production_layers.py`，持久化稳定图层元数据：
+
+- 每个图层记录所属运行、场景、镜头、模块版本和输入摘要，以及图层 ID、镜头相对帧区间、坐标系与视口、锚点、遮挡次序、遮罩引用和依赖。
+- 同一镜头版本内稳定图层 ID 和遮挡次序不可重复；同一图层 ID 可以在新镜头版本中继续存在。
+- 锚点记录屏幕或世界空间及二维/三维点；依赖区分图层和资源，禁止自依赖。
+- 创建时解析依赖图并拒绝成环依赖；缺失的图层依赖保留到依赖图中明确列出，不伪造依赖。
+- 提供幂等创建、读取、按项目列表和按运行/场景/镜头/版本查询依赖图的接口。
+
+接口同时注册 `/api/...` 与 `/api/v1/...`：
+
+```text
+POST /api/projects/{project_id}/production-layers
+GET  /api/projects/{project_id}/production-layers
+GET  /api/projects/{project_id}/production-layers/graph
+GET  /api/production-layers/{layer_record_id}
+```
+
+当前只完成图层接口、存储和依赖图；尚未把这些图层接入技术分镜、模块作者、组合清单、实际渲染或独立图层预览、隐藏、替换和回退。

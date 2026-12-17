@@ -57,6 +57,7 @@ from .production_run_store import ProductionRunStore
 from .production_animatic import ProductionAnimaticStore
 from .production_review_passes import ProductionReviewStore
 from .production_references import ProductionReferenceStore
+from .production_layers import ProductionLayerStore
 from .visual_reference import ProductionReferenceUseStore, VisualReferenceSearch
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
@@ -1199,6 +1200,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_review_store = ProductionReviewStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
     production_reference_store = ProductionReferenceStore(store)
+    production_layer_store = ProductionLayerStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1360,6 +1362,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_review_store = production_review_store
     app.state.reference_use_store = reference_use_store
     app.state.production_reference_store = production_reference_store
+    app.state.production_layer_store = production_layer_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -2009,6 +2012,33 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             return production_reference_store.upgrade_impact(owner, body['source'],
                 body['new_input_sha256'])
         return production_reference_store.impact(owner, body['source'])
+
+    @app.post('/api/v1/projects/{project_id}/production-layers', status_code=201)
+    @app.post('/api/projects/{project_id}/production-layers', status_code=201)
+    def create_production_layer(project_id: str, body: dict, owner=Depends(mutation),
+                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        return production_layer_store.create(owner, project_id, body,
+            idempotency(idempotency_key))
+
+    @app.get('/api/v1/projects/{project_id}/production-layers')
+    @app.get('/api/projects/{project_id}/production-layers')
+    def list_production_layers(project_id: str, owner=Depends(identity)):
+        return dict(layers=production_layer_store.list(owner, project_id))
+
+    @app.get('/api/v1/projects/{project_id}/production-layers/graph')
+    @app.get('/api/projects/{project_id}/production-layers/graph')
+    def production_layer_graph(project_id: str, run_id: str = Query(min_length=1, max_length=200),
+                               scene_id: str = Query(min_length=1, max_length=200),
+                               shot_id: str = Query(min_length=1, max_length=200),
+                               version_id: str = Query(min_length=1, max_length=200),
+                               owner=Depends(identity)):
+        return production_layer_store.graph(owner, project_id, run_id, scene_id, shot_id,
+            version_id)
+
+    @app.get('/api/v1/production-layers/{layer_record_id}')
+    @app.get('/api/production-layers/{layer_record_id}')
+    def read_production_layer(layer_record_id: str, owner=Depends(identity)):
+        return production_layer_store.get(owner, layer_record_id)
 
     @app.get('/api/v1/production-references/{reference_id}')
     @app.get('/api/production-references/{reference_id}')
