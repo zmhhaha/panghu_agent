@@ -613,6 +613,8 @@ class ProductionRefinementDriver:
                                 if key in original})
             if original['resource_references']:
                 request['resource_references'] = deepcopy(original['resource_references'])
+            if original.get('cross_shot_references'):
+                request['cross_shot_references'] = deepcopy(original['cross_shot_references'])
             if context['library_binding'] is not None:
                 request['library_binding'] = deepcopy(context['library_binding'])
             # Reuse the exact already-generated Manim assets inherited through

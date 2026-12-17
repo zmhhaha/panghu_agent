@@ -308,6 +308,10 @@ class ProductionReferenceStore:
             return [self._public(document, identity=identity, project_id=row_project)
                 for identity, row_project, document in self._documents(db, owner, project_id)]
 
+    def list_with_db(self, db, owner, project_id):
+        return [self._public(document, identity=identity, project_id=row_project)
+            for identity, row_project, document in self._documents(db, owner, project_id)]
+
     def graph(self, owner, project_id=None):
         with self.store.transaction() as db:
             documents = self._documents(db, owner, project_id)

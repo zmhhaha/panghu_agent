@@ -51,13 +51,14 @@ def packed(value):
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
             resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None,
-            resource_prefab_store=None):
+            resource_prefab_store=None, reference_store=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
         self.scene_space_adapter = scene_space_adapter
         self.workspace = workspace
         self.animatic_store = animatic_store
+        self.reference_store = reference_store
         self.shot_previews = None
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
@@ -104,6 +105,8 @@ class ProductionRunStore:
             result['production_timeline_sha256'] = run['production_timeline_sha256']
         if run.get('animatic_handoffs'):
             result['animatic_handoffs'] = deepcopy(run['animatic_handoffs'])
+        if run.get('cross_shot_references'):
+            result['cross_shot_references'] = deepcopy(run['cross_shot_references'])
         if 'scene_source_recovery' in run:
             result['scene_source_recovery'] = {key:deepcopy(run['scene_source_recovery'][key]) for key in (
                 'schema','source_run_id','source_run_sha256','source_scene_sha256','source_task_sha256',
@@ -1543,6 +1546,11 @@ class ProductionRunStore:
                 handoffs = self.animatic_store.selected_with_db(db, owner, project_id)
                 if handoffs:
                     run['animatic_handoffs'] = handoffs
+            if self.reference_store is not None:
+                references = self.reference_store.list_with_db(db, owner, project_id)
+                handoffs = self._reference_handoffs(run, references)
+                if handoffs:
+                    run['cross_shot_references'] = handoffs
             if 'audio_mode' in request or silent_handoff is not None:
                 run['audio_mode'] = audio_mode
             adaptation = (frozen.get('joint_plan') or {}).get('scene_adaptation') or {}
@@ -3018,6 +3026,49 @@ class ProductionRunStore:
         return block
 
     @staticmethod
+    def _reference_handoffs(run, references):
+        adaptation = ((run.get('frozen') or {}).get('joint_plan') or {}).get(
+            'scene_adaptation') or {}
+        mapping = {row.get('project_scene_id'): set(row.get('shot_ids', ()))
+            for row in adaptation.get('scenes', ())}
+        by_shot = {}
+        for row in references:
+            target = row.get('target') or {}
+            by_shot.setdefault(target.get('shot_id'), []).append(row)
+        result = {}
+        for item in run['items']:
+            selected = []
+            for shot_id in sorted(mapping.get(item['scene_id'], set())):
+                selected.extend(by_shot.get(shot_id, ()))
+            selected.sort(key=lambda row: row.get('id') or '')
+            require(len(selected) <= 16, 'production_run_reference_limit', 413)
+            if selected:
+                result[item['scene_id']] = [deepcopy(row) for row in selected]
+        return result
+
+    @staticmethod
+    def _reference_instruction(run, index):
+        references = (run.get('cross_shot_references') or {}).get(
+            run['items'][index]['scene_id']) or []
+        if not references:
+            return ''
+        rows = []
+        for row in references[:8]:
+            source = row.get('source') or {}
+            target = row.get('target') or {}
+            rows.append(dict(reference_id=row.get('id'), mode=row.get('mode'),
+                source_project_id=source.get('project_id'),
+                source_shot_id=source.get('shot_id'),
+                source_range=source.get('source_range'),
+                target_shot_id=target.get('shot_id'),
+                target_range=target.get('target_range')))
+        block = ('Use these approved cross-shot references for the matching shots. '
+                 'Their full records, including event mapping and mode data, are in '
+                 'cross_shot_references.\n' + packed(rows))
+        require(len(block) <= 6000, 'production_run_reference_instruction_too_large', 413)
+        return block
+
+    @staticmethod
     def _film_module_request(run, index, revision):
         """Pure request bytes shared by admission and read-only recovery checks."""
         result = dict(expected_revision=revision, film=deepcopy(run['film']), film_sha256=run['film_sha256'],
@@ -3036,6 +3087,9 @@ class ProductionRunStore:
         animatic = ProductionRunStore._animatic_instruction(run, index)
         if animatic:
             result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], animatic)))
+        reference_instruction = ProductionRunStore._reference_instruction(run, index)
+        if reference_instruction:
+            result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], reference_instruction)))
         if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
             route = run['rendering_route']['scenes'][index]
             require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)
@@ -3051,6 +3105,9 @@ class ProductionRunStore:
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
         if references:
             result['resource_references'] = deepcopy(references)
+        cross_shot = (run.get('cross_shot_references') or {}).get(run['items'][index]['scene_id'])
+        if cross_shot:
+            result['cross_shot_references'] = deepcopy(cross_shot)
         return result
 
     def _start_narration_child(self, run, intent, request):

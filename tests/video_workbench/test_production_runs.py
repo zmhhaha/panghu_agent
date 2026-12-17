@@ -15,6 +15,7 @@ from video_workbench.app import create_app
 from video_workbench.joint_plan_store import JointPlanStore
 from video_workbench.motion_store import MotionStore
 from video_workbench.production import Production
+from video_workbench.production_references import ProductionReferenceStore
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_run_workflow import ProductionRunWorkflow
 from video_workbench.speech import inspect_wav
@@ -943,3 +944,40 @@ def test_selected_animatic_beats_are_frozen_and_reach_the_module_instruction(env
     assert 'pose-1' in request['instruction']
     assert '"width":960' in request['instruction']
     assert 'hold-1' in request['instruction']
+
+
+def reference_request(project_id):
+    return dict(mode='frame_replay',
+        source=dict(project_id=project_id, run_id='source-run',
+            version_id='source-module', segment_id='segment-a',
+            shot_id='shot-source', input_sha256='a' * 64,
+            approval=dict(status='approved', ref='selection-1'),
+            source_range=dict(start_frame=0, end_frame=24, clock='shot'),
+            mode_data=dict(clip_sha256='b' * 64, crop=None)),
+        target=dict(project_id=project_id, segment_id='segment-a', shot_id='shot-0',
+            target_range=dict(start_frame=0, end_frame=24, clock='shot'),
+            event_mapping=[dict(source_frame=0, target_frame=0),
+                dict(source_frame=12, target_frame=12)]),
+        bounds=dict(source_frame_count=48, target_frame_count=48),
+        authorization=dict(cross_project=False, grant_id=None))
+
+
+def test_cross_shot_references_are_frozen_into_the_matching_scene_request(env):
+    references = ProductionReferenceStore(env.store)
+    reference = references.create(OWNER, env.project['id'],
+        reference_request(env.project['id']), 'reference-run-1')
+    env.runs.reference_store = references
+    seed_storyboard(env)
+    run = begin(env)
+    assert list(run['cross_shot_references']) == [run['items'][0]['scene_id']]
+    run.update(film=dict(scenes=[dict(id=item['scene_id']) for item in run['items']]),
+        film_sha256='a' * 64, module_targets=[{} for _ in run['items']],
+        film_creation_configuration=dict(configuration_sha256='b' * 64))
+    run.pop('staged_narration', None)
+    first = ProductionRunStore._film_module_request(run, 0, 1)
+    second = ProductionRunStore._film_module_request(run, 1, 1)
+    assert first['cross_shot_references'][0]['id'] == reference['id']
+    assert first['cross_shot_references'][0]['mode'] == 'frame_replay'
+    assert reference['id'] in first['instruction']
+    assert 'cross_shot_references' not in second
+    assert reference['id'] not in second['instruction']
