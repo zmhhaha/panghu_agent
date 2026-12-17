@@ -60,6 +60,7 @@ from .production_review_passes import ProductionReviewStore
 from .production_references import ProductionReferenceStore
 from .production_layers import ProductionLayerStore
 from .production_tasks import ProductionTaskStore
+from .production_task_execution import ProductionTaskExecutionStore
 from .visual_reference import ProductionReferenceUseStore, VisualReferenceSearch
 from .production_sequence_store import ProductionSequenceStore
 from .production_run_workflow import ProductionRunWorkflow
@@ -1204,6 +1205,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_reference_store = ProductionReferenceStore(store)
     production_layer_store = ProductionLayerStore(store)
     production_task_store = ProductionTaskStore(store)
+    production_task_execution_store = ProductionTaskExecutionStore(store)
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
@@ -1367,6 +1369,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.production_reference_store = production_reference_store
     app.state.production_layer_store = production_layer_store
     app.state.production_task_store = production_task_store
+    app.state.production_task_execution_store = production_task_execution_store
     app.state.production_sequence_store = production_sequence_store
     app.state.refinement_service, app.state.refinement_workflow = refinement_service, refinement_workflow
     app.state.film_creation = film_creation
@@ -2130,6 +2133,62 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/projects/{project_id}/production-task-plans')
     def plan_production_tasks(project_id: str, body: dict, owner=Depends(identity)):
         return production_task_store.plan_split(owner, project_id, body)
+
+    @app.put('/api/v1/projects/{project_id}/production-task-runs/{run_id}')
+    @app.put('/api/projects/{project_id}/production-task-runs/{run_id}')
+    def configure_production_task_run(project_id: str, run_id: str, body: dict,
+                                      owner=Depends(mutation)):
+        return production_task_execution_store.configure_run(owner, project_id, run_id,
+            body)
+
+    @app.get('/api/v1/projects/{project_id}/production-task-runs/{run_id}')
+    @app.get('/api/projects/{project_id}/production-task-runs/{run_id}')
+    def read_production_task_run(project_id: str, run_id: str, owner=Depends(identity)):
+        return production_task_execution_store.run_status(owner, project_id, run_id)
+
+    @app.post('/api/v1/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/claim')
+    @app.post('/api/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/claim')
+    def claim_production_task(project_id: str, run_id: str, task_id: str,
+                              owner=Depends(mutation),
+                              idempotency_key: str | None = Header(default=None,
+                                  alias='Idempotency-Key')):
+        return production_task_execution_store.claim(owner, project_id, run_id, task_id,
+            idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/complete')
+    @app.post('/api/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/complete')
+    def complete_production_task(project_id: str, run_id: str, task_id: str, body: dict,
+                                 owner=Depends(mutation),
+                                 idempotency_key: str | None = Header(default=None,
+                                     alias='Idempotency-Key')):
+        return production_task_execution_store.complete(owner, project_id, run_id,
+            task_id, body, idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/fail')
+    @app.post('/api/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/fail')
+    def fail_production_task(project_id: str, run_id: str, task_id: str, body: dict,
+                             owner=Depends(mutation),
+                             idempotency_key: str | None = Header(default=None,
+                                 alias='Idempotency-Key')):
+        return production_task_execution_store.fail(owner, project_id, run_id,
+            task_id, body, idempotency(idempotency_key))
+
+    @app.post('/api/v1/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/retry')
+    @app.post('/api/projects/{project_id}/production-task-runs/{run_id}/tasks/'
+        '{task_id}/retry')
+    def retry_production_task(project_id: str, run_id: str, task_id: str,
+                              owner=Depends(mutation),
+                              idempotency_key: str | None = Header(default=None,
+                                  alias='Idempotency-Key')):
+        return production_task_execution_store.retry(owner, project_id, run_id, task_id,
+            idempotency(idempotency_key))
 
     @app.get('/api/v1/production-tasks/{record_id}')
     @app.get('/api/production-tasks/{record_id}')

@@ -40,6 +40,20 @@ M4.1.1 现在有一个持久化的、不可变的任务信封，供后续角色�
 
 当前拆分计划是预览，不写数据库；合成负责人的按版本合并和实际预演提交、任务派发与并行调度尚未接通。
 
+## 任务执行账本
+
+新增任务执行账本，记录每个任务的状态、尝试次数、当前输出摘要、累计成本、等待时间、人工返修次数和每次尝试的明细：
+
+- 任务基础状态为 `pending`、`running`、`completed`、`failed`。
+- 视图按依赖派生出 `ready`、`waiting`、`blocked` 等状态；失败任务的依赖节点显示为已阻塞，独立任务仍可运行。
+- `claim` 只能领取依赖已完成的任务，受运行并行上限和任务预算中的最大尝试次数约束。
+- `complete` 和 `fail` 记录本次尝试的输出摘要或错误、成本、等待时间和人工返修次数。
+- `retry` 只重试失败的任务，不重置其他节点；达到最大尝试次数后拒绝重试。
+- 运行视图返回就绪/等待/运行/失败/阻塞/完成任务列表、每个任务的尝试和累计统计，以及总成本、等待和人工返修统计。
+- 领取、完成、失败和重试使用幂等键，重复请求返回原结果。
+
+当前账本只记录任务状态，尚未驱动实际 Agent worker、并行队列、隔离执行或“拆分无收益时恢复单 Agent”的切换。
+
 ## 接口
 
 接口同时注册 `/api/...` 与 `/api/v1/...`：
@@ -50,8 +64,14 @@ GET  /api/projects/{project_id}/production-tasks?run_id=...
 GET  /api/projects/{project_id}/production-tasks/graph?run_id=...
 GET  /api/production-tasks/{record_id}
 POST /api/projects/{project_id}/production-task-plans
+PUT  /api/projects/{project_id}/production-task-runs/{run_id}
+GET  /api/projects/{project_id}/production-task-runs/{run_id}
+POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/claim
+POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/complete
+POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/fail
+POST /api/projects/{project_id}/production-task-runs/{run_id}/tasks/{task_id}/retry
 ```
 
 ## 限制
 
-任务信封和拆分计划尚未接入实际多 Agent 派发、版本化合成与预演提交、节点重试、统一预制协议、能力准入或引擎组合对照；4.1.2b 及后续任务继续保持未勾选。
+任务信封、拆分计划和执行账本尚未接入实际多 Agent 派发、版本化合成与预演提交、单 Agent 恢复、统一预制协议、能力准入或引擎组合对照；4.1.2b、4.1.3b 及后续任务继续保持未勾选。
