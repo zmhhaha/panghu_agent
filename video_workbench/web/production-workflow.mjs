@@ -48,11 +48,12 @@ function historicalStages(run, plan) {
 }
 
 export function getProductionWorkflow(project, run, adopted, reviewBusy = false, planStale = false, recording,
-  recordingFirstEnabled = false) {
+  recordingFirstEnabled = false, visualPlanning) {
   if (!usesStagedProduction(project)) return null;
   const historical = !project.workflow_mode;
   const manual = project.workflow_mode === 'manual';
-  const allowed = project.workflow_needs_plan ? null : run?.workflow_stages;
+  const planning = project.workflow_needs_plan || visualPlanning?.pending;
+  const allowed = planning ? null : run?.workflow_stages;
   const silent = project.workflow_needs_plan || !project.joint_plan?.version_id
     ? project.workflow_brief_audio_mode === 'silent'
     : Boolean(project.joint_plan.silent_handoff || run?.audio_mode === 'silent');
@@ -67,13 +68,13 @@ export function getProductionWorkflow(project, run, adopted, reviewBusy = false,
   if (recordingFirst && planned.includes('audio')) planned.splice(planned.indexOf('audio'), 1);
   const route = ['brief', 'plan', ...planned, 'review', 'delivery'];
   const pending = run?.workflow_checkpoint;
-  const delivered = Boolean(!project.workflow_needs_plan && run && adopted && (adopted.run_id === run.id
+  const delivered = Boolean(!planning && run && adopted && (adopted.run_id === run.id
     || run.sequence_id && adopted.sequence_id === run.sequence_id));
   let current, ready = false;
   if (manual && !project.workflow_brief_confirmed) {
     current = 'brief';
     ready = true;
-  } else if (project.workflow_needs_plan || !project.joint_plan?.version_id || (planStale && !run?.current)) {
+  } else if (planning || !project.joint_plan?.version_id || (planStale && !run?.current)) {
     current = 'plan';
   } else if (pending && route.includes(pending)) {
     current = pending;
@@ -258,9 +259,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   function render() {
     const value = context();
     const { project, adopted, reviewBusy, planHistory, runHistory, planStale } = value;
-    const run = project?.workflow_needs_plan ? null : value.run;
+    const run = project?.workflow_needs_plan || value.visualPlanning?.pending ? null : value.run;
     const workflow = getProductionWorkflow(project, run, adopted, reviewBusy, planStale, value.recordingFirst,
-      value.recordingFirstEnabled);
+      value.recordingFirstEnabled, value.visualPlanning);
     shell.hidden = !workflow;
     historyButton.hidden = !workflow;
     if (briefEditor.open && project?.id !== briefEdit?.projectId) briefEditor.close();
@@ -343,6 +344,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     $('workflow-brief-audio-summary').hidden = !value.silentPlanning && briefAudioMode !== 'silent';
     $('workflow-brief-audio-value').textContent = briefAudioMode === 'silent' ? '无旁白，按画面节拍策划' : '有旁白';
     $('workflow-brief-actions').hidden = view !== 'brief';
+    $('workflow-visual-hint').hidden = !value.visualPlanning;
     $('workflow-tools').hidden = !historical || historyOpen;
     $('workflow-tools').textContent = toolsOpen ? '返回阶段视图' : '逐镜工具';
     if (view === 'brief') $('workflow-brief').open = true;
@@ -353,8 +355,9 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const failed = ['failed', 'cancelled', 'stale'].includes(run?.status)
       || project.workflow_automation?.state === 'failed';
     const retryTechnical = current === 'visuals' && value.technicalRetryAvailable;
+    const awaitingVisuals = current === 'visuals' && Boolean(value.visualPlanning?.token);
     const signature = JSON.stringify([route, view, current, manual, ready, delivered, failed, deliveryAvailable,
-      workflow.noPreview, workflow.noRecording, retryTechnical]);
+      workflow.noPreview, workflow.noRecording, retryTechnical, awaitingVisuals]);
     if (stepSignature !== signature) {
       const focusedStep = document.activeElement?.dataset.stage;
       stepSignature = signature;
@@ -365,6 +368,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
         const label = skipped ? key === 'recording' ? '不适用' : '无需抽样'
           : done ? '已完成' : !available(key) ? '待解锁'
           : key === 'visuals' && retryTechnical ? '待重试'
+          : key === 'visuals' && awaitingVisuals ? '待确认'
           : failed ? '未完成'
           : !run && (manual || historical) && productionStages.includes(key) ? '待开始'
           : ready ? '待确认' : key === 'delivery' ? '待采用' : '进行中';
@@ -478,12 +482,14 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     briefEdit = { ...brief, projectId: project.id };
     briefScript.value = brief.script;
     briefStyle.value = brief.style;
+    briefStyle.readOnly = Boolean(context().visualPlanning);
     const available = context().silentPlanning;
     $('workflow-brief-audio-choice').hidden = !available && brief.audioMode !== 'silent';
     briefAudio.value = brief.audioMode;
     $('workflow-brief-editor-effect').textContent = current === 'brief'
       ? '保存后请确认新版需求，再开始联合策划。'
-      : '保存修改后请重新确认需求，后续阶段将从联合策划重新开始。之前的方案和产物仍可回看。'
+      : (briefStyle.readOnly ? '请在第 4 阶段「画面策划」调整视觉表现。' : '')
+        + '修改需求后请重新确认，后续阶段将从文稿策划重新开始。之前的方案和产物仍可回看。'
         + (project.workflow_mode === 'automatic' ? '新版需求将改用逐步确认。' : '');
     showBriefError('');
     briefEditor.showModal();

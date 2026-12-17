@@ -433,6 +433,7 @@ class RecordingAction(Fields):
     action: Literal['start', 'sample', 'retry_alignment', 'import_alignment', 'rerecord',
                     'revise_script', 'revise_narration', 'confirm_timeline', 'reuse', 'revoke']
     expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    await_visuals: bool | None = Field(default=None, strict=True)
     recording_unit_id: str | None = Field(default=None, max_length=36)
     source_unit_id: str | None = Field(default=None, max_length=36)
     voices: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
@@ -461,6 +462,11 @@ class JointPlanRequest(ExplanationRequest):
 
 class JointPlanTechnicalRetry(Fields):
     technical_retry_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class VisualPlanningRequest(Fields):
+    token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    style: str = Field(min_length=1, max_length=1200)
 
 
 class JointPlanStepReview(Fields):
@@ -2000,7 +2006,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 require_workflow_human(request)
                 if not project.get('workflow_brief_confirmed'):
                     raise ServiceError('production_workflow_brief_unconfirmed', 409)
-        return joint_plan_store.adopt(owner, project_id, body.model_dump())
+        return joint_plan_store.adopt(owner, project_id, body.model_dump(exclude_unset=True))
 
     @app.post('/api/projects/{project_id}/joint-plan-operations/{operation_id}/resource-recovery', status_code=202)
     @app.post('/api/v1/projects/{project_id}/joint-plan-operations/{operation_id}/resource-recovery', status_code=202)
@@ -2025,6 +2031,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def retry_technical_plan(operation_id: str, body: JointPlanTechnicalRetry, owner=Depends(human_mutation)):
         joint_plan_workflow.require_gateway()
         return joint_plan_store.retry_technical(owner, operation_id, body.technical_retry_token)
+
+    @app.post('/api/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
+    def start_visual_planning(operation_id: str, body: VisualPlanningRequest, owner=Depends(human_mutation)):
+        joint_plan_workflow.require_gateway()
+        return joint_plan_store.start_visual_planning(owner, operation_id, body.token, body.style)
 
     @app.post('/api/joint-plan-operations/{operation_id}/recording-first')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')

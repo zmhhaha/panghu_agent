@@ -165,6 +165,28 @@ def offer_reuse(db, op):
                 del pending[old['segment_id']]
 
 
+def reuse_visual_timeline(db, op, source):
+    """Bind the exact verified takes to a new visual candidate, never the newest matching voice."""
+    state = op['staged']['recording_first']
+    state.pop('timeline_sha256')
+    state.update(calls=0, sample_calls=0, alignment_calls=0, alignment_seconds=0, samples=[])
+    prepare(op)
+    for target, old in zip(state['units'], source['recording_first']['units'], strict=True):
+        require(target['segment_id'] == old['segment_id'], 'candidate_timeline_changed')
+        # The parent proof and grant were verified before entry. Issue a direct
+        # grant to its original WAV even if the parent itself was a replan.
+        uid = old.get('source_unit_id', old['recording_unit_id'])
+        option = {k: old[k] for k in ('recording_version', 'duration_seconds', 'audio_url',
+                                     'audio_sha256', 'alignment_sha256')}
+        if 'narration_review' in old:
+            option['prior_measurement'] = narration_review.previous_take(old)
+        target['reuse_options'] = [dict(option, source_unit_id=uid)]
+        grant_reuse(db, op, target, uid)
+    confirm(db, op)
+    require(op['staged']['recording_timeline'] == source['recording_timeline'], 'candidate_timeline_changed')
+    op['staged']['independent'].pop('awaiting_step', None)
+
+
 def check_grant(db, owner, project_id, operation_id, unit):
     if 'grant_id' not in unit:
         return

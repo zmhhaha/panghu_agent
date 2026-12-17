@@ -197,6 +197,96 @@ test('technical retry conflict refreshes the current operation without resubmitt
 });
 
 const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
+function visualHarness(status = 'cancelled') {
+  const h = recordingHarness('confirmed');
+  const { project } = h.state.context;
+  Object.assign(project, { workflow_brief_confirmed: true, joint_plan: { version_id: 'parent' } });
+  h.state.context.planningStep = 'visuals';
+  const parent = version('parent');
+  parent.staged = { recording_first: { status: 'confirmed', units: [{ narration: '旧版录音' }] } };
+  Object.assign(h.op, { status, visual_planning: { pending: true, token: 'a'.repeat(64),
+    style: '旧画风', requires_grant: status !== 'running' } });
+  h.op.staged.phase = 'creative';
+  if (status === 'running') h.op.staged.awaiting_step = 'visual_planning';
+  Object.assign(h.recording.units[0], { status: 'confirmed', audio_url: '/api/v1/recordings/current' });
+  h.state.data = response([parent], h.op, parent.id);
+  const workflow = () => getProductionWorkflow(project, { id: 'old', status: 'completed' }, { run_id: 'old' },
+    false, false, h.panel.recordingFirst(project), true, h.panel.visualPlanning(project));
+  return { ...h, workflow, form: h.$('visual-planning'), style: h.$('visual-planning-style'),
+    submit: h.$('visual-planning-submit') };
+}
+test('confirmed narration waits for explicit visual design and does not issue any request on refresh', async () => {
+  const h = visualHarness('running');
+  await h.load();
+  assert.equal(h.workflow().current, 'visuals');
+  assert.equal(h.workflow().delivered, false);
+  assert.equal(h.form.hidden, false);
+  assert.equal(h.style.value, '旧画风');
+  assert.equal(h.style.readOnly, false);
+  assert.match(h.$('joint-plan-status-text').textContent, /请确认视觉表现/);
+  assert.match(h.$('joint-plan-creative-steps').textContent, /4.2 创意分镜.*\n4.3 技术策划/);
+  assert.doesNotMatch(h.submit.textContent, /授权/);
+  h.style.value = '   ';
+  await h.style.emit('input');
+  assert.ok(h.submit.disabled);
+  h.style.value = ' 水墨绘本 ';
+  await h.style.emit('input');
+  await h.load();
+  assert.equal(h.style.value, ' 水墨绘本 ');
+  assert.deepEqual(posts(h), []);
+  await Promise.all([h.form.emit('submit'), h.form.emit('submit')]);
+  assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/visual-planning',
+    options: { method: 'POST', body: { token: h.op.visual_planning.token, style: '水墨绘本' } } }]);
+});
+test('cancelled visual replan keeps the confirmed recording playable and never regenerates the script', async () => {
+  const h = visualHarness();
+  h.state.context.project.workflow_needs_plan = true;
+  h.state.data.versions[0].stale = true;
+  await h.load();
+  assert.equal(h.workflow().current, 'visuals');
+  assert.equal(h.$('joint-plan-form').hidden, true);
+  assert.equal(h.$('joint-plan-adoption').hidden, true);
+  assert.match(h.$('joint-plan-status-text').textContent, /画面策划已取消/);
+  assert.match(h.submit.textContent, /授权复用 7 天/);
+  await h.panel.generate();
+  h.state.context.planningStep = 'recording';
+  h.state.context.planningHistory = true;
+  h.panel.render();
+  assert.ok(h.form.hidden);
+  assert.equal(h.controls().find(el => el.tagName === 'audio').src, '/api/v1/recordings/current');
+  assert.doesNotMatch(h.$('joint-plan-recording').textContent, /旧版录音/);
+  await h.form.emit('submit');
+  assert.deepEqual(posts(h), []);
+});
+test('revisit step four to replan an adopted video while archive, busy and unbound states stay protected', async () => {
+  const h = visualHarness('completed');
+  h.op.visual_planning.pending = false;
+  h.op.version_id = 'parent';
+  h.state.context.planningHistory = true;
+  await h.load();
+  assert.notEqual(h.workflow().current, 'visuals');
+  assert.equal(h.submit.disabled, false);
+  for (const key of ['readOnly', 'projectBusy', 'unsaved']) {
+    h.state.context[key] = true;
+    h.panel.render();
+    assert.ok(h.submit.disabled);
+    await h.form.emit('submit');
+    h.state.context[key] = false;
+  }
+  h.state.data.project_revision = 0;
+  await h.load();
+  assert.ok(h.form.hidden);
+  h.state.data.project_revision = 1;
+  h.op.visual_planning.token = null;
+  await h.load();
+  assert.ok(h.submit.disabled);
+  assert.deepEqual(posts(h), []);
+  h.op.visual_planning.token = 'b'.repeat(64);
+  await h.load();
+  await h.form.emit('submit');
+  assert.equal(posts(h).length, 1);
+  assert.equal(posts(h)[0].options.body.token, 'b'.repeat(64));
+});
 function gpuHarness(status) {
   const h = recordingHarness(status);
   Object.assign(h.recording, { model: 'kokoro-rk3588', providers: [
@@ -499,7 +589,7 @@ test('only the active audio digest can retry, import, re-record or confirm the t
   assert.match(h.$('joint-plan-recording').textContent, /差额 \+2 秒/);
   const submit = h.action('confirm_timeline');
   await submit.emit('click');
-  assert.deepEqual(posts(h)[3].options.body, { action: 'confirm_timeline', expected_sha256: h.recording.sha256 });
+  assert.deepEqual(posts(h)[3].options.body, { action: 'confirm_timeline', expected_sha256: h.recording.sha256, await_visuals: true });
   h.state.context.readOnly = true;
   h.panel.render();
   await submit.emit('click');
@@ -1406,6 +1496,30 @@ test('recording adoption applies only explicit silent tails, with renewed consen
   await consent.emit('change');
   await h.panel.adopt();
   assert.deepEqual(posts(h)[0].options.body.trailing_seconds_by_segment, { 'worker-takes': 4 });
+});
+
+test('a visual revision restores the previous recording holds by segment before adoption', async () => {
+  const h = harness(), candidate = version();
+  candidate.staged = { recording_first: { status: 'confirmed', units: candidate.result.scenes.map(scene => ({
+    segment_id: scene.segment_id, status: 'confirmed', duration_seconds: 1.01,
+  })) } };
+  candidate.trailing_seconds_by_segment = { 'worker-takes': 4 };
+  h.state.data = response([candidate]);
+  await h.load();
+  assert.match(h.$('joint-plan-review').textContent, /6\.08 秒/);
+  const consent = h.$('confirm-joint-plan-adoption');
+  consent.checked = true;
+  await consent.emit('change');
+  await h.panel.adopt();
+  assert.deepEqual(posts(h)[0].options.body.trailing_seconds_by_segment, { 'worker-takes': 4 });
+  const walk = el => [el, ...el.children.flatMap(walk)];
+  const tail = walk(h.$('joint-plan-review')).find(el => el.tagName === 'input' && el.value === '4');
+  tail.value = '0';
+  await tail.emit('input');
+  consent.checked = true;
+  await consent.emit('change');
+  await h.panel.adopt();
+  assert.deepEqual(posts(h)[1].options.body.trailing_seconds_by_segment, {});
 });
 
 test('whole-plan adoption requires explicit confirmation and exact revision/head; no media production follows', async () => {

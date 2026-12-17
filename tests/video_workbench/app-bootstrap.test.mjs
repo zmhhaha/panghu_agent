@@ -1131,6 +1131,36 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       assert.equal($('joint-plan-version').value, 'a');
       assert.deepEqual(calls.slice(before), []);
     });
+    await t.test('a cancelled visual replan reopens step four with a completed recording step and no writes', async () => {
+      const previousMutations = mutationCalls.length;
+      const recording = { status: 'confirmed', sha256: 'c'.repeat(64), units: [
+        { status: 'confirmed', segment_id: 'opening', narration: '开场。', duration_seconds: 4,
+          audio_url: '/api/v1/recordings/retained' },
+      ] };
+      jointPlanRows.set(editable.id, {
+        project_revision: editable.revision, head_stale: true, head_version_id: 'a',
+        versions: [{ id: 'a', stale: true, result: { scenes: [] } }],
+        operation: { id: 'visual-only', status: 'cancelled', staged: { mode: 'independent', recording_first: recording },
+          visual_planning: { pending: true, token: 'b'.repeat(64), requires_grant: true, style: '绘本动画' } },
+      });
+      await clickProject(idle.id);
+      await clickProject(editable.id);
+      await $('refresh-all').emit('click');
+      assert.equal($('workspace').dataset.workflowPlanning, 'visuals');
+      assert.equal($('visual-planning').hidden, false);
+      assert.equal($('visual-planning-style').value, '绘本动画');
+      const steps = $('workflow-steps').children;
+      assert.match(steps[2].textContent, /配音与对齐.*已完成/s);
+      assert.match(steps[3].textContent, /画面策划.*待确认/s);
+      const walk = row => [row, ...row.children.flatMap(walk)];
+      const panel = () => walk($('joint-plan-recording'));
+      await panel().find(item => item.textContent === '返回配音与对齐').emit('click');
+      assert.equal($('workspace').dataset.workflowPlanning, 'recording');
+      assert.equal(panel().find(item => item.tagName === 'audio').src, '/api/v1/recordings/retained');
+      await $('workflow-back').emit('click');
+      assert.equal($('workspace').dataset.workflowPlanning, 'visuals');
+      assert.equal(mutationCalls.length, previousMutations);
+    });
     for (const [id, timer] of timers) if (timer.duration === 5000) {
       timers.delete(id); timer.callback();
     }

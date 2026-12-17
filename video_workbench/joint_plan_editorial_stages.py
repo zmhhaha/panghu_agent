@@ -48,8 +48,15 @@ def writing_draft(op):
         if row['output_sha256'] != digest(output):
             raise ServiceError('joint_plan_editorial_draft_changed', 409)
         draft[step] = output
-    draft['sha256'] = digest(dict(operation_id=op['id'], input_sha256=op['input_binding_sha256'],
-        planning_input_sha256=digest(op['document']), draft=draft))
+    source = op.get('reviewed_writing')
+    if source:
+        # Reconstruct the *original* signed draft. Only the stage-four style
+        # may differ. All text, narration, facts and duration inputs are still
+        # read from this candidate and covered by the original review digest.
+        draft['script'] = dict(draft['script'], visual_style=source['visual_style'])
+    draft['sha256'] = digest(dict(operation_id=source['operation_id'] if source else op['id'],
+        input_sha256=source['input_sha256'] if source else op['input_binding_sha256'],
+        planning_input_sha256=source['planning_input_sha256'] if source else digest(op['document']), draft=draft))
     return draft
 
 
@@ -66,6 +73,7 @@ def queue_writing(op, *, reused=False):
 
 
 def clear_writing(op):
+    op.pop('reviewed_writing', None)
     review = op.pop('script_review', None)
     if review:
         op.setdefault('script_review_history', []).append(review)

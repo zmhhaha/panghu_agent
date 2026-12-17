@@ -30,7 +30,7 @@ from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
 from .hyperframes_film_limits import FPS, MAX_SECONDS
-from . import candidate_recording, joint_plan_editorial_stages as reviews
+from . import candidate_recording, joint_plan_editorial_stages as reviews, visual_planning
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
@@ -284,11 +284,13 @@ class JointPlanStore:
                         if 'reuse' in record:
                             entry['reuse'] = record['reuse']
                         steps.append(entry)
-                    elif step == independent['current_step'] and staged['phase'] == 'creative':
+                    elif (step == independent['current_step'] and staged['phase'] == 'creative'
+                          and independent.get('awaiting_step') != 'visual_planning'):
                         status = ('failed' if operation['status'] in TERMINAL else 'running')
                         steps.append(dict(step=step, status=status, job_id=operation['job_id']))
                 value['creative_steps'] = steps
-                if independent.get('awaiting_step') in CREATIVE_STAGES and operation['status'] in ACTIVE:
+                if (independent.get('awaiting_step') in (*CREATIVE_STAGES, 'visual_planning')
+                        and operation['status'] in ACTIVE):
                     value['awaiting_step'] = independent['awaiting_step']
         if 'creative_partial' in staged:
             partial = staged['creative_partial']
@@ -451,6 +453,10 @@ class JointPlanStore:
                 token = self._technical_retry_token(db, project, latest_op)
                 if token:
                     result['operation']['technical_retry_token'] = token
+            if latest_op:
+                visual = self._visual_planning(db, project, latest_op, binding, head)
+                if visual:
+                    result['operation']['visual_planning'] = visual
             if capabilities is not None:
                 result['rendering_capabilities'] = capabilities
         library = self.store.narrative_library
@@ -1137,6 +1143,7 @@ class JointPlanStore:
         if (self.staged_sound_references is not None and source['status'] in ACTIVE
                 and not source['cancel_requested']
                 and 'staged_revision' not in source
+                and 'visual_replan' not in source
                 and 'creative_input_sha256' not in source['staged']
                 and 'silent_brief' not in source['staged']['binding']
                 and source['staged']['binding'].get('use_wikiskill', True)):
@@ -1151,6 +1158,15 @@ class JointPlanStore:
             old_reserve = op['output_reserve_bytes']
             if 'staged_revision' in op:
                 self._freeze_staged_revision(db, op, route_bindings)
+            elif 'visual_replan' in op:
+                project = self.store._project(db, op['owner'], op['project_id'])
+                _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+                staged['binding']['agent_routes'] = deepcopy(route_bindings)
+                visual_planning.bind_storyboard(op)
+                if op['visual_replan']['recheck_writing']:
+                    reviews.queue_writing(op, reused=True)
+                else:
+                    reviews.require_writing(op)
             else:
                 staged['binding'].update(agent_routes=deepcopy(route_bindings),
                     instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S),
@@ -1250,6 +1266,68 @@ class JointPlanStore:
     def _reset_staged_job(op):
         op.update(status='queued', error=None, job_id=None, input_ref=None, submit_attempted=False,
                   cancel_attempts=0, next_cancel_at=0.0)
+
+    def _visual_planning(self, db, project, op, binding, head):
+        """Expose the confirmed clock independently of the last visual job's status."""
+        staged = op.get('staged', {})
+        independent = staged.get('independent', {})
+        state = staged.get('recording_first', {})
+        adopted = bool(op.get('version_id') and op['version_id'] == head['version_id'])
+        expected = head['applied_binding_sha256'] if adopted else op.get('input_binding_sha256')
+        if (not self.recording_first_enabled or not self.staged_independent_enabled
+                or not project.get('workflow_brief_confirmed') or project.get('workflow_mode') != 'manual'
+                or binding != expected or state.get('status') != 'confirmed' or not state.get('timeline_sha256')
+                or not independent.get('manual') or not staged.get('recording_timeline')):
+            return None
+        try:
+            outputs = visual_planning.check_source(db, op)
+        except ServiceError:
+            return None
+        fork = op['status'] in TERMINAL
+        ready = (op['status'] == 'running' and not op['cancel_requested'] and time.time() < op['deadline_at']
+                 and independent.get('awaiting_step') == 'visual_planning')
+        token = None
+        if ready or (fork and op.get('error') != 'submission_unconfirmed'):
+            token = digest(dict(operation_id=op['id'], status=op['status'], revision=project['revision'],
+                binding=binding, head=head['version_id'], timeline=state['timeline_sha256'],
+                writing=digest(outputs), dispatch=stage_dispatch_id(op)))
+        return dict(token=token, style=outputs['script']['visual_style'], pending=not adopted, requires_grant=fork)
+
+    def start_visual_planning(self, owner, operation_id, token, style):
+        style = style.strip()
+        _require(0 < len(style) <= 1200, 'joint_plan_visual_style_invalid')
+        with self.store.transaction() as db:
+            source = self._op(db, operation_id, owner)
+            pid = source['project_id']
+            project = self.store._project(db, owner, pid)
+            binding = self._binding(project)
+            latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
+                                'ORDER BY rowid DESC LIMIT 1', (owner, pid)).fetchone()
+            visual = self._visual_planning(db, project, source, binding, self._head(db, owner, pid))
+            _require(latest[0] == operation_id and visual and token and token == visual['token'],
+                     'joint_plan_visual_planning_unavailable', 409)
+            fork = visual['requires_grant']
+            if fork:
+                self._check_operation_capacity(db, owner, pid)
+                self.store._project_delete_busy(db, pid)
+                # Keep the old head intact until explicit adoption. Block starting
+                # new production from that head while a replacement is pending.
+                if project.get('joint_plan') and not project.get('workflow_needs_plan'):
+                    project['workflow_needs_plan'] = True
+                    self.store._save(db, project)
+            op = visual_planning.revise(db, source, project, binding, style, fork=fork)
+            self._reset_staged_job(op)
+            if fork:
+                now = time.time()
+                op.update(created_at=now, deadline_at=now + JOINT_PLAN_BUDGET_SECONDS,
+                          output_reserve_bytes=SKILL_OUTPUT_RESERVE_BYTES + STAGED_CREATIVE_RESERVE_BYTES)
+                self._capacity(db, pid, extra_bytes=_size(op), active_delta=1, reserve_bytes=op['output_reserve_bytes'])
+                db.execute('INSERT INTO joint_plan_operations VALUES(?,?,?,?,?,?)',
+                    (op['id'], owner, pid, 'visual-planning-' + token, digest(dict(token=token, style=style)), _json(op)))
+            else:
+                self._capacity(db, pid, extra_bytes=_size(op) - _size(source))
+                self._write_op(db, op)
+            return self._public(op)
 
     def _technical_retry_token(self, db, project, op):
         """Offer a single retry for this dispatch of a confirmed, recorded storyboard."""
@@ -1571,6 +1649,8 @@ class JointPlanStore:
             project = self.store._project(db, owner, op['project_id'])
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
             action = request['action']
+            _require('await_visuals' not in request or action == 'confirm_timeline',
+                     'candidate_recording_action_invalid')
             if action in ('revise_script', 'revise_narration'):
                 step = action.removeprefix('revise_')
                 _require(set(request) == {'action','expected_sha256','notes'} and request.get('notes')
@@ -1591,12 +1671,15 @@ class JointPlanStore:
                 self._reset_staged_job(op)
             else:
                 reviews.require_writing(op)
-                candidate_recording.request_action(db, op, request)
+                candidate_recording.request_action(db, op, {k: v for k, v in request.items() if k != 'await_visuals'})
                 if action == 'confirm_timeline':
                     creative = make_creative_input(op['document'], staged['binding'],
                                                    recording_timeline=staged['recording_timeline'])
                     staged['creative_input_sha256'] = digest(creative)
                     self._advance_independent_step(db, op, creative)
+                    if request.get('await_visuals'):
+                        independent['awaiting_step'] = 'visual_planning'
+                        op['status'] = 'running'
             history.append(fingerprint)
             self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size,
                 active_delta=int(returned), reserve_bytes=op['output_reserve_bytes'])
@@ -1719,7 +1802,7 @@ class JointPlanStore:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
                 claimed = None
             else:
-                if 'staged_revision' in op:
+                if 'staged_revision' in op or 'visual_replan' in op:
                     project = self.store._project(db, op['owner'], op['project_id'])
                     _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
                 op.update(submit_attempted=True, status='submitting', error=None)
@@ -1864,6 +1947,8 @@ class JointPlanStore:
                     version['refinement'] = op['refinement']
                 if 'staged_revision' in op:
                     version['staged_revision'] = op['staged_revision']
+                if op.get('visual_replan', {}).get('trailing_seconds_by_segment'):
+                    version['trailing_seconds_by_segment'] = op['visual_replan']['trailing_seconds_by_segment']
                 if staged:
                     version['staged'] = self._public_staged(staged)
                     if adaptation is not None:
@@ -2214,6 +2299,8 @@ class JointPlanStore:
             self.store._revision(project, request['expected_revision'])
             version = self._version(db, owner, request['version_id'])
             _require(version['project_id'] == project_id, 'not_found', 404)
+            if 'trailing_seconds_by_segment' not in request:
+                tails = version.get('trailing_seconds_by_segment', {})
             if self.recording_first_enabled and project.get('production_mode') == 'motion':
                 _require(version['result'].get('schema_version') == SILENT_VIEW_SCHEMA
                          or 'recording_first' in version.get('staged', {}),

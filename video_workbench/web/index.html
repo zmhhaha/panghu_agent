@@ -109,10 +109,10 @@
         </section>
         <section class="production-mode-panel" id="production-mode-panel" aria-label="项目制作方式"><div><strong id="production-mode-label">动态视频制作</strong><p id="production-mode-note"></p></div><button class="button secondary" id="convert-project-motion" type="button" hidden>转为动态制作</button></section>
         <details class="brief-panel" id="workflow-brief">
-          <summary><span>主题、参考资料与视觉方向</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary>
+          <summary><span>主题、参考资料与初始偏好</span><small>查看项目输入</small><span aria-hidden="true">⌄</span></summary>
           <div class="brief-content">
             <div><h3>主题与参考资料</h3><p class="preserve-whitespace" id="project-script"></p></div>
-            <div><h3>视觉方向</h3><p class="preserve-whitespace" id="project-style"></p></div>
+            <div><h3>讲解方向与初始视觉偏好</h3><p class="preserve-whitespace" id="project-style"></p><p class="field-note" id="workflow-visual-hint" hidden>只改画风、角色造型或镜头表现，请到第 4 阶段「画面策划」。已确认的文稿和录音会保留。</p></div>
             <div id="workflow-brief-audio-summary" hidden><h3>声音方式</h3><p id="workflow-brief-audio-value"></p></div>
           </div>
         </details>
@@ -149,6 +149,16 @@
               <button class="text-button" id="retry-technical-plan" type="button" hidden disabled>重试技术策划</button>
               <button class="text-button" id="cancel-joint-plan" type="button" hidden>申请取消</button>
             </div>
+            <form id="visual-planning" class="joint-plan-refinement" aria-labelledby="visual-planning-heading" hidden>
+              <h3 id="visual-planning-heading">4.1 视觉表现设计</h3>
+              <label>画风、角色造型与动作表现
+                <textarea id="visual-planning-style" rows="4" required maxlength="1200" aria-describedby="visual-planning-note" placeholder="例如，暖色绘本风格。用人物的眼神、手势和表情特写带出笑点。"></textarea>
+              </label>
+              <div class="explanation-actions">
+                <p class="field-note" id="visual-planning-note"></p>
+                <button class="button primary" id="visual-planning-submit" type="submit" disabled>确认表现方式并生成分镜</button>
+              </div>
+            </form>
             <div id="joint-plan-creative-steps" class="explanation-review" hidden></div>
             <section id="joint-plan-recording" aria-label="配音与对齐" hidden></section>
             <div id="joint-plan-operation-script-cases" hidden></div>
@@ -396,7 +406,7 @@
     </main>
   </div>
 
-  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">填写主题和参考资料</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>想讲清的主题与参考资料<textarea id="new-script" name="script" rows="6" required maxlength="50000" aria-describedby="new-script-note" placeholder="先写想讲清的问题，例如 CPU 和 GPU 为什么擅长不同工作。也可附上参考链接、事实、数据或摘录。" data-testid="new-script"></textarea></label><p class="field-note" id="new-script-note">一句话写清主题即可。参考正文用于核对事实，并作为剧本和画面策划的依据。</p><label>视觉与讲解方向 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的视觉与讲解方向。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
+  <dialog id="create-project-dialog" aria-labelledby="create-project-heading" data-testid="create-project-dialog"><form id="create-project-form"><div class="dialog-heading"><div><span class="eyebrow">开始一个新作品</span><h2 id="create-project-heading">填写主题和参考资料</h2></div><button class="icon-button" id="close-project-dialog" type="button" aria-label="关闭新建项目">×</button></div><label>项目名称<input id="new-title" name="title" required maxlength="300" placeholder="例如：CPU 与 GPU，究竟如何分工？" data-testid="new-title"></label><label>想讲清的主题与参考资料<textarea id="new-script" name="script" rows="6" required maxlength="50000" aria-describedby="new-script-note" placeholder="先写想讲清的问题，例如 CPU 和 GPU 为什么擅长不同工作。也可附上参考链接、事实、数据或摘录。" data-testid="new-script"></textarea></label><p class="field-note" id="new-script-note">一句话写清主题即可。参考正文用于核对事实，并作为剧本和画面策划的依据。</p><label>讲解方向与初始视觉偏好 <span class="optional">可编辑，也可清空</span><textarea id="new-style" name="style" rows="6" maxlength="4000" placeholder="按本期内容填写自己的讲解方向与初始视觉偏好。" data-testid="new-style">用图解做讲解，每个镜头只讲一个重点。
 把关键词、关系图和准确标识融入画面，不要把整段旁白放到画面上。
 有旁白时，使用口语短句，先解释再引入术语，技术路径和代码标识不逐字念。无旁白时，用画面变化交代信息顺序。
 准确表达参考资料中的事实和术语含义，密集内容分段讲解。
@@ -418,7 +428,7 @@
         <textarea id="workflow-brief-script" name="script" rows="8" required maxlength="50000" aria-describedby="workflow-brief-editor-help"></textarea>
       </label>
       <p id="workflow-brief-editor-help" class="field-note">可以改写需求，也可以把参考正文或关键事实粘贴到末尾。</p>
-      <label>视觉与讲解方向 <span class="optional">选填</span>
+      <label>讲解方向与初始视觉偏好 <span class="optional">选填</span>
         <textarea id="workflow-brief-style" name="style" rows="4" maxlength="4000"></textarea>
       </label>
       <label id="workflow-brief-audio-choice" hidden>声音方式

@@ -595,7 +595,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     if (editable && status === 'awaiting_confirmation' && units.length && !invalidGrant
       && units.every(unit => ['aligned', 'confirmed'].includes(unit.status))
       && !(policy?.mode === 'maximum' && !(Number.isFinite(total) && total <= policy.seconds))) {
-      command(panel, '确认录音并生成分镜', 'confirm_timeline', undefined, true);
+      command(panel, '确认时间轴，进入画面策划', 'confirm_timeline', () => ({ await_visuals: true }), true);
     }
     if (editable && !['recording', 'confirmed'].includes(status)) {
       const revise = node('details', null, 'joint-plan-method');
