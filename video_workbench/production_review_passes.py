@@ -26,7 +26,7 @@ _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
 PROFESSIONAL_KEYS = frozenset({'goal', 'beat_sheet', 'teaching_objective',
     'adjacent_shots', 'word_points', 'frame_evidence'})
 SEVERITIES = frozenset({'blocker', 'major', 'minor'})
-VERDICTS = frozenset({'pass', 'needs_revision', 'insufficient_evidence'})
+VERDICTS = frozenset({'pass', 'needs_revision', 'reject', 'insufficient_evidence'})
 CAUSE_ROUTES = {
     'attention': 'creative_replan',
     'arrangement': 'creative_replan',
@@ -41,6 +41,13 @@ CAUSE_ROUTES = {
     'performance': 'stage5_performance',
     'technical': 'technical_replan',
     'evidence': 'needs_evidence',
+}
+ROUTE_STAGES = {
+    'creative_replan': '4.1',
+    'technical_replan': '4.2',
+    'stage5_local': '5',
+    'stage5_performance': '5',
+    'needs_evidence': 'pending',
 }
 
 
@@ -158,7 +165,9 @@ def _finding(value):
         severity=value['severity'], reason=value['reason'], frame_range=window,
         objects=deepcopy(value['objects']), layers=deepcopy(value['layers']),
         evidence=deepcopy(evidence), expected=value['expected'],
-        route=CAUSE_ROUTES[value['cause']], finding_key=digest(normalized),
+        route=CAUSE_ROUTES[value['cause']],
+        stage=ROUTE_STAGES[CAUSE_ROUTES[value['cause']]],
+        finding_key=digest(normalized),
         status='open')
 
 
@@ -171,7 +180,7 @@ def validate_findings_request(value):
     findings = [_finding(row) for row in value['findings']]
     keys = [row['finding_key'] for row in findings]
     require(len(set(keys)) == len(keys), 'production_review_finding_duplicate')
-    if value['verdict'] == 'needs_revision':
+    if value['verdict'] in {'needs_revision', 'reject'}:
         require(findings, 'production_review_findings_required')
     else:
         require(not any(row['severity'] in {'blocker', 'major'} for row in findings),
