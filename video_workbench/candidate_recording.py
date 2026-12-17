@@ -17,6 +17,7 @@ from agent_service.contracts import ServiceError, digest
 from .audio_store import MAX_PROJECT_AUDIO_BYTES, narration_document, _wav
 from . import candidate_recording_review as narration_review
 from . import gpu_speech
+from . import production_timeline
 from .hyperframes_film_limits import FPS, MAX_SECONDS
 from .staged_narration_cues import (build_narration_text_map, compare_recording_duration,
                                     staged_recording_alignment_beats)
@@ -340,9 +341,37 @@ def _row(db, op, unit):
     return row
 
 
-def _timeline(db, op):
+def _normalize_production_holds(state, holds):
+    holds = [] if holds is None else holds
+    require(type(holds) is list and len(holds) <= 96,
+        'candidate_recording_holds_invalid', 422)
+    unit_ids = {unit['segment_id'] for unit in state['units']}
+    by_segment = {}
+    for hold in holds:
+        require(type(hold) is dict and set(hold) == {'segment_id', 'event_id', 'position', 'seconds'}
+            and type(hold['segment_id']) is str and hold['segment_id'] in unit_ids
+            and type(hold['event_id']) is str and 0 < len(hold['event_id']) <= 100
+            and hold['position'] in {'before', 'after'}
+            and type(hold['seconds']) in (int, float) and 0 <= hold['seconds'] <= 60,
+            'candidate_recording_holds_invalid', 422)
+        by_segment.setdefault(hold['segment_id'], []).append(dict(event_id=hold['event_id'],
+            position=hold['position'], seconds=hold['seconds']))
+    normalized = []
+    for unit in state['units']:
+        rows = production_timeline.normalize_holds(dict(holds=by_segment.get(unit['segment_id'], [])))
+        normalized.extend(dict(segment_id=unit['segment_id'], **row) for row in rows)
+    return normalized
+
+
+def _timeline(db, op, *, holds=None):
     state=op['staged']['recording_first']
-    segments, recordings=[],[]
+    holds = _normalize_production_holds(state,
+        state.get('holds', []) if holds is None else holds)
+    by_segment = {}
+    for hold in holds:
+        by_segment.setdefault(hold['segment_id'], []).append(dict(
+            event_id=hold['event_id'], position=hold['position'], seconds=hold['seconds']))
+    segments, recordings, clock_segments = [], [], []
     for u in state['units']:
         row=_row(db,op,u)
         inp=json.loads(row['input'])
@@ -350,17 +379,41 @@ def _timeline(db, op):
         doc=_evidence(row['wav'],inp,json.loads(row['alignment']), info=info)
         require(digest(doc)==u['alignment_sha256'] and u['duration_seconds']==doc['audio_seconds'])
         narration_review.verify(state, u, inp, row['wav'], info)
+        canonical = production_timeline.normalize_holds(dict(
+            holds=by_segment.get(u['segment_id'], [])))
+        lead = sum(hold['seconds'] for hold in canonical if hold['position'] == 'before')
+        tail = sum(hold['seconds'] for hold in canonical if hold['position'] == 'after')
         segments.append(dict(segment_id=u['segment_id'], recording_sha256=u['audio_sha256'],
-                        duration_seconds=u['duration_seconds'],anchors=_anchors(inp,doc)))
+            duration_seconds=u['duration_seconds'], anchors=_anchors(inp,doc),
+            holds=deepcopy(canonical), leading_seconds=lead, trailing_seconds=tail))
+        clock_segments.append(dict(segment_id=u['segment_id'], clock_source='recording',
+            audio_sha256=u['audio_sha256'], audio_seconds=u['duration_seconds'],
+            holds=deepcopy(canonical)))
         recordings.append(dict(segment_id=u['segment_id'],unit_id=u['recording_unit_id'],audio_input=inp,
-            wav=row['wav'],alignment=doc,estimated_seconds=u['estimated_seconds'],leading_seconds=0,trailing_seconds=0))
-    return dict(narration_sha256=state['narration_sha256'],segments=segments),recordings
+            wav=row['wav'],alignment=doc,estimated_seconds=u['estimated_seconds'],
+            leading_seconds=lead,trailing_seconds=tail,holds=deepcopy(canonical)))
+    check = state.get('duration_check')
+    policy = None
+    if check:
+        low, high = check['range_seconds']
+        policy = (dict(mode=check['mode'], maximum_seconds=high) if low == 0
+            else dict(mode=check['mode'], range_seconds=[low, high]))
+    clock = production_timeline.build(clock_segments, policy=policy)
+    for segment, clock_row in zip(segments, clock['segments'], strict=True):
+        segment.update(start_frame=clock_row['start_frame'], end_frame=clock_row['end_frame'],
+            frame_count=clock_row['frame_count'],
+            rounding_remainder_seconds=clock_row['rounding_remainder_seconds'])
+    return dict(narration_sha256=state['narration_sha256'], segments=segments,
+                production_timeline=clock), recordings
 
 
-def confirm(db,op):
+def confirm(db,op, *, holds=None):
     state=op['staged']['recording_first']
     require(state['status']=='awaiting_confirmation' and all(u['status']=='aligned' for u in state['units']))
-    timeline,_=_timeline(db,op)
+    holds = _normalize_production_holds(state,
+        state.get('holds', []) if holds is None else holds)
+    timeline,_=_timeline(db,op,holds=holds)
+    state['holds'] = holds
     op['staged']['recording_timeline']=timeline
     for unit in state['units']:
         unit['status']='confirmed'
@@ -441,7 +494,7 @@ def request_action(db, op, request):
               'start': {'model','voice','speed','segment_voices','segment_instructions'},
               'retry_alignment': {'recording_unit_id'},
               'import_alignment': {'recording_unit_id', 'alignment'}, 'rerecord': {'recording_unit_id'},
-              'confirm_timeline': set()}
+              'confirm_timeline': {'holds'}}
     require(action in fields and set(request) - {'action','expected_sha256'} <= fields[action],
             'candidate_recording_action_invalid',422)
     require(state['status'] not in ('recording', 'writing', 'confirmed'))
@@ -454,7 +507,7 @@ def request_action(db, op, request):
         grant_reuse(db,op,selected,request.get('source_unit_id'))
         return
     if action == 'confirm_timeline':
-        confirm(db,op)
+        confirm(db,op, holds=request.get('holds'))
         return
     if action in ('start', 'sample'):
         model = request.get('model',state['model'])

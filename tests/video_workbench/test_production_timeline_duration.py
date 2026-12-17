@@ -64,6 +64,19 @@ def test_explicit_hold_and_legacy_tail_are_counted_once():
         dict(event_id='trailing', position='after', seconds=4)]
 
 
+def test_late_tail_keeps_a_confirmed_hold_event_id():
+    recordings = [dict(segment_id='guess', alignment=dict(audio_seconds=9.12),
+        leading_seconds=0, trailing_seconds=4,
+        holds=[dict(event_id='guess', position='after', seconds=4)])]
+    staged = dict(binding=dict(duration_range_seconds=[1, 60], duration_range_mode='reference'),
+        recording_first=dict(duration_policy=None))
+    JointPlanStore._apply_recording_tails(staged, recordings, {'guess': 1})
+    assert recordings[0]['holds'] == [
+        dict(event_id='guess', position='after', seconds=4),
+        dict(event_id='trailing', position='after', seconds=1)]
+    assert recordings[0]['trailing_seconds'] == 5
+
+
 def test_explicit_leading_and_after_holds_keep_event_identity_and_conflict_fails():
     recordings = [dict(segment_id='guess', alignment=dict(audio_seconds=9.12),
         leading_seconds=0, trailing_seconds=0)]

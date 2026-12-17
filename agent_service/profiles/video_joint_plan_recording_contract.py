@@ -1,4 +1,5 @@
 """Model-safe narration advice and confirmed, segment-local recording clocks."""
+from decimal import Decimal, ROUND_CEILING
 import re
 
 from ..contracts import digest
@@ -6,6 +7,10 @@ from .video_explanation_contract import _fields, _number, _require, _text
 
 
 CONFIRMED_RECORDING = 'confirmed_recording_v1'
+_CLOCK_FIELDS = ('holds', 'leading_seconds', 'trailing_seconds', 'start_frame',
+    'end_frame', 'frame_count', 'rounding_remainder_seconds')
+_PRODUCTION_CLOCK_FIELDS = {'schema', 'fps', 'segments', 'total_frames',
+    'total_seconds', 'policy', 'duration_check', 'sha256'}
 
 
 def spoken_substitutions(recording):
@@ -41,16 +46,25 @@ def validate_recording_hint(recording):
 def validate_recording_timeline(timeline, narration=None):
     """Accept only original-text boundaries, not file paths or provider payloads."""
     code = 'joint_plan_recording_timeline_invalid'
-    _fields(timeline, {'narration_sha256', 'segments'})
+    _require(type(timeline) is dict
+             and {'narration_sha256', 'segments'} <= set(timeline)
+             <= {'narration_sha256', 'segments', 'production_timeline'}, code)
     segments = timeline['segments']
     _require(type(timeline['narration_sha256']) is str and re.fullmatch('[0-9a-f]{64}', timeline['narration_sha256'])
              and type(segments) is list and 1 <= len(segments) <= 24, code)
+    clock = timeline.get('production_timeline')
+    if clock is not None:
+        _validate_production_clock(clock, segments)
     if narration is not None:
         _require(timeline['narration_sha256'] == digest(narration)
                  and len(segments) == len(narration['segments']), 'joint_plan_recording_narration_mismatch')
     seen = set()
     for index, row in enumerate(segments):
-        _fields(row, {'segment_id', 'recording_sha256', 'duration_seconds', 'anchors'})
+        fields = {'segment_id', 'recording_sha256', 'duration_seconds', 'anchors'}
+        if clock is None:
+            _fields(row, fields)
+        else:
+            _require(type(row) is dict and fields <= set(row) <= fields | set(_CLOCK_FIELDS), code)
         identifier, sha, anchors = row['segment_id'], row['recording_sha256'], row['anchors']
         _require(type(identifier) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', identifier)
                  and identifier not in seen and type(sha) is str and re.fullmatch('[0-9a-f]{64}', sha)
@@ -71,6 +85,41 @@ def validate_recording_timeline(timeline, narration=None):
             _require(type(start) is int and type(end) is int and previous_end <= start < end <= limit
                      and start not in blocked and end not in blocked and previous_time < time < duration, code)
             previous_end, previous_time = end, time
+        if clock is not None:
+            _require(all(row[key] == clock['segments'][index][key] for key in _CLOCK_FIELDS), code)
+
+
+def _validate_production_clock(value, segments):
+    code = 'joint_plan_recording_timeline_invalid'
+    _fields(value, _PRODUCTION_CLOCK_FIELDS)
+    _require(value['schema'] == 'video.production-timeline.v1' and value['fps'] == 24, code)
+    _require(value['sha256'] == digest({key: item for key, item in value.items()
+        if key != 'sha256'}), 'joint_plan_recording_timeline_changed')
+    rows = value['segments']
+    _require(type(rows) is list and len(rows) == len(segments), code)
+    start = 0
+    for row, recording in zip(rows, segments, strict=True):
+        _require(type(row) is dict and row.get('segment_id') == recording['segment_id']
+            and row.get('clock_source') == 'recording'
+            and row.get('audio_seconds') == recording['duration_seconds']
+            and row.get('audio_sha256') == recording['recording_sha256'], code)
+        holds = row.get('holds')
+        _require(type(holds) is list and len(holds) <= 32, code)
+        for hold in holds:
+            _fields(hold, {'event_id', 'position', 'seconds'})
+            _require(type(hold['event_id']) is str and 0 < len(hold['event_id']) <= 100
+                and hold['position'] in {'before', 'after'}
+                and type(hold['seconds']) in {int, float} and hold['seconds'] >= 0, code)
+        total = recording['duration_seconds'] + sum(hold['seconds'] for hold in holds)
+        frames = int((Decimal(str(total)) * 24).to_integral_value(rounding=ROUND_CEILING))
+        _require(row.get('start_frame') == start and row.get('frame_count') == frames
+            and row.get('end_frame') == start + frames, code)
+        _require(row.get('leading_seconds') == sum(
+            hold['seconds'] for hold in holds if hold['position'] == 'before')
+            and row.get('trailing_seconds') == sum(
+                hold['seconds'] for hold in holds if hold['position'] == 'after'), code)
+        start += frames
+    _require(value['total_frames'] == start and value['total_seconds'] == start / 24, code)
 
 
 def stamp_recording_cue_times(storyboard, timeline):

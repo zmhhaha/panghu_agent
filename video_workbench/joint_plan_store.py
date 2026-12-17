@@ -2294,7 +2294,8 @@ class JointPlanStore:
                 event_id=hold['event_id'], position=hold['position'], seconds=hold['seconds']))
         frames = 0
         for row in recordings:
-            candidates = list(by_segment.get(row['segment_id'], ()))
+            candidates = list(row.get('holds') or ())
+            candidates.extend(by_segment.get(row['segment_id'], ()))
             if row['segment_id'] in tails:
                 candidates.append(dict(event_id='trailing', position='after',
                     seconds=tails[row['segment_id']]))

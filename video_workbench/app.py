@@ -455,6 +455,7 @@ class RecordingAction(Fields):
     await_visuals: bool | None = Field(default=None, strict=True)
     recording_unit_id: str | None = Field(default=None, max_length=36)
     source_unit_id: str | None = Field(default=None, max_length=36)
+    holds: list[ProductionHold] | None = Field(default=None, max_length=96)
     voices: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=2, max_length=3)
     voice: str | None = Field(default=None, min_length=1, max_length=200)

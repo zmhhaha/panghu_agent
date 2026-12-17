@@ -1,6 +1,7 @@
 """Run a manual recording-first candidate through adoption via the local HTTP API."""
 from contextlib import contextmanager
 from hashlib import sha256
+from math import ceil
 from types import SimpleNamespace
 
 import pytest
@@ -267,3 +268,45 @@ def test_recording_tail_respects_the_per_scene_and_rounded_film_clock():
     staged['binding'].clear()
     with pytest.raises(ServiceError, match='joint_plan_trailing_duration_exceeded'):
         apply(staged, [row('question', 56.01)], {'question': 4})
+
+
+def test_confirmed_holds_are_part_of_the_storyboard_clock(tmp_path):
+    with recording_run(tmp_path) as run:
+        assert run.action('start').status_code == 200
+        run.workflow.tick()
+        run.workflow.tick()
+        assert run.recording()['status'] == 'awaiting_confirmation'
+        unit, = run.recording()['units']
+        hold = dict(segment_id=unit['segment_id'], event_id='guess',
+            position='after', seconds=4)
+        confirmed = run.action('confirm_timeline', holds=[hold, dict(hold)])
+        assert confirmed.status_code == 200, confirmed.text
+        timeline = run.store.operation(run.operation_id)['staged']['recording_timeline']
+        clock = timeline['production_timeline']
+        row = next(row for row in clock['segments'] if row['segment_id'] == unit['segment_id'])
+        assert row['holds'] == [dict(event_id='guess', position='after', seconds=4)]
+        assert row['frame_count'] == ceil((unit['duration_seconds'] + 4) * 24)
+        recording_row = next(row for row in timeline['segments']
+            if row['segment_id'] == unit['segment_id'])
+        assert recording_row['holds'] == row['holds']
+        assert recording_row['frame_count'] == row['frame_count']
+        assert recording_row['end_frame'] == row['end_frame']
+        run.workflow.tick()
+        board = next(value for value in run.independent.inputs.values()
+            if value.get('step') == 'storyboard')
+        assert board['creative_input']['recording_timeline'] == timeline
+
+
+def test_confirmed_hold_cannot_break_the_hard_duration_limit(tmp_path):
+    with recording_run(tmp_path, duration_policy=dict(mode='maximum', seconds=13)) as run:
+        assert run.action('start').status_code == 200
+        run.workflow.tick()
+        run.workflow.tick()
+        unit, = run.recording()['units']
+        hold = dict(segment_id=unit['segment_id'], event_id='guess',
+            position='after', seconds=1)
+        blocked = run.action('confirm_timeline', holds=[hold])
+        assert blocked.status_code == 422
+        assert 'production_timeline_duration_exceeded' in blocked.text
+        assert run.recording()['status'] == 'awaiting_confirmation'
+        assert 'recording_timeline' not in run.store.operation(run.operation_id)['staged']
