@@ -92,6 +92,7 @@ class ProductionRunStore:
                 workflow_checkpoint=ProductionRunStore._checkpoint(run) if current else None)
         if 'production_scope' in run:
             result['production_scope'] = shot_scope.public(run['production_scope'])
+            result['production_scope_options'] = ProductionRunStore._scope_batch_options(run)
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
             result['art_lock_sha256'] = run['art_lock_sha256']
@@ -2908,6 +2909,59 @@ class ProductionRunStore:
                 blockers.append(dict(scene_id=item['scene_id'],
                     reason=state.get('error') or decision.get('status') or 'shot_preview_not_selected'))
         return blockers
+
+    @staticmethod
+    def _scope_batch_options(run):
+        """Describe each possible next batch before the owner authorizes it."""
+        scope = run.get('production_scope')
+        if type(scope) is not dict or shot_scope.complete(scope, len(run['items'])):
+            return []
+        authorized = set(scope['authorized_indices'])
+        remaining = [index for index in range(len(run['items'])) if index not in authorized]
+        if not remaining:
+            return []
+        resources = {}
+        for node in run.get('resource_plan', {}).get('nodes', []):
+            if node.get('producer') == 'verified-recording':
+                continue
+            resources.setdefault(node['placement']['scene_id'], []).append(node)
+        frames = {}
+        for segment in (run.get('production_timeline') or {}).get('segments', []):
+            frames[segment['scene_id']] = segment['frame_count']
+        if not frames:
+            for row in (run.get('film') or {}).get('scenes', []):
+                frames[row['scene_id']] = round((row['end_seconds'] - row['start_seconds']) * 24)
+        def describe(mode, indices, prefix, value):
+            nodes = [node for index in indices
+                for node in resources.get(run['items'][index]['scene_id'], [])]
+            segments = [index + 1 for index in indices]
+            labels = ['、'.join(str(value) for value in segments),
+                f'{len(indices)} 个镜头']
+            if nodes:
+                labels.append(f'{len(nodes)} 个预制任务')
+                labels.append(f'{sum(node.get("local_timing", {}).get("frame_count", 0) for node in nodes)} 帧预制')
+            return dict(mode=mode, value=value,
+                indices=indices, segments=segments,
+                label=f'{prefix}（' + ' · '.join(labels) + '）',
+                module_count=len(indices),
+                estimated_frames=sum(frames.get(run['items'][index]['scene_id'], 0) for index in indices),
+                resource_jobs=len(nodes),
+                resource_frames=sum(node.get('local_timing', {}).get('frame_count', 0) for node in nodes),
+                resource_ids=sorted(node['id'] for node in nodes),
+                dependencies=sorted({dependency for node in nodes
+                    for dependency in node.get('dependencies', [])}))
+        options = []
+        for count in range(1, min(3, len(remaining)) + 1):
+            indices = remaining[:count]
+            options.append(describe('count', indices, f'再做 {count} 段', f'count:{count}'))
+        max_authorized = max(authorized) if authorized else -1
+        for through in range(max_authorized + 2, len(run['items']) + 1):
+            indices = [index for index in remaining if index < through]
+            if indices:
+                options.append(describe('through', indices, f'做到第 {through} 段',
+                    f'through:{through}'))
+        options.append(describe('all', remaining, f'完成本章剩余 {len(remaining)} 段', 'all'))
+        return options
 
     @staticmethod
     def _staged_cue_instruction(run, index):

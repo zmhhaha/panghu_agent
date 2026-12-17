@@ -293,21 +293,30 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-scope-status').textContent = status.join(' · ');
     const remaining = Math.max(0, total - authorized.length);
     const options = [];
-    for (let count = 1; count <= Math.min(3, remaining); count++) {
-      const option = text('option', `再做 ${count} 段`);
-      option.value = `count:${count}`;
-      options.push(option);
-    }
-    const next = Math.max(-1, ...authorized) + 1;
-    for (let index = next + 1; index <= total; index++) {
-      const option = text('option', `做到第 ${index} 段`);
-      option.value = `through:${index}`;
-      options.push(option);
-    }
-    if (remaining) {
-      const option = text('option', `完成本章剩余 ${remaining} 段`);
-      option.value = 'all';
-      options.push(option);
+    if (Array.isArray(run.production_scope_options)) {
+      for (const choice of run.production_scope_options) {
+        if (typeof choice?.value !== 'string') continue;
+        const option = text('option', choice.label || choice.value);
+        option.value = choice.value;
+        options.push(option);
+      }
+    } else {
+      for (let count = 1; count <= Math.min(3, remaining); count++) {
+        const option = text('option', `再做 ${count} 段`);
+        option.value = `count:${count}`;
+        options.push(option);
+      }
+      const next = Math.max(-1, ...authorized) + 1;
+      for (let index = next + 1; index <= total; index++) {
+        const option = text('option', `做到第 ${index} 段`);
+        option.value = `through:${index}`;
+        options.push(option);
+      }
+      if (remaining) {
+        const option = text('option', `完成本章剩余 ${remaining} 段`);
+        option.value = 'all';
+        options.push(option);
+      }
     }
     const canContinue = active && scope.awaiting_decision && !scope.paused
       && !blocked.length && !pending && options.length > 0;

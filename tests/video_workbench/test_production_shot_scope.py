@@ -76,6 +76,26 @@ def test_first_shot_trial_stops_without_dispatching_the_second_shot(env):
     assert not children(env, 'film_render_operations')
 
 
+def test_batch_choice_preview_lists_segments_and_resource_cost(env):
+    run = start_scoped(env)
+    options = {row['value']: row for row in run['production_scope_options']}
+    assert set(options) == {'count:1', 'through:2', 'all'}
+    assert options['count:1']['segments'] == [2]
+    assert options['count:1']['module_count'] == 1
+    assert options['count:1']['estimated_frames'] == 192
+    assert options['count:1']['resource_jobs'] == 0
+    fake = dict(run, resource_plan=dict(nodes=[
+        dict(id='audio-second', producer='verified-recording', dependencies=[]),
+        dict(id='sun-second', producer='manim', placement=dict(scene_id=run['items'][1]['scene_id']),
+            local_timing=dict(frame_count=48), dependencies=['audio-second'])]))
+    fake_options = {row['value']: row
+        for row in ProductionRunStore._scope_batch_options(fake)}
+    assert fake_options['count:1']['resource_jobs'] == 1
+    assert fake_options['count:1']['resource_frames'] == 48
+    assert fake_options['count:1']['resource_ids'] == ['sun-second']
+    assert fake_options['count:1']['dependencies'] == ['audio-second']
+
+
 def test_continue_adds_only_the_requested_batch_and_does_not_adopt(env):
     run = start_scoped(env)
     env.runs.tick()
