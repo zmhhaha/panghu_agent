@@ -83,9 +83,9 @@ def test_failure_only_blocks_dependents_and_retry_unblocks(tmp_path):
     status = executions.run_status(OWNER, project['id'], 'run-1')
     assert 'task-a' in status['ready']
     assert 'task-b' in status['waiting']
-    executions.claim(OWNER, project['id'], 'run-1', 'task-a', 'exec-claim-a-3')
+    retried = executions.claim(OWNER, project['id'], 'run-1', 'task-a', 'exec-claim-a-3')
     executions.complete(OWNER, project['id'], 'run-1', 'task-a',
-        complete_request(), 'exec-complete-a-2')
+        dict(complete_request(), attempt_id=retried['attempt_id']), 'exec-complete-a-2')
     status = executions.run_status(OWNER, project['id'], 'run-1')
     assert 'task-b' in status['ready']
 
@@ -98,13 +98,17 @@ def test_cost_wait_manual_stats_and_idempotent_replay(tmp_path):
         'exec-claim-a-4') == claim
     executions.complete(OWNER, project['id'], 'run-1', 'task-a',
         complete_request(cost=100, wait=2.5, repairs=1), 'exec-complete-a-3')
-    executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-claim-c-4')
+    first = executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-claim-c-4')
     executions.fail(OWNER, project['id'], 'run-1', 'task-c',
         fail_request(cost=50, wait=1.0, error='bad text'), 'exec-fail-c-1')
     executions.retry(OWNER, project['id'], 'run-1', 'task-c', 'exec-retry-c-1')
-    executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-claim-c-5')
+    second = executions.claim(OWNER, project['id'], 'run-1', 'task-c', 'exec-claim-c-5')
+    for method, body in [(executions.complete, complete_request()), (executions.fail, fail_request())]:
+        with pytest.raises(ServiceError, match='production_task_stale_attempt'):
+            method(OWNER, project['id'], 'run-1', 'task-c',
+                dict(body, attempt_id=first['attempt_id']), 'expired-' + method.__name__)
     executions.complete(OWNER, project['id'], 'run-1', 'task-c',
-        complete_request(cost=25, wait=0.5, repairs=2), 'exec-complete-c-2')
+        dict(complete_request(cost=25, wait=0.5, repairs=2), attempt_id=second['attempt_id']), 'exec-complete-c-2')
     status = executions.run_status(OWNER, project['id'], 'run-1')
     assert status['stats']['cost_micros'] == 175
     assert status['stats']['wait_seconds'] == pytest.approx(4.0)
@@ -120,10 +124,10 @@ def test_cost_wait_manual_stats_and_idempotent_replay(tmp_path):
 def test_attempt_limit_and_invalid_cost(tmp_path):
     tasks, executions, project = setup(tmp_path, max_parallel=1)
     for attempt in range(3):
-        executions.claim(OWNER, project['id'], 'run-1', 'task-a',
+        claim = executions.claim(OWNER, project['id'], 'run-1', 'task-a',
             f'exec-claim-a-limit-{attempt}')
         executions.fail(OWNER, project['id'], 'run-1', 'task-a',
-            fail_request(), f'exec-fail-a-limit-{attempt}')
+            dict(fail_request(), attempt_id=claim['attempt_id']), f'exec-fail-a-limit-{attempt}')
         if attempt < 2:
             executions.retry(OWNER, project['id'], 'run-1', 'task-a',
                 f'exec-retry-a-limit-{attempt}')

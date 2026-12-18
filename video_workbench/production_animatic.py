@@ -354,6 +354,8 @@ class ProductionAnimaticStore:
                 require(existing['request_sha256'] == fingerprint,
                     'production_animatic_idempotency_conflict', 409)
                 return self._public(json.loads(existing['document']), identity=existing['id'])
+            require(self._reviewed(db, owner, row['project_id'], comparison_id, comparison, checked),
+                    'production_animatic_review_required', 409)
             document = dict(schema=SELECTION_SCHEMA, comparison_id=comparison_id,
                 comparison_sha256=comparison['sha256'], variant_id=checked['variant_id'],
                 selected_beats=checked['selected_beats'],
@@ -371,6 +373,24 @@ class ProductionAnimaticStore:
                  json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':'))))
             return self._public(document, identity=identity)
 
+    @staticmethod
+    def _reviewed(db, owner, project, comparison_id, comparison, selection):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='production_review_passes'").fetchone():
+            return False
+        row = db.execute("SELECT document FROM production_review_passes WHERE owner=? AND project_id=? AND id=?",
+            (owner, project, selection['review_ref'])).fetchone()
+        if row is None:
+            return False
+        review = json.loads(row[0])
+        media = review['media']
+        return (review.get('pass_kind') == 'professional' and review.get('verdict') == 'pass'
+            and review.get('reviewer_kind') == selection['review_kind']
+            and media.get('source_kind') == 'animatic' and media.get('source_id') == comparison_id
+            and media.get('source_sha256') == comparison['sha256']
+            and db.execute("""SELECT 1 FROM production_animatic_renders
+                WHERE owner=? AND project_id=? AND comparison_id=? AND variant_id=? AND sha256=?""",
+                (owner, project, comparison_id, selection['variant_id'], media['clip_sha256'])).fetchone() is not None)
+
     def selected_for_project(self, owner, project_id):
         """Selected beats and conditions, with their source shot and frame window."""
         with self.store.transaction() as db:
@@ -386,7 +406,9 @@ class ProductionAnimaticStore:
         for selection_id, selection_row, comparison_row in rows:
             selection = json.loads(selection_row)
             comparison = validate_comparison(json.loads(comparison_row))
-            result.append(dict(selection_id=selection_id,
+            if not self._reviewed(db, owner, project_id, selection['comparison_id'], comparison, selection):
+                continue
+            result.append(dict(selection_id=selection_id, audio=deepcopy(comparison['audio']),
                 comparison_id=selection['comparison_id'], shot_id=comparison['shot_id'],
                 segment_id=comparison['segment_id'], problem=comparison['problem'],
                 frame_window=deepcopy(comparison['frame_window']),
@@ -403,7 +425,8 @@ class ProductionAnimaticStore:
                 acceptance_conditions=deepcopy(selection['acceptance_conditions']),
                 review_ref=selection['review_ref'], review_kind=selection['review_kind'],
                 formal_review_approved=False))
-        return result
+        # History stays immutable. The last reviewed selection supersedes earlier takes.
+        return list({(row['segment_id'], row['shot_id']): row for row in result}.values())
 
     def store_asset(self, owner, project_id, mime_type, data):
         require(mime_type in {'image/png', 'image/jpeg'},
@@ -475,7 +498,7 @@ class ProductionAnimaticStore:
             for hold in holds)
         non_hold_duration = clip_duration - hold_seconds
         require(non_hold_duration > 0, 'production_animatic_holds_invalid', 409)
-        require(offset + non_hold_duration <= audio_seconds + 1e-6,
+        require(offset < audio_seconds and offset + non_hold_duration - audio_seconds < 1 / 24 - 1e-9,
             'production_animatic_audio_window_invalid', 409)
         canvas = deepcopy(comparison.get('canvas') or dict(width=1280, height=720))
         width, height = canvas['width'], canvas['height']
@@ -483,7 +506,7 @@ class ProductionAnimaticStore:
         with TemporaryDirectory() as folder:
             folder = Path(folder)
             audio_path = folder / 'audio.wav'
-            if holds:
+            if holds or offset + non_hold_duration > audio_seconds:
                 audio_path.write_bytes(audio_with_holds(audio['data'],
                     frame_window=comparison['frame_window'],
                     offset_seconds=offset, holds=holds))

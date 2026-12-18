@@ -855,16 +855,19 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       pauses.append(heading, text('p', '在录音结束后保留画面，给观众留出思考时间。每段最多 10 秒，原录音和词点保持不变。', 'field-note'));
       const titles = new Map(result.scenes.map(scene => [scene.segment_id, scene.title]));
       const showDuration = () => {
-        const frames = tailEditors.reduce((sum, { unit, input }) =>
-          sum + Math.ceil((unit.duration_seconds + Number(input.value)) * 24), 0);
+        const frames = tailEditors.reduce((sum, { unit, input, otherHolds }) =>
+          sum + Math.ceil((unit.duration_seconds + otherHolds + Number(input.value)) * 24), 0);
         heading.textContent = '段尾留白 · 制作总时长 ' + (frames / 24).toFixed(2) + ' 秒';
       };
       for (const [index, unit] of recording.units.entries()) {
         const row = text('label', '第 ' + (index + 1) + ' 段 · ' + (titles.get(unit.segment_id) || unit.segment_id) + ' · 段尾留白（秒）');
         const input = text('input');
-        const initial = version.trailing_seconds_by_segment?.[unit.segment_id] ?? 0;
+        const initial = recording.holds?.find(h => h.segment_id === unit.segment_id &&
+          h.event_id === 'trailing' && h.position === 'after')?.seconds ?? version.trailing_seconds_by_segment?.[unit.segment_id] ?? 0;
         Object.assign(input, { type: 'number', min: '0', max: '10', step: 'any', value: String(initial) });
-        tailEditors.push({ unit, input });
+        const otherHolds = (recording.holds || []).filter(h => h.segment_id === unit.segment_id &&
+          !(h.event_id === 'trailing' && h.position === 'after')).reduce((total, h) => total + h.seconds, 0);
+        tailEditors.push({ unit, input, initial, otherHolds });
         input.addEventListener('input', () => {
           $('confirm-joint-plan-adoption').checked = false;
           $('adopt-joint-plan').disabled = true;
@@ -873,7 +876,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         row.append(input);
         pauses.append(row);
       }
-      if (version.trailing_seconds_by_segment) showDuration();
+      if (version.trailing_seconds_by_segment || recording.holds?.length) showDuration();
       target.append(pauses);
     }
   }
@@ -1406,15 +1409,36 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         ...context, communicationObjectives: changes && Object.fromEntries(changes),
       });
       const tails = {};
-      for (const { unit, input } of tailEditors) {
+      for (const { unit, input, otherHolds } of tailEditors) {
         const seconds = Number(input.value);
         if (input.validity?.badInput || !Number.isFinite(seconds) || seconds < 0 || seconds > 10
-            || unit.duration_seconds + seconds > 60) {
+            || unit.duration_seconds + otherHolds + seconds > 60) {
           throw new Error('段尾留白应为 0 至 10 秒，录音与留白合计不能超过 60 秒。');
         }
         if (seconds) tails[unit.segment_id] = seconds;
       }
-      if (Object.keys(tails).length || version.trailing_seconds_by_segment) {
+      const design = data.operation?.visual_planning;
+      if (tailEditors.some(({ input, initial }) => Number(input.value) !== initial) && design?.requires_grant) {
+        if (!design.token || !design.style || data.operation.version_id !== version.id || changes?.size) {
+          throw new Error('请在最新方案中单独调整留白，先处理其他未保存的修改。');
+        }
+        const confirmed_holds = (version.staged.recording_first.holds || []).filter(
+          h => h.event_id !== 'trailing' || h.position !== 'after');
+        for (const [segment_id, seconds] of Object.entries(tails)) {
+          confirmed_holds.push({ segment_id, seconds, event_id: 'trailing', position: 'after' });
+        }
+        if (!globalThis.confirm('确认新时间表并授权本项目复用原录音 7 天？将重新生成分镜并编审，旧方案保留。新方案需再次采用。')) return;
+        const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(data.operation.id) + '/visual-planning';
+        await mutate(context, () => request(path, { method: 'POST', body: {
+          token: design.token, style: design.style, confirmed_holds,
+        } }), updated => {
+          selections.delete(project.id);
+          cache.set(project.id, { ...data, operation: updated });
+          onSuccess('新时间表已确认，正在复用原录音重新策划画面。');
+        }, mutationErrorLabel);
+        return;
+      }
+      if (!design?.requires_grant && (Object.keys(tails).length || version.trailing_seconds_by_segment)) {
         intent = { ...intent, body: { ...intent.body, trailing_seconds_by_segment: tails } };
       }
     } catch (error) {

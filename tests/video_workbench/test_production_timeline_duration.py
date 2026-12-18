@@ -104,3 +104,37 @@ def test_recording_adoption_receipt_preserves_explicit_hold_ids(env):
     assert row['holds'] == [
         dict(event_id='question', position='before', seconds=.25),
         dict(event_id='rumination', position='after', seconds=.1)]
+
+
+def test_confirmed_hold_fills_lower_bound_and_reference_is_independent():
+    from video_workbench.production_timeline import build
+    from video_workbench.production_animatic_render import audio_with_holds
+    import io
+    import wave
+    assert settled('hard', seconds=9.12, bounds=(12, 15))['status'] == 'awaiting_confirmation'
+    assert settled('reference', seconds=140, bounds=(110,130),
+        policy=dict(mode='maximum', seconds=150))['status'] == 'awaiting_confirmation'
+    stage = build([dict(segment_id='guess', audio_seconds=9.12,
+        holds=[dict(event_id='wait', position='after', seconds=4)])],
+        policy=dict(mode='hard', range_seconds=[12, 15]))
+    assert stage['total_frames'] == 315
+    buffer = io.BytesIO()
+    samples = bytes([1, 2]) * 218880
+    with wave.open(buffer, 'wb') as w:
+        w.setparams((1, 2, 24000, 0, 'NONE', ''))
+        w.writeframes(samples)
+    audio = audio_with_holds(buffer.getvalue(), frame_window=dict(start_frame=0,end_frame=315),
+        offset_seconds=0, holds=[dict(start_frame=219,end_frame=315)])
+    with wave.open(io.BytesIO(audio)) as w:
+        assert w.readframes(315000) == samples + bytes(96120 * 2)
+
+
+def test_stage_three_clock_survives_adoption_metadata_and_rejects_new_holds():
+    from video_workbench.production_timeline import build, match_confirmed
+    source = dict(segment_id='guess', audio_seconds=9.12, audio_sha256='b'*64,
+        clock_source='recording', holds=[dict(event_id='wait',position='after',seconds=4)])
+    clock = build([source])
+    adopted = dict(source, scene_id='scene-6', title='Guess', audio_version_id='version6')
+    assert match_confirmed(clock, [adopted]) == clock
+    with pytest.raises(ServiceError, match='reconfirmation_required'):
+        match_confirmed(clock, [dict(adopted, holds=[])])

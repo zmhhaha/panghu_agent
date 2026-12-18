@@ -56,7 +56,7 @@ class ResourcePlanWorkflow:
                 task_id=task['task_id'], request_sha256=task['request_sha256'], status='failed',
                 stop_proven=True, error=error.code))
 
-    def advance(self, owner, operation_id, *, admit=True):
+    def advance(self, owner, operation_id, *, admit=True, permitted=None):
         """One bounded pass: poll originals, then claim each ready node once."""
         initial = self.store.get(owner, operation_id)
         for node_id in initial['nodes']:
@@ -77,6 +77,8 @@ class ResourcePlanWorkflow:
                 except Exception as error:
                     self.store.unknown(owner, operation_id, node_id, task['task_id'],
                         getattr(error, 'code', 'resource_plan_producer_unreachable'))
+                continue
+            if permitted is not None and node_id not in permitted:
                 continue
             if node['status'] != 'queued' or stopping or not admit:
                 continue

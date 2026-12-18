@@ -101,15 +101,16 @@ def _duration_check(total_seconds, policy):
     if policy is None:
         return None
     low, high = policy.get('range_seconds') or (0, policy.get('maximum_seconds') or math.inf)
-    if policy.get('maximum_seconds') is not None:
-        high = min(high, policy['maximum_seconds'])
+    maximum = policy.get('maximum_seconds')
+    if maximum is not None and policy['mode'] == 'hard':
+        high = min(high, maximum)
     require(math.isfinite(high), 'production_timeline_policy_invalid')
     within = low <= total_seconds <= high
     hard = policy['mode'] == 'hard'
     check = dict(mode=policy['mode'], range_seconds=[low, high],
         actual_seconds=total_seconds, within=within,
         deviation_seconds=max(low - total_seconds, total_seconds - high, 0.0))
-    if hard and not within:
+    if (hard and not within) or (maximum is not None and total_seconds > maximum):
         error = ServiceError('production_timeline_duration_exceeded', 422)
         error.details = dict(duration_check=check)
         raise error
@@ -196,3 +197,16 @@ def validate(timeline):
     require(timeline['total_frames'] == start
         and timeline['total_seconds'] == start / FPS, 'production_timeline_total_changed', 409)
     return deepcopy(timeline)
+
+
+def match_confirmed(confirmed, adopted):
+    """Keep stage-three identity even when adoption assigns module and scene IDs."""
+    clock = validate(confirmed)
+    require(len(clock['segments']) == len(adopted), 'production_timeline_mapping_changed', 409)
+    for segment, item in zip(clock['segments'], adopted, strict=True):
+        require(all(segment[key] == item[key] for key in
+                    ('segment_id', 'audio_sha256', 'audio_seconds', 'clock_source')),
+                'production_timeline_recording_changed', 409)
+        require(segment['holds'] == normalize_holds(item),
+                'production_timeline_reconfirmation_required', 409)
+    return clock

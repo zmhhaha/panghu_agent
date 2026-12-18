@@ -290,6 +290,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     else status.push('镜头制作已结束');
     if (authorized.length) status.push(`已授权：第 ${authorized.map(index => index + 1).join('、')} 段`);
     if (blocked.length) status.push(`待解决预演问题 ${blocked.length} 项`);
+    if (scope.requires_selection && scope.awaiting_decision) {
+      status.push('采用将确认所有已授权段的当前预演，继续只扩大制作范围');
+      if (blocked.length) status.push('预演未完成或审阅未通过，暂不能采用');
+    }
+    for (const index of authorized) {
+      const report = run.items?.[index]?.shot_preview?.independent_report;
+      if (report?.summary) status.push(`第 ${index + 1} 段首轮抽帧复述（未听原声）　${report.summary}`);
+    }
     $('production-scope-status').textContent = status.join(' · ');
     const remaining = Math.max(0, total - authorized.length);
     const options = [];
@@ -328,6 +336,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-scope-continue').hidden = !canContinue;
     $('production-scope-adopt').hidden = !canAdopt;
     $('production-scope-adopt-continue').hidden = !canContinue;
+    $('production-scope-retry').hidden = !active || !scope.awaiting_decision || scope.paused
+      || !blocked.length || pending;
     $('production-scope-pause').hidden = !active || scope.paused || pending;
     $('production-scope-resume').hidden = !scope.paused || pending;
     $('production-scope-style-label').hidden = !active;
@@ -763,6 +773,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-scope-continue').addEventListener('click', () => scopeAction('continue'));
   $('production-scope-adopt').addEventListener('click', () => scopeAction('adopt'));
   $('production-scope-adopt-continue').addEventListener('click', () => scopeAction('adopt_and_continue'));
+  $('production-scope-retry').addEventListener('click', () => scopeAction('retry_preview'));
   $('production-scope-pause').addEventListener('click', () => scopeAction('pause'));
   $('production-scope-resume').addEventListener('click', () => scopeAction('resume'));
   $('production-scope-style-action').addEventListener('click', () => scopeAction('change_style'));

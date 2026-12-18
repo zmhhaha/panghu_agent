@@ -1025,6 +1025,7 @@ def test_reference_follow_up_plan_lists_affected_runs_and_continuity_seams(env):
     follow_up = references.follow_up(OWNER, env.project['id'], dict(
         source=source, new_input_sha256='f' * 64,
         reason='Review approved the new source.'), 'reference-reopen-plan-follow-up')
+    env.runs.reference_store = references
     seed_storyboard(env)
     run = begin(env)
     plan = env.runs.reference_follow_up_plan(OWNER, env.project['id'],

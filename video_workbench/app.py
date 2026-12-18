@@ -493,6 +493,7 @@ class JointPlanTechnicalRetry(Fields):
 
 
 class VisualPlanningRequest(Fields):
+    confirmed_holds: list[dict] | None = Field(default=None, max_length=96)
     token: str = Field(pattern=r'^[0-9a-f]{64}$')
     style: str = Field(min_length=1, max_length=1200)
 
@@ -617,7 +618,7 @@ class ProductionRunRequest(Revision):
 
 
 class ProductionScopeAction(Fields):
-    action: Literal['continue', 'adopt', 'adopt_and_continue', 'pause', 'resume', 'change_style']
+    action: Literal['continue', 'adopt', 'adopt_and_continue', 'pause', 'resume', 'change_style', 'retry_preview']
     expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     count: int | None = Field(default=None, ge=1, le=24, strict=True)
     through_index: int | None = Field(default=None, ge=1, le=24, strict=True)
@@ -2582,7 +2583,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
     def start_visual_planning(operation_id: str, body: VisualPlanningRequest, owner=Depends(human_mutation)):
         joint_plan_workflow.require_gateway()
-        return joint_plan_store.start_visual_planning(owner, operation_id, body.token, body.style)
+        return joint_plan_store.start_visual_planning(owner, operation_id, body.token, body.style, confirmed_holds=body.confirmed_holds)
 
     @app.post('/api/joint-plan-operations/{operation_id}/recording-first')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')

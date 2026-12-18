@@ -13,7 +13,7 @@ from agent_service.contracts import ServiceError, digest
 SCHEMA = 'video.production-shot-scope.v1'
 MODES = frozenset({'trial', 'batch', 'chapter', 'automatic'})
 ACTIONS = frozenset({'continue', 'adopt', 'adopt_and_continue', 'pause', 'resume',
-    'change_style'})
+    'change_style', 'retry_preview'})
 MAX_DECISIONS = 128
 
 
@@ -66,7 +66,8 @@ def initial(value, scene_count, *, default_mode='chapter'):
     mode = request['mode'] if request is not None else default_mode
     indices = _initial_indices(request or {}, scene_count, mode)
     require(indices and len(set(indices)) == len(indices), 'production_shot_scope_request_invalid')
-    return dict(schema=SCHEMA, mode=mode, authorized_indices=indices,
+    return dict(schema=SCHEMA, mode=mode, requires_selection=mode in {'trial', 'batch'},
+        authorized_indices=indices,
         batches=[dict(id=uuid4().hex, indices=list(indices), state='serving',
                       opened_at=0)],
         awaiting_decision=False, paused=False, pause_reason=None,
@@ -116,8 +117,8 @@ def expand(scope, scene_count, *, count=None, through_index=None, all_indices=Fa
         all_indices=all_indices)
     for batch in scope['batches']:
         if batch['state'] == 'awaiting_decision':
-            batch['state'] = 'accepted'
-            batch['accepted_at'] = now
+            batch['state'] = 'continued'
+            batch['continued_at'] = now
     scope['authorized_indices'] = sorted(set(scope['authorized_indices']) | set(indices))
     scope['batches'].append(dict(id=uuid4().hex, indices=indices, state='serving', opened_at=now))
     scope['awaiting_decision'] = False

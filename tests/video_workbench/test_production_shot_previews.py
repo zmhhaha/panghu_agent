@@ -336,3 +336,48 @@ def test_required_lighting_must_pass_on_the_selected_revision(preview_flow, revi
         assert item['module_version_id'] == 'original'
     preview_flow.advance()
     assert len(preview_flow.calls) == 1
+
+
+def test_scoped_review_stores_independent_observation_before_releasing_notes(tmp_path):
+    store = Store(tmp_path / 'two-pass.db')
+    raw = b'preview'
+    calls = []
+    def freeze(*args, **options):
+        calls.append(options)
+        return options
+    def advance(intent, data, **options):
+        assert data == raw
+        return dict(state='completed', clip=dict(summary='first impression',review_id='observation',
+            sampling_manifest_sha256='a' * 64))
+    previews = ProductionShotPreviews(store, None, SimpleNamespace(freeze=freeze, advance=advance))
+    row = dict(id='preview', run_id='run', owner='owner', project_id='project',
+        status='reviewing', clip=dict(sha256=sha256(raw).hexdigest()), review_stage='independent',
+        review_intent=dict(narration=''), baseline_id=None, deadline_at=time.time()+600,
+        narration='answer', visual_relation='intent')
+    with store.transaction() as db:
+        db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,?)',
+            ('preview', 'owner', 'run', json.dumps(row), raw))
+    previews._review(row)
+    stored = previews.get('owner', 'run', 'preview')
+    assert stored['review_stage'] == 'recall_saved' and not calls
+    assert not stored['independent_report']['continuous_playback_reviewed']
+    previews._review(stored)
+    assert calls[0]['narration'] == 'answer'
+    assert 'first impression' in calls[0]['visual_relation']
+    assert previews.get('owner', 'run', 'preview')['review_stage'] == 'professional'
+
+
+def test_paused_worker_skips_even_expired_queued_preview(tmp_path):
+    store = Store(tmp_path / 'pause.db')
+    previews = ProductionShotPreviews(store, None, None)
+    row = dict(id='preview', run_id='run', owner='owner', project_id='project',
+               status='queued', deadline_at=0)
+    with store.transaction() as db:
+        db.execute('CREATE TABLE IF NOT EXISTS production_runs(id TEXT, owner TEXT, document TEXT)')
+        db.execute('INSERT INTO production_runs(id,owner,document) VALUES(?,?,?)',
+            ('run', 'owner', json.dumps(dict(status='running', production_scope=dict(paused=True)))))
+        db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,?)',
+            ('preview', 'owner', 'run', json.dumps(row), None))
+        assert previews._paused(db, row)
+    previews.tick()
+    assert previews.get('owner', 'run', 'preview')['status'] == 'queued'

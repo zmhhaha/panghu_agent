@@ -51,7 +51,7 @@ def bind_storyboard(op):
     staged['creative_input_sha256'] = digest(creative)
 
 
-def revise(db, source, project, binding, style, *, fork):
+def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     original = source['staged']
     outputs = check_source(db, source)
     timeline, _ = candidate_recording.for_adoption(db, source, source['owner'], project['id'])
@@ -106,7 +106,12 @@ def revise(db, source, project, binding, style, *, fork):
         parent_timeline_sha256=timeline, trailing_seconds_by_segment=tails, style=style,
         holds=holds, recheck_writing=needs_recheck(source))
     if fork:
-        candidate_recording.reuse_visual_timeline(db, op, original)
+        candidate_recording.reuse_visual_timeline(db, op, original, confirmed_holds=confirmed_holds)
+        if confirmed_holds is not None:
+            op['visual_replan'].update(holds=deepcopy(staged['recording_first']['holds']),
+                                       trailing_seconds_by_segment={})
+    elif confirmed_holds is not None:
+        raise ServiceError('joint_plan_visual_planning_unavailable', 409)
     bind_storyboard(op)
     # The worker freezes the new catalog and route before any paid dispatch.
     staged.pop('creative_input_sha256')

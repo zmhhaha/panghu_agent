@@ -385,3 +385,22 @@ def test_producer_revision_is_part_of_immutable_output_identity(setup):
     first = ResourcePlanWorkflow(store, {'fake': producer}).advance(OWNER, OPERATION)
     assert first['nodes']['picture']['output']['producer_revision'] == 'r1'
     assert first['nodes']['picture']['output']['source_task_id'] == first['nodes']['picture']['task']['task_id']
+
+
+def test_reuse_verified_does_not_claim_or_bill_again(setup):
+    store, _ = setup
+    producer = Producer()
+    store.create(OWNER, PROJECT, OPERATION, request())
+    task = store.claim(OWNER, OPERATION, 'picture', producer.capabilities())
+    data = output(task)
+    data['content']['operation_id'] = task['task_id']
+    receipt = producer.receipt(task, status='completed')
+    receipt['output'] = data
+    store.record(OWNER, OPERATION, 'picture', task['task_id'], receipt, validated=True)
+    target = 'reuse-local-result'
+    store.create(OWNER, PROJECT, target, request())
+    producer.validate_output = lambda original, fields: original == task and fields == data
+    assert store.reuse_verified(OWNER, target, 'picture', data, producer.capabilities(), producer)
+    view = store.get(OWNER, target)
+    assert view['status'] == 'completed' and view['usage']['attempts'] == 0
+    assert view['nodes']['picture']['output'] == store.get(OWNER, OPERATION)['nodes']['picture']['output']

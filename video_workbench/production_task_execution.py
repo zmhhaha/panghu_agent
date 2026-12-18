@@ -65,6 +65,13 @@ def _task_id(value):
     return value
 
 
+def _callback(value, validate):
+    require(type(value) is dict)
+    data = dict(value)
+    identity = data.pop('attempt_id', None)
+    return dict(validate(data), attempt_id=identity)
+
+
 def _complete_request(value):
     require(type(value) is dict and set(value) == {
         'output_sha256', 'cost_micros', 'wait_seconds', 'manual_repairs'})
@@ -348,15 +355,16 @@ class ProductionTaskExecutionStore:
             attempt_document = dict(status='running', output_sha256=None, error=None,
                 cost_micros=0, wait_seconds=0.0, manual_repairs=0,
                 started_at=started_at, finished_at=None)
+            attempt_id = str(uuid4())
             db.execute('INSERT INTO production_task_attempts VALUES (?,?,?,?,?,?,?,?)',
-                (str(uuid4()), owner, project_id, run_id, task_id, attempt, 'running',
+                (attempt_id, owner, project_id, run_id, task_id, attempt, 'running',
                  json.dumps(attempt_document, ensure_ascii=False, sort_keys=True,
                      separators=(',', ':'))))
             updated = self._run_status(db, owner, project_id, run_id)
             summary = next(row for row in updated['tasks']
                 if row['task_id'] == task_id)
             response = dict(schema=CLAIM_SCHEMA, project_id=project_id, run_id=run_id,
-                task_id=task_id, attempt=attempt, started_at=started_at,
+                task_id=task_id, attempt=attempt, attempt_id=attempt_id, started_at=started_at,
                 task=summary, run=updated)
             self._insert_action(db, owner, project_id, run_id, task_id, 'claim',
                 idem, fingerprint, response)
@@ -366,7 +374,7 @@ class ProductionTaskExecutionStore:
         _text(run_id)
         task_id = _task_id(task_id)
         idem = _idempotency(idem)
-        checked = _complete_request(request)
+        checked = _callback(request, _complete_request)
         fingerprint = self._fingerprint(project_id, run_id, task_id, 'complete',
             checked)
         with self.store.transaction() as db:
@@ -384,6 +392,10 @@ class ProductionTaskExecutionStore:
                 'WHERE owner=? AND project_id=? AND run_id=? AND task_id=? AND attempt=?',
                 (owner, project_id, run_id, task_id, attempt)).fetchone()
             require(attempt_row is not None, 'production_task_attempt_missing', 409)
+            # A replay of an older claim must never settle a retried task.
+            require(checked['attempt_id'] == attempt_row['id']
+                or (attempt == 1 and checked['attempt_id'] is None),
+                'production_task_stale_attempt', 409)
             attempt_document = json.loads(attempt_row['document'])
             attempt_document.update(status='completed',
                 output_sha256=checked['output_sha256'], cost_micros=checked['cost_micros'],
@@ -411,7 +423,7 @@ class ProductionTaskExecutionStore:
         _text(run_id)
         task_id = _task_id(task_id)
         idem = _idempotency(idem)
-        checked = _fail_request(request)
+        checked = _callback(request, _fail_request)
         fingerprint = self._fingerprint(project_id, run_id, task_id, 'fail', checked)
         with self.store.transaction() as db:
             self.store._project(db, owner, project_id)
@@ -428,6 +440,10 @@ class ProductionTaskExecutionStore:
                 'WHERE owner=? AND project_id=? AND run_id=? AND task_id=? AND attempt=?',
                 (owner, project_id, run_id, task_id, attempt)).fetchone()
             require(attempt_row is not None, 'production_task_attempt_missing', 409)
+            # A replay of an older claim must never settle a retried task.
+            require(checked['attempt_id'] == attempt_row['id']
+                or (attempt == 1 and checked['attempt_id'] is None),
+                'production_task_stale_attempt', 409)
             attempt_document = json.loads(attempt_row['document'])
             attempt_document.update(status='failed', output_sha256=None,
                 error=checked['error'], cost_micros=checked['cost_micros'],

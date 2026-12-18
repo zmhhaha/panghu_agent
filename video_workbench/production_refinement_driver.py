@@ -139,6 +139,9 @@ class ProductionRefinementDriver:
                 module_sha256=snapshot['module_sha256'][request['module_targets'][len(modules)]['module_id']],
                 resource_references=deepcopy(original.get('resource_references', [])),
                 resource_authoring=deepcopy(original.get('resource_authoring'))))
+            for key in ('cross_shot_references', 'layer_manifests', 'production_timeline_sha256', 'art_lock'):
+                if key in original:
+                    modules[-1][key] = deepcopy(original[key])
             if cut_source:
                 modules[-1].update(cut_placement=deepcopy(cut_source),
                     **{key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
@@ -616,6 +619,8 @@ class ProductionRefinementDriver:
                                 if key in original})
             if original['resource_references']:
                 request['resource_references'] = deepcopy(original['resource_references'])
+            if original.get('art_lock'):
+                request['art_lock'] = deepcopy(original['art_lock'])
             if original.get('cross_shot_references'):
                 request['cross_shot_references'] = deepcopy(original['cross_shot_references'])
             if original.get('layer_manifests'):

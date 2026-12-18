@@ -333,8 +333,9 @@ class ProductionReferenceStore:
             for identity, _, document in documents
             if project_id is None or document['target']['project_id'] == project_id]
         incoming = {node: 0 for node in nodes}
-        for document in selected:
-            incoming[_node(document['target'])] += 1
+        for targets in adjacency.values():
+            for target in targets:
+                incoming[target] += 1
         pending = sorted([node for node in nodes if incoming[node] == 0])
         order = []
         while pending:

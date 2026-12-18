@@ -124,7 +124,10 @@ def attach_adopted_recordings(db, project, run):
     _require(type(receipt) is dict and receipt.get('version_id') == run['joint_plan_version_id']
              and receipt.get('mapping_sha256') == digest(joint.get('scene_adaptation'))
              and receipt.get('sha256') == digest({k: v for k, v in receipt.items() if k != 'sha256'}))
-    require_active_timeline(db, run['owner'], project['id'], receipt['timeline_sha256'])
+    confirmation = require_active_timeline(db, run['owner'], project['id'], receipt['timeline_sha256'])
+    confirmed = (confirmation.get('timeline') or {}).get('production_timeline') if isinstance(confirmation, dict) else None
+    if confirmed is not None:
+        run['confirmed_clock'] = production_timeline.validate(confirmed)
     for index, (scene, row, _) in enumerate(_mapping(project, receipt['recordings'])):
         item, frozen = run['items'][index], run['frozen']['scenes'][index]
         audio_id = row['audio_version_id']

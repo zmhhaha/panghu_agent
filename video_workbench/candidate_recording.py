@@ -166,7 +166,7 @@ def offer_reuse(db, op):
                 del pending[old['segment_id']]
 
 
-def reuse_visual_timeline(db, op, source):
+def reuse_visual_timeline(db, op, source, *, confirmed_holds=None):
     """Bind the exact verified takes to a new visual candidate, never the newest matching voice."""
     state = op['staged']['recording_first']
     state.pop('timeline_sha256')
@@ -183,8 +183,9 @@ def reuse_visual_timeline(db, op, source):
             option['prior_measurement'] = narration_review.previous_take(old)
         target['reuse_options'] = [dict(option, source_unit_id=uid)]
         grant_reuse(db, op, target, uid)
-    confirm(db, op)
-    require(op['staged']['recording_timeline'] == source['recording_timeline'], 'candidate_timeline_changed')
+    confirm(db, op, holds=confirmed_holds)
+    if confirmed_holds is None:
+        require(op['staged']['recording_timeline'] == source['recording_timeline'], 'candidate_timeline_changed')
     op['staged']['independent'].pop('awaiting_step', None)
 
 
@@ -282,19 +283,19 @@ def _settle(staged):
         state['total_seconds']=frames / FPS
         low,high=staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
         policy=state['duration_policy']
-        if policy and policy['mode']=='maximum':
-            high=min(high, policy['seconds'])
-        upper=min(high, MAX_SECONDS)
-        actual=frames/FPS
-        # The requirement range may be a reference target. A separately
-        # requested maximum recording policy stays a hard limit.
-        hard=(staged['binding'].get('duration_range_mode', 'hard') != 'reference'
-              or bool(policy and policy['mode']=='maximum'))
-        within=low <= actual <= upper
+        maximum = policy['seconds'] if policy and policy['mode'] == 'maximum' else MAX_SECONDS
+        reference = staged['binding'].get('duration_range_mode', 'hard') == 'reference'
+        upper = min(high, MAX_SECONDS)
+        actual = frames / FPS
+        limit = min(maximum, MAX_SECONDS if reference else upper)
+        hard = not reference or actual > limit
+        if reference and actual > limit:
+            low, upper = 0, limit
+        within = low <= actual <= upper
         state['duration_check']=dict(mode='hard' if hard else 'reference',
             range_seconds=[low, upper], actual_seconds=actual, within=within,
             deviation_seconds=max(low-actual, actual-upper, 0.0))
-        state['status']='awaiting_confirmation' if within or not hard else 'duration_exceeded'
+        state['status']='awaiting_confirmation' if actual <= limit else 'duration_exceeded'
 
 
 def _evidence(wav, inp, alignment, *, info=None):
@@ -398,6 +399,9 @@ def _timeline(db, op, *, holds=None):
         low, high = check['range_seconds']
         policy = (dict(mode=check['mode'], maximum_seconds=high) if low == 0
             else dict(mode=check['mode'], range_seconds=[low, high]))
+    limit = state.get('duration_policy')
+    if limit and limit['mode'] == 'maximum':
+        policy = dict(policy or {'mode': 'hard'}, maximum_seconds=limit['seconds'])
     clock = production_timeline.build(clock_segments, policy=policy)
     for segment, clock_row in zip(segments, clock['segments'], strict=True):
         segment.update(start_frame=clock_row['start_frame'], end_frame=clock_row['end_frame'],

@@ -289,9 +289,30 @@ class ProductionResourceStage:
         from .resource_plan_workflow import ResourcePlanWorkflow
         return ResourcePlanWorkflow(self.ledger, producers=self._producers(owner))
 
+    @staticmethod
+    def _batch_nodes(run, view):
+        scope = run.get('production_scope') or {}
+        authorized = scope.get('authorized_indices')
+        if authorized is None or len(authorized) == len(run['items']):
+            return None
+        scenes = {run['items'][i]['scene_id'] for i in authorized}
+        nodes = view['nodes']
+        needed = {key for key, row in nodes.items()
+                  if row['definition']['producer'] == 'verified-recording'
+                  or row['definition']['placement']['scene_id'] in scenes}
+        pending = list(needed)
+        while pending:
+            for dep in nodes[pending.pop()]['definition']['dependencies']:
+                if dep not in needed:
+                    needed.add(dep)
+                    pending.append(dep)
+        return needed
+
     def advance(self, run, *, admit=True):
         require(run['resource_plan_registration']['status'] == 'registered', 'production_resource_plan_not_registered', 409)
-        self.ledger.get(run['owner'], run['id'])
+        if run.get('resource_batch_deadline'):
+            self.ledger.extend_batch(run['owner'], run['id'], run.pop('resource_batch_deadline'))
+        permitted = self._batch_nodes(run, self.ledger.get(run['owner'], run['id']))
         silent = run.get('audio_mode') == 'silent'
         for item, frozen in zip(run['items'], run['frozen']['scenes']):
             if silent:
@@ -321,7 +342,19 @@ class ProductionResourceStage:
             self.ledger.adopt(run['owner'], run['id'], audio_node_id(item['scene_id']), output,
                 'recording-' + audio['id'])
         if silent or all(item['audio_version_id'] for item in run['items']):
-            return self._workflow(run['owner']).advance(run['owner'], run['id'], admit=admit)
+            if admit and self.prefab_store is not None:
+                self._reuse_prefabs(run, self.ledger.get(run['owner'], run['id']), permitted)
+            workflow = self._workflow(run['owner'])
+            if permitted is None:
+                return workflow.advance(run['owner'], run['id'], admit=admit)
+            view = workflow.advance(run['owner'], run['id'], admit=admit, permitted=permitted)
+            # Only the authorized subgraph can be handed to the module author.
+            # Keep the full ledger intact for later batches.
+            batch = {key: value for key, value in view['nodes'].items() if key in permitted}
+            if (not view.get('cancel_requested') and view['stop_proven']
+                    and all(row['status'] == 'completed' for row in batch.values())):
+                return dict(view, nodes=batch, status='completed')
+            return view
         return self.ledger.get(run['owner'], run['id'])
 
     def cancel(self, run):
@@ -377,9 +410,8 @@ class ProductionResourceStage:
             result[placement['scene_id']].append(dict(resource_version_id=output['resource_version_id'], placement=frozen))
         return result
 
-    def _register_prefabs(self, run, view):
-        if self.prefab_store is None:
-            return
+    @staticmethod
+    def _prefab_keys(run, view):
         definitions = {row['definition']['id']: row['definition']
             for row in view['nodes'].values()}
         items = {item['scene_id']: item for item in run['items']}
@@ -405,6 +437,26 @@ class ProductionResourceStage:
                 identity_source, source_sha)
             return keys[node_id]
 
+        return identities, cache_key
+
+    def _reuse_prefabs(self, run, view, permitted):
+        _, cache_key = self._prefab_keys(run, view)
+        for key, node in view['nodes'].items():
+            if (node['status'] != 'queued' or node['definition']['producer'] != 'manim'
+                    or (permitted is not None and key not in permitted)
+                    or any(view['nodes'][dep]['status'] != 'completed'
+                           for dep in node['definition']['dependencies'])):
+                continue
+            existing = self.prefab_store.find(run['owner'], run['project_id'], cache_key(key))
+            if existing:
+                producer = self._producers(run['owner'])['manim']
+                self.ledger.reuse_verified(run['owner'], run['id'], key, existing['output'],
+                    producer.capabilities(), producer)
+
+    def _register_prefabs(self, run, view):
+        if self.prefab_store is None:
+            return
+        identities, cache_key = self._prefab_keys(run, view)
         plan = []
         for node in view['nodes'].values():
             definition, output = node['definition'], node.get('output')

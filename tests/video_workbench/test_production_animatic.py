@@ -76,16 +76,9 @@ def test_selection_binds_review_and_beats_without_promoting_the_animatic(tmp_pat
     selection = dict(variant_id='B', selected_beats=['B-beat-0', 'B-beat-1'],
         acceptance_conditions=['drop lands before the phrase'], review_ref='review-1',
         review_kind='human')
-    result = animatics.select(OWNER, comparison['id'], selection, 'animatic-select-1')
-    assert result['formal_source_eligible'] is False
-    assert result['variant_id'] == 'B'
-    assert result['selected_beats'] == ['B-beat-0', 'B-beat-1']
-    assert [row['beat_id'] for row in result['selected_beat_details']] == [
-        'B-beat-0', 'B-beat-1']
-    handoffs = animatics.selected_for_project(OWNER, project['id'])
-    assert handoffs[0]['shot_id'] == 'shot-1'
-    assert handoffs[0]['selected_beat_details'][0]['beat_id'] == 'B-beat-0'
-    assert animatics.select(OWNER, comparison['id'], selection, 'animatic-select-1') == result
+    with pytest.raises(ServiceError, match='production_animatic_review_required'):
+        animatics.select(OWNER, comparison['id'], selection, 'animatic-select-1')
+    assert animatics.selected_for_project(OWNER, project['id']) == []
     with pytest.raises(ServiceError, match='production_animatic_variant_missing'):
         animatics.select(OWNER, comparison['id'],
             dict(selection, variant_id='C'), 'animatic-select-2')
@@ -116,5 +109,4 @@ def test_animatic_routes_bind_the_project_and_keep_the_unreviewed_status(tmp_pat
             review_kind='human')
         selected = client.post(f"/api/v1/animatic-comparisons/{comparison['id']}/select",
             json=selection, headers={'Idempotency-Key': 'animatic-http-select'})
-        assert selected.status_code == 200, selected.text
-        assert selected.json()['formal_source_eligible'] is False
+        assert selected.status_code == 409, selected.text

@@ -203,7 +203,7 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
 
 
 @pytest.mark.parametrize('policy,hold', [('target', 4), ('maximum', 0)])
-def test_recorded_tail_only_changes_the_production_handoff(tmp_path, policy, hold):
+def test_recorded_tail_requires_reconfirmation_before_adoption(tmp_path, policy, hold):
     with recording_run(tmp_path, duration_policy=dict(mode=policy, seconds=13)) as run:
         assert run.action('start').status_code == 200
         run.workflow.tick()
@@ -237,6 +237,11 @@ def test_recorded_tail_only_changes_the_production_handoff(tmp_path, policy, hol
             assert blocked.status_code == 409 and 'joint_plan_trailing_duration_exceeded' in blocked.text
         assert not run.client.get(f'/api/projects/{run.project["id"]}').json()['scenes']
         accepted = apply({segment: hold})
+        if hold:
+            assert accepted.status_code == 409 and 'production_timeline_reconfirmation_required' in accepted.text
+            assert run.recording() == before and len(run.speech.calls) == 1
+            assert not run.client.get(f'/api/projects/{run.project["id"]}').json()['scenes']
+            return
         assert accepted.status_code == 200, accepted.text
         project = accepted.json()
         scene, = project['scenes']

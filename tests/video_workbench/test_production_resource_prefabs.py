@@ -121,3 +121,17 @@ def test_reference_stage_reports_cache_hits_without_reregistering():
     assert rows['audio_scene-1']['prefab_id'] == 'prefab-recording'
     assert rows['picture']['hit'] is False
     assert rows['picture']['cache_key'] == picture_key
+
+
+def test_resource_batch_only_prepares_current_dependencies():
+    def node(scene, deps):
+        return dict(definition=dict(producer='manim', placement=dict(scene_id=scene), dependencies=deps))
+    run = dict(items=[dict(scene_id='first'),dict(scene_id='last')],
+               production_scope=dict(authorized_indices=[0]))
+    view = dict(nodes=dict(later=node('last', [])))
+    assert ProductionResourceStage._batch_nodes(run, view) == set()
+    view['nodes']['front'] = node('first', ['shared'])
+    view['nodes']['shared'] = node('last', [])
+    assert ProductionResourceStage._batch_nodes(run, view) == {'front', 'shared'}
+    run['production_scope']['authorized_indices'].append(1)
+    assert ProductionResourceStage._batch_nodes(run, view) is None

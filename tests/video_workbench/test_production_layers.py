@@ -145,7 +145,7 @@ def test_split_scope_reports_dependents_and_whole_shot_scope(tmp_path):
     assert split['independent'] is False
     assert split['dependent_layer_ids'] == ['b']
     assert split['affected_layer_ids'] == ['a', 'b']
-    assert split['affected_frame_count'] == 96
+    assert split['affected_frame_count'] == 48
     assert split['shot_frame_count'] == 96
     assert split['requires_whole_shot_redraw'] is True
     assert layers.split_scope(OWNER, project['id'], shot(), 'c')['independent'] is True
@@ -228,7 +228,7 @@ def test_composition_exposes_current_layers_and_redraw_summary(tmp_path):
     assert composition['requires_recheck'] is True
     assert all(row['visible'] is False for row in composition['layers'])
     assert composition['redraw']['affected_layer_ids'] == ['a', 'b']
-    assert composition['redraw']['affected_frame_count'] == 96
+    assert composition['redraw']['affected_frame_count'] == 48
     assert composition['redraw']['estimated_layer_frame_renders'] == 0
     assert composition['redraw']['full_shot_redraw'] is True
     layers.apply(OWNER, project['id'], dict(shot=shot(), kind='rollback',
@@ -273,3 +273,21 @@ def test_layer_revision_routes_list_read_and_split_scope(tmp_path):
         assert composition.json()['revision_id'] == revision['id']
         assert all(not row['visible'] for row in composition.json()['layers'])
         assert composition.json()['redraw']['full_shot_redraw'] is True
+
+
+def test_replacement_cycle_and_author_visibility(tmp_path):
+    layers, project = setup(tmp_path)
+    key = project['id']
+    layers.create(OWNER, key, request('a', 1), 'layer-graph-a')
+    layers.create(OWNER, key, request('b', 2, dependencies=[dict(kind='layer', id='a')]),
+        'layer-graph-b')
+    replacement = layers.create(OWNER, key, request('a', 1, version_id='v2',
+        dependencies=[dict(kind='layer', id='b')]), 'layer-graph-a-new')
+    with pytest.raises(ServiceError, match='dependency_cycle'):
+        layers.apply(OWNER, key, dict(shot=shot(), kind='replace', target_layer_id='a',
+            replacement_layer_record_id=replacement['id']), 'layer-graph-cycle')
+    layers.apply(OWNER, key, dict(shot=shot(), kind='hide', target_layer_id='a'),
+        'layer-graph-hide')
+    graph, = layers.scene_graphs(OWNER, key, 'run-1', 'scene-1', 'v1')
+    assert graph['layers'] == []
+    assert graph['hidden_layer_ids'] == ['a', 'b']

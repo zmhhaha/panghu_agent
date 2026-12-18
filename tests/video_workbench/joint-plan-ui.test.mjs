@@ -1732,3 +1732,38 @@ test('new candidates preserve the reviewed version and all errors use human desc
     assert.ok(!h.$('joint-plan-status-text').textContent.includes(code));
   }
 });
+
+test('changed holds require explicit replan and preserve unrelated events', async () => {
+  const h = harness();
+  const plan = version();
+  plan.staged = { recording_first: { status: 'confirmed', units: plan.result.scenes.map(scene => ({
+    segment_id: scene.segment_id, status: 'confirmed', duration_seconds: 1.01,
+  })) } };
+  plan.staged.recording_first.holds = [{ segment_id: 'worker-takes', position: 'before', event_id: 'intro', seconds: 1 }];
+  h.state.data = response([plan], { id: 'op1', version_id: plan.id, status: 'completed',
+    visual_planning: { token: 'a'.repeat(64), style: 'Line art', requires_grant: true } });
+  await h.load();
+  const walk = el => [el, ...el.children.flatMap(walk)];
+  const rows = walk(h.$('joint-plan-review')).filter(el => el.tagName === 'label' && el.textContent.includes('段尾留白'));
+  assert.equal(rows.length, 2);
+  const input = rows[1].children[0], consent = h.$('confirm-joint-plan-adoption');
+  consent.checked = true;
+  input.value = '4';
+  await input.emit('input');
+  assert.equal(consent.checked, false);
+  assert.match(h.$('joint-plan-review').textContent, /7\.08 秒/);
+  await h.panel.adopt();
+  assert.equal(posts(h).length, 0);
+  consent.checked = true;
+  await consent.emit('change');
+  const original = globalThis.confirm;
+  try {
+    globalThis.confirm = () => false;
+    await h.panel.adopt();
+    assert.equal(posts(h).length, 0);
+    globalThis.confirm = () => true;
+    await h.panel.adopt();
+    assert.deepEqual(posts(h)[0].options.body.confirmed_holds, [...plan.staged.recording_first.holds,
+      { segment_id: 'worker-takes', seconds: 4, event_id: 'trailing', position: 'after' }]);
+  } finally { globalThis.confirm = original; }
+});

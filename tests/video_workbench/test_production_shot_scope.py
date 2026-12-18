@@ -11,7 +11,28 @@ from test_production_film_runs import current_plan_fixture, env, finish_module
 from test_production_runs import OWNER, children
 
 
-def start_scoped(env, key='scoped-silent-run', **extra):
+class SuccessfulPreviews:
+    available = True
+
+    def select(self, run):
+        return []
+
+    def advance(self, runs, run, project):
+        for i in run['shot_preview_indices']:
+            item = run['items'][i]
+            if item['module_version_id']:
+                item['shot_preview'] = dict(status='completed', preview_media_ready=True,
+                    selected_version_id=item['module_version_id'],
+                    original_version_id=item['module_version_id'])
+        return False
+
+    def extend_queued_deadlines(self, db, run_id, elapsed):
+        pass
+
+
+def start_scoped(env, key='scoped-silent-run', *, previews=True, **extra):
+    if previews:
+        env.runs.shot_previews = SuccessfulPreviews()
     project = env.store.project(OWNER, env.project['id'])
     return env.runs.start(OWNER, project['id'], dict(
         expected_revision=project['revision'], joint_plan_version_id='adopted-plan-1',
@@ -29,7 +50,7 @@ def test_scope_initial_expand_and_public_digest():
     expanded, indices = scope.expand(scope.awaiting(value, [], now=11), 4, count=2, now=12)
     assert indices == [1, 2]
     assert expanded['authorized_indices'] == [0, 1, 2]
-    assert expanded['batches'][0]['state'] == 'accepted'
+    assert expanded['batches'][0]['state'] == 'continued'
     assert expanded['batches'][1]['state'] == 'serving'
     with pytest.raises(ServiceError, match='production_shot_scope_count_exceeds_remaining'):
         scope.expand(expanded, 4, count=2, now=13)
@@ -187,7 +208,34 @@ def test_adopt_and_continue_records_two_scoped_decisions_and_finishes_chapter(en
     assert second['request']['current_scene_index'] == 1
     finish_module(env, second['id'])
     env.runs.tick()
+    waiting = env.runs.get(OWNER, run['id'])
+    assert waiting['production_scope']['awaiting_decision']
+    assert not children(env, 'film_render_operations')
+    env.runs.scope_action(OWNER, run['id'], dict(action='adopt',
+        expected_sha256=waiting['production_scope']['sha256']), 'scope-final-adopt')
+    env.runs.tick()
     assert children(env, 'film_render_operations')
+
+
+def test_missing_preview_cannot_be_adopted(env):
+    run = start_scoped(env, previews=False)
+    env.runs.tick()
+    finish_module(env, children(env, 'film_module_operations')[0]['id'])
+    env.runs.tick()
+    scope = env.runs.get(OWNER, run['id'])['production_scope']
+    assert scope['blockers'][0]['reason'] == 'shot_preview_missing'
+    with pytest.raises(ServiceError, match='blockers_unresolved'):
+        env.runs.scope_action(OWNER, run['id'], dict(action='adopt',
+            expected_sha256=scope['sha256']), 'scope-no-preview')
+    assert not children(env, 'film_render_operations')
+    env.runs.shot_previews = SuccessfulPreviews()
+    env.runs.scope_action(OWNER, run['id'], dict(action='retry_preview',
+        expected_sha256=scope['sha256']), 'retry-preview-only')
+    env.runs.tick()
+    recovered = env.runs.get(OWNER, run['id'])
+    assert recovered['production_scope']['awaiting_decision']
+    assert not recovered['production_scope']['blockers']
+    assert len(children(env, 'film_module_operations')) == 1
 
 
 def test_pause_survives_restart_and_resume_restores_the_same_scope(env):

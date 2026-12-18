@@ -120,6 +120,11 @@ class ResourcePlanStore:
         result.update(status=status, stop_proven=not active)
         return result
 
+    def extend_batch(self, owner, operation_id, deadline):
+        with self._mutation(owner, operation_id) as plan:
+            if not plan['cancel_requested']:
+                plan['deadline_at'] = max(plan['deadline_at'], deadline)
+
     def get(self, owner, operation_id):
         with closing(self._connect()) as db:
             return self._view(self._read(db, owner, operation_id))
@@ -137,6 +142,49 @@ class ResourcePlanStore:
     @staticmethod
     def _dependencies(plan, node):
         return {key: plan['nodes'][key]['output'] for key in node['definition']['dependencies']}
+
+    def reuse_verified(self, owner, operation_id, node_id, cached, descriptor, adapter):
+        """Resolve the producer receipt from our ledger, never trust a client-supplied task."""
+        current = self.get(owner, operation_id)
+        target = current['nodes'][node_id]
+        definition = target['definition']
+        if target['status'] != 'queued' or target['attempts']:
+            return False
+        expected = verify_producer(descriptor, definition)
+        task_id = cached.get('content', {}).get('operation_id')
+        if not task_id:
+            return False
+        with closing(self._connect()) as db:
+            hit = db.execute("""SELECT p.operation_id FROM resource_plans p, json_each(p.document,'$.nodes') n
+                WHERE p.owner=? AND p.project_id=? AND p.operation_id<>?
+                AND json_extract(n.value,'$.output.source_task_id')=?
+                AND json_extract(n.value,'$.status')='completed' LIMIT 1""",
+                (owner, current['project_id'], operation_id, task_id)).fetchone()
+            if not hit:
+                return False
+            prior = self._read(db, owner, hit[0])
+            old = next(n for n in prior['nodes'].values()
+                       if (n.get('output') or {}).get('source_task_id') == task_id)
+        task = old['task']
+        if (not task or not old['stop_proven'] or task['producer_revision'] != expected['revision']
+                or content_definition(old['definition']) != content_definition(definition)
+                or task['dependency_outputs'] != self._dependencies(current, target)
+                or any(old['output'].get(k) != v for k, v in cached.items())):
+            return False
+        if adapter.validate_output(deepcopy(task), deepcopy(cached)) is not True:
+            return False
+        with self._mutation(owner, operation_id) as plan:
+            node = plan['nodes'][node_id]
+            if (node != target or self._dependencies(plan, node) != task['dependency_outputs']
+                    or plan['cancel_requested'] or self.clock() >= plan['deadline_at']):
+                return False
+            node['task'] = task
+            frozen = self._freeze_output(plan, node, cached, task_id)
+            require(frozen == old['output'], 'resource_plan_reuse_changed', 409)
+            node.update(output=frozen, status='completed', stop_proven=True,
+                reused_from_operation_id=prior['operation_id'])
+            plan['revision'] += 1
+        return True
 
     def claim(self, owner, operation_id, node_id, producer_descriptor):
         """Reserve the complete attempt before the adapter can submit anything."""

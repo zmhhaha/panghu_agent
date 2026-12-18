@@ -200,7 +200,11 @@ class ProductionRevisionBudgetStore:
                 (owner, project_id, shot_id)).fetchall()
         attempt_counts = {attempt['cause_key']: attempt['count'] for attempt in attempts}
         groups = {}
+        pending_evidence = []
         for index, finding in enumerate(findings):
+            if type(finding) is dict and finding.get('cause') == 'evidence':
+                pending_evidence.append(_finding_id(finding, f'finding-{index}'))
+                continue
             cause_key, route, stage = _finding_cause(finding)
             group = groups.setdefault(cause_key, dict(cause_key=cause_key,
                 cause=finding['cause'], route=route, stage=stage,
@@ -215,7 +219,7 @@ class ProductionRevisionBudgetStore:
             min(_SEVERITY[severity] for severity in group['severities']),
             group['first']))
         for group in ordered:
-            allowed = remaining_rounds > 0 and remaining_cost >= cost_micros
+            allowed = remaining_rounds > 0 and remaining_cost > 0 and remaining_cost >= cost_micros
             reason = None if allowed else ('rounds_exhausted'
                 if remaining_rounds <= 0 else 'cost_exhausted')
             if allowed:
@@ -245,7 +249,7 @@ class ProductionRevisionBudgetStore:
                 cost_micros=remaining_cost),
             best_version_id=row['best_version_id'], best_score=row['best_score'],
             score_direction=SCORE_DIRECTION,
-            causes=rows, status=status,
+            causes=rows, pending_evidence=pending_evidence, status=status,
             exhausted=any(not row['allowed'] for row in rows))
 
     def begin(self, owner, project_id, shot_id, request, idem):
@@ -275,7 +279,7 @@ class ProductionRevisionBudgetStore:
             require(row is not None, 'production_revision_budget_not_found', 404)
             remaining_rounds = row['max_rounds'] - row['rounds_used']
             remaining_cost = row['max_cost_micros'] - row['cost_micros']
-            if remaining_rounds <= 0 or remaining_cost < cost:
+            if remaining_rounds <= 0 or remaining_cost <= 0 or remaining_cost < cost:
                 reason = ('rounds_exhausted' if remaining_rounds <= 0
                     else 'cost_exhausted')
                 return dict(schema=DECISION_SCHEMA, status='blocked',

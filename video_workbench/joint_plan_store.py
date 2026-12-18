@@ -1296,7 +1296,7 @@ class JointPlanStore:
                 writing=digest(outputs), dispatch=stage_dispatch_id(op)))
         return dict(token=token, style=outputs['script']['visual_style'], pending=not adopted, requires_grant=fork)
 
-    def start_visual_planning(self, owner, operation_id, token, style):
+    def start_visual_planning(self, owner, operation_id, token, style, *, confirmed_holds=None):
         style = style.strip()
         _require(0 < len(style) <= 1200, 'joint_plan_visual_style_invalid')
         with self.store.transaction() as db:
@@ -1318,7 +1318,7 @@ class JointPlanStore:
                 if project.get('joint_plan') and not project.get('workflow_needs_plan'):
                     project['workflow_needs_plan'] = True
                     self.store._save(db, project)
-            op = visual_planning.revise(db, source, project, binding, style, fork=fork)
+            op = visual_planning.revise(db, source, project, binding, style, fork=fork, confirmed_holds=confirmed_holds)
             self._reset_staged_job(op)
             if fork:
                 now = time.time()
@@ -1920,9 +1920,10 @@ class JointPlanStore:
                         planned_seconds = sum(scene['duration_seconds'] for scene in result['scenes'])
                         low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
                         policy = (staged.get('recording_first') or {}).get('duration_policy')
-                        hard = (staged['binding'].get('duration_range_mode', 'hard') != 'reference'
-                                or bool(policy and policy['mode'] == 'maximum'))
-                        if hard and not low - 1e-6 <= planned_seconds <= high + 1e-6:
+                        hard = staged['binding'].get('duration_range_mode', 'hard') != 'reference'
+                        limit = policy['seconds'] if policy and policy['mode'] == 'maximum' else MAX_SECONDS
+                        if (hard and not low - 1e-6 <= planned_seconds <= high + 1e-6
+                                or planned_seconds > limit + 1e-6):
                             error = ServiceError('joint_plan_staged_duration_outside_brief', 422)
                             error.details = dict(step='storyboard', planned_seconds=planned_seconds,
                                                  duration_range_seconds=[low, high])
@@ -2296,7 +2297,7 @@ class JointPlanStore:
         for row in recordings:
             candidates = list(row.get('holds') or ())
             candidates.extend(by_segment.get(row['segment_id'], ()))
-            if row['segment_id'] in tails:
+            if tails.get(row['segment_id']):
                 candidates.append(dict(event_id='trailing', position='after',
                     seconds=tails[row['segment_id']]))
             if not any(hold['position'] == 'before' for hold in candidates) and row.get('leading_seconds'):
@@ -2316,13 +2317,10 @@ class JointPlanStore:
             frames += ceil(seconds * FPS)
         low, high = staged['binding'].get('duration_range_seconds', (0, MAX_SECONDS))
         policy = staged['recording_first']['duration_policy']
-        if policy and policy['mode'] == 'maximum':
-            high = min(high, policy['seconds'])
-        hard = (staged['binding'].get('duration_range_mode', 'hard') != 'reference'
-                or bool(policy and policy['mode'] == 'maximum'))
-        if hard:
-            _require(low <= frames / FPS <= min(high, MAX_SECONDS),
-                'joint_plan_trailing_duration_exceeded', 409)
+        limit = policy['seconds'] if policy and policy['mode'] == 'maximum' else MAX_SECONDS
+        hard = staged['binding'].get('duration_range_mode', 'hard') != 'reference'
+        _require(frames / FPS <= limit and (not hard or low <= frames / FPS <= high),
+            'joint_plan_trailing_duration_exceeded', 409)
 
     def adopt(self, owner, project_id, request):
         fields = {'expected_revision', 'version_id', 'expected_head_version_id'}
@@ -2469,7 +2467,12 @@ class JointPlanStore:
                     _require(version['staged']['recording_first']['timeline_sha256'] == key,
                              'candidate_timeline_changed', 409)
                     if tails or holds:
+                        before = [(r.get('leading_seconds', 0), r.get('trailing_seconds', 0), r.get('holds', []))
+                                  for r in records]
                         self._apply_recording_tails(source['staged'], records, tails, holds=holds)
+                        _require(before == [(r['leading_seconds'], r['trailing_seconds'], r['holds'])
+                                            for r in records],
+                                 'production_timeline_reconfirmation_required', 409)
                     adopt_recordings(self.store, db, owner, project, version, key, records)
                     project['joint_plan']['recording_first'] = True
                 applied_binding = self._binding(project)

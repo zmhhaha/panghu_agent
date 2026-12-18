@@ -210,7 +210,7 @@ def test_existing_adopted_recording_can_get_new_art_direction_without_editing_th
         run.confirm('storyboard')
         run.workflow.tick()
         first, = _plan(run)['versions']
-        original = _adopt(run, first, None, trailing_seconds_by_segment={'task': 4})
+        original = _adopt(run, first, None)
         assert not _plan(run)['operation']['visual_planning']['pending']
         assert _start_visuals(run, 'Warm pastel illustration.', new_candidate=True) == timeline
         assert _plan(run)['operation']['visual_planning']['pending']
@@ -221,7 +221,7 @@ def test_existing_adopted_recording_can_get_new_art_direction_without_editing_th
         assert plan['operation']['status'] == 'completed', plan['operation']
         second = next(row for row in plan['versions'] if row['id'] == plan['operation']['version_id'])
         assert second['result']['visual_style'] == 'Warm pastel illustration.'
-        assert second['trailing_seconds_by_segment'] == {'task': 4}
+        assert not second.get('trailing_seconds_by_segment')
         revised = _adopt(run, second, first['id'])
         assert not _plan(run)['operation']['visual_planning']['pending']
         assert revised['script'] == original['script']
@@ -254,3 +254,31 @@ def test_visual_edit_rechecks_recording_and_project_before_dispatch(tmp_path, ch
         run.workflow.tick()
         assert _plan(run)['operation']['id'] == run.operation_id
         assert run.independent.submits == 2 and len(run.speech.calls) == 1
+
+
+def test_explicit_hold_confirmation_reopens_visuals_with_original_take(tmp_path):
+    with recording_run(tmp_path) as run:
+        _record(run, await_visuals=False)
+        run.workflow.tick()
+        run.confirm('storyboard')
+        run.workflow.tick()
+        source = run.recording()
+        settings = _plan(run)['operation']['visual_planning']
+        hold = dict(segment_id='task', event_id='trailing', position='after', seconds=4)
+        result = run.client.post(run.path + '/visual-planning', json=dict(
+            token=settings['token'], style='Line art.', confirmed_holds=[hold]))
+        assert result.status_code == 202, result.text
+        run.operation_id = result.json()['id']
+        run.path = '/api/v1/joint-plan-operations/' + run.operation_id
+        staged = run.store.operation(run.operation_id)['staged']
+        assert staged['recording_first']['timeline_sha256'] != source['timeline_sha256']
+        assert staged['recording_first']['holds'] == [hold]
+        assert staged['recording_first']['units'][0]['audio_sha256'] == source['units'][0]['audio_sha256']
+        assert len(run.speech.calls) == 1
+        run.workflow.tick()
+        run.confirm('storyboard')
+        run.workflow.tick()
+        plan = _plan(run)
+        version = next(v for v in plan['versions'] if v['id'] == plan['operation']['version_id'])
+        project = _adopt(run, version, None)
+        assert project['scenes'][0]['trailing_seconds'] == 4

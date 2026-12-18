@@ -649,7 +649,10 @@ class ProductionRunStore:
                     batch = next((row for row in reversed(scope.get('batches', []))
                         if row.get('state') == 'awaiting_decision'), None)
                     require(batch is not None, 'production_shot_scope_batch_missing', 409)
-                    for index in batch['indices']:
+                    indices = scope['authorized_indices']
+                    require(not self._scope_preview_blockers(run, indices),
+                            'production_shot_scope_blockers_unresolved', 409)
+                    for index in indices:
                         item = run['items'][index]
                         require(item.get('module_version_id') and item.get('module_sha256'),
                             'production_shot_scope_module_missing', 409)
@@ -658,17 +661,42 @@ class ProductionRunStore:
                             module_sha256=item['module_sha256'],
                             module_package_sha256=item.get('module_package_sha256')))
                     updated = shot_scope.adopt(updated, adopted, now=now)
+                    if shot_scope.complete(updated, len(run['items'])):
+                        updated['awaiting_decision'] = False
+                        updated['batches'][-1]['state'] = 'accepted'
+                        updated['batches'][-1]['accepted_at'] = now
                 if action in {'continue', 'adopt_and_continue'}:
                     updated, _ = shot_scope.expand(updated, len(run['items']),
                         count=request.get('count'), through_index=request.get('through_index'),
                         all_indices=request.get('all', False), now=now)
                     self._refresh_scope_previews(run, updated)
+                    if 'resource_plan_registration' in run:
+                        run.pop('prepared_resource_references', None)
+                        run['resource_batch_deadline'] = now + RESOURCE_PLAN_SECONDS
+            elif action == 'retry_preview':
+                require(scope.get('awaiting_decision') and scope.get('blockers')
+                        and not scope.get('paused'), 'production_scope_retry_not_ready', 409)
+                require(self.shot_previews is not None and self.shot_previews.available,
+                        'production_shot_preview_unavailable', 503)
+                failed = {row['scene_id'] for row in scope['blockers']}
+                for index in scope['authorized_indices']:
+                    item = run['items'][index]
+                    if item['scene_id'] in failed:
+                        item.pop('shot_preview', None)
+                        item['preview_generation'] = item.get('preview_generation', 0) + 1
+                updated.update(awaiting_decision=False, blockers=[])
+                updated['batches'][-1]['state'] = 'serving'
+                self._refresh_scope_previews(run, updated)
             elif action == 'pause':
                 if not scope.get('paused'):
+                    updated['paused_at'] = now
                     updated['paused'] = True
                     updated['pause_reason'] = 'user_paused'
             elif action == 'resume':
                 if scope.get('paused'):
+                    elapsed = max(0, now - updated.pop('paused_at', now))
+                    if self.shot_previews is not None:
+                        self.shot_previews.extend_queued_deadlines(db, run_id, elapsed)
                     updated['paused'] = False
                     updated['pause_reason'] = None
             else:
@@ -752,8 +780,8 @@ class ProductionRunStore:
         authorized = set(scope['authorized_indices'])
         selected = {index for index in self.shot_previews.select(run) if index in authorized}
         selected.update(index for index in run.get('shot_preview_indices', []) if index in authorized)
-        if not shot_scope.complete(scope, len(run['items'])):
-            selected.add(min(authorized))
+        if scope.get('requires_selection'):
+            selected.update(authorized)
         run['shot_preview_indices'] = sorted(selected)
         stages = list(run.get('workflow_stages', []))
         if run['shot_preview_indices'] and 'preview' not in stages:
@@ -1052,7 +1080,12 @@ class ProductionRunStore:
                 title=scene['title'], clock_source='recording',
                 audio_version_id=item['audio_version_id'], audio_sha256=item['audio_sha256'],
                 audio_seconds=seconds, holds=holds))
-        timeline = production_timeline.build(timeline_segments, policy=run.get('timeline_policy'))
+        confirmed = run.get('confirmed_clock')
+        if confirmed is None:
+            timeline = production_timeline.build(timeline_segments, policy=run.get('timeline_policy'))
+        else:
+            timeline = production_timeline.match_confirmed(confirmed, timeline_segments)
+            run.pop('confirmed_clock')
         rows = []
         for item, scene, segment in zip(run['items'], frozen['scenes'],
                 timeline['segments'], strict=True):
@@ -1444,12 +1477,6 @@ class ProductionRunStore:
                     deadline_at=time.time() + RESOURCE_PLAN_SECONDS,
                     library_binding=planning_project.get('joint_plan', {}).get('library_binding'),
                     audio_mode=audio_mode)
-                if resource_plan is not None and not shot_scope.complete(scope, len(rendering_project['scenes'])):
-                    authorized = {rendering_project['scenes'][index]['id']
-                        for index in scope['authorized_indices']}
-                    require(all(node['producer'] == 'verified-recording'
-                        or node['placement']['scene_id'] in authorized for node in resource_plan['nodes']),
-                        'production_run_scope_requires_resources', 409)
                 if resource_plan is not None:
                     self.resource_stage.preflight(owner, resource_plan)
         require(resource_authoring is None or self.film_creation is not None,
@@ -1658,13 +1685,8 @@ class ProductionRunStore:
                                               if scene.get('spatial_review')]
             elif shot_review_ready and 'module_reuse' not in run:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
-            if (shot_review_ready and not shot_scope.complete(scope, len(run['items']))):
-                authorized = set(scope['authorized_indices'])
-                run['shot_preview_indices'] = sorted(
-                    index for index in run.get('shot_preview_indices', []) if index in authorized)
-                first = min(authorized)
-                if first not in run['shot_preview_indices']:
-                    run['shot_preview_indices'] = sorted(set(run['shot_preview_indices']) | {first})
+            if shot_review_ready and scope.get('requires_selection'):
+                run['shot_preview_indices'] = sorted(scope['authorized_indices'])
             if project.get('workflow_mode') in {'manual', 'automatic'}:
                 run.update(workflow_mode=project['workflow_mode'], workflow_stages=self._workflow_stages(run),
                            workflow_approved=[])
@@ -2904,13 +2926,17 @@ class ProductionRunStore:
         blockers = []
         for index in authorized:
             if index not in run.get('shot_preview_indices', []):
+                blockers.append(dict(scene_id=run['items'][index]['scene_id'], reason='shot_preview_missing'))
                 continue
             item = run['items'][index]
             state = item.get('shot_preview')
             if not state:
                 blockers.append(dict(scene_id=item['scene_id'], reason='shot_preview_missing'))
                 continue
-            if state.get('selected_version_id') is None:
+            revised = state.get('selected_version_id') != state.get('original_version_id')
+            ready = state.get('revised_media_ready' if revised else 'preview_media_ready')
+            if (not ready or state.get('status') != 'completed' or state.get('error')
+                    or state.get('selected_version_id') != item.get('module_version_id')):
                 decision = state.get('spatial_review') or {}
                 blockers.append(dict(scene_id=item['scene_id'],
                     reason=state.get('error') or decision.get('status') or 'shot_preview_not_selected'))
@@ -2932,8 +2958,8 @@ class ProductionRunStore:
                 continue
             resources.setdefault(node['placement']['scene_id'], []).append(node)
         frames = {}
-        for segment in (run.get('production_timeline') or {}).get('segments', []):
-            frames[segment['scene_id']] = segment['frame_count']
+        for item, segment in zip(run['items'], (run.get('production_timeline') or {}).get('segments', [])):
+            frames[item['scene_id']] = segment['frame_count']
         if not frames:
             for row in (run.get('film') or {}).get('scenes', []):
                 frames[row['scene_id']] = round((row['end_seconds'] - row['start_seconds']) * 24)
@@ -2994,7 +3020,16 @@ class ProductionRunStore:
         mapping = next((row for row in adaptation.get('scenes', ())
             if row.get('project_scene_id') == scene_id), None)
         shot_ids = set(mapping.get('shot_ids', ())) if mapping else set()
-        selected = [row for row in handoffs if row.get('shot_id') in shot_ids]
+        scenes = run['frozen'].get('scenes') or []
+        scene = scenes[index] if index < len(scenes) else {}
+        segment = (scene.get('joint_plan') or {}).get('segment_id') or scene_id
+        selected = [row for row in handoffs if row.get('shot_id') in shot_ids
+                    and row.get('segment_id', segment) == segment]
+        for row in selected:
+            audio = row.get('audio')
+            if audio:
+                require(audio['audio_sha256'] == run['items'][index].get('audio_sha256'),
+                    'production_animatic_audio_changed', 409)
         if not selected:
             return ''
         rows = [dict(shot_id=row.get('shot_id'), selection_id=row.get('selection_id'),
@@ -3023,12 +3058,18 @@ class ProductionRunStore:
         by_shot = {}
         for row in references:
             target = row.get('target') or {}
-            by_shot.setdefault(target.get('shot_id'), []).append(row)
+            by_shot.setdefault((target.get('segment_id'), target.get('shot_id')), []).append(row)
         result = {}
-        for item in run['items']:
+        for item, scene in zip(run['items'], run['frozen']['scenes'], strict=True):
             selected = []
+            segment = (scene.get('joint_plan') or {}).get('segment_id')
             for shot_id in sorted(mapping.get(item['scene_id'], set())):
-                selected.extend(by_shot.get(shot_id, ()))
+                if segment:
+                    selected.extend(by_shot.get((segment, shot_id), ()))
+                else:
+                    matching = [values for (_, key), values in by_shot.items() if key == shot_id]
+                    if len(matching) == 1:
+                        selected.extend(matching[0])
             selected.sort(key=lambda row: row.get('id') or '')
             require(len(selected) <= 16, 'production_run_reference_limit', 413)
             if selected:
@@ -3041,19 +3082,10 @@ class ProductionRunStore:
             run['items'][index]['scene_id']) or []
         if not references:
             return ''
-        rows = []
-        for row in references[:8]:
-            source = row.get('source') or {}
-            target = row.get('target') or {}
-            rows.append(dict(reference_id=row.get('id'), mode=row.get('mode'),
-                source_project_id=source.get('project_id'),
-                source_shot_id=source.get('shot_id'),
-                source_range=source.get('source_range'),
-                target_shot_id=target.get('shot_id'),
-                target_range=target.get('target_range')))
-        block = ('Use these approved cross-shot references for the matching shots. '
-                 'Their full records, including event mapping and mode data, are in '
-                 'cross_shot_references.\n' + packed(rows))
+        rows = [{key: value for key, value in row.items() if key not in {'created_at', 'owner'}}
+                for row in references]
+        block = ('Use the reviewed references below. Respect their precise event mappings and '
+                 'allowed changes. Never replay source audio.\n' + packed(rows))
         require(len(block) <= 6000, 'production_run_reference_instruction_too_large', 413)
         return block
 
@@ -3081,10 +3113,17 @@ class ProductionRunStore:
                 'scene_adaptation') or {}
             mapping = {scene.get('project_scene_id'): set(scene.get('shot_ids', ()))
                 for scene in adaptation.get('scenes') or ()}
-            storyboard = adaptation.get('storyboard_shots') or []
+            states = {row['shot_id']: row for scene in adaptation.get('scenes', ())
+                      for row in scene.get('shot_continuity', ())}
+            storyboard = [dict(shot, **states.get(shot['shot_id'], {}))
+                          for shot in adaptation.get('storyboard_shots', ())]
+            linked = {row['reference_id'] for row in follow_up.get('references', ())}
+            frozen = run.get('cross_shot_references') or {}
             affected_scenes = []
             for item in run.get('items') or []:
-                hits = sorted(mapping.get(item.get('scene_id'), set()) & target_shots)
+                used = {ref['target']['shot_id'] for ref in frozen.get(item['scene_id'], ())
+                        if ref['id'] in linked}
+                hits = sorted(mapping.get(item.get('scene_id'), set()) & target_shots & used)
                 if hits:
                     affected_scenes.append(dict(scene_id=item['scene_id'],
                         shot_ids=hits, module_version_id=item.get('module_version_id'),
@@ -3145,6 +3184,8 @@ class ProductionRunStore:
         rows = []
         for row in manifests:
             rows.append(dict(shot_id=row['scope']['shot_id'],
+                revision_id=row.get('revision_id'), hidden_layer_ids=row.get('hidden_layer_ids', []),
+                layers=row['layers'],
                 layer_ids=[layer['layer_id'] for layer in row.get('layers', [])],
                 layer_edges=row.get('layer_edges', []),
                 resource_dependencies=row.get('resource_dependencies', []),
@@ -3339,10 +3380,15 @@ class ProductionRunStore:
                     run['phase'] = 'shot_preview'
                     self._save(run)
                     return
-            if (scope is not None and not shot_scope.complete(scope, len(run['items']))
-                    and authorized_ready):
+            if (scope and scope.get('requires_selection') and authorized_ready
+                    and (not shot_scope.complete(scope, len(run['items'])) or any(
+                        scope['adopted'].get(item['scene_id'], {}).get('module_version_id')
+                        != item['module_version_id'] for item in run['items']))):
                 blockers = self._scope_preview_blockers(run, authorized)
-                run['production_scope'] = shot_scope.awaiting(scope, blockers, now=time.time())
+                waiting = shot_scope.awaiting(scope, blockers, now=time.time())
+                waiting['candidate_versions'] = {item['scene_id']: item['module_version_id']
+                    for item in run['items'] if item.get('module_version_id')}
+                run['production_scope'] = waiting
                 run['phase'] = 'module'
                 run['status'] = 'running'
                 self._save(run)

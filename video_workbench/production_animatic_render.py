@@ -78,9 +78,12 @@ def audio_with_holds(data, *, frame_window, offset_seconds, holds):
     def append_audio(start_seconds, duration):
         start = round(start_seconds * rate)
         end = round((start_seconds + duration) * rate)
-        if start < 0 or end > frame_count or end < start:
+        if start < 0 or start >= frame_count or (end - frame_count) * 24 >= rate or end < start:
             raise ServiceError('production_animatic_audio_window_invalid', 409)
         output.extend(frames[start * frame_bytes:end * frame_bytes])
+        # Only the final partial frame can extend past the source WAV.
+        if end > frame_count:
+            output.extend(silence_frame * (end - frame_count))
 
     film_cursor = frame_window['start_frame']
     audio_cursor = offset_seconds

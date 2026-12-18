@@ -173,3 +173,15 @@ def test_budget_http_routes_configure_plan_begin_and_finish(tmp_path):
         assert view.status_code == 200, view.text
         assert view.json()['best_version_id'] == 'v1'
         assert view.json()['used']['rounds'] == 1
+
+
+def test_budget_separates_evidence_from_rework_and_honors_zero_limit(tmp_path):
+    budgets, project = setup(tmp_path)
+    plan = budgets.plan(OWNER, project, SHOT, [finding(), finding('evidence', finding_id='ev')],
+        cost_micros=20)
+    assert plan['pending_evidence'] == ['ev']
+    assert len(plan['causes']) == 1 and plan['causes'][0]['allowed']
+    budgets.configure(OWNER, project, SHOT, dict(max_rounds=2, max_cost_micros=0))
+    assert budgets.plan(OWNER, project, SHOT, [finding()], cost_micros=0)['status'] == 'blocked'
+    assert budgets.begin(OWNER, project, SHOT, dict(finding=finding(), cost_micros=0),
+        'zero-budget-attempt')['status'] == 'blocked'

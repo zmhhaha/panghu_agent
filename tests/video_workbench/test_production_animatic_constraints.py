@@ -74,9 +74,13 @@ def test_comparison_accepts_canvas_and_pose_association_in_selection(tmp_path):
     assert created['canvas'] == canvas
     assert created['holds'] == holds
     assert created['variants'][0]['beats'][0]['pose_id'] == 'pose-0'
+    from video_workbench.production_review_passes import ProductionReviewStore
+    from test_production_m2_regressions import render, review
+    clip = render(animatics, project, created)['A']
+    result = review(ProductionReviewStore(store), project['id'], created, 'A', clip['sha256'], 'pass', [])
     selection = animatics.select(OWNER, created['id'], dict(variant_id='A',
         selected_beats=['A-1', 'A-2'], acceptance_conditions=['show the drop first'],
-        review_ref='review-1', review_kind='model'), 'constraint-select-1')
+        review_ref=result['id'], review_kind='model'), 'constraint-select-1')
     assert selection['formal_source_eligible'] is False
     handoffs = animatics.selected_for_project(OWNER, project['id'])
     assert handoffs[0]['canvas'] == canvas
