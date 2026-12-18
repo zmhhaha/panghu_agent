@@ -40,3 +40,14 @@ spec:
     - from:
         - podSelector: {matchLabels: {app.kubernetes.io/name: video-workbench}}
       ports: [{port: 8090, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: video-workbench-layer-egress, namespace: video-workbench}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: video-workbench}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app: layer-runtime}}
+      ports: [{port: 8090, protocol: TCP}]
