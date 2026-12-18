@@ -589,3 +589,67 @@ class ProductionLayerStore:
             requires_recheck=bool(latest.get('requires_recheck'))
                 if latest is not None else False,
             shot_frame_count=frame_count, layers=manifest, redraw=redraw)
+
+
+    def preview_frame(self, owner, project_id, request):
+        # Render only digest-bound project PNGs. No arbitrary paths or URLs.
+        import hashlib
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        require(type(request) is dict and {'shot', 'frame', 'revision_id'} <= set(request)
+                <= {'shot', 'frame', 'revision_id', 'layer_id'}, 'production_layer_preview_invalid')
+        current = self.composition(owner, project_id, request['shot'])
+        require(current['revision_id'] == request['revision_id'], 'production_layer_revision_changed', 409)
+        frame = request['frame']
+        require(type(frame) is int and 0 <= frame < current['shot_frame_count'],
+                'production_layer_frame_invalid')
+        solo = request.get('layer_id')
+        rows = [r for r in current['layers'] if r['visible'] and
+                (solo is None or r['layer_id'] == solo) and
+                r['frame_range']['start_frame'] <= frame < r['frame_range']['end_frame']]
+        require(rows and len(rows) <= 16, 'production_layer_frame_unavailable', 409)
+        rows.sort(key=lambda r: r['occlusion_order'])
+        canvas = rows[0]['coordinate_system']
+        width, height = (canvas['viewport'][k] for k in ('width', 'height'))
+        require(canvas['name'] == 'screen' and width * height <= 4096 * 2160,
+                'production_layer_preview_viewport_invalid')
+        images = []
+        with self.store.transaction() as db:
+            for row in rows:
+                assets = [d['id'] for d in row['dependencies'] if d['kind'] == 'resource']
+                require(len(assets) == 1 and row['coordinate_system'] == canvas and not row['masks'],
+                        'production_layer_preview_adapter_required', 409)
+                key = assets[0]
+                saved = db.execute('SELECT data FROM production_animatic_assets WHERE owner=? '
+                    'AND project_id=? AND sha256=? AND mime_type=?',
+                    (owner, project_id, key, 'image/png')).fetchone()
+                require(saved and hashlib.sha256(saved[0]).hexdigest() == key,
+                        'production_layer_asset_unavailable', 409)
+                raw = bytes(saved[0])
+                require(int.from_bytes(raw[16:20], 'big') == width and
+                        int.from_bytes(raw[20:24], 'big') == height,
+                        'production_layer_preview_size_invalid')
+                images.append(raw)
+        with tempfile.TemporaryDirectory() as folder:
+            cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-filter_complex_threads', '1']
+            filters = []
+            previous = '[0:v]'
+            for index, raw in enumerate(images):
+                path = Path(folder) / f'{index}.png'
+                path.write_bytes(raw)
+                cmd.extend(['-threads', '1', '-f', 'image2pipe', '-c:v', 'png', '-i', str(path)])
+                if index:
+                    filters.append(f'{previous}[{index}:v]overlay=format=rgb[v{index}]')
+                    previous = f'[v{index}]'
+            if filters:
+                cmd.extend(['-filter_complex', ';'.join(filters), '-map', previous])
+            cmd.extend(['-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'image2pipe', '-c:v', 'png', '-'])
+            try:
+                result = subprocess.run(cmd, timeout=15, capture_output=True)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ServiceError('production_layer_renderer_unavailable', 503) from None
+            require(not result.returncode and result.stdout.startswith(b'\x89PNG'),
+                    'production_layer_preview_failed', 409)
+            return result.stdout

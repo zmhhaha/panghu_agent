@@ -291,3 +291,34 @@ def test_replacement_cycle_and_author_visibility(tmp_path):
     graph, = layers.scene_graphs(OWNER, key, 'run-1', 'scene-1', 'v1')
     assert graph['layers'] == []
     assert graph['hidden_layer_ids'] == ['a', 'b']
+
+
+def test_real_png_composition_and_hide(tmp_path):
+    import io
+    import shutil
+    from video_workbench.production_animatic import ProductionAnimaticStore
+    image = pytest.importorskip('PIL.Image')
+    if not shutil.which('ffmpeg'):
+        pytest.skip('ffmpeg unavailable')
+    layers, project = setup(tmp_path)
+    assets = ProductionAnimaticStore(layers.store)
+    for index, color in enumerate([(255,0,0,255), (0,0,255,128)]):
+        raw = io.BytesIO()
+        image.new('RGBA', (256,256), color).save(raw, format='PNG')
+        saved = assets.store_asset(OWNER, project['id'], 'image/png', raw.getvalue())
+        body = request(layer_id=['red','blue'][index], order=index+1,
+            dependencies=[dict(kind='resource', id=saved['sha256'])])
+        body['layer']['coordinate_system']['viewport'] = dict(width=256, height=256)
+        body['layer']['masks'] = []
+        layers.create(OWNER, project['id'], body, 'png-preview-' + str(index))
+    def pixel(**params):
+        raw = layers.preview_frame(OWNER, project['id'], dict(shot=shot(), frame=1, **params))
+        return image.open(io.BytesIO(raw)).getpixel((10,10))
+    assert pixel(revision_id=None, layer_id='red') == (255,0,0,255)
+    red, _, blue, _ = pixel(revision_id=None)
+    assert 125 <= red <= 130 and 125 <= blue <= 130
+    hidden = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
+        target_layer_id='blue'), 'png-hide-blue')
+    assert pixel(revision_id=hidden['id']) == (255,0,0,255)
+    with pytest.raises(ServiceError, match='production_layer_revision_changed'):
+        pixel(revision_id=None)

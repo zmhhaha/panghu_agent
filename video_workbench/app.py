@@ -2181,6 +2181,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_layer_store.composition(owner, project_id,
             body.get('shot'))
 
+    @app.post('/api/v1/projects/{project_id}/production-layers/preview-frame')
+    @app.post('/api/projects/{project_id}/production-layers/preview-frame')
+    def preview_layer_frame(project_id: str, body: dict, owner=Depends(mutation)):
+        return Response(production_layer_store.preview_frame(owner, project_id, body),
+                        media_type='image/png', headers={'Cache-Control': 'no-store'})
+
     @app.get('/api/v1/production-layers/{layer_record_id}')
     @app.get('/api/production-layers/{layer_record_id}')
     def read_production_layer(layer_record_id: str, owner=Depends(identity)):
