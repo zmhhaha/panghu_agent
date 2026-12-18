@@ -410,3 +410,54 @@ def test_budgeted_second_round_keeps_best_preceding_module(preview_flow):
     complete('v3',[flow.issue],[minor])
     assert not flow.advance()
     assert len(attempts)==2 and flow.item['shot_preview']['selected_version_id']=='v2'
+
+
+@pytest.mark.parametrize("better", [True,False])
+def test_same_module_overlay_choice(preview_flow, better):
+    from video_workbench.production_layer_revision import target
+    f=preview_flow
+    assert f.advance()
+    span=dict(start_frame=0,end_frame=12)
+    overlay=dict(sha256='a',start_frame=24,layer_request=span,reusable={'hero':dict(track={},frame_range=span)})
+    issue=dict(f.issue,change_target='{"layer_id":"hero","keys":[[0,20,0,1,0,1]]}',
+               frames=[dict(frame_id='frame-01',absolute_seconds=1)])
+    first=f.saved['original']
+    first.update(status='completed',clip={'id':'original'},prepared_overlay=overlay,overlay_sha256='a',
+                 review_progress=dict(clip=dict(issues=[issue])))
+    assert not target(overlay,first,[dict(issue,frame_ids=[])])
+    assert not target(overlay,first,[dict(issue,change_target=issue['change_target'].replace('hero','other'))])
+    assert not target(overlay,first,[dict(issue,change_target=issue['change_target'].replace('[0,','[12,'))])
+    second=dict(id='local',status='queued')
+    def reserve(run,index,version,*,baseline,repair):
+        assert baseline==version=='original' and repair['layer_id']=='hero'
+        return second
+    f.worker.reserve=reserve
+    assert f.advance() and f.item['overlay']==overlay
+    second.update(status='completed',clip={},prepared_overlay=dict(overlay,sha256='b'),
+                  review_progress=dict(clip=dict(issues=[] if better else [issue]),
+                      comparison=dict(aligned_frames=['same'],baseline=dict(issues=[issue]))))
+    assert not f.advance() and not f.calls
+    assert f.item['overlay']['sha256']==('b' if better else 'a')
+    assert f.item['shot_preview']['preview_id']==('local' if better else 'original')
+    assert not f.advance()
+
+
+def test_choice_rejects_visual_regression():
+    from video_workbench.production_preview_choice import compare
+    old=dict(issues=[dict(kind='motion',severity='major')],aesthetics=dict(style=dict(status='advisory')))
+    new=dict(issues=[],aesthetics=dict(style=dict(status='positive')))
+    second=dict(review_progress=dict(clip=new,comparison=dict(baseline=old,aligned_frames=['same'])))
+    assert compare(second)['improved']
+    for status in ['visible_harm','insufficient_evidence']:
+        new['aesthetics']['style']['status']=status
+        assert not compare(second)['improved']
+    new.update(issues=[dict(kind='clarity',severity='major')],aesthetics=old['aesthetics'])
+    assert not compare(second)['improved']
+
+
+def test_planned_layers_always_get_preview():
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+    scene=dict(project_scene_id='s2', layer_program=[{'role':'prop'}])
+    run=dict(items=[dict(scene_id='s1'),dict(scene_id='s2')],
+             frozen=dict(scenes=[{},{}],joint_plan=dict(scene_adaptation=dict(scenes=[scene]))))
+    assert ProductionShotPreviews.select(run)==[1]

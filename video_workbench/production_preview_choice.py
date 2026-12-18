@@ -1,0 +1,51 @@
+"""Compare independent findings on the same sampling clock. Lower penalty wins."""
+from collections import Counter
+
+
+def compare(second, first=None, *, mandatory=False):
+    progress = second.get('review_progress', {})
+    pair = progress.get('comparison') or {}
+    original = (first or {}).get('review_progress', {}).get('clip') or {}
+    old, new = pair.get('baseline') or {}, progress.get('clip') or {}
+
+    def keep(reason):
+        return dict(improved=False, reason=reason)
+
+    if second.get('status', 'completed') != 'completed':
+        return keep('修订预演未完成')
+    if not mandatory and (not pair.get('aligned_frames') or not old or not new):
+        return keep('缺少同时间点对照')
+    old = old or original
+    if not mandatory and any(r.get('frames') and len(r['frames']) != len(pair['aligned_frames'])
+                             for r in (old, new)):
+        return keep('抽帧时间未完全对齐')
+
+    def major(r):
+        return Counter(i.get('kind', i.get('category')) for i in r.get('issues', []) if i.get('severity') == 'major')
+
+    def axes(r):
+        return {k:v['status'] for k,v in r.get('aesthetics', {}).items() if v['status'] != 'insufficient_evidence'}
+
+    for prior in (old, original):
+        if not prior:
+            continue
+        if major(new) - major(prior):
+            return keep('出现新的严重问题')
+        if any(prior.get(k) and prior[k] != new.get(k)
+               for k in ('evaluation_skill_sha256', 'aesthetics_skill_sha256')):
+            return keep('审阅标准不一致')
+        if axes(prior).keys() - axes(new).keys():
+            return keep('修订版缺少原有美学证据')
+        if any(v == 'visible_harm' and axes(prior).get(k) != v for k,v in axes(new).items()):
+            return keep('出现新的美学损害')
+
+    common = sorted(axes(old).keys() & axes(new).keys())
+
+    def penalty(r):
+        return (1000 * sum(major(r).values()) + 10 * len(r.get('issues', [])) +
+                sum({'positive':0, 'advisory':1, 'visible_harm':30}[axes(r)[k]] for k in common))
+
+    before, after = penalty(old), penalty(new)
+    better = after < before or (mandatory and after == before)
+    return dict(improved=better, reason=('必检项修复且综合评价未下降' if mandatory else '同时间点综合评价改善')
+                if better else '综合评价未改善', before=before, after=after, dimensions=common)

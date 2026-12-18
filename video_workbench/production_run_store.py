@@ -1703,6 +1703,11 @@ class ProductionRunStore:
                                               if scene.get('spatial_review')]
             elif shot_review_ready and 'module_reuse' not in run:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
+            from .production_layer_producers import planned_layers
+            planned = {i for i, item in enumerate(run['items']) if planned_layers(run, item)}
+            if planned:
+                require(shot_review_ready, 'production_layer_preview_unavailable', 503)
+                run['shot_preview_indices'] = sorted(planned.union(run.get('shot_preview_indices', ())))
             if shot_review_ready and scope.get('requires_selection'):
                 run['shot_preview_indices'] = sorted(scope['authorized_indices'])
             if project.get('workflow_mode') in {'manual', 'automatic'}:
@@ -3257,6 +3262,12 @@ class ProductionRunStore:
         if 'staged_narration' in run:
             result['instruction'] = '\n\n'.join(filter(None, (
                 result['instruction'], ProductionRunStore._staged_cue_instruction(run, index))))
+        from .production_layer_producers import planned_layers
+        if (index in run.get('shot_preview_indices', ()) and run['items'][index].get('scene_id')
+                and (program := planned_layers(run, run['items'][index]))):
+            roles = [a['role'] + '/' + a.get('shape', a.get('engine', '')) for a in program]
+            result['instruction'] += ('\nThese transparent actors are composited over the module in drawing order. '
+                                      'Reserve their space and do not draw duplicates: ' + ', '.join(roles))
         animatic = ProductionRunStore._animatic_instruction(run, index)
         if animatic:
             result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], animatic)))
@@ -3401,6 +3412,18 @@ class ProductionRunStore:
                 run['status'] = 'running'
                 self._save(run)
                 return
+            if admit:
+                from .production_layer_producers import planned_layers
+                for idx in authorized:
+                    item = run['items'][idx]
+                    preview = item.get('shot_preview') or {}
+                    if (item.get('module_version_id') and not item.get('layers_disabled')
+                            and not item.get('overlay') and planned_layers(run, item)
+                            and preview.get('status') in CHILD_TERMINAL):
+                        self._finish(run, 'failed', preview.get('error') or 'production_layer_overlay_missing')
+                        run['phase'] = 'shot_preview'
+                        self._save(run)
+                        return
             if admit and (run.get('staged_review') or {}).get('infeasible'):
                 self._finish(run, 'failed', 'production_staged_rendering_selection_infeasible')
                 run['phase'] = 'shot_preview'

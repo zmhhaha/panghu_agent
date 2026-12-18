@@ -142,7 +142,7 @@ def render(layers, owner, pid, request, *, transparent=False):
             'production_layer_revision_changed', 409)
     start, end = request.get('start_frame'), request.get('end_frame')
     require(type(start) is int and type(end) is int and 0 <= start < end <= manifest['shot_frame_count']
-            and end-start <= 240, 'production_layer_frame_invalid')
+            and end-start <= 1440, 'production_layer_frame_invalid')
     tracks = request.get('tracks', {})
     rows = sorted((r for r in manifest['layers'] if r['visible'] and
         request.get('solo', r['layer_id']) == r['layer_id']), key=lambda r:r['occlusion_order'])
@@ -151,7 +151,7 @@ def render(layers, owner, pid, request, *, transparent=False):
     canvas = rows[0]['coordinate_system']
     size = tuple(canvas['viewport'][k] for k in ('width','height'))
     require(canvas['name']=='screen' and max(size)<=2160 and min(size)>=2
-        and math.prod(size)<=2073600 and math.prod(size)*(end-start)*len(rows)<=600000000,
+        and math.prod(size)<=2073600 and math.prod(size)*len(rows)<=16000000,
         'layer_render_limit')
     sources = []
     with layers.store.transaction() as db:
@@ -186,6 +186,7 @@ def render(layers, owner, pid, request, *, transparent=False):
             sources.append((r,opts,ids,mask,ref))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)
+        written = 0
         for frame in range(start,end):
             base = Image.new('RGBA', size)
             for r,opts,ids,mask,ref in sources:
@@ -214,12 +215,15 @@ def render(layers, owner, pid, request, *, transparent=False):
                     with layers.store.transaction() as db:
                         image = png(db, owner, pid, ids[index])
                 compose(base,image,mask,opts,frame)
-            base.save(path/f'{frame-start:04}.png')
+            target = path/f'{frame-start:04}.png'
+            base.save(target)
+            written += target.stat().st_size
+            require(written <= 512*1024*1024, 'production_layer_workspace_limit', 409)
         if transparent:
             dest = path/'overlay.mov'
             result = subprocess.run(['ffmpeg','-nostdin','-v','error','-framerate','24','-i',
-                str(path/'%04d.png'),'-c:v','png','-threads','2',str(dest)],capture_output=True,timeout=90)
-            require(not result.returncode and dest.stat().st_size <= 64*1024*1024,
+                str(path/'%04d.png'),'-c:v','png','-threads','2',str(dest)],capture_output=True,timeout=300)
+            require(not result.returncode and dest.stat().st_size <= 256*1024*1024,
                     'production_layer_overlay_invalid',409)
             return dest.read_bytes()
         output = path/'preview.mp4'

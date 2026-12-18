@@ -42,16 +42,20 @@ export function layerControls({document,run,item,request,refresh,makeRequestKey}
   if(!count||!item.module_sha256||!run.production_scope?.awaiting_decision)return root;
   const shot={run_id:run.id,scene_id:item.scene_id,shot_id:item.scene_id,
     version_id:item.module_version_id,input_sha256:item.module_sha256};
-  const begin=field('起始帧',0,'number'), end=field('结束帧（不含）',Math.min(count,96),'number');
+  const begin=field('起始帧',0,'number'), end=field('结束帧（不含）',count,'number');
   const name=field('图层名','effect'),asset=field('素材摘要或引用','');
   const engine=el('select');
   for(const code of ['canvas','svg','three']){const opt=el('option',code);opt.value=code;engine.append(opt);}
   controls.append(engine);
   const color=field('颜色','#1379db','color');
-  button(controls,'预制色块动画',async()=>{
-    const result=await layer('/prefabricate',{engine:engine.value,width:1280,height:720,frame_count:24,color:color.value,shape:'box'});
+  const source=el('textarea');
+  source.placeholder='可选绘制代码 · Canvas 使用 ctx，SVG 返回完整标记，Three.js 使用 THREE、scene、camera';
+  source.setAttribute('aria-label','图层绘制代码');
+  controls.append(source);
+  button(controls,'预制当前镜头图层',async()=>{
+    const result=await layer('/prefabricate',{engine:engine.value,width:1280,height:720,frame_count:count,color:color.value,shape:'box',...(source.value.trim()?{code:source.value}: {})});
     asset.value='prefab:'+result.cache_key;
-    notice.textContent=result.hit?'已复用缓存':'已预制 24 帧';
+    notice.textContent=result.hit?'已复用缓存':'已预制 '+count+' 帧';
   });
   let manifest, videoURL;
   function body(){return {shot,revision_id:manifest?.revision_id??null,start_frame:+begin.value,end_frame:+end.value};}

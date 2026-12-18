@@ -431,3 +431,58 @@ def test_planned_animation_splits_and_renders(tmp_path):
     assert [r['engine'] for r in records]==['svg','canvas','three']
     raw=render(layers,OWNER,project['id'],dict(shot=shot(),revision_id=None,start_frame=0,end_frame=4))
     assert decode(raw,0,None).tobytes()!=decode(raw,3,None).tobytes()
+
+
+@pytest.mark.parametrize('engine,code', [
+    ('canvas', 'ctx.fillRect(frame,0,4,4);'),
+    ('svg', """return '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="'+frame+'" cy="20" r="4"/></svg>';"""),
+    ('three', 'const m=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshNormalMaterial()); m.position.x=frame-32; scene.add(m);')
+])
+def test_code_frames(engine, code):
+    from video_workbench.production_layer_producers import browser_frames
+    spec=dict(width=64,height=64,frame_count=34,engine=engine,code=code)
+    a,b=browser_frames(spec,32,34)
+    assert a!=b
+
+
+def test_worker_windows(tmp_path,monkeypatch):
+    from video_workbench import production_layer_producers as prod
+    from video_workbench.layer_runtime import worker_frames
+    from PIL import Image
+    from io import BytesIO
+    windows=[]
+    def fetch(url,spec,start,end):
+        windows.append((start,end))
+        folder=tmp_path/str(start)
+        folder.mkdir()
+        return worker_frames(spec,folder,(start,end))
+    monkeypatch.setattr(prod,'_fetch',fetch)
+    spec=dict(width=64,height=64,frame_count=49,engine='canvas',code='ctx.fillRect(frame,0,1,1);',
+              shape='box',color='#000000')
+    images=list(prod.remote_frames('local',spec,49))
+    assert windows==[(0,24),(24,48),(48,49)]
+    for frame in (0,23,24,32,47,48):
+        assert Image.open(BytesIO(images[frame])).getbbox()==(frame,0,frame+1,1)
+    with pytest.raises(ServiceError):
+        list(prod.browser_frames(dict(spec,code='while(true){}'),0,1))
+
+
+def test_plan_auto_overlay_and_repair(tmp_path):
+    from video_workbench.production_layer_revision import prepare
+    layers,project=setup(tmp_path)
+    actors=[dict(role='prop',engine='canvas',code=f'ctx.fillRect({x},12,20,20);') for x in (15,80)]
+    scene=dict(project_scene_id='scene-1',layer_program=actors)
+    item=dict(scene_id='scene-1',module_sha256='a'*64)
+    run=dict(id='run-1',items=[item],frozen=dict(joint_plan=dict(scene_adaptation=dict(scenes=[scene]))))
+    row=dict(owner=OWNER,project_id=project['id'],index=0,version_id='v1')
+    manifest=dict(shot_start_frame=12,shot_end_frame=16)
+    base=item['overlay']=prepare(layers.store,run,row,manifest)
+    a,b=base['reusable']
+    repair=dict(base=base['sha256'],layer_id=a,keys=[[0,40,0,1,0,1]])
+    new=prepare(layers.store,run,dict(row,layer_repair=repair),manifest)
+    assert new['sha256']!=base['sha256']
+    assert new['reusable'][b]==base['reusable'][b]
+    assert new['reusable'][a]['cache_key']==base['reusable'][a]['cache_key']
+    assert item['overlay']['reusable'][a]['track']=={}
+    with pytest.raises(ServiceError):
+        prepare(layers.store,run,dict(row,layer_repair=dict(repair,base='wrong')),manifest)

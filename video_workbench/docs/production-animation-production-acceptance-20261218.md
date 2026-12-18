@@ -119,9 +119,9 @@ OpenSpec validate：通过
 ## 四批增量开发记录（本地）
 
 1. 试制镜头首轮使用 formal_timeline 运动变化抽帧。修订对照仍按共同时间点采样。FFmpeg 对前 60 秒检查长静止、突变、长静音和峰值。场景预算通过 production-revision-budgets/{scene_id} 设置 max_rounds、max_cost_micros、reservation_micros。最后一项是单次预留，非实际结算。已配置预算缺少预留值时停止自动修订。未配置预算保留原流程。
-2. 在项目的 production-layers/preview-clip 提交 shot、revision_id、start_frame、end_frame 及可选 solo 和 tracks。24 fps，右端不包含，最长 240 帧。tracks 按 layer_id 传入 keys，每个关键帧依次为镜头帧号、水平位移、垂直位移、缩放、旋转角度、透明度。blend 支持 normal、screen、multiply，loop 控制循环。支持一张同尺寸 PNG 的 alpha 遮罩。输出无声预演。
+2. 在项目的 production-layers/preview-clip 提交 shot、revision_id、start_frame、end_frame 及可选 solo 和 tracks。24 fps，右端不包含，最长 1440 帧。tracks 按 layer_id 传入 keys，每个关键帧依次为镜头帧号、水平位移、垂直位移、缩放、旋转角度、透明度。blend 支持 normal、screen、multiply，loop 控制循环。支持一张同尺寸 PNG 的 alpha 遮罩。输出无声预演。
 3. 图层 resource 依赖使用 replay:引用ID，可复用同项目已采用的预演。引用的 approval.ref 为预演 ID，input_sha256 为快照摘要。按 event_mapping 映射时间并支持裁剪。跨项目、未采用和摘要变化均不允许复用。工作台接缝检查根据已制作镜头和分镜状态计算。
-4. 项目 production-layers/prefabricate 接收 python2d 与 recipe，或 canvas、svg、three 与 width、height、frame_count、shape、color。返回 cache_key，在图层使用 prefab:缓存键。预制上限 32 帧，浏览器生产者为基础图形试验，使用本机 Playwright 和 Chromium。需另验集群运行环境、资源隔离、正式导出与成本对照。现有 Manim 机制保留。
+4. 项目 production-layers/prefabricate 接收 python2d 与 recipe，或 canvas、svg、three 与 width、height、frame_count、shape、color。返回 cache_key，在图层使用 prefab:缓存键。旧版预制上限为 32 帧，当前分块协议见文末，使用本机 Playwright 和 Chromium。需另验集群运行环境、资源隔离、正式导出与成本对照。现有 Manim 机制保留。
 
 仍需开发全自动分层、跨段参数重演及来源变更后的实际重开、长期多轮修订和组合结果进入正式导出。原生音视频模型继续暂缓。
 
@@ -135,3 +135,12 @@ OpenSpec validate：通过
 - 普通镜头按配置的限额继续修订有改善且仍有问题的版本。已有后序模块、关键空间检查、节拍失败和剪辑放置保持原有专门审阅。账目为预留值。
 - 跨段更新需指定旧、新引用，目标一致且新来源已采用才能重新合成，重开当前镜头和已授权未采用的相邻预演。保留已采用版本。动作回放复用已冻结的预制帧和变换轨迹，未实现任意新随机种子的动作生成。
 - 工作台新增镜头图层与返修预算面板。当前替换使用记录 ID，跨段升级使用引用 ID。尚未完成真实浏览器和整章验收。
+
+## 复杂预制与图层返修（本地开发版）
+
+- 技术策划可在 layer_program 中按绘制顺序提供最多 12 个对象。每个对象独占一层。复杂对象提供 role、engine 和最多 24 KiB 的 code。Canvas 使用 ctx，SVG 返回完整 SVG 字符串，Three.js 使用 THREE、scene 和 camera。每帧按 frame、seconds、t、width、height 和 random() 独立计算，不能依赖上一帧的全局变量。执行环境为离线 Chromium Worker，集群仍需执行网络和资源隔离。
+- 每层最多 1440 帧，24 fps。工作台向渲染服务按 24 帧分块提交全局帧区间，末块可不足 24 帧。单帧最多 2 MiB，每层 PNG 总量和合成临时帧各限 512 MiB，透明 MOV 最多 256 MiB。独立 Python2D 接口仍限 192 帧。部署应先升级图层服务，再升级工作台和策划服务。
+- 带分层计划的镜头在授权范围内进入预演。自动制备、合成和重审均沿用冻结镜头帧区间。手动移除叠加层后不自动重新添加。首轮盲审不提供图层提示。
+- 专业评价可在 change_target 给出单层变换。校验图层、引用帧、时间范围和原合成摘要，复用素材后另存候选。首版一次修一个对象的位置、缩放、旋转或透明度轨道。已制作后续模块、跨段引用、独奏预览和无法定位的反馈不进入这条自动返修路径。造型重绘仍需替换资源。
+- 普通择优要求同时间点对照，严重问题每项额外计 1000，每项问题计 10，共同有证据的美学维度按正向、建议、明显损害分别计 0、1、30，扣分降低才采用。新增严重类别、明显美学损害或丢失原有美学证据均保留原版。必检项修复允许综合扣分持平。权重尚待真实样片校准。
+- 本机验证了跨块边界、三种绘制代码、死循环退出、两层独立复用、同模块返修择优和 Python2D 最后一帧。尚未在集群验证新版长镜头吞吐、正式整章出片及真实模型的局部返修命中率。原生连续音视频输入继续暂缓。

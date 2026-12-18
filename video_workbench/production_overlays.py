@@ -105,6 +105,7 @@ def attach(runs, owner, run_id, request):
                    'data BLOB, PRIMARY KEY(owner,project_id,sha256))')
         if clear:
             item.pop('overlay',None)
+            item['layers_disabled'] = True
         else:
             start,end = request['start_frame'],request['end_frame']
             require(end <= proof['shot_end_frame']-proof['shot_start_frame'],'production_overlay_clock_changed')
@@ -114,6 +115,10 @@ def attach(runs, owner, run_id, request):
                 references=references, reusable=reusable,
                 parameters_sha256=digest(reusable),
                 start_frame=proof['shot_start_frame']+start,end_frame=proof['shot_start_frame']+end)
+            if not references and not request.get('solo') and reusable:
+                item['overlay'].update(layer_request={k:request[k] for k in
+                    ('shot','revision_id','tracks','start_frame','end_frame') if k in request},
+                    layers_digest=digest(current['layers']))
         item.pop('shot_preview',None)
         if references:
             idx = run['items'].index(item)

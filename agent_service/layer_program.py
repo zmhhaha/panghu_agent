@@ -4,12 +4,22 @@ from .contracts import ServiceError
 import re
 
 
+def validate_code(code):
+    if type(code) is not str or not code.strip() or len(code.encode('utf8')) > 24576:
+        raise ServiceError('technical_layer_code_invalid',422)
+
+
 def validate(program):
     def need(ok):
         if not ok:
             raise ServiceError('technical_layer_program_invalid',422)
     need(type(program) is list and 1 <= len(program) <= 12)
     for actor in program:
+        if type(actor) is dict and 'code' in actor:
+            need(set(actor)=={'role','engine','code'} and actor['engine'] in ('canvas','svg','three')
+                 and actor['role'] in ('background','character','effect','title','prop'))
+            validate_code(actor['code'])
+            continue
         need(type(actor) is dict and set(actor)=={'shape','color','keys','role'})
         need(actor['shape'] in ('box','sphere','triangle','cube','ball','ring') and
              actor['role'] in ('background','character','effect','title','prop'))
@@ -26,9 +36,9 @@ def validate(program):
 
 
 def split(program):
-    groups={}
+    groups=[]
     for actor in validate(program):
-        shape=actor['shape']
-        engine='three' if shape in ('cube','ball') else 'svg' if shape in ('ring','triangle') else 'canvas'
-        groups.setdefault((actor['role'],engine),[]).append(actor)
-    return [(role,engine,items) for (role,engine),items in groups.items()]
+        shape=actor.get('shape')
+        engine=actor.get('engine') or ('three' if shape in ('cube','ball') else 'svg' if shape in ('ring','triangle') else 'canvas')
+        groups.append((actor['role'],engine,[actor]))
+    return groups

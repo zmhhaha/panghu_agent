@@ -793,7 +793,13 @@ class VideoJointPlanTechnicalProfile:
                 'in drawing order. Each has shape (box,sphere,ring,triangle,cube,ball), role '
                 '(background,character,prop,effect,title), color (#RRGGBB) and keys (1-24 arrays of '
                 '[time,x,y,size,rotationDegrees,opacity]). Except rotation use 0..1, positive size and '
-                'increasing time. Keep the main scene meaningful without this optional overlay.')
+                'increasing time. For complex assets prefer a separate object per independently editable role '
+                'with exactly {role, engine, code}. Engine canvas draws on ctx; svg returns complete SVG markup; '
+                'three adds geometry, materials and lights to scene via THREE and sets camera. Code is a synchronous '
+                'JS function body evaluated independently for each frame with width,height,frame (zero-based), '
+                'seconds,t (0..1),random(). No DOM, imports, network, timers or external assets. Use motion curves '
+                'and pose-specific geometry. Preserve drawing order and keep the main scene meaningful without '
+                'the optional overlay.')
         if document.get('animatic'):
             runtime_profile._stage_prompt = (getattr(runtime_profile, '_stage_prompt', None) or self.build_prompt(task)) + (
                 '\nPreserve every selected animatic beat in its exact film frame window and satisfy its '

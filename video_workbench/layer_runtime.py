@@ -15,9 +15,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             self.connection.settimeout(60)
-            recipe = json.loads(self.rfile.read(size))
+            body = json.loads(self.rfile.read(size))
+            recipe = body['recipe'] if 'start' in body else body
+            window = (body['start'],body['end']) if 'start' in body else None
             with tempfile.TemporaryDirectory() as folder:
-                frames = worker_frames(recipe,folder)
+                frames = worker_frames(recipe,folder,window)
                 payload = json.dumps([base64.b64encode(x).decode() for x in frames]).encode()
             self.send_response(200)
             self.send_header('Content-Type','application/json')
@@ -28,7 +30,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(422)
 
 
-def worker_frames(recipe, folder):
+def worker_frames(recipe, folder, window=None):
     from contextlib import contextmanager
     import sqlite3
     class Workspace:
@@ -51,7 +53,7 @@ def worker_frames(recipe, folder):
             frames.append(data)
             return dict(sha256=sha256(data).hexdigest())
     frames=[]
-    produce(Frames(),'renderer','local',recipe,worker=True)
+    produce(Frames(),'renderer','local',recipe,worker=True,window=window)
     return frames
 
 

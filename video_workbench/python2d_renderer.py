@@ -42,13 +42,13 @@ def _points(points, minimum):
         _require(type(point) is list and len(point) == 2 and all(_number(n, -4096, 4096) for n in point))
 
 
-def validate_recipe(recipe):
+def validate_recipe(recipe, *, layer=False):
     _require(type(recipe) is dict and set(recipe) == {
         'schema', 'backend', 'width', 'height', 'frame_count', 'fps', 'seed', 'layers'})
     _require(recipe['schema'] == SCHEMA and recipe['backend'] in ('pillow', 'skia'))
     _require(_integer(recipe['width'], 1, 1280) and _integer(recipe['height'], 1, 720))
     count = recipe['frame_count']
-    _require(_integer(count, 1, 192) and _integer(recipe['fps'], 24, 24))
+    _require(_integer(count, 1, 1440 if layer else 192) and _integer(recipe['fps'], 24, 24))
     _require(_integer(recipe['seed'], 0, 2**32 - 1))
     _require(type(recipe['layers']) is list and 1 <= len(recipe['layers']) <= 32)
     for layer in recipe['layers']:
@@ -148,8 +148,8 @@ def _skia_mask(size, points, kind, layer):
     return Image.fromarray(pixels)
 
 
-def render_frame(recipe: dict, frame: int) -> bytes:
-    validate_recipe(recipe)
+def render_frame(recipe: dict, frame: int, *, layer=False) -> bytes:
+    validate_recipe(recipe, layer=layer)
     _require(_integer(frame, 0, recipe['frame_count'] - 1))
     from PIL import Image, ImageChops
     versions = PRODUCER_REQUIREMENT['python2d']['libraries']

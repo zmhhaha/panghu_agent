@@ -85,3 +85,10 @@ def test_invalid_batch_does_not_start_rendering():
         assert result.returncode == 2 and not result.stdout
     duplicate = b'{"fps":24,' + data[1:]
     assert _cli(duplicate, '--frame', '0').returncode == 2
+
+
+def test_layer_window_can_address_last_frame_only_in_layer_mode():
+    recipe=dict(renderer.example_recipe(),frame_count=1440)
+    assert renderer.render_frame(recipe,1439,layer=True).startswith(b"\x89PNG")
+    with pytest.raises(ValueError):
+        renderer.validate_recipe(dict(recipe,frame_count=1441),layer=True)

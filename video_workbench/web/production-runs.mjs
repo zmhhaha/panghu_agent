@@ -374,6 +374,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     for (const index of authorized) {
       const preview = run.items?.[index]?.shot_preview;
       const report = preview?.independent_report;
+      if (preview?.quality_comparison) status.push(`第 ${index+1} 段${preview.repaired_layer ? ' · '+preview.repaired_layer : ''} · ${preview.quality_comparison.improved ? '采用修订版' : '保留原版'} · ${preview.quality_comparison.reason}`);
       if (preview?.revision_remaining) status.push(`第 ${index+1} 段返修剩余 ${preview.revision_remaining.rounds} 轮，剩余额度 ${preview.revision_remaining.cost_micros} 微单位`);
       if (preview?.regression) status.push(`第 ${index+1} 段修订后严重问题增加，已保留原版`);
       if (preview?.diagnostics?.flags?.length) status.push(`第 ${index+1} 段需复查 ${preview.diagnostics.flags.join('、')}`);

@@ -1,7 +1,73 @@
-({engine,width,height,frame_count,color,shape,actors}) => {
+({engine,width,height,frame_count,color,shape,actors,code}) => {
   const canvas = document.createElement('canvas');
   canvas.width=width;
   canvas.height=height;
+  if (code) {
+    // The authored function runs off the page's event loop. The host owns
+    // the timer, encoding and final size, and accepts only image bitmaps.
+    async function boot() {
+      for (const name of ['Worker','SharedWorker','WebSocket','fetch','XMLHttpRequest','importScripts']) {
+        Object.defineProperty(self,name,{value:undefined,writable:false,configurable:false});
+      }
+      let draw, spec, THREE;
+      let initialized;
+      self.onmessage=async ({data})=>{
+        try {
+          if(data.spec){
+            spec=data.spec;
+            if(spec.three) initialized=import(spec.three).then(lib=>{ THREE=lib; });
+            draw=new Function('api','"use strict"; const {ctx,width,height,t,frame,seconds,THREE,scene,camera,random}=api;\n'+spec.code);
+            return;
+          }
+          await initialized;
+          const {width,height,engine,count}=spec, frame=data.frame;
+          let seed=frame+1;
+          const api={width,height,frame,t:frame/Math.max(1,count-1),seconds:frame/24,THREE,
+            random:()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296)};
+          const surface=new OffscreenCanvas(width,height);
+          if(engine==='three'){
+            const renderer=new THREE.WebGLRenderer({canvas:surface,alpha:true,antialias:true});
+            const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(45,width/height,.1,1000);
+            camera.position.z=5;
+            draw({...api,scene,camera});
+            renderer.render(scene,camera);
+            const image=surface.transferToImageBitmap();
+            renderer.dispose(); renderer.forceContextLoss();
+            postMessage({image},[image]);
+          }else if(engine==='svg'){
+            const svg=draw(api);
+            if(typeof svg!=='string'||svg.length>524288)throw Error();
+            postMessage({svg});
+          }else{
+            draw({...api,ctx:surface.getContext('2d')});
+            const image=surface.transferToImageBitmap();
+            postMessage({image},[image]);
+          }
+        }catch{postMessage({failed:true});}
+      };
+    }
+    const src=URL.createObjectURL(new Blob(['('+boot.toString()+')()'],{type:'text/javascript'}));
+    const worker=new Worker(src);
+    const out=canvas.getContext('2d');
+    worker.onmessage=async({data})=>{
+      try {
+        let image=data.image;
+        if(engine==='svg' && typeof data.svg==='string'){
+          image=new Image();
+          image.src='data:image/svg+xml,'+encodeURIComponent(data.svg);
+          await image.decode();
+        }else if(!(image instanceof ImageBitmap))throw Error();
+        out.clearRect(0,0,width,height);
+        out.drawImage(image,0,0,width,height);
+        image.close?.();
+        window.result=canvas.toDataURL().split(',')[1];
+      }catch{window.result=false;}
+    };
+    worker.onerror=()=>{window.failed=true;window.result=false;};
+    worker.postMessage({spec:{engine,width,height,count:frame_count,code,three:window.threeURL}});
+    window.requestFrame=frame=>{window.result=window.failed?false:null; worker.postMessage({frame});};
+    return;
+  }
   const radius=Math.min(width,height)/4;
   let ctx, renderer, scene, camera, mesh;
   if (engine==='three') {
