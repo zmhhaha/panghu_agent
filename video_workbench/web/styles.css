@@ -656,3 +656,9 @@
 .joint-plan-narrative-releases dd {
   margin: 0;
 }
+
+.preview-viewing::backdrop { background: #10151c; }
+dialog.preview-viewing { width: min(96vw, 1080px); max-height: 95dvh; color: #eef4fb; background: #10151c; border: 0; }
+.preview-viewing video { width: 100%; max-height: 76dvh; }
+.preview-viewing label { display: block; margin: 1rem auto; max-width: 42rem; }
+.preview-viewing textarea { display: block; width: 100%; min-height: 4rem; }

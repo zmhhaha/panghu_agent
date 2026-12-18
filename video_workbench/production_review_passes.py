@@ -7,6 +7,8 @@ first-pass answer.
 """
 from copy import deepcopy
 import json
+import time
+from hashlib import sha256
 import re
 from uuid import uuid4
 
@@ -217,11 +219,29 @@ class ProductionReviewStore:
         require(row is not None, 'production_review_not_found', 404)
         return row, json.loads(row['document'])
 
-    def create_first(self, owner, project_id, request, idem):
+    def start_viewing(self, owner, run_id, preview_id, kind, idem):
+        require(kind in ('human', 'child'), 'production_review_reviewer_kind_invalid')
+        with self.store.transaction() as db:
+            saved = db.execute('SELECT document, video FROM production_shot_previews '
+                'WHERE id=? AND owner=? AND run_id=?', (preview_id, owner, run_id)).fetchone()
+            require(saved, 'production_shot_preview_not_found', 404)
+            row = json.loads(saved[0])
+            clip = row.get('clip') or {}
+            require(saved[1] and sha256(saved[1]).hexdigest() == clip.get('sha256')
+                and clip.get('run_id') == run_id and clip.get('version_id') == preview_id,
+                'production_shot_preview_media_unavailable', 409)
+        media = dict(clip_sha256=clip['sha256'], duration_seconds=clip['duration_seconds'],
+            source_kind='shot-preview', source_id=preview_id, source_sha256=clip['source_sha256'])
+        return self.create_first(owner, row['project_id'], dict(media=media, reviewer_kind=kind,
+            subject_id=digest(dict(preview=preview_id, attempt=idem))), idem, viewing=True)
+
+    def create_first(self, owner, project_id, request, idem, *, viewing=False):
         checked = validate_first_request(request)
         require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
             'production_review_idempotency_invalid')
         fingerprint = digest(dict(project_id=project_id, request=checked))
+        if viewing:
+            fingerprint = digest(dict(viewing=fingerprint))
         with self.store.transaction() as db:
             self.store._project(db, owner, project_id)
             existing = db.execute('SELECT id, request_sha256, document '
@@ -239,6 +259,8 @@ class ProductionReviewStore:
                 status='awaiting_recall', recall=None, recall_sha256=None,
                 recall_idempotency_key=None, recall_request_sha256=None,
                 professional_pass_id=None, formal_review_approved=False)
+            if viewing:
+                document.update(viewing_started_at=time.time(), evidence_scope='browser_playback')
             self._insert(db, identity, owner, project_id, idem, fingerprint, document)
             return self._public(document, identity=identity, project_id=project_id)
 
@@ -264,6 +286,9 @@ class ProductionReviewStore:
                 return self._public(document, identity=row['id'],
                     project_id=row['project_id'])
             require(document['status'] == 'awaiting_recall', 'production_review_recall_closed', 409)
+            if 'viewing_started_at' in document:
+                require(time.time() - document['viewing_started_at'] >= document['media']['duration_seconds'],
+                    'production_review_playback_incomplete', 409)
             document.update(recall=checked, recall_sha256=digest(checked),
                 recall_idempotency_key=idem, recall_request_sha256=fingerprint,
                 status='recall_saved')

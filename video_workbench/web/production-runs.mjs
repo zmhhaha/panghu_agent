@@ -144,6 +144,76 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   onError, onSuccess, onChange = () => {}, onMediaPlay = () => {},
   makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey }) {
   const $ = id => document.getElementById(id);
+  async function openViewing(url, kind) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'preview-viewing';
+    const close = text('button', '退出');
+    const note = text('p', '正在准备视频…');
+    const video = document.createElement('video');
+    dialog.append(close, note);
+    document.body.append(dialog);
+    dialog.showModal();
+    close.onclick = () => dialog.close();
+    dialog.onclose = () => { video.pause(); video.removeAttribute('src'); video.load(); dialog.remove(); };
+    try {
+      const path = new URL(url).pathname.replace(/video$/, 'viewings');
+      const first = await request(path, { method: 'POST', body: { reviewer_kind: kind }, idempotencyKey: makeRequestKey() });
+      if (!dialog.open) return;
+      const play = text('button', '开始观看');
+      video.playsInline = true;
+      video.disablePictureInPicture = true;
+      video.src = url;
+      video.hidden = true;
+      dialog.append(video, play);
+      note.textContent = '请看完这段视频，再说说你看到了什么。';
+      let invalid = false;
+      const stop = () => {
+        invalid = true;
+        video.pause();
+        play.hidden = true;
+        note.textContent = '播放中断，请退出后重新观看。';
+      };
+      video.onseeking = video.onratechange = video.onerror = stop;
+      play.onclick = async () => {
+        onMediaPlay();
+        play.hidden = true;
+        video.hidden = false;
+        note.textContent = '';
+        try { await video.play(); } catch { stop(); }
+      };
+      video.onended = () => {
+        if (invalid || video.played.length !== 1 || video.played.start(0) > 0.1 ||
+            video.played.end(0) < first.duration_seconds - 0.1) return stop();
+        video.hidden = true;
+        note.textContent = '请按自己的理解回答。可以说不知道，请勿填写姓名。';
+        const fields = ['刚才发生了什么？', '最先注意到什么？', '记住了哪句话？（可选）', '哪里没看懂？（可选）']
+          .map((title, i) => {
+            const label = text('label', title);
+            const input = document.createElement('textarea');
+            input.maxLength = i === 3 ? 1000 : 2000;
+            label.append(input);
+            dialog.append(label);
+            return input;
+          });
+        const save = text('button', '保存复述');
+        dialog.append(save);
+        const key = makeRequestKey();
+        save.onclick = async () => {
+          const [what_happened, noticed_first, remembered_sentence, unsure] = fields.map(f => f.value.trim());
+          if (!what_happened || !noticed_first) { note.textContent = '请回答前两个问题。'; return; }
+          save.disabled = true;
+          try {
+            await request('/api/v1/review-passes/' + encodeURIComponent(first.id) + '/recall',
+              { method: 'POST', idempotencyKey: key, body: { what_happened, noticed_first,
+                remembered_sentence, uncertainties: unsure ? [unsure] : [] } });
+            dialog.close();
+            onSuccess('复述已保存。');
+          } catch { save.disabled = false; note.textContent = '复述未保存，请稍后重试。'; }
+        };
+      };
+    } catch { note.textContent = '视频暂不可用，请退出后重试。'; }
+  }
+
   const lists = new Map(), selected = new Map(), sequences = new Map(), errors = new Map();
   const historySelections = new Map();
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
@@ -281,6 +351,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const authorized = Array.isArray(scope.authorized_indices) ? scope.authorized_indices : [];
     const total = run.items?.length ?? 0;
     const blocked = Array.isArray(scope.blockers) ? scope.blockers : [];
+    const replans = blocked.filter(b => b.reason === 'production_visual_replan_required');
     const active = !TERMINAL.has(run.status);
     const pending = scopePending.has(run.id) || busy.has(id);
     const status = [];
@@ -289,6 +360,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     else if (active) status.push('镜头制作进行中');
     else status.push('镜头制作已结束');
     if (authorized.length) status.push(`已授权：第 ${authorized.map(index => index + 1).join('、')} 段`);
+    if (replans.length) status.push('现有技术无法实现关键节拍，请保留原音重排分镜');
     if (blocked.length) status.push(`待解决预演问题 ${blocked.length} 项`);
     if (scope.requires_selection && scope.awaiting_decision) {
       status.push('采用将确认所有已授权段的当前预演，继续只扩大制作范围');
@@ -337,7 +409,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     $('production-scope-adopt').hidden = !canAdopt;
     $('production-scope-adopt-continue').hidden = !canContinue;
     $('production-scope-retry').hidden = !active || !scope.awaiting_decision || scope.paused
-      || !blocked.length || pending;
+      || blocked.length === replans.length || pending;
+    $('production-scope-replan').hidden = !active || !scope.awaiting_decision || !replans.length || pending;
     $('production-scope-pause').hidden = !active || scope.paused || pending;
     $('production-scope-resume').hidden = !scope.paused || pending;
     $('production-scope-style-label').hidden = !active;
@@ -595,6 +668,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
           link.target = '_blank';
           link.rel = 'noopener';
           node.append(link);
+          if (!context().readOnly) {
+            for (const [kind, title] of [['human', '成人盲看'], ['child', '儿童盲看']]) {
+              const button = text('button', title);
+              button.type = 'button';
+              button.addEventListener('click', () => openViewing(link.href, kind));
+              node.append(button);
+            }
+          }
         }
       }
       if (item.error) node.append(text('p', productionRunErrorLabel(item.error), 'batch-item-error'));
@@ -747,6 +828,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       lists.set(id, rowsFor(id).map(row => row.id === result.id ? result : row));
       if (same(value)) onSuccess(action === 'pause' ? '已暂停新的镜头派发，已有任务仍会收尾。'
         : action === 'resume' ? '已恢复镜头制作。'
+        : action === 'replan_visuals' ? '已保留原录音并提交创意分镜重排。'
         : action === 'change_style' ? '已保留配音并回到画面策划，请审阅新的画风候选。'
         : action === 'adopt' ? '已记录采用当前镜头。'
         : action === 'adopt_and_continue' ? '已记录采用并授权下一批镜头。'
@@ -773,6 +855,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-scope-continue').addEventListener('click', () => scopeAction('continue'));
   $('production-scope-adopt').addEventListener('click', () => scopeAction('adopt'));
   $('production-scope-adopt-continue').addEventListener('click', () => scopeAction('adopt_and_continue'));
+  $('production-scope-replan').addEventListener('click', () => {
+    if (globalThis.confirm('结束当前试制，授权本项目复用原录音 7 天并重新策划分镜？')) scopeAction('replan_visuals');
+  });
   $('production-scope-retry').addEventListener('click', () => scopeAction('retry_preview'));
   $('production-scope-pause').addEventListener('click', () => scopeAction('pause'));
   $('production-scope-resume').addEventListener('click', () => scopeAction('resume'));

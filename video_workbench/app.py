@@ -618,7 +618,7 @@ class ProductionRunRequest(Revision):
 
 
 class ProductionScopeAction(Fields):
-    action: Literal['continue', 'adopt', 'adopt_and_continue', 'pause', 'resume', 'change_style', 'retry_preview']
+    action: Literal['continue', 'adopt', 'adopt_and_continue', 'pause', 'resume', 'change_style', 'replan_visuals', 'retry_preview']
     expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     count: int | None = Field(default=None, ge=1, le=24, strict=True)
     through_index: int | None = Field(default=None, ge=1, le=24, strict=True)
@@ -1208,6 +1208,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         reference_store=production_reference_store, layer_store=production_layer_store)
     production_animatic_store = ProductionAnimaticStore(store)
     production_run_store.animatic_store = production_animatic_store
+    joint_plan_store.animatic_store = production_animatic_store
     production_review_store = ProductionReviewStore(store)
     production_revision_budget_store = ProductionRevisionBudgetStore(store)
     reference_use_store = ProductionReferenceUseStore(store)
@@ -1445,7 +1446,18 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     register_sound_reference_comparison_routes(app, comparisons=reference_comparisons,
                                                identity=library_identity, mutation=library_mutation)
 
+    @app.post('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/viewings', status_code=201)
+    @app.post('/api/production-runs/{run_id}/shot-previews/{preview_id}/viewings', status_code=201)
+    def start_preview_viewing(run_id: str, preview_id: str, body: dict, owner=Depends(mutation),
+                              idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        if shot_previews is None:
+            raise ServiceError('production_shot_preview_not_found', 404)
+        result = production_review_store.start_viewing(owner, run_id, preview_id,
+            body.get('reviewer_kind'), idempotency(idempotency_key))
+        return dict(id=result['id'], duration_seconds=result['media']['duration_seconds'])
+
     @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
+    @app.get('/api/production-runs/{run_id}/shot-previews/{preview_id}/video')
     def shot_preview_video(request: Request, run_id: str, preview_id: str, owner=Depends(identity)):
         if shot_previews is None:
             raise ServiceError('production_shot_preview_not_found', 404)
@@ -2394,6 +2406,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_run_store.get(owner, run_id)
 
     @app.post('/api/production-runs/{run_id}/production-scope')
+    @app.post('/api/v1/production-runs/{run_id}/production-scope')
     def apply_production_scope(run_id: str, body: ProductionScopeAction,
                                owner=Depends(human_mutation),
                                idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):

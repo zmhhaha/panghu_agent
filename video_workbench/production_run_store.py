@@ -616,7 +616,7 @@ class ProductionRunStore:
             and type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem),
             'production_shot_scope_action_invalid')
         action = request['action']
-        if action == 'change_style':
+        if action in {'change_style', 'replan_visuals'}:
             return self.change_style(owner, run_id, request, idem)
         range_keys = {'count', 'through_index', 'all'} & set(request)
         if action not in {'continue', 'adopt_and_continue'}:
@@ -678,7 +678,9 @@ class ProductionRunStore:
                         and not scope.get('paused'), 'production_scope_retry_not_ready', 409)
                 require(self.shot_previews is not None and self.shot_previews.available,
                         'production_shot_preview_unavailable', 503)
-                failed = {row['scene_id'] for row in scope['blockers']}
+                failed = {row['scene_id'] for row in scope['blockers']
+                          if row['reason'] != 'production_visual_replan_required'}
+                require(failed, 'production_visual_replan_required', 409)
                 for index in scope['authorized_indices']:
                     item = run['items'][index]
                     if item['scene_id'] in failed:
@@ -713,10 +715,11 @@ class ProductionRunStore:
     def change_style(self, owner, run_id, request, idem):
         """Fork stage-four visual planning while preserving confirmed audio."""
         style = request.get('style')
-        require(set(request) == {'action', 'expected_sha256', 'style'}
+        replan = request['action'] == 'replan_visuals'
+        require((replan and set(request) == {'action', 'expected_sha256'}) or set(request) == {'action', 'expected_sha256', 'style'}
             and type(style) is str and 0 < len(style.strip()) <= 1200,
             'production_shot_scope_style_invalid')
-        style = style.strip()
+        style = None if replan else style.strip()
         with self.store.transaction() as db:
             run = self._read(db, run_id, owner)
             project = self.store._project(db, owner, run['project_id'])
@@ -748,24 +751,30 @@ class ProductionRunStore:
             require(visual and visual.get('token'),
                 'production_shot_scope_style_change_unavailable', 409)
             token = visual['token']
-        planned = self.joint.start_visual_planning(owner, operation_id, token, style)
-        require(type(planned) is dict and type(planned.get('id')) is str,
-            'production_shot_scope_style_change_unavailable', 409)
-        with self.store.transaction() as db:
-            run = self._read(db, run_id, owner)
-            project = self.store._project(db, owner, run['project_id'])
-            scope = run.get('production_scope')
-            require(type(scope) is dict, 'production_shot_scope_unavailable', 409)
-            for row in scope.get('decisions', []):
-                if row.get('idempotency_key') == idem:
-                    require(row.get('request_sha256') == digest(request),
-                        'production_shot_scope_request_conflict', 409)
-                    return self.public(run, current=self._matches(run, project, db))
+            if replan:
+                failed = [beat for index in scope['authorized_indices']
+                    for beat in ((run['items'][index].get('shot_preview') or {}).get('staged_review')
+                                 or {}).get('beats', [])
+                    if beat['beat_status'] == 'technique_infeasible']
+                require(scope.get('awaiting_decision') and failed and visual.get('style'),
+                        'production_replan_evidence_required', 409)
+                evidence = ', '.join(str(beat['beat_id']) for beat in failed)
+                style = visual['style'] + '\n保留画风、原录音和词点。下列节拍在预演中无法按原技术实现，请重新设计画面调度并保留表达目标。' + evidence
+                require(len(style) <= 1200, 'joint_plan_visual_style_invalid')
+            # Retire this trial within the fork transaction. Other active work
+            # must still pass the normal project-busy checks.
+            require(not any(intent.get('active') for intent in run.get('intents', {}).values()),
+                    'production_run_busy', 409)
+            run.update(status='stale', finished_at=time.time())
+            self._write(db, run)
+            planned = self.joint.start_visual_planning(owner, operation_id, token, style, transaction=db)
+            require(type(planned) is dict and type(planned.get('id')) is str,
+                'production_shot_scope_style_change_unavailable', 409)
             updated = deepcopy(scope)
             updated['paused'] = True
-            updated['pause_reason'] = 'style_change_requested'
+            updated['pause_reason'] = 'visual_replan_requested' if replan else 'style_change_requested'
             updated = shot_scope.append_decision(updated, dict(
-                id=uuid4().hex, action='change_style', idempotency_key=idem,
+                id=uuid4().hex, action=request['action'], idempotency_key=idem,
                 request_sha256=digest(request), owner=owner, at=time.time(),
                 before_sha256=before, authorized_indices=list(updated['authorized_indices']),
                 style=style, style_change_operation_id=planned['id'], adopted=[]))
@@ -1577,6 +1586,11 @@ class ProductionRunStore:
                     range_seconds=list(project['workflow_brief_duration_range_seconds']))
             if self.animatic_store is not None:
                 handoffs = self.animatic_store.selected_with_db(db, owner, project_id)
+                pinned = (project.get('joint_plan') or {}).get('animatic_selection_ids')
+                if pinned:
+                    by_id = {row['selection_id']: row for row in handoffs}
+                    require(all(key in by_id for key in pinned), 'production_animatic_selection_changed', 409)
+                    handoffs = [by_id[key] for key in pinned]
                 if handoffs:
                     run['animatic_handoffs'] = handoffs
             if self.reference_store is not None:
@@ -2932,6 +2946,9 @@ class ProductionRunStore:
             state = item.get('shot_preview')
             if not state:
                 blockers.append(dict(scene_id=item['scene_id'], reason='shot_preview_missing'))
+                continue
+            if (state.get('staged_review') or {}).get('action') == 'refine_plan':
+                blockers.append(dict(scene_id=item['scene_id'], reason='production_visual_replan_required'))
                 continue
             revised = state.get('selected_version_id') != state.get('original_version_id')
             ready = state.get('revised_media_ready' if revised else 'preview_media_ready')

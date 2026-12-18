@@ -507,3 +507,26 @@ def test_storyboard_worker_anchors_only_unique_frozen_excerpts():
     result = pin_storyboard_cue_offsets(dict(shots=shots), narration)
     assert [(row['cue']['start'], row['cue']['end']) for row in result['shots']] == [
         ranges for _, _, _, ranges in samples]
+
+
+def test_technical_animatic_cannot_change_audio_or_exceed_frozen_frames(recording_plan):
+    from video_workbench.production_timeline import build
+    creative, prior, board, _, _ = recording_plan
+    timeline = creative['recording_timeline']
+    segment, = timeline['segments']
+    clock = build([dict(segment_id=segment['segment_id'], clock_source='recording',
+                        audio_sha256=segment['recording_sha256'], audio_seconds=10.25, holds=[])])
+    timeline['production_timeline'] = clock
+    segment.update(holds=[], leading_seconds=0, trailing_seconds=0)
+    for key in ('start_frame','end_frame','frame_count','rounding_remainder_seconds'):
+        segment[key] = clock['segments'][0][key]
+    result = make_creative_result(creative, dict(prior, storyboard=board))
+    selected = dict(segment_id=segment['segment_id'], shot_id=board['shots'][0]['shot_id'],
+        recording_sha256=segment['recording_sha256'], selection_id='chosen',
+        beats=[dict(beat_id='move', description='move', start_frame=0, end_frame=12)],
+        acceptance_conditions=['keep text visible'])
+    assert make_technical_input(creative, result, animatic=[selected])['animatic'] == [selected]
+    for invalid in [dict(selected, recording_sha256='d'*64), dict(selected, shot_id='unknown'),
+                    dict(selected, beats=[dict(selected['beats'][0], end_frame=500)])]:
+        with pytest.raises(ServiceError, match='joint_plan_animatic_invalid'):
+            make_technical_input(creative, result, animatic=[invalid])

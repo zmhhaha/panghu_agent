@@ -288,7 +288,8 @@ def test_style_change_delegates_to_stage_four_and_pauses_the_old_trial(env, monk
     monkeypatch.setattr(env.joint, '_visual_planning',
         lambda db, project, operation, binding, head: {'token': 'a' * 64})
 
-    def start_visual_planning(owner, operation, token, style):
+    def start_visual_planning(owner, operation, token, style, *, transaction):
+        assert transaction.in_transaction
         calls.update(owner=owner, operation=operation, token=token, style=style)
         return {'id': 'new-visual-operation', 'status': 'running'}
 
@@ -301,3 +302,40 @@ def test_style_change_delegates_to_stage_four_and_pauses_the_old_trial(env, monk
     assert decision['action'] == 'change_style'
     assert decision['style'] == '手绘水彩'
     assert decision['style_change_operation_id'] == 'new-visual-operation'
+
+
+def test_replan_retires_only_after_success_and_keeps_failed_beat(env, monkeypatch):
+    trial = start_scoped(env)
+    with env.store.transaction() as db:
+        run = env.runs._read(db, trial['id'], OWNER)
+        run['status'] = 'running'
+        run['shot_preview_indices'] = [0]
+        run['items'][0]['shot_preview'] = dict(staged_review=dict(action='refine_plan',
+            beats=[dict(beat_status='technique_infeasible', beat_id='beat-9')]))
+        blockers = env.runs._scope_preview_blockers(run, [0])
+        assert blockers[0]['reason'] == 'production_visual_replan_required'
+        run['production_scope'] = scope.awaiting(run['production_scope'], blockers, now=12)
+        env.runs._write(db, run)
+        db.execute('INSERT INTO joint_plan_versions VALUES (?, ?, ?, ?, ?)',
+            ('adopted-plan-1', OWNER, env.project['id'], 'source-operation',
+                json.dumps({'operation_id': 'source-operation'})))
+    monkeypatch.setattr(env.joint, '_op', lambda *args: {})
+    monkeypatch.setattr(env.joint, '_visual_planning',
+        lambda *args: {'token': 'a' * 64, 'style': 'watercolor'})
+    calls = []
+    def replan(owner, operation, token, style, *, transaction):
+        env.store._project_delete_busy(transaction, env.project['id'])
+        assert 'beat-9' in style and 'watercolor' in style
+        calls.append(style)
+        if len(calls) == 1:
+            raise ServiceError('failed_fork', 409)
+        return dict(id='new-visual-operation')
+    monkeypatch.setattr(env.joint, 'start_visual_planning', replan)
+    request = dict(action='replan_visuals', expected_sha256=scope.scope_sha256(run['production_scope']))
+    with pytest.raises(ServiceError, match='failed_fork'):
+        env.runs.scope_action(OWNER, run['id'], request, 'retry-replan')
+    with env.store.transaction() as db:
+        assert env.runs._read(db, run['id'], OWNER)['status'] == 'running'
+    result = env.runs.scope_action(OWNER, run['id'], request, 'retry-replan')
+    assert result['status'] == 'stale'
+    assert result['production_scope']['decisions'][-1]['action'] == 'replan_visuals'

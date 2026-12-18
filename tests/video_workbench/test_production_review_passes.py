@@ -106,6 +106,9 @@ def test_review_routes_keep_the_recall_gate_and_separate_rows(tmp_path):
                     headers={'Origin': 'https://testserver'}) as client:
         client.headers['X-CSRF-Token'] = client.get('/api/session').json()['csrf_token']
         project = client.post('/api/projects', json=dict(title='review', script='write')).json()
+        unavailable = client.post('/api/v1/production-runs/missing/shot-previews/missing/viewings',
+            json=dict(reviewer_kind='human'), headers={'Idempotency-Key': 'missing-preview'})
+        assert unavailable.status_code == 404 and 'production_shot_preview_not_found' in unavailable.text
         created = client.post(f"/api/v1/projects/{project['id']}/review-passes",
             json=dict(media=media(), reviewer_kind='human', subject_id='human-1'),
             headers={'Idempotency-Key': 'review-http-first'})
@@ -153,3 +156,29 @@ def test_professional_findings_keep_routes_server_side_and_do_not_pass_automatic
     with pytest.raises(ServiceError, match='production_review_findings_required'):
         reviews.submit_findings(OWNER, first['id'],
             dict(verdict='needs_revision', findings=[]), 'review-findings-empty')
+
+
+def test_viewing_uses_original_clip_and_checks_elapsed_time(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+    reviews, project = setup(tmp_path)
+    ProductionShotPreviews(reviews.store, None, None)
+    raw = b'clip'
+    clip = dict(run_id='run', version_id='preview', duration_seconds=5,
+                sha256=hashlib.sha256(raw).hexdigest(), source_sha256='b' * 64)
+    with reviews.store.transaction() as db:
+        db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,?)',
+            ('preview', OWNER, 'run', json.dumps(dict(project_id=project['id'], clip=clip)), raw))
+    for owner, run, kind in [('foreign','run','child'), (OWNER,'wrong','human'), (OWNER,'run','model')]:
+        with pytest.raises(ServiceError):
+            reviews.start_viewing(owner, run, 'preview', kind, 'viewing-test')
+    now = [100]
+    monkeypatch.setattr('video_workbench.production_review_passes.time.time', lambda: now[0])
+    first = reviews.start_viewing(OWNER, 'run', 'preview', 'child', 'viewing-test')
+    assert first['media']['clip_sha256'] == clip['sha256']
+    with pytest.raises(ServiceError, match='production_review_playback_incomplete'):
+        reviews.submit_recall(OWNER, first['id'], recall(), 'recall-test')
+    now[0] += 5
+    saved = reviews.submit_recall(OWNER, first['id'], recall(), 'recall-test')
+    assert saved['status'] == 'recall_saved' and not saved['formal_review_approved']

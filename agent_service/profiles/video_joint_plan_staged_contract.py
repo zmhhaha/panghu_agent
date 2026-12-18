@@ -514,9 +514,11 @@ def validate_creative_partial_result(result, creative_input):
     return checked
 
 
-def make_technical_input(creative_input, creative_result, *, revision_source=None):
+def make_technical_input(creative_input, creative_result, *, revision_source=None, animatic=None):
     document = dict(schema_version=TECHNICAL_INPUT_SCHEMA,
         creative_input=creative_input, creative_result=creative_result)
+    if animatic:
+        document['animatic'] = animatic
     if revision_source is not None:
         document['technical_revision_source'] = revision_source
     return validate_technical_input(document)
@@ -524,11 +526,35 @@ def make_technical_input(creative_input, creative_result, *, revision_source=Non
 
 def validate_technical_input(document):
     fields = {'schema_version', 'creative_input', 'creative_result'}
-    _require(type(document) is dict and fields <= set(document) <= fields | {'technical_revision_source'},
+    _require(type(document) is dict and fields <= set(document) <= fields | {'technical_revision_source', 'animatic'},
              'joint_plan_technical_input_invalid')
     _require(document['schema_version'] == TECHNICAL_INPUT_SCHEMA, 'joint_plan_technical_input_invalid')
     creative_input = document['creative_input']
     result = validate_creative_result(document['creative_result'], creative_input)
+    if 'animatic' in document:
+        code = 'joint_plan_animatic_invalid'
+        rows = document['animatic']
+        _require(type(rows) is list and 0 < len(rows) <= 256
+                 and len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, code)
+        segments = {s['segment_id']: s for s in creative_input.get('recording_timeline', {}).get('segments', [])}
+        board = next(s['result'] for s in result['stages'] if s['step'] == 'storyboard')
+        available = {(s['segment_id'], s['shot_id']) for s in board.get('shots', [])}
+        for row in rows:
+            _require(type(row) is dict and set(row) == {'segment_id','shot_id','recording_sha256',
+                'selection_id','beats','acceptance_conditions'} and all(type(row[k]) is str and row[k]
+                for k in ('segment_id','shot_id','selection_id','recording_sha256')), code)
+            key = row['segment_id'], row['shot_id']
+            segment = segments.get(key[0])
+            _require(key in available and segment and segment['recording_sha256'] == row['recording_sha256'], code)
+            available.remove(key)
+            _require(type(row['acceptance_conditions']) is list and 1 <= len(row['acceptance_conditions']) <= 16
+                and all(type(c) is str and 0 < len(c) <= 1000 for c in row['acceptance_conditions'])
+                and type(row['beats']) is list and 1 <= len(row['beats']) <= 16, code)
+            for beat in row['beats']:
+                _require(type(beat) is dict and type(beat.get('beat_id')) is str
+                    and type(beat.get('description')) is str and type(beat.get('start_frame')) is int
+                    and type(beat.get('end_frame')) is int and 'start_frame' in segment
+                    and segment['start_frame'] <= beat['start_frame'] < beat['end_frame'] <= segment['end_frame'], code)
     if 'technical_revision_source' in document:
         source = document['technical_revision_source']
         revision = creative_input['binding'].get('staged_revision', {})

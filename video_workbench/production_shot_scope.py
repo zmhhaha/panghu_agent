@@ -13,7 +13,7 @@ from agent_service.contracts import ServiceError, digest
 SCHEMA = 'video.production-shot-scope.v1'
 MODES = frozenset({'trial', 'batch', 'chapter', 'automatic'})
 ACTIONS = frozenset({'continue', 'adopt', 'adopt_and_continue', 'pause', 'resume',
-    'change_style', 'retry_preview'})
+    'change_style', 'replan_visuals', 'retry_preview'})
 MAX_DECISIONS = 128
 
 

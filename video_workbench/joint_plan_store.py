@@ -1212,7 +1212,7 @@ class JointPlanStore:
                 name: record['stage']['result'] for name, record in records.items()})
             if {'segment_id', 'shot_id'} & set(op['staged_revision']):
                 staged['technical_revision_source'] = self._technical_revision_source(version)
-            self._finish_staged_creation(op, creative_input, output)
+            self._finish_staged_creation(db, op, creative_input, output)
             for record in records.values():
                 record['stage'].pop('result')
 
@@ -1260,7 +1260,7 @@ class JointPlanStore:
         creative_result = staged['creative_result']
         _require(digest(creative_result) == staged['creative_result_sha256'], 'joint_plan_staged_result_changed', 409)
         technical_input = make_technical_input(creative_input, creative_result,
-            revision_source=staged.get('technical_revision_source'))
+            revision_source=staged.get('technical_revision_source'), animatic=staged.get('animatic'))
         technical_sha = staged['technical_input_sha256']
         _require(digest(technical_input) == technical_sha, 'joint_plan_staged_input_changed', 409)
         return technical_input, technical_sha
@@ -1296,10 +1296,11 @@ class JointPlanStore:
                 writing=digest(outputs), dispatch=stage_dispatch_id(op)))
         return dict(token=token, style=outputs['script']['visual_style'], pending=not adopted, requires_grant=fork)
 
-    def start_visual_planning(self, owner, operation_id, token, style, *, confirmed_holds=None):
+    def start_visual_planning(self, owner, operation_id, token, style, *, confirmed_holds=None, transaction=None):
         style = style.strip()
         _require(0 < len(style) <= 1200, 'joint_plan_visual_style_invalid')
-        with self.store.transaction() as db:
+        from contextlib import nullcontext
+        with (self.store.transaction() if transaction is None else nullcontext(transaction)) as db:
             source = self._op(db, operation_id, owner)
             pid = source['project_id']
             project = self.store._project(db, owner, pid)
@@ -1389,13 +1390,25 @@ class JointPlanStore:
             self._write_op(db, op)
             return self._public(op)
 
-    @staticmethod
-    def _finish_staged_creation(op, creative_input, result):
+    def _finish_staged_creation(self, db, op, creative_input, result):
         from agent_service.profiles.video_joint_plan_staged_contract import make_technical_input
 
         _require(_size(result) <= STAGED_CREATIVE_RESERVE_BYTES - 8192, 'joint_plan_creative_result_too_large', 413)
+        store = getattr(self, 'animatic_store', None)
+        timeline = creative_input.get('recording_timeline')
+        op['staged'].pop('animatic', None)
+        if store and timeline:
+            board = next(s['result'] for s in result['stages'] if s['step'] == 'storyboard')
+            pairs = {(s['segment_id'], s['shot_id']) for s in board.get('shots', [])}
+            selected = [row for row in store.selected_with_db(db, op['owner'], op['project_id'])
+                        if (row['segment_id'], row['shot_id']) in pairs]
+            if selected:
+                op['staged']['animatic'] = [dict(segment_id=r['segment_id'], shot_id=r['shot_id'],
+                    recording_sha256=r['audio']['audio_sha256'], selection_id=r['selection_id'],
+                    beats=r['selected_beat_details'], acceptance_conditions=r['acceptance_conditions'])
+                    for r in selected]
         technical_input = make_technical_input(creative_input, result,
-            revision_source=op['staged'].get('technical_revision_source'))
+            revision_source=op['staged'].get('technical_revision_source'), animatic=op['staged'].get('animatic'))
         op['staged'].update(phase='technical', creative_job_id=op['job_id'], creative_result=deepcopy(result),
             creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
         if op.get('returned_storyboards'):
@@ -1436,7 +1449,7 @@ class JointPlanStore:
         if index + 1 == len(CREATIVE_STAGES):
             outputs = {name: independent['steps'][name]['stage']['result'] for name in CREATIVE_STAGES}
             result = make_creative_result(creative_input, outputs)
-            self._finish_staged_creation(op, creative_input, result)
+            self._finish_staged_creation(db, op, creative_input, result)
             # The final creative receipt holds the same results.
             for record in independent['steps'].values():
                 record['stage'].pop('result')
@@ -1724,7 +1737,7 @@ class JointPlanStore:
                 else:
                     document, _ = self.staged_input(op)
                     validate_creative_result(result, document)
-                    self._finish_staged_creation(op, document, result)
+                    self._finish_staged_creation(db, op, document, result)
                 self._capacity(db, op['project_id'],
                     extra_bytes=_size(op) - old_size + op['output_reserve_bytes'] - reserve)
             self._write_op(db, op)
@@ -1960,6 +1973,8 @@ class JointPlanStore:
                     version['holds'] = deepcopy(op['visual_replan']['holds'])
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    if staged.get('animatic'):
+                        version['animatic_selection_ids'] = [row['selection_id'] for row in staged['animatic']]
                     if adaptation is not None:
                         version['staged_adaptation'] = dict(mapping=adaptation,
                             draft_sha256=digest(dict(result=result, mapping=adaptation,
@@ -2436,6 +2451,8 @@ class JointPlanStore:
                         scenes=[dict(row, project_scene_id=scene['id'], visual_binding_sha256=scene_visual_binding(scene))
                                 for row, scene in zip(handoff['scene_mapping'], scenes, strict=True)],
                         shot_clock=deepcopy(handoff['shot_clock']))
+                if version.get('animatic_selection_ids'):
+                    project['joint_plan']['animatic_selection_ids'] = version['animatic_selection_ids']
                 if 'staged_adaptation' in version:
                     mapping = version['staged_adaptation']['mapping']
                     scene_ids = {scene['joint_plan']['segment_id']: scene['id'] for scene in scenes}
