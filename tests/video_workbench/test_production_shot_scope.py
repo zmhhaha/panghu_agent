@@ -353,3 +353,34 @@ def test_batch_seam_recheck():
     assert check(run)[0]['status']=='failed'
     scenes[1]['shot_continuity'][0]['entry_state']['gaze']='left'
     assert check(run)[0]['status']=='passed'
+
+
+def test_authorized_layer_apply_reopens_one_preview_and_rejects_repeat(env,monkeypatch):
+    from video_workbench.production_overlays import attach
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+    from types import SimpleNamespace
+    trial = start_scoped(env)
+    env.runs.tick()
+    module, = children(env,'film_module_operations')
+    finish_module(env,module['id'])
+    env.runs.tick()
+    ProductionShotPreviews(env.store,None,None)
+    with env.store.transaction() as db:
+        run = env.runs._read(db,trial['id'],OWNER)
+        item=run['items'][0]
+        item['shot_preview']['preview_id']='original'
+        env.runs._write(db,run)
+        proof=dict(version_id=item['module_version_id'],snapshot_manifest=dict(shot_start_frame=12,shot_end_frame=48))
+        db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,?)',
+                   ('original',OWNER,run['id'],json.dumps(proof),None))
+    env.runs.layer_store=SimpleNamespace(composition=lambda *args:dict(layers=[]))
+    monkeypatch.setattr('video_workbench.production_compositor.render',lambda *args,**kwargs:b'overlay')
+    req=dict(shot=dict(run_id=run['id'],scene_id=item['scene_id'],version_id=item['module_version_id'],
+        input_sha256=item['module_sha256']),expected_sha256=scope.scope_sha256(run['production_scope']),
+        start_frame=2,end_frame=12)
+    updated=attach(env.runs,OWNER,trial['id'],req)
+    assert not updated['production_scope']['awaiting_decision']
+    assert updated['items'][0]['overlay']['start_frame']==14
+    assert not updated['items'][0].get('shot_preview')
+    with pytest.raises(ServiceError,match='production_shot_scope_changed'):
+        attach(env.runs,OWNER,trial['id'],req)
