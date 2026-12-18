@@ -32,7 +32,7 @@ def replay(db, owner, project_id, shot, key):
     require(row, 'production_reference_not_found', 404)
     ref = json.loads(row[0])
     src = ref['source']
-    require(ref['mode'] == 'frame_replay' and src['project_id'] == project_id and
+    require(src['project_id'] == project_id and
             ref['target']['shot_id'] == shot['shot_id'] and src['approval']['status'] == 'approved',
             'production_reference_not_approved', 409)
     record = db.execute('SELECT p.document,p.video,r.document FROM production_shot_previews p '
@@ -44,9 +44,34 @@ def replay(db, owner, project_id, shot, key):
     adopted = run.get('production_scope', {}).get('adopted', {}).get(preview['scene_id'], {})
     require(adopted.get('module_version_id') == preview['version_id'] == src['version_id']
             and preview['status'] == 'completed' and preview['clip']['source_sha256'] == src['input_sha256']
-            and sha256(record[1]).hexdigest() == src['mode_data']['clip_sha256'] == preview['clip']['sha256'],
+            and sha256(record[1]).hexdigest() == preview['clip']['sha256'],
             'production_reference_source_changed', 409)
-    return ref, bytes(record[1])
+    if ref['mode']=='frame_replay':
+        require(preview['clip']['sha256']==src['mode_data']['clip_sha256'],
+                'production_reference_source_changed',409)
+        return ref, bytes(record[1])
+    from agent_service.contracts import digest
+    source_item = next((i for i in run['items'] if i['scene_id']==preview['scene_id']),{})
+    overlay = source_item.get('overlay') or {}
+    require(overlay.get('sha256') and overlay['sha256']==preview.get('overlay_sha256'),
+            'production_reference_source_changed',409)
+    actors = overlay.get('reusable',{})
+    spec = src['mode_data']
+    if ref['mode']=='action_replay':
+        require(digest(actors)==spec['parameters_sha256'] and len(spec['anchors'])==1,
+                'production_reference_parameters_changed',409)
+        name = spec['anchors'][0]
+    else:
+        name = spec['object_id']
+        require(run.get('art_lock_sha256') == spec['art_pack_sha256']
+            and digest(actors.get(name)) == spec['state_sha256'],
+            'production_reference_object_changed',409)
+    require(name in actors, 'production_reference_actor_missing',409)
+    actor = actors[name]
+    stored = db.execute('SELECT frames FROM production_layer_frames WHERE owner=? AND project=? AND cache_key=?',
+                         (owner,project_id,actor['cache_key'])).fetchone()
+    require(stored, 'production_layer_prefab_missing',409)
+    return ref, dict(actor=actor,images=json.loads(stored[0]))
 
 
 def png(db, owner, pid, key):
@@ -110,7 +135,7 @@ def decode(video, index, crop):
     return image
 
 
-def render(layers, owner, pid, request):
+def render(layers, owner, pid, request, *, transparent=False):
     shot = request.get('shot')
     manifest = layers.composition(owner, pid, shot)
     require('revision_id' in request and manifest['revision_id'] == request['revision_id'],
@@ -142,7 +167,16 @@ def render(layers, owner, pid, request):
             ref = None
             if ids[0].startswith('replay:'):
                 require(len(ids)==1, 'layer_source_invalid')
-                ref = replay(db, owner, pid, shot, ids[0][7:])
+                original = ids[0][7:]
+                swaps = request.get('reference_upgrades', {})
+                require(type(swaps) is dict and type(swaps.get(original, original)) is str,
+                        'production_reference_upgrade_invalid')
+                ref = replay(db, owner, pid, shot, swaps.get(original, original))
+                if original in swaps:
+                    old = db.execute('SELECT document FROM production_shot_references '
+                        'WHERE id=? AND owner=? AND project_id=?',(original,owner,pid)).fetchone()
+                    require(old and json.loads(old[0])['target'] == ref[0]['target'],
+                            'production_reference_target_changed',409)
             elif ids[0].startswith('prefab:'):
                 require(len(ids)==1, 'layer_source_invalid')
                 saved = db.execute('SELECT frames FROM production_layer_frames WHERE owner=? '
@@ -161,13 +195,33 @@ def render(layers, owner, pid, request):
                 local = frame-span['start_frame']
                 if ref:
                     doc, raw = ref
-                    image = decode(raw, mapped_frame(doc, frame), doc['source']['mode_data']['crop'])
+                    source_frame = mapped_frame(doc,frame)
+                    if isinstance(raw,bytes):
+                        image = decode(raw,source_frame,doc['source']['mode_data']['crop'])
+                    else:
+                        actor = raw['actor']
+                        span = actor['frame_range']
+                        require(span['start_frame']<=source_frame<span['end_frame'], 'reference_outside_window')
+                        sequence = raw['images']
+                        pos = source_frame-span['start_frame']
+                        pos = pos%len(sequence) if actor['track'].get('loop') else min(pos,len(sequence)-1)
+                        with layers.store.transaction() as db:
+                            asset = png(db,owner,pid,sequence[pos])
+                        image = Image.new('RGBA',size)
+                        compose(image,asset,None,actor['track'],source_frame)
                 else:
                     index = local % len(ids) if opts.get('loop') else min(local,len(ids)-1)
                     with layers.store.transaction() as db:
                         image = png(db, owner, pid, ids[index])
                 compose(base,image,mask,opts,frame)
             base.save(path/f'{frame-start:04}.png')
+        if transparent:
+            dest = path/'overlay.mov'
+            result = subprocess.run(['ffmpeg','-nostdin','-v','error','-framerate','24','-i',
+                str(path/'%04d.png'),'-c:v','png','-threads','2',str(dest)],capture_output=True,timeout=90)
+            require(not result.returncode and dest.stat().st_size <= 64*1024*1024,
+                    'production_layer_overlay_invalid',409)
+            return dest.read_bytes()
         output = path/'preview.mp4'
         result = subprocess.run(['ffmpeg','-nostdin','-v','error','-framerate','24','-i',str(path/'%04d.png'),
             '-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2','-threads','2','-pix_fmt','yuv420p','-c:v','libx264',

@@ -1,0 +1,11 @@
+FROM python:3.13-slim-bookworm
+WORKDIR /app
+COPY video_workbench/requirements-python2d-renderer.txt /tmp/requirements.txt
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && pip install --no-cache-dir playwright==1.58.0 && python -m playwright install --with-deps chromium --only-shell
+COPY agent_service/layer_program.py agent_service/__init__.py agent_service/contracts.py agent_service/execution_budget.py agent_service/
+COPY video_workbench/__init__.py video_workbench/production_layers.py video_workbench/production_layer_producers.py video_workbench/python2d_renderer.py video_workbench/layer_runtime.py video_workbench/
+COPY video_workbench/motion_renderer/layer_prefab.mjs video_workbench/motion_renderer/
+COPY video_workbench/motion_renderer/vendor/three.module.min.js video_workbench/motion_renderer/vendor/
+USER 10001
+CMD ["python","-m","video_workbench.layer_runtime"]

@@ -29,7 +29,23 @@ def browser_frames(recipe):
             browser.close()
 
 
-def produce(assets, owner, pid, recipe):
+def remote_frames(url, recipe, count):
+    import httpx
+    try:
+        with httpx.Client(timeout=90, trust_env=False) as client:
+            result = client.post(url.rstrip('/') + '/render', json=recipe)
+            result.raise_for_status()
+            encoded = result.json()
+            require(type(encoded) is list and len(encoded)==count, 'layer_runtime_count_invalid',502)
+            return [base64.b64decode(s, validate=True) for s in encoded]
+    except (ValueError,httpx.HTTPError) as exc:
+        raise ServiceError('production_layer_renderer_unavailable',503) from exc
+
+
+def produce(assets, owner, pid, recipe, *, worker=False):
+    import os
+    endpoint = None if worker else os.environ.get('VIDEO_LAYER_RUNTIME_URL')
+    require(type(recipe) is dict, 'layer_prefab_recipe_invalid')
     engine = recipe.get('engine')
     require(engine in ('canvas','svg','three','python2d'), 'layer_engine_invalid')
     spec = recipe.get('recipe') if engine=='python2d' else recipe
@@ -40,7 +56,10 @@ def produce(assets, owner, pid, recipe):
         validate_recipe(spec)
         revision = (ROOT/'python2d_renderer.py').read_bytes()
     else:
-        require(set(spec)=={'engine','width','height','frame_count','color','shape'} and
+        if 'actors' in spec:
+            from agent_service.layer_program import validate
+            validate(spec['actors'])
+        require(set(spec)-{'actors'}=={'engine','width','height','frame_count','color','shape'} and
                 spec['shape'] in ('box','sphere') and type(spec['color']) is str and
                 re.fullmatch('#[a-fA-F0-9]{6}',spec['color']), 'layer_prefab_recipe_invalid')
         revision = JS.read_bytes() + (THREE.read_bytes() if engine=='three' else b'')
@@ -57,7 +76,12 @@ def produce(assets, owner, pid, recipe):
                     (owner,pid,frame)).fetchone()
                 require(row and sha256(row[0]).hexdigest()==frame,'layer_cache_changed',409)
             return dict(cache_key=key,frames=frames,hit=True)
-    source = (render_frame(spec,i) for i in range(spec['frame_count'])) if engine=='python2d' else browser_frames(recipe)
+    if endpoint:
+        source = remote_frames(endpoint,recipe,spec['frame_count'])
+    elif not worker and os.getenv('KUBERNETES_SERVICE_HOST'):
+        raise ServiceError('production_layer_renderer_unavailable',503)
+    else:
+        source = (render_frame(spec,i) for i in range(spec['frame_count'])) if engine=='python2d' else browser_frames(recipe)
     try:
         frames = [assets.store_asset(owner,pid,'image/png',data)['sha256'] for data in source]
     except (ImportError,RuntimeError,OSError) as exc:
@@ -65,3 +89,26 @@ def produce(assets, owner, pid, recipe):
     with assets.store.transaction() as db:
         db.execute('INSERT OR IGNORE INTO production_layer_frames VALUES (?,?,?,?)',(owner,pid,key,json.dumps(frames)))
     return dict(cache_key=key,frames=frames,hit=False)
+
+
+def planned_layers(run, item):
+    mapping = ((run.get('frozen') or {}).get('joint_plan') or {}).get('scene_adaptation') or {}
+    return next((g.get('layer_program') for g in mapping.get('scenes', [])
+                 if g.get('project_scene_id') == item['scene_id']), None)
+
+
+def create_program_layers(layers, assets, owner, pid, shot, program, count):
+    from agent_service.layer_program import split
+    receipts = []
+    for order,(role,engine,actors) in enumerate(split(program)):
+        spec = dict(engine=engine,width=1280,height=720,frame_count=min(count,32),
+                    color=actors[0]['color'],shape='box',actors=actors)
+        prefab = produce(assets,owner,pid,spec)
+        body = dict(shot=shot, shot_frame_count=count, layer=dict(
+            layer_id=f'{role}-{engine}-{order}', occlusion_order=order, masks=[], anchors=[],
+            coordinate_system=dict(name='screen',viewport=dict(width=1280,height=720)),
+            frame_range=dict(clock='shot',start_frame=0,end_frame=count),
+            dependencies=[dict(kind='resource',id='prefab:'+prefab['cache_key'])]))
+        record = layers.create(owner,pid,body,'program-'+digest(body))
+        receipts.append(dict(record_id=record['id'],engine=engine,role=role,hit=prefab['hit']))
+    return receipts

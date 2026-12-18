@@ -268,7 +268,12 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
     offset = 0
     grouped = []
     for group in scene_groups:
-        _fields(group, _GROUP_FIELDS)
+        if type(group) is dict and 'layer_program' in group:
+            from ..layer_program import validate
+            validate(group['layer_program'])
+            _fields(group, _GROUP_FIELDS | {'layer_program'})
+        else:
+            _fields(group, _GROUP_FIELDS)
         identities = group['shot_ids']
         _require(type(identities) is list and bool(identities), 'joint_plan_scene_shot_coverage')
         rows = shots[offset:offset + len(identities)]
@@ -317,6 +322,8 @@ def adapt_production_scenes(script, narration, storyboard, shot_selections, scen
                 narration_sha256=narration_sha256, narration_start=start, narration_end=end,
                 start_seconds=rows[0]['start_seconds'], end_seconds=rows[-1]['end_seconds'], order=len(mapping),
                 recording_mode=mode, options=evidence))
+            if 'layer_program' in group:
+                mapping[-1]['layer_program'] = deepcopy(group['layer_program'])
         _require(previous_end == len(text), 'joint_plan_scene_narration_coverage')
     adaptation = dict(schema_version=ADAPTATION_SCHEMA, status='pending_adaptation' if pending else 'ready',
         reason='shared_recording_mapping_required' if pending else None, scenes=mapping,

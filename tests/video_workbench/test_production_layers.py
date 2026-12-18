@@ -389,3 +389,45 @@ def test_cached_multi_engine_sequence(tmp_path):
         layers.create(OWNER,project['id'],body,'multi-engine-'+engine)
     output=render(layers, OWNER,project['id'],dict(shot=shot(),revision_id=None,start_frame=0,end_frame=4))
     assert decode(output,0,None).tobytes()!=decode(output,3,None).tobytes()
+
+
+def test_frozen_overlay_keeps_audio_and_exact_window(tmp_path):
+    import hashlib,subprocess
+    from video_workbench.production_overlays import apply_layers
+    from video_workbench.production_compositor import decode
+    layers, project = setup(tmp_path)
+    store = layers.store
+    def encode(args, path):
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',*args,str(path)],check=True)
+        return path.read_bytes()
+    base = encode(['color=black:s=256x256:r=24:d=1','-f','lavfi','-i','sine=duration=1',
+                   '-c:v','libx264','-c:a','aac'],tmp_path/'base.mp4')
+    raw = encode(['color=red:s=128x128:r=24:d=0.25','-c:v','png'],tmp_path/'layer.mov')
+    sha = hashlib.sha256(raw).hexdigest()
+    with store.transaction() as db:
+        db.execute('CREATE TABLE production_overlays (owner, project_id,sha256,data)')
+        db.execute('INSERT INTO production_overlays VALUES (?,?,?,?)',(OWNER,project['id'],sha,raw))
+    layer = dict(start_frame=6,end_frame=12,sha256=sha)
+    result = apply_layers(store,OWNER,project['id'],base,[layer])
+    path = tmp_path/'result.mp4'
+    path.write_bytes(result)
+    def audio(file):
+        return subprocess.check_output(['ffmpeg','-v','error','-i',str(file),'-map','0:a','-c:a','copy','-f','adts','-'])
+    assert audio(path)==audio(tmp_path/'base.mp4')
+    assert [decode(result,i,None).getpixel((200,200))[0]>200 for i in [5,6,11,12]] == [False,True,True,False]
+    with pytest.raises(ServiceError, match='production_overlay_changed'):
+        apply_layers(store,'unrelated',project['id'],base,[layer])
+
+
+def test_planned_animation_splits_and_renders(tmp_path):
+    pytest.importorskip('playwright.sync_api')
+    from video_workbench.production_layer_producers import create_program_layers
+    from video_workbench.production_animatic import ProductionAnimaticStore
+    from video_workbench.production_compositor import render,decode
+    layers, project = setup(tmp_path)
+    program=[dict(shape=shape,role=role,color='#da462b',keys=[[0,.1,.25,.12,0,1],[1,.6,.75,.25,180,1]])
+        for shape,role in [('ring','effect'),('box','prop'),('ball','character')]]
+    records=create_program_layers(layers,ProductionAnimaticStore(layers.store),OWNER,project['id'],shot(),program,4)
+    assert [r['engine'] for r in records]==['svg','canvas','three']
+    raw=render(layers,OWNER,project['id'],dict(shot=shot(),revision_id=None,start_frame=0,end_frame=4))
+    assert decode(raw,0,None).tobytes()!=decode(raw,3,None).tobytes()

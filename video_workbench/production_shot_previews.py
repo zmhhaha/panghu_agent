@@ -256,6 +256,9 @@ class ProductionShotPreviews:
         if first['status'] not in TERMINAL:
             return True
         state['status'] = first['status']
+        if manifest := first.get('snapshot_manifest'):
+            if 'shot_start_frame' in manifest and 'shot_end_frame' in manifest:
+                state['shot_frames'] = manifest['shot_end_frame'] - manifest['shot_start_frame']
         state['preview_media_ready'] = 'clip' in first
         if first.get('diagnostics'):
             state['diagnostics'] = first['diagnostics']
@@ -383,6 +386,18 @@ class ProductionShotPreviews:
             runs._bind_module_result(run, index, child, package, predecessor)
             item['module_operation_id'] = child['id']
             self._update_staged_assessment(run, index, state, second)
+            remaining = state.get('revision_remaining') or {}
+            if (state.get('revision_attempt_id') and _issues(second.get('review_progress', {}))
+                    and remaining.get('rounds', 0) > 0 and remaining.get('cost_micros', 0) > 0
+                    and 'cut_placement' not in item and not required and not staged_failures
+                    and not any(i.get('module_version_id') for i in run['items'][index+1:])):
+                history = state.get('revision_history', []) + [dict(
+                    preview_id=first['id'], version_id=first['version_id'],
+                    attempt_id=state['revision_attempt_id'], improved_to=new_version)]
+                item['shot_preview'] = dict(status='reviewing', original_version_id=new_version,
+                    preview_id=second['id'], selected_version_id=None, revision_history=history,
+                    revision_remaining=remaining)
+                return True
         if use_revision or not (required or staged_failures):
             state['selected_version_id'] = item['module_version_id']
         state.update(status=second['status'] if required else 'completed', error=second.get('error'))
@@ -411,6 +426,10 @@ class ProductionShotPreviews:
         decision = budgets.begin(run['owner'], run['project_id'], scene,
             dict(finding=finding, cost_micros=cost), key)
         if decision['status'] == 'blocked':
+            if state.get('revision_history'):
+                state.update(status='completed', selected_version_id=item['module_version_id'],
+                             revision_stop='budget_exhausted')
+                return False
             state.update(status='needs_input', error=decision['reason'])
             return False
         state['revision_attempt_id'] = decision['attempt']['id']
@@ -548,6 +567,12 @@ class ProductionShotPreviews:
             raise ServiceError('production_shot_preview_cancelled', 409)
         if len(raw) != result.get('bytes') or sha256(raw).hexdigest() != result.get('sha256'):
             raise ServiceError('production_shot_preview_media_changed', 409)
+        if overlay := run['items'][row['index']].get('overlay'):
+            from .production_overlays import apply_layers
+            raw = apply_layers(self.store, row['owner'], row['project_id'], raw, [overlay],
+                               evidence['frame_window']['start_frame'])
+            row['overlay_sha256'] = overlay['sha256']
+            result = dict(result, sha256=sha256(raw).hexdigest(), bytes=len(raw))
         from .production_media_diagnostics import analyze
         row['diagnostics'] = analyze(raw)
         window = evidence['frame_window']

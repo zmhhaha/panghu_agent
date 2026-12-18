@@ -1,3 +1,4 @@
+import {layerControls} from './production-layer-panel.mjs';
 /** One explicit whole-video production intent; media stays a draft for review. */
 import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
@@ -642,6 +643,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
         });
         archivedAudio.push(audio);
         node.append(audio);
+      }
+      if (!history && !context().readOnly && run.production_scope && item.scene_id && !TERMINAL.has(run.status)) {
+        node.append(layerControls({document,run,item,request,refresh,makeRequestKey}));
       }
       if (item.shot_preview) {
         const preview = item.shot_preview;

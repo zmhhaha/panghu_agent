@@ -787,6 +787,13 @@ class VideoJointPlanTechnicalProfile:
                 runtime_profile._stage_prompt += (
                     '\nReview binding.technical_feedback. Keep resource placements and goals '
                     'outside changed scene groups exactly as in technical_revision_source.')
+        if task.get('audio_mode') != 'silent':
+            runtime_profile._stage_prompt = (getattr(runtime_profile,'_stage_prompt',None) or self.build_prompt(task)) + (
+                '\nFor a separate reusable overlay, scene groups may include layer_program, 1-12 actors '
+                'in drawing order. Each has shape (box,sphere,ring,triangle,cube,ball), role '
+                '(background,character,prop,effect,title), color (#RRGGBB) and keys (1-24 arrays of '
+                '[time,x,y,size,rotationDegrees,opacity]). Except rotation use 0..1, positive size and '
+                'increasing time. Keep the main scene meaningful without this optional overlay.')
         if document.get('animatic'):
             runtime_profile._stage_prompt = (getattr(runtime_profile, '_stage_prompt', None) or self.build_prompt(task)) + (
                 '\nPreserve every selected animatic beat in its exact film frame window and satisfy its '

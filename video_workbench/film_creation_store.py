@@ -1079,6 +1079,17 @@ class FilmCreationStore:
                 snapshot_sha256=snapshot['sha256'], assembly_manifest=assembled['manifest'],
                 configuration_sha256=configuration['sha256'], configuration=deepcopy(configuration),
                 submit_attempted=False, cancel_requested=False, stop_proven=False, result=None)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='production_runs'").fetchone():
+                saved = db.execute('SELECT document FROM production_runs WHERE id=? AND owner=? AND project_id=?',
+                    (request['production_run_id'],owner,project_id)).fetchone()
+                if saved:
+                    active = json.loads(saved[0])
+                    overlays = [i['overlay'] for i in active.get('items',[]) if i.get('overlay')]
+                    if overlays:
+                        require(active['film_sha256']==request['film_sha256'] and
+                            [i['module_version_id'] for i in active['items']]==ids,
+                            'production_overlay_version_changed',409)
+                        op['overlays'] = overlays
             db.execute('INSERT INTO film_render_operations VALUES(?,?,?,?,?,?,?,NULL)',
                 (op['id'], owner, project_id, idem, fingerprint, packed(op), packed(snapshot)))
             return self.public(op)
@@ -1258,7 +1269,17 @@ class FilmCreationStore:
         require(type(data) is bytes and len(data) == checked['bytes']
             and hashlib.sha256(data).hexdigest() == checked['sha256'], 'film_creation_video_changed', 409)
         with self.store.transaction() as db:
+            pending = self._read(db, 'render', operation_id)
+        original = None
+        if pending.get('overlays') and pending['status'] not in TERMINAL:
+            from .production_overlays import apply_layers
+            original = deepcopy(checked)
+            data = apply_layers(self.store, pending['owner'], pending['project_id'], data, pending['overlays'])
+            checked = dict(checked, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        with self.store.transaction() as db:
             op = self._read(db, 'render', operation_id)
+            if original:
+                op['base_render_result'] = original
             if op['status'] in TERMINAL:
                 return self.public(op)
             if op['cancel_requested']:

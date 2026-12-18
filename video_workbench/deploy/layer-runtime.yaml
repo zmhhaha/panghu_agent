@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: layer-runtime, namespace: video-workbench}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: layer-runtime}}
+  template:
+    metadata: {labels: {app: layer-runtime}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: layers
+          image: arm-cluster-master:5000/video-layer-runtime:latest
+          imagePullPolicy: Always
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          ports: [{containerPort: 8090}]
+          readinessProbe: {tcpSocket: {port: 8090}}
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts: [{name: temp, mountPath: /tmp}]
+      volumes: [{name: temp, emptyDir: {sizeLimit: 512Mi}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: layer-runtime, namespace: video-workbench}
+spec:
+  selector: {app: layer-runtime}
+  ports: [{port: 8090, targetPort: 8090}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: layer-runtime, namespace: video-workbench}
+spec:
+  podSelector: {matchLabels: {app: layer-runtime}}
+  policyTypes: [Ingress, Egress]
+  egress: []
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: video-workbench}}
+      ports: [{port: 8090, protocol: TCP}]

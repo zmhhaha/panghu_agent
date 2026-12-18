@@ -2182,6 +2182,32 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_layer_store.composition(owner, project_id,
             body.get('shot'))
 
+    @app.post('/api/v1/production-runs/{run_id}/layers/prepare')
+    @app.post('/api/production-runs/{run_id}/layers/prepare')
+    def prepare_trial_layers(run_id: str, body: dict, owner=Depends(human_mutation)):
+        from .production_layer_producers import create_program_layers, planned_layers
+        shot = body.get('shot')
+        if type(shot) is not dict or shot.get('run_id') != run_id:
+            raise ServiceError('production_layer_shot_invalid',422)
+        with store.transaction() as db:
+            run = production_run_store._read(db,run_id,owner)
+            item = next((i for i in run['items'] if i['scene_id']==shot.get('scene_id')),None)
+            if not item or not item.get('module_version_id') or item['module_version_id']!=shot.get('version_id') or item.get('module_sha256')!=shot.get('input_sha256'):
+                raise ServiceError('production_overlay_version_changed',409)
+            count = (item.get('shot_preview') or {}).get('shot_frames')
+            program = planned_layers(run,item)
+            if not count or not program:
+                raise ServiceError('production_layer_program_unavailable',409)
+        return create_program_layers(production_layer_store, production_animatic_store,
+            owner, run['project_id'], shot, program, count)
+
+    @app.post('/api/v1/production-runs/{run_id}/layers/apply')
+    @app.post('/api/production-runs/{run_id}/layers/apply')
+    def apply_trial_layers(run_id: str, body: dict, owner=Depends(human_mutation)):
+        from .production_overlays import attach
+        production_run_workflow.require_enabled()
+        return attach(production_run_store, owner, run_id, body)
+
     @app.post('/api/v1/projects/{project_id}/production-layers/prefabricate')
     @app.post('/api/projects/{project_id}/production-layers/prefabricate')
     def prefabricate_layer(project_id: str, body: dict, owner=Depends(human_mutation)):

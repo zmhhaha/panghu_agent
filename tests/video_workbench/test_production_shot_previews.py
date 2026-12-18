@@ -164,7 +164,7 @@ def preview_flow(monkeypatch):
     monkeypatch.setattr(creative_film_module_contract, 'validate_module_package', lambda package: package)
     runs = SimpleNamespace(_save=lambda run: None, _bind_module_result=bind,
                           _film_module_request=lambda run, index, rev: dict(instruction='', expected_revision=rev))
-    return SimpleNamespace(advance=lambda: previews.advance(runs, run, project), saved=saved,
+    return SimpleNamespace(worker=previews, children=children, advance=lambda: previews.advance(runs, run, project), saved=saved,
                            calls=calls, item=item, run=run, issue=issue)
 
 
@@ -381,3 +381,32 @@ def test_paused_worker_skips_even_expired_queued_preview(tmp_path):
         assert previews._paused(db, row)
     previews.tick()
     assert previews.get('owner', 'run', 'preview')['status'] == 'queued'
+
+
+def test_budgeted_second_round_keeps_best_preceding_module(preview_flow):
+    flow = preview_flow
+    attempts = []
+    def reserve(*args):
+        attempts.append(args[-1])
+        return dict(status='started', attempt=dict(id=str(len(attempts))),
+                    budget=dict(remaining=dict(rounds=2-len(attempts),cost_micros=2-len(attempts))))
+    flow.worker.budgets = SimpleNamespace(
+        get=lambda *args: dict(limits=dict(reservation_micros=1), remaining=dict(rounds=2,cost_micros=2)),
+        begin=reserve, finish=lambda *args: None)
+    def start(run,item,first,request,key):
+        assert request['base_module_version_id'] == first['version_id']
+        flow.children[key] = dict(id='child',version_id='v'+str(len(attempts)+1),
+                                  status='completed',stop_proven=True)
+    flow.worker._start_correction = start
+    assert flow.advance()
+    def complete(key, issues, prior):
+        flow.saved[key].update(status='completed',clip={},review_progress=dict(clip=dict(issues=issues),
+            comparison=dict(aligned_frames=['same-time'],baseline=dict(issues=prior))))
+    minor = dict(severity='minor',frame_ids=['frame-01'])
+    complete('original',[flow.issue],[])
+    assert flow.advance() and flow.advance()
+    complete('v2',[minor],[flow.issue])
+    assert flow.advance() and flow.advance() and flow.advance()
+    complete('v3',[flow.issue],[minor])
+    assert not flow.advance()
+    assert len(attempts)==2 and flow.item['shot_preview']['selected_version_id']=='v2'

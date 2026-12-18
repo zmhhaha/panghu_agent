@@ -34,7 +34,7 @@ TABLES = {'audio': 'audio_operations', 'motion': 'motion_operations', 'draft': '
 PUBLIC_ITEM = ('scene_id', 'title', 'audio_operation_id', 'audio_version_id', 'audio_sha256',
                'audio_seconds', 'motion_operation_id', 'motion_version_id', 'status', 'error',
                'module_operation_id', 'module_version_id', 'module_status', 'module_sha256', 'module_engine',
-               'shot_preview')
+               'shot_preview', 'overlay')
 FILM_RENDERER = 'hyperframes-film'
 SILENT_FILM_CLOCK = 'video.hyperframes-film-clock.v1'
 RESOURCE_PLAN_SECONDS = 7200
@@ -148,6 +148,9 @@ class ProductionRunStore:
                               candidate_current=bool(current and (item.get('motion_version_id')
                                                      or item.get('module_version_id')
                                                      or run.get('renderer_mode')=='scene-space' and item.get('world_source_sha256')))))
+            from .production_layer_producers import planned_layers
+            if item.get('scene_id') and planned_layers(run,item):
+                items[-1]['has_layer_program'] = True
             if silent:
                 items[-1].update(audio_status=item['audio_status'], clock_source='silent')
         result.update(items=items, current=bool(current),
