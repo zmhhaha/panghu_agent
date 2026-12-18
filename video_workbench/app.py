@@ -1279,6 +1279,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         shot_review = ProductionClipReview(VisualSamplingClient(method_client), FilmReviewGateway(method_client),
             evaluation_skills=configured_repository(evaluation_skills))
         shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
+        shot_previews.budgets = production_revision_budget_store
         production_run_store.shot_previews = shot_previews
 
     from .formal_workflow import FormalWorkflow
@@ -2180,6 +2181,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                      owner=Depends(identity)):
         return production_layer_store.composition(owner, project_id,
             body.get('shot'))
+
+    @app.post('/api/v1/projects/{project_id}/production-layers/prefabricate')
+    @app.post('/api/projects/{project_id}/production-layers/prefabricate')
+    def prefabricate_layer(project_id: str, body: dict, owner=Depends(human_mutation)):
+        from .production_layer_producers import produce
+        return produce(production_animatic_store, owner, project_id, body)
+
+    @app.post('/api/v1/projects/{project_id}/production-layers/preview-clip')
+    @app.post('/api/projects/{project_id}/production-layers/preview-clip')
+    def preview_layer_clip(project_id: str, body: dict, owner=Depends(mutation)):
+        from .production_compositor import render
+        return Response(render(production_layer_store, owner, project_id, body),
+                        media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 
     @app.post('/api/v1/projects/{project_id}/production-layers/preview-frame')
     @app.post('/api/projects/{project_id}/production-layers/preview-frame')

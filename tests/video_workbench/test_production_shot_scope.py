@@ -339,3 +339,17 @@ def test_replan_retires_only_after_success_and_keeps_failed_beat(env, monkeypatc
     result = env.runs.scope_action(OWNER, run['id'], request, 'retry-replan')
     assert result['status'] == 'stale'
     assert result['production_scope']['decisions'][-1]['action'] == 'replan_visuals'
+
+
+def test_batch_seam_recheck():
+    from video_workbench.production_run_store import ProductionRunStore
+    check = ProductionRunStore._batch_continuity
+    scenes = [dict(project_scene_id='a',shot_continuity=[dict(shot_id='first',exit_state={'gaze':'left'})]),
+              dict(project_scene_id='b',shot_continuity=[dict(shot_id='next',entry_state={'gaze':'right'})])]
+    run = dict(frozen=dict(joint_plan=dict(scene_adaptation=dict(scenes=scenes))),
+               items=[dict(scene_id='a',module_version_id='v1'),dict(scene_id='b')])
+    assert check(run)[0]['status']=='pending'
+    run['items'][1]['module_version_id']='v2'
+    assert check(run)[0]['status']=='failed'
+    scenes[1]['shot_continuity'][0]['entry_state']['gaze']='left'
+    assert check(run)[0]['status']=='passed'

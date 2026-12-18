@@ -185,3 +185,20 @@ def test_budget_separates_evidence_from_rework_and_honors_zero_limit(tmp_path):
     assert budgets.plan(OWNER, project, SHOT, [finding()], cost_micros=0)['status'] == 'blocked'
     assert budgets.begin(OWNER, project, SHOT, dict(finding=finding(), cost_micros=0),
         'zero-budget-attempt')['status'] == 'blocked'
+
+
+def test_preview_dispatch_reserves_once_and_stops_when_exhausted(tmp_path):
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+    budgets, project = setup(tmp_path)
+    budgets.configure(OWNER, project, SHOT, dict(max_rounds=2, max_cost_micros=900, reservation_micros=500))
+    worker = ProductionShotPreviews(budgets.store, None, None)
+    worker.budgets = budgets
+    run = dict(owner=OWNER, project_id=project)
+    item = dict(scene_id=SHOT, shot_preview={})
+    for _ in range(2):
+        assert worker._reserve_revision(run, item, dict(id='first'), [{}], 'trial-revision-1')
+    worker._settle_revision(run, item['shot_preview'], 'new-version', [])
+    assert not worker._reserve_revision(run, item, dict(id='second'), [{}], 'trial-revision-2')
+    assert item['shot_preview']['error'] == 'cost_exhausted'
+    budget = budgets.get(OWNER, project, SHOT)
+    assert budget['used']['rounds'] == 1 and budget['best_version_id'] == 'new-version'

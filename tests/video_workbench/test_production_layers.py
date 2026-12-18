@@ -315,10 +315,77 @@ def test_real_png_composition_and_hide(tmp_path):
         raw = layers.preview_frame(OWNER, project['id'], dict(shot=shot(), frame=1, **params))
         return image.open(io.BytesIO(raw)).getpixel((10,10))
     assert pixel(revision_id=None, layer_id='red') == (255,0,0,255)
+    from video_workbench.production_compositor import render, decode
+    clip = render(layers, OWNER, project['id'], dict(shot=shot(), revision_id=None,
+        start_frame=0,end_frame=6,tracks={'blue':dict(keys=[[0,0,0,1,0,1],[5,256,0,1,0,1]])}))
+    assert decode(clip, 0, None).getpixel((50,50))[2] > 105
+    assert decode(clip, 5, None).getpixel((50,50))[2] < 10
+    import json
+    from hashlib import sha256
+    from video_workbench.production_references import ProductionReferenceStore
+    from video_workbench.production_shot_previews import ProductionShotPreviews
+    references = ProductionReferenceStore(layers.store)
+    ProductionShotPreviews(layers.store, None, None)
+    checksum = sha256(clip).hexdigest()
+    src = dict(project_id=project['id'], run_id='src', version_id='v2', segment_id='earlier',
+        shot_id='shot-0', input_sha256='c'*64, approval=dict(status='approved',ref='preview'),
+        source_range=dict(start_frame=0,end_frame=6,clock='shot'),
+        mode_data=dict(clip_sha256=checksum,crop=None))
+    ref = references.create(OWNER, project['id'], dict(mode='frame_replay',source=src,
+        target=dict(project_id=project['id'], segment_id='later',shot_id='shot-2',
+            target_range=src['source_range'],event_mapping=[dict(source_frame=0,target_frame=0)]),
+        bounds=dict(source_frame_count=6,target_frame_count=6),
+        authorization=dict(cross_project=False,grant_id=None)), 'reference-replay')
+    with layers.store.transaction() as db:
+        db.execute('CREATE TABLE production_runs (id TEXT,owner TEXT,project_id TEXT,document TEXT)')
+        preview = dict(scene_id='s', version_id='v2',status='completed',
+                       clip=dict(sha256=checksum,source_sha256='c'*64))
+        db.execute('INSERT INTO production_shot_previews VALUES(?,?,?,?,?)',
+            ('preview',OWNER,'src',json.dumps(preview),clip))
+        db.execute('INSERT INTO production_runs VALUES(?,?,?,?)', ('src',OWNER,project['id'],'{}'))
     red, _, blue, _ = pixel(revision_id=None)
     assert 125 <= red <= 130 and 125 <= blue <= 130
+    replay_layer = request(layer_id='memory', order=3,shot_id='shot-2',dependencies=[dict(kind='resource',id='replay:'+ref['id'])])
+    replay_layer['layer']['coordinate_system']['viewport'] = dict(width=256,height=256)
+    replay_layer['layer']['masks'] = []
+    layers.create(OWNER,project['id'],replay_layer,'replay-memory')
+    args = dict(shot=replay_layer['shot'],revision_id=None,start_frame=0,end_frame=6,solo='memory')
+    with pytest.raises(ServiceError,match='production_reference_source_changed'):
+        render(layers, OWNER, project['id'], args)
+    with layers.store.transaction() as db:
+        proof = dict(production_scope=dict(adopted=dict(s=dict(module_version_id='v2'))))
+        db.execute('UPDATE production_runs SET document=?',(json.dumps(proof),))
+    replayed = render(layers, OWNER, project['id'], args)
+    assert decode(replayed, 0, None).getpixel((50,50))[2] > 100
+    assert decode(replayed, 5, None).getpixel((50,50))[2] < 12
+    red, _, blue, _ = pixel(revision_id=None, layer_id='blue')
+    assert red == 0 and blue == 255
     hidden = layers.apply(OWNER, project['id'], dict(shot=shot(), kind='hide',
         target_layer_id='blue'), 'png-hide-blue')
     assert pixel(revision_id=hidden['id']) == (255,0,0,255)
     with pytest.raises(ServiceError, match='production_layer_revision_changed'):
         pixel(revision_id=None)
+
+
+def test_cached_multi_engine_sequence(tmp_path):
+    pytest.importorskip('playwright.sync_api')
+    from video_workbench.production_layer_producers import produce
+    from video_workbench.production_animatic import ProductionAnimaticStore
+    from video_workbench.production_compositor import render, decode
+    from video_workbench.python2d_renderer import example_recipe
+    layers, project = setup(tmp_path)
+    assets = ProductionAnimaticStore(layers.store)
+    for order,engine in enumerate(['python2d','canvas','svg','three']):
+        spec = (dict(engine=engine, recipe=example_recipe(256,256,4))
+            if engine=='python2d' else dict(engine=engine,width=256,height=256,frame_count=4,
+                shape='box',color='#4090ff'))
+        receipt = produce(assets, OWNER,project['id'],spec)
+        assert len(receipt['frames']) == 4 and not receipt['hit']
+        assert produce(assets, OWNER,project['id'],spec)['hit']
+        body = request(layer_id=engine,order=order,dependencies=[
+            dict(kind='resource',id='prefab:'+receipt['cache_key'])])
+        body['layer']['masks'] = []
+        body['layer']['coordinate_system']['viewport'] = dict(width=256,height=256)
+        layers.create(OWNER,project['id'],body,'multi-engine-'+engine)
+    output=render(layers, OWNER,project['id'],dict(shot=shot(),revision_id=None,start_frame=0,end_frame=4))
+    assert decode(output,0,None).tobytes()!=decode(output,3,None).tobytes()

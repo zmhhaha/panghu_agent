@@ -99,6 +99,7 @@ class ProductionRunStore:
         if 'production_scope' in run:
             result['production_scope'] = shot_scope.public(run['production_scope'])
             result['production_scope_options'] = ProductionRunStore._scope_batch_options(run)
+            result['continuity_checks'] = ProductionRunStore._batch_continuity(run)
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
             result['art_lock_sha256'] = run['art_lock_sha256']
@@ -2934,6 +2935,24 @@ class ProductionRunStore:
         for module_index in range(len(run['items'])):
             self._frozen_module_package(run, module_index)
         return self._film_render_request(run, revision, exported)
+
+    @staticmethod
+    def _batch_continuity(run):
+        from agent_service.production_continuity import check_seams
+        plan = (run.get('frozen') or {}).get('joint_plan') or {}
+        scenes = (plan.get('scene_adaptation') or {}).get('scenes', [])
+        ready = {item.get('scene_id') for item in run['items'] if item.get('module_version_id')}
+        ordered = [(s.get('project_scene_id'), row) for s in scenes for row in s.get('shot_continuity', [])]
+        reports = []
+        for (before, left), (after, right) in zip(ordered, ordered[1:]):
+            if before not in ready or after not in ready:
+                reports.append(dict(from_shot=left['shot_id'], to_shot=right['shot_id'], status='pending'))
+                continue
+            try:
+                reports.extend(check_seams([left, right]))
+            except ServiceError:
+                reports.append(dict(from_shot=left['shot_id'], to_shot=right['shot_id'], status='pending'))
+        return reports
 
     @staticmethod
     def _scope_preview_blockers(run, authorized):

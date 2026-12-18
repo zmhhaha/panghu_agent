@@ -257,6 +257,8 @@ class ProductionShotPreviews:
             return True
         state['status'] = first['status']
         state['preview_media_ready'] = 'clip' in first
+        if first.get('diagnostics'):
+            state['diagnostics'] = first['diagnostics']
         if first.get('independent_report'):
             state['independent_report'] = first['independent_report']
         _retain_aesthetics(state, first, 'initial_aesthetics')
@@ -292,6 +294,8 @@ class ProductionShotPreviews:
         key = 'shot-preview:' + first['id'] + ':correction'
         child = self._module(run['owner'], key)
         if child is None:
+            if not self._reserve_revision(run, item, first, observations, key):
+                return False
             placed = 'cut_placement' in item
             if 'correction_revision' not in state:
                 state.update(correction_revision=project['revision'], status='correction_queued')
@@ -316,6 +320,7 @@ class ProductionShotPreviews:
             return True
         new_version = child.get('version_id')
         if child['status'] != 'completed' or not new_version:
+            self._settle_revision(run, state, None, [])
             state.update(status='failed' if required else 'completed', error=child.get('error'))
             if not (required or staged_failures):
                 state['selected_version_id'] = state['original_version_id']
@@ -363,6 +368,14 @@ class ProductionShotPreviews:
                 and revised_assessment['selected_option_sha256'] == staged['selected_option_sha256']
                 and all(beat['beat_id'] in repaired for beat in staged_failures))
         if use_revision:
+            old_major, _ = _quality(_issues(first.get('review_progress', {})))
+            new_major, _ = _quality(_issues(second.get('review_progress', {})))
+            if new_major > old_major:
+                use_revision = False
+                state['regression'] = 'more_major_issues'
+        self._settle_revision(run, state, new_version if use_revision else None,
+                              _issues(second.get('review_progress', {})))
+        if use_revision:
             from .creative_film_module_contract import validate_module_package
             if package is None:
                 package = validate_module_package(self.film.module_package(run['owner'], new_version))
@@ -374,6 +387,42 @@ class ProductionShotPreviews:
             state['selected_version_id'] = item['module_version_id']
         state.update(status=second['status'] if required else 'completed', error=second.get('error'))
         return False
+
+    def _reserve_revision(self, run, item, first, observations, key):
+        budgets = getattr(self, 'budgets', None)
+        if budgets is None:
+            return True
+        state = item['shot_preview']
+        scene = item['scene_id']
+        try:
+            budget = budgets.get(run['owner'], run['project_id'], scene)
+        except ServiceError as exc:
+            if exc.code == 'production_revision_budget_not_found':
+                return True
+            raise
+        # A configured monetary limit needs an explicit reservation per attempt.
+        cost = budget['limits'].get('reservation_micros')
+        if not cost:
+            state.update(status='needs_input', error='revision_quote_required')
+            return False
+        finding = dict(cause='local_motion' if any(o.get('beat_id') for o in observations)
+                       else 'composition', objects=[scene], layers=[], expected='repair verified preview issues',
+                       finding_id=first['id'])
+        decision = budgets.begin(run['owner'], run['project_id'], scene,
+            dict(finding=finding, cost_micros=cost), key)
+        if decision['status'] == 'blocked':
+            state.update(status='needs_input', error=decision['reason'])
+            return False
+        state['revision_attempt_id'] = decision['attempt']['id']
+        state['revision_remaining'] = decision['budget']['remaining']
+        return True
+
+    def _settle_revision(self, run, state, version, issues):
+        if state.get('revision_attempt_id'):
+            major, total = _quality(issues)
+            self.budgets.finish(run['owner'], state['revision_attempt_id'], dict(
+                outcome='completed' if version else 'failed', version_id=version,
+                score=min(100000, major * 1000 + total) if version else None))
 
     @staticmethod
     def _prefer_revision(second):
@@ -499,6 +548,8 @@ class ProductionShotPreviews:
             raise ServiceError('production_shot_preview_cancelled', 409)
         if len(raw) != result.get('bytes') or sha256(raw).hexdigest() != result.get('sha256'):
             raise ServiceError('production_shot_preview_media_changed', 409)
+        from .production_media_diagnostics import analyze
+        row['diagnostics'] = analyze(raw)
         window = evidence['frame_window']
         clip = dict(run_id=row['run_id'], version_id=row['id'], sha256=result['sha256'],
             source_sha256=snapshot['sha256'], duration_seconds=(window['end_frame']-window['start_frame'])/24,

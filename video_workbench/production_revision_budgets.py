@@ -89,6 +89,9 @@ class ProductionRevisionBudgetStore:
                 best_version_id TEXT, best_score INTEGER,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL,
                 PRIMARY KEY (owner, project_id, shot_id));
+                CREATE TABLE IF NOT EXISTS production_revision_reservations (
+                    owner TEXT, project_id TEXT, shot_id TEXT, reservation INTEGER NOT NULL,
+                    PRIMARY KEY(owner, project_id, shot_id));
                 CREATE TABLE IF NOT EXISTS production_revision_attempts (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project_id TEXT NOT NULL,
                     shot_id TEXT NOT NULL, idem TEXT NOT NULL, request_sha256 TEXT NOT NULL,
@@ -135,9 +138,14 @@ class ProductionRevisionBudgetStore:
             group['cost_micros'] += attempt['cost_micros']
             if attempt['finding_id'] and attempt['finding_id'] not in group['finding_ids']:
                 group['finding_ids'].append(attempt['finding_id'])
+        limits = dict(max_rounds=row['max_rounds'], max_cost_micros=row['max_cost_micros'])
+        quote = db.execute('SELECT reservation FROM production_revision_reservations '
+            'WHERE owner=? AND project_id=? AND shot_id=?',
+            (row['owner'], row['project_id'], row['shot_id'])).fetchone()
+        if quote:
+            limits['reservation_micros'] = quote[0]
         return dict(schema=BUDGET_SCHEMA, shot_id=row['shot_id'],
-            limits=dict(max_rounds=row['max_rounds'],
-                max_cost_micros=row['max_cost_micros']),
+            limits=limits,
             used=dict(rounds=row['rounds_used'], cost_micros=row['cost_micros']),
             remaining=dict(rounds=remaining_rounds,
                 cost_micros=remaining_cost),
@@ -151,7 +159,7 @@ class ProductionRevisionBudgetStore:
 
     def configure(self, owner, project_id, shot_id, request):
         _identity(shot_id)
-        require(type(request) is dict and set(request) == {
+        require(type(request) is dict and set(request) - {'reservation_micros'} == {
             'max_rounds', 'max_cost_micros'},
             'production_revision_budget_limits_invalid')
         max_rounds, max_cost = request['max_rounds'], request['max_cost_micros']
@@ -175,6 +183,12 @@ class ProductionRevisionBudgetStore:
                     'max_rounds=?, max_cost_micros=?, updated_at=? '
                     'WHERE owner=? AND project_id=? AND shot_id=?',
                     (max_rounds, max_cost, now, owner, project_id, shot_id))
+            if 'reservation_micros' in request:
+                quote = request['reservation_micros']
+                require(type(quote) is int and 0 < quote <= _MAX_COST,
+                        'production_revision_budget_limits_invalid')
+                db.execute('INSERT OR REPLACE INTO production_revision_reservations VALUES (?,?,?,?)',
+                           (owner, project_id, shot_id, quote))
             return self._budget(db, self._budget_row(db, owner, project_id, shot_id))
 
     def get(self, owner, project_id, shot_id):

@@ -23,6 +23,8 @@
 
 ### M2 视觉参考、动态分镜与审阅
 
+**暂缓执行（2026-12-18）**　等待项目负责人评估调用成本并明确恢复后，再开展 `llm-service` 的 `custom` 原生视频、音频及带声音视频输入测试、接入和自动评价。暂停期间不发起相关试调用。现有抽帧评价、人工盲看与复述不受影响。
+
 - 参考检索；动态分镜比较、两版渲染、画布/姿态/留白关联；入选节拍冻结进生产运行并注入模块作者指令。
 - 两轮审阅凭证；专业问题路由；每镜修订预算闸门；M2 契约回归。
 - 尚未完成：入选节拍进入技术分镜并退回 4.1（2.1.3b）；真实第一轮观看（2.1.4b）；真实专业审阅与模型/儿童入口（2.1.5b）；问题路由和预算接入实际修订流程与工作台（2.1.6b2）。
@@ -113,3 +115,12 @@ OpenSpec validate：通过
 - 模型第一轮只看抽样帧，保存独立观察之后才提供创作意图。尚缺原速连续观看和听音证据。
 - 图层影响帧数按时间区间并集统计，渲染工作量按可见图层另计。跨段引用、图层清单可传给返修，仍需验收实际分层合成与跨段播放。
 - Manim 预制命中须核实产物和依赖，仍需真实生产者、组合渲染与同预算实验。尚未从正式入口重做第一章。
+
+## 四批增量开发记录（本地）
+
+1. 试制镜头首轮使用 formal_timeline 运动变化抽帧。修订对照仍按共同时间点采样。FFmpeg 对前 60 秒检查长静止、突变、长静音和峰值。场景预算通过 production-revision-budgets/{scene_id} 设置 max_rounds、max_cost_micros、reservation_micros。最后一项是单次预留，非实际结算。已配置预算缺少预留值时停止自动修订。未配置预算保留原流程。
+2. 在项目的 production-layers/preview-clip 提交 shot、revision_id、start_frame、end_frame 及可选 solo 和 tracks。24 fps，右端不包含，最长 240 帧。tracks 按 layer_id 传入 keys，每个关键帧依次为镜头帧号、水平位移、垂直位移、缩放、旋转角度、透明度。blend 支持 normal、screen、multiply，loop 控制循环。支持一张同尺寸 PNG 的 alpha 遮罩。输出无声预演。
+3. 图层 resource 依赖使用 replay:引用ID，可复用同项目已采用的预演。引用的 approval.ref 为预演 ID，input_sha256 为快照摘要。按 event_mapping 映射时间并支持裁剪。跨项目、未采用和摘要变化均不允许复用。工作台接缝检查根据已制作镜头和分镜状态计算。
+4. 项目 production-layers/prefabricate 接收 python2d 与 recipe，或 canvas、svg、three 与 width、height、frame_count、shape、color。返回 cache_key，在图层使用 prefab:缓存键。预制上限 32 帧，浏览器生产者为基础图形试验，使用本机 Playwright 和 Chromium。需另验集群运行环境、资源隔离、正式导出与成本对照。现有 Manim 机制保留。
+
+仍需开发全自动分层、跨段参数重演及来源变更后的实际重开、长期多轮修订和组合结果进入正式导出。原生音视频模型继续暂缓。

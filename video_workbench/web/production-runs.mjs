@@ -360,6 +360,10 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     else if (active) status.push('镜头制作进行中');
     else status.push('镜头制作已结束');
     if (authorized.length) status.push(`已授权：第 ${authorized.map(index => index + 1).join('、')} 段`);
+    for (const seam of run.continuity_checks ?? []) {
+      if (['pending','failed'].includes(seam.status)) status.push(
+        `${seam.from_shot} → ${seam.to_shot} 接缝${seam.status === 'pending' ? '待验' : '需复查'} ${(seam.changed_fields ?? []).join('、')}`);
+    }
     if (replans.length) status.push('现有技术无法实现关键节拍，请保留原音重排分镜');
     if (blocked.length) status.push(`待解决预演问题 ${blocked.length} 项`);
     if (scope.requires_selection && scope.awaiting_decision) {
@@ -367,7 +371,11 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       if (blocked.length) status.push('预演未完成或审阅未通过，暂不能采用');
     }
     for (const index of authorized) {
-      const report = run.items?.[index]?.shot_preview?.independent_report;
+      const preview = run.items?.[index]?.shot_preview;
+      const report = preview?.independent_report;
+      if (preview?.revision_remaining) status.push(`第 ${index+1} 段返修剩余 ${preview.revision_remaining.rounds} 轮，剩余额度 ${preview.revision_remaining.cost_micros} 微单位`);
+      if (preview?.regression) status.push(`第 ${index+1} 段修订后严重问题增加，已保留原版`);
+      if (preview?.diagnostics?.flags?.length) status.push(`第 ${index+1} 段需复查 ${preview.diagnostics.flags.join('、')}`);
       if (report?.summary) status.push(`第 ${index + 1} 段首轮抽帧复述（未听原声）　${report.summary}`);
     }
     $('production-scope-status').textContent = status.join(' · ');
