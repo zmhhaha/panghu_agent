@@ -18,6 +18,25 @@ def source_state(service):
     return evidence(service), snapshot_database(service.metadata_path)
 
 
+def test_formal_lessons_stay_private_even_with_existing_data(work):
+    from types import SimpleNamespace
+    from video_workbench.animation_method_http import CreationTransportError, PREFIX, route_private
+    service, *_ = work
+    handler = SimpleNamespace(server=SimpleNamespace(method_service=service))
+    with sqlite3.connect(service.metadata_path) as db:
+        db.execute('CREATE TABLE production_art_lessons (owner TEXT, document TEXT)')
+        db.execute('INSERT INTO production_art_lessons VALUES(?,?)',(OWNER,'{"private":"studio lesson"}'))
+    with pytest.raises(CreationTransportError,match='animation_method_not_found'):
+        route_private(handler, OWNER,'POST',PREFIX+'/knowledge/library/art-lessons',{'private':'studio lesson'})
+    with pytest.raises(ServiceError, match='animation_wikiskill_library_empty'):
+        service.capture_wikiskill_records(OWNER)
+    no_work(service, title='Ordinary effect')
+    for publish in (False,True):
+        assert b'studio lesson' not in canonical_bytes(service.capture_wikiskill_records(OWNER,for_publication=publish))
+    with sqlite3.connect(service.metadata_path) as db:
+        assert db.execute('SELECT count(*) FROM production_art_lessons').fetchone()[0] == 1
+
+
 def test_capture_contains_exact_original_inputs_results_source_and_scoped_opinions(work):
     service, creator, reviewer, renderer = work
     run = finish(service, start(service)['id'])

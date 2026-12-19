@@ -13,12 +13,25 @@ def compare(second, first=None, *, mandatory=False):
 
     if second.get('status', 'completed') != 'completed':
         return keep('修订预演未完成')
-    if not mandatory and (not pair.get('aligned_frames') or not old or not new):
+    sampling = second.get('review_sampling')
+    if not pair.get('aligned_frames') or not old or not new:
         return keep('缺少同时间点对照')
-    old = old or original
-    if not mandatory and any(r.get('frames') and len(r['frames']) != len(pair['aligned_frames'])
-                             for r in (old, new)):
+    if any(r.get('frames') and len(r['frames']) != len(pair['aligned_frames']) for r in (old, new)):
         return keep('抽帧时间未完全对齐')
+    if sampling:
+        actual = [round(frame['time_seconds'] * 24) for frame in pair['aligned_frames']]
+        if sampling['incomplete'] or actual != sampling['frame_indices'] or set(sampling['pinned']) - set(actual):
+            return keep('原问题帧缺少同帧对照')
+        required = second.get('revision_check_frames', {})
+        if sampling['concerns'] and not required:
+            return keep('缺少原问题复核结果')
+        checks = {c['id']: c for c in new.get('visual_checks', ())}
+        frames = {f['frame_id']: round(f['time_seconds'] * 24) for f in new['frames']}
+        for key, positions in required.items():
+            check = checks.get(key, {})
+            if (check.get('status') != 'passed'
+                    or set(positions) - {frames.get(k) for k in check.get('frame_ids', ())}):
+                return keep('原问题未在指定帧复核通过')
 
     def major(r):
         return Counter(i.get('kind', i.get('category')) for i in r.get('issues', []) if i.get('severity') == 'major')

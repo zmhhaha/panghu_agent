@@ -158,7 +158,7 @@ def test_auto_mode_waits_for_writing_before_storyboard(tmp_path):
 def test_rejected_assembly_reopens_only_changed_recordings_twice(tmp_path, monkeypatch):
     from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
     from test_recording_first_api import RecordingGateway
-    from test_staged_joint_plan_api import creative_result
+    from test_staged_joint_plan_api import creative_result, direct_track
 
     def two_sections(self, job_id, checksum, document):
         source, step = document['creative_input'], document['step']
@@ -168,6 +168,7 @@ def test_rejected_assembly_reopens_only_changed_recordings_twice(tmp_path, monke
         if step == 'storyboard':
             first = result['shots'][0]
             result['shots'].append(dict(deepcopy(first), segment_id='second', shot_id='second-shot'))
+            result['direction'] = direct_track(result['shots'])
             for i, shot in enumerate(result['shots']):
                 clock = source['recording_timeline']['segments'][i]
                 word = clock['anchors'][1]

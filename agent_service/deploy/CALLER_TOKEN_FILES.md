@@ -4,6 +4,7 @@ Control services accept repeatable explicit CLI arguments:
 
 ```
 --caller-token-file video-picture-review-v2=/run/agent-caller-tokens/review/token
+--caller-token-file video-art-studio=/run/agent-caller-tokens/art-studio/token
 ```
 
 The public catalog must already declare that caller token reference. The original

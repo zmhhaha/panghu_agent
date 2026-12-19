@@ -429,6 +429,9 @@
 }
 
 .staged-production[data-workflow-planning="visuals"] > #character-studies:not([hidden]),
+.staged-production[data-workflow-planning="visuals"] > #film-direction:not([hidden]),
+.staged-production:is([data-workflow-stage="audio"], [data-workflow-stage="assets"], [data-workflow-stage="shots"]) > #film-direction:not([hidden]),
+.staged-production[data-workflow-stage="audio"] > #character-studies:not([hidden]),
 .staged-production:is([data-workflow-stage="assets"], [data-workflow-stage="shots"]) > #character-studies:not([hidden]),
 .staged-production[data-workflow-stage="brief"] > #workflow-brief:not([hidden]),
 .staged-production[data-workflow-stage="plan"] > #joint-plan-panel:not([hidden]),
@@ -443,6 +446,16 @@
 .workflow-history-view h2 {
   margin: 0 0 12px;
 }
+
+#direction-detail { overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
+#direction-detail details { padding: 10px 0; border-top: 1px solid var(--line); }
+#direction-detail summary { cursor: pointer; font-weight: 600; }
+#direction-detail p { margin: 6px 0; }
+#direction-detail ol { padding-left: 22px; }
+#direction-cast { margin-top: 12px; }
+#new-cast-consent { margin-bottom: 18px; }
+#direction-performance { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+#direction-create-fields .checkbox-label { margin: 10px 0; }
 
 .character-guide {
   background: var(--orange-soft);

@@ -4,6 +4,7 @@ The existing fixture executes frozen contracts with synthetic peers/media;
 it does not constitute animation, continuous playback or speech evaluation.
 """
 from copy import deepcopy
+from hashlib import sha256
 import json
 from types import SimpleNamespace
 
@@ -72,6 +73,45 @@ def test_revision_submits_original_exact_module_with_same_target_audio_and_prede
     _, submit = real.prepare('module', 'formal-refine-module-1', context, current)
     second = submit()
     assert env.creation.operation('module', second['id'])['request']['predecessor_version_id'] == current['module_version_ids'][0]
+
+
+@pytest.mark.parametrize('source', ['original', 'repainted', None])
+def test_refinement_rebinds_art_across_a_skipped_shot_without_using_obsolete_base(tmp_path, source):
+    asset = dict(id='desk', kind='scene', brief='书桌')
+    original_hash = sha256(b'original').hexdigest()
+    direction = dict(assets=[asset], components={'desk': dict(version_id='v0', sha256=original_hash)})
+    context = dict(owner=OWNER, project_id='project', expected_revision=1, film_sha256='film',
+        module_targets=[dict(namespace=f's{i}') for i in range(3)],
+        module_version_ids=['v0', 'v1', 'v2'], library_binding=None, configuration_sha256='config',
+        film=dict(scenes=[dict(scene_id=f's{i}', start_seconds=i, end_seconds=i+1) for i in range(3)]),
+        modules=[{}, {}, dict(art_direction=direction, resource_references=[], require_online_character=True,
+            art_lock={'series_id':'series'}, rendering_choices={'preferred_engine':'canvas'},
+            rendering_qualities={'canvas': {}})])
+    current = state(context, 2)
+    current['module_version_ids'][:2] = ['new0', 'new1']
+    def package(owner, version_id):
+        assert (owner, version_id) == (OWNER, 'new0')
+        return dict(input_document=dict(target=context['module_targets'][0],
+                         film_context=dict(film_sha256='film'), art_direction=dict(assets=[asset])),
+                    result=dict(module=dict(files={'modules/s0/art/desk.mjs': source})))
+    driver = ProductionRefinementDriver(None, SimpleNamespace(module_package=package),
+        SimpleNamespace(profile=REVIEW_PACKED_PROFILE), tmp_path)
+    if source is None:
+        with pytest.raises(ServiceError, match='direction_component_missing'):
+            driver._request('module', context, current)
+        return
+    request = driver._request('module', context, current)
+    assert request['predecessor_version_id'] == 'new1'
+    assert request['art_direction']['components']['desk'] == dict(version_id='new0',
+        sha256=sha256(source.encode()).hexdigest())
+    assert request['require_online_character'] and request['art_lock'] == {'series_id':'series'}
+    assert direction['components']['desk'] == dict(version_id='v0', sha256=original_hash)
+    if source == 'original':
+        assert request['base_module_version_id'] == 'v2'
+    else:
+        assert 'base_module_version_id' not in request
+        assert request['rendering_choices'] == context['modules'][2]['rendering_choices']
+        assert request['rendering_qualities'] == context['modules'][2]['rendering_qualities']
 
 
 def with_communication_objectives(env):

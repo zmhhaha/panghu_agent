@@ -426,7 +426,8 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
     if require_online_character:
         require(sources, 'series_character_source_missing', 409)
         core['scene']['instruction'] += (
-            '\nFirst-shot character trial. Select Canvas and draw every locked Canvas character in '
+            ('\nDirected scene. ' if 'art_direction' in core else '\nFirst-shot character trial. ')
+            + 'Select Canvas and draw every locked Canvas character in '
             'the active scene. Call drawCharacter in renderAt with the shot pose. Preview frames '
             'showing the characters before submission. Use only character and built-in preview assets.')
     if sources:

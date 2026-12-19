@@ -194,6 +194,69 @@ def test_revision_requires_observed_baseline_at_the_same_time():
     assert ProductionShotPreviews._prefer_revision(root) is False
 
 
+@pytest.mark.parametrize('lighting', ['passed', 'needs_revision', 'insufficient_evidence'])
+def test_spatial_check_never_replaces_ordinary_issues_in_correction(preview_flow, lighting):
+    f = preview_flow
+    f.run['frozen']['scenes'][0]['spatial_review'] = REQUIRED_CHECKS
+    assert f.advance()
+    first = f.saved['original']
+    complete_spatial_review(first, lighting)
+    first['review_progress']['clip']['issues'] = [
+        dict(issue_id='coat-' + str(i), severity='minor', problem='衣摆露底' + '甲' * 2000,
+             change_target='保持遮挡', frame_ids=['frame-01']) for i in range(7)]
+    captured = {}
+    f.worker._start_correction = lambda run, item, original, request, key: captured.update(request)
+    assert f.advance()
+    notes = json.loads(captured['instruction'].splitlines()[-1])
+    assert [row['id'] for row in notes[:7]] == ['coat-' + str(i) for i in range(7)]
+    assert all(row['problem'].startswith('衣摆露底') for row in notes[:7])
+    assert len(notes) == 7 + (lighting == 'needs_revision')
+    assert len(f.item['shot_preview']['revision_issues']) == len(notes)
+
+
+def test_shot_sampling_captures_action_then_preserves_poses_and_problem_history():
+    from video_workbench.production_shot_sampling import shot_sampling, revision_checks
+    row = dict(snapshot_manifest=dict(frame_window=dict(start_frame=12, end_frame=287)),
+        diagnostics=dict(motion_peak_frames=[36, 45, 102, 173, 184, 236]),
+        staged_review_binding=dict(start_frame=24, end_frame=287, beats=[
+            dict(technique_priority='key', start_fraction=0, end_fraction=1, cue_fraction=.5)]))
+    sampling = shot_sampling(row)
+    assert len(sampling['frame_indices']) == 24
+    assert {0, 143, 144, 145, 171, 172, 173, 174, 274} <= set(sampling['frame_indices'])
+    prior = dict(review_sampling=sampling, review_progress=dict(clip=dict(
+        frames=[dict(frame_id='a', time_seconds=171/24), dict(frame_id='b', time_seconds=35/24)],
+        issues=[dict(frame_ids=['a'], problem='手臂伸长')], visual_checks=[
+            dict(status='needs_revision', frame_ids=['b'])])))
+    revised = shot_sampling(dict(row, diagnostics={}), prior)
+    assert revised['pinned'] == [35, 171]
+    assert {34, 35, 36, 170, 171, 172} <= set(revised['frame_indices'])
+    third = shot_sampling(row, dict(review_sampling=revised, review_progress=dict(clip={})))
+    assert third['pinned'] == revised['pinned']
+    checks, anchors = revision_checks(third, 2)
+    assert anchors == {'revision_pose_1': [171]} and '手臂伸长' in checks[0]['description']
+
+
+def test_mandatory_revision_requires_same_pose_verdict_and_no_regression():
+    from video_workbench.production_preview_choice import compare
+    positions = [170, 171, 172]
+    sampling = dict(pinned=[171], frame_indices=positions, incomplete=False, concerns=[dict(frame=171)])
+    frames = [dict(time_seconds=n/24, frame_id=str(n)) for n in positions]
+    check = dict(id='revision_pose_1', status='passed', frame_ids=['171'])
+    latest = dict(visual_checks=[check], frames=frames, issues=[])
+    second = dict(review_sampling=sampling, revision_check_frames={'revision_pose_1': [171]},
+        review_progress=dict(clip=latest))
+    assert not compare(second, mandatory=True)['improved']
+    second['review_progress']['comparison'] = dict(baseline=dict(issues=[], frames=frames),
+                                                    aligned_frames=deepcopy(frames))
+    assert compare(second, mandatory=True)['improved']
+    for status, ids in [('passed', ['170']), ('needs_revision', ['171']), ('insufficient_evidence', [])]:
+        check.update(status=status, frame_ids=ids)
+        assert not compare(second, mandatory=True)['improved']
+    check.update(status='passed', frame_ids=['171'])
+    second['review_progress']['comparison']['aligned_frames'][1]['time_seconds'] = 160/24
+    assert not compare(second, mandatory=True)['improved']
+
+
 def test_select_includes_every_required_shot_beyond_ordinary_preview_slots():
     run = dict(frozen=dict(scenes=[
         dict(communication_objective=True), dict(communication_objective=True),
@@ -323,6 +386,8 @@ def test_required_lighting_must_pass_on_the_selected_revision(preview_flow, revi
         revised.update(status='failed', error='worker_output_invalid', stop_proven=True)
     else:
         complete_spatial_review(revised, revised_lighting)
+        revised['review_progress']['comparison'] = dict(aligned_frames=['first', 'second'],
+            baseline=preview_flow.saved['original']['review_progress']['clip'])
     preview_flow.advance()
 
     item = preview_flow.item

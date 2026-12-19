@@ -14,6 +14,7 @@ class StudyRequest(BaseModel):
     count: int = Field(default=1, ge=1, le=2)
     base_candidate_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     feedback: str | None = Field(default=None, min_length=1, max_length=1200)
+    story_action: str | None = Field(default=None, min_length=1, max_length=1600)
 
 
 class PublishRequest(BaseModel):

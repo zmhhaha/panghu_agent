@@ -43,6 +43,7 @@ from .joint_plan_gateway import JointPlanAgentGateway
 from .joint_plan_store import JointPlanStore
 from .joint_plan_workflow import JointPlanWorkflow
 from .wikiskill_usage import UsageEvidenceUpdate, UsageRequest, WikiSkillUsageStore
+from .direction_studio import DirectionStudio, register_routes as direction_routes
 from .resource_planning_gateway import ResourcePlanningAgentGateway
 from .resource_planning_coordinator import ResourcePlanningCoordinator
 from .resource_producer_catalog import admitted_resource_producers
@@ -297,6 +298,7 @@ class Fields(BaseModel):
 
 
 class ProjectFields(Fields):
+    auto_publish_cast: bool = Field(default=False, strict=True)
     title: str = Field(min_length=1, max_length=300)
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(default='', max_length=4000)
@@ -611,6 +613,7 @@ class ProductionWordKeyword(BaseModel):
 
 
 class ProductionRunRequest(Revision):
+    direction_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     character_candidate_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     layer_team_budget: int | None = Field(default=None, strict=True, ge=4, le=9)
     joint_plan_version_id: str = Field(min_length=1, max_length=100)
@@ -1229,8 +1232,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
     from .character_studies import CharacterStudies
-    character_studies = CharacterStudies(store, getattr(film_creation, 'art_repository', None))
+    from .art_agent import ArtAgent, from_env as art_gateway_from_env
+    art_gateway = art_gateway_from_env()
+    character_studies = CharacterStudies(store, getattr(film_creation, 'art_repository', None),
+                                         agent=ArtAgent(store, art_gateway, evaluation_skills))
     production_run_store.character_studies = character_studies
+    directions = DirectionStudio(store, character_studies)
+    production_run_store.directions = directions
     author_configured = ((skill_gateway is not None and skill_adapter is not None) if skill_production
                          else (creative_gateway is not None and method_adapter is not None))
     run_dependencies = (joint_gate and motion_gate and speech_client is not None and creative_gate
@@ -1326,7 +1334,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             refinement_workflow.start()
             formal_workflow.start()
             character_studies.start()
+            directions.start()
         yield
+        directions.stop()
         character_studies.stop()
         formal_workflow.stop()
         reference_comparisons.close()
@@ -1364,6 +1374,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             owned_joint_plan_editorial_client.close()
         if owned_resource_planning_client:
             owned_resource_planning_client.close()
+        if art_gateway is not None:
+            art_gateway.client.close()
         if owned_film_client:
             owned_film_client.close()
         if owned_film_renderer is not None:
@@ -1389,6 +1401,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.batch_store, app.state.batch_workflow = batch_store, batch_workflow
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
     app.state.character_studies = character_studies
+    app.state.directions = directions
     app.state.production_animatic_store = production_animatic_store
     app.state.production_review_store = production_review_store
     app.state.production_revision_budget_store = production_revision_budget_store
@@ -1512,6 +1525,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     register_word_alignment_routes(app, store=store, runs=production_run_store, identity=identity, mutation=mutation)
     from .character_studies_http import register_character_routes
     register_character_routes(app, character_studies, identity, human_mutation, idempotency)
+    direction_routes(app, directions, identity, human_mutation, idempotency)
 
     from .production_status_http import register_production_status_routes
     register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,
@@ -1661,8 +1675,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return dict(project=store.set_project_deleted(owner, project_id, body.expected_revision, deleted=False))
 
     @app.post('/api/projects')
-    def create_project(body: ProjectFields, owner=Depends(mutation)):
-        fields = body.model_dump(exclude={'workflow_mode', 'audio_mode'})
+    def create_project(body: ProjectFields, request: Request, owner=Depends(mutation)):
+        fields = body.model_dump(exclude={'workflow_mode', 'audio_mode', 'auto_publish_cast'})
+        if body.auto_publish_cast:
+            require_workflow_human(request)
+            if body.workflow_mode != 'automatic':
+                raise ServiceError('direction_automatic_consent_required',422)
+            fields['auto_publish_cast'] = True
         if fields.get('series_id') is None:
             fields.pop('series_id', None)
         fields['production_mode'] = body.production_mode or ('motion' if motion_gate else 'static')
@@ -1750,6 +1769,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     workflow_brief_revision=revision, workflow_brief_generation=revision,
                     workflow_needs_plan=bool(project.get('joint_plan')))
                 project.pop('workflow_automation', None)
+                project.pop('auto_publish_cast', None)
                 project.pop('workflow_brief_draft', None)
                 project.pop('workflow_brief_draft_revision', None)
                 store._save(db, project)

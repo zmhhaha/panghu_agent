@@ -45,8 +45,38 @@ def art_sheet(design):
 PICKS = (0,10,29,39,44,50,54,62,70,79,85,95)
 
 
+def sample_frames(design):
+    if 'motion' in design.get('acting', {}):
+        from .character_story import picks
+        return picks(design['acting']['motion'])
+    return PICKS
+
+
+def _story_sheet(design, samples):
+    """Include the full stage so an initially distant prop stays visible."""
+    from .character_story import skeleton, track
+    sheet = Image.new('RGB', (4*568, 3*210), '#352941')
+    p, rows = design['proportions'], track(design)
+    for n, frame in enumerate(sample_frames(design)):
+        full = Image.open(BytesIO(samples[frame])).convert('RGB')
+        row = rows[frame]
+        phase = sample_acting(design['acting'], frame)
+        left, right = skeleton(p, row)[::2]
+        x = round(left[0][0]+right[0][0]+2*(phase['headX']+2*row[1]/100))
+        y = round(2*(left[0][1]-3+phase['headY'])-.9*p['headHeight'])
+        u, v = n%4*568, n//4*210
+        sheet.paste(full.resize((368,207), Image.Resampling.NEAREST), (u,v))
+        head = full.crop((x-80,y-80,x+80,y+80))
+        sheet.paste(head.resize((194,194), Image.Resampling.NEAREST), (u+371,v+6))
+    out = BytesIO()
+    sheet.save(out,'PNG')
+    return out.getvalue()
+
+
 def acting_sheet(design, samples):
     """Crop actual take frames so review cannot substitute a separate portrait."""
+    if 'motion' in design['acting']:
+        return _story_sheet(design, samples)
     sheet = Image.new('RGB',(4*458,3*266),'#352941')
     p = design['proportions']
     marks = rig._walkthrough(p, 1)

@@ -174,10 +174,29 @@ class FormalWorkflow:
             self.plans.adopt(owner, project_id, dict(expected_revision=project['revision'],
                 version_id=version_id, expected_head_version_id=None))
             return
+        body = dict(expected_revision=project['revision'], joint_plan_version_id=version_id)
+        direction = (project.get('joint_plan') or {}).get('direction')
+        if direction and direction.get('lead'):
+            job = self.runs.directions.create(owner, project_id,
+                dict(publish_cast=project.get('auto_publish_cast',False), expected_revision=project['revision']),
+                'formal-direction:' + project_id + ':' + version_id)
+            if not job['current'] or job['status'] == 'failed':
+                self._fail(owner, project_id, job.get('error') or 'direction_changed', phase='production')
+                return
+            if job['status'] != 'ready':
+                if job['phase']=='publication' and not job['intent']['publish_cast']:
+                    self._status(owner,project_id,state='waiting',phase='production',error='direction_cast_required')
+                else:
+                    self._status(owner, project_id, phase='production')
+                return
+            body['direction_id'] = job['id']
+        if direction:
+            body['production_scope'] = {'mode':'automatic'}
+        if project.get('workflow_brief_audio_mode') == 'silent':
+            body['audio_mode'] = 'silent'
         self._status(owner, project_id, phase='production')
         self.production_run_workflow.require_enabled()
-        self.runs.start(owner, project_id, dict(expected_revision=project['revision'],
-            joint_plan_version_id=version_id), run_key)
+        self.runs.start(owner, project_id, body, run_key)
 
     def _advance_run(self, owner, project_id, run):
         if run['status'] in RUN_ACTIVE or run.get('draining'):

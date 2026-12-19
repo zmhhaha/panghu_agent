@@ -68,6 +68,26 @@ def creative_result(document, *, split=False):
     return make_creative_result(document, dict(script=script, narration=narration, storyboard=storyboard))
 
 
+def direct_track(shots):
+    return dict(guide=dict(style='Blue task cards', continuity='Hold screen direction', assets=[]), lead='',
+                shots=[dict(shot_id=shot['shot_id'], action='Show the movement', blocking='Left to right',
+                            camera='Wide', actor=False, uses=[], handoff='Hold pose') for shot in shots])
+
+
+def test_single_shot_edit_keeps_other_director_notes_locked():
+    from video_workbench.joint_plan_store import JointPlanStore
+
+    shots = [dict(segment_id='s', shot_id=name) for name in ('open', 'close')]
+    original = dict(shots=shots, direction=direct_track(shots))
+    feedback = dict(previous_result=original, segment_id='s', shot_id='open')
+    change = deepcopy(original)
+    change['direction']['shots'][0]['camera'] = 'Low'
+    JointPlanStore._validate_targeted_step_revision('storyboard', change, feedback)
+    change['direction']['shots'][1]['camera'] = 'High'
+    with pytest.raises(ServiceError, match='outside_target'):
+        JointPlanStore._validate_targeted_step_revision('storyboard', change, feedback)
+
+
 class StagedGateway(Gateway):
     def __init__(self, step, *, rewrite=False, recording='single'):
         super().__init__()
@@ -105,7 +125,9 @@ class StagedGateway(Gateway):
                     dict(engine=option['engine'], reason='The assigned shot can use this module.',
                          case_package_sha256=None) for option in choices['options']
                 ]) for row in shots]
+            directed = 'direction' in stages['storyboard']
             return dict(schema_version=TECHNICAL_RESULT_SCHEMA,
+                **({'direction_work':dict(depth='direct',reason='No separate components')} if directed else {}),
                 input_sha256='0' * 64 if self.rewrite else input_sha256,
                 shot_selections=[dict(shot_id=row['shot_id'], rendering_choices=choices, layers=[],
                     resource_needs=[], implementation='Keep the card legible.') for row in shots],
@@ -415,6 +437,18 @@ def staged_profile(peer, gateway_class):
     peer.profile.update(profile=gateway_class.profile, engine='pi', runtime_revision='fixture',
         image_digest='sha256:' + 'a' * 64, execution_binding=dict(sha256='b' * 64, model_policy_sha256='c' * 64),
         model_request_limits=deepcopy(MODEL_LIMIT_CAPABILITY))
+
+
+@pytest.mark.parametrize('gateway_class',[StagedJointPlanCreativeStepGateway, StagedJointPlanTechnicalGateway])
+def test_director_preflight_requires_pi(gateway_class,tmp_path):
+    peer = Peer()
+    staged_profile(peer, gateway_class)
+    peer.profile.update(engine='other')
+    with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as agent:
+        adapter = SkillProductionAdapter(lambda owner: [], None, tmp_path / 'skill-freezes.db')
+        gateway = gateway_class(agent,adapter) if gateway_class is StagedJointPlanTechnicalGateway else gateway_class(agent)
+        with pytest.raises(ServiceError,match='joint_plan_staged_pi_required'):
+            gateway.binding(time.time()+60)
 
 
 @pytest.mark.parametrize('step, output_tokens', [

@@ -5,9 +5,8 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from . import character_acting as acting, character_art as art, character_rig as rig
-from .animation_lab_model import ModelError, VisualModel
 from .character_author import _model, _review
-from .character_pixel_media import art_sheet, PICKS
+from .character_pixel_media import art_sheet, sample_frames
 from .character_rehearsal import render_rehearsal
 from .production_layers import require
 
@@ -16,14 +15,18 @@ def design_artwork(brief, index, *, base=None, feedback=None, previous=None, cli
     return _commission(brief, index, base, feedback, previous, client, False)
 
 
-def perform_artwork(brief, index, *, base, feedback=None, previous=None, client=None):
+def perform_artwork(brief, index, *, base, feedback=None, previous=None, client=None, story_action=None):
     require(base and base.get('kind') in ('artwork', 'performance'), 'character_approval_required', 409)
     require(base['kind'] == 'performance' or base['review']['passed'] and base['geometry']['passed'],
             'character_approval_required', 409)
-    return _commission(brief, index, base, feedback, previous, client, True)
+    if story_action is None:
+        story_action = base.get('story_action')
+    require(story_action is None or type(story_action) is str and story_action.strip()
+            and len(story_action) <= 1600, 'character_brief_invalid', 422)
+    return _commission(brief, index, base, feedback, previous, client, True, story_action)
 
 
-def _commission(brief, index, base, feedback, previous, client, performance):
+def _commission(brief, index, base, feedback, previous, client, performance, story_action=None):
     kind = 'performance' if performance else 'artwork'
     task = dict(brief=brief, candidate=index+1)
     image = None
@@ -41,14 +44,22 @@ def _commission(brief, index, base, feedback, previous, client, performance):
                 == base['geometry']['module_sha256'], 'character_snapshot_changed', 409)
     author_prompt = acting.ACTING_PROMPT if performance else art.PROMPT
     review_prompt = acting.ACTING_REVIEW if performance else acting.ART_REVIEW
+    if story_action:
+        from . import character_story
+        author_prompt, review_prompt = character_story.PROMPT, character_story.REVIEW
+        task.update(story_action=story_action, reach=character_story.dimensions(original['proportions']))
     calls, attempts = [], []
-    model = client or VisualModel.from_env(timeout=120)
+    model = client
     try:
         for revision in range(2):
             try:
-                value = _model(model, author_prompt, task, image, calls)
+                value = _model(model, kind, author_prompt, task, image, calls)
                 if performance:
                     design = dict(original, acting=acting.validate_acting(value))
+                    require(('motion' in design['acting']) == bool(story_action),
+                            'character_acting_invalid_motion', 422)
+                    if story_action:
+                        rig.rehearsal_code(design)
                 else:
                     design = art.validate_artwork(value)
                     if previous:
@@ -65,30 +76,31 @@ def _commission(brief, index, base, feedback, previous, client, performance):
                 geometry = rig.geometry_report(design)
                 image, video = render_rehearsal(design)
                 source = rig.compile_module(design).encode()
-                review_input = dict(brief=brief, feedback=feedback, frames=PICKS)
+                review_input = dict(brief=brief, feedback=feedback, frames=sample_frames(design))
+                if story_action:
+                    review_input.update(story_action=story_action, contact_frames=geometry['contact_frames'])
             else:
                 image, video, source = art_sheet(design), b'', b''
                 geometry = dict(scope='artwork_preflight', passed=True,
                                 module_sha256=sha256(rig.compile_module(design).encode()).hexdigest())
                 review_input = dict(brief=brief, feedback=feedback)
-            review = _review(_model(model, review_prompt, review_input, image, calls))
+            review = _review(_model(model, 'performance-review' if performance else 'art-review', review_prompt, review_input, image, calls))
             candidate = dict(kind=kind, id=uuid4().hex, label=('表演试演' if performance else '原画 '+'AB'[index]),
                              design=design, design_sha256=digest(design), geometry=geometry,
                              poster=image, poster_sha256=sha256(image).hexdigest(),
                              video=video, video_sha256=sha256(video).hexdigest(),
                              source=source, source_sha256=sha256(source).hexdigest(),
                              review=review, revisions=revision)
+            if story_action:
+                candidate.update(story_action=story_action, label='剧情试演')
             attempts.append(candidate)
             if geometry['passed'] and review['passed']:
                 break
             task.update(previous_design=design, review=review, geometry=geometry)
-    except (ModelError, json.JSONDecodeError, ServiceError) as exc:
+    except (json.JSONDecodeError, ServiceError) as exc:
         if not attempts:
             raise
         attempts[-1]['repair_error'] = getattr(exc, 'code', 'character_revision_failed')
-    finally:
-        if client is None:
-            model.close()
     result = attempts[-1]
     result['calls'] = calls
     result['history'] = [{k: v for k,v in row.items() if k not in ('poster','video','source')}

@@ -16,7 +16,7 @@ import time
 from .contracts import ServiceError, canonical_bytes
 from .profiles.video import _read, decode_video_json
 from .profiles.video_animation_film_module_mixed_contract import (
-    OUTPUT_MAX_BYTES, _normalize_module, validate_module,
+    OUTPUT_MAX_BYTES, art_paths, art_sources, scene_draft,
 )
 from .runtime.adapter import PiRuntime
 
@@ -58,6 +58,8 @@ class FilmPreview:
         self.remaining = RENDERS
         self.pending, self.unavailable = [], set()
         self.character_draws = {}
+        self.studies = set()
+        self.scene_draws = {}
         self.closed = threading.Event()
         self.thread = self.listener = self.process = self.home = self.launch = None
         self.lock = threading.Lock()
@@ -116,8 +118,17 @@ class FilmPreview:
             return dict(error='preview_timeout')
         if self.remaining <= 0:
             return dict(error='preview_budget_exhausted')
-        if type(request) is not dict or set(request) != {'output_sha256', 'frames'}:
+        if type(request) is not dict or set(request) - {'components'} != {'output_sha256', 'frames'}:
             return dict(error='preview_invalid_request')
+        paths = art_paths(self.context)
+        study = 'components' in request
+        if study:
+            ids = request['components']
+            if (type(ids) is not list or not 1 <= len(ids) <= len(paths)
+                    or any(type(key) is not str or key not in paths for key in ids)
+                    or len(set(ids)) != len(ids)):
+                return dict(error='preview_invalid_request')
+            paths = {key: paths[key] for key in ids}
         frames = request['frames']
         if (type(frames) is not list or not 1 <= len(frames) <= 6
                 or any(type(i) is not int or not 0 <= i < self.end_frame - self.start_frame for i in frames)
@@ -128,15 +139,33 @@ class FilmPreview:
             checksum = sha256(raw).hexdigest()
             if request['output_sha256'] != checksum:
                 return dict(error='preview_file_changed')
-            module = decode_video_json(raw)['module']
-            validate_module(_normalize_module(module), context=self.context)
+            draft = decode_video_json(raw)['module']
+            if study:
+                # A first sketch needs neither a working scene nor its dependencies.
+                # Supply only the requested sources and the controller's own entry.
+                pinned = self.context['art_direction']['components']
+                files = {path: pinned[key]['source'] for key, path in paths.items() if key in pinned}
+                if type(draft['files']) is not dict:
+                    raise ValueError()
+                files.update(draft['files'])
+                files = art_sources(self.context, files, paths)
+                target = self.context['target']
+                module = dict(namespace=target['namespace'], module_id=target['module_id'],
+                    scene_id=self.context['scene']['scene_id'], role='scene', engine='canvas',
+                    film_sha256=self.context['film_context']['film_sha256'], states=dict(entry={}, exit={}),
+                    entry='modules/' + target['namespace'] + '/study.mjs', assets=[], files=files)
+            else:
+                module = scene_draft(draft, self.context)
+                del module['files_sha256']
         except (ValueError, KeyError, TypeError, RecursionError, ServiceError):
             return dict(error='preview_invalid_draft')
         self.remaining -= 1
         try:
             payload = dict(module=module, frames=frames,
                 start_frame=self.start_frame, end_frame=self.end_frame, assets=self.context['assets'])
-            characters = self.context['constraints'].get('online_characters')
+            if paths:
+                payload['art'] = dict(paths=list(paths.values()), study=study)
+            characters = None if study else self.context['constraints'].get('online_characters')
             if characters:
                 payload['online_characters'] = characters
             result = self._render(canonical_bytes(payload))
@@ -147,7 +176,7 @@ class FilmPreview:
                     # to the production renderer. Never waive broken image pins.
                     from .film_preview_renderer import LIBRARIES
                     supplied = characters['sources'] if characters else {}
-                    if (not (characters and characters['required'])
+                    if (not paths and not (characters and characters['required'])
                             and set(module['assets']) - LIBRARIES.keys() - supplied.keys()):
                         self.unavailable.add(checksum)
                     else:
@@ -164,8 +193,24 @@ class FilmPreview:
                     for name, seen in drawn.items()):
                 raise ValueError()
             row = dict(output_sha256=checksum, frames=frames, image_sha256s=_image_hashes(images))
-            self.pending.append((row, drawn))
-            return dict(images=images, remaining=self.remaining)
+            art_draws = result.get('art_draws', {})
+            if type(art_draws) is not dict or any(
+                    path not in paths.values() or type(seen) is not list or not seen
+                    or any(type(n) is not int or n not in frames for n in seen)
+                    for path, seen in art_draws.items()):
+                raise ValueError()
+            if study:
+                row['components'] = ids
+            art = {path: sha256(module['files'][path].encode()).hexdigest() for path in art_draws}
+            self.pending.append((row, drawn, art))
+            reply = dict(images=images, remaining=self.remaining)
+            if paths:
+                reply['painted'] = [key for key, path in paths.items() if path in art]
+                if not study:
+                    pinned = self.context['art_direction']['components']
+                    reply['needs_study'] = [key for key, path in paths.items() if key not in pinned
+                        and (path, sha256(module['files'][path].encode()).hexdigest()) not in self.studies]
+            return reply
         except (OSError, ValueError, KeyError, TypeError, RecursionError, ServiceError):
             return dict(error='preview_renderer_unavailable')
 
@@ -211,10 +256,16 @@ class FilmPreview:
                       and part['mimeType'] == 'image/jpeg']
             row = dict(output_sha256=details['output_sha256'], frames=details['frames'],
                        image_sha256s=_image_hashes(images))
-            pos = next(i for i, (candidate, _) in enumerate(self.pending) if candidate == row)
-            _, drawn = self.pending.pop(pos)
+            if 'components' in details:
+                row['components'] = details['components']
+            pos = next(i for i, (candidate, _, _) in enumerate(self.pending) if candidate == row)
+            _, drawn, art = self.pending.pop(pos)
         except (KeyError, TypeError, ValueError, StopIteration):
             raise ServiceError('film_preview_receipt_mismatch', 409) from None
+        if 'components' in row:
+            self.studies.update(art.items())
+        elif art:
+            self.scene_draws.setdefault(row['output_sha256'], {}).update(art)
         if drawn:
             # Never trust author-supplied counters. Only credit the browser's
             # own observations after the exact preview has reached the tool.
@@ -226,12 +277,20 @@ class FilmPreview:
     def verify_final(self):
         checksum = sha256(_read(self.workspace, 'output.json', OUTPUT_MAX_BYTES)).hexdigest()
         if checksum not in self.unavailable and not any(
-                row['output_sha256'] == checksum for row in self.profile.film_preview_receipts):
+                row['output_sha256'] == checksum and 'components' not in row
+                for row in self.profile.film_preview_receipts):
             raise ServiceError('film_preview_final_draft_unseen', 409)
         characters = self.context['constraints'].get('online_characters')
         if (characters and characters['required']
                 and not characters['sources'].keys() <= self.character_draws.get(checksum, {}).keys()):
             raise ServiceError('film_preview_character_not_drawn', 409)
+        painted = self.scene_draws.get(checksum, {})
+        for key, path in art_paths(self.context).items():
+            if path not in painted:
+                raise ServiceError('film_preview_art_not_drawn', 409)
+            if (key not in self.context['art_direction']['components']
+                    and (path, painted[path]) not in self.studies):
+                raise ServiceError('film_preview_art_unseen', 409)
 
     def stop(self):
         # Close admission *before* the worker's independent two-UID stop proof.

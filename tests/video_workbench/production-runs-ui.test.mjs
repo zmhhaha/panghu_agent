@@ -31,7 +31,12 @@ function harness() {
     selectionData:null,refreshes:0,transport:null,gitTransport:null,selectionTransport:null,refreshAction:null,changes:0,plays:0};
   let gitKey = 0, selectionKey = 0, studyKey = 0;
   const panel = createProductionRunsPanel({document:{getElementById:$,createElement:tag=>new Element(tag)},getContext:()=>state.context,
-    makeStudyKey:()=> 'study-key:' + ++studyKey, confirmPublish:()=>state.confirmPublish === true,
+    makeStudyKey:()=> 'study-key:' + ++studyKey, confirmPublish:message=>{
+      state.publishMessage=message;
+      return state.confirmPublish === true;
+    },
+    makeDirectionKey:()=> 'director:'+ ++studyKey,
+    confirmAbandon:()=>state.confirmAbandon === true,
     request:async(path,options={})=>{
       state.calls.push({path,options});
       if (path.includes('/production-workspace/git-previews')) {
@@ -107,6 +112,171 @@ const performanceStudy = () => study({id:'performance-a', mode:'perform', base_c
   candidates:[{...study().candidates[0], id:'perform-1', kind:'performance', artwork_candidate_id:'sun'}]});
 const action = (parent,text) => parent.children.find(n=>n.tagName==='button' && n.textContent===text);
 
+const directionJob = (overrides={}) => ({
+  id:'f'.repeat(32), status:'ready', phase:'ready', current:true, version:'approved-plan',
+  intent:{brief:'温暖的教室',lead:'短发',publish_cast:false}, ...overrides,
+});
+const directedPlan = (depth = 'performance') => ({
+  depth, reason:'沿用版式', sha256:'d'.repeat(64), lead:depth==='performance'?'短发学生':'',
+  plan:{guide:{style:'晨光',continuity:'保持朝右',assets:depth==='direct'?[]:[{id:'pen',kind:'prop',brief:'铅笔'}]},
+    scenes:[{action:'拿起铅笔',blocking:'先走两步',shots:[{at:0,camera:'全景'},{at:.45,camera:'手部特写'}],
+      uses:depth==='direct'?[]:['pen'],handoff:'看向窗外'}]},
+});
+
+async function openDirectionPanel(h, items=[], depth='performance', mode='manual') {
+  h.state.context.workflowView='assets';
+  h.state.context.project.workflow_mode=mode;
+  h.state.context.project.joint_plan.direction=directedPlan(depth);
+  h.state.transport=path=>path.endsWith('/directions')?{items}:h.state.data;
+  await h.load();
+  h.panel.render();
+  assert.equal(h.$('film-direction').hidden,false);
+  assert.equal(h.$('character-independent').hidden,true);
+  h.$('film-direction').open=true;
+  await h.$('film-direction').emit('toggle');
+}
+async function closeDirectionPanel(h){
+  h.$('film-direction').open=false;
+  await h.$('film-direction').emit('toggle');
+}
+
+test('adopted direction is displayed without a new brief or opt-in, only a lead needs a cast job', async () => {
+  assert.doesNotMatch(html,/id="(?:direction-brief|direction-lead|new-direction-[^"]+)"/);
+  for (const depth of ['assets','direct']) {
+    const h=harness();
+    h.state.data.runs=[run({id:'old',staged_plan:true,renderer_mode:'hyperframes-film',
+      joint_plan_version_id:'old',status:'completed'})];
+    await openDirectionPanel(h,[],depth);
+    assert.equal(h.state.calls.some(row=>row.path.endsWith('/directions')),false);
+    assert.equal(h.$('direction-performance').hidden,true);
+    assert.match(h.$('direction-detail').textContent,/沿用版式[\s\S]*晨光[\s\S]*先走两步[\s\S]*45% · 手部特写/);
+    assert.match(h.$('start-production-run').textContent,/导演方案试制第一段/);
+    assert.equal(h.$('production-team-budget').disabled,false);
+    if(depth==='assets') h.$('production-team-budget').value='5';
+    h.state.transport=()=>run();
+    await h.panel.start();
+    assert.deepEqual(posts(h).map(row=>row.options.body),[{expected_revision:4,joint_plan_version_id:'approved-plan',
+      production_scope:{mode:'trial'},...(depth==='assets'?{layer_team_budget:5}:{})}]);
+  }
+});
+
+test('a lead blocks trial until a rehearsal is published, with separate consent for automatic Git publication', async () => {
+  for(const allowed of [false,true]) {
+    const h=harness();
+    await openDirectionPanel(h);
+    assert.equal(h.$('direction-create').disabled,false);
+    assert.equal(h.$('direction-publish').checked,false);
+    assert.equal(h.$('start-production-run').disabled,true);
+    await h.panel.start();
+    assert.equal(posts(h).length,0);
+    h.$('direction-publish').checked=allowed;
+    h.state.transport=()=>directionJob({status:'active',phase:'artwork'});
+    await h.$('direction-create').emit('click');
+    await closeDirectionPanel(h);
+    assert.deepEqual(posts(h),[{path:'/api/v1/projects/p1/directions',options:{method:'POST',
+      body:{publish_cast:allowed,expected_revision:4},idempotencyKey:'director:1'}}]);
+    assert.equal(h.$('direction-create').disabled,true);
+    assert.equal(h.$('direction-publish').checked,false);
+    assert.equal(h.$('start-production-run').disabled,true);
+  }
+});
+
+test('the newest current ready cast starts a trial by default and excludes actors, teams and old footage', async () => {
+  const h=harness(), job=directionJob();
+  h.state.context.project.joint_plan.scene_adaptation={status:'ready'};
+  h.state.data.runs=[run({id:'old',staged_plan:true,renderer_mode:'hyperframes-film',
+    joint_plan_version_id:'old',status:'completed'})];
+  await openDirectionPanel(h,[directionJob({id:'invalid',current:false}),job,directionJob({id:'older'})]);
+  const choice=h.$('production-direction');
+  assert.deepEqual(choice.children.map(n=>n.value),[job.id,'older']);
+  assert.equal(choice.value,job.id);
+  assert.equal(h.$('production-team-budget').disabled,true);
+  assert.equal(h.$('production-character').disabled,true);
+  assert.equal(h.$('start-production-run').disabled,false);
+  h.state.transport=()=>run();
+  await h.panel.start();
+  assert.deepEqual(posts(h).map(row=>row.options.body),[{expected_revision:4,joint_plan_version_id:'approved-plan',
+    direction_id:job.id,production_scope:{mode:'trial'}}]);
+});
+
+test('the director explains a missing review release and uncertain paid outcomes', async () => {
+  for (const [error,message] of [['evaluation_skill_release_missing',/十一项技能目录/],
+                                ['art_studio_submission_pending',/避免重复计费/]]) {
+    const h=harness();
+    await openDirectionPanel(h,[directionJob({status:'failed',phase:'artwork',error})]);
+    assert.match(h.$('direction-status').textContent,message);
+    assert.equal(h.$('start-production-run').disabled,true);
+    assert.equal(posts(h).length,0);
+  }
+});
+
+test('an invalidated manual cast choice never silently switches characters or starts full production', async () => {
+  const h=harness(), job=directionJob(), other=directionJob({id:'other'});
+  await openDirectionPanel(h,[job,other]);
+  const pick=h.$('production-direction');
+  pick.value=other.id;
+  await pick.emit('change');
+  h.state.transport=()=>({items:[job,{...other,current:false}]});
+  await h.$('direction-refresh').emit('click');
+  assert.equal(h.$('production-direction-choice').hidden,false);
+  assert.equal(h.$('start-production-run').disabled,true);
+  await h.panel.start();
+  assert.equal(posts(h).length,0);
+  pick.value=job.id;
+  await pick.emit('change');
+  assert.equal(h.$('start-production-run').disabled,false);
+});
+
+test('automatic projects can inspect and manually publish the exact rehearsal without creating, abandoning or starting a run', async () => {
+  const h=harness();
+  await openDirectionPanel(h,[directionJob({phase:'publication',status:'active',perform_id:'performance-a'})],'performance','automatic');
+  assert.equal(h.$('production-direction-choice').hidden,true);
+  assert.equal(h.$('direction-cast').hidden,false);
+  assert.equal(h.$('direction-abandon').hidden,true);
+  assert.equal(h.$('direction-create-fields').hidden,true);
+  assert.match(h.$('direction-status').textContent,/发布后自动继续/);
+  h.state.transport=()=>({items:[drawing(),performanceStudy()]});
+  await h.$('direction-cast').emit('click');
+  await closeDirectionPanel(h);
+  assert.equal(h.$('character-history').value,'performance-a');
+  await h.panel.start();
+  assert.equal(posts(h).length,0);
+  const release=publish(h.$('character-candidates').children[0]);
+  assert.ok(release);
+  h.state.confirmPublish=true;
+  h.state.transport=()=>({...performanceStudy(),selected_candidate_id:'perform-1'});
+  await release.emit('click');
+  assert.match(h.state.publishMessage,/自动继续制作/);
+  assert.deepEqual(posts(h).map(({path,options})=>[path,options.body]),[
+    [studiesPath+'/performance-a/publish',{candidate_id:'perform-1'}]]);
+});
+
+test('only a pending manual release can be abandoned after explicit confirmation', async () => {
+  const h=harness(), waiting=directionJob({phase:'publication',status:'active',perform_id:'performance-a'});
+  await openDirectionPanel(h,[waiting]);
+  const abandon=h.$('direction-abandon');
+  assert.equal(abandon.hidden,false);
+  await abandon.emit('click');
+  assert.equal(posts(h).length,0);
+  h.state.confirmAbandon=true;
+  h.state.transport=()=>({...waiting,status:'abandoned'});
+  await abandon.emit('click');
+  assert.deepEqual(posts(h),[{path:'/api/v1/projects/p1/directions/'+waiting.id+'/abandon',
+    options:{method:'POST',body:{},idempotencyKey:'director:1'}}]);
+  assert.equal(abandon.hidden,true);
+  assert.equal(h.$('direction-cast').hidden,true);
+  assert.match(h.$('direction-status').textContent,/已保留/);
+  assert.equal(h.$('direction-create').disabled,false);
+  await abandon.emit('click');
+  assert.equal(posts(h).length,1);
+  for(const job of [{...waiting,status:'working'},{...waiting,intent:{...waiting.intent,publish_cast:true}}]){
+    h.state.transport=()=>({items:[job]});
+    await h.$('direction-refresh').emit('click');
+    assert.equal(abandon.hidden,true);
+  }
+  await closeDirectionPanel(h);
+});
+
 test('pixel artwork stops at the candidates until an approved design is explicitly chosen', async () => {
   const h=harness();
   await openCharacterPanel(h);
@@ -142,6 +312,33 @@ test('pixel artwork stops at the candidates until an approved design is explicit
   assert.ok(publish(movie));
   assert.equal(posts(h).length,2);
   assert.equal(h.$('production-character-choice').hidden,true);
+});
+
+test('story beat is scoped to the chosen artwork and editable on rehearsal revisions', async () => {
+  const h=harness(), source=drawing(), story='先看远处的笔，走近后再拿起';
+  await openCharacterPanel(h,[source]);
+  const first=h.$('character-candidates').children[0];
+  const field=card=>lookup(lookup(lookup(card,'div'),'label'),'textarea');
+  const input=field(first);
+  assert.equal(input.maxLength,1600);
+  input.value='  '+story+'  ';
+  await input.emit('input');
+  await lookup(lookup(first,'a'),'img').emit('load');
+  h.state.transport=()=>({...performanceStudy(),story_action:story});
+  await action(first,'选定此款并开始试演').emit('click');
+  assert.deepEqual(posts(h)[0].options.body,{brief:source.brief, count:1, mode:'perform',
+    base_candidate_id:'sun', story_action:story});
+  const movie=h.$('character-candidates').children[0];
+  assert.equal(field(movie).value,story);
+  assert.match(h.$('character-brief-view').textContent,/先看远处/);
+  field(movie).value='把笔再移远一点';
+  await field(movie).emit('input');
+  const feedback=lookup(lookup(movie,'label'),'textarea');
+  feedback.value='走过去';
+  await feedback.emit('input');
+  await action(movie,'修订表演并重新试演').emit('click');
+  assert.deepEqual(posts(h)[1].options.body,{brief:source.brief, count:1, mode:'perform',
+    base_candidate_id:'perform-1', story_action:'把笔再移远一点', feedback:'走过去'});
 });
 
 test('art revisions create only artwork and performance revisions keep the chosen art', async () => {

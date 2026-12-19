@@ -8,11 +8,37 @@ from agent_service.contracts import digest
 from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
 from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from test_joint_plan_api import Gateway, start
+from test_film_creation_revision_input import reconfigure
 from test_production_film_runs import env, OWNER
-from test_staged_joint_plan_api import StagedGateway
+from test_staged_joint_plan_api import StagedGateway, direct_track
 from test_staged_silent_candidate import staged
 from video_workbench.app import create_app
-from video_workbench.staged_silent_candidate import CANDIDATE_SCHEMA, SKIPPED_NARRATION
+from video_workbench.direction_studio import adopted_direction
+from video_workbench.mixed_rendering import default_choices
+from video_workbench.staged_silent_candidate import CANDIDATE_SCHEMA, SKIPPED_NARRATION, make_silent_candidate
+
+
+def test_silent_late_actor_handoff_keeps_opening_svg_and_routes_only_the_performance_to_canvas(staged):
+    content, outputs = staged
+    content['planning_input']['allowed_engines'].append('canvas')
+    caps = content['rendering_capabilities']
+    caps['available_engines'].append('canvas')
+    caps['routes'].append(dict(caps['routes'][0], engine='canvas'))
+    board, tech = outputs['storyboard'], outputs['technical']
+    board['direction'] = dict(direct_track(board['shots']), lead='Child receiving the task card')
+    board['direction']['shots'][-1]['actor'] = True
+    tech['direction_work'] = dict(depth='performance', reason='Only the last shot has a performer')
+    tech['shot_selections'][-1]['rendering_choices'] = default_choices(['canvas'])
+    tech['scene_groups'][-1]['rendering_choices'] = default_choices(['canvas'])
+    tech['scene_groups'][-1]['options'][0]['engine'] = 'canvas'
+    handoff = make_silent_candidate(content, outputs)['handoff']
+    project = dict(joint_plan=dict(direction=handoff['direction']),
+                   scenes=[dict(id=s['scene_id'], title=s['title']) for s in handoff['film']['scenes']])
+    frozen = adopted_direction(project)
+    assert frozen == handoff['direction']
+    assert [r['actor'] for r in frozen['plan']['scenes']] == [False, True]
+    assert [s['at'] for s in frozen['plan']['scenes'][0]['shots']] == [0, 0.5]
+    assert handoff['resource_placements'][0]['scene_id'] == project['scenes'][0]['id']
 
 
 class SilentCreativeGateway(StagedGateway):
@@ -28,6 +54,7 @@ class SilentCreativeGateway(StagedGateway):
         assert step in {'script', 'storyboard'}
         output = deepcopy(self.outputs[step])
         if step == 'storyboard':
+            output['direction'] = direct_track(output['shots'])
             assert document['prior'][1]['result'] == SKIPPED_NARRATION
             output['visual_setting_sha256'] = visual_setting_sha256(
                 creative['planning_input'], document['prior'][0]['result'])
@@ -42,6 +69,7 @@ class SilentTechnicalGateway(StagedGateway):
     def collect(self, job_id, input_sha256, document):
         assert input_sha256 == digest(document)
         return dict(deepcopy(self.output), schema_version='video-joint-plan-silent-technical-result.v1',
+            direction_work=dict(depth='direct',reason='Draw in the shot'),
             input_sha256=input_sha256, resource_placements=[], resource_goals={}, skill_decisions=[],
             warnings=[], skill_tool_evidence_sha256='e' * 64)
 
@@ -54,6 +82,8 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
     creative = SilentCreativeGateway(outputs)
     technical = SilentTechnicalGateway(outputs['technical'])
     legacy, combined = Gateway(), StagedGateway('creative')
+    env.facade.creation = env.creation = reconfigure(env, profile_revision='2')
+    env.facade.identity = env.creation.configuration_sha256
     env.facade.git_preview_available = False
     env.facade.stop = lambda: None
     app = create_app(db_path=env.store.path, local_mode=True, background=False, motion_enabled=True,
@@ -132,6 +162,8 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         assert adopted.status_code == 200, adopted.text
         project = client.get(path).json()
         assert all(not scene['narration'] for scene in project['scenes'])
+        assert project['joint_plan']['direction'] == candidate['handoff']['direction']
+        assert project['joint_plan']['direction']['depth'] == 'direct'
         started = client.post(path + '/production-runs',
             json=dict(expected_revision=project['revision'], joint_plan_version_id=version_id),
             headers={'Idempotency-Key': 'silent-brief-production'})

@@ -9,6 +9,19 @@ from video_workbench.production_revision_evidence import (GROUP_ITEM_SCHEMA, GRO
 from video_workbench.production_shot_previews import ProductionShotPreviews
 
 
+def test_middle_pose_and_neighbors_cover_ordinary_and_beat_findings_together():
+    from video_workbench.production_revision_evidence import revision_issues, revision_selection
+    frames = [dict(frame_id=str(n), time_seconds=n/24) for n in (48, 60, 96, 107, 108, 109, 120, 140)]
+    issues = revision_issues([dict(severity='minor', problem='衣摆露底', frame_ids=['96', '108', '120'])],
+        [dict(id='spatial', status='insufficient_evidence', frame_ids=[])],
+        [dict(beat_id='open', beat_status='needs_revision', reason='书本离手',
+              evidence_frame_ids=['48', '60', '140'])])
+    assert [row['source'] for row in issues] == ['ordinary', 'beat']
+    selected = revision_selection(issues, frames)
+    assert selected['frame_ids'] == ['60', '107', '108', '109']
+    assert selected['covered_issue_indices'] == [0, 1]
+
+
 def test_blocking_issues_get_a_frame_before_extra_or_minor_frames():
     issues = [
         dict(severity='minor', frame_ids=['minor-1']),

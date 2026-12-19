@@ -59,7 +59,7 @@ def _validate_visual_beats(shot, cue_ids):
 
 def validate_silent_storyboard(board, script, source):
     required = {'visual_setting_sha256', 'shots'}
-    _require(type(board) is dict and required <= set(board) <= required | {'wikiskill_uses'},
+    _require(type(board) is dict and required <= set(board) <= required | {'wikiskill_uses','direction'},
              'joint_plan_silent_storyboard_invalid')
     _require(board['visual_setting_sha256'] == visual_setting_sha256(source, script),
              'joint_plan_storyboard_visual_setting_mismatch')
@@ -91,6 +91,9 @@ def validate_silent_storyboard(board, script, source):
             previous_exit = shot['exit_state']
             _validate_visual_beats(shot, cue_ids)
         _require(end == frames, 'joint_plan_silent_shot_clock_invalid')
+    if 'direction' in board:
+        from .video_joint_plan_direction import validate_direction
+        validate_direction(board, source)
     return board
 
 

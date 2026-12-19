@@ -47,7 +47,7 @@ OutputSchema = Literal['text-output.v1', 'ppt-plan_initial-output.v1', 'ppt-plan
     'video-joint-plan-output.v1', 'video-resource-plan-output.v1',
     'video-joint-plan-output.v2', 'video-resource-plan-output.v2',
     'video-joint-plan-creative-output.v1', 'video-joint-plan-editorial-review-output.v1',
-    'video-animation-collaboration-output.v1',
+    'video-animation-collaboration-output.v1', 'video-art-studio-output.v1',
     'video-picture-learning-author-output.v1', 'video-picture-learning-review-output.v1',
     'video-picture-learning-review-output.v2',
     'video-reference-learning-author-output.v1', 'video-reference-learning-review-output.v1']
@@ -199,9 +199,13 @@ class ToolEnvironment(_Record):
         from .skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_PREVIEW_TOOLS, TOOL_SCOPE,
                                   skill_tools_environment_revision)
         if self.name == FILM_PREVIEW_ENVIRONMENT_NAME:
+            # Preserve existing bindings during upgrade. A worker still verifies
+            # the exact extension revision bundled in its own image before launch.
+            data = self.model_dump(mode='json')
             if (set(self.tools) != TOOL_SCOPE.union(FILM_PREVIEW_TOOLS)
                     or self.capabilities != ('video-animation-film-module-output.v2',)
-                    or self.revision != skill_tools_environment_revision(self.model_dump(mode='json'))):
+                    or self.revision not in {skill_tools_environment_revision(data),
+                                             skill_tools_environment_revision(data, original_preview=True)}):
                 raise ValueError('Film preview requires the measured extension and exact author tool scope')
         elif len(self.tools) > 6 or set(self.tools).intersection(FILM_PREVIEW_TOOLS):
             raise ValueError('Invalid tools outside the film preview environment')

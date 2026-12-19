@@ -22,6 +22,10 @@ def review_task_matches(profile, task, expected):
         return False
     if FIELD not in task:
         return task == expected
+    if profile == 'video.art-studio.v1':
+        from agent_service.profiles import implementation
+        implementation(profile).validate_task(task)
+        return {key:value for key,value in task.items() if key != FIELD} == expected
     if profile not in REVIEW_SKILLS or set(task) != set(expected) | {FIELD}:
         return False
     if {key: value for key, value in task.items() if key != FIELD} != expected:

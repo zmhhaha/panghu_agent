@@ -121,12 +121,13 @@ def test_assessment_requires_actual_output_evidence_and_all_dimensions():
         skills.validate_aesthetics(dict(aesthetics=report), frames)
 
 
-def test_compiler_checks_source_manifest_and_freezes_all_nine(tmp_path, monkeypatch):
-    fixture = repository(tmp_path/'fixture')
+@pytest.mark.parametrize('names', skills.COMBINED_RELEASES, ids=['nine','eleven'])
+def test_compiler_checks_source_manifest_and_freezes_complete_release(tmp_path, monkeypatch, names):
+    fixture = repository(tmp_path/'fixture', names=names)
     commit = 'b'*40
     raw = {}
     rows = []
-    for name in sorted(skills.CURRENT_SKILLS):
+    for name in sorted(names):
         prefix = 'skills/evaluation/'+name
         package = fixture.freeze(name)
         files = dict(package['files'], **{'provenance.json': '{}'})
@@ -147,7 +148,58 @@ def test_compiler_checks_source_manifest_and_freezes_all_nine(tmp_path, monkeypa
 
     monkeypatch.setattr(evaluation_skill_release, '_git', git)
     report = evaluation_skill_release.build_release(tmp_path,tmp_path/'built',commit=commit,combined_reviews=True)
-    assert set(report['skills']) == skills.CURRENT_SKILLS and report['model_requests'] == 0
+    assert set(report['skills']) == names and report['model_requests'] == 0
+    if names == skills.CURRENT_SKILLS:
+        raw['catalog.json'] = canonical_bytes(dict(schema='panghu.skills.catalog.v1',
+            skills=[row for row in rows if row['id'] != skills.PERFORMANCE_SKILL_ID]))
+        with pytest.raises(ServiceError, match='source_catalog_invalid'):
+            evaluation_skill_release.build_release(tmp_path,tmp_path/'partial',commit=commit,combined_reviews=True)
+        raw['catalog.json'] = canonical_bytes(dict(schema='panghu.skills.catalog.v1',skills=rows))
     raw['skills/evaluation/visual-aesthetics-review/references/calibration.md'] = b'out of date'
     with pytest.raises(ServiceError, match='source_catalog_changed'):
         evaluation_skill_release.build_release(tmp_path,tmp_path/'changed',commit=commit,combined_reviews=True)
+
+
+@pytest.mark.parametrize('name', sorted(skills.STUDIO_SKILLS))
+def test_studio_evaluation_loads_one_role_with_shared_aesthetics(tmp_path, name):
+    repo = repository(tmp_path)
+    frozen = repo.freeze(name)
+    host = 'Preserve the immutable result contract. Cite the supplied sheet.'
+    prompt, delivery = skills.render_studio_review(host, frozen, expected_skill_id=name)
+    assert prompt.startswith(host)
+    assert delivery['rendered_text_sha256'] == skills._sha(prompt.encode())
+    assert len(canonical_bytes(dict(input_sha256='f'*64, evaluation_skill_binding=frozen))) <= 32768
+    assert 'top-level aesthetics' in prompt
+    for package, detail in ((frozen,delivery),(frozen['aesthetics'],delivery['aesthetics'])):
+        assert detail['prompt_delivery_verified'] and detail['sha256'] == package['sha256']
+        assert detail['source_commit'] == frozen['source_commit']
+        for path in ('references/guidance.md', *skills.EXAMPLE_FILES):
+            assert prompt.count(package['files'][path]) == 1
+            assert path in detail['consumed_file_paths']
+    for role in (skills.STUDIO_SKILLS - {name}) | {'production-review'}:
+        with pytest.raises(ServiceError):
+            skills.render_studio_review(host, repo.freeze(role), expected_skill_id=name)
+    without = {k:v for k,v in frozen.items() if k not in {'aesthetics','sha256'}}
+    with pytest.raises(ServiceError, match='binding_invalid'):
+        skills.validate_binding(dict(without,sha256=digest(without)))
+    with pytest.raises(ServiceError, match='aesthetics_binding'):
+        skills.check_review_contract(dict(passed=True), frozen)
+    opinion = dict(passed=True,aesthetics=assessment('sheet'))
+    skills.check_review_contract(opinion,frozen)
+    skills.validate_aesthetics(opinion,[dict(frame_id='sheet',file_name='sheet.png')])
+    with pytest.raises(ServiceError, match='evidence_invalid'):
+        skills.validate_aesthetics(opinion,[dict(frame_id='different-sheet')])
+
+
+def test_legacy_combined_release_retains_original_pairs_without_studio_fallback(tmp_path):
+    original = repository(tmp_path/'old', names=skills.NINE_SKILLS)
+    for role in skills.SURFACES:
+        assert original.freeze(role)['aesthetics']['skill_id'] == skills.AESTHETICS_SKILL_ID
+    for role in skills.STUDIO_SKILLS:
+        assert not original.supports(role)
+        with pytest.raises(ServiceError, match='release_missing') as error:
+            original.freeze(role)
+        assert error.value.status == 503
+    partial = repository(tmp_path/'partial', names=skills.NINE_SKILLS | {skills.ART_DESIGN_SKILL_ID})
+    with pytest.raises(ServiceError, match='catalog_invalid'):
+        partial.freeze(skills.ART_DESIGN_SKILL_ID)

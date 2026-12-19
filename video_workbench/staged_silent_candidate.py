@@ -77,7 +77,9 @@ def _frame_placements(requests, shot_clock):
 def _project(content, outputs, read_package_sha256s):
     planning, capabilities = content['planning_input'], content['rendering_capabilities']
     script, board, technical = (outputs[name] for name in ('script', 'storyboard', 'technical'))
-    _fields(technical, {'shot_selections', 'scene_groups', 'resource_placements'})
+    directed = 'direction' in board
+    _fields(technical, {'shot_selections', 'scene_groups', 'resource_placements'}
+            | ({'direction_work'} if directed else set()))
     resources = technical['resource_placements']
     _require(type(resources) is list and len(resources) <= 96 and all(type(row) is dict for row in resources),
              'joint_plan_silent_resource_placement_invalid')
@@ -132,9 +134,13 @@ def _project(content, outputs, read_package_sha256s):
              'video_reference_not_in_input')
     facts = build_staged_fact_review(planning, dict(stages=[dict(step='script', result=script)]),
         dict(scenes=fact_scenes), scene_adaptation=dict(scenes=mapping), locked_facts=content['brief'].get('locked_facts'))
-    return dict(schema_version=HANDOFF_SCHEMA, film=film, film_sha256=film_sha256, fps=FPS, frame_count=cursor,
+    result = dict(schema_version=HANDOFF_SCHEMA, film=film, film_sha256=film_sha256, fps=FPS, frame_count=cursor,
         scene_mapping=mapping, shot_clock=shot_clock,
         resource_placements=_frame_placements(resources, shot_clock), fact_review=facts)
+    if directed:
+        from agent_service.profiles.video_joint_plan_direction import compile_direction
+        result['direction'] = compile_direction(board, technical)
+    return result
 
 
 def make_silent_candidate(content, outputs, *, read_package_sha256s=()):

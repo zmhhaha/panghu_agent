@@ -82,9 +82,78 @@ def _contexts(request):
     return result
 
 
+def _artboard(paths):
+    """Render every selected source on a separate, full-resolution Canvas2D surface."""
+    imports = [f"import {{draw as d{i}}} from '/project/{name}';" for i, name in enumerate(paths)]
+    draws = ','.join('d' + str(i) for i in range(len(paths)))
+    return '\n'.join(imports) + '\nconst brushes=[' + draws + """]; const contexts=[];
+    export function mount(root){
+      const cols=Math.ceil(Math.sqrt(brushes.length)), rows=Math.ceil(brushes.length/cols);
+      for(let i=0;i<brushes.length;i++){
+        const c=document.createElement('canvas');
+        c.width=1280; c.height=720;
+        Object.assign(c.style,{position:'absolute',width:1280/cols+'px',height:720/cols+'px',
+          left:(i%cols)*1280/cols+'px',top:(Math.floor(i/cols)+(cols-rows)/2)*720/cols+'px',
+          background:'#e2e5e8',outline:'1px solid #69727b'});
+        root.appendChild(c); contexts.push(c.getContext('2d'));
+      }
+    }
+    export function renderAt(frame){
+      contexts.forEach((ctx,i)=>{ctx.reset();brushes[i](ctx,frame,{});});
+    }
+    export function dispose(){for(const ctx of contexts) ctx.canvas.remove();}
+    """
+
+
+# Keep this probe in the preview host. The committed modules contain only author source.
+# Check changes to an attached canvas, not an author-supplied "drawn" flag.
+ART_PROBE = b"""
+const apply=Reflect.apply, pixels=CanvasRenderingContext2D.prototype.getImageData;
+const attr=(cls,key)=>Object.getOwnPropertyDescriptor(cls.prototype,key).get;
+const canvasOf=attr(CanvasRenderingContext2D,'canvas'),connected=attr(Node,'isConnected');
+const width=attr(HTMLCanvasElement,'width'),height=attr(HTMLCanvasElement,'height');
+const bounds=Element.prototype.getBoundingClientRect, style=window.getComputedStyle;
+export function instrument(brush) {
+  let calls=0;
+  function draw(ctx,...args) {
+    const canvas=apply(canvasOf,ctx,[]), w=apply(width,canvas,[]), h=apply(height,canvas,[]);
+    const rect=apply(bounds,canvas,[]), css=style(canvas);
+    if(!apply(connected,canvas,[]) || !w || !h || w>4096 || h>4096 || !rect.width || !rect.height
+      || rect.left>=1280 || rect.top>=720 || rect.right<=0 || rect.bottom<=0
+      || css.visibility==='hidden' || css.opacity==='0') return brush(ctx,...args);
+    const before=apply(pixels,ctx,[0,0,w,h]).data;
+    const result=brush(ctx,...args);
+    if(result && typeof result.then==='function') throw Error();
+    const after=apply(pixels,ctx,[0,0,w,h]).data;
+    for(let i=0;i<before.length;i++) if(before[i]!==after[i]) {calls++;break;}
+    return result;
+  }
+  return {draw,read:()=>calls};
+}
+"""
+
+
 def _resources(request):
     module, allowed = request['module'], request['assets']
     files, entry, names = module['files'], module['entry'], module['assets']
+    art_paths = []
+    if 'art' in request:
+        art = request['art']
+        _require(type(art) is dict and set(art) == {'paths', 'study'}
+                 and type(art['study']) is bool and module['engine'] == 'canvas'
+                 and type(art['paths']) is list and 1 <= len(art['paths']) <= 8
+                 and type(files) is dict)
+        art_paths = art['paths']
+        prefix = 'modules/' + module['namespace'] + '/art/'
+        _require(all(type(path) is str and path.startswith(prefix)
+                 and re.fullmatch(r'[a-z][a-z0-9_-]{0,47}\.mjs', path[len(prefix):])
+                 and path in files and type(files[path]) is str
+                 and len(files[path].encode()) <= 128 * 1024 for path in art_paths)
+                 and len(set(art_paths)) == len(art_paths) and entry not in art_paths)
+        if art['study']:
+            _require(set(files) == set(art_paths) and names == [] and 'online_characters' not in request
+                     and entry == 'modules/' + module['namespace'] + '/study.mjs')
+            files = {**files, entry: _artboard(art_paths)}
     _require(type(files) is dict and 1 <= len(files) <= 32
              and len({name.casefold() for name in files}) == len(files)
              and entry in files and entry.endswith('.mjs')
@@ -100,6 +169,16 @@ def _resources(request):
         total += len(raw)
         _require(0 < len(raw) <= 512 * 1024 and total <= 2 * 1024 * 1024)
         result[ORIGIN + '/project/' + name] = raw
+    for name in art_paths:
+        # Preload the observer before evaluating any authored source. Neither
+        # observer nor source is looked up on disk or by client-selected URL.
+        result[ORIGIN + '/project/__preview/observe.mjs'] = ART_PROBE
+        internal = '/project/__preview/' + name
+        result[ORIGIN + internal] = result[ORIGIN + '/project/' + name]
+        result[ORIGIN + '/project/' + name] = (
+            "import {instrument} from '/project/__preview/observe.mjs';\n"
+            f"import {{draw as brush}} from '{internal}';\n"
+            "export const {draw,read:characterDrawCount}=instrument(brush);").encode()
     for name, checksum in allowed.items():
         _path(name, 'assets/')
         _require(re.fullmatch('[0-9a-f]{64}', checksum))
@@ -254,12 +333,13 @@ def render(raw):
     try:
         _require(len(raw) <= MAX_REQUEST)
         request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
-        _require(type(request) is dict and set(request) - {'online_characters'} ==
+        _require(type(request) is dict and set(request) - {'online_characters', 'art'} ==
                  {'module', 'start_frame', 'end_frame', 'frames', 'assets'})
         frames = _contexts(request)
         resources = _resources(request)
         characters = request.get('online_characters', {})
-        required = characters['sources'] if characters.get('required') else ()
+        art_paths = request.get('art', {}).get('paths', [])
+        required = [*art_paths, *(characters['sources'] if characters.get('required') else ())]
     except PreviewError as exc:
         return {'error': str(exc)}
     except OSError:
@@ -275,7 +355,11 @@ def render(raw):
                 '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
             try:
-                return _capture(browser, resources, request['module']['entry'], frames, required)
+                result = _capture(browser, resources, request['module']['entry'], frames, required)
+                if art_paths:
+                    draws = result['character_draws']
+                    result['art_draws'] = {name: draws.pop(name) for name in art_paths if name in draws}
+                return result
             finally:
                 browser.close()
     except PreviewError as exc:

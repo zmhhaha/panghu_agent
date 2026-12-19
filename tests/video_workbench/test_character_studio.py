@@ -1,7 +1,6 @@
 """Exercise both commissions with real validators, painter compiler and snapshot boundaries."""
-import base64
+from copy import deepcopy
 from hashlib import sha256
-import json
 
 import pytest
 from agent_service.contracts import ServiceError
@@ -19,14 +18,12 @@ class Model:
     def __init__(self, *answers):
         self.answers, self.prompts = iter(answers), []
 
-    def review(self, messages):
-        text, *img = messages[-1]['content']
-        self.prompts.append((messages[0]['content'], json.loads(text['text']), bool(img)))
+    def execute(self, mode, system, task, poster):
+        self.prompts.append((system, deepcopy(task), bool(poster)))
         evidence = []
-        if img:
-            data = base64.b64decode(img[0]['image_url']['url'].split(',')[1])
-            evidence.append(dict(sha256=sha256(data).hexdigest(), model_request_completed=True))
-        return json.dumps(next(self.answers)), dict(model_image_evidence=dict(images=evidence))
+        if poster:
+            evidence.append(dict(sha256=sha256(poster).hexdigest(), model_request_completed=True))
+        return next(self.answers), dict(model_image_evidence=dict(images=evidence))
 
 
 PASS = dict(summary='造型完整', passed=True, issues=[])
@@ -80,8 +77,8 @@ def test_no_repaint_through_acting_or_palette_only_variant(painted):
 def test_art_review_must_receive_actual_sheet(monkeypatch):
     # A broken transport cannot create an approved asset.
     class Missing(Model):
-        def review(self, messages):
-            return super().review(messages)[0], {}
+        def execute(self, *args):
+            return super().execute(*args)[0], {}
     monkeypatch.setattr(studio, 'art_sheet', lambda d: b'art')
     with pytest.raises(ServiceError, match='review_evidence_missing'):
         studio.design_artwork('storybook', 0, client=Missing(artwork(),PASS))

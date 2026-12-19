@@ -150,6 +150,9 @@ def compile_module(design):
         before, rest = module.split('  // begin character painter\n')
         _, after = rest.split('  // end character painter\n')
         module = before + painter + '\n' + after
+        if 'motion' in checked.get('acting', {}):
+            from .character_story import module as story_module
+            module += story_module(checked) + '\n'
     else:
         module = module.replace('  // begin character painter\n', '').replace('  // end character painter\n', '')
     return module.replace('/*design*/null', _encode(checked), 1)
@@ -239,9 +242,14 @@ ctx.restore();
 
 def rehearsal_code(design, side=1):
     checked = validate_design(design)
-    marks = _walkthrough(checked['proportions'], side)
-    stage = (_STAGE.replace('TRACKSTOP', str(marks[-1][2])).replace('SIDE', str(side))
-             .replace('TRACK', _encode(marks)).replace('ACTIONS', _encode(_ACTIONS)))
+    if 'motion' in checked.get('acting', {}):
+        from .character_story import STAGE
+        _require(type(side) is int and side in (-1, 1))
+        stage = STAGE.replace('SIDE', str(side))
+    else:
+        marks = _walkthrough(checked['proportions'], side)
+        stage = (_STAGE.replace('TRACKSTOP', str(marks[-1][2])).replace('SIDE', str(side))
+                 .replace('TRACK', _encode(marks)).replace('ACTIONS', _encode(_ACTIONS)))
     result = compile_module(checked).replace('export function ', 'function ') + stage
     validate_code(result)
     return result
@@ -302,6 +310,9 @@ def _preflight_pose(p, mark):
 
 def geometry_report(design):
     checked = validate_design(design)
+    if 'motion' in checked.get('acting', {}):
+        from .character_story import geometry
+        return dict(geometry(checked), module_sha256=sha256(compile_module(checked).encode('utf8')).hexdigest())
     p = checked['proportions']
     max_error = miss = 0
     targets = [(p['upperArm'], p['forearm']), (p['thigh'], p['shin'])]*2

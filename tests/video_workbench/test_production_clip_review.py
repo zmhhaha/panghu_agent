@@ -7,7 +7,7 @@ import pytest
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from video_workbench.production_clip_review import ProductionClipReview
-from test_visual_sampling_http import OWNER, env, fake_decoder
+from test_visual_sampling_http import OWNER, env, fake_decoder, timeline_media
 
 
 class ReviewPeer:
@@ -74,6 +74,32 @@ def metadata(raw, version='render-first', offset=6):
 def freeze(adapter, env, source, baseline=None):
     return adapter.freeze(OWNER, 'project-1', 'durable-review-1', source, baseline=baseline,
         narration='阳光离开日缘。', visual_relation='光点向画面右方离开。', deadline_at=env.deadline)
+
+
+def test_shot_temporal_bundle_binds_adjacent_measured_pts_for_both_versions(env, timeline_media):
+    _, _, raw = timeline_media
+    peer = ReviewPeer()
+    adapter = ProductionClipReview(env.client, peer)
+    clip = dict(metadata(raw), duration_seconds=6)
+    grid = [0, 49, 50, 51, 143]
+    intent = adapter.freeze(OWNER, 'project-1', 'adjacent-pts', clip,
+        narration='', visual_relation='检查手和书本的接触。', deadline_at=env.deadline,
+        baseline=dict(clip, version_id='before'), frame_indices=grid)
+    for label in ('clip', 'baseline'):
+        started = adapter.advance(intent, raw, baseline_media=raw, submit=True)
+        assert (started['state'], started['target']) == ('sampling', label)
+        env.service.advance(OWNER, started['sampling_id'])
+    outcome = adapter.advance(intent, raw, baseline_media=raw, submit=True)
+    assert outcome['state'] == 'completed'
+    assert [pair['time_seconds'] for pair in outcome['comparison']['aligned_frames']] == [n / 24 for n in grid]
+    assert [f['time_seconds'] for f in adapter.author_frames(intent, outcome, frame_ids=['frame-002'])] == [50/24]
+    for document, _ in peer.jobs.values():
+        assert document['prompt_revision'] == 'visual-temporal-r1'
+        assert document['observation']['windows'] == [dict(start_seconds=0, end_seconds=6)]
+    for invalid in ([50, 50], [2, 1], [-1], [True], [144], list(range(25))):
+        with pytest.raises(ServiceError):
+            adapter.freeze(OWNER, 'project-1', 'bad-grid', clip, narration='', visual_relation='检查动作',
+                           deadline_at=env.deadline, frame_indices=invalid)
 
 
 def test_shared_evidence_and_ambiguous_admission_recover_once(env, monkeypatch, tmp_path):

@@ -215,14 +215,22 @@ def _preview_delivery(observation, receipt, calls):
     """Require real tool-returned images in a completed upstream request."""
     previews = observation.get('film_previews')
     require(type(previews) is list and 1 <= len(previews) <= 4, 'mixed_rendering_admission_preview_required')
+    require(any(type(row) is dict and 'components' not in row for row in previews),
+            'mixed_rendering_admission_scene_required')
     deliveries = []
     for preview in previews:
-        require(type(preview) is dict and set(preview) == {'output_sha256', 'frames', 'image_sha256s'}
+        require(type(preview) is dict and set(preview) - {'components'} == {'output_sha256', 'frames', 'image_sha256s'}
             and type(preview['output_sha256']) is str and SHA.fullmatch(preview['output_sha256'])
             and type(preview['frames']) is list and type(preview['image_sha256s']) is list
             and 1 <= len(preview['frames']) == len(preview['image_sha256s']) <= 6
             and all(type(frame) is int and 0 <= frame < 1440 for frame in preview['frames'])
             and preview['frames'] == sorted(set(preview['frames'])), 'mixed_rendering_admission_preview_invalid')
+        if 'components' in preview:
+            from agent_service.profiles.video_animation_film_module_mixed_contract import ART_ID
+            ids = preview['components']
+            require(type(ids) is list and 1 <= len(ids) <= 8
+                and all(type(key) is str and ART_ID.fullmatch(key) for key in ids)
+                and len(set(ids)) == len(ids), 'mixed_rendering_admission_preview_invalid')
         frames = [dict(file_name=f'frame-{frame}.jpg', sha256=checksum)
                   for frame, checksum in zip(preview['frames'], preview['image_sha256s'], strict=True)]
         delivery = verify_delivery(frames, None, receipt)

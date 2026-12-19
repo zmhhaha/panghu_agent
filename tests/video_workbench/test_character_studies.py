@@ -1,4 +1,4 @@
-import base64
+from copy import deepcopy
 from hashlib import sha256
 import json
 import sys
@@ -20,21 +20,19 @@ class Model:
         self.reject, self.lose = reject, lose
         self.prompts = []
 
-    def review(self, messages):
-        text, *img = messages[-1]['content']
-        self.prompts.append((json.loads(text['text']), bool(img)))
+    def execute(self, mode, system, task, poster):
+        self.prompts.append((deepcopy(task), bool(poster)))
         images = []
-        if img and not self.lose:
-            blob = base64.b64decode(img[0]['image_url']['url'].split(',')[1])
-            images.append(dict(model_request_completed=True,sha256=sha256(blob).hexdigest()))
-        if messages[0]['content'].startswith('Independently'):
+        if poster and not self.lose:
+            images.append(dict(model_request_completed=True,sha256=sha256(poster).hexdigest()))
+        if mode == 'performance-review':
             self.reject -= 1
             result = dict(passed=self.reject<0, summary='看过握点', issues=['手指'] if self.reject>=0 else [])
         else:
             result = example_design()
             if 'other_design' in self.prompts[-1][0]:
                 result['features']['hair']='crop'
-        return json.dumps(result),dict(model_image_evidence=dict(images=images))
+        return result,dict(model_image_evidence=dict(images=images))
 
 
 def render(design):
@@ -56,6 +54,7 @@ def studio(tmp_path,monkeypatch):
     monkeypatch.setenv('SERVICE_AUTH_ISSUER','https://issuer.test')
     app = create_app(db_path=tmp_path/'work.db',local_mode=True,background=False,trusted_hosts={'testserver'})
     service = app.state.character_studies
+    service.agent = None  # This fixture supplies offline author doubles.
     service.repository = repository(tmp_path)
     model = Model()
     service.author=lambda *args,**kwargs: author(*args,**kwargs,client=model,render=render)
@@ -136,22 +135,22 @@ def test_lost_git_response_reserves_one_candidate_and_recovers_same_commit(studi
 
 
 def test_failed_repair_keeps_rejected_draft_without_publication(studio, monkeypatch):
-    from video_workbench.animation_lab_model import ModelError
     c, s, model, _, path = studio
     model.reject = 1
-    review = model.review
+    execute = model.execute
 
-    def interrupt_repair(messages):
+    def interrupt_repair(*args):
         if len(model.prompts) == 2:
-            raise ModelError('visual_model_transport_outcome_unknown')
-        return review(messages)
+            raise ServiceError('art_studio_submission_pending',409)
+        return execute(*args)
 
-    monkeypatch.setattr(model, 'review', interrupt_repair)
-    assert c.post(path, json=dict(brief='短发')).status_code == 202
+    monkeypatch.setattr(model, 'execute', interrupt_repair)
+    assert c.post(path, json=dict(brief='短发',count=2)).status_code == 202
     assert s.step()
     study, = c.get(path).json()['items']
     candidate, = study['candidates']
-    assert study['status'] == 'completed' and study['error'] == 'character_revision_failed'
+    assert study['status'] == 'failed' and study['error'] == 'art_studio_submission_pending'
+    assert len(model.prompts)==2
     assert candidate['repair_failed'] and not candidate['review']['passed']
     assert c.get(candidate['media_url']).content == b'movie'
     assert c.post(path+'/'+study['id']+'/publish', json=dict(candidate_id=candidate['id'])).status_code == 409
@@ -271,6 +270,44 @@ def test_only_selected_artwork_reaches_acting_and_publication(studio, directors,
     assert lock['modules']['character']['interface']['rig']['hair'] == '1'
     with s.store.transaction() as db:
         assert not db.execute('SELECT 1 FROM production_runs').fetchone()
+
+
+def test_story_action_is_optional_scoped_to_performance_and_retained_on_retry(studio, monkeypatch):
+    from video_workbench import character_studio
+    from test_character_story import beat
+    from test_character_art import artwork
+    from test_character_studio import Model as StoryModel, PASS
+
+    client, service, _, _, path = studio
+    model = StoryModel(artwork(), PASS, beat(), PASS, beat(), PASS)
+    from types import SimpleNamespace
+    service.agent = SimpleNamespace(bind=lambda *args:model)
+    monkeypatch.setattr(model, 'close', lambda: None, raising=False)
+    monkeypatch.setattr(character_studio, 'art_sheet', lambda d: b'art')
+    monkeypatch.setattr(character_studio, 'render_rehearsal', render)
+    art = dict(mode='artwork', brief='画家')
+    assert client.post(path, json=dict(art, story_action='挥手')).status_code == 422
+    assert client.post(path, json=art).status_code == 202 and service.step()
+    original = client.get(path).json()['items'][0]['candidates'][0]
+    submit = dict(mode='perform', brief='画家', base_candidate_id=original['id'])
+    for bad in ('   ', 'x'*1601, True):
+        assert client.post(path, json=dict(submit, story_action=bad)).status_code == 422
+    action = '弯腰拿起画笔'
+    client.headers['Idempotency-Key'] = 'story-choose'
+    assert client.post(path, json=dict(submit, story_action=action)).status_code == 202
+    assert client.post(path, json=dict(submit, story_action='挥手')).status_code == 409
+    assert service.step()
+    first = client.get(path).json()['items'][0]
+    assert first['story_action'] == action and first['status'] == 'completed'
+    child = dict(submit, base_candidate_id=first['candidates'][0]['id'], feedback='动作柔和些')
+    client.headers['Idempotency-Key'] = 'story-revise'
+    queued = client.post(path, json=child).json()
+    assert queued['story_action'] == action and client.post(path, json=child).json() == queued
+    assert service.step()
+    revision = client.get(path).json()['items'][0]
+    assert revision['status'] == 'completed' and revision['story_action'] == action
+    assert revision['candidates'][0]['artwork_candidate_id'] == original['id']
+    assert model.prompts[-2][1]['story_action'] == action
 
 
 def test_selection_requires_project_approval_and_unchanged_artwork(studio, directors):

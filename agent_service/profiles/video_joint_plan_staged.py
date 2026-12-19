@@ -20,6 +20,9 @@ from .video_joint_plan_mixed import (
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
 from .video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA
 from .video_joint_plan_recording_contract import CONFIRMED_RECORDING, stamp_recording_cue_times
+from .video_joint_plan_direction import (
+    DIRECTION_PROMPT_SHA256S, DIRECTION_REVISION, STORYBOARD_DIRECTION, TECHNICAL_DIRECTION,
+)
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
@@ -367,6 +370,9 @@ def _verify_instruction_binding(creative_input, task):
     require(binding.get('instruction_revision') == revision
         and binding.get('prompt_sha256s') == expected, 'joint_plan_instruction_binding_mismatch')
     silent = 'silent_brief' in binding
+    require(('direction_revision' in task) == ('direction_prompt_sha256s' in binding)
+            and ('direction_revision' not in task or binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S),
+            'joint_plan_instruction_binding_mismatch')
     require(silent == (task.get('audio_mode') == 'silent')
         and (not silent or binding.get('silent_prompt_sha256s') == SILENT_PROMPT_SHA256S),
         'joint_plan_instruction_binding_mismatch')
@@ -380,10 +386,16 @@ def _scoped_wikiskills(task):
 
 
 def _validate_task_fields(task, checksums, *, optional=()):
-    require(type(task) is dict and checksums <= set(task) <= checksums | {'instruction_revision', 'timing_source', *optional}
+    require(type(task) is dict and checksums <= set(task) <= checksums | {
+        'instruction_revision', 'timing_source', 'direction_revision', *optional}
         and all(type(task[key]) is str and re.fullmatch('[0-9a-f]{64}', task[key]) for key in checksums)
         and task.get('instruction_revision', CREATIVE_EVIDENCE_INSTRUCTION_REVISION) in EVIDENCE_INSTRUCTION_REVISIONS,
         'joint_plan_staged_task_invalid')
+    if 'direction_revision' in task:
+        require(task['direction_revision'] == DIRECTION_REVISION
+                and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
+                and ('timing_source' in task or task.get('audio_mode') == 'silent'),
+                'joint_plan_instruction_binding_mismatch')
     if 'timing_source' in task:
         require(task['timing_source'] == CONFIRMED_RECORDING and 'audio_mode' not in task
             and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
@@ -398,6 +410,10 @@ def _validate_task(task):
 
 
 def _add_instruction_revision(task, binding):
+    if 'direction_prompt_sha256s' in binding:
+        require(binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S,
+                'joint_plan_instruction_binding_mismatch')
+        task['direction_revision'] = DIRECTION_REVISION
     revision = binding.get('instruction_revision')
     if revision in EVIDENCE_INSTRUCTION_REVISIONS:
         task['instruction_revision'] = revision
@@ -420,6 +436,10 @@ def _creative_prompt(stage, task):
         prompt += _CREATIVE_EVIDENCE_GUIDANCE + '\n' + _CREATIVE_STAGE_EVIDENCE_GUIDANCE[stage]
     if stage == 'storyboard' and revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
         prompt += '\n' + _VISUAL_CONTINUITY_GUIDANCE
+        if 'direction_revision' in task:
+            prompt = prompt.replace('Return exactly visual_setting_sha256 and shots,',
+                                    'Return exactly visual_setting_sha256, direction and shots,')
+            prompt += '\n' + STORYBOARD_DIRECTION
     return prompt
 
 
@@ -828,8 +848,12 @@ class VideoJointPlanTechnicalProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
+        extra = '\n' + TECHNICAL_DIRECTION if 'direction_revision' in task else ''
         if task.get('audio_mode') == 'silent':
-            return (_SILENT_TECHNICAL_PROMPT + '\n' + _TECHNICAL_CONTINUITY_GUIDANCE
+            prompt = _SILENT_TECHNICAL_PROMPT
+            if extra:
+                prompt = prompt.replace('input_sha256, shot_selections,', 'input_sha256, direction_work, shot_selections,')
+            return (prompt + '\n' + _TECHNICAL_CONTINUITY_GUIDANCE + extra
                 + '\nTechnical task SHA-256: ' + task['input_sha256'] + '\n\nFrozen rendering capabilities:\n'
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         revision = task.get('instruction_revision')
@@ -838,6 +862,9 @@ class VideoJointPlanTechnicalProfile:
                       else _TECHNICAL_SHOT_PROMPT)
             if revision == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
                 prompt += '\n' + _TECHNICAL_CONTINUITY_GUIDANCE
+                if extra:
+                    prompt = prompt.replace('input_sha256, shot_selections,',
+                                            'input_sha256, direction_work, shot_selections,') + extra
             return (prompt + '\nTechnical task SHA-256: ' + task['input_sha256']
                 + '\n\nFrozen rendering capabilities:\n'
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))

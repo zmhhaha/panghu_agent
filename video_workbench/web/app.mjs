@@ -1160,6 +1160,8 @@ function projectOperations() {
 
 function needsStatusRefresh() {
   return state.project?.workflow_automation?.state === 'running'
+    || (state.project?.workflow_automation?.state === 'waiting'
+      && state.project.workflow_automation.error === 'direction_cast_required')
     || refinementsPanel.pendingWorkflowReview(state.project, productionRunsPanel.workflowRun(state.project))
     || projectOperations().some(operationNeedsRefresh)
     || (renderHistories.get(state.projectId) ?? []).some(operationNeedsRefresh)
@@ -1601,12 +1603,22 @@ function showInputError(message) {
   showError(new ApiError(422, { detail: { message } }));
 }
 
-function openCreateDialog() {
-  $('create-error').hidden = true;
-  const manualOnly = sessionSettings.recording_first_enabled === true;
+function updateWorkflowChoices() {
+  const silent = sessionSettings.staged_silent_joint_plan_enabled === true && $('new-brief-audio-mode').value === 'silent';
+  const manualOnly = sessionSettings.recording_first_enabled === true && !silent;
   $('workflow-mode-choices').hidden = manualOnly;
   $('workflow-automatic').disabled = manualOnly;
   if (manualOnly) $('workflow-manual').checked = true;
+  $('new-cast-consent').hidden = manualOnly || !$('workflow-automatic').checked;
+  if ($('new-cast-consent').hidden) $('new-cast-publish').checked = false;
+}
+for (const id of ['workflow-manual','workflow-automatic','new-brief-audio-mode']) {
+  $(id).addEventListener('change',updateWorkflowChoices);
+}
+function openCreateDialog() {
+  $('create-error').hidden = true;
+  updateWorkflowChoices();
+  $('new-cast-publish').checked = false;
   $('new-brief-audio-choice').hidden = sessionSettings.staged_silent_joint_plan_enabled !== true;
   if (!$('create-project-dialog').open) $('create-project-dialog').showModal();
   $('new-title').focus();
@@ -1636,7 +1648,7 @@ $('create-project-form').addEventListener('submit', async event => {
   pending.add('create-project');
   $('submit-create-project').disabled = true;
   const body = { title: $('new-title').value.trim(), script: $('new-script').value.trim(), style: $('new-style').value.trim(),
-    production_mode: 'motion', workflow_mode: sessionSettings.recording_first_enabled !== true
+    production_mode: 'motion', workflow_mode: !$('workflow-automatic').disabled
       && $('workflow-automatic').checked ? 'automatic' : 'manual' };
   const seriesId = $('new-series-id').value.trim();
   if (seriesId) body.series_id = seriesId;
@@ -1644,6 +1656,7 @@ $('create-project-form').addEventListener('submit', async event => {
     body.audio_mode = 'silent';
   }
   try {
+    if (body.workflow_mode === 'automatic' && $('new-cast-publish').checked) body.auto_publish_cast = true;
     const project = await request('/api/v1/projects', { method: 'POST', body });
     $('create-project-dialog').close();
     $('create-project-form').reset();

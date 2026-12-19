@@ -281,6 +281,7 @@ class _StagedJointPlanBinding:
         _require(len(matches) == 1, 'service_staged_joint_plan_profile_unavailable', 503)
         route = matches[0]
         binding = route.get('execution_binding')
+        _require(route.get('engine') == 'pi', 'joint_plan_staged_pi_required', 503)
         _require(route.get('configured') is True and route.get('ready') is True and route.get('supports_inputs') is True
                  and all(key in route for key in self._pin_fields) and type(binding) is dict
                  and _sha(binding.get('sha256')) and _sha(binding.get('model_policy_sha256')),

@@ -151,6 +151,7 @@ class VideoAnimationFilmModuleMixedProfile:
         context = validate_input(decode_video_json(raw))
         require(self.preview or 'online_characters' not in context['constraints'],
                 'film_module_character_preview_required', 409)
+        require(self.preview or 'art_direction' not in context, 'film_module_art_preview_required', 409)
         require(canonical_bytes(context) == raw and hashlib.sha256(raw).hexdigest() == task['input_sha256'],
                 'film_module_input_binding_mismatch')
         snapshot, packages = load_skill_bundle(root)

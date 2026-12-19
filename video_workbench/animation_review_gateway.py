@@ -150,6 +150,9 @@ class _AnimationGateway(MotionAgentGateway):
                 'video.animation-method-review.v2':'effect-review',
                 'video.animation-review.v4':'production-review',
             }.get(self.profile)
+            if self.profile == 'video.art-studio.v1':
+                from agent_service.profiles.video_art_studio import REVIEWS
+                skill_id = REVIEWS.get(document['mode'])
             _require(skill_id is not None,'evaluation_skill_profile_mismatch',409)
             request['task']['evaluation_skill_binding']=validate_binding(evaluation_skill_binding,
                 expected_skill_id=skill_id)

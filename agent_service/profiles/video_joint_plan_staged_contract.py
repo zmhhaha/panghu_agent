@@ -20,6 +20,9 @@ from .video_joint_plan_silent_contract import (
     validate_silent_brief, validate_silent_storyboard, validate_silent_technical_resources,
 )
 from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256
+from .video_joint_plan_direction import (
+    DIRECTION_PROMPT_SHA256S, compile_direction, unchanged_direction_outside, validate_direction,
+)
 from .video_references import preserve_project_references
 
 CREATIVE_INPUT_SCHEMA = 'video-joint-plan-creative-input.v1'
@@ -101,6 +104,11 @@ def validate_creative_input(document):
         validate_silent_brief(binding['silent_brief'])
         _require(type(binding.get('silent_manim_available')) is bool and not binding.get('sound_references'),
                  'joint_plan_silent_brief_required')
+    if 'direction_prompt_sha256s' in binding:
+        _require(binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S
+                 and binding.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
+                 and ('silent_brief' in binding or binding.get('timing_source') == CONFIRMED_RECORDING),
+                 'joint_plan_instruction_binding_mismatch')
     maximum = CREATIVE_STEP_INPUT_MAX_BYTES if 'recording_timeline' in document else MAX_CREATIVE_INPUT_BYTES
     _require(len(canonical_bytes(document)) <= maximum, 'joint_plan_input_too_large')
     return deepcopy(document)
@@ -296,8 +304,10 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
              'joint_plan_creative_step_order')
     silent = 'silent_brief' in (binding or {})
     recording_first = (binding or {}).get('timing_source') == CONFIRMED_RECORDING
+    directed = 'direction_prompt_sha256s' in (binding or {})
     if stage == 'storyboard':
         _require(recording_first == (recording_timeline is not None), 'joint_plan_recording_timeline_required')
+        _require(type(value) is dict and directed == ('direction' in value), 'joint_plan_direction_required')
     if stage == 'script':
         _validate_script(value, planning_input)
     elif stage == 'narration':
@@ -310,13 +320,15 @@ def validate_creative_stage(stage, value, planning_input, prior, *, binding=None
     elif (binding or {}).get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS:
         has_continuity = binding['instruction_revision'] == VISUAL_CONTINUITY_INSTRUCTION_REVISION
         if has_continuity:
-            _stage_fields(value, {'shots', 'visual_setting_sha256'})
+            _stage_fields(value, {'shots', 'visual_setting_sha256'} | ({'direction'} if directed else set()))
             _require(value['visual_setting_sha256'] == visual_setting_sha256(planning_input, prior['script']),
                      'joint_plan_storyboard_visual_setting_mismatch')
         else:
             _stage_fields(value, {'shots'})
         validate_storyboard_shots(value['shots'], prior['script'], prior['narration'],
                                   visual_continuity=has_continuity, recording_timeline=recording_timeline)
+        if directed:
+            validate_direction(value, planning_input)
     else:
         _validate_storyboard(value, prior['script'], prior['narration'])
     if 'wikiskill_uses' in value:
@@ -384,6 +396,8 @@ def validate_narration_storyboard_scope(previous, revised, affected_segments):
         return [row for row in rows if row['segment_id'] not in affected_segments]
 
     _require(outside(before) == outside(after)
+             and unchanged_direction_outside(previous, revised,
+                 {s['shot_id'] for s in before if s['segment_id'] in affected_segments})
              and outside(previous.get('wikiskill_uses', [])) == outside(revised.get('wikiskill_uses', [])), code)
     for index, (old, new) in enumerate(zip(before, after, strict=True)):
         if old['segment_id'] not in affected_segments or 'entry_state' not in old:
@@ -648,8 +662,9 @@ def _staged_skill_decisions(raw, storyboard, adaptation):
 
 
 def _validate_multishot_result(result, document, *, read_package_sha256s=None, tool_evidence_sha256=None):
+    directed = 'direction_prompt_sha256s' in document['creative_input']['binding']
     _fields(result, {'schema_version', 'input_sha256', 'shot_selections', 'scene_groups',
-        'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'})
+        'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'} | ({'direction_work'} if directed else set()))
     evidence_sha = result['skill_tool_evidence_sha256']
     _require(result['schema_version'] == TECHNICAL_RESULT_SCHEMA and result['input_sha256'] == digest(document),
              'joint_plan_input_binding_mismatch')
@@ -680,7 +695,11 @@ def _validate_multishot_result(result, document, *, read_package_sha256s=None, t
         _require(not decisions, 'joint_plan_skill_not_offered')
     checked = validate_joint_plan_result(projection, digest(planning), planning, require_spatial_review=True,
         read_package_sha256s=read_package_sha256s, tool_evidence_sha256=tool_evidence_sha256)
-    return dict(result=checked, scene_adaptation=adaptation, technical_result=deepcopy(result))
+    compiled = dict(result=checked, scene_adaptation=adaptation, technical_result=deepcopy(result))
+    if directed:
+        compiled['direction'] = compile_direction(storyboard, result,
+            recording_timeline=document['creative_input']['recording_timeline'])
+    return compiled
 
 
 def validate_technical_result(result, technical_input, **evidence_options):
@@ -715,8 +734,10 @@ def validate_technical_result(result, technical_input, **evidence_options):
 
 def _validate_silent_technical_result(result, document, *, read_package_sha256s=None,
                                       tool_evidence_sha256=None):
+    directed = 'direction_prompt_sha256s' in document['creative_input']['binding']
     _fields(result, {'schema_version', 'input_sha256', 'shot_selections', 'scene_groups',
-        'resource_placements', 'resource_goals', 'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'})
+        'resource_placements', 'resource_goals', 'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'}
+        | ({'direction_work'} if directed else set()))
     evidence = result['skill_tool_evidence_sha256']
     _require(result['schema_version'] == SILENT_TECHNICAL_RESULT_SCHEMA
              and result['input_sha256'] == digest(document), 'joint_plan_input_binding_mismatch')
@@ -742,4 +763,7 @@ def _validate_silent_technical_result(result, document, *, read_package_sha256s=
             read_package_sha256s=reads, tool_evidence_sha256=evidence)
     else:
         _require(not decisions and not reads, 'joint_plan_skill_not_offered')
-    return dict(silent_technical_result=deepcopy(result), skill_decisions=decisions)
+    compiled = dict(silent_technical_result=deepcopy(result), skill_decisions=decisions)
+    if directed:
+        compiled['direction'] = compile_direction(board, result)
+    return compiled

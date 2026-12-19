@@ -46,8 +46,9 @@ const jpeg = (n, size = 5) => Buffer.concat([Buffer.from([255,216]), Buffer.allo
   Buffer.from([255,217])]).toString('base64');
 const first = '{"module":{"title":"日光"}}' + '\n', second = '{"module":{"title":"夕阳"}}';
 await fs.mkdir('inputs');
-async function clock(end) {
+async function clock(end, art_direction) {
   await fs.writeFile('inputs/animation-film-module-input.json', JSON.stringify({
+    art_direction,
     film_context: { current_scene_index: 1, film: { scenes: [{}, { start_seconds: 73/24,
       end_seconds: end, leading_silence_seconds: 0.25, trailing_silence_seconds: 0.25 }] } }
   }));
@@ -63,7 +64,8 @@ const server = net.createServer(socket => {
     data += chunk;
     if (!data.includes('\n')) return;
     const request = JSON.parse(data);
-    assert.deepEqual(Object.keys(request).sort(), ['frames','output_sha256']);
+    assert.deepEqual(Object.keys(request).sort(), request.components
+      ? ['components','frames','output_sha256'] : ['frames','output_sha256']);
     assert.equal(request.output_sha256, sha(await fs.readFile('output.json')));
     requests.push(request);
     const value = await reply(request);
@@ -147,6 +149,61 @@ def test_fixed_arguments_clock_links_and_source_race():
     await assert.rejects(call('inspect_frames', {frames:[1]}), /file_changed/);
     await assert.rejects(call('save_checkpoint', slot), /render_current_first/);
     assert.equal(await fs.readFile('foreign','utf8'), first);
+    """)
+
+
+def test_component_studies_compare_the_same_views_and_restore_the_original_sketch():
+    run(r"""
+    await clock(121/24, {assets:[{id:'room'},{id:'pen'}]});
+    const ids=['room','pen'], frames=[4,8];
+    const study={frames,components:ids};
+    for(const components of [[],['room','room'],['../other'],['table'],['pen',false]]){
+      await assert.rejects(call('inspect_frames',{frames,components}), /invalid_components/);
+    }
+    reply = async request => ({remaining:4-requests.length, painted:['room'], needs_study:['pen'],
+      images:request.frames.map(n=>jpeg(n + (request.output_sha256 === sha(first) ? 0 : 100)))});
+    const v1=await call('inspect_frames',study);
+    assert.deepEqual(v1.details.components, ids);
+    assert.deepEqual(v1.details.not_painted,['pen']);
+    await call('save_checkpoint',slot);
+    await fs.writeFile('output.json',second);
+    await call('inspect_frames',study);
+    const pair=await call('compare_versions',{...slot,frames});
+    assert.deepEqual(images(pair),[4,104,8,108].map(n=>jpeg(n)));
+    await call('inspect_frames',{frames,components:['pen','room']});
+    await assert.rejects(call('compare_versions',{...slot,frames}),/matching_scope_required/);
+    const scene = await call('inspect_frames',{frames});
+    assert.deepEqual(scene.details.needs_study,['pen']);
+    await assert.rejects(call('compare_versions',{...slot,frames}),/matching_scope_required/);
+    await call('restore_checkpoint',slot);
+    assert.equal(await fs.readFile('output.json','utf8'),first);
+    """)
+
+
+def test_actual_pi_reader_and_tool_descriptions_expose_direction_actor_and_cut_boundaries():
+    run(r"""
+    const tools = new Map();
+    const pi = {registerTool(t){tools.set(t.name,t);}};
+    register(pi);
+    (await import(new URL('./read_film_revision_extension.mjs',process.argv[1]))).default(pi);
+    await fs.mkdir('inputs/animation-skills');
+    const art_direction={style:'coherent',continuity:'facing right',assets:[],components:{},
+      scene_plan:{action:'reach',blocking:'lean',shots:[{at:0,camera:'wide'},
+        {at:0.25,camera:'medium'},{at:0.75,camera:'detail'}]}};
+    await clock(121/24,art_direction);
+    const name='inputs/animation-film-module-input.json';
+    const doc=JSON.parse(await fs.readFile(name,'utf8'));
+    doc.constraints={online_characters:{required:true,sources:{
+      'assets/art/cast/actor.mjs':'export function storyPose(f){return {prop:[f,30]}}'}}};
+    doc.scene={instruction:'Use storyPose for the rehearsed beat'};
+    await fs.writeFile(name,JSON.stringify(doc));
+    const input=await tools.get('read_inputs').execute('id',{});
+    assert.deepEqual(JSON.parse(input.content[0].text.split('\n')[1]),doc);
+    const desc=[...tools.values()].map(t=>t.description).join('\n');
+    for(const keyword of ['art_direction','scene_plan','storyPose','pose.prop']) assert.ok(desc.includes(keyword));
+    const view=await call('render_preview');
+    assert.deepEqual(view.details.planned_shot_starts,[0,12,36]);
+    assert.deepEqual(view.details.frames,[0,11,12,35,36,47]);
     """)
 
 

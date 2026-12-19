@@ -24,7 +24,8 @@ from test_joint_plan_profile import document
 from test_joint_plan_staged_scenes import choices
 
 
-def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, monkeypatch):
+@pytest.mark.parametrize('directed', [False, True])
+def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, monkeypatch, directed):
     class FixtureMount:
         def __init__(self, workspace, context):
             self.workspace = workspace
@@ -86,6 +87,7 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         task_sha256=digest(planning_method_task(planning)), allowed_engines=planning['allowed_engines'])
     planning['skill_catalog'] = catalog
     creative = make_creative_input(planning, dict(
+        **({'direction_prompt_sha256s':profile.DIRECTION_PROMPT_SHA256S} if directed else {}),
         instruction_revision=profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION,
         prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION],
         silent_prompt_sha256s=profile.SILENT_PROMPT_SHA256S,
@@ -114,7 +116,15 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         cues=[dict(id='ring-cue', beat_id='expand', frame=6)],
     )])
 
+    if directed:
+        board['direction'] = dict(guide=dict(style='Blue',continuity='Fixed center',assets=[]),lead='',
+            shots=[dict(shot_id='ring',action='Spread',blocking='Outward',camera='Wide',
+                        actor=False,uses=[],handoff='Still')])
+        with pytest.raises(ServiceError, match='joint_plan_direction_required'):
+            make_creative_result(creative,dict(prior,storyboard={k:v for k,v in board.items() if k!='direction'}))
+
     def inspect_storyboard(prompt, view):
+        assert ('direction.shots' in prompt) == directed
         assert 'The narration step is skipped.' in prompt and 'visual_beats' in prompt
         assert setting in prompt and canonical_bytes(SKIPPED_NARRATION).decode() in prompt
         assert view['binding']['silent_prompt_sha256s'] == profile.SILENT_PROMPT_SHA256S
@@ -140,7 +150,11 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         resource_placements=[dict(resource_id='wave', shot_id='ring', start_frame=6, frame_count=24)],
         resource_goals={'wave': '围绕落点展开两道同心波纹。'}, skill_decisions=[], warnings=[])
 
+    if directed:
+        result['direction_work'] = dict(depth='direct',reason='One ring is enough.')
+
     def inspect_technical(prompt, view):
+        assert ('direction_work' in prompt) == directed
         assert SILENT_TECHNICAL_RESULT_SCHEMA in prompt and technical_input.sha256 in prompt
         assert 'resource_placements' in prompt and 'relative to the referenced shot' in prompt
         assert view['creative_result']['stages'][1]['result'] == SKIPPED_NARRATION
@@ -159,6 +173,10 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         validate_technical_result(dict(result, skill_tool_evidence_sha256=evidence['sha256']), technical)
     checked = validate_technical_result(artifact, technical, tool_evidence_sha256=evidence['sha256'])
     assert checked['silent_technical_result'] == artifact
+    if directed:
+        assert checked['direction']['plan']['scenes'][0]['shots'] == [dict(at=0,camera='Wide')]
+        with pytest.raises(ServiceError, match='joint_plan_direction_depth_mismatch'):
+            validate_technical_result(dict(artifact,direction_work=dict(depth='assets',reason='Extra')),technical)
     for engine, purposes, error_code in [
         ('canvas', layer_purposes[:2], 'joint_plan_technical_layer_invalid'),
         ('html-svg', ['水' * 120, '波' * 120], 'invalid_explanation_contract'),

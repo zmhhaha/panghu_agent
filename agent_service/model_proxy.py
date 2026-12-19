@@ -398,7 +398,7 @@ def profile_model_call_limit(profile, configured):
         return min(configured, 16)
     if profile == CREATIVE_PLANNER_PROFILE:
         return min(configured, len(CREATIVE_STAGES) * CREATIVE_STEP_REQUEST_LIMIT)
-    if profile == 'video.joint-plan-technical.v1':
+    if profile in {'video.joint-plan-technical.v1', 'video.art-studio.v1'}:
         return min(configured, 8)
     if profile == 'video.joint-plan-editorial-review.v1':
         return min(configured, 6)

@@ -357,7 +357,7 @@ def load_scenario(path, source_dir, parent_dir, policy):
             'candidate_animation_experiment_input_mismatch')
     elif policy.name in {'video.animation-observe.v1', 'video.animation-review.v1',
                          'video.animation-create.v2', 'video.animation-review.v2',
-                         'video.animation-review.v3', 'video.animation-review.v4',
+                         'video.animation-review.v3', 'video.animation-review.v4', 'video.art-studio.v1',
                          'video.animation-method-author.v1', 'video.animation-method-review.v1',
                          'video.animation-method-author.v2', 'video.animation-method-review.v2',
                          'video.picture-learning-author.v1', 'video.picture-learning-review.v1',

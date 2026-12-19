@@ -46,7 +46,7 @@ PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'video.storyboard.v1', 'video.scene.v1', 'video.motion-plan.v1', 'video.explanation-plan.v1',
     'video.process-plan.v1', 'video.animation-experiment.v1',
     'video.animation-observe.v1', 'video.animation-review.v1', 'video.animation-create.v2',
-    'video.animation-review.v2', 'video.animation-review.v3', 'video.animation-review.v4',
+    'video.animation-review.v2', 'video.animation-review.v3', 'video.animation-review.v4', 'video.art-studio.v1',
     'video.animation-method-author.v1', 'video.animation-method-review.v1',
     'video.animation-method-author.v2', 'video.animation-method-review.v2',
     'video.picture-learning-author.v1', 'video.picture-learning-review.v1',
@@ -94,6 +94,10 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
     This selection is candidate-only. A malformed or wrong-role binding fails
     before the isolated candidate ledger or any model grant is created.
     """
+    if profile == 'video.art-studio.v1':
+        from agent_service.profiles import implementation
+        implementation(profile, profile_revision).validate_task(task)
+        return True
     if profile == 'video.picture-learning-review.v2':
         return True
     if profile == 'video.animation-wikiskill-compile.v4' and profile_revision in {'4', '5'}:
@@ -789,7 +793,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     elif {'skill_search', 'skill_read'} & set(environment.tools):
         from agent_service.skill_tools import verified_skill_tools_extensions
         try:
-            extensions += verified_skill_tools_extensions(environment.name)
+            extensions += verified_skill_tools_extensions(environment)
         except (OSError, ValueError):
             raise ServiceError('candidate_probe_invalid', 422) from None
     elif 'read_compilation_input' in environment.tools:

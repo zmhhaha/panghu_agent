@@ -127,7 +127,8 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       mutationCalls.push({ path, method: options.method });
       if (path === '/api/projects' && options.method === 'POST') {
         assert.equal(allowProjectCreate, true);
-        const body = JSON.parse(options.body), created = project('newly-created');
+        const body = JSON.parse(options.body), created = project(body.workflow_mode === 'automatic'
+          ? 'auto-created-' + Boolean(body.auto_publish_cast) : 'newly-created');
         Object.assign(created, body, { scenes: [] });
         all.push(created);
         if (listedProjects !== all) listedProjects.push(created);
@@ -1160,6 +1161,24 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
       await $('workflow-back').emit('click');
       assert.equal($('workspace').dataset.workflowPlanning, 'visuals');
       assert.equal(mutationCalls.length, previousMutations);
+    });
+    await t.test('automatic creation requests Git publication only with fresh consent and no director opt-in', async () => {
+      for (const consent of [true, false]) {
+        await $('new-project').emit('click');
+        $('workflow-automatic').checked = true;
+        await $('workflow-automatic').emit('change');
+        assert.equal($('new-cast-consent').hidden, false);
+        assert.equal($('new-cast-publish').checked, false);
+        $('new-cast-publish').checked = consent;
+        $('new-title').value = '自动制作'; $('new-script').value = '一名学生举手。';
+        allowProjectCreate = true;
+        await $('create-project-form').emit('submit');
+        allowProjectCreate = false;
+        const created = all.at(-1);
+        assert.equal(created.workflow_mode, 'automatic');
+        assert.equal(created.auto_publish_cast, consent || undefined);
+        assert.ok(!('direction' in created));
+      }
     });
     for (const [id, timer] of timers) if (timer.duration === 5000) {
       timers.delete(id); timer.callback();

@@ -1,0 +1,236 @@
+"""Reconcile paid creative work with explicit authorization and immutable adopted inputs."""
+import json
+import logging
+import threading
+import time
+from uuid import uuid4
+
+from pydantic import Field
+from agent_service.contracts import ServiceError, digest
+from .film_direction import Strict, inputs, validate
+from .production_layers import require
+
+
+class Submission(Strict):
+    publish_cast: bool = False
+    expected_revision: int = Field(ge=1)
+
+
+def adopted_direction(project):
+    frozen = (project.get('joint_plan') or {}).get('direction')
+    if frozen is None:
+        return None
+    require(type(frozen) is dict and set(frozen) == {'plan','lead','depth','reason','sha256'}
+            and digest({k:v for k,v in frozen.items() if k!='sha256'}) == frozen['sha256'],
+            'direction_changed',409)
+    plan = validate(frozen['plan'],inputs(project),frozen['lead'])
+    depth = 'performance' if frozen['lead'] else ('assets' if plan['guide']['assets'] else 'direct')
+    require(depth==frozen['depth'], 'direction_changed',409)
+    # Validation may normalize 0 to 0.0. Retain the exact bytes signed at adoption.
+    require(plan == frozen['plan'], 'direction_changed',409)
+    return frozen
+
+
+class DirectionStudio:
+    def __init__(self, store, studies):
+        self.store, self.studies = store, studies
+        self.stopping = threading.Event()
+        self.wake = threading.Event()
+        self.worker = None
+        with store.transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS film_directions (
+                id TEXT PRIMARY KEY,owner TEXT,project TEXT,idem TEXT,fingerprint TEXT,
+                document TEXT,status TEXT,next_check REAL,claim TEXT,UNIQUE(owner,idem))""")
+            db.execute('CREATE INDEX IF NOT EXISTS film_directions_queue ON film_directions(status,next_check)')
+            db.execute('CREATE INDEX IF NOT EXISTS film_directions_project ON film_directions(owner,project)')
+
+    @staticmethod
+    def _view(job, source):
+        return dict(job, current=job['source_sha256'] == digest(source))
+
+    def list(self, owner, pid):
+        with self.store.transaction() as db:
+            source = inputs(self.store._project(db, owner, pid))
+            return [self._view(json.loads(row[0]), source) for row in db.execute(
+                'SELECT document FROM film_directions WHERE owner=? AND project=? ORDER BY rowid DESC LIMIT 40',
+                (owner, pid))]
+
+    def create(self, owner, pid, body, idem):
+        body = Submission.model_validate(body).model_dump()
+        fp = digest([pid,body])
+        with self.store.transaction() as db:
+            project = self.store._project(db,owner,pid)
+            source = inputs(project)
+            row = db.execute('SELECT fingerprint,document FROM film_directions WHERE owner=? AND idem=?',
+                             (owner,idem)).fetchone()
+            if row:
+                require(fp == row[0], 'idempotency_conflict', 409)
+                return self._view(json.loads(row[1]), source)
+            self.store._revision(project,body.pop('expected_revision'))
+            direction = adopted_direction(project)
+            require(source['version'] and source['scenes'] and direction and direction['depth']=='performance',
+                    'direction_plan_required', 409)
+            require(not project.get('workflow_needs_plan'), 'direction_changed',409)
+            if project.get('workflow_mode') == 'automatic':
+                require(body['publish_cast'] == project.get('auto_publish_cast',False)
+                        and idem == 'formal-direction:' + pid + ':' + source['version'],
+                        'direction_automatic_consent_required',403)
+            require(not db.execute("SELECT 1 FROM film_directions WHERE owner=? AND project=? "
+                "AND status IN ('active','working')", (owner,pid)).fetchone(), 'direction_busy',409)
+            plan = direction['plan']
+            intent = dict(body,brief=plan['guide']['style'],lead=direction['lead'])
+            job = dict(id=uuid4().hex, source_sha256=digest(source), intent=intent, phase='artwork',
+                       plan=plan,plan_sha256=digest(plan),direction_sha256=direction['sha256'],
+                       version=source['version'], status='active', created=time.time())
+            db.execute("INSERT INTO film_directions VALUES(?,?,?,?,?,?,'active',0,NULL)",
+                       (job['id'],owner,pid,idem,fp,json.dumps(job)))
+        self.wake.set()
+        return self._view(job, source)
+
+    def abandon(self,owner,pid,key):
+        with self.store.transaction() as db:
+            source = inputs(self.store._project(db,owner,pid))
+            row = db.execute('SELECT document FROM film_directions WHERE owner=? AND project=? AND id=?',
+                             (owner,pid,key)).fetchone()
+            require(row, 'direction_not_found',404)
+            job = json.loads(row[0])
+            require(self.store._project(db,owner,pid).get('workflow_mode')!='automatic' and job['phase']=='publication' and not job['intent']['publish_cast']
+                    and job['status'] in ('active','abandoned'), 'direction_not_pending',409)
+            job.update(status='abandoned')
+            db.execute("UPDATE film_directions SET status='abandoned',document=?,claim=NULL WHERE id=?",
+                       (json.dumps(job),key))
+            return self._view(job,source)
+
+    def freeze(self, owner, pid, key):
+        with self.store.transaction() as db:
+            source = inputs(self.store._project(db, owner, pid))
+            row = db.execute('SELECT document FROM film_directions WHERE owner=? AND project=? AND id=?',
+                             (owner,pid,key)).fetchone()
+            require(row, 'direction_not_found',404)
+            job = json.loads(row[0])
+            require(job['status'] == 'ready' and digest(source) == job['source_sha256']
+                    and digest(job['plan']) == job['plan_sha256'], 'direction_changed',409)
+            require(bool(job.get('candidate_id')) == bool(job['intent']['lead']), 'direction_cast_required',409)
+            require(validate(job['plan'],source,job['intent']['lead']) == job['plan'], 'direction_changed',409)
+            return job['plan'], job.get('candidate_id')
+
+    def _advance(self, owner, pid, job, source):
+        require(job['source_sha256'] == digest(source), 'direction_changed',409)
+        intent = job['intent']
+        brief = intent['lead'] + '\n' + job['plan']['guide']['style']
+        phase = job['phase']
+        art = phase == 'artwork'
+        if phase == 'publication':
+            if intent['publish_cast']:
+                self.studies.publish(owner,pid,job['perform_id'],job['candidate_id'])
+            else:
+                with self.store.transaction() as db:
+                    study = self.studies._get(db,owner,pid,job['perform_id'])
+                if not study['selected_candidate_id']:
+                    return
+                require(study['selected_candidate_id'] == job['candidate_id'], 'direction_changed',409)
+            job.update(status='ready', phase='ready')
+            return
+        if phase + '_id' not in job:
+            body = dict(brief=brief, mode=phase, count=2 if art else 1)
+            if not art:
+                row = next(r for r in job['plan']['scenes'] if r['actor'])
+                body.update(base_candidate_id=job['artwork_candidate'],
+                            story_action=row['action'] + '\n' + row['blocking'])
+            study = self.studies.create(owner,pid,body,'director:' + job['id'] + ':' + phase)
+            job[phase + '_id'] = study['id']
+            return
+        with self.store.transaction() as db:
+            study = self.studies._get(db,owner,pid,job[phase + '_id'])
+        if study['status'] in ('queued','running'):
+            return
+        passed = [c for c in study['candidates'] if c['review']['passed'] and c['geometry']['passed']]
+        require(study['status'] == 'completed' and passed, study.get('error') or 'direction_cast_failed',409)
+        # Prefer a clean pass, with stable order for equal results.
+        selected = min(passed,key=lambda c: (c['repair_failed'], c['revisions']))
+        if art:
+            job.update(artwork_candidate=selected['id'],phase='perform')
+        else:
+            job.update(candidate_id=selected['id'],phase='publication')
+
+    def step(self):
+        claim = uuid4().hex
+        with self.store.transaction() as db:
+            row = db.execute("SELECT owner,project,document,status FROM film_directions WHERE status IN "
+                             "('active','working') AND next_check<=? ORDER BY next_check,rowid LIMIT 1",
+                             (time.time(),)).fetchone()
+            if not row:
+                return False
+            owner,pid,raw,status = row
+            job = json.loads(raw)
+            db.execute("UPDATE film_directions SET status='working',claim=?,next_check=? WHERE id=?",
+                       (claim,time.time()+3600,job['id']))
+        before = job['phase']
+        try:
+            # Do not replay an interrupted external publication.
+            require(status != 'working' or before in ('artwork','perform'), 'direction_interrupted',409)
+            with self.store.transaction() as db:
+                project = self.store._project(db,owner,pid)
+                source = inputs(project)
+                direction = adopted_direction(project)
+                require(direction and direction['sha256'] == job['direction_sha256']
+                        and digest(direction['plan']) == job['plan_sha256'] == digest(job['plan'])
+                        and direction['lead'] == job['intent']['lead']
+                        and not project.get('workflow_needs_plan'), 'direction_changed',409)
+                if project.get('workflow_mode') == 'automatic':
+                    require(job['intent']['publish_cast'] == project.get('auto_publish_cast',False),
+                            'direction_automatic_consent_required',403)
+            self._advance(owner,pid,job,source)
+        except ServiceError as exc:
+            job.update(status='failed', error=exc.code)
+        except Exception as exc:
+            logging.warning('Film direction %s: %s', job['id'], type(exc).__name__)
+            job.update(status='failed', error='direction_failed')
+        with self.store.transaction() as db:
+            delay = (4 if before == job['phase'] else 0)
+            db.execute("UPDATE film_directions SET status=?,document=?,claim=NULL,next_check=? WHERE id=? AND claim=?",
+                       (job['status'],json.dumps(job),time.time()+delay,job['id'],claim))
+        return True
+
+    def start(self):
+        def work():
+            while not self.stopping.is_set():
+                self.wake.clear()
+                try:
+                    if self.step():
+                        continue
+                except Exception:
+                    logging.exception('Direction worker could not reconcile')
+                self.wake.wait(4)
+        self.stopping.clear()
+        self.worker = threading.Thread(target=work,daemon=True,name='film-direction')
+        self.worker.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.wake.set()
+        if self.worker:
+            self.worker.join(timeout=3)
+
+
+def register_routes(app, studio, identity, human_mutation, idempotency):
+    from fastapi import Depends, Header
+    path = '/api/v1/projects/{project_id}/directions'
+
+    @app.get(path)
+    @app.get('/api/projects/{project_id}/directions')
+    def directions(project_id: str, owner=Depends(identity)):
+        return dict(items=studio.list(owner,project_id))
+
+    @app.post(path, status_code=202)
+    @app.post('/api/projects/{project_id}/directions', status_code=202)
+    def create(project_id: str, body: Submission, owner=Depends(human_mutation),
+               key: str | None=Header(default=None, alias='Idempotency-Key')):
+        return studio.create(owner,project_id,body.model_dump(),idempotency(key))
+
+    @app.post(path+'/{job_id}/abandon')
+    @app.post('/api/projects/{project_id}/directions/{job_id}/abandon')
+    def abandon(project_id: str, job_id: str, owner=Depends(human_mutation),
+                key: str | None=Header(default=None, alias='Idempotency-Key')):
+        idempotency(key)
+        return studio.abandon(owner,project_id,job_id)

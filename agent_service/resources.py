@@ -44,7 +44,7 @@ def motion_package_root(revision):
 def _runtime_documents(profile, resources):
     # The editorial prompt embeds the verified contract. Its stage-specific
     # review guidance comes from the task, never an image-local SKILL.md.
-    if profile == 'video.joint-plan-editorial-review.v1':
+    if profile in {'video.joint-plan-editorial-review.v1', 'video.art-studio.v1'}:
         return tuple(item for item in resources if item.name == 'CONTRACT.md')
     return tuple(item for item in resources if item.name.endswith('/SKILL.md'))
 
@@ -94,6 +94,13 @@ def measured_package(config, policy, control_root):
         mandatory = {'manifest.json', *role.BUNDLE_FILES}
     elif policy.name == 'video.resource-plan.v1':
         from .profiles.video_resource_plan import BUNDLE_ROOT, BUNDLE_FILES, verified_bundle
+        root = BUNDLE_ROOT
+        mandatory = {'manifest.json', *BUNDLE_FILES}
+        verified_bundle()
+    elif policy.name == 'video.art-studio.v1':
+        from .profiles.video_art_studio import BUNDLE_ROOT, BUNDLE_FILES, BUNDLE_REVISION, verified_bundle
+        if pins.bundle_revision != BUNDLE_REVISION:
+            raise ServiceError('package_bundle_revision_unsupported', 503)
         root = BUNDLE_ROOT
         mandatory = {'manifest.json', *BUNDLE_FILES}
         verified_bundle()

@@ -116,18 +116,39 @@
             <div id="workflow-brief-audio-summary" hidden><h3>声音方式</h3><p id="workflow-brief-audio-value"></p></div>
           </div>
         </details>
+        <details class="explanation-panel" id="film-direction" hidden>
+          <summary><span>全片美术与导演方案</span><small id="direction-summary">已随画面策划采用</small><span aria-hidden="true">⌄</span></summary>
+          <div class="explanation-content">
+            <div id="direction-detail"></div>
+            <div id="direction-performance" hidden>
+              <div id="direction-create-fields">
+                <p id="direction-cost" class="field-note">按画面策划绘制两款原画，选出通过评审的一款，按角色首次出场的剧情试演。原画、试演和评价会消耗模型额度。</p>
+                <label class="checkbox-label"><input id="direction-publish" type="checkbox">允许自动将评审通过的试演角色发布到视频仓库</label>
+                <button type="button" id="direction-create" class="button primary" disabled aria-describedby="direction-cost">绘制原画并试演</button>
+              </div>
+              <button type="button" id="direction-refresh" class="text-button">刷新试演记录</button>
+              <p id="direction-status" class="field-note" role="status"></p>
+              <p id="direction-error" class="message error-message" role="alert" hidden></p>
+              <label id="direction-history-label" hidden>查看试演记录<select id="direction-history"></select></label>
+              <button type="button" id="direction-cast" class="button secondary" hidden>查看试演并确认发布</button>
+              <button type="button" id="direction-abandon" class="text-button" hidden>放弃待发布试演</button>
+            </div>
+          </div>
+        </details>
         <details class="explanation-panel" id="character-studies" hidden>
           <summary><span>角色设计与试演</span><small id="character-studies-summary">可选 · 从文字开始设计 Canvas 角色</small><span aria-hidden="true">⌄</span></summary>
           <div class="explanation-content">
-            <p class="character-guide"><strong>先看像素原画，再选款试演</strong>对照造型和审美评价，选定一款后再看表情与动作。也可以直接生成角色和试演视频。</p>
+            <div id="character-independent">
+            <p class="character-guide"><strong>先看像素原画，再选款试演</strong>选定一款后，可按剧情试演表情、走位和道具交互。也可以直接生成角色和标准试演视频。</p>
             <label>角色简报<textarea id="character-brief" rows="3" maxlength="2400" placeholder="描述角色的年龄、轮廓、服装、表情和画风，以及特别要演好的动作。"></textarea></label>
             <div class="character-toolbar">
               <label>造型数量<select id="character-count"><option value="2">两款对照</option><option value="1">一款</option></select></label>
               <button class="button primary" id="character-draw" type="button" aria-describedby="character-cost" disabled>只生成像素原画</button>
               <button class="button secondary" id="character-create" type="button" aria-describedby="character-cost" disabled>直接生成并试演</button>
-              <button class="text-button" id="character-refresh" type="button">刷新记录</button>
             </div>
             <p class="field-note" id="character-cost">生成原画、试演和修订都会调用模型，分别消耗额度。选款后只试演该款。发布到视频仓库和启动首段试制需分别操作。</p>
+            </div>
+            <button class="text-button" id="character-refresh" type="button">刷新记录</button>
             <p class="field-note" id="character-status" role="status"></p>
             <p class="message error-message" id="character-error" role="alert" hidden></p>
             <label id="character-history-label" hidden>本项目的原画与试演记录<select id="character-history"></select></label>
@@ -207,11 +228,15 @@
           <div class="production-run-controls" id="production-run-controls">
             <p id="production-run-note" class="field-note"></p>
             <label id="production-run-audio-choice" hidden>声音方式<select id="production-run-audio-mode"><option value="narration">有旁白</option><option value="silent">无旁白，安静看景</option></select></label>
+            <label id="production-direction-choice" hidden>已发布的试演角色
+              <select id="production-direction"></select>
+              <span class="field-note">首段按已采用的画面策划试制。默认使用本版策划下最新发布的试演角色。</span>
+            </label>
             <label id="production-character-choice" hidden>首段试制角色
               <select id="production-character"></select>
               <span class="field-note">已发布角色仅适用于 Canvas 整片工作流。选用后只试制第一段，分层协作需关闭。</span>
             </label>
-            <label>分层协作试制
+            <label id="production-team-choice">分层协作试制
               <select id="production-team-budget">
                 <option value="0">关闭</option>
                 <option value="5">每段最多额外 5 次模型调用，最多 2 层</option>
@@ -465,6 +490,10 @@
         <label><input type="radio" name="workflow_mode" id="workflow-manual" value="manual" checked><span><strong>逐步确认（默认）</strong><small>每阶段完成后暂停，等待你确认。</small></span></label>
         <label><input type="radio" name="workflow_mode" id="workflow-automatic" value="automatic"><span><strong>全程自动</strong><small>自动策划、制作和审阅，完成后可获取成片。</small></span></label>
       </fieldset>
+      <div id="new-cast-consent" hidden>
+        <label class="checkbox-label"><input type="checkbox" id="new-cast-publish">允许自动将评审通过的角色发布到视频仓库并用于本片</label>
+        <p class="field-note">画面策划会判断是否需要角色试演。不勾选时，自动流程会在发布角色前等你确认。</p>
+      </div>
       <label id="new-brief-audio-choice" hidden>声音方式
         <select id="new-brief-audio-mode" name="audio_mode"><option value="narration">有旁白</option><option value="silent">无旁白，按画面节拍策划</option></select>
       </label>

@@ -4,11 +4,11 @@ from agent_service import evaluation_skills as skills
 from agent_service.contracts import canonical_bytes, digest
 
 
-def repository(tmp_path, *, version='test-v1'):
+def repository(tmp_path, *, version='test-v1', names=skills.CURRENT_SKILLS):
     root = tmp_path / 'combined-release'
     catalog = dict(schema=skills.CATALOG_SCHEMA, source_commit='b' * 40, content_version=version,
         source_repository=skills.SOURCE_REPOSITORY, skills=[])
-    for name in sorted(skills.CURRENT_SKILLS):
+    for name in sorted(names):
         entries = []
         paths = skills.NARRATION_FILES if name == skills.NARRATION_SKILL_ID else skills.VISUAL_FILES
         for path in sorted(paths):

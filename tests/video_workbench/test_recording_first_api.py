@@ -12,7 +12,7 @@ from agent_service.profiles.video_joint_plan_staged import creative_step_task, t
 from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
 from test_joint_plan_api import Gateway, adopt, start
 from test_production_runs import wav
-from test_staged_joint_plan_api import StagedGateway, creative_result
+from test_staged_joint_plan_api import StagedGateway, creative_result, direct_track
 from test_staged_joint_plan_independent_api import IndependentGateway
 from video_workbench.app import create_app
 from video_workbench.joint_plan_store import JointPlanStore
@@ -55,6 +55,7 @@ class RecordingGateway(IndependentGateway):
             output['segments'][0]['recording_hint'] = dict(multi_shot_expected=False, unit_plan='single',
                                                             reason='', break_offsets=[])
         if step == 'storyboard':
+            output['direction'] = direct_track(output['shots'])
             clock, = source['recording_timeline']['segments']
             shot, = output['shots']
             shot['end_seconds'] = clock['duration_seconds']
@@ -188,6 +189,8 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
         assert adopted.status_code == 200, adopted.text
         project = adopted.json()
         assert project['joint_plan']['recording_first']
+        assert project['joint_plan']['direction'] == candidate['direction']
+        assert candidate['direction']['depth'] == 'direct'
         scene, = project['scenes']
         assert scene['head_audio_version_id']
         audio = run.client.get(f'/api/audio-versions/{scene["head_audio_version_id"]}/audio')

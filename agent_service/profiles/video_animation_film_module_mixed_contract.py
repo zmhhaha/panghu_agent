@@ -40,6 +40,9 @@ MAX_SOURCE_FILE_BYTES = 512 * 1024
 MAX_MODULE_BYTES = 2 * 1024 * 1024
 DECISION_SCOPE = 'agent_declared_composable_states_and_skill_anchors_not_runtime_or_quality'
 CORE_FIELDS = frozenset({'scene', 'film_context', 'target', 'constraints', 'assets', 'base_module'})
+ART_ID = re.compile(r'[a-z][a-z0-9_-]{0,47}\Z')
+ART_FILE_BYTES = 128 * 1024
+ART_TOTAL_BYTES = 512 * 1024
 RAW_RESULT_FIELDS = frozenset({'schema', 'input_sha256', 'module', 'strategy',
                               'incoming_boundary', 'skill_decisions', 'rendering_selection'})
 LIFECYCLE = dict(protocol='hyperframes-composable-module-1',
@@ -194,15 +197,86 @@ def validate_module(module, *, context=None, role='scene'):
             require(module['engine'] == 'canvas'
                 and set(characters['sources']) <= set(module['assets']),
                 'film_module_character_required', 409)
+        if role == 'scene' and context.get('art_direction', {}).get('assets'):
+            paths = art_paths(context)
+            require(module['engine'] == 'canvas' and module['entry'] not in paths.values(),
+                    'film_module_art_canvas_required', 409)
+            art_sources(context, files, paths)
     return deepcopy(module)
 
 
-def _character_inputs(binding, assets, *, index, engines):
+def art_paths(context):
+    prefix = 'modules/' + context['target']['namespace'] + '/art/'
+    return {row['id']: prefix + row['id'] + '.mjs'
+            for row in context.get('art_direction', {}).get('assets', [])}
+
+
+def art_sources(context, files, paths):
+    """Resolve only assigned component paths, including immutable inherited source."""
+    require(type(files) is dict, 'film_module_files_invalid')
+    inherited = context['art_direction']['components']
+    selected = {}
+    total = 0
+    for key, path in paths.items():
+        source = files.get(path)
+        require(type(source) is str and bool(source.strip()), 'film_module_art_missing', 409)
+        data = source.encode('utf8')
+        total += len(data)
+        require(len(data) <= ART_FILE_BYTES and total <= ART_TOTAL_BYTES,
+                'film_module_art_size_invalid', 413)
+        require(key not in inherited or source == inherited[key]['source'],
+                'film_module_art_changed', 409)
+        selected[path] = source
+    return selected
+
+
+def _art_direction(value, engines):
+    """Creative direction may change in-scene framing, never the film clock."""
+    require(type(value) is dict and set(value) == {'style', 'continuity', 'scene_plan', 'assets', 'components'},
+            'film_module_art_direction_invalid')
+    text(value['style'], 10000, empty=True)
+    text(value['continuity'], 16000, empty=True)
+    plan = value['scene_plan']
+    require(type(plan) is dict and set(plan) == {'action', 'blocking', 'shots'},
+            'film_module_art_plan_invalid')
+    text(plan['action'], 4000)
+    text(plan['blocking'], 4000)
+    shots = plan['shots']
+    require(type(shots) is list and 1 <= len(shots) <= 12, 'film_module_art_shots_invalid')
+    for i, shot in enumerate(shots):
+        require(type(shot) is dict and set(shot) == {'at', 'camera'}
+                and type(shot['at']) in (int, float) and 0 <= shot['at'] < 1
+                and (shot['at'] > shots[i-1]['at'] if i else shot['at'] == 0),
+                'film_module_art_shots_invalid')
+        text(shot['camera'], 2000)
+    assets, components = value['assets'], value['components']
+    require(type(assets) is list and len(assets) <= 8 and (not assets or 'canvas' in engines)
+            and type(components) is dict, 'film_module_art_assets_invalid')
+    seen = set()
+    for row in assets:
+        require(type(row) is dict and set(row) == {'id', 'kind', 'brief'}
+                and type(row['id']) is str and ART_ID.fullmatch(row['id']) and row['id'] not in seen
+                and row['kind'] in ('scene', 'prop'), 'film_module_art_assets_invalid')
+        text(row['brief'], 4000)
+        seen.add(row['id'])
+    require(components.keys() <= seen, 'film_module_art_assets_invalid')
+    total = 0
+    for item in components.values():
+        require(type(item) is dict and set(item) == {'source', 'sha256'}, 'film_module_art_assets_invalid')
+        text(item['source'], ART_FILE_BYTES)
+        raw = item['source'].encode()
+        total += len(raw)
+        require(len(raw) <= ART_FILE_BYTES and total <= ART_TOTAL_BYTES,
+                'film_module_art_size_invalid', 413)
+        require(hashlib.sha256(raw).hexdigest() == item['sha256'], 'film_module_art_changed', 409)
+
+
+def _character_inputs(binding, assets, *, engines, directed):
     # Signed into the task and catalog along with the ordinary asset hashes.
     # Only the entry ESM for each approved, standalone rig is transported.
     require(type(binding) is dict and set(binding) == {'sources', 'required'}
         and type(binding['required']) is bool
-        and (not binding['required'] or index == 0 and 'canvas' in engines)
+        and (not binding['required'] or directed and 'canvas' in engines)
         and type(binding['sources']) is dict and 1 <= len(binding['sources']) <= 8,
         'film_module_character_invalid')
     for name, source in binding['sources'].items():
@@ -313,7 +387,7 @@ def validate_predecessor_appearance(reference, document):
 
 
 def validate_core_task(document):
-    require(type(document) is dict and set(document) == CORE_FIELDS, 'film_module_core_invalid')
+    require(type(document) is dict and set(document) - {'art_direction'} == CORE_FIELDS, 'film_module_core_invalid')
     scene, bounds, context = document['scene'], document['constraints'], document['film_context']
     context_fields = {'schema', 'film', 'film_sha256', 'current_scene_index', 'predecessor'}
     structured = type(context) is dict and context.get('schema') in STRUCTURED_CONTEXT_SCHEMAS
@@ -380,7 +454,10 @@ def validate_core_task(document):
     for name, sha in assets.items():
         _path(name, 'assets/'); checksum(sha)
     if 'online_characters' in bounds:
-        _character_inputs(bounds['online_characters'], assets, index=index, engines=engines)
+        _character_inputs(bounds['online_characters'], assets, engines=engines,
+                          directed=index == 0 or 'art_direction' in document)
+    if 'art_direction' in document:
+        _art_direction(document['art_direction'], engines)
     if 'three' in engines:
         require({'assets/three.module.min.js', 'assets/three.LICENSE.txt'} <= set(assets),
                 'film_module_three_assets_required')
@@ -415,9 +492,9 @@ def validate_core_task(document):
 
 
 def validate_input(document):
-    require(type(document) is dict and set(document) == CORE_FIELDS | {'schema', 'skill_catalog'}
+    require(type(document) is dict and set(document) - {'art_direction'} == CORE_FIELDS | {'schema', 'skill_catalog'}
         and document['schema'] == INPUT_SCHEMA, 'film_module_input_invalid')
-    core = validate_core_task({key: document[key] for key in CORE_FIELDS})
+    core = validate_core_task({k: v for k, v in document.items() if k not in ('schema', 'skill_catalog')})
     catalog = validate_skill_catalog(document['skill_catalog'])
     require(catalog['task_sha256'] == digest(core)
         and catalog['allowed_engines'] == core['constraints']['allowed_engines'],
@@ -439,6 +516,18 @@ def _normalize_module(module):
     except UnicodeError:
         raise ServiceError('film_module_files_invalid', 422) from None
     return value
+
+
+def scene_draft(module, context):
+    """The author may omit inherited bytes. Preview and collection mount the same exact source."""
+    pinned = context.get('art_direction', {}).get('components', {})
+    if pinned:
+        require(type(module) is dict and type(module.get('files')) is dict, 'film_module_files_invalid')
+        paths = art_paths(context)
+        files = {paths[key]: value['source'] for key, value in pinned.items()}
+        module = dict(module, files={**files, **module['files']})
+    checked = validate_module(_normalize_module(module), context=context)
+    return checked
 
 
 def _boundary_from_raw(raw, context, module):
@@ -494,8 +583,7 @@ def normalize_agent_result(document, input_document, *, tool_evidence_sha256):
     require(type(document) is dict and set(document) == RAW_RESULT_FIELDS,
             'film_module_agent_output_invalid')
     value = deepcopy(document)
-    value['module'] = _normalize_module(value['module'])
-    validate_module(value['module'], context=context)
+    value['module'] = scene_draft(value['module'], context)
     raw_boundary = value['incoming_boundary']
     if type(raw_boundary) is dict and type(raw_boundary.get('transition')) is dict:
         item = raw_boundary['transition']

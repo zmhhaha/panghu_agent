@@ -519,6 +519,8 @@ class JointPlanStore:
                     dict(owner=owner, project_id=project_id, candidate_id=identity)), use_wikiskill=False,
                     release_id=None, release_sha256=None, publisher_owner=None, release_sequence=None),
                 resource_planning=dict(status='waiting_facts' if has_resources else 'completed'))
+            if 'direction' in handoff:
+                version['direction'] = deepcopy(handoff['direction'])
             self._capacity(db, project_id, extra_bytes=_size(version))
             db.execute('INSERT INTO joint_plan_versions VALUES (?,?,?,?,?)',
                        (identity, owner, project_id, version['operation_id'], _json(version)))
@@ -1159,6 +1161,9 @@ class JointPlanStore:
             _require(op['method_prepared'] and staged['phase'] == 'creative', 'joint_plan_staged_input_not_ready', 409)
             old_size = _size(op)
             old_reserve = op['output_reserve_bytes']
+            if 'recording_first' in staged or 'silent_brief' in staged['binding']:
+                from agent_service.profiles.video_joint_plan_direction import DIRECTION_PROMPT_SHA256S
+                staged['binding']['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
             if 'staged_revision' in op:
                 self._freeze_staged_revision(db, op, route_bindings)
             elif 'visual_replan' in op:
@@ -1519,6 +1524,12 @@ class JointPlanStore:
             and all(old.get(id_key) == new.get(id_key) and (old[id_key] == target or old == new)
                     for old, new in zip(before, after, strict=True)), 'joint_plan_refinement_outside_target', 409)
         other_fields = set(previous) | set(result)
+        if step == 'storyboard':
+            from agent_service.profiles.video_joint_plan_direction import unchanged_direction_outside
+            editable = {row['shot_id'] for row in before if row[id_key] == target}
+            _require(unchanged_direction_outside(previous, result, editable),
+                     'joint_plan_refinement_outside_target', 409)
+            other_fields.discard('direction')
         _require(all(previous.get(key) == result.get(key) for key in other_fields - {rows_key, 'wikiskill_uses'}),
                  'joint_plan_refinement_outside_target', 409)
         segment = feedback.get('segment_id')
@@ -1973,6 +1984,8 @@ class JointPlanStore:
                     version['holds'] = deepcopy(op['visual_replan']['holds'])
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    if 'direction' in checked:
+                        version['direction'] = deepcopy(checked['direction'])
                     if staged.get('animatic'):
                         version['animatic_selection_ids'] = [row['selection_id'] for row in staged['animatic']]
                     if adaptation is not None:
@@ -2045,6 +2058,8 @@ class JointPlanStore:
         outputs = {row['step']: row['result'] for row in staged['creative_result']['stages']}
         outputs['technical'] = {key: technical[key]
                                 for key in ('shot_selections', 'scene_groups', 'resource_placements')}
+        if 'direction_work' in technical:
+            outputs['technical']['direction_work'] = deepcopy(technical['direction_work'])
         candidate = make_silent_candidate(content, outputs,
             read_package_sha256s=evidence.get('read_package_sha256s', ()))
         staged['technical_result_sha256'] = digest(technical)
@@ -2396,6 +2411,7 @@ class JointPlanStore:
                 checked = validate_silent_candidate(version['silent_candidate'], version['silent_input'],
                     read_package_sha256s=_read_package_sha256s(version.get('skill_tool_evidence') or {}))
                 _require(not edits and silent_candidate_view(checked) == version['result']
+                         and checked['handoff'].get('direction') == version.get('direction')
                          and checked['handoff']['film']['joint_plan_version_id'] == version['id'],
                          'joint_plan_silent_stage_chain_invalid', 409)
             editing_adopted = version['id'] == head['version_id']
@@ -2444,6 +2460,12 @@ class JointPlanStore:
                 project['joint_plan'] = dict(version_id=version['id'],
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
+                if 'direction' in version:
+                    direction = version['direction']
+                    _require(direction['sha256'] == digest({key:value for key,value in direction.items()
+                                                            if key != 'sha256'})
+                             and len(direction['plan']['scenes']) == len(scenes), 'direction_changed',409)
+                    project['joint_plan']['direction'] = deepcopy(direction)
                 if silent:
                     handoff = checked['handoff']
                     project['joint_plan']['silent_handoff'] = dict(schema_version=handoff['schema_version'],

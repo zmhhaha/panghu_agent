@@ -26,6 +26,11 @@ from test_candidate_scenario import synthetic_source_root_owner, write_scenario
 def config(profile, engine='pi'):
     # New roles are additive preparations, not additions to the frozen original
     # catalog generator. Use their real preparation path with synthetic pins.
+    if profile == 'video.art-studio.v1':
+        from test_art_studio import prepare, public_config
+        assert engine == 'pi'
+        _, hosts, _ = prepare(public_config(vision=True))
+        return worker_entry.HostConfig.model_validate(hosts[profile])
     if profile in {'video.animation-wikiskill-compile.v1','video.animation-wikiskill-compile.v2',
                    'video.animation-wikiskill-compile.v3','video.animation-wikiskill-compile.v4'}:
         from test_wikiskill_catalog import prepare
@@ -109,6 +114,7 @@ def factory(image_packages, monkeypatch, tmp_path):
                     row['enabled'] = True
             value = worker_entry.HostConfig.model_validate(wire)
         credentials = SimpleNamespace(model_proxy_token=SecretStr('offline-attempt-only-grant'),
+                                      model_proxy_step_tokens=None,
                                       model_proxy_expires_at=time.time() + 300,
                                       model_proxy_request_sha256='f' * 64)
         scope = SimpleNamespace(attempt_id=str(uuid4()), agent_uid=2100000000,
@@ -148,7 +154,7 @@ def test_all_candidate_factories_keep_exact_contract_tools_and_capabilities(fact
         driver.runtime.profile.policy.max_timeout_seconds)
     assert driver.runtime.settings.model_env == {'AGENT_MODEL_API_KEY': 'offline-attempt-only-grant'}
     academic = profile in {'research.generate.v1', 'research.retrieve.v1'}
-    input_review = profile == 'video.animation-review.v4'
+    input_review = profile in {'video.animation-review.v4', 'video.art-studio.v1'}
     from agent_service.input_tools import READ_INPUTS_EXTENSION
     from agent_service.compilation_input_tools import (COMPILATION_INPUT_EXTENSION,
         COMPILATION_EVIDENCE_EXTENSION, COMPILATION_CHECKED_EXTENSION)

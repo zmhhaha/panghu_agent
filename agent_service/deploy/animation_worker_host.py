@@ -13,7 +13,7 @@ from agent_service.worker_entry import CATALOG_KEYS, HostConfig, WorkerConfigErr
 
 
 PROFILES = frozenset({'video.animation-wikiskill-compile.v1', 'video.animation-wikiskill-compile.v2', 'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4', 'video.joint-plan.v2',
-                      'video.animation-create.v2', 'video.animation-review.v2',
+                      'video.animation-create.v2', 'video.animation-review.v2', 'video.art-studio.v1',
                       'video.animation-review.v3', 'video.animation-review.v4',
                       'video.animation-method-author.v1', 'video.animation-method-review.v1',
                       'video.animation-method-author.v2', 'video.animation-method-review.v2',

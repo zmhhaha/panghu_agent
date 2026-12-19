@@ -139,9 +139,17 @@ class ProductionRefinementDriver:
                 module_sha256=snapshot['module_sha256'][request['module_targets'][len(modules)]['module_id']],
                 resource_references=deepcopy(original.get('resource_references', [])),
                 resource_authoring=deepcopy(original.get('resource_authoring'))))
-            for key in ('cross_shot_references', 'layer_manifests', 'production_timeline_sha256', 'art_lock'):
+            for key in ('cross_shot_references', 'layer_manifests', 'production_timeline_sha256', 'art_lock',
+                        'art_direction', 'require_online_character'):
                 if key in original:
                     modules[-1][key] = deepcopy(original[key])
+            if original.get('art_direction', {}).get('components'):
+                # An inherited component can change during refinement. Retain
+                # the exact offer even when the old request inherited it via
+                # base_module_version_id and cannot be used as a base again.
+                offer = package['input_document']['constraints']['spatial_rendering']
+                modules[-1].update(rendering_choices=deepcopy(offer['choices']),
+                                   rendering_qualities=deepcopy(offer['qualities']))
             if cut_source:
                 modules[-1].update(cut_placement=deepcopy(cut_source),
                     **{key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
@@ -596,6 +604,33 @@ class ProductionRefinementDriver:
         require(len(instruction) <= 16000, 'production_refinement_instruction_too_large', 413)
         return instruction
 
+    def _refresh_components(self, context, state, index, direction):
+        """Follow the exact producing scene across this refinement's completed prefix."""
+        upstream = {v: i for i, v in enumerate(context['module_version_ids'][:index])}
+        packages, changed = {}, False
+        for key, ref in direction['components'].items():
+            source_index = upstream.get(ref['version_id'])
+            require(source_index is not None, 'direction_component_invalid', 409)
+            version_id = state['module_version_ids'][source_index]
+            if version_id == ref['version_id']:
+                continue
+            if version_id not in packages:
+                packages[version_id] = self.film.module_package(context['owner'], version_id)
+            package = packages[version_id]
+            doc = package['input_document']
+            require(doc['target'] == context['module_targets'][source_index]
+                    and doc['film_context']['film_sha256'] == context['film_sha256']
+                    and any(a['id'] == key and a in direction['assets']
+                            for a in doc.get('art_direction', {}).get('assets', ())),
+                    'direction_component_invalid', 409)
+            path = f"modules/{doc['target']['namespace']}/art/{key}.mjs"
+            source = package['result']['module']['files'].get(path)
+            require(isinstance(source, str) and source.strip(), 'direction_component_missing', 409)
+            checksum = hashlib.sha256(source.encode()).hexdigest()
+            changed |= checksum != ref['sha256']
+            ref.update(version_id=version_id, sha256=checksum)
+        return changed
+
     def _request(self, stage, context, state):
         if stage == 'module':
             child = next(row for row in state['children'] if row['stage'] == stage and row['status'] not in {'completed','failed','cancelled'})
@@ -611,16 +646,25 @@ class ProductionRefinementDriver:
                 predecessor = context['modules'][index - 1].get('cut_placement')
                 if predecessor and state['module_version_ids'][index - 1] == predecessor['source_version_id']:
                     request['predecessor_cut_placement'] = deepcopy(predecessor)
-            if original.get('cut_placement'):
-                # Its base belongs to the source candidate. Re-author this
-                # dependent scene against the new predecessor and review scope.
+            if 'art_direction' in original:
+                request['art_direction'] = deepcopy(original['art_direction'])
+            changed = ('art_direction' in request
+                       and self._refresh_components(context, state, index, request['art_direction']))
+            if original.get('cut_placement') or changed:
+                # The old base belongs to a different cut or contains stale
+                # immutable art. Re-author with the frozen offer and new sources.
                 request.pop('base_module_version_id')
+                if changed:
+                    require('rendering_choices' in original and 'rendering_qualities' in original,
+                            'production_refinement_module_changed', 409)
                 request.update({key: deepcopy(original[key]) for key in ('rendering_choices', 'rendering_qualities')
                                 if key in original})
             if original['resource_references']:
                 request['resource_references'] = deepcopy(original['resource_references'])
             if original.get('art_lock'):
                 request['art_lock'] = deepcopy(original['art_lock'])
+            if 'require_online_character' in original:
+                request['require_online_character'] = original['require_online_character']
             if original.get('cross_shot_references'):
                 request['cross_shot_references'] = deepcopy(original['cross_shot_references'])
             if original.get('layer_manifests'):

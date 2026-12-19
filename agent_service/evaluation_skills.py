@@ -33,6 +33,9 @@ SCRIPT_SKILL_ID = 'script-editorial-review'
 STORYBOARD_SKILL_ID = 'storyboard-editorial-review'
 NARRATION_SKILL_ID = 'narration-blind-review'
 AESTHETICS_SKILL_ID = 'visual-aesthetics-review'
+ART_DESIGN_SKILL_ID = 'art-design-review'
+PERFORMANCE_SKILL_ID = 'character-performance-review'
+STUDIO_SKILLS = frozenset({ART_DESIGN_SKILL_ID, PERFORMANCE_SKILL_ID})
 EDITORIAL_SKILLS = frozenset({EDITORIAL_SKILL_ID, SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID})
 PICTURE_PROMPT_SURFACE = 'picture-profile-prompt'
 VIDEO_PROMPT_SURFACE = 'video-profile-prompt'
@@ -47,8 +50,10 @@ SURFACES = {
     'production-review': {PRODUCTION_PROMPT_SURFACE},
     'capability-review': {CAPABILITY_SYSTEM_SURFACE},
 }
-CURRENT_SKILLS = frozenset(SURFACES) | {SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID,
+NINE_SKILLS = frozenset(SURFACES) | {SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID,
     NARRATION_SKILL_ID, AESTHETICS_SKILL_ID}
+CURRENT_SKILLS = NINE_SKILLS | STUDIO_SKILLS
+COMBINED_RELEASES = (NINE_SKILLS, CURRENT_SKILLS)
 RELEASE_SKILLS = CURRENT_SKILLS | {EDITORIAL_SKILL_ID}
 _FILES = {'SKILL.md', 'references/guidance.md'}
 EXAMPLE_FILES = ('references/positive-cases.md', 'references/negative-cases.md', 'references/calibration.md')
@@ -181,7 +186,7 @@ class EvaluationSkillRepository:
         require(all(type(row) is dict and type(row.get('id')) is str for row in rows),
             'evaluation_skill_catalog_invalid')
         ids = {row['id'] for row in rows}
-        require(len(rows) == len(ids) and ids in (set(SURFACES), set(SURFACES) | {EDITORIAL_SKILL_ID}, CURRENT_SKILLS),
+        require(len(rows) == len(ids) and ids in (set(SURFACES), set(SURFACES) | {EDITORIAL_SKILL_ID}, *COMBINED_RELEASES),
             'evaluation_skill_catalog_invalid')
         return catalog, ids
 
@@ -193,7 +198,7 @@ class EvaluationSkillRepository:
         require(set(row) == {'id', 'files', 'package_sha256', 'provenance_sha256'}
             and _hash(row['provenance_sha256']), 'evaluation_skill_manifest_invalid')
         expected = NARRATION_FILES if skill_id == NARRATION_SKILL_ID else (
-            VISUAL_FILES if ids == CURRENT_SKILLS else _FILES)
+            VISUAL_FILES if ids in COMBINED_RELEASES else _FILES)
         entries = _entries(row['files'], expected)
         require(row['package_sha256'] == digest(dict(skill_id=skill_id, files=entries)),
             'evaluation_skill_package_changed')
@@ -212,7 +217,7 @@ class EvaluationSkillRepository:
             package_sha256=row['package_sha256'], provenance_sha256=row['provenance_sha256'],
             framework_recipe_sha256=_framework_recipe_sha256(skill_id),
             file_manifest=deepcopy(entries), files=files)
-        if ids == CURRENT_SKILLS and skill_id in SURFACES:
+        if ids in COMBINED_RELEASES and (skill_id in SURFACES or skill_id in STUDIO_SKILLS):
             value['aesthetics'] = self._freeze(AESTHETICS_SKILL_ID)
         value['sha256'] = digest(value)
         return validate_binding(value, expected_skill_id=skill_id)
@@ -255,7 +260,8 @@ def validate_binding(binding, expected_skill_id=None):
         and binding['framework_recipe_sha256'] == _framework_recipe_sha256(skill_id),
         'evaluation_skill_binding_invalid')
     combined = 'aesthetics' in binding
-    require(not combined or skill_id in SURFACES, 'evaluation_skill_binding_invalid')
+    require(combined if skill_id in STUDIO_SKILLS else (not combined or skill_id in SURFACES),
+            'evaluation_skill_binding_invalid')
     if combined:
         companion = validate_binding(binding['aesthetics'], AESTHETICS_SKILL_ID)
         require(all(binding[k] == companion[k] for k in ('catalog_sha256', 'source_commit', 'content_version')),
@@ -367,6 +373,25 @@ def apply_text(text, binding, *, surface):
     return render_text(text, binding, surface=surface)[0]
 
 
+def render_studio_review(text, binding, *, expected_skill_id):
+    """Append pinned criteria without changing the Pi host's procedure or result contract."""
+    require(type(text) is str and text.strip() and expected_skill_id in STUDIO_SKILLS,
+            'evaluation_skill_surface_invalid')
+    value = validate_binding(binding, expected_skill_id=expected_skill_id)
+    guidance = value['files']['references/guidance.md']
+    output = text + '\n\n' + guidance + composite_guidance(value)
+    delivery = receipt(value)
+    for part in (delivery, delivery['aesthetics']):
+        part.update(prompt_delivery_verified=True, surface='studio-profile-prompt',
+                    consumed_file_paths=['references/guidance.md', *EXAMPLE_FILES],
+                    archived_file_paths=['SKILL.md'])
+    delivery.update(mode='studio_guidance', original_text_sha256=_sha(text.encode()),
+        rendered_text_sha256=_sha(output.encode()), guidance_sha256=_sha(guidance.encode()),
+        guidance_bytes_consumed=len(guidance.encode()),
+        evidence_scope='frozen_review_text_composition_not_model_understanding')
+    return output, delivery
+
+
 AESTHETIC_DIMENSIONS = ('composition', 'color_light', 'depth', 'material_detail', 'style')
 AESTHETIC_STATUSES = ('positive', 'advisory', 'visible_harm', 'insufficient_evidence')
 
@@ -380,6 +405,8 @@ def composite_guidance(binding):
         'video-learning-review': 'review.aesthetics (analysis.aesthetics in analyze mode)',
         'production-review': 'the top-level aesthetics field',
         'capability-review': 'the top-level aesthetics field',
+        ART_DESIGN_SKILL_ID: 'the top-level aesthetics field',
+        PERFORMANCE_SKILL_ID: 'the top-level aesthetics field',
     }[primary]
     parts = ['Business calibration examples. These describe possible cases outside this task.']
     for package in (binding, binding['aesthetics']):

@@ -11,7 +11,7 @@ from agent_service.profiles import video_animation_review as visual
 
 from .animation_observation import validate_model_frame_receipt
 from .production_sequence_store import prose, require, sha, source_ref, text
-from .visual_sampling_http import MAX_MEDIA_BYTES
+from .visual_sampling_http import FORMAL_SHOT, MAX_MEDIA_BYTES, shot_sampling_layers
 
 
 SCHEMA = 'video.production-clip-review.v1'
@@ -45,6 +45,12 @@ def _media_bytes(value, source):
 
 
 def _review_document(document, intent):
+    if 'frame_indices' in intent:
+        # Decode layers are narrow PTS selectors. The review covers a single
+        # clip so a motion finding may cite two different sampled poses.
+        observation = document['observation']
+        windows = [dict(start_seconds=0, end_seconds=document['media']['duration_seconds'])]
+        document = visual.validate_review_input(dict(document, observation=dict(observation, windows=windows)))
     if 'required_visual_checks' not in intent:
         return document
     return visual.validate_review_input(dict(document, required_visual_checks=intent['required_visual_checks']))
@@ -59,7 +65,7 @@ class ProductionClipReview:
         self.evaluation_skills = evaluation_skills
 
     def freeze(self, owner, project_id, operation_id, clip, *, narration, visual_relation, deadline_at,
-               baseline=None, required_visual_checks=None, visual_check_scope=None):
+               baseline=None, required_visual_checks=None, visual_check_scope=None, frame_indices=None):
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
             and time.time() < deadline_at <= time.time() + 600, 'production_clip_review_deadline_invalid')
         repository = self.evaluation_skills or configured_repository()
@@ -68,6 +74,12 @@ class ProductionClipReview:
             narration='' if narration == '' else prose(narration, 3500),
             visual_relation=prose(visual_relation, 3500), deadline_at=deadline_at,
             evaluation_skill_binding=validate_binding(repository.freeze('production-review'), expected_skill_id='production-review'))
+        if frame_indices is not None:
+            shot_sampling_layers(frame_indices)
+            require(frame_indices[-1] < round(clip['duration_seconds'] * 24)
+                    and (baseline is None or all(clip[k] == baseline[k] for k in
+                         ('run_id', 'offset_seconds', 'duration_seconds'))), 'production_clip_review_clock_invalid')
+            value['frame_indices'] = list(frame_indices)
         if required_visual_checks is not None:
             value['required_visual_checks'] = visual.validate_required_visual_checks(required_visual_checks)
         if visual_check_scope is not None:
@@ -122,8 +134,12 @@ class ProductionClipReview:
         if 'visual_check_scope' in intent:
             goal += ('\n必查画面项的证据范围，片段时间从零计：' + intent['visual_check_scope']
                      + '\n只有范围内的帧可以支持必查画面项的通过或需修正结论。')
-        policy = dict(strategy='formal_legacy', clip_id=review_id, goal=goal, source_sha256=clip['source_sha256'],
-            sample_fps=min(3, 23 / clip['duration_seconds']), frame_limit=24, review_profile=self.reviewer.profile)
+        policy = dict(clip_id=review_id, goal=goal, source_sha256=clip['source_sha256'],
+                      review_profile=self.reviewer.profile)
+        if 'frame_indices' in intent:
+            policy.update(strategy=FORMAL_SHOT, frame_indices=intent['frame_indices'])
+        else:
+            policy.update(strategy='formal_legacy', sample_fps=min(3, 23 / clip['duration_seconds']), frame_limit=24)
         # The timeline sampler exports observations only. Both review rounds
         # require the bundle-producing policy, including its media receipt.
         sampled = self.sampler.prepare_media(owner, sampling_id, reference, policy, raw, deadline_at=intent['deadline_at'])
@@ -139,10 +155,16 @@ class ProductionClipReview:
             and abs(document['media']['duration_seconds'] - clip['duration_seconds']) <= 1 / 24
             and manifest.get('manifest_sha256') == sampled.get('sampling_manifest_sha256'),
             'production_clip_review_sample_changed', 409)
+        if 'frame_indices' in intent:
+            actual = [frame['time_seconds'] for frame in document['observation']['frames']]
+            require(document['prompt_revision'] == 'visual-temporal-r1'
+                and len(actual) == len(intent['frame_indices'])
+                and all(abs(t * 24 - n) < 1e-6 for t, n in zip(actual, intent['frame_indices'])),
+                'production_clip_review_frame_mismatch', 409)
         files = {name.removeprefix('inputs/'): content for name, content in exported.items() if name.startswith('inputs/')}
         require(files.get(visual.REVIEW_INPUT_NAME) == canonical_bytes(document),
             'production_clip_review_sample_changed', 409)
-        if 'required_visual_checks' in intent:
+        if 'required_visual_checks' in intent or 'frame_indices' in intent:
             document = _review_document(document, intent)
             # Keep the original sampling manifest and image bytes. The review has its own frozen input hash.
             files[visual.REVIEW_INPUT_NAME] = canonical_bytes(document)

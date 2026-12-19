@@ -87,7 +87,8 @@ def render_rehearsal(design) -> tuple[bytes, bytes]:
     movie, poster = bytearray(), bytearray()
     samples = {}
     if 'acting' in checked:
-        from .character_pixel_media import PICKS, acting_sheet
+        from .character_pixel_media import sample_frames, acting_sheet
+        picks = sample_frames(checked)
     deadline = time.monotonic()+240
     for side in (1, -1):
         recipe = dict(engine='canvas', width=_WIDTH, height=_HEIGHT, frame_count=_COUNT,
@@ -104,7 +105,7 @@ def render_rehearsal(design) -> tuple[bytes, bytes]:
                 movie.extend(png)
                 if i in _PICKS:
                     poster.extend(png)
-                if 'acting' in checked and side == 1 and i in PICKS:
+                if 'acting' in checked and side == 1 and i in picks:
                     samples[i] = png
                 count += 1
         except (ImportError, RuntimeError, OSError) as exc:

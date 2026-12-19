@@ -55,7 +55,8 @@ async function restore(file, bytes, signal) {
 
 async function clock(root, signal) {
   const bytes = await fixedFile(path.join(root, 'inputs', 'animation-film-module-input.json'), 4 * MiB, signal);
-  const context = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).film_context;
+  const task = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  const context = task.film_context;
   const scene = context.film.scenes[context.current_scene_index];
   const frame = seconds => {
     const result = Math.round(seconds * 24);
@@ -66,7 +67,9 @@ async function clock(root, signal) {
   // Match the production clock. Both leading and trailing silence belong to this scene.
   const start = frame(scene.start_seconds), length = frame(scene.end_seconds) - start;
   need(length >= 1 && length <= 1440, 'film_preview_clock_invalid');
-  return { start, length };
+  const planned = (task.art_direction?.scene_plan?.shots ?? [])
+    .map(shot => Math.min(length - 1, Math.round(shot.at * length)));
+  return { start, length, planned, ids: new Set((task.art_direction?.assets ?? []).map(asset => asset.id)) };
 }
 
 function span(first, last, max) {
@@ -75,7 +78,13 @@ function span(first, last, max) {
     first + Math.round((last - first) * i / Math.max(count - 1, 1)));
 }
 
-async function render(root, output_sha256, frames, signal) {
+function overview({length, planned}) {
+  if (planned.length < 2) return span(0, length - 1, 4);
+  const points = [...new Set([0, ...planned.slice(1).flatMap(f => [Math.max(f - 1, 0), f]), length - 1])];
+  return span(0, points.length - 1, 6).map(i => points[i]);
+}
+
+async function render(root, output_sha256, frames, signal, components) {
   const address = path.join(root, '.film-preview.sock');
   need((await fs.lstat(address)).isSocket(), 'film_preview_unavailable');
   active(signal);
@@ -91,7 +100,7 @@ async function render(root, output_sha256, frames, signal) {
       else resolve(result);
     }
     let received = '';
-    socket.once('connect', () => socket.write(JSON.stringify({ output_sha256, frames }) + '\n'));
+    socket.once('connect', () => socket.write(JSON.stringify({ output_sha256, frames, components }) + '\n'));
     socket.once('error', () => finish('film_preview_unavailable'));
     socket.once('end', () => finish('film_preview_incomplete_response'));
     socket.setEncoding('utf8');
@@ -126,7 +135,7 @@ export default function (pi) {
   const slot = { type: 'integer', minimum: 1, maximum: 3 };
   const list = maxItems => ({ type: 'array', items: integer, minItems: 1, maxItems, uniqueItems: true });
   function register(name, description, properties, perform) {
-    const required = Object.keys(properties);
+    const required = Object.keys(properties).filter(key => key !== 'components');
     pi.registerTool({ name, label: name, description,
       parameters: { type: 'object', properties, required, additionalProperties: false },
       async execute(_id, args, signal) {
@@ -135,9 +144,16 @@ export default function (pi) {
         busy = true;
         try {
           need(args && typeof args === 'object' && !Array.isArray(args)
-            && Object.keys(args).length === required.length && required.every(key => Object.hasOwn(args, key)));
+            && Object.keys(args).every(key => Object.hasOwn(properties, key))
+            && required.every(key => Object.hasOwn(args, key)));
           if (required.includes('slot')) need([1, 2, 3].includes(args.slot));
           timing ??= await clock(root, signal);
+          if (Object.hasOwn(args, 'components')) {
+            const ids = args.components;
+            need(Array.isArray(ids) && ids.length >= 1 && ids.length <= 8
+              && ids.every(id => timing.ids.has(id)) && new Set(ids).size === ids.length,
+              'film_preview_invalid_components');
+          }
           const isFrame = n => Number.isInteger(n) && n >= 0 && n < timing.length;
           if (required.includes('frames')) {
             const f = args.frames;
@@ -175,6 +191,7 @@ export default function (pi) {
     bytesLeft -= bytes;
     const summary = { output_sha256: digest, frames, scene_frames: timing.length,
       images_remaining: left, base64_bytes_remaining: bytesLeft, ...details };
+    if (timing.planned.length) summary.planned_shot_starts = timing.planned;
     const content = [{ type: 'text', text: JSON.stringify(summary) }];
     for (const { frame, label, data } of pairs) {
       content.push({ type: 'text', text: label + ', local frame ' + frame + ' (' + (frame / 24).toFixed(3)
@@ -183,15 +200,30 @@ export default function (pi) {
     return { content, details: summary };
   }
 
-  async function inspect(frames, signal) {
+  async function inspect(frames, signal, components) {
     need(frames.length <= left && bytesLeft > 0, 'film_preview_image_budget_exhausted');
     const bytes = await fixedFile(output, 6 * MiB, signal), digest = sha(bytes);
-    const result = await render(root, digest, frames, signal);
+    const result = await render(root, digest, frames, signal, components);
     need(sha(await fixedFile(output, 6 * MiB, signal)) === digest, 'film_preview_file_changed');
     active(signal);
-    const samples = frames.map((frame, i) => ({ frame, label: 'current', data: result.images[i] }));
-    const view = images(digest, frames, samples, { remaining: result.remaining });
-    if (current?.digest !== digest) current = { digest, bytes, seen: new Map() };
+    const label = components ? 'study (row order) ' + components.join(', ') : 'current';
+    const samples = frames.map((frame, i) => ({ frame, label, data: result.images[i] }));
+    const details = { remaining: result.remaining };
+    if (components) details.components = components;
+    if (timing.ids.size) {
+      need(Array.isArray(result.painted) && result.painted.every(id => timing.ids.has(id)),
+        'film_preview_bad_response');
+      details.painted = result.painted;
+      details.not_painted = [...(components || timing.ids)].filter(id => !result.painted.includes(id));
+      if (!components) {
+        need(Array.isArray(result.needs_study) && result.needs_study.every(id => timing.ids.has(id)),
+          'film_preview_bad_response');
+        details.needs_study = result.needs_study;
+      }
+    }
+    const view = images(digest, frames, samples, details);
+    if (current?.digest !== digest || current.label !== label)
+      current = { digest, bytes, label, seen: new Map() };
     for (const { frame, data } of samples) current.seen.set(frame, data);
     return view;
   }
@@ -201,11 +233,34 @@ export default function (pi) {
     return { content: [{ type: 'text', text: JSON.stringify(details) }], details };
   }
 
-  register('render_preview', 'Preview four evenly spaced frames of the current output.json. Use before finalizing, and inspect action windows separately. No acceptance or publication.', {},
-    (_, signal) => inspect(span(0, timing.length - 1, 4), signal));
-  register('inspect_frames', 'Preview 1–6 strictly increasing local frame numbers at 24 fps, zero-based, including scene silence.', { frames: list(6) },
-    ({ frames }, signal) => inspect(frames, signal));
-  register('inspect_motion', 'Preview up to six evenly spaced local frames from start_frame through end_frame inclusive at 24 fps. Use a six-frame window for consecutive poses.',
+  register('render_preview', `Preview up to six local frames around planned cuts or four evenly spaced
+frames without cuts. Inspect action windows separately. No acceptance or publication.
+When art_direction is supplied, stage scene_plan.action and blocking according to style and continuity.
+shots[].at is normalized scene progress. Inspect hard poses and both sides of cuts. If an action reads
+poorly, reblock the camera, cut or change shot size within this scene, respecting explicit user limits.
+Keep approved speech, timing, action and boundary continuity. Compare matching frames before/after and
+explain the final shot plan, cut frames and any changes in strategy.`, {},
+    (_, signal) => inspect(overview(timing), signal));
+  register('inspect_frames', `Preview 1–6 increasing zero-based local frames at 24 fps including silence.
+For art_direction.assets use Canvas. Put each new scene or prop in a self-contained
+modules/<target.namespace>/art/<id>.mjs exporting only function draw(ctx,frame,options={}).
+Draw synchronously on an attached 2D canvas, no imports. Supply defaults for 1280×720.
+Pinned art_direction.components are inserted at these paths. Never rewrite them.
+Pass components:[id,...] for a study grid in row order. You can start with just module.files
+in output.json. Save, edit, recheck and compare the same ordered components.
+Import the same draw functions in the final scene and call them in renderAt. Omit components
+for a scene preview. Every assigned asset must paint in the final scene previews. Recheck
+needs_study IDs after edits. Batch studies in one call. They share the four renders and cannot
+replace a scene preview.`,
+    { frames: list(6), components: { type: 'array', minItems: 1, maxItems: 8, uniqueItems: true,
+      items: { type: 'string', pattern: '^[a-z][a-z0-9_-]{0,47}$' } } },
+    ({ frames, components }, signal) => inspect(frames, signal, components));
+  register('inspect_motion', `Preview up to six evenly spaced local frames from start_frame through
+end_frame inclusive at 24 fps. Use a six-frame window for consecutive poses.
+For a locked actor, read scene.instruction and constraints.online_characters. Where storyPose is
+available, use its coordinated hands, grip, face and prop path for the rehearsed beat. Keep the same
+camera transform for all of them. Draw a prop only once. If a reusable prop replaces the rehearsal
+stand-in, position it at pose.prop instead of calling drawStoryProp as well. Inspect contact windows.`,
     { start_frame: integer, end_frame: integer }, ({ start_frame, end_frame }, signal) => inspect(span(start_frame, end_frame, 6), signal));
   register('save_checkpoint', 'Keep the current previewed output.json and its inspected frames in memory. Replaces this slot for the current attempt only.', { slot },
     async ({ slot }, signal) => {
@@ -218,10 +273,11 @@ export default function (pi) {
       const saved = checkpoints.get(slot);
       need(saved, 'film_preview_empty_slot');
       const draft = await checkedCurrent(signal);
+      need(saved.label === draft.label, 'film_preview_matching_scope_required');
       const pairs = frames.flatMap(frame => {
         need(saved.seen.has(frame) && draft.seen.has(frame), 'film_preview_matching_frames_required');
-        return [{ frame, label: 'checkpoint ' + slot, data: saved.seen.get(frame) },
-          { frame, label: 'current', data: draft.seen.get(frame) }];
+        return [{ frame, label: 'checkpoint ' + slot + ' ' + saved.label, data: saved.seen.get(frame) },
+          { frame, label: draft.label, data: draft.seen.get(frame) }];
       });
       return images(draft.digest, frames, pairs, { slot, checkpoint_sha256: saved.digest });
     });

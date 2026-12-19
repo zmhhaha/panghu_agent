@@ -747,7 +747,7 @@ class FilmCreationStore:
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
              'predecessor_cut_placement', 'art_lock', 'require_online_character', 'cross_shot_references',
-             'layer_manifests', 'production_timeline_sha256'})
+             'layer_manifests', 'production_timeline_sha256', 'art_direction'})
         if 'cross_shot_references' in request:
             references = request['cross_shot_references']
             require(type(references) is list and len(references) <= 16
@@ -771,7 +771,7 @@ class FilmCreationStore:
         art_lock = request.get('art_lock')
         if 'require_online_character' in request:
             require(request['require_online_character'] is True and art_lock is not None
-                and request['current_scene_index'] == 0, 'film_character_trial_invalid')
+                and (request['current_scene_index'] == 0 or 'art_direction' in request), 'film_character_trial_invalid')
         if art_lock is not None:
             from .art_library import validate_lock
             art_lock = validate_lock(art_lock)
@@ -914,6 +914,14 @@ class FilmCreationStore:
                     resource_version_id=resource['reference']['resource_version_id'])
             from .film_composition_library import attach_composition_library
             core = attach_composition_library(core, caps)
+            if 'art_direction' in request:
+                from .film_direction import resolve
+                from .mixed_rendering import validate_core_task
+                from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
+                require(self.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                        'direction_preview_required', 409)
+                core['art_direction'] = resolve(self, db, owner, project_id, request)
+                core = validate_core_task(core)
             if art_lock is not None:
                 from .art_library import attach_series_art
                 core = attach_series_art(core, art_lock, assets=available_assets,
@@ -929,7 +937,7 @@ class FilmCreationStore:
                 from .film_appearance_context import attach_structured_recording_predecessor_appearance
                 core = attach_structured_recording_predecessor_appearance(core, predecessor_package,
                                                                          placed_module=placed_module)
-            if base_reference is not None:
+            if base_reference is not None or 'art_direction' in request:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
             require(db.execute('SELECT count(*) FROM film_module_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 256,

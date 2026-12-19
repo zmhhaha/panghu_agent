@@ -27,6 +27,20 @@ from .formal_timeline_sampling import STRATEGY as FORMAL_TIMELINE, timeline_sele
 
 PREFIX = '/api/visual-sampling'
 SCHEMA = 'video.visual-sampling-transfer.v1'
+FORMAL_SHOT = 'formal_shot_24fps'
+
+
+def shot_sampling_layers(indices):
+    """Use measured presentation timestamps even for adjacent 24 fps frames."""
+    require(type(indices) is list and 1 <= len(indices) <= 24
+            and all(type(n) is int and 0 <= n < 92 * 24 for n in indices)
+            and indices == sorted(set(indices)), 'visual_sampling_shot_frames_invalid')
+    # The temporal sampler rounds requests to microseconds and selects the first
+    # PTS >= request. Round down to keep fractional frames on their own side.
+    return [dict(start_seconds=(n * 1000000 // 24) / 1000000,
+                 end_seconds=round((n + .5) / 24, 6), sample_fps=12) for n in indices]
+
+
 CHUNK_BYTES = 512 * 1024
 MAX_BODY = 768 * 1024
 MAX_MEDIA_BYTES = 512 * 1024 * 1024
@@ -95,7 +109,7 @@ def _registration(value):
     require(type(value['bytes']) is int and 0 < value['bytes'] <= maximum,
         'visual_sampling_source_size_invalid', 413)
     if value['kind'] == 'formal-media':
-        require(value['files'] == [] and value['policy'].get('strategy') in ('formal_legacy', FORMAL_TIMELINE))
+        require(value['files'] == [] and value['policy'].get('strategy') in ('formal_legacy', FORMAL_TIMELINE, FORMAL_SHOT))
         source = value['source']
         required = {'project_id', 'render_id', 'production_run_id', 'film_sha256', 'media_sha256'}
         require(required <= set(source) and source['media_sha256'] == value['sha256'])
@@ -110,6 +124,10 @@ def _registration(value):
                 and all(type(policy[key]) is str and policy[key] for key in ('clip_id', 'goal', 'review_profile')))
             validate_timeline(policy['timeline'])
             timeline_selection(policy['timeline'])
+        elif policy['strategy'] == FORMAL_SHOT:
+            require(set(policy) == required_policy | {'frame_indices'}
+                and all(type(policy[key]) is str and policy[key] for key in ('clip_id', 'goal', 'review_profile')))
+            shot_sampling_layers(policy['frame_indices'])
         else:
             require(set(policy) == required_policy | {'sample_fps', 'frame_limit'})
             require(type(policy['sample_fps']) in (int, float) and math.isfinite(policy['sample_fps'])
@@ -197,7 +215,7 @@ class FormalSamplingTransport:
         return dict(schema=SCHEMA, enabled=True, chunk_bytes=CHUNK_BYTES,
             max_media_bytes=MAX_MEDIA_BYTES, max_frame_bytes=MAX_FRAME_BYTES,
             max_frame_total_bytes=MAX_FRAME_TOTAL, supports=['formal-media', 'retained-frames'],
-            formal_media_strategies=['formal_legacy', FORMAL_TIMELINE],
+            formal_media_strategies=['formal_legacy', FORMAL_TIMELINE, FORMAL_SHOT],
             evaluation_changed=False, model_calls=0)
 
     def register(self, owner, value):
@@ -307,7 +325,9 @@ class FormalSamplingTransport:
                 if policy['strategy'] == FORMAL_TIMELINE:
                     return dict(source=source, media_path=path, formal_timeline=policy['timeline'])
                 kwargs = {key: value for key, value in policy.items() if key != 'strategy'}
-                if policy['sample_fps'] < LEGACY_MIN_SAMPLE_FPS:
+                if policy['strategy'] == FORMAL_SHOT:
+                    kwargs['sampling_layers'] = shot_sampling_layers(kwargs.pop('frame_indices'))
+                elif policy['sample_fps'] < LEGACY_MIN_SAMPLE_FPS:
                     kwargs['formal_overview'] = True
                 return dict(source=source, media_path=path, legacy_bundle=kwargs)
             frames = []

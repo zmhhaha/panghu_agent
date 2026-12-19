@@ -1,5 +1,6 @@
 """Select representative revision frames without starving blocking issues."""
 from copy import deepcopy
+import json
 
 from agent_service.contracts import ServiceError
 
@@ -9,6 +10,77 @@ GROUP_SCHEMA = 'video.production-revision-evidence-groups.v1'
 GROUP_ITEM_SCHEMA = 'video.production-revision-evidence-group.v1'
 _SEVERITY = {'blocker': 0, 'major': 1, 'minor': 2}
 _CLIP_MEDIA = {'video/mp4', 'video/webm'}
+
+
+def revision_issues(ordinary, spatial=(), beats=()):
+    """Keep one ordered list for the request, evidence selection and retry history."""
+    result = []
+    for source, rows in (('ordinary', ordinary), ('spatial', spatial), ('beat', beats)):
+        for issue in rows:
+            if issue.get('beat_status', issue.get('status', 'needs_revision')) != 'needs_revision':
+                continue
+            row = {k: issue[k] for k in ('issue_id', 'id', 'beat_id', 'shot_id', 'severity', 'kind',
+                   'start_seconds', 'end_seconds', 'problem', 'reason', 'change_target') if k in issue}
+            row.update(source=source, frame_ids=list(issue.get('frame_ids', issue.get('evidence_frame_ids', ()))))
+            if not row.get('problem') and issue.get('observation'):
+                row['problem'] = issue['observation']
+            result.append(row)
+    return result
+
+
+def revision_instruction(issues, frames, *, limit):
+    """Compact each finding separately so a verbose first item cannot erase the rest."""
+    times = {f['frame_id']: round(f['time_seconds'] * 24) for f in frames if 'time_seconds' in f}
+    for size in (1200, 500, 240, 120, 60):
+        notes = []
+        for i, issue in enumerate(issues, 1):
+            ids = [times.get(k, k) for k in issue['frame_ids']]
+            label = issue.get('issue_id') or issue.get('beat_id') or issue.get('id') or i
+            notes.append(dict(source=issue['source'], id=label, severity=issue.get('severity', 'required'),
+                frames=ids, problem=(issue.get('problem') or issue.get('reason') or '')[:size],
+                change_target=issue.get('change_target', '')[:size]))
+        encoded = json.dumps(notes, ensure_ascii=False, separators=(',', ':'))
+        if len(encoded) <= limit:
+            return encoded
+    raise ServiceError('production_revision_instruction_too_large', 413)
+
+
+def revision_selection(issues, frames):
+    """Prioritize representative poses, then add real neighboring observations."""
+    if not frames:
+        return select_revision_frames(issues)
+    times = {f['frame_id']: round(f['time_seconds'] * 24) for f in frames}
+    ordered = []
+    for row in issues:
+        ids = sorted((k for k in row['frame_ids'] if k in times), key=times.get)
+        middle = (len(ids) - 1) // 2
+        ordered.append(dict(row, frame_ids=ids[middle:middle+1] + ids[:middle] + ids[middle+1:]))
+    # A minor clothing or contact fault still needs a representative image
+    # before a long beat gets a second one.
+    ranked = sorted(range(len(ordered)), key=lambda i: _SEVERITY.get(ordered[i].get('severity'), 1))
+    selected = []
+    for i in ranked:
+        ids = ordered[i]['frame_ids']
+        if ids and not set(ids).intersection(selected) and len(selected) < 4:
+            selected.append(ids[0])
+    anchors = list(selected)
+    by_time = {n: k for k, n in times.items()}
+    for delta in (-1, 1):
+        for anchor in anchors:
+            adjacent = by_time.get(times[anchor] + delta)
+            if adjacent and adjacent not in selected and len(selected) < 4:
+                selected.append(adjacent)
+    for anchor in select_revision_frames(ordered)['frame_ids']:
+        if anchor not in selected and len(selected) < 4:
+            selected.append(anchor)
+    result = dict(schema=SCHEMA, max_frames=4)
+    result['frame_ids'] = sorted(selected, key=times.get)
+    result['covered_issue_indices'] = [i for i, row in enumerate(ordered) if set(row['frame_ids']).intersection(selected)]
+    result['insufficient_evidence_issue_indices'] = [i for i, row in enumerate(ordered) if not row['frame_ids']]
+    missed = [i for i, row in enumerate(ordered) if row['frame_ids'] and i not in result['covered_issue_indices']]
+    result['unassessed_issue_indices'] = missed
+    result['blocking_unassessed_issue_indices'] = [i for i in missed if ordered[i].get('severity') != 'minor']
+    return result
 
 
 def require(value, code='production_revision_evidence_invalid', status=422):

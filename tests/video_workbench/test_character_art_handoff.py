@@ -1,7 +1,6 @@
 """Exercise real Git reads, trial admission, author task freezing and production assets."""
 from copy import deepcopy
 from hashlib import sha256
-import json
 
 import pytest
 
@@ -138,11 +137,11 @@ def test_unrelated_series_not_needed_for_published_study_trial(env, tmp_path):
     poster = b'fixture-sheet'
 
     class Client:
-        def review(self, messages):
-            if len(messages[1]['content']) == 1:
-                return json.dumps(design), {}
+        def execute(self, mode, system, task, image):
+            if not image:
+                return design, {}
             receipt = dict(sha256=sha256(poster).hexdigest(), model_request_completed=True)
-            return (json.dumps(dict(summary='手臂完整', passed=True, issues=[])),
+            return (dict(summary='手臂完整', passed=True, issues=[]),
                     dict(model_image_evidence=dict(images=[receipt])))
 
     def author(*args, **kwargs):

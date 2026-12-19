@@ -41,7 +41,10 @@ def package(pid, candidate):
             'character_snapshot_changed', 409)
     files = {'character.mjs': source, 'design.json': canonical_bytes(design)}
     guide = character_rig.RUNTIME_GUIDE
-    if 'acting' in design:
+    if 'motion' in design.get('acting', {}):
+        from .character_story import GUIDE
+        guide += GUIDE
+    elif 'acting' in design:
         guide += (' Pixel artist version. Use pose.actingFrame=0..95 to play the approved facial track '
                   'in sync with the rehearsed actions (run 3-29, press 31-44, reach 54-69, lift 73-87). '
                   'For original beats override expression, look, down, blink, brow (-2..2), mouth (0..1), '
@@ -60,7 +63,8 @@ def package(pid, candidate):
 
 
 class CharacterStudies:
-    def __init__(self, store, repository, *, author=character_author.author):
+    def __init__(self, store, repository, *, author=character_author.author, agent=None):
+        self.agent = agent
         self.store, self.repository, self.author = store, repository, author
         self.stopping = threading.Event()
         self.wake = threading.Event()
@@ -93,6 +97,7 @@ class CharacterStudies:
                 item['artwork_candidate_id'] = c['artwork_candidate_id']
             candidates.append(item)
         return dict(id=sid, mode=request.get('mode', 'classic'), brief=request['brief'],
+                    story_action=request.get('story_action'),
                     base_candidate_id=request.get('base_candidate_id'), status=status, error=error,
                     selected_candidate_id=selected, candidates=candidates,
                     pending_candidate_id=json.loads(art).get('publishing') if art and not selected else None)
@@ -145,6 +150,10 @@ class CharacterStudies:
     def create(self, owner, pid, request, idem):
         mode = request.get('mode', 'classic')
         require(type(mode) is str and mode in _KINDS, 'character_brief_invalid', 422)
+        if 'story_action' in request:
+            action = request['story_action']
+            require(mode == 'perform' and type(action) is str and action.strip()
+                    and len(action) <= 1600, 'character_brief_invalid', 422)
         if mode == 'classic' and 'mode' in request:
             # Keep the fingerprint of legacy clients with no explicit mode.
             request = dict(request)
@@ -173,6 +182,8 @@ class CharacterStudies:
                 parent = self._draft(db, owner, pid, base, request=request)
                 # Pin both the design and the image the user selected across the queue.
                 request = dict(request, base_sha256=digest([parent['design_sha256'], parent['poster_sha256']]))
+                if mode == 'perform' and parent.get('story_action'):
+                    request.setdefault('story_action', parent['story_action'])
             require(not db.execute("SELECT 1 FROM character_studies WHERE owner=? AND project=? "
                 "AND status IN ('queued','running')", (owner,pid)).fetchone(), 'character_study_busy',409)
             db.execute("INSERT INTO character_studies(id,owner,project,idem,fingerprint,request,status,created) "
@@ -234,7 +245,7 @@ class CharacterStudies:
             require(matches_published_character(db,owner,pid,lock),'character_snapshot_changed',409)
             return lock
 
-    def _generate(self, body, index, base, previous):
+    def _generate(self, body, index, base, previous, *, study_id, deadline):
         mode = body.get('mode', 'classic')
         generate = self.author
         if mode == 'artwork':
@@ -247,10 +258,17 @@ class CharacterStudies:
                 artwork_id, artwork_sha = base['id'], base['design_sha256']
             else:
                 artwork_id, artwork_sha = base['artwork_candidate_id'], base['artwork_sha256']
-        candidate = generate(body['brief'], index, base=base, feedback=body.get('feedback'), previous=previous)
+        options = {'story_action': body['story_action']} if body.get('story_action') else {}
+        if self.agent is not None and (mode != 'classic' or self.author is character_author.author):
+            options['client'] = self.agent.bind(study_id,index,mode,deadline,self.stopping)
+        candidate = generate(body['brief'], index, base=base, feedback=body.get('feedback'), previous=previous,
+                             **options)
         require(candidate.get('kind', 'classic') == _KINDS[mode], 'character_candidate_kind_invalid', 409)
         if mode == 'perform':
             require('acting' in candidate['design'] and _artwork_digest(candidate['design']) == artwork_sha,
+                    'character_snapshot_changed', 409)
+            require(candidate.get('story_action') == body.get('story_action') and
+                    ('motion' in candidate['design']['acting']) == bool(body.get('story_action')),
                     'character_snapshot_changed', 409)
             candidate.update(artwork_candidate_id=artwork_id, artwork_sha256=artwork_sha)
         return candidate
@@ -258,26 +276,26 @@ class CharacterStudies:
     def step(self):
         with self.store.transaction() as db:
             # Never repeat an interrupted paid call after a crash.
-            db.execute("""UPDATE character_studies SET status=CASE WHEN EXISTS
-                (SELECT 1 FROM character_drafts d WHERE d.study=character_studies.id)
-                THEN 'completed' ELSE 'failed' END, error='character_author_interrupted'
+            db.execute("""UPDATE character_studies SET status='failed', error='character_author_interrupted'
                 WHERE status='running' AND deadline<?""",(time.time(),))
             row = db.execute("SELECT id,owner,project,request FROM character_studies "
                              "WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
             if not row:
                 return False
             sid,owner,pid,raw = row
+            deadline = time.time()+2100
             db.execute("UPDATE character_studies SET status='running', deadline=? WHERE id=?",
-                       (time.time()+2100,sid))
+                       (deadline,sid))
         body = json.loads(raw)
         previous = error = None
+        interrupted = False
         for index in range(body['count']):
             try:
                 with self.store.transaction() as db:
                     self.store._project(db,owner,pid)
                     base = (self._draft(db, owner, pid, body['base_candidate_id'], request=body)
                             if 'base_candidate_id' in body else None)
-                c = self._generate(body, index, base, previous)
+                c = self._generate(body,index,base,previous,study_id=sid,deadline=deadline)
                 blobs = [c.pop(key) for key in ('poster','video','source')]
                 with self.store.transaction() as db:
                     self.store._project(db,owner,pid)
@@ -288,16 +306,25 @@ class CharacterStudies:
                 previous = c['design']
                 if c.get('repair_error'):
                     error = 'character_revision_failed'
+                    if c['repair_error'].startswith(('art_studio_', 'service_', 'evaluation_', 'animation_')):
+                        error, interrupted = c['repair_error'], True
+                        break
             except ServiceError as exc:
                 error = exc.code
+                if exc.status >= 500 or exc.code.startswith(('art_studio_', 'evaluation_', 'service_',
+                                                             'animation_', 'character_review_evidence_')):
+                    interrupted = True
+                    break
             except Exception as exc:
                 logging.warning('Character study %s stopped at %s',sid,type(exc).__name__)
-                error = 'character_author_failed'
+                error, interrupted = 'character_author_failed', True
+                break
             if self.stopping.is_set():
+                error, interrupted = 'character_author_interrupted', True
                 break
         with self.store.transaction() as db:
             db.execute("UPDATE character_studies SET status=?,error=? WHERE id=? AND status='running'",
-                       ('completed' if previous else 'failed',error,sid))
+                       ('completed' if previous and not interrupted else 'failed',error,sid))
         return True
 
     def _work(self):

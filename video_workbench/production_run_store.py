@@ -105,6 +105,9 @@ class ProductionRunStore:
             result['art_lock_sha256'] = run['art_lock_sha256']
             if run.get('character_candidate_id'):
                 result['character_candidate_id'] = run['character_candidate_id']
+        if 'direction' in run:
+            result.update(direction_id=run['direction_id'], direction_sha256=run['direction_sha256'],
+                          art_components=[deepcopy(item.get('art_components', {})) for item in run['items']])
         if 'production_timeline' in run:
             result['production_timeline'] = deepcopy(run['production_timeline'])
             result['production_timeline_sha256'] = run['production_timeline_sha256']
@@ -1315,7 +1318,7 @@ class ProductionRunStore:
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
             'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget',
-            'character_candidate_id'}
+            'character_candidate_id', 'direction_id'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -1397,8 +1400,10 @@ class ProductionRunStore:
         require(not any(scene_choices.values()) or has_scene_choices, 'production_rendering_choices_required', 409)
         if self.film_creation is not None or self.scene_space_adapter is not None:
             require(has_scene_choices, 'production_rendering_choices_required', 409)
+        from .direction_studio import adopted_direction
+        planned = adopted_direction(rendering_project)
         scope = shot_scope.initial(request.get('production_scope'), len(rendering_project['scenes']),
-            default_mode='trial' if rendering_project.get('series_id') else 'chapter')
+            default_mode='trial' if planned or rendering_project.get('series_id') else 'chapter')
         team_budget = request.get('layer_team_budget')
         if team_budget is not None:
             require(type(team_budget) is int and 4 <= team_budget <= 9 and
@@ -1406,10 +1411,24 @@ class ProductionRunStore:
                     and not any(k.startswith('reuse_') for k in request),
                     'production_layer_team_scope_invalid',422)
         art_lock = request.get('art_lock')
+        direction = planned['plan'] if planned else None
+        if planned:
+            require(has_scene_choices and self.film_creation is not None
+                    and 'character_candidate_id' not in request
+                    and not {'reuse_completed_prefix_from_run_id', 'reuse_staged_final_cut_from_run_id'} & request.keys(),
+                    'direction_incompatible',409)
+        if planned and planned['lead']:
+            require(type(request.get('direction_id')) is str and re.fullmatch('[0-9a-f]{32}',request['direction_id'])
+                    and not team_budget and art_lock is None, 'direction_cast_required',409)
+            rehearsed,candidate = self.directions.freeze(owner, project_id, request['direction_id'])
+            require(candidate and rehearsed == direction,'direction_changed',409)
+            request = dict(request, character_candidate_id=candidate)
+        else:
+            require('direction_id' not in request,'direction_changed',409)
         if 'character_candidate_id' in request:
             candidate_id = request['character_candidate_id']
             require(type(candidate_id) is str and re.fullmatch('[0-9a-f]{32}', candidate_id)
-                    and scope['mode'] == 'trial' and not team_budget and art_lock is None
+                    and (scope['mode'] == 'trial' or direction is not None) and not team_budget and art_lock is None
                     and self.film_creation is not None
                     and not {'reuse_completed_prefix_from_run_id', 'reuse_staged_final_cut_from_run_id'} & request.keys(),
                     'character_trial_required', 409)
@@ -1513,7 +1532,7 @@ class ProductionRunStore:
                 if resource_plan is not None:
                     # Required character previews cannot omit an asset. The Pi
                     # preview environment does not serve prefab frame sequences.
-                    if 'character_candidate_id' in request:
+                    if direction is None and 'character_candidate_id' in request:
                         first = planning_project['scenes'][0]['id']
                         require(not any(node['placement']['scene_id'] == first
                                         and node['producer'] in ('manim', 'python2d')
@@ -1528,9 +1547,20 @@ class ProductionRunStore:
             from .mixed_rendering import admit_scene_choices
             rendering_route = admit_scene_choices(rendering_project, configuration,
                 self.film_creation.configuration['runtime_capabilities'])
-            if 'character_candidate_id' in request:
+            if direction is None and 'character_candidate_id' in request:
                 require('canvas' in rendering_route['scenes'][0]['qualities'],
                         'character_canvas_required', 409)
+            if direction is not None:
+                from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
+                require(self.film_creation.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                        'direction_preview_required', 409)
+                for row, route in zip(direction['scenes'], rendering_route['scenes'], strict=True):
+                    if row['actor'] or row['uses']:
+                        require('canvas' in route['qualities'], 'direction_canvas_required', 409)
+                        require(not any(n['placement']['scene_id'] == route['scene_id']
+                                        and n['producer'] in ('manim','python2d')
+                                        for n in (resource_plan or {}).get('nodes', [])),
+                                'character_preview_prefab_conflict', 409)
         elif rendering_intent is not None:
             from .spatial_rendering_route import admit_route
             admission = deepcopy(configuration)
@@ -1550,6 +1580,7 @@ class ProductionRunStore:
                 return self.public(run, current=current and self._matches(run, project, db))
             project = self.store._project(db, owner, project_id)
             self.store._revision(project, request['expected_revision'])
+            require(adopted_direction(project) == planned, 'direction_changed',409)
             require((project.get('joint_plan') or {}).get('silent_handoff') == silent_handoff,
                     'joint_plan_silent_source_changed', 409)
             require({scene['id']: (scene.get('joint_plan') or {}).get('rendering_choices') for scene in project['scenes']} == scene_choices,
@@ -1613,6 +1644,9 @@ class ProductionRunStore:
                     audio_operation_id=None, audio_version_id=None, audio_sha256=None,
                     audio_seconds=None, motion_operation_id=None, motion_version_id=None)
                     for scene in frozen['scenes']], production_scope=deepcopy(scope))
+            if direction is not None:
+                run.update(direction_id=request.get('direction_id',planned['sha256']), direction=direction,
+                           direction_sha256=digest(direction),direction_depth=planned['depth'])
             if art_lock is not None:
                 run['art_lock'] = deepcopy(art_lock)
                 run['art_lock_sha256'] = art_lock['manifest_sha256']
@@ -2757,6 +2791,9 @@ class ProductionRunStore:
             and child.get('input_sha256') == package['input_sha256'],
             'production_run_module_binding_mismatch', 409)
         checksum = digest(package)
+        if 'direction' in run:
+            from .film_direction import bindings
+            item['art_components'] = bindings(run, index, package, child['version_id'])
         item.update(module_version_id=child['version_id'], module_sha256=module_identity(module),
             module_package_sha256=checksum, module_input_sha256=package['input_sha256'],
             module_engine=module['engine'], module_status='completed',
@@ -3325,12 +3362,18 @@ class ProductionRunStore:
             result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
         if 'library_binding' in run:
             result['library_binding'] = deepcopy(run['library_binding'])
-        if 'art_lock' in run:
+        if 'art_lock' in run and (not run.get('character_candidate_id') or 'direction' not in run
+                                  or run['direction']['scenes'][index]['actor']):
             result['art_lock'] = deepcopy(run['art_lock'])
             if (index == 0 and run.get('production_scope', {}).get('mode') == 'trial'
                     and any(isinstance(m['interface'], dict)
                             and m['interface'].get('online_character') == 'canvas-rig.v1'
                             for m in run['art_lock']['modules'].values())):
+                result['require_online_character'] = True
+        if 'direction' in run:
+            from .film_direction import direction_for
+            result['art_direction'] = direction_for(run, index)
+            if run['direction']['scenes'][index]['actor']:
                 result['require_online_character'] = True
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
         if references:

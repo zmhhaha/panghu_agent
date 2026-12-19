@@ -1,5 +1,6 @@
 import {layerControls} from './production-layer-panel.mjs';
 import { createCharacterStudiesPanel } from './character-studies.mjs';
+import { createDirectionPanel } from './film-direction.mjs';
 /** One explicit whole-video production intent; media stays a draft for review. */
 import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
@@ -74,6 +75,13 @@ export function productionRunActualSeconds(run, renders = []) {
 
 export function productionRunErrorLabel(code) {
   const labels = {
+    direction_incompatible: '请按已采用的导演方案试制，不可另选独立角色或复用原镜头。',
+    direction_plan_required: '请先采用包含主角试演的画面策划方案。',
+    direction_cast_required: '请先完成主角试演并发布角色。',
+    direction_changed: '导演方案的依据已变更，请刷新方案后重新选择。',
+    direction_cast_failed: '角色原画或试演未通过，请查看角色设计与试演记录。',
+    direction_busy: '当前项目已有原画或试演任务，请先查看任务进度。',
+    direction_automatic_consent_required: '自动项目按创建时的授权安排角色试演和发布。',
     character_trial_required: '已发布角色仅适用于 Canvas 整片工作流，请核对首段渲染方案并关闭分层协作。',
     character_canvas_required: '本项目首段没有 Canvas 方案。请在画面策划中加入 Canvas 整片工作流，或取消指定角色。',
     character_preview_prefab_conflict: '首段包含 Manim 或 Python2D 预制动画，角色试制预览暂时无法加载。可调整首段画面策划，或取消指定角色。',
@@ -149,7 +157,7 @@ export function createProductionRunRequest(project, { unsaved = false, busy = fa
 export function createProductionRunsPanel({ document, getContext, request, refresh,
   onError, onSuccess, onChange = () => {}, onMediaPlay = () => {},
   makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey,
-  makeStudyKey, confirmPublish }) {
+  makeStudyKey, confirmPublish, makeDirectionKey, confirmAbandon }) {
   const $ = id => document.getElementById(id);
   async function openViewing(url, kind) {
     const dialog = document.createElement('dialog');
@@ -232,6 +240,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const characters = createCharacterStudiesPanel({
     document, getContext, request, onChange:notify, makeKey:makeStudyKey, confirmPublish,
     onMediaPlay: () => { $('production-run-video').pause(); pauseArchivedAudio(); onMediaPlay(); },
+  });
+  const directions = createDirectionPanel({
+    document, getContext, request, onChange:notify, showStudy:characters.reveal, makeKey:makeDirectionKey, confirmAbandon,
   });
   const gitPreviews = createGitPreviewsPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeGitRequestKey,
@@ -448,6 +459,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   function render() {
     const value = context(), project = value.project, id = project?.id;
     characters.render(hasUnresolvedOperation(id) || value.projectBusy);
+    directions.render(hasUnresolvedOperation(id) || value.projectBusy);
     const history = value.workflowView === 'history';
     const staged = Boolean(value.workflowView && value.workflowView !== 'tools' && !history);
     const rows = ordered(rowsFor(id)), run = history ? historyRun(id) : staged ? workflowRun(project) : selectedRun(id);
@@ -483,11 +495,16 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       && (audioChoice||value.renderingAdmission) && !silent && value.settings?.speech_configured===false;
     $('production-run-audio-choice').hidden=history || !audioChoice || Boolean(project.joint_plan?.silent_handoff);
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
-    $('start-production-run').disabled = history || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
+    const directed = !!project.joint_plan?.direction;
+    const automatic = directed && project.workflow_mode === 'automatic';
+    $('start-production-run').disabled = history || automatic || directions.invalid() || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering || value.grantBlocked === true || (Boolean(project.joint_plan?.silent_handoff) && !silent);
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
+      : automatic ? '由自动流程启动制作'
+      : directions.invalid() ? '请先完成试演并发布角色'
+      : directed ? '按已采用的导演方案试制第一段'
       : characters.selected() ? '使用所选角色试制第一段'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').hidden = history;
@@ -502,8 +519,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : running ? silent ? '本次制作按已确认的画面节拍推进。可查看进度或申请取消。'
         : '本次制作使用已确认方案和统一音色。可查看进度或申请取消。'
       : value.projectBusy ? '项目中还有其他任务，请等待结束后再制作整片草稿。'
+      : automatic ? project.workflow_automation?.error === 'direction_cast_required'
+        ? '请打开主角试演记录确认发布。' : '已采用导演方案，自动流程将安排制作。'
+      : directions.invalid() ? '请在上方导演方案中查看原画和试演，确认角色已发布。'
+      : directed ? '先按导演方案试制第一段。确认样片后可继续分批制作。'
       : staged ? '使用已采用的方案制作本片。' : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
-    if(silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
+    if(!directed && silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
       $('production-run-note').textContent=value.renderingAdmission
         ? '使用已采用的整片方案制作无旁白草稿，完成后可播放审阅。'
         : '先规划并绘制完整场景，再核对预演，复用场景完成镜头漫游。无需逐镜确认。';
@@ -767,7 +788,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   async function start() {
     const value = context(), project = value.project, id = project?.id;
-    if (value.workflowView === 'history' || value.grantBlocked || !value.enabled || !project || project.workflow_needs_plan
+    const directed = !!project?.joint_plan?.direction;
+    if (directed && project.workflow_mode === 'automatic') return;
+    if (value.workflowView === 'history' || directions.invalid() || value.grantBlocked || !value.enabled || !project || project.workflow_needs_plan
         || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
@@ -781,9 +804,15 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     let intent;
     try {
       const character = characters.selected();
+      const direction = directions.selected();
       intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
-        audioMode:silent?'silent':undefined, runs:character ? [] : rowsFor(id) });
+        audioMode:silent?'silent':undefined, runs:character || directed ? [] : rowsFor(id) });
       const teamBudget = Number($('production-team-budget')?.value);
+      if (directed) intent.body.production_scope = {mode:'trial'};
+      if (direction) {
+        if (character || teamBudget > 0) throw new Error('使用试演角色时请取消单独指定角色并关闭分层协作。');
+        intent.body.direction_id = direction;
+      }
       if (character) {
         if (teamBudget > 0) throw new Error('使用已发布角色时请关闭分层协作。');
         intent.body.character_candidate_id = character;
@@ -805,7 +834,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       sequences.set(id, ++sequence);
       lists.set(id, [...rowsFor(id).filter(row => row.id !== run.id), run]);
       unresolvedStarts.delete(id); selected.set(id, run.id);
-      if (same(value)) onSuccess(intent.body.character_candidate_id
+      if (same(value)) onSuccess(directed
+        ? '已按导演方案启动第一段试制，完成后请查看样片。'
+        : intent.body.character_candidate_id
         ? '已使用所选角色启动第一段试制，完成后请查看样片。'
         : project.workflow_mode === 'manual'
         ? '阶段制作已开始。每个制作步骤就绪后会暂停，等你确认。'

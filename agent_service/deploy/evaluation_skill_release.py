@@ -14,7 +14,7 @@ import stat
 import subprocess
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.evaluation_skills import (CATALOG_SCHEMA, SOURCE_REPOSITORY, CURRENT_SKILLS,
+from agent_service.evaluation_skills import (CATALOG_SCHEMA, SOURCE_REPOSITORY, COMBINED_RELEASES,
     NARRATION_FILES, NARRATION_SKILL_ID, VISUAL_FILES, EDITORIAL_SKILL_ID,
     EvaluationSkillRepository, require)
 
@@ -56,9 +56,10 @@ def build_release(source_repo, output, *, commit, content_version=None,
     if combined_reviews:
         source_catalog = json.loads(_git(source, 'show', commit+':catalog.json'))
         rows = source_catalog['skills']
-        require(source_catalog['schema'] == 'panghu.skills.catalog.v1' and len(rows) == len(CURRENT_SKILLS)
-            and {row['id'] for row in rows} == CURRENT_SKILLS, 'evaluation_skill_source_catalog_invalid')
-        skill_ids = sorted(CURRENT_SKILLS)
+        ids = {row['id'] for row in rows}
+        require(source_catalog['schema'] == 'panghu.skills.catalog.v1' and len(rows) == len(ids)
+            and ids in COMBINED_RELEASES, 'evaluation_skill_source_catalog_invalid')
+        skill_ids = sorted(ids)
     elif include_joint_plan_editorial_review:
         skill_ids.append(EDITORIAL_SKILL_ID)
     for skill_id in skill_ids:
@@ -110,7 +111,7 @@ def main():
     parser.add_argument('--content-version')
     parser.add_argument('--include-joint-plan-editorial-review', action='store_true')
     parser.add_argument('--combined-reviews', action='store_true',
-        help='Compile the nine-skill release including both editorial stages and visual aesthetics')
+        help='Compile the complete nine- or eleven-skill release at the selected source commit')
     args = parser.parse_args()
     print(json.dumps(build_release(args.source_repo, args.output, commit=args.commit,
         content_version=args.content_version,
