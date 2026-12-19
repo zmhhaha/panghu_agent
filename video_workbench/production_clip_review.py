@@ -124,14 +124,8 @@ class ProductionClipReview:
                      + '\n只有范围内的帧可以支持必查画面项的通过或需修正结论。')
         policy = dict(strategy='formal_legacy', clip_id=review_id, goal=goal, source_sha256=clip['source_sha256'],
             sample_fps=min(3, 23 / clip['duration_seconds']), frame_limit=24, review_profile=self.reviewer.profile)
-        # Blind pass prioritises changes. Paired comparisons keep a common fixed grid.
-        if intent.get('operation_id', '').endswith('-first') and not intent.get('baseline'):
-            frames = round(clip['duration_seconds'] * 24)
-            if frames > 0:
-                policy.pop('sample_fps')
-                policy.pop('frame_limit')
-                policy.update(strategy='formal_timeline', timeline=dict(fps=24, frame_count=frames,
-                    shots=[dict(shot_id='preview', start_frame=0, end_frame=frames)], state_windows=[]))
+        # The timeline sampler exports observations only. Both review rounds
+        # require the bundle-producing policy, including its media receipt.
         sampled = self.sampler.prepare_media(owner, sampling_id, reference, policy, raw, deadline_at=intent['deadline_at'])
         if sampled['state'] in PENDING:
             return dict(state='sampling', sampling_id=sampling_id, review_id=review_id)
