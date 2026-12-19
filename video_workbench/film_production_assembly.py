@@ -270,12 +270,16 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
     capture = {} if mode is None else dict(capture_mode=mode)
     bundle = compile_film_browser_bundle(project, expected_project_manifest_sha256=project_sha,
         width=dimensions[0], height=dimensions[1], host_files=host_files, **capture)
+    # The qualified preview image predates the optional transport field. Keep
+    # the production clock bound to the preview manifest for that image.
+    manifest_only = preview and image.endswith(
+        '@sha256:ebd71a9d332f27f9b78e58738b0b31cad29076336614f7db2eedd22642449772')
     snapshot = freeze_film_execution_snapshot(bundle,
         expected_bundle_sha256=_sha(bundle['browser-manifest.json']), runtime_fingerprint=runtime,
         trusted_host_sha256=trusted_host_sha256, image=image, project_revision=project_revision,
         production_run_id=production_run_id, timeout_seconds=timeout_seconds,
         frame_window=window['frame_window'] if window is not None else None,
-        production_timeline_sha256=production_timeline_sha256)
+        production_timeline_sha256=None if manifest_only else production_timeline_sha256)
     manifest = dict(schema=SCHEMA, project_id=film['project_id'], project_revision=project_revision,
         production_run_id=production_run_id, film_sha256=film_sha256,
         snapshot_sha256=snapshot['sha256'], bundle_sha256=snapshot['bundle_sha256'],
