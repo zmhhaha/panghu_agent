@@ -116,6 +116,25 @@
             <div id="workflow-brief-audio-summary" hidden><h3>声音方式</h3><p id="workflow-brief-audio-value"></p></div>
           </div>
         </details>
+        <details class="explanation-panel" id="character-studies" hidden>
+          <summary><span>角色设计与试演</span><small id="character-studies-summary">可选 · 从文字开始设计 Canvas 角色</small><span aria-hidden="true">⌄</span></summary>
+          <div class="explanation-content">
+            <p class="character-guide"><strong>先看像素原画，再选款试演</strong>对照造型和审美评价，选定一款后再看表情与动作。也可以直接生成角色和试演视频。</p>
+            <label>角色简报<textarea id="character-brief" rows="3" maxlength="2400" placeholder="描述角色的年龄、轮廓、服装、表情和画风，以及特别要演好的动作。"></textarea></label>
+            <div class="character-toolbar">
+              <label>造型数量<select id="character-count"><option value="2">两款对照</option><option value="1">一款</option></select></label>
+              <button class="button primary" id="character-draw" type="button" aria-describedby="character-cost" disabled>只生成像素原画</button>
+              <button class="button secondary" id="character-create" type="button" aria-describedby="character-cost" disabled>直接生成并试演</button>
+              <button class="text-button" id="character-refresh" type="button">刷新记录</button>
+            </div>
+            <p class="field-note" id="character-cost">生成原画、试演和修订都会调用模型，分别消耗额度。选款后只试演该款。发布到视频仓库和启动首段试制需分别操作。</p>
+            <p class="field-note" id="character-status" role="status"></p>
+            <p class="message error-message" id="character-error" role="alert" hidden></p>
+            <label id="character-history-label" hidden>本项目的原画与试演记录<select id="character-history"></select></label>
+            <p class="preserve-whitespace" id="character-brief-view" hidden></p>
+            <div class="character-candidates" id="character-candidates"></div>
+          </div>
+        </details>
         <details class="explanation-panel joint-plan-panel" id="joint-plan-panel" hidden open>
           <summary><span>整片制作方案</span><small id="joint-plan-summary">先策划剧本、旁白与画面，再审阅整份方案</small><span aria-hidden="true">⌄</span></summary>
           <div class="explanation-content">
@@ -188,6 +207,10 @@
           <div class="production-run-controls" id="production-run-controls">
             <p id="production-run-note" class="field-note"></p>
             <label id="production-run-audio-choice" hidden>声音方式<select id="production-run-audio-mode"><option value="narration">有旁白</option><option value="silent">无旁白，安静看景</option></select></label>
+            <label id="production-character-choice" hidden>首段试制角色
+              <select id="production-character"></select>
+              <span class="field-note">已发布角色仅适用于 Canvas 整片工作流。选用后只试制第一段，分层协作需关闭。</span>
+            </label>
             <label>分层协作试制
               <select id="production-team-budget">
                 <option value="0">关闭</option>

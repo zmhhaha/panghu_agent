@@ -57,6 +57,7 @@ class FilmPreview:
             raise ServiceError('film_preview_clock_invalid', 422)
         self.remaining = RENDERS
         self.pending, self.unavailable = [], set()
+        self.character_draws = {}
         self.closed = threading.Event()
         self.thread = self.listener = self.process = self.home = self.launch = None
         self.lock = threading.Lock()
@@ -133,15 +134,21 @@ class FilmPreview:
             return dict(error='preview_invalid_draft')
         self.remaining -= 1
         try:
-            result = self._render(canonical_bytes(dict(module=module, frames=frames,
-                start_frame=self.start_frame, end_frame=self.end_frame, assets=self.context['assets'])))
+            payload = dict(module=module, frames=frames,
+                start_frame=self.start_frame, end_frame=self.end_frame, assets=self.context['assets'])
+            characters = self.context['constraints'].get('online_characters')
+            if characters:
+                payload['online_characters'] = characters
+            result = self._render(canonical_bytes(payload))
             if 'error' in result:
                 code = result['error']
                 if code == 'preview_asset_unavailable':
                     # An explicitly declared dynamic resource is available only
                     # to the production renderer. Never waive broken image pins.
                     from .film_preview_renderer import LIBRARIES
-                    if set(module['assets']) - LIBRARIES.keys():
+                    supplied = characters['sources'] if characters else {}
+                    if (not (characters and characters['required'])
+                            and set(module['assets']) - LIBRARIES.keys() - supplied.keys()):
                         self.unavailable.add(checksum)
                     else:
                         code = 'preview_renderer_unavailable'
@@ -149,7 +156,15 @@ class FilmPreview:
             images = result['images']
             if type(images) is not list or len(images) != len(frames):
                 raise ValueError()
-            self.pending.append(dict(output_sha256=checksum, frames=frames, image_sha256s=_image_hashes(images)))
+            drawn = result.get('character_draws', {})
+            if type(drawn) is not dict or any(
+                    not characters or name not in characters['sources']
+                    or type(seen) is not list or not seen
+                    or any(type(n) is not int or n not in frames for n in seen)
+                    for name, seen in drawn.items()):
+                raise ValueError()
+            row = dict(output_sha256=checksum, frames=frames, image_sha256s=_image_hashes(images))
+            self.pending.append((row, drawn))
             return dict(images=images, remaining=self.remaining)
         except (OSError, ValueError, KeyError, TypeError, RecursionError, ServiceError):
             return dict(error='preview_renderer_unavailable')
@@ -196,9 +211,16 @@ class FilmPreview:
                       and part['mimeType'] == 'image/jpeg']
             row = dict(output_sha256=details['output_sha256'], frames=details['frames'],
                        image_sha256s=_image_hashes(images))
-            self.pending.remove(row)
-        except (KeyError, TypeError, ValueError):
+            pos = next(i for i, (candidate, _) in enumerate(self.pending) if candidate == row)
+            _, drawn = self.pending.pop(pos)
+        except (KeyError, TypeError, ValueError, StopIteration):
             raise ServiceError('film_preview_receipt_mismatch', 409) from None
+        if drawn:
+            # Never trust author-supplied counters. Only credit the browser's
+            # own observations after the exact preview has reached the tool.
+            confirmed = self.character_draws.setdefault(row['output_sha256'], {})
+            for name, frames in drawn.items():
+                confirmed.setdefault(name, set()).update(frames)
         self.profile.film_preview_receipts.append(row)
 
     def verify_final(self):
@@ -206,6 +228,10 @@ class FilmPreview:
         if checksum not in self.unavailable and not any(
                 row['output_sha256'] == checksum for row in self.profile.film_preview_receipts):
             raise ServiceError('film_preview_final_draft_unseen', 409)
+        characters = self.context['constraints'].get('online_characters')
+        if (characters and characters['required']
+                and not characters['sources'].keys() <= self.character_draws.get(checksum, {}).keys()):
+            raise ServiceError('film_preview_character_not_drawn', 409)
 
     def stop(self):
         # Close admission *before* the worker's independent two-UID stop proof.

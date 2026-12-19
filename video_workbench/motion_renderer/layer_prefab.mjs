@@ -39,7 +39,7 @@
             if(typeof svg!=='string'||svg.length>524288)throw Error();
             postMessage({svg});
           }else{
-            draw({...api,ctx:surface.getContext('2d')});
+            draw({...api,ctx:surface.getContext('2d',{willReadFrequently:true})});
             const image=surface.transferToImageBitmap();
             postMessage({image},[image]);
           }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createProductionRunRequest, createProductionRunsPanel, productionRunUnresolved,
+import { createProductionRunRequest, createProductionRunsPanel, productionRunErrorLabel, productionRunUnresolved,
   currentProductionRun, productionRunDraftReady, productionRunActualSeconds } from '../../video_workbench/web/production-runs.mjs';
 
 const html = await readFile(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
@@ -29,8 +29,9 @@ function harness() {
   const state = {context:{project:project(),epoch:1,enabled:true,unsaved:false,projectBusy:false,settings:{speech_voices:[{id:'zm_yunjian',name:'云健'}]}},
     calls:[],errors:[],successes:[],data:{runs:[]},gitData:{available:false,bases:[],previews:[]},
     selectionData:null,refreshes:0,transport:null,gitTransport:null,selectionTransport:null,refreshAction:null,changes:0,plays:0};
-  let gitKey = 0, selectionKey = 0;
+  let gitKey = 0, selectionKey = 0, studyKey = 0;
   const panel = createProductionRunsPanel({document:{getElementById:$,createElement:tag=>new Element(tag)},getContext:()=>state.context,
+    makeStudyKey:()=> 'study-key:' + ++studyKey, confirmPublish:()=>state.confirmPublish === true,
     request:async(path,options={})=>{
       state.calls.push({path,options});
       if (path.includes('/production-workspace/git-previews')) {
@@ -47,6 +48,281 @@ function harness() {
   return {state,panel,$,load:()=>panel.load(state.context.project.id,state.context.epoch)};
 }
 const posts = h => h.state.calls.filter(row=>row.options.method==='POST');
+
+const studiesPath = '/api/v1/projects/p1/character-studies';
+const study = (props={}) => ({
+  id:'study-a', status:'completed', brief:'短头发，宽外套。',
+  candidates:['sun','snow'].map((id, i) => ({id,label:'候选'+i,
+    geometry:{passed:true},review:{passed:!i,summary:'看动作',issues:i?['衣袖太长']:[]},
+    media_url:studiesPath+'/study-a/'+id+'/video',poster_url:studiesPath+'/study-a/'+id+'/poster'})),
+  ...props,
+});
+const lookup = (parent,tag) => parent.children.find(n=>n.tagName===tag);
+const publish = parent => parent.children.find(n=>n.textContent==='发布到视频仓库');
+async function openCharacterPanel(h, items=[]) {
+  h.state.context.workflowView='shots';
+  await h.load();
+  h.panel.render();
+  assert.equal(h.$('character-studies').hidden,false);
+  assert.equal(h.state.calls.some(row=>row.path===studiesPath),false);
+  h.state.transport = () => ({items});
+  h.$('character-studies').open = true;
+  await h.$('character-studies').emit('toggle');
+}
+
+test('character study is opt-in in visual planning and does not start production or publish', async () => {
+  const h=harness();
+  Object.assign(h.state.context,{workflowView:'plan',workflowPlanning:'writing'});
+  h.panel.render();
+  assert.equal(h.$('character-studies').hidden,true);
+  h.state.context.workflowPlanning='visuals';
+  h.panel.render();
+  assert.equal(h.$('character-studies').hidden,false);
+  h.state.transport=()=>({items:[]});
+  h.$('character-studies').open=true;
+  await h.$('character-studies').emit('toggle');
+  assert.equal(h.$('character-create').disabled,true);
+  h.$('character-brief').value='  一个新角色  ';
+  await h.$('character-brief').emit('input');
+  h.state.transport=()=>study();
+  await h.$('character-create').emit('click');
+  assert.equal(posts(h).length,1);
+  assert.deepEqual(posts(h)[0],{path:studiesPath,options:{method:'POST',body:{brief:'一个新角色',count:2},idempotencyKey:'study-key:1'}});
+  const [ok,failed]=h.$('character-candidates').children;
+  assert.equal(lookup(ok,'video').poster,study().candidates[0].poster_url);
+  assert.match(failed.textContent,/衣袖太长/);
+  assert.ok(publish(ok));
+  assert.equal(publish(failed),undefined);
+  assert.equal(h.$('production-character-choice').hidden,true);
+  h.state.context.workflowPlanning='recording';
+  h.panel.render();
+  assert.equal(h.$('character-studies').hidden,true);
+  assert.equal(h.$('character-studies').open,false);
+});
+
+const drawing = () => study({mode:'artwork', candidates:study().candidates.map(c => ({
+  ...c, kind:'artwork', media_url:undefined
+}))});
+const performanceStudy = () => study({id:'performance-a', mode:'perform', base_candidate_id:'sun',
+  candidates:[{...study().candidates[0], id:'perform-1', kind:'performance', artwork_candidate_id:'sun'}]});
+const action = (parent,text) => parent.children.find(n=>n.tagName==='button' && n.textContent===text);
+
+test('pixel artwork stops at the candidates until an approved design is explicitly chosen', async () => {
+  const h=harness();
+  await openCharacterPanel(h);
+  assert.match(html,/分别消耗额度/);
+  assert.equal(h.$('character-draw').disabled,true);
+  h.$('character-brief').value='  '+study().brief+' ';
+  await h.$('character-brief').emit('input');
+  h.state.transport=()=>drawing();
+  await h.$('character-draw').emit('click');
+  assert.deepEqual(posts(h).map(row=>row.options.body),[{brief:study().brief,count:2,mode:'artwork'}]);
+  assert.match(h.$('character-history').textContent,/像素原画/);
+  const [first,second]=h.$('character-candidates').children;
+  assert.equal(lookup(first,'video'),undefined);
+  assert.doesNotMatch(first.textContent,/视频暂不可用|姿态拼图|发布到视频仓库/);
+  assert.match(first.textContent,/审美评价 通过/);
+  assert.match(second.textContent,/审美评价 需修改/);
+  const img=lookup(lookup(first,'a'),'img');
+  assert.equal(img.src,drawing().candidates[0].poster_url);
+  assert.equal(action(first,'选定此款并开始试演').disabled,true);
+  await img.emit('load');
+  assert.equal(action(second,'选定此款并开始试演'),undefined);
+  assert.ok(action(second,'只修订原画'));
+  assert.equal(h.$('production-character-choice').hidden,true);
+  h.$('character-brief').value='随后的另一个角色';
+  h.state.transport=()=>performanceStudy();
+  await action(first,'选定此款并开始试演').emit('click');
+  assert.deepEqual(posts(h)[1],{path:studiesPath,options:{method:'POST',idempotencyKey:'study-key:2',
+    body:{mode:'perform',brief:study().brief,count:1,base_candidate_id:'sun'}}});
+  const [movie]=h.$('character-candidates').children;
+  assert.match(movie.textContent,/沿用第 1 次.*候选0/);
+  assert.match(movie.textContent,/表演评价 通过/);
+  assert.ok(lookup(movie,'video'));
+  assert.ok(publish(movie));
+  assert.equal(posts(h).length,2);
+  assert.equal(h.$('production-character-choice').hidden,true);
+});
+
+test('art revisions create only artwork and performance revisions keep the chosen art', async () => {
+  for (const [source,button,id] of [[drawing(),'只修订原画','sun'],[performanceStudy(),'修订表演并重新试演','perform-1']]) {
+    const h=harness();
+    await openCharacterPanel(h,[source]);
+    const [first]=h.$('character-candidates').children;
+    const feedback=lookup(lookup(first,'label'),'textarea');
+    const revise=action(first,button);
+    assert.equal(revise.disabled,true);
+    feedback.value='  调下眉毛  ';
+    await feedback.emit('input');
+    if (source.mode==='artwork') {
+      await lookup(lookup(first,'a'),'img').emit('load');
+      const perform=action(first,'选定此款并开始试演');
+      assert.equal(perform.disabled,true);
+      await perform.emit('click');
+      assert.equal(posts(h).length,0);
+    }
+    h.state.transport=()=>({...source,id:'revised'});
+    await revise.emit('click');
+    assert.deepEqual(posts(h).map(row=>row.options.body),[{brief:source.brief,count:1,mode:source.mode,
+      base_candidate_id:id,feedback:'调下眉毛'}]);
+  }
+});
+
+test('untrusted or unreadable artwork is never offered for rehearsal or production', async () => {
+  const h=harness(), item=drawing();
+  Object.assign(item.candidates[0],{media_url:study().candidates[0].media_url,poster_url:'https://other.example/avatar'});
+  item.candidates[1].review.passed=true;
+  await openCharacterPanel(h,[item]);
+  const [first,second]=h.$('character-candidates').children;
+  assert.equal(lookup(first,'a'),undefined);
+  assert.equal(lookup(first,'video'),undefined);
+  assert.equal(publish(first),undefined);
+  assert.equal(action(first,'选定此款并开始试演'),undefined);
+  const img=lookup(lookup(second,'a'),'img');
+  await img.emit('error');
+  const perform=action(second,'选定此款并开始试演');
+  assert.equal(perform.disabled,true);
+  await perform.emit('click');
+  assert.equal(posts(h).length,0);
+  await img.emit('load');
+  assert.equal(perform.disabled,false);
+  h.state.transport=()=>({items:[{...item,selected_candidate_id:'sun'}]});
+  await h.$('character-refresh').emit('click');
+  assert.equal(h.$('production-character-choice').hidden,true);
+});
+
+test('publishing requires confirmation, separate explicit selection and trial-only production', async () => {
+  const h=harness();
+  await openCharacterPanel(h,[study()]);
+  const button=publish(h.$('character-candidates').children[0]);
+  await button.emit('click');
+  assert.equal(posts(h).length,0);
+  h.state.confirmPublish=true;
+  h.state.transport=()=>study({selected_candidate_id:'sun'});
+  await button.emit('click');
+  assert.deepEqual(posts(h),[{path:studiesPath+'/study-a/publish',options:{method:'POST',body:{candidate_id:'sun'},idempotencyKey:'study-key:1'}}]);
+  const select=h.$('production-character');
+  assert.equal(h.$('production-character-choice').hidden,false);
+  assert.equal(select.value,'');
+  select.value='sun';
+  await select.emit('change');
+  assert.equal(h.$('production-team-budget').disabled,true);
+  assert.match(h.$('start-production-run').textContent,/第一段/);
+  assert.equal(posts(h).length,1);
+  h.state.transport=()=>run();
+  await h.panel.start();
+  assert.deepEqual(posts(h)[1].options.body,{expected_revision:4,joint_plan_version_id:'approved-plan',
+    character_candidate_id:'sun',production_scope:{mode:'trial'}});
+});
+
+test('character revision uses the original study brief and keeps the retry key on lost response', async () => {
+  const h=harness();
+  await openCharacterPanel(h,[study()]);
+  const second=h.$('character-candidates').children[1];
+  const feedback=lookup(lookup(second,'label'),'textarea'), revise=lookup(second,'button');
+  assert.equal(revise.disabled,true);
+  h.$('character-brief').value='另一个简报';
+  feedback.value='修改袖口';
+  await feedback.emit('input');
+  h.state.transport=()=>{throw new Error('response lost')};
+  await revise.emit('click');
+  assert.equal(h.$('character-error').hidden,false);
+  h.state.transport=()=>study({id:'second'});
+  await revise.emit('click');
+  assert.deepEqual(posts(h)[0].options.body,{brief:study().brief,count:1,base_candidate_id:'snow',feedback:'修改袖口'});
+  assert.deepEqual(posts(h)[0],posts(h)[1]);
+  assert.equal(h.$('character-history').value,'second');
+});
+
+test('an interrupted two-direction study still offers its retained candidate and reports partial delivery', async () => {
+  const h=harness();
+  await openCharacterPanel(h,[study({error:'character_author_interrupted',candidates:[study().candidates[0]]})]);
+  assert.match(h.$('character-history').textContent,/部分完成/);
+  assert.match(h.$('character-status').textContent,/已保留 1 款/);
+  assert.ok(publish(h.$('character-candidates').children[0]));
+  assert.match(html,/已发布角色仅适用于 Canvas 整片工作流/);
+  assert.match(productionRunErrorLabel('character_trial_required'),/Canvas/);
+  assert.match(productionRunErrorLabel('character_canvas_required'),/首段没有 Canvas/);
+  assert.match(productionRunErrorLabel('character_preview_prefab_conflict'),/Manim 或 Python2D/);
+});
+
+test('unconfirmed publication refreshes the reservation and permits only explicit same-candidate retry', async () => {
+  const h=harness(), pair=study();
+  pair.candidates[1].review={passed:true,issues:[]};
+  await openCharacterPanel(h,[pair]);
+  h.state.confirmPublish=true;
+  h.state.transport=(_,options)=>{
+    if (options.method === 'POST') throw new Error('lost');
+    return {items:[{...pair,pending_candidate_id:'sun'}]};
+  };
+  await publish(h.$('character-candidates').children[0]).emit('click');
+  assert.equal(posts(h).length,1);
+  assert.match(h.$('character-status').textContent,/候选0.*重试/);
+  const [reserved,other] = h.$('character-candidates').children;
+  assert.doesNotMatch(other.textContent,/发布/);
+  const retry=reserved.children.find(el=>el.textContent==='重试发布此款');
+  assert.ok(retry);
+  h.state.transport=()=>({...pair,selected_candidate_id:'sun'});
+  await retry.emit('click');
+  assert.deepEqual(posts(h)[0],posts(h)[1]);
+  assert.equal(h.$('production-character-choice').hidden,false);
+  assert.equal(h.$('production-character').value,'');
+});
+
+test('a lost publish response already committed by the service only needs a GET', async () => {
+  const h=harness();
+  await openCharacterPanel(h,[study()]);
+  h.state.confirmPublish=true;
+  h.state.transport=(_,options)=>{
+    if (options.method === 'POST') throw new Error('lost');
+    return {items:[study({selected_candidate_id:'sun'})]};
+  };
+  await publish(h.$('character-candidates').children[0]).emit('click');
+  assert.equal(posts(h).length,1);
+  assert.match(h.$('character-status').textContent,/已确认发布/);
+  assert.equal(h.$('production-character-choice').hidden,false);
+  assert.equal(h.$('production-character').value,'');
+});
+
+test('project switch ignores late results and does not carry candidate or untrusted media to another project', async () => {
+  const h=harness(), bad=study();
+  bad.candidates[0].media_url='https://other.example/video';
+  bad.candidates[1].poster_url=studiesPath+'/../private/poster';
+  await openCharacterPanel(h,[bad]);
+  const [first,second]=h.$('character-candidates').children;
+  assert.equal(lookup(first,'video'),undefined);
+  assert.equal(lookup(second,'details'),undefined);
+  let release;
+  h.state.transport=()=>new Promise(resolve=>{release=resolve});
+  const read=h.$('character-refresh').emit('click');
+  h.state.context.project=project('p2');
+  h.panel.render();
+  release({items:[study({selected_candidate_id:'sun'})]});
+  await read;
+  assert.equal(h.$('character-candidates').children.length,0);
+  assert.equal(h.$('production-character-choice').hidden,true);
+  assert.equal(h.$('production-character').value,'');
+});
+
+test('an open study polls via GET, preserves the queue and refuses a failed structure preflight', async t => {
+  const h=harness(), timers=new Map();
+  const original={setTimeout:globalThis.setTimeout, clearTimeout:globalThis.clearTimeout};
+  t.after(()=>Object.assign(globalThis,original));
+  globalThis.setTimeout=fn=>{timers.set(1,fn); return 1;};
+  globalThis.clearTimeout=key=>timers.delete(key);
+  await openCharacterPanel(h,[study({status:'queued',candidates:[]})]);
+  assert.equal(timers.size,1);
+  const result=study();
+  result.candidates[0].geometry={passed:false,scope:'kinematic_preflight',trials:[{frames:96},{frames:96}],
+    max_length_error:5,max_target_miss:2};
+  h.state.transport=()=>({items:[result]});
+  await timers.get(1)();
+  const candidate=h.$('character-candidates').children[0];
+  assert.match(candidate.textContent,/192 帧/);
+  assert.equal(publish(candidate),undefined);
+  assert.equal(timers.size,0);
+  assert.equal(posts(h).length,0);
+});
 
 test('starting a revised staged plan requests verified artifacts from the last finished matching batch', async () => {
   const h = harness();

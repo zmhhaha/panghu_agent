@@ -746,7 +746,7 @@ class FilmCreationStore:
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
-             'predecessor_cut_placement', 'art_lock', 'cross_shot_references',
+             'predecessor_cut_placement', 'art_lock', 'require_online_character', 'cross_shot_references',
              'layer_manifests', 'production_timeline_sha256'})
         if 'cross_shot_references' in request:
             references = request['cross_shot_references']
@@ -769,9 +769,14 @@ class FilmCreationStore:
         require(('rendering_intent' in request) == ('rendering_quality' in request),
             'film_creation_rendering_requirements_incomplete')
         art_lock = request.get('art_lock')
+        if 'require_online_character' in request:
+            require(request['require_online_character'] is True and art_lock is not None
+                and request['current_scene_index'] == 0, 'film_character_trial_invalid')
         if art_lock is not None:
             from .art_library import validate_lock
             art_lock = validate_lock(art_lock)
+            require(all(not module.get('allowed_projects') or project_id in module['allowed_projects']
+                for module in art_lock['modules'].values()), 'production_art_not_allowed', 403)
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
         identity = dict(project_id=project_id, scene_id=scene_id, request=request)
@@ -789,7 +794,9 @@ class FilmCreationStore:
             spatial_offer = self._spatial_offer(request, self.runtime_capabilities)
             project, film = self._film(db, owner, project_id, request)
             if art_lock is not None:
-                require(project.get('series_id') == art_lock['series_id'],
+                from .character_studies import matches_published_character
+                require(project.get('series_id') == art_lock['series_id']
+                    or matches_published_character(db, owner, project_id, art_lock),
                     'series_art_series_changed', 409)
             library_binding = deepcopy(request.get('library_binding', project.get('joint_plan', {}).get('library_binding')))
             if library_binding is not None:
@@ -909,7 +916,12 @@ class FilmCreationStore:
             core = attach_composition_library(core, caps)
             if art_lock is not None:
                 from .art_library import attach_series_art
-                core = attach_series_art(core, art_lock)
+                core = attach_series_art(core, art_lock, assets=available_assets,
+                    require_online_character=request.get('require_online_character', False))
+                if 'online_characters' in core['constraints']:
+                    from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
+                    require(self.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                            'film_module_character_preview_required', 409)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)

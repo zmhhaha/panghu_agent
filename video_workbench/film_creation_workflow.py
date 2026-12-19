@@ -124,6 +124,15 @@ class FilmCreationWorkflow:
             raise AttributeError(name)
         return getattr(self.creation, name)
 
+    @property
+    def art_repository(self):
+        return self.creation.art_repository
+
+    @art_repository.setter
+    def art_repository(self, repository):
+        # Module preparation and rendering read directly from the inner store.
+        self.creation.art_repository = repository
+
     def readiness(self):
         if not (self.enabled and self.creation.enabled and self.gateway is not None
                 and getattr(self.gateway, 'profile', None) == PROFILE

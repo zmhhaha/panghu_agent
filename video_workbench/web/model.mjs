@@ -66,7 +66,8 @@ export function operationElapsedLabel(operation, now = Date.now() / 1000) {
 }
 
 export function mutationErrorLabel(error) {
-  if (error?.status === 409 && error.code === 'motion_timing_needs_review'
+  if (error?.status === 409 && ['motion_timing_needs_review', 'character_not_published',
+      'character_trial_required', 'character_canvas_required', 'character_preview_prefab_conflict'].includes(error.code)
       && typeof error.message === 'string') return error.message;
   if (error?.status === 409) return '项目或任务已有更新。请核对重新读取后的最新状态；草稿和所选范围会保留，确认当前采用结果后再操作。';
   if (error?.status && typeof error.message === 'string') return error.message;

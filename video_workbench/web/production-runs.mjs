@@ -1,4 +1,5 @@
 import {layerControls} from './production-layer-panel.mjs';
+import { createCharacterStudiesPanel } from './character-studies.mjs';
 /** One explicit whole-video production intent; media stays a draft for review. */
 import { mutationErrorLabel, speechVoiceName } from './model.mjs';
 import { createGitPreviewsPanel } from './git-previews.mjs';
@@ -73,6 +74,10 @@ export function productionRunActualSeconds(run, renders = []) {
 
 export function productionRunErrorLabel(code) {
   const labels = {
+    character_trial_required: '已发布角色仅适用于 Canvas 整片工作流，请核对首段渲染方案并关闭分层协作。',
+    character_canvas_required: '本项目首段没有 Canvas 方案。请在画面策划中加入 Canvas 整片工作流，或取消指定角色。',
+    character_preview_prefab_conflict: '首段包含 Manim 或 Python2D 预制动画，角色试制预览暂时无法加载。可调整首段画面策划，或取消指定角色。',
+    character_not_published: '此角色尚未在当前项目中发布，请刷新试演记录并重新选择。',
     production_shot_spatial_review_required: '关键镜头的空间和光照验收尚未通过。可查看镜头预演和评审意见。',
     production_shot_spatial_review_unavailable: '当前制作路线无法执行关键镜头验收。',
     production_run_module_reuse_spatial_review_required: '要沿用的关键镜头缺少该版本的验收记录。',
@@ -143,7 +148,8 @@ export function createProductionRunRequest(project, { unsaved = false, busy = fa
 
 export function createProductionRunsPanel({ document, getContext, request, refresh,
   onError, onSuccess, onChange = () => {}, onMediaPlay = () => {},
-  makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey }) {
+  makeRequestKey = () => `production-run:${globalThis.crypto.randomUUID()}`, makeGitRequestKey, makeSelectionRequestKey,
+  makeStudyKey, confirmPublish }) {
   const $ = id => document.getElementById(id);
   async function openViewing(url, kind) {
     const dialog = document.createElement('dialog');
@@ -223,6 +229,10 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
   let historyItemsKey = null, archivedAudio = [];
   const context = () => getContext();
+  const characters = createCharacterStudiesPanel({
+    document, getContext, request, onChange:notify, makeKey:makeStudyKey, confirmPublish,
+    onMediaPlay: () => { $('production-run-video').pause(); pauseArchivedAudio(); onMediaPlay(); },
+  });
   const gitPreviews = createGitPreviewsPanel({
     document, getContext, request, refresh, notify, onError, onSuccess, makeRequestKey: makeGitRequestKey,
     selectPlayer: id => productionSelection.clearPlayer(id),
@@ -266,6 +276,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   }
   function pause() {
     $('production-run-video').pause();
+    characters.pause();
     pauseArchivedAudio();
   }
   function clearMedia() {
@@ -436,6 +447,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
 
   function render() {
     const value = context(), project = value.project, id = project?.id;
+    characters.render(hasUnresolvedOperation(id) || value.projectBusy);
     const history = value.workflowView === 'history';
     const staged = Boolean(value.workflowView && value.workflowView !== 'tools' && !history);
     const rows = ordered(rowsFor(id)), run = history ? historyRun(id) : staged ? workflowRun(project) : selectedRun(id);
@@ -476,6 +488,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       || incompatible || checkingRendering || value.grantBlocked === true || (Boolean(project.joint_plan?.silent_handoff) && !silent);
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
+      : characters.selected() ? '使用所选角色试制第一段'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
     $('production-run-note').hidden = history;
     $('production-run-note').textContent = !value.enabled ? '暂未开放新的整片制作，已有记录仍可查看。'
@@ -766,9 +779,16 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       return;
     }
     let intent;
-    try { intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
-      audioMode:silent?'silent':undefined, runs:rowsFor(id) });
+    try {
+      const character = characters.selected();
+      intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
+        audioMode:silent?'silent':undefined, runs:character ? [] : rowsFor(id) });
       const teamBudget = Number($('production-team-budget')?.value);
+      if (character) {
+        if (teamBudget > 0) throw new Error('使用已发布角色时请关闭分层协作。');
+        intent.body.character_candidate_id = character;
+        intent.body.production_scope = {mode:'trial'};
+      }
       if ([5,7,9].includes(teamBudget)) {
         if (Object.keys(intent.body).some(k=>k.startsWith('reuse_'))) throw new Error('分层试制需要新建镜头，不能与旧模块复用同时启用。');
         intent.body.layer_team_budget = teamBudget;
@@ -785,7 +805,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       sequences.set(id, ++sequence);
       lists.set(id, [...rowsFor(id).filter(row => row.id !== run.id), run]);
       unresolvedStarts.delete(id); selected.set(id, run.id);
-      if (same(value)) onSuccess(project.workflow_mode === 'manual'
+      if (same(value)) onSuccess(intent.body.character_candidate_id
+        ? '已使用所选角色启动第一段试制，完成后请查看样片。'
+        : project.workflow_mode === 'manual'
         ? '阶段制作已开始。每个制作步骤就绪后会暂停，等你确认。'
         : intent.body.audio_mode === 'silent'
           ? '无旁白草稿制作已开始，完成后请观看整片。'
@@ -900,7 +922,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-run-video').addEventListener('loadedmetadata', finishComparisonSeek);
   $('production-run-video').addEventListener('seeking', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', clearMissingComparisonTime);
-  $('production-run-video').addEventListener('play', () => pauseArchivedAudio());
+  $('production-run-video').addEventListener('play', () => { characters.pause(); pauseArchivedAudio(); });
   $('production-run-video').addEventListener('play', onMediaPlay);
   return { render, start, cancel, pause, hasUnresolvedOperation, currentRun, workflowRun,
     hasHistory: projectId => rowsFor(projectId).length > 0 || productionSelection.visible(projectId),

@@ -103,6 +103,8 @@ class ProductionRunStore:
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
             result['art_lock_sha256'] = run['art_lock_sha256']
+            if run.get('character_candidate_id'):
+                result['character_candidate_id'] = run['character_candidate_id']
         if 'production_timeline' in run:
             result['production_timeline'] = deepcopy(run['production_timeline'])
             result['production_timeline_sha256'] = run['production_timeline_sha256']
@@ -1312,7 +1314,8 @@ class ProductionRunStore:
         require(type(request) is dict and required <= set(request) <= required | {
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
-            'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget'}
+            'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget',
+            'character_candidate_id'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -1403,7 +1406,15 @@ class ProductionRunStore:
                     and not any(k.startswith('reuse_') for k in request),
                     'production_layer_team_scope_invalid',422)
         art_lock = request.get('art_lock')
-        if art_lock is not None:
+        if 'character_candidate_id' in request:
+            candidate_id = request['character_candidate_id']
+            require(type(candidate_id) is str and re.fullmatch('[0-9a-f]{32}', candidate_id)
+                    and scope['mode'] == 'trial' and not team_budget and art_lock is None
+                    and self.film_creation is not None
+                    and not {'reuse_completed_prefix_from_run_id', 'reuse_staged_final_cut_from_run_id'} & request.keys(),
+                    'character_trial_required', 409)
+            art_lock = self.character_studies.lock_for(owner, project_id, candidate_id)
+        elif art_lock is not None:
             from .art_library import validate_lock
             art_lock = validate_lock(art_lock)
             require(rendering_project.get('series_id') == art_lock['series_id'],
@@ -1500,6 +1511,14 @@ class ProductionRunStore:
                     library_binding=planning_project.get('joint_plan', {}).get('library_binding'),
                     audio_mode=audio_mode)
                 if resource_plan is not None:
+                    # Required character previews cannot omit an asset. The Pi
+                    # preview environment does not serve prefab frame sequences.
+                    if 'character_candidate_id' in request:
+                        first = planning_project['scenes'][0]['id']
+                        require(not any(node['placement']['scene_id'] == first
+                                        and node['producer'] in ('manim', 'python2d')
+                                        for node in resource_plan['nodes']),
+                                'character_preview_prefab_conflict', 409)
                     self.resource_stage.preflight(owner, resource_plan)
         require(resource_authoring is None or self.film_creation is not None,
             'production_run_resources_require_film', 503)
@@ -1509,6 +1528,9 @@ class ProductionRunStore:
             from .mixed_rendering import admit_scene_choices
             rendering_route = admit_scene_choices(rendering_project, configuration,
                 self.film_creation.configuration['runtime_capabilities'])
+            if 'character_candidate_id' in request:
+                require('canvas' in rendering_route['scenes'][0]['qualities'],
+                        'character_canvas_required', 409)
         elif rendering_intent is not None:
             from .spatial_rendering_route import admit_route
             admission = deepcopy(configuration)
@@ -1594,6 +1616,8 @@ class ProductionRunStore:
             if art_lock is not None:
                 run['art_lock'] = deepcopy(art_lock)
                 run['art_lock_sha256'] = art_lock['manifest_sha256']
+                if 'character_candidate_id' in request:
+                    run['character_candidate_id'] = request['character_candidate_id']
             if project.get('workflow_brief_duration_range_seconds') is not None:
                 run['timeline_policy'] = dict(mode=project.get('workflow_brief_duration_mode', 'hard'),
                     range_seconds=list(project['workflow_brief_duration_range_seconds']))
@@ -3303,6 +3327,11 @@ class ProductionRunStore:
             result['library_binding'] = deepcopy(run['library_binding'])
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
+            if (index == 0 and run.get('production_scope', {}).get('mode') == 'trial'
+                    and any(isinstance(m['interface'], dict)
+                            and m['interface'].get('online_character') == 'canvas-rig.v1'
+                            for m in run['art_lock']['modules'].values())):
+                result['require_online_character'] = True
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
         if references:
             result['resource_references'] = deepcopy(references)

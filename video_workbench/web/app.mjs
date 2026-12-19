@@ -208,6 +208,7 @@ const productionRunsPanel = createProductionRunsPanel({
   getContext: () => ({ project: state.project, epoch: state.epoch,
     enabled: sessionSettings.production_runs_enabled === true, settings: sessionSettings,
     workflowView: $('workspace').dataset.workflowStage,
+    workflowPlanning: $('workspace').dataset.workflowPlanning,
     workflowLabel: $('workspace').dataset.workflowLabel,
     renderingAdmission: jointPlanPanel.adoptedRenderingAdmission(state.project),
     grantBlocked: jointPlanPanel.adoptedGrantBlocked(state.project),
@@ -407,7 +408,8 @@ class ApiError extends Error {
     const message = typeof detail?.message === 'string' ? detail.message : null;
     super(ERROR_LABELS[code] ?? operationServiceErrorLabel(code) ?? (code?.startsWith('explanation_') ? explanationErrorLabel(code) : null)
       ?? recordingErrorLabel(code) ?? (code?.startsWith('joint_plan_') ? jointPlanErrorLabel(code) : null)
-      ?? (code?.startsWith('production_run') ? productionRunErrorLabel(code) : null)
+      ?? (code?.startsWith('production_run') || ['character_not_published', 'character_trial_required',
+        'character_canvas_required', 'character_preview_prefab_conflict'].includes(code) ? productionRunErrorLabel(code) : null)
       ?? refinementErrorLabel(code)
       ?? (code?.startsWith('batch_') ? batchErrorLabel(code) : null)
       ?? (code?.startsWith('continuity_') || code === 'invalid_continuity_plan' ? continuityErrorLabel(code) : null)

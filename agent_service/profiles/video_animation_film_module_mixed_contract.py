@@ -189,7 +189,30 @@ def validate_module(module, *, context=None, role='scene'):
             'film_module_target_mismatch', 409)
         require(module['engine'] in context['constraints']['allowed_engines']
             and set(module['assets']) <= set(context['assets']), 'film_module_resources_not_admitted', 409)
+        characters = context['constraints'].get('online_characters')
+        if role == 'scene' and characters and characters['required']:
+            require(module['engine'] == 'canvas'
+                and set(characters['sources']) <= set(module['assets']),
+                'film_module_character_required', 409)
     return deepcopy(module)
+
+
+def _character_inputs(binding, assets, *, index, engines):
+    # Signed into the task and catalog along with the ordinary asset hashes.
+    # Only the entry ESM for each approved, standalone rig is transported.
+    require(type(binding) is dict and set(binding) == {'sources', 'required'}
+        and type(binding['required']) is bool
+        and (not binding['required'] or index == 0 and 'canvas' in engines)
+        and type(binding['sources']) is dict and 1 <= len(binding['sources']) <= 8,
+        'film_module_character_invalid')
+    for name, source in binding['sources'].items():
+        require(type(name) is str and name.startswith('assets/art/') and name.endswith('.mjs')
+            and name in assets and type(source) is str, 'film_module_character_invalid')
+        _path(name, 'assets/art/')
+        data = source.encode('utf-8')
+        require(0 < len(data) <= 128 * 1024, 'film_module_character_size_invalid', 413)
+        require(hashlib.sha256(data).hexdigest() == assets[name],
+            'film_module_character_changed', 409)
 
 
 def _target(value):
@@ -324,7 +347,7 @@ def validate_core_task(document):
         require(beats['source_text'] == scene['narration']
             and alignment['audio_sha256'] == scene['audio_sha256'], 'film_module_audio_binding_mismatch')
     required_bounds = {'width', 'height', 'fps', 'duration_seconds', 'allowed_engines', 'runtime_identity'}
-    require(type(bounds) is dict and set(bounds) == required_bounds | {'spatial_rendering'},
+    require(type(bounds) is dict and set(bounds) - {'online_characters'} == required_bounds | {'spatial_rendering'},
         'film_module_constraints_invalid')
     require(all(type(bounds[key]) is int and bounds[key] == value
         for key, value in [('width', 1280), ('height', 720), ('fps', 24)]), 'film_module_constraints_invalid')
@@ -356,6 +379,8 @@ def validate_core_task(document):
     require(type(assets) is dict and len(assets) <= 128, 'film_module_assets_invalid')
     for name, sha in assets.items():
         _path(name, 'assets/'); checksum(sha)
+    if 'online_characters' in bounds:
+        _character_inputs(bounds['online_characters'], assets, index=index, engines=engines)
     if 'three' in engines:
         require({'assets/three.module.min.js', 'assets/three.LICENSE.txt'} <= set(assets),
                 'film_module_three_assets_required')

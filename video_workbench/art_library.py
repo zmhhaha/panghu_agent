@@ -369,6 +369,12 @@ def module_assets(lock, files_by_module, *, prefix='assets/art'):
     return result
 
 
+def _online_character(module):
+    interface = module['interface']
+    return (module['kind'] == 'character' and type(interface) is dict
+            and interface.get('online_character') == 'canvas-rig.v1')
+
+
 def art_guidance(lock):
     lock = validate_lock(lock)
     lines = [
@@ -378,6 +384,14 @@ def art_guidance(lock):
         "and do not assume network access or unlisted files."]
     for name, module in sorted(lock['modules'].items()):
         prefix = f"/project/assets/art/{lock['series_id']}/{name}/"
+        if _online_character(module):
+            guide = module['interface'].get('guide', '')
+            require(type(guide) is str and 0 < len(guide) <= 4000,
+                    'series_character_guide_invalid')
+            lines.append(f"- {name} [Canvas character]. Import {{drawCharacter}} from "
+                f"'{prefix}{module['entry']}'. Declare '{prefix[9:]}{module['entry']}' in module.assets. "
+                f"Use the frozen character to perform the shot. No copies or substitutes. API: {guide}")
+            continue
         interface = canonical_bytes(module['interface']).decode('utf-8')
         if len(interface) > 1200:
             interface = interface[:1200] + '...'
@@ -387,7 +401,7 @@ def art_guidance(lock):
     return '\n'.join(lines)
 
 
-def attach_series_art(core, lock):
+def attach_series_art(core, lock, *, assets=None, require_online_character=False):
     from .mixed_rendering import validate_core_task
     lock = validate_lock(lock)
     core = validate_core_task(core)
@@ -397,6 +411,26 @@ def attach_series_art(core, lock):
         'series_art_assets_missing', 409)
     current = core['scene']['instruction']
     core['scene']['instruction'] = current + ('\n\n' if current else '') + art_guidance(lock)
+    sources = {}
+    for name, module in sorted(lock['modules'].items()):
+        if not _online_character(module):
+            continue
+        key = f"assets/art/{lock['series_id']}/{name}/{module['entry']}"
+        raw = (assets or {}).get(key)
+        require(type(raw) is bytes and _sha(raw) == module['files'][module['entry']],
+                'series_character_source_changed', 409)
+        try:
+            sources[key] = raw.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ServiceError('series_character_source_invalid', 422) from exc
+    if require_online_character:
+        require(sources, 'series_character_source_missing', 409)
+        core['scene']['instruction'] += (
+            '\nFirst-shot character trial. Select Canvas and draw every locked Canvas character in '
+            'the active scene. Call drawCharacter in renderAt with the shot pose. Preview frames '
+            'showing the characters before submission. Use only character and built-in preview assets.')
+    if sources:
+        core['constraints']['online_characters'] = dict(sources=sources, required=require_online_character)
     require(len(core['scene']['instruction']) <= 16000,
         'series_art_instruction_too_large', 413)
     return validate_core_task(core)
@@ -452,8 +486,14 @@ class ArtRepository:
         result = {}
         for commit, names in by_commit.items():
             package = self.read(lock['series_id'], commit)
+            approved = {item['id']: item for item in package['manifest']['modules']}
             for name in names:
                 module = lock['modules'][name]
+                # An internally consistent request digest alone does not bind the
+                # interface, entry point or project permissions to this commit.
+                require(_source(module) == approved.get(name)
+                    and module['source_manifest_sha256'] == digest(package['manifest']),
+                    'series_art_locked_module_changed', 409)
                 files = {}
                 for path, checksum in module['files'].items():
                     raw = package['files'].get(path)

@@ -428,6 +428,8 @@
   display: none;
 }
 
+.staged-production[data-workflow-planning="visuals"] > #character-studies:not([hidden]),
+.staged-production:is([data-workflow-stage="assets"], [data-workflow-stage="shots"]) > #character-studies:not([hidden]),
 .staged-production[data-workflow-stage="brief"] > #workflow-brief:not([hidden]),
 .staged-production[data-workflow-stage="plan"] > #joint-plan-panel:not([hidden]),
 .staged-production[data-workflow-stage="history"] > #workflow-history-view:not([hidden]),
@@ -441,6 +443,56 @@
 .workflow-history-view h2 {
   margin: 0 0 12px;
 }
+
+.character-guide {
+  background: var(--orange-soft);
+  padding: 12px 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+.character-guide strong { display: block; color: var(--orange-dark); font-size: 14px; }
+.character-toolbar {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.character-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 16px;
+}
+.character-candidates article {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.character-candidates h3 { margin: 0 0 12px; font-size: 16px; }
+.character-candidates video, .character-candidates img {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+}
+.character-candidates video { aspect-ratio: 16 / 9; background: #182127; }
+.character-artwork img { image-rendering: pixelated; }
+.character-artwork a { display: block; cursor: zoom-in; }
+.character-candidates .character-select { width: 100%; }
+.character-candidates .character-origin { margin: -6px 0 12px; }
+.character-candidates .character-cost { margin: 0 0 12px; color: #57616c; font-size: 12px; }
+.character-candidates .character-verdict { margin: 10px 0 6px; color: #52616b; font-size: 12px; font-weight: 600; }
+.character-candidates .button + .button { margin-left: 8px; }
+.character-candidates details { margin: 8px 0; }
+.character-candidates summary { cursor: pointer; font-size: 13px; }
+.character-candidates p, .character-candidates li, #character-brief-view {
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.character-candidates .button { margin: 10px 8px 0 0; }
+.character-candidates h3 + .field-note { margin-bottom: 12px; }
 
 .workflow-history-tabs {
   display: flex;

@@ -77,6 +77,13 @@ UI_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'sel
           "media-src 'self'; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 
 MESSAGES = {
+    'character_canvas_required': '首段没有可用的 Canvas 方案，请先调整画面策划。',
+    'character_preview_prefab_conflict': '角色试制预览暂时无法加载首段的 Manim 或 Python2D 预制动画。',
+    'character_trial_required': '已发布角色当前用于整片工作流的首段试制，请关闭分层协作。',
+    'character_not_published': '此角色尚未在当前项目发布。',
+    'character_study_busy': '这个项目还有角色正在试演，请稍后查看。',
+    'character_approval_required': '请先修订角色，通过结构预检和画面评价后再发布。',
+    'character_publication_pending': '上次发布结果尚未确认，请重试原候选。',
     'scene_space_production_unavailable': '场景漫游制作尚未就绪，暂未开始新的制作任务。',
     'scene_space_production_runtime_unavailable': '场景漫游渲染服务尚未就绪，暂未开始新的制作任务。',
     'scene_space_production_plan_required': '场景规划未完成，已保留已有结果，尚未启动视频导出。',
@@ -604,6 +611,7 @@ class ProductionWordKeyword(BaseModel):
 
 
 class ProductionRunRequest(Revision):
+    character_candidate_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     layer_team_budget: int | None = Field(default=None, strict=True, ge=4, le=9)
     joint_plan_version_id: str = Field(min_length=1, max_length=100)
     audio_mode: Literal['narration', 'silent'] | None = Field(default=None)
@@ -1220,6 +1228,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     if production_workspace is not None and film_creation is not None:
         from .art_library import ArtRepository
         film_creation.art_repository = ArtRepository(production_workspace.git)
+    from .character_studies import CharacterStudies
+    character_studies = CharacterStudies(store, getattr(film_creation, 'art_repository', None))
+    production_run_store.character_studies = character_studies
     author_configured = ((skill_gateway is not None and skill_adapter is not None) if skill_production
                          else (creative_gateway is not None and method_adapter is not None))
     run_dependencies = (joint_gate and motion_gate and speech_client is not None and creative_gate
@@ -1314,7 +1325,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     catalog.start()
             refinement_workflow.start()
             formal_workflow.start()
+            character_studies.start()
         yield
+        character_studies.stop()
         formal_workflow.stop()
         reference_comparisons.close()
         pause_studies.close()
@@ -1375,6 +1388,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     app.state.continuity_store = continuity_store
     app.state.batch_store, app.state.batch_workflow = batch_store, batch_workflow
     app.state.production_run_store, app.state.production_run_workflow = production_run_store, production_run_workflow
+    app.state.character_studies = character_studies
     app.state.production_animatic_store = production_animatic_store
     app.state.production_review_store = production_review_store
     app.state.production_revision_budget_store = production_revision_budget_store
@@ -1496,6 +1510,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     from .audio_word_alignment_http import register_word_alignment_routes
     register_word_alignment_routes(app, store=store, runs=production_run_store, identity=identity, mutation=mutation)
+    from .character_studies_http import register_character_routes
+    register_character_routes(app, character_studies, identity, human_mutation, idempotency)
 
     from .production_status_http import register_production_status_routes
     register_production_status_routes(app, store=store, joint=joint_plan_store, joint_workflow=joint_plan_workflow,

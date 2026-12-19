@@ -103,11 +103,26 @@ def _resources(request):
     for name, checksum in allowed.items():
         _path(name, 'assets/')
         _require(re.fullmatch('[0-9a-f]{64}', checksum))
+    characters = {}
+    if 'online_characters' in request:
+        binding = request['online_characters']
+        _require(type(binding) is dict and set(binding) == {'sources', 'required'}
+                 and type(binding['required']) is bool and type(binding['sources']) is dict
+                 and 1 <= len(binding['sources']) <= 8)
+        for key, source in binding['sources'].items():
+            _path(key, 'assets/art/')
+            _require(key.endswith('.mjs') and type(source) is str and key in allowed)
+            data = source.encode()
+            _require(0 < len(data) <= 128 * 1024 and hashlib.sha256(data).hexdigest() == allowed[key])
+            characters[key] = data
+        if binding['required']:
+            _require(module['engine'] == 'canvas' and characters.keys() <= set(names))
     for name in names:
-        # Never resolve user-selected paths on disk. Only immutable library
-        # names compiled into the image can pass this check.
-        _require(name in allowed and name in LIBRARIES, 'preview_asset_unavailable')
-        raw = LIBRARIES[name].read_bytes()
+        # Never resolve author-selected paths on disk. Series assets are
+        # supplied exclusively through immutable, hash-verified input bytes.
+        _require(name in allowed and (name in LIBRARIES or name in characters),
+                 'preview_asset_unavailable')
+        raw = characters[name] if name in characters else LIBRARIES[name].read_bytes()
         _require(hashlib.sha256(raw).hexdigest() == allowed[name], 'preview_asset_unavailable')
         result[ORIGIN + '/project/' + name] = raw
     result[GUARD] = (ASSETS / 'hyperframes_film_realm_guard.mjs').read_bytes()
@@ -163,7 +178,7 @@ def _page(browser, resources, blocked):
 
 # Preserve the production frame contract while Chromium scales the embedded
 # scene down to 640x360. Authored code only runs inside the opaque frame.
-LOAD = """async ({entry, frames, guard}) => {
+LOAD = """async ({entry, frames, guard, required}) => {
     if (window.origin !== 'null' || navigator.serviceWorker !== undefined) throw Error();
     function freeze(value) {
       if (value && typeof value === 'object') {
@@ -175,18 +190,31 @@ LOAD = """async ({entry, frames, guard}) => {
     const root = document.getElementById('film-module-root');
     const {installFilmRealmGuard} = await import(guard);
     const observe = installFilmRealmGuard(frames[0].engine);
+    const counters = [];
+    for (const url of required) {
+      const {characterDrawCount} = await import(url);
+      if (typeof characterDrawCount !== 'function') throw Error();
+      counters.push({ read: characterDrawCount });
+    }
     const module = await import(entry);
     for (const key of ['mount', 'renderAt', 'dispose'])
       if (typeof module[key] !== 'function') throw Error();
     Object.defineProperty(window, '__scene', {value: Object.freeze({
       async mount() { await module.mount(root, frames[0]); await document.fonts.ready; },
-      async render(i) { await module.renderAt(frames[i]); await document.fonts.ready; observe(); },
+      async render(i) {
+        for (let j = 0; j < counters.length; j++) counters[j].before = counters[j].read();
+        await module.renderAt(frames[i]); await document.fonts.ready; observe();
+        const draws = [];
+        for (let j = 0; j < counters.length; j++)
+          draws[j] = counters[j].read() > counters[j].before;
+        return draws;
+      },
       async dispose() { await module.dispose(); }
     })});
 }"""
 
 
-def _capture(browser, resources, entry, frames):
+def _capture(browser, resources, entry, frames, required=()):
     blocked = set()
     stage = 'preview_load_failed'
     try:
@@ -194,13 +222,17 @@ def _capture(browser, resources, entry, frames):
         page_errors = set()
         page.on('pageerror', lambda _: page_errors.add('error'))
         realm = page.frame(name='scene')
-        realm.evaluate(LOAD, dict(entry=ORIGIN + '/project/' + entry, frames=frames, guard=GUARD))
+        realm.evaluate(LOAD, dict(entry=ORIGIN + '/project/' + entry, frames=frames, guard=GUARD,
+                                   required=[ORIGIN + '/project/' + name for name in required]))
         stage = 'preview_mount_failed'
         realm.evaluate('() => window.__scene.mount()')
-        images = []
+        images, draws = [], {}
         stage = 'preview_render_failed'
         for index in range(len(frames)):
-            realm.evaluate('i => window.__scene.render(i)', index)
+            performed = realm.evaluate('i => window.__scene.render(i)', index)
+            for name, call in zip(required, performed, strict=True):
+                if call is True:
+                    draws.setdefault(name, []).append(frames[index]['local_frame'])
             for quality in (82, 60, 38):
                 raw = page.screenshot(type='jpeg', quality=quality)
                 if len(raw) <= MAX_IMAGE:
@@ -211,7 +243,7 @@ def _capture(browser, resources, entry, frames):
         realm.evaluate('() => window.__scene.dispose()')
         _require(not blocked, 'preview_policy_blocked')
         _require(not page_errors, 'preview_render_failed')
-        return {'images': images}
+        return dict(images=images, character_draws=draws) if required else {'images': images}
     except PreviewError:
         raise
     except Exception:
@@ -222,10 +254,12 @@ def render(raw):
     try:
         _require(len(raw) <= MAX_REQUEST)
         request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
-        _require(type(request) is dict and set(request) ==
+        _require(type(request) is dict and set(request) - {'online_characters'} ==
                  {'module', 'start_frame', 'end_frame', 'frames', 'assets'})
         frames = _contexts(request)
         resources = _resources(request)
+        characters = request.get('online_characters', {})
+        required = characters['sources'] if characters.get('required') else ()
     except PreviewError as exc:
         return {'error': str(exc)}
     except OSError:
@@ -241,7 +275,7 @@ def render(raw):
                 '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
             try:
-                return _capture(browser, resources, request['module']['entry'], frames)
+                return _capture(browser, resources, request['module']['entry'], frames, required)
             finally:
                 browser.close()
     except PreviewError as exc:
