@@ -288,7 +288,7 @@ class ProductionShotPreviews:
         if staged.get('action') in {'refine_plan', 'retry_preview'}:
             state['error'] = first.get('error')
             return False
-        repair = target(item.get('overlay'), first, observations) if not staged_failures else None
+        repair = target(item.get('overlay'), first, observations, item.get('team_result'))
         if required:
             decision = _spatial_review(first, required)
             state['spatial_review'] = decision
@@ -303,9 +303,8 @@ class ProductionShotPreviews:
                 following.get('module_version_id') for following in run['items'][index + 1:]
             ):
                 return False
-            if decision['status'] != 'passed':
-                repair = None
-            observations = [check for check in decision['checks'] if check['status'] == 'needs_revision']
+            if not repair:
+                observations = [check for check in decision['checks'] if check['status'] == 'needs_revision']
         elif first['status'] != 'completed' or not (observations or staged_failures):
             state.update(selected_version_id=state['original_version_id'], error=first.get('error'))
             return False
@@ -320,19 +319,29 @@ class ProductionShotPreviews:
             state.update(status='comparing', revised_preview_id=second['id'], repaired_layer=repair['layer_id'])
             if second['status'] not in TERMINAL:
                 return True
+            mandatory = bool(staged_failures or (required and decision['status'] != 'passed'))
             choice = compare(second, first)
+            if (mandatory and choice.get('before') is not None
+                    and choice['before'] == choice['after']):
+                choice = compare(second, first, mandatory=True)
             if required and _spatial_review(second, required)['status'] != 'passed':
                 choice.update(improved=False, reason='空间检查未通过')
             if staged:
                 assessment, _ = assess_preview(second['staged_review_binding'], second)
-                if (assessment['action'] not in {'continue', 'observe_remaining_beats'}
+                passed = {beat['beat_id'] for beat in assessment.get('beats', ()) if beat['beat_status']=='passed'}
+                if (any(b['beat_id'] not in passed for b in staged_failures)
+                        or assessment['action'] not in {'continue', 'observe_remaining_beats'}
                         or assessment['selected_option_sha256'] != staged['selected_option_sha256']):
                     choice.update(improved=False, reason='节拍检查未通过')
             state.update(status='completed', quality_comparison=choice, revised_media_ready='clip' in second,
-                         selected_version_id=first['version_id'])
+                         selected_version_id=first['version_id'] if choice['improved'] or not mandatory else None)
             _retain_aesthetics(state, second, 'revised_aesthetics')
             if choice['improved']:
                 item['overlay'] = second['prepared_overlay']
+                if redraw := second.get('redrawn_actor'):
+                    team = item['team_result']
+                    team['program'][redraw['slot']] = redraw['actor']
+                    team['calls'].append(redraw['receipt'])
                 state.update(preview_id=second['id'], prior_preview_id=first['id'])
                 state.pop('revised_preview_id', None)
                 self._update_staged_assessment(run, index, state, second)
@@ -619,6 +628,7 @@ class ProductionShotPreviews:
             raise ServiceError('production_shot_preview_media_changed', 409)
         if overlay := prepare(self.store, run, row, evidence):
             row['prepared_overlay'] = overlay
+            row['can_redraw'] = bool(run['items'][row['index']].get('team_result'))
             from .production_overlays import apply_layers
             raw = apply_layers(self.store, row['owner'], row['project_id'], raw, [overlay],
                                evidence['frame_window']['start_frame'])
@@ -675,6 +685,8 @@ class ProductionShotPreviews:
             relation = (relation[:2600] + '\n若问题可通过单层变换解决，change_target 可填严格 JSON 字符串 '
                         '{"layer_id":"图层名","keys":[[镜头内帧号,平移X,平移Y,缩放,旋转角度,透明度]]}。'
                         '镜头首帧为0，24fps，引用实际问题帧，无法定位时用文字。图层 ' + names[:600])
+            if row.get('can_redraw'):
+                relation += ' 若必须重画单一对象，change_target 用 {"layer_id":"图层名","redraw":true}，problem 说明问题及改法。'
         return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)

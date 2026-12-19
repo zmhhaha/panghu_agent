@@ -16,16 +16,28 @@ def prepare(store, run, row, evidence):
     owner, pid = row['owner'], row['project_id']
     original = item.get('overlay')
     repair = row.get('layer_repair')
+    replacement = None
     if not repair and (original or item.get('layers_disabled') or row.get('baseline_id')):
         return original
     layers = ProductionLayerStore(store)
     if repair:
         require(original and original['sha256'] == repair['base'], 'production_overlay_changed', 409)
         request = deepcopy(original['layer_request'])
-        track = request.setdefault('tracks', {}).setdefault(repair['layer_id'], {})
-        track['keys'] = repair['keys']
         manifest = layers.composition(owner, pid, request['shot'])
         require(digest(manifest['layers']) == original['layers_digest'], 'production_layer_revision_changed', 409)
+        if 'slot' in repair:
+            from .production_layer_team import redraw
+            from .production_layer_producers import produce
+            actor,receipt = redraw(store, run, item, repair)
+            prefab = produce(ProductionAnimaticStore(store),owner,pid,dict(engine=actor['engine'],
+                code=actor['code'],width=1280,height=720,frame_count=manifest['shot_frame_count']))
+            name = repair['layer_id']
+            replacement = dict(layer_id=name,old=original['reusable'][name]['cache_key'],
+                               new=prefab['cache_key'])
+            row['redrawn_actor'] = dict(slot=repair['slot'], actor=actor, receipt=receipt)
+        else:
+            track = request.setdefault('tracks', {}).setdefault(repair['layer_id'], {})
+            track['keys'] = repair['keys']
     else:
         program = planned_layers(run, item)
         if not program:
@@ -37,7 +49,7 @@ def prepare(store, run, row, evidence):
         request = dict(shot=shot, start_frame=0, end_frame=count, revision_id=None)
         manifest = layers.composition(owner, pid, shot)
         require(len(manifest['layers']) == len(records), 'production_layer_revision_changed', 409)
-    data = render(layers, owner, pid, request, transparent=True)
+    data = render(layers, owner, pid, request, transparent=True, replacement=replacement)
     require(layers.composition(owner, pid, request['shot'])['layers'] == manifest['layers'],
             'production_layer_revision_changed', 409)
     sha = sha256(data).hexdigest()
@@ -52,14 +64,16 @@ def prepare(store, run, row, evidence):
                 name = layer['layer_id']
                 reusable[name] = dict(cache_key=dep['id'][7:], track=request.get('tracks', {}).get(name, {}),
                                       frame_range=layer['frame_range'])
-    return dict(sha256=sha, source=digest(request), version_id=row['version_id'],
+    if replacement:
+        reusable[replacement['layer_id']]['cache_key'] = replacement['new']
+    return dict(sha256=sha, source=digest([request,replacement]), version_id=row['version_id'],
                 references={}, reusable=reusable, parameters_sha256=digest(reusable),
-                layer_request=request, layers_digest=digest(manifest['layers']),
+                layer_request=None if replacement else request, layers_digest=digest(manifest['layers']),
                 start_frame=evidence['shot_start_frame'] + request['start_frame'],
                 end_frame=evidence['shot_start_frame'] + request['end_frame'])
 
 
-def target(overlay, preview, issues):
+def target(overlay, preview, issues, team=None):
     if not overlay or not overlay.get('layer_request') or overlay['sha256'] != preview.get('overlay_sha256'):
         return None
     request = overlay['layer_request']
@@ -67,6 +81,19 @@ def target(overlay, preview, issues):
     for issue in sorted(issues, key=lambda i: i.get('severity') != 'major'):
         try:
             patch = json.loads(issue.get('change_target', ''))
+            if team and type(patch) is dict and set(patch)=={'layer_id','redraw'} and patch['redraw'] is True:
+                name = patch['layer_id']
+                slot = next((n for n,a in enumerate(team['program'])
+                    if name == f"{a['role']}-{a['engine']}-{n}"),None)
+                if slot is not None and name in overlay['reusable'] and issue.get('problem'):
+                    span = overlay['reusable'][name]['frame_range']
+                    frames = [round(f['absolute_seconds']*24)-start for f in issue['frames']
+                              if f['frame_id'] in issue['frame_ids']]
+                    if frames and all(max(span['start_frame'],request['start_frame']) <= n <
+                            min(span['end_frame'],request['end_frame']) for n in frames):
+                        return dict(base=overlay['sha256'],layer_id=name,slot=slot,
+                                    problem=issue['problem'],frames=frames)
+                continue
             if type(patch) is not dict or set(patch) != {'layer_id', 'keys'}:
                 continue
             name, keys = patch['layer_id'], patch['keys']

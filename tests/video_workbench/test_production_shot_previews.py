@@ -413,7 +413,8 @@ def test_budgeted_second_round_keeps_best_preceding_module(preview_flow):
 
 
 @pytest.mark.parametrize("better", [True,False])
-def test_same_module_overlay_choice(preview_flow, better):
+@pytest.mark.parametrize("spatial", [True,False])
+def test_same_module_overlay_choice(preview_flow, better, spatial, monkeypatch):
     from video_workbench.production_layer_revision import target
     f=preview_flow
     assert f.advance()
@@ -427,6 +428,12 @@ def test_same_module_overlay_choice(preview_flow, better):
     assert not target(overlay,first,[dict(issue,frame_ids=[])])
     assert not target(overlay,first,[dict(issue,change_target=issue['change_target'].replace('hero','other'))])
     assert not target(overlay,first,[dict(issue,change_target=issue['change_target'].replace('[0,','[12,'))])
+    if spatial:
+        f.run['frozen']['scenes'][0]['spatial_review'] = [{'id':'hand'}]
+        def inspect(preview, required):
+            return dict(status='passed' if preview['id']=='local' and better else 'needs_revision',
+                        checks=[],version_id='original')
+        monkeypatch.setattr('video_workbench.production_shot_previews._spatial_review',inspect)
     second=dict(id='local',status='queued')
     def reserve(run,index,version,*,baseline,repair):
         assert baseline==version=='original' and repair['layer_id']=='hero'
@@ -439,7 +446,10 @@ def test_same_module_overlay_choice(preview_flow, better):
     assert not f.advance() and not f.calls
     assert f.item['overlay']['sha256']==('b' if better else 'a')
     assert f.item['shot_preview']['preview_id']==('local' if better else 'original')
-    assert not f.advance()
+    if spatial and not better:
+        assert f.item['shot_preview']['selected_version_id'] is None
+    else:
+        assert not f.advance()
 
 
 def test_choice_rejects_visual_regression():

@@ -604,6 +604,7 @@ class ProductionWordKeyword(BaseModel):
 
 
 class ProductionRunRequest(Revision):
+    layer_team_budget: int | None = Field(default=None, strict=True, ge=4, le=9)
     joint_plan_version_id: str = Field(min_length=1, max_length=100)
     audio_mode: Literal['narration', 'silent'] | None = Field(default=None)
     reuse_audio_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)

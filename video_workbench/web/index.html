@@ -188,6 +188,14 @@
           <div class="production-run-controls" id="production-run-controls">
             <p id="production-run-note" class="field-note"></p>
             <label id="production-run-audio-choice" hidden>声音方式<select id="production-run-audio-mode"><option value="narration">有旁白</option><option value="silent">无旁白，安静看景</option></select></label>
+            <label>分层协作试制
+              <select id="production-team-budget">
+                <option value="0">关闭</option>
+                <option value="5">每段最多额外 5 次模型调用，最多 2 层</option>
+                <option value="7">每段最多额外 7 次模型调用，最多 4 层</option>
+                <option value="9">每段最多额外 9 次模型调用，最多 6 层</option>
+              </select>
+            </label>
             <button class="button primary" id="start-production-run" type="button" disabled>制作整片有声草稿</button>
             <p id="production-run-error" class="message error-message" role="alert" hidden></p>
             <label id="production-run-history" hidden>历史制作<select id="production-run-select"></select></label>

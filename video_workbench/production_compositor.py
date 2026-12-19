@@ -135,7 +135,7 @@ def decode(video, index, crop):
     return image
 
 
-def render(layers, owner, pid, request, *, transparent=False):
+def render(layers, owner, pid, request, *, transparent=False, replacement=None):
     shot = request.get('shot')
     manifest = layers.composition(owner, pid, shot)
     require('revision_id' in request and manifest['revision_id'] == request['revision_id'],
@@ -178,6 +178,9 @@ def render(layers, owner, pid, request, *, transparent=False):
                     require(old and json.loads(old[0])['target'] == ref[0]['target'],
                             'production_reference_target_changed',409)
             elif ids[0].startswith('prefab:'):
+                if replacement and r['layer_id'] == replacement['layer_id']:
+                    require(ids[0] == 'prefab:'+replacement['old'], 'production_layer_revision_changed',409)
+                    ids = ['prefab:'+replacement['new']]
                 require(len(ids)==1, 'layer_source_invalid')
                 saved = db.execute('SELECT frames FROM production_layer_frames WHERE owner=? '
                     'AND project=? AND cache_key=?', (owner,pid,ids[0][7:])).fetchone()

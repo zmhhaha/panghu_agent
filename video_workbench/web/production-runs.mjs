@@ -373,6 +373,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     for (const index of authorized) {
       const preview = run.items?.[index]?.shot_preview;
+      const roles = run.items?.[index]?.team_roles;
+      if (roles?.length) status.push(`第 ${index+1} 段 · 分层协作 ${roles.join(' → ')}`);
       const report = preview?.independent_report;
       if (preview?.quality_comparison) status.push(`第 ${index+1} 段${preview.repaired_layer ? ' · '+preview.repaired_layer : ''} · ${preview.quality_comparison.improved ? '采用修订版' : '保留原版'} · ${preview.quality_comparison.reason}`);
       if (preview?.revision_remaining) status.push(`第 ${index+1} 段返修剩余 ${preview.revision_remaining.rounds} 轮，剩余额度 ${preview.revision_remaining.cost_micros} 微单位`);
@@ -765,7 +767,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     let intent;
     try { intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
-      audioMode:silent?'silent':undefined, runs:rowsFor(id) }); }
+      audioMode:silent?'silent':undefined, runs:rowsFor(id) });
+      const teamBudget = Number($('production-team-budget')?.value);
+      if ([5,7,9].includes(teamBudget)) {
+        if (Object.keys(intent.body).some(k=>k.startsWith('reuse_'))) throw new Error('分层试制需要新建镜头，不能与旧模块复用同时启用。');
+        intent.body.layer_team_budget = teamBudget;
+        intent.body.production_scope = { mode:'trial' };
+      }
+    }
     catch (error) { onError(error); return; }
     const key = makeRequestKey();
     sequences.set(id, ++sequence);

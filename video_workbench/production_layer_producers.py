@@ -130,6 +130,8 @@ def produce(assets, owner, pid, recipe, *, worker=False, window=None):
 
 
 def planned_layers(run, item):
+    if item.get('team_result'):
+        return item['team_result']['program']
     mapping = ((run.get('frozen') or {}).get('joint_plan') or {}).get('scene_adaptation') or {}
     return next((g.get('layer_program') for g in mapping.get('scenes', [])
                  if g.get('project_scene_id') == item['scene_id']), None)

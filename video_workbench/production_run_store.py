@@ -151,6 +151,9 @@ class ProductionRunStore:
             from .production_layer_producers import planned_layers
             if item.get('scene_id') and planned_layers(run,item):
                 items[-1]['has_layer_program'] = True
+            if team := item.get('team_result'):
+                items[-1]['team_roles'] = [r['role'] for r in team['calls']]
+                items[-1]['team_cast'] = {k:v['identity'] for k,v in team['art'].items()}
             if silent:
                 items[-1].update(audio_status=item['audio_status'], clock_source='silent')
         result.update(items=items, current=bool(current),
@@ -1309,7 +1312,7 @@ class ProductionRunStore:
         require(type(request) is dict and required <= set(request) <= required | {
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
-            'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock'}
+            'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
@@ -1393,6 +1396,12 @@ class ProductionRunStore:
             require(has_scene_choices, 'production_rendering_choices_required', 409)
         scope = shot_scope.initial(request.get('production_scope'), len(rendering_project['scenes']),
             default_mode='trial' if rendering_project.get('series_id') else 'chapter')
+        team_budget = request.get('layer_team_budget')
+        if team_budget is not None:
+            require(type(team_budget) is int and 4 <= team_budget <= 9 and
+                    (request.get('production_scope') or {}).get('mode') in ('trial','batch')
+                    and not any(k.startswith('reuse_') for k in request),
+                    'production_layer_team_scope_invalid',422)
         art_lock = request.get('art_lock')
         if art_lock is not None:
             from .art_library import validate_lock
@@ -1705,6 +1714,9 @@ class ProductionRunStore:
                 run['shot_preview_indices'] = self.shot_previews.select(run)
             from .production_layer_producers import planned_layers
             planned = {i for i, item in enumerate(run['items']) if planned_layers(run, item)}
+            if team_budget is not None:
+                require(shot_review_ready, 'production_layer_preview_unavailable',503)
+                run['layer_team_budget'] = team_budget
             if planned:
                 require(shot_review_ready, 'production_layer_preview_unavailable', 503)
                 run['shot_preview_indices'] = sorted(planned.union(run.get('shot_preview_indices', ())))
@@ -3263,6 +3275,8 @@ class ProductionRunStore:
             result['instruction'] = '\n\n'.join(filter(None, (
                 result['instruction'], ProductionRunStore._staged_cue_instruction(run, index))))
         from .production_layer_producers import planned_layers
+        if team := run['items'][index].get('team_result'):
+            result['instruction'] += '\nBase only: ' + team['base'] + '\n' + team['contacts'] + '\n' + team['notes']
         if (index in run.get('shot_preview_indices', ()) and run['items'][index].get('scene_id')
                 and (program := planned_layers(run, run['items'][index]))):
             roles = [a['role'] + '/' + a.get('shape', a.get('engine', '')) for a in program]
@@ -3476,6 +3490,13 @@ class ProductionRunStore:
         name = phase + (':' + str(index) if index is not None else '')
         intent = run['intents'].get(name)
         revision = project['revision'] if intent is None or intent['request'] is None else intent['request']['expected_revision']
+        if (phase == 'module' and run.get('layer_team_budget') and not intent
+                and 'team_result' not in run['items'][index]):
+            from .production_layer_team import author
+            run['items'][index]['team_result'] = author(self.store, run, index,
+                getattr(self._film_service(), 'art_repository', None))
+            self._save(run)
+            return
         request = self._film_child_request(run, phase, index, revision)
         if (phase == 'module' and intent is None
                 and 'reuse_staged_final_cut_from_run_id' in run):
