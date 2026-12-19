@@ -295,7 +295,11 @@ class ProductionShotPreviews:
             if decision['status'] == 'passed' and not staged_failures and not repair:
                 state['selected_version_id'] = first['version_id']
                 return False
-            if decision['status'] not in {'passed', 'needs_revision'} or any(
+            # Missing spatial evidence cannot approve a shot, but a separate
+            # evidenced beat failure can still justify a corrective preview.
+            can_repair = decision['status'] in {'passed', 'needs_revision'} or (
+                decision['status'] == 'insufficient_evidence' and staged_failures)
+            if not can_repair or any(
                 following.get('module_version_id') for following in run['items'][index + 1:]
             ):
                 return False
