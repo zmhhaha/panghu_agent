@@ -12,6 +12,13 @@ import pytest
 from agent_service.build_image import BuildError, PYTHON_BASE, build, immutable_image, evaluation_runtime_resources
 
 
+PREVIEW_FILES = (
+    'hyperframes_film_realm_guard.mjs', 'film_composition.mjs',
+    'vendor/three.module.min.js', 'vendor/three.LICENSE.txt',
+    'vendor/anime_timeline.mjs', 'vendor/anime.esm.min.js', 'vendor/animejs.LICENSE.txt',
+)
+
+
 def dockerfile_text(name):
     path = Path(__file__).parents[2] / 'agent_service' / name
     return path.read_text(encoding='utf-8')
@@ -55,6 +62,8 @@ def animation_profile_bundles():
     return (
         (editorial.BUNDLE_ROOT, editorial.BUNDLE_FILES, editorial.verified_bundle),
         (mixed_joint.BUNDLE_ROOT, mixed_joint.BUNDLE_FILES, mixed_joint.verified_bundle),
+        (mixed_joint.bundle_root('video-joint-plan-v8'), mixed_joint.BUNDLE_FILES,
+         lambda: mixed_joint.verified_bundle('video-joint-plan-v8')),
         (mixed_joint.bundle_root('video-joint-plan-v7'), mixed_joint.BUNDLE_FILES,
          lambda: mixed_joint.verified_bundle('video-joint-plan-v7')),
         (mixed_joint.bundle_root('video-joint-plan-v6'), mixed_joint.BUNDLE_FILES,
@@ -213,6 +222,12 @@ def service(tmp_path):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('# Reviewed neutral fixture resource\n', encoding='utf-8')
     (tmp_path / "scientific_agent" / "private.py").write_text("PRIVATE_BUSINESS='private'\n", encoding="utf-8")
+    renderer = tmp_path / 'video_workbench' / 'motion_renderer'
+    for name in PREVIEW_FILES:
+        target = renderer / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(name.encode())
+    (renderer / 'private.py').write_text('PRIVATE_RENDERER = True\n', encoding='utf-8')
     return root
 
 
@@ -499,6 +514,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
     assert "PPT_DONOR_IMAGE=" + ppt_donor in runner.calls[0]
     assert "agent_service/Dockerfile.agent-pi" in runner.names
     assert "agent_service/Dockerfile.control" not in runner.names
+    assert {name for name in runner.names if '/film_preview_assets/' in name} == {
+        'agent_service/film_preview_assets/' + name for name in PREVIEW_FILES}
     from agent_service.profiles.video_motion import BUNDLE_REVISION as MOTION_REVISION
     assert set(name for name in runner.names if "/resources/" in name) == set(evaluation_runtime_resources(service)) | {
         "agent_service/resources/workspace-text-v1/CONTRACT.md",
@@ -580,7 +597,7 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
         'agent_service/resources/' + revision + '/' + name
         for revision in ('video-joint-plan-v3', 'video-joint-plan-v4', 'video-joint-plan-v5',
-                         'video-joint-plan-v6', 'video-joint-plan-v7', 'video-joint-plan-v8')
+                         'video-joint-plan-v6', 'video-joint-plan-v7', 'video-joint-plan-v8', 'video-joint-plan-v9')
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'joint-plan-procedure/SKILL.md')} | {
         'agent_service/resources/video-resource-plan-v2/' + name
         for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md')} | {
@@ -593,6 +610,17 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
             'agent_service/resources/reference-learning-v1/' + name
             for name in ('manifest.json', 'CONTRACT.md', 'LICENSE', 'learning-procedure/SKILL.md')}
     assert not any(name.endswith(("credentials.json", "NOT_ALLOWED.md", "private.py")) for name in runner.names)
+
+
+def test_pi_preview_nonregular_asset_stops_build_before_docker(service):
+    asset = service.parent / 'video_workbench/motion_renderer/film_composition.mjs'
+    asset.unlink()
+    asset.mkdir()
+    receipt, runner = old_receipt(service, 'pi'), DockerFixture()
+    with pytest.raises(BuildError, match='invalid_build_source'):
+        build('pi', service=service, environ={'PI_CAGE_IMAGE': 'registry:5000/pi:latest@sha256:' + 'a' * 64,
+            'PPT_DONOR_IMAGE': 'registry:5000/ppt:latest@sha256:' + 'b' * 64}, runner=runner)
+    assert not receipt.exists() and not runner.calls
 
 
 @pytest.mark.parametrize("change", ["hash", "extra_file", "path"])
@@ -696,6 +724,16 @@ def test_clean_source_context_carries_all_real_profile_resource_bytes(tmp_path, 
         expected.update({'resources/' + root.name + '/' + name: (root / name).read_bytes()
                          for name in ('manifest.json', *files)})
     with tarfile.open(destination) as archive:
+        prefix = 'agent_service/film_preview_assets/'
+        preview = {name.removeprefix(prefix): archive.extractfile(name).read()
+                   for name in archive.getnames() if name.startswith(prefix)}
+        renderer = service.parent / 'video_workbench' / 'motion_renderer'
+        assert preview == ({name: (renderer / name).read_bytes() for name in PREVIEW_FILES} if target == 'pi' else {})
+        assert not any(name.startswith('video_workbench/') for name in archive.getnames())
+        if target == 'pi':
+            from agent_service.skill_tools import FILM_PREVIEW_EXTENSION_SHA256
+            extension = archive.extractfile('agent_service/film_preview_extension.mjs').read()
+            assert hashlib.sha256(extension).hexdigest() == FILM_PREVIEW_EXTENSION_SHA256
         captured = {name.removeprefix('agent_service/'): archive.extractfile(name).read()
             for name in archive.getnames() if name.startswith('agent_service/resources/')}
         assert captured == expected
@@ -768,6 +806,10 @@ profiles=('workspace-task.v1','ppt.plan_initial.v1','ppt.plan_options.v1','ppt.p
  'video.animation-film-module.v1','video.animation-manim-recipe.v1',
  'video.animation-collaboration.v1','video.animation-wikiskill-compile.v2','video.animation-wikiskill-compile.v3','video.animation-wikiskill-compile.v4')
 for name in profiles:implementation(name)
+assert implementation('video.animation-film-module.v2','2').preview
+from agent_service.film_preview_renderer import ASSETS, LIBRARIES
+assert ASSETS == root / 'agent_service' / 'film_preview_assets'
+assert all(path.is_file() for path in LIBRARIES.values())
 for name in ('video','video_motion','video_process','video_explanation','video_animation_experiment',
  'video_animation_create','video_animation_review','video_animation_method',
  'video_joint_plan','video_animation_production','video_animation_skill_production','video_animation_skill_method',

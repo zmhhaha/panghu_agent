@@ -7,14 +7,10 @@ from copy import deepcopy
 import hashlib
 
 from agent_service.contracts import canonical_bytes, digest
-from agent_service.profiles.video_animation_film_module import (
-    PROFILE, INSTRUCTION_REVISION, BUNDLE_REVISION, BUNDLE_MANIFEST_SHA256,
-    VideoAnimationFilmModuleProfile,
-    HISTORICAL_BUNDLES, build_prompt_for_bundle,
-)
+from agent_service.profiles import video_animation_film_module as historical
+from agent_service.profiles import video_animation_film_module_mixed as mixed
 from agent_service.profiles.video_animation_film_module_contract import (
-    INPUT_SCHEMA, CONTEXT_SCHEMA, STRUCTURED_CONTEXT_SCHEMA, STRUCTURED_RECORDING_CONTEXT_SCHEMA,
-    CORE_FIELDS, DECISION_SCOPE, MAX_TOOL_EVIDENCE_BYTES,
+    STRUCTURED_CONTEXT_SCHEMA, STRUCTURED_RECORDING_CONTEXT_SCHEMA, DECISION_SCOPE, MAX_TOOL_EVIDENCE_BYTES,
     require, module_metadata, is_silent_task,
 )
 from agent_service.skill_tool_evidence import validate_tool_evidence
@@ -85,7 +81,37 @@ def validate_module_input(document):
     return document
 
 
-def collect_module_result(input_document, result, evidence, *, skill_delivery, frozen_profile=None):
+def _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256):
+    """Rebuild the prompt from the exact operation or immutable package, never a live route."""
+    role = mixed if document['schema'] == mixed.INPUT_SCHEMA else historical
+    if bundle_manifest_sha256 is None:
+        bundle_manifest_sha256 = role.BUNDLE_MANIFEST_SHA256
+    revision = next((key for key, (_, checksum) in role.HISTORICAL_BUNDLES.items()
+                     if checksum == bundle_manifest_sha256), None)
+    require(revision is not None, 'creative_film_module_profile_unknown', 409)
+    task = {'input_sha256': input_sha256}
+    if profile_revision == mixed.FILM_PREVIEW_PROFILE_REVISION:
+        require(role is mixed and revision == mixed.BUNDLE_REVISION, 'creative_film_module_profile_unknown', 409)
+        if revision_evidence_sha256 is not None:
+            require(document.get('base_module') is not None, 'creative_film_module_profile_changed', 409)
+            task['revision_evidence_sha256'] = revision_evidence_sha256
+        instruction_revision = mixed.FILM_PREVIEW_INSTRUCTION_REVISION
+        prompt = mixed.VideoAnimationFilmModuleMixedProfile(revision, preview=True).build_prompt(task)
+    else:
+        require(profile_revision == '1', 'creative_film_module_profile_unknown', 409)
+        # Historical packages record the base prompt, even on attached-image revisions.
+        instruction_revision = role.HISTORICAL_BUNDLES[revision][0]
+        prompt = role.build_prompt_for_bundle(task, revision)
+    profile = dict(name=role.PROFILE, revision=profile_revision, instruction_revision=instruction_revision,
+        bundle_revision=revision, bundle_manifest_sha256=bundle_manifest_sha256,
+        prompt_sha256=hashlib.sha256(prompt.encode('utf-8')).hexdigest())
+    if 'revision_evidence_sha256' in task:
+        profile['revision_evidence_sha256'] = task['revision_evidence_sha256']
+    return profile
+
+
+def collect_module_result(input_document, result, evidence, *, skill_delivery, frozen_profile=None,
+                          profile_revision='1', bundle_manifest_sha256=None, revision_evidence_sha256=None):
     document = validate_module_input(input_document)
     input_sha256 = digest(document)
     delivery = validate_delivery(skill_delivery)
@@ -112,27 +138,20 @@ def collect_module_result(input_document, result, evidence, *, skill_delivery, f
         if transition is not None:
             require(incoming['boundary']['transition']['module_sha256'] == module_identity(transition),
                     'creative_film_module_boundary_mismatch', 409)
-    mixed = document['schema'] == 'video.animation-film-module-input.v2'
-    if mixed:
-        from agent_service.profiles import video_animation_film_module_mixed as role
-        role_profile, bundles, default_revision, prompt_builder = role.PROFILE, role.HISTORICAL_BUNDLES, role.BUNDLE_REVISION, role.build_prompt_for_bundle
-    else:
-        role_profile, bundles, default_revision, prompt_builder = PROFILE, HISTORICAL_BUNDLES, BUNDLE_REVISION, build_prompt_for_bundle
-    revision = frozen_profile.get('bundle_revision') if type(frozen_profile) is dict else default_revision
-    require(revision in bundles, 'creative_film_module_profile_unknown', 409)
-    instruction_revision, bundle_sha = bundles[revision]
-    profile = dict(name=role_profile, revision='1', instruction_revision=instruction_revision,
-        bundle_revision=revision, bundle_manifest_sha256=bundle_sha,
-        prompt_sha256=hashlib.sha256(prompt_builder(
-            {'input_sha256': input_sha256}, revision).encode('utf-8')).hexdigest())
+    if type(frozen_profile) is dict:
+        profile_revision = frozen_profile.get('revision')
+        bundle_manifest_sha256 = frozen_profile.get('bundle_manifest_sha256')
+        revision_evidence_sha256 = frozen_profile.get('revision_evidence_sha256')
+    profile = _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256)
     require(frozen_profile is None or frozen_profile == profile, 'creative_film_module_profile_changed', 409)
+    revision = profile['bundle_revision']
     require(not is_silent_task(document) or revision != 'animation-film-module-v1',
         'creative_film_module_silent_profile_not_admitted', 409)
     require(document['film_context']['schema'] != STRUCTURED_CONTEXT_SCHEMA
-        or mixed or revision in {'animation-film-module-v3', 'animation-film-module-v4'},
+        or profile['name'] == mixed.PROFILE or revision in {'animation-film-module-v3', 'animation-film-module-v4'},
         'creative_film_module_structured_profile_not_admitted', 409)
     require(document['film_context']['schema'] != STRUCTURED_RECORDING_CONTEXT_SCHEMA
-        or mixed or revision == 'animation-film-module-v4',
+        or profile['name'] == mixed.PROFILE or revision == 'animation-film-module-v4',
         'creative_film_module_structured_profile_not_admitted', 409)
     package = dict(schema=CREATIVE_SCHEMA, adapter_revision=ADAPTER_REVISION,
         input_document=document, input_sha256=input_sha256, profile=profile,

@@ -26,6 +26,8 @@ from .catalog_limits import (CATALOG_READER_MAX_BYTES, CONTRACT_RECORD_LIMIT, HI
 
 Tool = Literal['read', 'write', 'bash', 'image', 'academic_search', 'academic_verify', 'read_inputs',
                'skill_search', 'skill_read', 'read_compilation_input', 'check_compilation_output']
+ExecutionTool = Tool | Literal['render_preview', 'inspect_frames', 'inspect_motion', 'compare_versions',
+                               'save_checkpoint', 'restore_checkpoint']
 OutputSchema = Literal['text-output.v1', 'ppt-plan_initial-output.v1', 'ppt-plan_options-output.v1',
     'ppt-generate-output.v1', 'ppt-revise-output.v1', 'ppt-prepare-output.v1',
     'research-output.v1', 'research-revision-output.v1', 'research-plan-output.v1',
@@ -97,7 +99,7 @@ class TaskContract(_Record):
     revision: str = Field(pattern=REVISION)
     task_schema: str = Field(pattern=NAME)
     output_schema: OutputSchema
-    required_tools: tuple[Tool, ...] = Field(min_length=2, max_length=6)
+    required_tools: tuple[ExecutionTool, ...] = Field(min_length=2, max_length=10)
     required_model_capabilities: tuple[Literal['text', 'tool_calls', 'vision'], ...] = Field(min_length=2, max_length=3)
     max_timeout_seconds: int = Field(default=600, ge=1, le=MAX_LIFECYCLE_SECONDS)
     max_input_bytes: int | None = Field(default=None, ge=1, le=64 * 1024 * 1024)
@@ -182,7 +184,7 @@ class CapabilityBundle(_Record):
 class ToolEnvironment(_Record):
     name: str = Field(pattern=NAME)
     revision: str = Field(pattern=REVISION)
-    tools: tuple[Tool, ...] = Field(min_length=2, max_length=6)
+    tools: tuple[ExecutionTool, ...] = Field(min_length=2, max_length=10)
     capabilities: tuple[OutputSchema, ...] = Field(min_length=1, max_length=12)
     image_digest: str = Field(pattern=r'^sha256:[0-9a-f]{64}$')
     runtime_revision: str = Field(pattern=REVISION)
@@ -194,7 +196,16 @@ class ToolEnvironment(_Record):
 
     @model_validator(mode='after')
     def fixed_input_reader(self):
-        if self.name in CHECKED_AUTHOR_ENVIRONMENTS:
+        from .skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_PREVIEW_TOOLS, TOOL_SCOPE,
+                                  skill_tools_environment_revision)
+        if self.name == FILM_PREVIEW_ENVIRONMENT_NAME:
+            if (set(self.tools) != TOOL_SCOPE.union(FILM_PREVIEW_TOOLS)
+                    or self.capabilities != ('video-animation-film-module-output.v2',)
+                    or self.revision != skill_tools_environment_revision(self.model_dump(mode='json'))):
+                raise ValueError('Film preview requires the measured extension and exact author tool scope')
+        elif len(self.tools) > 6 or set(self.tools).intersection(FILM_PREVIEW_TOOLS):
+            raise ValueError('Invalid tools outside the film preview environment')
+        elif self.name in CHECKED_AUTHOR_ENVIRONMENTS:
             if (set(self.tools) != {'read_inputs', 'write'} or self.capabilities != (AUTHOR_OUTPUT_SCHEMA,)
                     or self.revision != checked_author_environment_revision(self.model_dump(mode='json'))):
                 raise ValueError('Animation method output checker requires its fixed author tool environment')
@@ -236,7 +247,7 @@ class ToolEnvironment(_Record):
                 raise ValueError('Compilation reader requires its fixed extension identity and tool scope')
         elif {'skill_search', 'skill_read'} & set(self.tools):
             from .skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
-                                      SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE, skill_tools_environment_revision)
+                                      SKILL_TOOLS_ENVIRONMENT_NAME)
             if (self.name not in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
                                   JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME}
                     or set(self.tools) != TOOL_SCOPE
@@ -301,7 +312,14 @@ def _identity(contract, bundle, environment, binding):
     c, b, e, x = (_parse(cls, value) for cls, value in
                   ((TaskContract, contract), (CapabilityBundle, bundle),
                    (ToolEnvironment, environment), (ExecutionBinding, binding)))
-    from .skill_tools import FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
+    from .skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
+                              JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, TOOL_SCOPE)
+    if e.name == FILM_PREVIEW_ENVIRONMENT_NAME:
+        from .profiles.video_animation_film_module_mixed import BUNDLE_REVISION, FILM_PREVIEW_PROFILE_REVISION, PROFILE
+        if ((c.name, c.revision) != (PROFILE, FILM_PREVIEW_PROFILE_REVISION)
+                or x.engine != 'pi' or b.revision != BUNDLE_REVISION or b.name != PROFILE.replace('.', '-')
+                or set(b.required_tools) != TOOL_SCOPE or 'vision' not in x.model_policy.capabilities):
+            raise ValueError('Film preview requires the fixed Pi author revision, v7 bundle and vision')
     if (e.name == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
             and (c.name != 'video.joint-plan-technical.v1' or x.engine != 'pi')):
         raise ValueError('Bounded Skill tools require the Pi technical joint planner')

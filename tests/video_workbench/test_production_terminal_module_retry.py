@@ -10,8 +10,9 @@ from uuid import uuid4
 import pytest
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.profiles import video_animation_film_module_mixed as mixed
 from video_workbench.production_terminal_module_retry import SCHEMA, native_evidence
-from test_production_film_runs import env, begin, audio_phase, finish_module, children, OWNER, finish_render
+from test_production_film_runs import env, begin, audio_phase, finish_module, children, OWNER, finish_render, current_plan_fixture
 from test_production_module_preparation_resume import journal, snapshot
 from test_production_runs import seed, wav
 
@@ -21,7 +22,8 @@ def job_for(child, *, profile='video.animation-film-module.v1',
     attempt = dict(attempt_id=str(uuid4()), fence=42)
     proof = dict(stop_proven=True, **attempt, request_sha256='a' * 64, result_sha256='b' * 64,
         resource_ids=['synthetic-stopped-native-worker'], observed_at=time.time())
-    binding = dict(profile=profile, profile_revision='1', bundle_name=bundle_name, bundle_revision=bundle_revision)
+    revision = child['configuration']['profile_revision']
+    binding = dict(profile=profile, profile_revision=revision, bundle_name=bundle_name, bundle_revision=bundle_revision)
     binding['sha256'] = digest(binding)
     usage = dict(authoritative=True, all_attempts=True, job_id=child['job_id'], **attempt,
         state='failed', stop_proven=True, completeness='complete', attempt_count=1, request_count=1,
@@ -33,12 +35,12 @@ def job_for(child, *, profile='video.animation-film-module.v1',
     return dict(job_id=child['job_id'], business_ref='video-film-module:' + child['id'], state='failed',
         error_code='worker_output_invalid', publication_authorized=False, not_started=False,
         artifact_manifest_sha256=None, checkpoint_ref=None, stop_proven=True, attempt=attempt,
-        stop_proof=proof, pins=dict(profile=profile, profile_revision='1', execution_binding=binding),
+        stop_proof=proof, pins=dict(profile=profile, profile_revision=revision, execution_binding=binding),
         usage_evidence=usage)
 
 
 def failed(env, monkeypatch):
-    env.project = seed(env.store, env.joint, count=5)
+    env.project = current_plan_fixture(env.store, env.joint, seed(env.store, env.joint, count=5))
     run = begin(env, 'terminal-retry-five-recordings')
     audio_phase(env, seconds=(1, 1.25, 1.5, 1.75, 2))
     for _ in range(2):
@@ -53,7 +55,8 @@ def failed(env, monkeypatch):
     env.runs.tick()
     source = journal(env, run['id'])
     assert source['status'] == 'failed' and source['error'] == 'agent_failed'
-    state = dict(job=job_for(child), artifacts={'items': []}, calls=0)
+    state = dict(job=job_for(child, profile=mixed.PROFILE, bundle_name=mixed.PROFILE.replace('.', '-'),
+        bundle_revision=mixed.BUNDLE_REVISION), artifacts={'items': []}, calls=0)
 
     def evidence(owner, operation_id):
         assert owner == OWNER and operation_id == child['id']
@@ -106,7 +109,7 @@ def test_get_preflight_then_same_run_retry_retains_five_recordings_and_two_modul
     from agent_service.contracts import InlineFile, canonical_bytes
     from agent_service.animation_skills_contract import bundle_files
     from agent_service.engines import StopEvidence
-    from agent_service.profiles import video_animation_film_module as P
+    from agent_service.profiles import video_animation_film_module_mixed as P
     from types import SimpleNamespace
     task = core(prepared['document'])
     delivery = env.adapter.freeze(OWNER, 'video-film-module:' + prepared['id'], task, task['constraints']['allowed_engines'])
@@ -121,7 +124,7 @@ def test_get_preflight_then_same_run_retry_retains_five_recordings_and_two_modul
     attempt = str(uuid4())
     envelope = SimpleNamespace(profile=P.PROFILE, profile_revision='1', attempt_id=attempt,
         task={'input_sha256': prepared['input_sha256']}, inputs=files, checkpoint_inputs=[], checkpoint_ref=None)
-    handler = P.VideoAnimationFilmModuleProfile()
+    handler = P.VideoAnimationFilmModuleMixedProfile()
     observed = handler.create_tool_observer(workspace, envelope.task).finish(attempt)
     artifacts = handler.collect_output_with_host_evidence(workspace, envelope,
         StopEvidence(execution_id=attempt, all_writers_stopped=True, resource_ids=('synthetic-retry-writer',)), observed)
@@ -144,14 +147,18 @@ def test_get_preflight_then_same_run_retry_retains_five_recordings_and_two_modul
 @pytest.mark.parametrize('bundle_name, eligible', [
     ('video-animation-film-module-v2', True), ('animation-film-module', False),
 ])
-def test_native_mixed_retry_uses_the_mixed_profile_bundle_identity(bundle_name, eligible):
+@pytest.mark.parametrize('revision', ['1', '2'])
+def test_native_mixed_retry_uses_the_mixed_profile_bundle_identity(bundle_name, eligible, revision):
     from agent_service.profiles import video_animation_film_module_mixed as role
 
     child = dict(id=str(uuid4()), job_id=str(uuid4()), document={'schema': role.INPUT_SCHEMA},
-        configuration={'bundle_manifest_sha256': role.BUNDLE_MANIFEST_SHA256})
+        configuration={'bundle_manifest_sha256': role.BUNDLE_MANIFEST_SHA256, 'profile_revision': revision})
     job = job_for(child, profile=role.PROFILE, bundle_name=bundle_name, bundle_revision=role.BUNDLE_REVISION)
     if eligible:
         assert native_evidence(child, job, {'items': []})['native_job'] == job
+        child['configuration']['profile_revision'] = '1' if revision == '2' else '2'
+        with pytest.raises(ServiceError, match='terminal_module_retry_unverified'):
+            native_evidence(child, job, {'items': []})
     else:
         with pytest.raises(ServiceError, match='terminal_module_retry_unverified'):
             native_evidence(child, job, {'items': []})
@@ -162,7 +169,7 @@ def test_native_mixed_retry_uses_the_mixed_profile_bundle_identity(bundle_name, 
 def test_native_proof_rejects_without_any_store_or_mutation(change):
     from agent_service.profiles.video_animation_film_module import BUNDLE_MANIFEST_SHA256
     old = dict(id=str(uuid4()), job_id=str(uuid4()), document={'schema': 'video.animation-film-module-input.v1'},
-        configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256})
+        configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256, 'profile_revision': '1'})
     state = dict(job=job_for(old), artifacts={'items': []})
     job = state['job']
     if change == 'job_id': job['job_id'] = str(uuid4())
@@ -248,7 +255,7 @@ def test_workflow_evidence_reads_only_original_native_identity_and_artifacts():
     from video_workbench.film_creation_workflow import FilmCreationWorkflow
     child = dict(id=str(uuid4()), job_id=str(uuid4()), owner=OWNER, status='failed', error='agent_failed',
         stop_proven=True, document={'exact': 'saved document'}, input_ref={'exact': 'saved input refs'},
-        configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256})
+        configuration={'bundle_manifest_sha256': BUNDLE_MANIFEST_SHA256, 'profile_revision': '1'})
     calls = []
     def operation(kind, identity):
         assert (kind, identity) == ('module', child['id'])

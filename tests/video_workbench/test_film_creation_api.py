@@ -11,6 +11,7 @@ from video_workbench.app import create_app
 
 class FilmAccess:
     enabled = False
+    git_preview_available = False
 
     def __init__(self):
         self.rows, self.data, self.cancels = {}, {}, []

@@ -31,7 +31,7 @@ def native_evidence(child, job, artifacts):
     from agent_service.profiles import video_animation_film_module_mixed as mixed_role
     role = mixed_role if child['document'].get('schema') == 'video.animation-film-module-input.v2' else historical_role
     bundle_name = role.PROFILE.replace('.', '-') if role is mixed_role else 'animation-film-module'
-    require(type(job) is dict and stopped_module_job(job, role.PROFILE)
+    require(type(job) is dict and stopped_module_job(job, role.PROFILE, child['configuration'].get('profile_revision'))
         and job.get('job_id') == child.get('job_id')
         and job.get('business_ref') == 'video-film-module:' + child['id']
         and job.get('state') == 'failed' and job.get('error_code') == 'worker_output_invalid'

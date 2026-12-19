@@ -440,6 +440,14 @@ def context_archive(service, target, destination):
         files.update(animation_runtime_resources(service))
         files.update(evaluation_runtime_resources(service))
     root = service.parent
+    if target == 'pi':
+        # Keep the preview renderer offline. No workbench Python, database,
+        # remote assets or caller-selected paths enter the worker image.
+        for asset in ('hyperframes_film_realm_guard.mjs', 'film_composition.mjs',
+                      'vendor/three.module.min.js', 'vendor/three.LICENSE.txt',
+                      'vendor/anime_timeline.mjs', 'vendor/anime.esm.min.js', 'vendor/animejs.LICENSE.txt'):
+            files['agent_service/film_preview_assets/' + asset] = read_regular(
+                root / 'video_workbench' / 'motion_renderer' / asset)
     # Explicit framework-neutral dependencies of the reviewed collectors. No
     # business API/database/publisher, sessions or private Agent HOME is copied.
     ordinary = ['pi_worker/__init__.py', 'scientific_agent/__init__.py', 'tools/__init__.py']

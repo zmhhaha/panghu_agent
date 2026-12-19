@@ -1,0 +1,254 @@
+"""One disposable, offline scene preview. The controller owns the UID and wall timeout.
+
+Run as a standalone script under the image's Playwright interpreter. Only
+the requested scene is present. Transitions, final capture and independent
+review remain the production host's responsibility.
+"""
+import base64
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+
+MAX_REQUEST = 6 * 1024 * 1024
+MAX_IMAGE = 128 * 1024
+ORIGIN = 'http://film-preview.invalid'
+PARENT = ORIGIN + '/index.html'
+REALM = ORIGIN + '/realm.html'
+GUARD = ORIGIN + '/guard.mjs'
+ASSETS = Path(__file__).resolve().parent / 'film_preview_assets'
+if not ASSETS.exists():  # Same files in a source checkout.
+    ASSETS = ASSETS.parent.parent / 'video_workbench' / 'motion_renderer'
+LIBRARIES = {'assets/' + name: ASSETS / 'vendor' / name for name in (
+    'three.module.min.js', 'three.LICENSE.txt', 'anime_timeline.mjs', 'anime.esm.min.js', 'animejs.LICENSE.txt')}
+LIBRARIES['assets/film_composition.mjs'] = ASSETS / 'film_composition.mjs'
+MIME = {'mjs': 'text/javascript', 'js': 'text/javascript', 'css': 'text/css',
+        'html': 'text/html', 'svg': 'image/svg+xml', 'txt': 'text/plain'}
+PARENT_HTML = b'''<!doctype html><body style="margin:0;overflow:hidden;background:white">
+<iframe src="/realm.html" name="scene" sandbox="allow-scripts" width="1280" height="720"
+ style="border:0;transform:scale(.5);transform-origin:0 0"></iframe>'''
+REALM_HTML = b'''<!doctype html><body style="margin:0;overflow:hidden">
+<div id="film-module-root" style="position:relative;width:1280px;height:720px;overflow:hidden"></div>'''
+
+
+class PreviewError(Exception):
+    pass
+
+
+def _require(ok, code='preview_invalid_request'):
+    if not ok:
+        raise PreviewError(code)
+
+
+def _unique(pairs):
+    value = dict(pairs)
+    _require(len(value) == len(pairs))
+    return value
+
+
+def _path(name, prefix):
+    _require(type(name) is str and name.startswith(prefix) and len(name) <= 200
+             and re.fullmatch(r'[A-Za-z0-9_./-]+', name)
+             and all(part not in ('', '.', '..') for part in name.split('/')))
+
+
+def _contexts(request):
+    """Match hyperframes_film.mjs active-scene contexts, including rational time."""
+    start, end, frames = request['start_frame'], request['end_frame'], request['frames']
+    _require(type(start) is int and type(end) is int and 0 <= start < end <= 14400
+             and end - start <= 1440 and type(frames) is list and 1 <= len(frames) <= 6
+             and all(type(x) is int and 0 <= x < end - start for x in frames)
+             and len(frames) == len(set(frames)))
+    module = request['module']
+    common = {key: module[key] for key in
+              ('film_sha256', 'module_id', 'namespace', 'role', 'engine', 'scene_id', 'states')}
+    _require(module['role'] == 'scene' and module['engine'] in ('canvas', 'html-svg', 'three')
+             and re.fullmatch('[a-z][a-z0-9_]{0,63}', module['namespace'])
+             and re.fullmatch('[0-9a-f]{64}', module['film_sha256'])
+             and all(type(module[key]) is str and 0 < len(module[key]) <= 100
+                     for key in ('module_id', 'scene_id'))
+             and type(module['states']) is dict and set(module['states']) == {'entry', 'exit'}
+             and len(json.dumps(module['states'], allow_nan=False, ensure_ascii=False).encode()) <= 65536)
+    result = []
+    for local in frames:
+        frame = start + local
+        gcd = math.gcd(frame, 24)
+        result.append(dict(common, start_frame=start, end_frame=end, phase='active',
+                           global_frame=frame, local_frame=local,
+                           time=dict(numerator=frame // gcd, denominator=24 // gcd)))
+    return result
+
+
+def _resources(request):
+    module, allowed = request['module'], request['assets']
+    files, entry, names = module['files'], module['entry'], module['assets']
+    _require(type(files) is dict and 1 <= len(files) <= 32
+             and len({name.casefold() for name in files}) == len(files)
+             and entry in files and entry.endswith('.mjs')
+             and type(names) is list and len(names) <= 64 and len(set(names)) == len(names)
+             and type(allowed) is dict and len(allowed) <= 128)
+    result = {PARENT: PARENT_HTML, REALM: REALM_HTML}
+    total = 0
+    for name, source in files.items():
+        _path(name, 'modules/' + module['namespace'] + '/')
+        _require(name.rsplit('.', 1)[-1] in ('mjs', 'js', 'css', 'html', 'svg')
+                 and type(source) is str)
+        raw = source.encode()
+        total += len(raw)
+        _require(0 < len(raw) <= 512 * 1024 and total <= 2 * 1024 * 1024)
+        result[ORIGIN + '/project/' + name] = raw
+    for name, checksum in allowed.items():
+        _path(name, 'assets/')
+        _require(re.fullmatch('[0-9a-f]{64}', checksum))
+    for name in names:
+        # Never resolve user-selected paths on disk. Only immutable library
+        # names compiled into the image can pass this check.
+        _require(name in allowed and name in LIBRARIES, 'preview_asset_unavailable')
+        raw = LIBRARIES[name].read_bytes()
+        _require(hashlib.sha256(raw).hexdigest() == allowed[name], 'preview_asset_unavailable')
+        result[ORIGIN + '/project/' + name] = raw
+    result[GUARD] = (ASSETS / 'hyperframes_film_realm_guard.mjs').read_bytes()
+    return result
+
+
+def _page(browser, resources, blocked):
+    # Opaque child origin, no listeners or filesystem URLs. Even same-origin
+    # requests are fulfilled from this finite map or aborted.
+    context = browser.new_context(viewport={'width': 640, 'height': 360},
+                                  accept_downloads=False, offline=True)
+    context.set_default_timeout(5000)
+    context.add_init_script("""
+        Object.defineProperty(Navigator.prototype, 'serviceWorker', {value: undefined});
+        for (const key of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport'])
+          Object.defineProperty(globalThis, key, {value: undefined});
+    """)
+    policies = {
+        PARENT: f"default-src 'none'; style-src 'unsafe-inline'; frame-src {REALM}",
+        REALM: (f"default-src 'none'; sandbox allow-scripts; script-src {GUARD} {ORIGIN}/project/; "
+                f"style-src 'unsafe-inline' {ORIGIN}/project/; img-src data: {ORIGIN}/project/; "
+                f"connect-src {ORIGIN}/project/; worker-src 'none'; frame-src 'none'; "
+                "base-uri 'none'; form-action 'none'"),
+    }
+    documents = {PARENT, REALM}
+
+    def serve(route):
+        req = route.request
+        url = req.url
+        if (req.method != 'GET' or url not in resources
+                or req.is_navigation_request() != (url in policies)
+                or url in policies and url not in documents):
+            blocked.add('request')
+            return route.abort()
+        documents.discard(url)
+        headers = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+                   'Referrer-Policy': 'no-referrer'}
+        if url in policies:
+            headers['Content-Security-Policy'] = policies[url]
+        else:
+            headers['Access-Control-Allow-Origin'] = '*'
+        route.fulfill(body=resources[url], content_type=MIME[url.rsplit('.', 1)[1]] + '; charset=utf-8',
+                      headers=headers)
+
+    context.route('**/*', serve)
+    page = context.new_page()
+    page.on('console', lambda message: blocked.add('csp') if message.type == 'error'
+            and 'content security policy' in message.text.lower() else None)
+    page.goto(PARENT, wait_until='load')
+    page.on('framenavigated', lambda _: blocked.add('navigation'))
+    return page
+
+
+# Preserve the production frame contract while Chromium scales the embedded
+# scene down to 640x360. Authored code only runs inside the opaque frame.
+LOAD = """async ({entry, frames, guard}) => {
+    if (window.origin !== 'null' || navigator.serviceWorker !== undefined) throw Error();
+    function freeze(value) {
+      if (value && typeof value === 'object') {
+        for (const child of Object.values(value)) freeze(child);
+        Object.freeze(value);
+      }
+    }
+    freeze(frames);
+    const root = document.getElementById('film-module-root');
+    const {installFilmRealmGuard} = await import(guard);
+    const observe = installFilmRealmGuard(frames[0].engine);
+    const module = await import(entry);
+    for (const key of ['mount', 'renderAt', 'dispose'])
+      if (typeof module[key] !== 'function') throw Error();
+    Object.defineProperty(window, '__scene', {value: Object.freeze({
+      async mount() { await module.mount(root, frames[0]); await document.fonts.ready; },
+      async render(i) { await module.renderAt(frames[i]); await document.fonts.ready; observe(); },
+      async dispose() { await module.dispose(); }
+    })});
+}"""
+
+
+def _capture(browser, resources, entry, frames):
+    blocked = set()
+    stage = 'preview_load_failed'
+    try:
+        page = _page(browser, resources, blocked)
+        page_errors = set()
+        page.on('pageerror', lambda _: page_errors.add('error'))
+        realm = page.frame(name='scene')
+        realm.evaluate(LOAD, dict(entry=ORIGIN + '/project/' + entry, frames=frames, guard=GUARD))
+        stage = 'preview_mount_failed'
+        realm.evaluate('() => window.__scene.mount()')
+        images = []
+        stage = 'preview_render_failed'
+        for index in range(len(frames)):
+            realm.evaluate('i => window.__scene.render(i)', index)
+            for quality in (82, 60, 38):
+                raw = page.screenshot(type='jpeg', quality=quality)
+                if len(raw) <= MAX_IMAGE:
+                    break
+            _require(0 < len(raw) <= MAX_IMAGE, 'preview_image_too_large')
+            images.append(base64.b64encode(raw).decode('ascii'))
+        stage = 'preview_dispose_failed'
+        realm.evaluate('() => window.__scene.dispose()')
+        _require(not blocked, 'preview_policy_blocked')
+        _require(not page_errors, 'preview_render_failed')
+        return {'images': images}
+    except PreviewError:
+        raise
+    except Exception:
+        raise PreviewError('preview_policy_blocked' if blocked else stage) from None
+
+
+def render(raw):
+    try:
+        _require(len(raw) <= MAX_REQUEST)
+        request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+        _require(type(request) is dict and set(request) ==
+                 {'module', 'start_frame', 'end_frame', 'frames', 'assets'})
+        frames = _contexts(request)
+        resources = _resources(request)
+    except PreviewError as exc:
+        return {'error': str(exc)}
+    except OSError:
+        return {'error': 'preview_asset_unavailable'}
+    except (KeyError, ValueError, TypeError, RecursionError, AttributeError):
+        return {'error': 'preview_invalid_request'}
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as api:
+            browser = api.chromium.launch(headless=True, timeout=10000, args=[
+                '--disable-background-networking', '--disable-accelerated-2d-canvas',
+                '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+                '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
+            try:
+                return _capture(browser, resources, request['module']['entry'], frames)
+            finally:
+                browser.close()
+    except PreviewError as exc:
+        return {'error': str(exc)}
+    except Exception:
+        return {'error': 'preview_renderer_unavailable'}
+
+
+if __name__ == '__main__':
+    print(json.dumps(render(sys.stdin.buffer.read(MAX_REQUEST + 1)), separators=(',', ':')))

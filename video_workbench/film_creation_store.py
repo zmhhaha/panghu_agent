@@ -25,6 +25,7 @@ from . import gpu_speech
 from .creative_film_module_contract import (prepare_core_task, build_module_input,
     collect_module_result, validate_module_package, predecessor_from_package)
 from .film_production_assembly import assemble_film_production
+from .film_production_config import FILM_MODULE_TIMEOUTS
 from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
 from .motion import estimated_alignment
@@ -51,7 +52,8 @@ class FilmCreationStore:
     def __init__(self, store, *, runtime_capabilities=None, runtime_fingerprint=None, host_files=None,
             trusted_host_sha256=None, image=None, assets=None, enabled=False, resource_authoring=None,
             source_runtime_admission=None, source_runtime_admission_file=None,
-            execution_admission_sha256=None, recorded_export=None, capture_policy=None, _mode='configured'):
+            execution_admission_sha256=None, recorded_export=None, capture_policy=None,
+            profile_revision='1', _mode='configured'):
         require(type(enabled) is bool)
         self.store, self.enabled, self.recorded_export = store, enabled, recorded_export
         self.art_repository = None
@@ -77,7 +79,10 @@ class FilmCreationStore:
             and set(host_files) == set(self.hosts)
             and all(hashlib.sha256(raw).hexdigest() == self.hosts[name] for name, raw in host_files.items()),
             'film_creation_configuration_invalid')
-        self.configuration = dict(schema='video.film-creation-configuration.v1', profile=PROFILE, profile_revision='1',
+        require(type(profile_revision) is str and profile_revision in FILM_MODULE_TIMEOUTS,
+            'film_creation_configuration_invalid')
+        self.configuration = dict(schema='video.film-creation-configuration.v1',
+            profile=PROFILE, profile_revision=profile_revision,
             bundle_manifest_sha256=BUNDLE_MANIFEST_SHA256, runtime_capabilities=deepcopy(caps),
             runtime_fingerprint=self.runtime, trusted_host_sha256=self.hosts, image=image,
             renderer_mode='hyperframes-film', max_seconds=MAX_SECONDS, fps=24)
@@ -923,7 +928,8 @@ class FilmCreationStore:
             op = dict(id=str(uuid4()), kind='module', owner=owner, project_id=project_id, scene_id=scene_id,
                 request_key=idem, request_sha256=digest(request), request=deepcopy(request),
                 configuration_sha256=self.configuration_sha256, configuration=deepcopy(self.configuration),
-                status='queued', error=None, created_at=now, finished_at=None, deadline_at=now + 600,
+                status='queued', error=None, created_at=now, finished_at=None,
+                deadline_at=now + FILM_MODULE_TIMEOUTS[self.configuration['profile_revision']],
                 document=dict(schema=PENDING_SCHEMA, core_task=core), input_sha256=None,
                 film_sha256=request['film_sha256'], predecessor_version_id=request['predecessor_version_id'],
                 version_id=None, input_ref=None, job_id=None, submit_attempted=False, cancel_requested=False,
@@ -1174,7 +1180,11 @@ class FilmCreationStore:
 
     def module_result_package(self, op, delivered):
         spatial_offer = self._check_spatial_binding(op)
-        package = collect_module_result(op['document'], **delivered)
+        configuration = op['configuration']
+        package = collect_module_result(op['document'], **delivered,
+            profile_revision=configuration['profile_revision'],
+            bundle_manifest_sha256=configuration['bundle_manifest_sha256'],
+            revision_evidence_sha256=digest(op['revision_evidence']) if 'revision_evidence' in op else None)
         if spatial_offer is not None and 'choices' in spatial_offer:
             from agent_service.mixed_rendering_contract import validate_rendering_selection
             validate_rendering_selection(package['result']['rendering_selection'], spatial_offer, package['result']['module'])

@@ -8,6 +8,10 @@ from .pi_cage import _read
 
 SKILL_TOOLS_ENVIRONMENT_NAME = 'tools-pi-animation-skills'
 FILM_REVISION_ENVIRONMENT_NAME = 'tools-pi-film-revision-vision'
+FILM_PREVIEW_ENVIRONMENT_NAME = 'tools-pi-film-preview'
+FILM_PREVIEW_TOOLS = ('render_preview', 'inspect_frames', 'inspect_motion',
+                      'compare_versions', 'save_checkpoint', 'restore_checkpoint')
+FILM_PREVIEW_EXTENSION_SHA256 = 'ad8f75a8e3b7a8551bf14496ac7c9b973c117e997b09cded556876d99f3f8c63'
 JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME = 'tools-pi-joint-plan-technical'
 FILM_REVISION_EXTENSION_SHA256 = '82f61fe6a142a3ff1a9b00a118cbb90c1a77bef1803cdee84b0029640b58db28'
 JOINT_PLAN_SKILL_TOOLS_SHA256 = 'fdf716d0c4ec184fc4c1db3b65fb00d28399321c56194d9c644e497c7cdf36b7'
@@ -19,10 +23,13 @@ _FILES = {'read_skill_task_extension.mjs': SKILL_TASK_EXTENSION_SHA256,
 
 
 _REVISION_FILES = dict(_FILES, **{'read_film_revision_extension.mjs': FILM_REVISION_EXTENSION_SHA256})
+_PREVIEW_FILES = dict(_REVISION_FILES, **{'film_preview_extension.mjs': FILM_PREVIEW_EXTENSION_SHA256})
 _JOINT_PLAN_FILES = dict(_FILES, **{'joint_plan_skill_tools_extension.mjs': JOINT_PLAN_SKILL_TOOLS_SHA256})
 
 
 def _extension_files(environment_name):
+    if environment_name == FILM_PREVIEW_ENVIRONMENT_NAME:
+        return _PREVIEW_FILES
     if environment_name == FILM_REVISION_ENVIRONMENT_NAME:
         return _REVISION_FILES
     if environment_name == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME:
@@ -47,7 +54,8 @@ def verified_skill_tools_extensions(environment_name=SKILL_TOOLS_ENVIRONMENT_NAM
         if hashlib.sha256(_read(path, 128 * 1024)).hexdigest() != checksum:
             raise ValueError('skill_tools_extension_integrity')
         # Verify imported dependencies without registering their tools twice.
-        if (environment_name == FILM_REVISION_ENVIRONMENT_NAME and name == 'read_skill_task_extension.mjs'
+        if (environment_name in {FILM_REVISION_ENVIRONMENT_NAME, FILM_PREVIEW_ENVIRONMENT_NAME}
+                and name == 'read_skill_task_extension.mjs'
                 or environment_name == JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME and name == 'skill_tools_extension.mjs'):
             continue
         paths.append(path)

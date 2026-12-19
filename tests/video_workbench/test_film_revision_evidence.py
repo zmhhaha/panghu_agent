@@ -17,7 +17,7 @@ from agent_service.profiles.video_animation_film_module_mixed import INPUT_NAME,
 from agent_service.skill_tools import FILM_REVISION_ENVIRONMENT_NAME, verified_skill_tools_extensions
 from video_workbench.film_module_gateway import FilmModuleAgentGateway
 from video_workbench.production_run_store import ProductionRunStore
-from test_film_creation_revision_input import original, revision_request
+from test_film_creation_revision_input import original, revision_request, reconfigure
 from test_film_creation_workflow import OWNER, env
 from test_skill_production_gateway import Peer, TOKEN
 
@@ -41,8 +41,10 @@ def evidence(request, run_id='run-evidence-fixture'):
     return freeze_revision_evidence(source=source, frames=frames)
 
 
-def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_task(env, tmp_path, monkeypatch):
+@pytest.mark.parametrize('revision', ['1', '2'])
+def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_task(env, tmp_path, monkeypatch, revision):
     base = original(env)
+    env.creation = reconfigure(env, profile_revision=revision)
     request = revision_request(env, base)
     attach = evidence(request)
     source = attach['manifest']['source']
@@ -63,9 +65,9 @@ def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_t
     assert 'revision_evidence' not in prepared['document']
 
     peer = Peer()
-    peer.profile['profile'] = 'video.animation-film-module.v2'
+    peer.profile.update(profile='video.animation-film-module.v2', profile_revision=revision)
     with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as client:
-        gateway = FilmModuleAgentGateway(client, env.adapter).for_revision_evidence(attach)
+        gateway = FilmModuleAgentGateway(client, env.adapter, revision).for_revision_evidence(attach)
         uploaded = gateway.upload(prepared['document'])
         assert peer.uploads[INPUT_NAME] == canonical_bytes(prepared['document'])
         assert peer.uploads[MANIFEST_NAME] == canonical_bytes(attach['manifest'])
@@ -74,6 +76,7 @@ def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_t
             gateway.prepare_submission(created['id'], prepared['document'], prepared['deadline_at'], uploaded)
         peer.profile['required_model_capabilities'].append('vision')
         gateway.submit(created['id'], prepared['document'], prepared['deadline_at'], uploaded)
+        assert peer.request['profile_revision'] == revision
         task = peer.request['task']
         assert task == dict(input_sha256=digest(prepared['document']),
                            revision_evidence_sha256=digest(attach['manifest']))
@@ -86,6 +89,10 @@ def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_t
             request_sha256='d' * 64, evidence_scope='completed_upstream_transport', images=rows)
         monkeypatch.setattr(client, 'model_image_evidence', lambda _job: receipt)
         assert gateway.verify_revision_delivery(job)['image_parts'] == 2
+        if revision == '2':
+            # Author previews may add image parts, but cannot replace missing revision evidence.
+            rows.insert(0, dict(rows[0], part_index=2, sha256='1' * 64))
+            assert gateway.verify_revision_delivery(job)['image_parts'] == 2
         rows.pop()
         with pytest.raises(ServiceError, match='delivery_incomplete'):
             gateway.verify_revision_delivery(job)
@@ -103,6 +110,19 @@ def test_revision_frames_are_atomic_replayable_and_delivered_with_the_original_t
         ordinary.validate_inputs(root, task)
     vision.validate_inputs(root, task)
     assert task['revision_evidence_sha256'] in vision.build_prompt(task)
+    if revision == '2':
+        from copy import deepcopy
+        from video_workbench.creative_film_module_contract import validate_module_package
+        delivered = env.gateway.collect('preview-test', prepared['input_sha256'], prepared['document'])
+        package = env.creation.module_result_package(prepared, delivered)
+        prompt = VideoAnimationFilmModuleMixedProfile(preview=True).build_prompt(task)
+        assert package['profile']['revision_evidence_sha256'] == task['revision_evidence_sha256']
+        assert package['profile']['prompt_sha256'] == hashlib.sha256(prompt.encode()).hexdigest()
+        assert validate_module_package(package) == package
+        changed = deepcopy(package)
+        changed['profile']['revision_evidence_sha256'] = 'a' * 64
+        with pytest.raises(ServiceError, match='profile_changed'):
+            validate_module_package(changed)
     tool = next(path for path in verified_skill_tools_extensions(FILM_REVISION_ENVIRONMENT_NAME)
                 if path.name == 'read_film_revision_extension.mjs')
     node = shutil.which('node')

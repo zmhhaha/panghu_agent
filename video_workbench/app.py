@@ -1158,6 +1158,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 creation_store = FilmCreationStore.for_recovery(store)
             else:
                 creation_store = FilmCreationStore(store,
+                    profile_revision=module_settings.revision if module_settings else '1',
                     runtime_capabilities=film_settings.runtime_capabilities,
                     runtime_fingerprint=film_settings.runtime_fingerprint,
                     host_files=film_settings.host_files, trusted_host_sha256=film_settings.trusted_host_sha256,

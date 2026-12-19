@@ -25,6 +25,11 @@ def test_current_execution_authority_remains_exact(bridge):
     creation=target_store(bridge)
     assert creation.source_runtime_authority['current_target_authorized'] is True
     assert creation.source_runtime_policy()==bridge.policy
+    preview = FilmCreationStore(bridge.env.store, **bridge.target_kwargs,
+        source_runtime_admission=bridge.policy, profile_revision='2')
+    assert preview.source_runtime_authority['current_target_authorized'] is False
+    with pytest.raises(ServiceError, match='target_configuration_mismatch'):
+        preview.source_runtime_policy()
 
 
 def test_historical_mount_loads_at_frozen_target_without_granting_current_reuse(bridge,tmp_path):

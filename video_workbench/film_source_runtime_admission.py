@@ -175,7 +175,7 @@ def validate_loaded_authority(policy, configuration, *, execution_admission_sha2
         # This is an inert historical authority beside a separately admitted
         # current author/runtime. Verify both identities independently; never
         # replace old executable hashes or migrate its execution permission.
-        require(configuration.get('profile_revision') == '1'
+        require(configuration.get('profile_revision') in ('1', mixed.FILM_PREVIEW_PROFILE_REVISION)
             and configuration.get('bundle_manifest_sha256') == mixed.BUNDLE_MANIFEST_SHA256,
             'film_source_runtime_target_configuration_mismatch')
         from .film_source_runtime_admission_recorded import author_configuration

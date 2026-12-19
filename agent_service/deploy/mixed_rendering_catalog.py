@@ -13,11 +13,14 @@ from agent_service.deploy.video_catalog import append_row, registry, require
 from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_environment_revision
 from agent_service.model_proxy import profile_model_call_limit
 from agent_service.profiles import implementation
+from agent_service.profiles.video_animation_film_module_mixed import (
+    PROFILE as FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION,
+)
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
 )
-from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
-    SKILL_TOOLS_ENVIRONMENT_NAME, skill_tools_environment_revision)
+from agent_service.skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
+    JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, SKILL_TOOLS_ENVIRONMENT_NAME, TOOL_SCOPE, skill_tools_environment_revision)
 from agent_service.registry import (CapabilityBundle, ExecutionBinding, TaskContract,
     ToolEnvironment, binding_fingerprint, required_model_capabilities)
 from agent_service.worker_entry import HostConfig, PI_ADAPTER_REVISION, host_policy
@@ -67,6 +70,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     bundle_revision = module.BUNDLE_REVISION
     bundle_manifest_sha = module.BUNDLE_MANIFEST_SHA256
     handler = implementation(profile, profile_revision)
+    preview = (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION)
     skills = 'skill_search' in handler.required_tools
     before = deepcopy(current)
     existing = registry(current)
@@ -81,7 +85,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
                                                source_binding.tool_environment.revision)
     require(source_environment is not None, 'animation_production_source_environment_required')
     model_capabilities = {'text', 'tool_calls'}
-    if revision_vision:
+    if revision_vision or preview:
         model_capabilities.add('vision')
         if model_policy is None:
             model_policy = source_binding.model_policy.model_dump(mode='json')
@@ -97,13 +101,17 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
         required_tools=list(handler.required_tools),
         required_model_capabilities=list(required_model_capabilities(handler)),
         max_timeout_seconds=max_timeout_seconds, **handler.limits.as_dict()))
+    # The immutable v7 resource bundle is shared with revision 1. Pin the
+    # additional tools in the new task contract and environment only.
     bundle = CapabilityBundle.model_validate(dict(name=role_name,
         revision=bundle_revision, source='original-local-' + bundle_revision,
-        license='MIT', required_tools=list(handler.required_tools),
+        license='MIT', required_tools=sorted(TOOL_SCOPE) if preview else list(handler.required_tools),
         resources=[dict(name='manifest.json', sha256=bundle_manifest_sha)]
             + [dict(name=row['path'], sha256=row['sha256']) for row in rows]))
     environment_name = SKILL_TOOLS_ENVIRONMENT_NAME if skills else READ_INPUTS_ENVIRONMENT_NAME
-    if revision_vision:
+    if preview:
+        environment_name = FILM_PREVIEW_ENVIRONMENT_NAME
+    elif revision_vision:
         environment_name = FILM_REVISION_ENVIRONMENT_NAME
     elif profile == 'video.joint-plan-technical.v1':
         environment_name = JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME
@@ -176,6 +184,27 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
         model_requests=0, secrets_created=False)
 
 
+def prepare_film_preview_candidate(current, *, expected_binding_id, expected_binding_revision,
+        worker_image, model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
+    """Add a separately admitted visual author without replacing in-flight revision-1 jobs."""
+    active = registry(current).profiles().policy(FILM_PROFILE, '1')
+    selector = expected_binding_id, expected_binding_revision
+    require(active is not None and active.enabled and active.execution_binding is not None
+        and (active.execution_binding.binding_id, active.execution_binding.binding_revision) == selector
+        and active.execution_binding.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME,
+        'film_preview_active_vision_binding_required')
+    pools = [row for row in current['kubernetes_workers'] if row['enabled']
+             and (row.get('binding_id'), row.get('binding_revision')) == selector]
+    require(len(pools) == 1, 'film_preview_active_pool_required')
+    manifests, _ = measure_mixed_rendering_bundle(FILM_PROFILE)
+    candidate, hosts, report = prepare_mixed_rendering_catalog(current, profile=FILM_PROFILE,
+        profile_revision=FILM_PREVIEW_PROFILE_REVISION, worker_image=worker_image,
+        resource_manifests=manifests, source_pool_id=pools[0]['pool_id'], model_proxy_url=model_proxy_url)
+    report['caller_permission_update_required'] = not any(
+        FILM_PROFILE in row['profiles'] for row in current['callers'])
+    return candidate, hosts, report
+
+
 def prepare_joint_plan_budget_candidate(current, *, expected_binding_id, expected_binding_revision,
         worker_image, model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     """Append the extended planner contract with its own disabled execution binding."""
@@ -218,6 +247,7 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
     """Prepare a disabled replacement and retain the active binding's immutable records."""
     role_module = role(profile)
     require(profile_revision == '1'
+        or (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION)
         or (profile, profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION),
         'mixed_rendering_profile_revision_invalid')
     previous = registry(current)
@@ -229,7 +259,10 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
             'joint_plan_upgrade_active_binding_mismatch')
     old_binding = previous.binding(*selector)
     old_bundle = old_binding.bundle.revision
-    if profile == 'video.resource-plan.v2':
+    if (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION):
+        source_bundle_valid = (old_bundle == role_module.BUNDLE_REVISION
+            and old_binding.tool_environment.name == FILM_PREVIEW_ENVIRONMENT_NAME)
+    elif profile == 'video.resource-plan.v2':
         # The shared joint-input validator changes in the worker source. The
         # resource role continues to use its existing prompt and task contract.
         source_bundle_valid = old_bundle == role_module.BUNDLE_REVISION

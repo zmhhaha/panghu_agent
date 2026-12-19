@@ -14,7 +14,7 @@ import re
 import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.deploy.acceptance_probe import candidate_config
+from agent_service.deploy.acceptance_probe import FILM_PREVIEW, candidate_config
 from agent_service.deploy.animation_creation_acceptance import (
     CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
@@ -27,7 +27,8 @@ from agent_service.profiles.video_joint_plan_mixed import (
 )
 from agent_service.animation_skills_contract import bundle_files
 from agent_service.skill_tool_evidence import load_skill_bundle, validate_tool_evidence
-from agent_service.skill_tools import (FILM_REVISION_ENVIRONMENT_NAME, FILM_REVISION_EXTENSION_SHA256,
+from agent_service.skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_PREVIEW_EXTENSION_SHA256, TOOL_SCOPE,
+    FILM_REVISION_ENVIRONMENT_NAME, FILM_REVISION_EXTENSION_SHA256,
     SKILL_TOOLS_ENVIRONMENT_NAME, SKILL_TOOLS_EXTENSION_SHA256, SKILL_TASK_EXTENSION_SHA256,
     skill_tools_environment_revision)
 from agent_service.film_revision_evidence import MANIFEST_NAME as REVISION_MANIFEST_NAME, validate_revision_evidence
@@ -56,6 +57,7 @@ def sha(raw):
 
 def _profile_revision_allowed(profile, revision):
     return profile in PROFILES and (revision == '1' or
+        (profile, revision) == FILM_PREVIEW or
         (profile, revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION))
 
 
@@ -69,22 +71,29 @@ def _bundle(package, registry, binding, policy):
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     tools = set(handler.required_tools)
+    preview = (binding.profile, binding.profile_revision) == FILM_PREVIEW
     require(bundle.name == binding.profile.replace('.', '-') and bundle.revision == module.BUNDLE_REVISION
         and contract.task_schema == handler.task_schema and contract.output_schema == handler.output_schema
         and all(getattr(contract, key) == value for key, value in handler.limits.as_dict().items())
         and set(environment.capabilities) == {handler.output_schema}
-        and set(contract.required_tools) == set(bundle.required_tools) == set(environment.tools) == tools,
+        and set(bundle.required_tools) == (TOOL_SCOPE if preview else tools)
+        and set(contract.required_tools) == set(environment.tools) == tools,
         'mixed_rendering_admission_contract_mismatch')
     if (binding.profile, binding.profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         require(contract.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS,
             'mixed_rendering_admission_contract_mismatch')
     if 'skill_search' in tools:
-        require(environment.name in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME}
+        require(environment.name in {SKILL_TOOLS_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
+                                      FILM_PREVIEW_ENVIRONMENT_NAME}
+            and preview == (environment.name == FILM_PREVIEW_ENVIRONMENT_NAME)
             and environment.revision == skill_tools_environment_revision(environment.model_dump(mode='json'))
             and sha(_capture(package, 'read_skill_task_extension.mjs', 128 * 1024)) == SKILL_TASK_EXTENSION_SHA256
             and sha(_capture(package, 'skill_tools_extension.mjs', 128 * 1024)) == SKILL_TOOLS_EXTENSION_SHA256,
             'mixed_rendering_admission_tools_mismatch')
-        if environment.name == FILM_REVISION_ENVIRONMENT_NAME:
+        if preview:
+            require(sha(_capture(package, 'film_preview_extension.mjs', 128 * 1024)) == FILM_PREVIEW_EXTENSION_SHA256,
+                'mixed_rendering_admission_tools_mismatch')
+        if preview or environment.name == FILM_REVISION_ENVIRONMENT_NAME:
             require('vision' in binding.model_policy.capabilities
                 and sha(_capture(package, 'read_film_revision_extension.mjs', 128 * 1024)) == FILM_REVISION_EXTENSION_SHA256,
                 'mixed_rendering_admission_tools_mismatch')
@@ -202,6 +211,27 @@ def _role_capture(root, envelope, result, raw):
     return document, artifact, inputs, facts
 
 
+def _preview_delivery(observation, receipt, calls):
+    """Require real tool-returned images in a completed upstream request."""
+    previews = observation.get('film_previews')
+    require(type(previews) is list and 1 <= len(previews) <= 4, 'mixed_rendering_admission_preview_required')
+    deliveries = []
+    for preview in previews:
+        require(type(preview) is dict and set(preview) == {'output_sha256', 'frames', 'image_sha256s'}
+            and type(preview['output_sha256']) is str and SHA.fullmatch(preview['output_sha256'])
+            and type(preview['frames']) is list and type(preview['image_sha256s']) is list
+            and 1 <= len(preview['frames']) == len(preview['image_sha256s']) <= 6
+            and all(type(frame) is int and 0 <= frame < 1440 for frame in preview['frames'])
+            and preview['frames'] == sorted(set(preview['frames'])), 'mixed_rendering_admission_preview_invalid')
+        frames = [dict(file_name=f'frame-{frame}.jpg', sha256=checksum)
+                  for frame, checksum in zip(preview['frames'], preview['image_sha256s'], strict=True)]
+        delivery = verify_delivery(frames, None, receipt)
+        require(any(call.get('body_sha256') == delivery['model_request_sha256'] for call in calls),
+            'mixed_rendering_admission_preview_delivery_mismatch')
+        deliveries.append(dict(preview, delivery=delivery))
+    return deliveries
+
+
 def assess_candidate(candidate_dir, *, source_root=None):
     """Read one exact new-role capture; write nothing and invoke no processes."""
     directory = _directory(candidate_dir)
@@ -220,15 +250,17 @@ def assess_candidate(candidate_dir, *, source_root=None):
     host, policy, binding = candidate_config(docs['host-config.json'])
     registry = _host_registry(host)
     revision_manifest = facts.pop('_revision_manifest', None)
-    require((revision_manifest is not None) == (binding.tool_environment.name == FILM_REVISION_ENVIRONMENT_NAME),
+    preview = binding.tool_environment.name == FILM_PREVIEW_ENVIRONMENT_NAME
+    require(preview or (revision_manifest is not None) == (binding.tool_environment.name == FILM_REVISION_ENVIRONMENT_NAME),
         'mixed_rendering_admission_revision_evidence_required')
-    if revision_manifest is not None:
+    if revision_manifest is not None or preview:
         receipt = record.get('model_image_evidence')
         require(type(receipt) is dict and receipt.get('schema') == 'agent-model-image-evidence.v1'
             and receipt.get('job_id') == envelope.job_id and receipt.get('attempt_id') == envelope.attempt_id
             and receipt.get('request_sha256') == envelope.request_sha256,
             'mixed_rendering_admission_revision_delivery_mismatch')
-        facts['revision_model_delivery'] = verify_delivery(revision_manifest['frames'], inputs, receipt)
+        if revision_manifest is not None:
+            facts['revision_model_delivery'] = verify_delivery(revision_manifest['frames'], inputs, receipt)
     combination = binding_fingerprint(registry.contract(profile, envelope.profile_revision),
         registry.bundle(binding.bundle.name, binding.bundle.revision),
         registry.environment(binding.tool_environment.name, binding.tool_environment.revision), binding)
@@ -324,6 +356,8 @@ def assess_candidate(candidate_dir, *, source_root=None):
                 ('body_sha256','response_sha256')) for row in calls)
         and len({row['body_sha256'] for row in calls}) == len(calls),
         'mixed_rendering_admission_model_calls_missing')
+    if preview:
+        facts['preview_model_deliveries'] = _preview_delivery(observation, receipt, calls)
     trip = observation.get('model_round_trip',{})
     require(trip.get('api_mode') == 'responses' and type(trip.get('status')) is int and trip['status'] == 200
         and trip.get('response_sha256') in {row['response_sha256'] for row in calls},

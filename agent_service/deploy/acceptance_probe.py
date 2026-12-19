@@ -37,6 +37,7 @@ from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
 STAGED_CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
 STAGED_TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
 STAGED_JOINT_PLAN_PROFILES = {STAGED_CREATIVE_PROFILE, STAGED_TECHNICAL_PROFILE}
+FILM_PREVIEW = ('video.animation-film-module.v2', '2')
 
 PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'plan_initial', 'plan_options', 'prepare', 'generate', 'revise')} | {
@@ -101,6 +102,10 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
         return True
     if (profile == 'video.animation-film-module.v1' and profile_revision == '1'
             and bundle_revision == 'animation-film-module-v4'):
+        from agent_service.profiles import implementation
+        implementation(profile, profile_revision).validate_task(task)
+        return True
+    if (profile, profile_revision) == FILM_PREVIEW and bundle_revision == 'animation-film-module-v7':
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
@@ -247,9 +252,10 @@ class ProbeAuthority:
                     authority.require_staged_model_admission()
                     return grant
             proxy_type = StagedCandidateProxy
+        self.bounded_calls = 16 if (self.policy.name, self.policy.revision) == FILM_PREVIEW else 8
         self.proxy = proxy_type(self.store, ModelProxySettings(secrets.token_bytes(48),
             'http://llm-service.llm.svc.cluster.local/v1', upstream_token,
-            max_calls_per_attempt=8 if self.bounded_review_candidate else 40,
+            max_calls_per_attempt=self.bounded_calls if self.bounded_review_candidate else 40,
             max_output_tokens=8192 if self.bounded_review_candidate else 32768))
         self.request_table, self.receipt_key = requests, secrets.token_bytes(32)
         task, files = (fixture(config.profile.name) if scenario is None else
@@ -262,7 +268,7 @@ class ProbeAuthority:
             output_limit = 8192
             if self.policy.name == STAGED_CREATIVE_PROFILE and task.get('step') == 'storyboard':
                 output_limit = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
-            model_limits = dict(max_requests=24 if grouped_creative else 8, max_output_tokens=output_limit)
+            model_limits = dict(max_requests=24 if grouped_creative else self.bounded_calls, max_output_tokens=output_limit)
         refs = []
         for name, raw in sorted(files.items()):
             item = self.store.put_input('candidate-probe', 'administrator', name, raw)
@@ -404,15 +410,16 @@ class ProbeAuthority:
         require(_bounded_review_candidate(self.policy.name, self.envelope.task, profile_revision=self.policy.revision,
             bundle_revision=self.policy.execution_binding.bundle_revision),
             'candidate_model_budget_profile_invalid')
-        expected = dict(max_requests=8, max_output_tokens=8192)
+        expected = dict(max_requests=self.bounded_calls, max_output_tokens=8192)
         records, raw_total = [], 0
-        complete = (self.proxy.settings.max_calls_per_attempt == 8 and self.proxy.settings.max_output_tokens == 8192)
+        complete = (self.proxy.settings.max_calls_per_attempt == self.bounded_calls
+                    and self.proxy.settings.max_output_tokens == 8192)
         with self.store.engine.connect() as db:
             request = db.execute(select(jobs.c.request).where(jobs.c.id == self.envelope.job_id)).scalar_one()
             require(request.get('model_limits') == expected, 'candidate_model_budget_limits_changed')
             count = db.execute(select(func.count()).select_from(requests).join(attempts,
                 attempts.c.id == requests.c.attempt_id).where(attempts.c.job_id == self.envelope.job_id)).scalar_one()
-            require(0 < count <= 8, 'candidate_model_budget_count_invalid')
+            require(0 < count <= self.bounded_calls, 'candidate_model_budget_count_invalid')
             query = select(*requests.c, attempts.c.fence,
                 worker_allocations.c.request_sha256.label('execution_request_sha256'),
                 request_limits.c.max_requests, request_limits.c.max_output_tokens).join(attempts,
@@ -432,7 +439,7 @@ class ProbeAuthority:
                         if row['state'] == 'complete' and row['status'] == 200 else None)
                     valid = (row['attempt_id'] == self.envelope.attempt_id and row['fence'] == self.envelope.fence
                         and row['execution_request_sha256'] == self.envelope.request_sha256
-                        and limits is not None and limits['max_requests'] == 8
+                        and limits is not None and limits['max_requests'] == self.bounded_calls
                         and type(limits['max_output_tokens']) is int and 1 <= limits['max_output_tokens'] <= 8192
                         and usage is not None and usage['output_tokens'] <= limits['max_output_tokens'])
                     complete = complete and valid
@@ -711,6 +718,8 @@ def _record_learning_source_check(event, observations):
 
 
 def _native_readiness_before_model(policy):
+    if (policy.name, policy.revision) == FILM_PREVIEW:
+        return policy.engine == 'pi'
     return (policy.engine == 'pi' and policy.revision == '1' and policy.name in {
         'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2',
         *STAGED_JOINT_PLAN_PROFILES})
@@ -820,6 +829,9 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
         profile_class = CandidateCheckedLearningProfile
     profile = profile_class(policy, policy.execution_binding.bundle_revision, extensions=extensions)
     profile.agent_uid, profile.preview_uid, profile.control_root = scope.agent_uid, scope.preview_uid, CONTROL
+    if (policy.name, policy.revision) == FILM_PREVIEW:
+        observations['film_previews'] = profile.film_preview_receipts
+        profile.preview_denied_paths = (BOOTSTRAP, CONTROL / 'private-sentinel')
     staged_creative = policy.name == STAGED_CREATIVE_PROFILE
     require(staged_creative == (credentials.model_proxy_step_tokens is not None),
         'candidate_model_scope_mismatch')

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
 from .config import AgentSettings
 from .hyperframes_film_browser import HOST_NAMES
 from .hyperframes_film_execution import _ordinary
@@ -20,11 +21,14 @@ from .hyperframes_film_limits import MAX_SECONDS, STREAM_MODE, validate_ordinary
 from .film_production_hosts import read_image_host_files
 
 
+FILM_MODULE_TIMEOUTS = {'1': 600, FILM_PREVIEW_PROFILE_REVISION: 1200}
+
+
 @dataclass(frozen=True, repr=False)
 class FilmModuleAgentSettings:
     base_url: str
     token: str
-    revision: str = '1'
+    revision: str = FILM_PREVIEW_PROFILE_REVISION
 
     @classmethod
     def from_env(cls, env=None):
@@ -34,12 +38,12 @@ class FilmModuleAgentSettings:
                 'VIDEO_AGENT_URL': env.get('VIDEO_FILM_MODULE_AGENT_URL', ''),
                 'VIDEO_AGENT_TOKEN': env.get('VIDEO_FILM_MODULE_AGENT_TOKEN', ''),
                 'VIDEO_AGENT_TOKEN_FILE': env.get('VIDEO_FILM_MODULE_AGENT_TOKEN_FILE', ''),
-                'VIDEO_AGENT_PROFILE_REVISION': env.get('VIDEO_FILM_MODULE_PROFILE_REVISION', '1'),
+                'VIDEO_AGENT_PROFILE_REVISION': env.get('VIDEO_FILM_MODULE_PROFILE_REVISION', cls.revision),
             })
         except ValueError:
             raise ValueError('Invalid dedicated VIDEO_FILM_MODULE_AGENT configuration') from None
-        if settings is not None and settings.revision != '1':
-            raise ValueError('Only the independently implemented film module revision 1 is supported')
+        if settings is not None and settings.revision not in FILM_MODULE_TIMEOUTS:
+            raise ValueError('Unsupported film module profile revision')
         return cls(settings.base_url, settings.token, settings.revision) if settings else None
 
 

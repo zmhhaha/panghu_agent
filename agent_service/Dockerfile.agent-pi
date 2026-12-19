@@ -29,6 +29,8 @@ COPY --from=pi_cage /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/
 COPY --from=pi_cage /usr/local/lib/pi-cage/worker-cli.mjs /usr/local/lib/pi-cage/worker-cli.mjs
 COPY --from=pi_cage /usr/local/lib/pi-cage/runtime.json /usr/local/lib/pi-cage/runtime.json
 COPY agent_service/ /opt/agent-service/agent_service/
+RUN PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright /opt/hermes/.venv/bin/python -I -c \
+    "from pathlib import Path; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); assert Path(p.chromium.executable_path).is_file(); p.stop()"
 COPY agent_service/academic_extension.mjs /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/agent-service-academic.mjs
 COPY scientific_agent/ /opt/agent-service/scientific_agent/
 COPY pi_worker/ /opt/agent-service/pi_worker/

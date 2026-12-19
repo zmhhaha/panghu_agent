@@ -172,7 +172,9 @@ def test_known_film_bundle_still_validates_exact_task_before_bounded_gate(bundle
         _bounded_review_candidate(P.PROFILE, deepcopy(task), profile_revision='1', bundle_revision=bundle)
 
 
-def test_v6_authority_persists_one_bounded_job_before_any_provider_or_native_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('revision', 'max_calls'), [('1', 8), (P.FILM_PREVIEW_PROFILE_REVISION, 16)])
+def test_authority_persists_one_bounded_job_before_any_provider_or_native_execution(
+        tmp_path, monkeypatch, revision, max_calls, synthetic_source_root_owner):
     import httpx
     from sqlalchemy import select
     from agent_service.animation_skills_contract import bundle_files
@@ -186,7 +188,7 @@ def test_v6_authority_persists_one_bounded_job_before_any_provider_or_native_exe
     from test_animation_review_catalog import IMAGE, public_config
 
     manifests, _ = measure_mixed_rendering_bundle(P.PROFILE)
-    _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=P.PROFILE,
+    _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=P.PROFILE, profile_revision=revision,
         worker_image=IMAGE, resource_manifests=manifests, source_pool_id='existing-pool')
     config = HostConfig.model_validate(hosts[P.PROFILE])
     assert host_policy(config).execution_binding.bundle_revision == P.BUNDLE_REVISION
@@ -213,9 +215,9 @@ def test_v6_authority_persists_one_bounded_job_before_any_provider_or_native_exe
         with authority.store.engine.connect() as db:
             requests = db.execute(select(jobs.c.request)).scalars().all()
         assert len(requests) == 1
-        assert requests[0]['model_limits'] == {'max_requests': 8, 'max_output_tokens': 8192}
+        assert requests[0]['model_limits'] == {'max_requests': max_calls, 'max_output_tokens': 8192}
         assert requests[0]['timeout_seconds'] == 600
-        assert authority.proxy.settings.max_calls_per_attempt == 8
+        assert authority.proxy.settings.max_calls_per_attempt == max_calls
         assert authority.proxy.settings.max_output_tokens == 8192
         assert authority.calls() == [] and attempted_requests == []
     finally:

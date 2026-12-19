@@ -34,6 +34,12 @@ class DomainExecutionProfile(ExecutionProfile):
         self.allowed_tools = tuple(t for t in self.impl.required_tools
             if t in {'read', 'write', 'bash', 'academic_search', 'academic_verify', 'read_inputs',
                      'skill_search', 'skill_read', 'read_compilation_input', 'check_compilation_output'})
+        self._film_preview = None
+        self.film_preview_receipts = []
+        self.preview_denied_paths = (Path('/run/agent-secrets/worker.json'),)
+        if getattr(self.impl, 'preview', False):
+            from .skill_tools import FILM_PREVIEW_TOOLS
+            self.allowed_tools += FILM_PREVIEW_TOOLS
         # Pi's read tool natively accepts images; no invented `image` tool.
         # Research and video embed their checksum-verified procedures in the
         # prompt. Only PPT uses Pi's separate skill loading; other domains must
@@ -74,6 +80,9 @@ class DomainExecutionProfile(ExecutionProfile):
 
     def release_inputs(self):
         """Shared by contextual Pi/Hermes release, after proven writer stop."""
+        if self._film_preview is not None:
+            self._film_preview.cleanup_after_stop()
+            self._film_preview = None
         self.release_native_inputs()
         if self._collection_mounts is not None:
             self._collection_mounts.close()
@@ -173,6 +182,13 @@ class DomainExecutionProfile(ExecutionProfile):
             self._mounts.mount_context_view(self._context_view)
         # All writable output is fresh; an engine session/HOME is never restored.
         (workspace / 'result').mkdir(mode=0o700)
+        if getattr(self.impl, 'preview', False):
+            from .film_preview import FilmPreview
+            context = self.impl._input(workspace, wire['task'])[0]
+            self.film_preview_receipts.clear()
+            self._film_preview = FilmPreview(workspace, context, self,
+                datetime.fromisoformat(wire['execution_deadline_at'].replace('Z', '+00:00')).timestamp())
+            self._film_preview.start()
         if self.policy.name.startswith('ppt.'):
             (workspace / 'project').mkdir(mode=0o700)
             project = self.impl.prepare_project(workspace, wire['task'])
@@ -238,6 +254,10 @@ class DomainExecutionProfile(ExecutionProfile):
             text += self._preview.instructions()
         return text
 
+    def stop_preview_requests(self):
+        if self._film_preview is not None:
+            self._film_preview.stop()
+
     def after_stopped(self, workspace):
         if self._preview is not None:
             self._preview.cleanup_after_stop()
@@ -247,8 +267,14 @@ class DomainExecutionProfile(ExecutionProfile):
         # an Agent-written file. The observer retains only verified receipts.
         if self._tool_observer is not None:
             self._tool_observer.observe(event)
+        if self._film_preview is not None:
+            self._film_preview.observe(event)
 
     def collect_tool_evidence(self, execution_id):
+        if getattr(self.impl, 'preview', False):
+            if self._film_preview is None:
+                raise ServiceError('film_preview_unavailable', 503)
+            self._film_preview.verify_final()
         if self._tool_observer is None:
             raise ServiceError('skill_tool_observer_unavailable', 503)
         return self._tool_observer.finish(execution_id)

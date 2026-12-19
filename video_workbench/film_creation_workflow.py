@@ -17,6 +17,7 @@ from agent_service.profiles.video_animation_film_module import PROFILE as HISTOR
 from agent_service.profiles.video_animation_film_module_mixed import PROFILE
 from .agent import _uuid
 from .film_creation_store import ACTIVE, PENDING_SCHEMA
+from .film_production_config import FILM_MODULE_TIMEOUTS
 from .hyperframes_film_limits import MAX_SECONDS
 
 LOG = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ _SHA = re.compile(r'[0-9a-f]{64}\Z')
 CANCEL_DELAYS = (2, 5, 15, 30)
 
 
-def stopped_module_job(job, profile=HISTORICAL_PROFILE):
+def stopped_module_job(job, profile=HISTORICAL_PROFILE, profile_revision='1'):
     """A terminal state alone is not evidence that all original writers stopped."""
     attempt, proof, pins = (job.get(name) for name in ('attempt', 'stop_proof', 'pins'))
     if not (job.get('stop_proven') is True and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
@@ -32,7 +33,9 @@ def stopped_module_job(job, profile=HISTORICAL_PROFILE):
             and type(proof) is dict and proof.get('stop_proven') is True
             and proof.get('attempt_id') == attempt['attempt_id']
             and type(proof.get('fence')) is int and proof['fence'] == attempt['fence']
-            and type(pins) is dict and pins.get('profile') == profile and pins.get('profile_revision') == '1'
+            and type(pins) is dict and pins.get('profile') == profile
+            and type(profile_revision) is str and profile_revision in FILM_MODULE_TIMEOUTS
+            and (profile == PROFILE or profile_revision == '1') and pins.get('profile_revision') == profile_revision
             and all(type(proof.get(name)) is str and _SHA.fullmatch(proof[name])
                 for name in ('request_sha256', 'result_sha256'))
             and type(proof.get('resource_ids')) is list and 1 <= len(proof['resource_ids']) <= 64
@@ -54,7 +57,8 @@ def module_completion_evidence(op, job):
     role = mixed if op['document'].get('schema') == 'video.animation-film-module-input.v2' else historical
     bundle_name = role.PROFILE.replace('.', '-') if role is mixed else 'animation-film-module'
     if not (job.get('job_id') == op['job_id'] and job.get('business_ref') == 'video-film-module:' + op['id']
-            and job.get('state') == 'completed' and stopped_module_job(job, role.PROFILE)
+            and job.get('state') == 'completed' and stopped_module_job(job, role.PROFILE,
+                op['configuration'].get('profile_revision'))
             and job.get('not_started') is False and job.get('publication_authorized') is False
             and job.get('error_code') is None and job.get('checkpoint_ref') is None
             and type(job.get('event_cursor')) is int and job['event_cursor'] > 0
@@ -123,7 +127,7 @@ class FilmCreationWorkflow:
     def readiness(self):
         if not (self.enabled and self.creation.enabled and self.gateway is not None
                 and getattr(self.gateway, 'profile', None) == PROFILE
-                and getattr(self.gateway, 'profile_revision', '1') == '1'
+                and getattr(self.gateway, 'profile_revision', '1') == self.creation.configuration['profile_revision']
                 and self.skill_adapter is not None and callable(getattr(self.skill_adapter, 'freeze', None))
                 and self.renderer is not None and callable(self.render_readiness)):
             raise ServiceError('film_creation_unavailable', 503)
@@ -382,10 +386,16 @@ class FilmCreationWorkflow:
         self.readiness()
 
     def _module_gateway(self, op):
+        gateway = self.gateway
+        revision = op['configuration']['profile_revision']
+        if getattr(gateway, 'profile_revision', '1') != revision:
+            if not op['submit_attempted'] or not hasattr(gateway, 'for_profile_revision'):
+                raise ServiceError('film_creation_configuration_changed', 409)
+            gateway = gateway.for_profile_revision(revision)
         if 'revision_evidence' in op:
             evidence = self.creation.module_revision_evidence(op['owner'], op['id'])
-            return self.gateway.for_revision_evidence(evidence)
-        return self.gateway
+            return gateway.for_revision_evidence(evidence)
+        return gateway
 
     def _module(self, initial):
         op = self.creation.operation('module', initial['id'])
@@ -430,7 +440,7 @@ class FilmCreationWorkflow:
                     return
             else:
                 try:
-                    job = self.gateway.lookup(op['id'])
+                    job = gateway.lookup(op['id'])
                 except ServiceError as exc:
                     if exc.status == 404:
                         self.creation.update_operation('module', op['id'],
@@ -438,12 +448,12 @@ class FilmCreationWorkflow:
                         return
                     raise
             op = self.creation.update_operation('module', op['id'], job_id=job['job_id'], error=None)
-        job = self.gateway.poll(op['job_id'])
+        job = gateway.poll(op['job_id'])
         op = self.creation.operation('module', op['id'])
         state = job['state']
         if state in {'completed', 'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
             expected_profile = PROFILE if op['document'].get('schema') == 'video.animation-film-module-input.v2' else HISTORICAL_PROFILE
-            if not stopped_module_job(job, expected_profile):
+            if not stopped_module_job(job, expected_profile, op['configuration']['profile_revision']):
                 self.creation.update_operation('module', op['id'], status='cancelling', error='film_module_stop_unproven')
                 return
             self.creation.update_operation('module', op['id'], stop_proven=True)
@@ -465,7 +475,7 @@ class FilmCreationWorkflow:
             if attempts < len(CANCEL_DELAYS) and time.time() >= op['next_cancel_at']:
                 self.creation.update_operation('module', op['id'], status='cancelling',
                     cancel_attempts=attempts + 1, next_cancel_at=time.time() + CANCEL_DELAYS[attempts])
-                self.gateway.cancel(op['job_id'])
+                gateway.cancel(op['job_id'])
             elif attempts >= len(CANCEL_DELAYS):
                 self.creation.update_operation('module', op['id'], status='cancelling', error='film_module_cancellation_unconfirmed')
         else:

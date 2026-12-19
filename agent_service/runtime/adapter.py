@@ -589,7 +589,12 @@ class PiRuntime:
                 raise RuntimeExecutionError("runtime_error", "Runtime configuration, filesystem or job validation failed") from exc
             raise
         finally:
-            self._lock.release()
+            try:
+                stop_preview = getattr(self.profile, 'stop_preview_requests', None)
+                if callable(stop_preview):
+                    stop_preview()
+            finally:
+                self._lock.release()
 
     def _execute(self, job, workspace, sink, cancel):
         s = self.settings
