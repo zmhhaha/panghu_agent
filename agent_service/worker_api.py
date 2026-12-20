@@ -6,6 +6,8 @@ must assemble and verify those dependencies before its capsule can be ready.
 """
 from __future__ import annotations
 
+from .profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILES
+
 from contextlib import asynccontextmanager, closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -558,8 +560,7 @@ class WorkerHost:
                     else:
                         artifacts = profile.collect_output(workspace, envelope, proof)
             usage = native.usage
-            if (state == 'completed' and envelope.profile == 'video.animation-film-module.v2'
-                    and envelope.profile_revision == '2'):
+            if (state == 'completed' and (envelope.profile, envelope.profile_revision) in FILM_PREVIEW_PROFILES):
                 from .character_delivery import host_usage
                 usage = host_usage(self.driver, envelope, usage)
             try:

@@ -37,7 +37,8 @@ def host_usage(driver, envelope, usage):
     if manifest is None:
         return usage
     from .profiles.video_animation_film_module_mixed_contract import character_study
-    _require(envelope.profile_revision == '2' and character_study(preview.context))
+    from .profiles.video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS
+    _require(envelope.profile_revision in FILM_PREVIEW_REVISIONS and character_study(preview.context))
     return {**(usage or {}), KEY: dict(manifest, input_sha256=envelope.task['input_sha256'])}
 
 

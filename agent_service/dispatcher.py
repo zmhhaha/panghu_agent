@@ -1,6 +1,8 @@
 """Deterministic single-attempt dispatcher. It never executes an Agent itself."""
 from __future__ import annotations
 
+from .profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILES
+
 from contextlib import contextmanager
 import threading
 import time
@@ -241,8 +243,7 @@ class Dispatcher:
             elif self.clock() >= job['deadline_at']:
                 outcome['state'], files = 'timed_out', []
             elif (outcome['state'] in {'completed', 'needs_input'}
-                    and envelope.profile == 'video.animation-film-module.v2'
-                    and envelope.profile_revision == '2'):
+                    and (envelope.profile, envelope.profile_revision) in FILM_PREVIEW_PROFILES):
                 from .character_delivery import verify_delivery
                 try:
                     views = verify_delivery(self.store, current, envelope, result.usage, files)

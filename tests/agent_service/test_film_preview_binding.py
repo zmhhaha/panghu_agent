@@ -127,8 +127,9 @@ def test_preview_worker_and_candidate_have_the_same_scoped_tools(tmp_path, monke
     assert settings.model_input == ('text', 'image')
 
 
-def test_preview_admission_requires_image_delivery(tmp_path, monkeypatch, synthetic_source_root_owner):
-    directory, root, _, _ = capture(tmp_path, monkeypatch, PROFILE, FILM_PREVIEW_PROFILE_REVISION)
+@pytest.mark.parametrize('revision', ['2', '3'])
+def test_preview_admission_requires_image_delivery(tmp_path, monkeypatch, synthetic_source_root_owner, revision):
+    directory, root, _, _ = capture(tmp_path, monkeypatch, PROFILE, revision)
     source = Path(admission.__file__).parents[1]
     record = captures.read(root / 'candidate-evidence.json')
     result = captures.read(root / 'candidate-result.json')
@@ -156,3 +157,31 @@ def test_preview_admission_requires_image_delivery(tmp_path, monkeypatch, synthe
     report = review()
     assert report['checks']['preview_model_deliveries'][0]['delivery']['image_parts'] == 2
     assert not report['rendering_verified'] and not report['production_routes_enabled']
+
+
+def test_character_budget_preserves_the_existing_preview_contract_and_envelope():
+    manifests, _ = measure_mixed_rendering_bundle(PROFILE)
+    live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=PROFILE, worker_image=IMAGE,
+        resource_manifests=manifests, source_pool_id='existing-pool', profile_revision='2')
+    binding = live['execution_bindings'][-1]
+    selector = (binding['id'], binding['revision'])
+    old = registry(live).binding_policy(*selector)
+    binding['acceptance'] = dict(suite=SUITES[PROFILE], report_sha256='d' * 64,
+        combination_sha256=old.execution_binding.combination_sha256)
+    live['routes'][-1]['enabled'] = True
+    live['kubernetes_workers'][-1].update(enabled=True, uid_start=12000000, uid_count=65536)
+    staged, hosts, report = prepare_film_preview_candidate(live, expected_binding_id=selector[0],
+        expected_binding_revision=selector[1], worker_image=IMAGE, profile_revision='3')
+    assert staged['routes'][:-1] == live['routes'] and not staged['routes'][-1]['enabled']
+    assert registry(staged).binding_policy(*selector).max_timeout_seconds == 1200
+    _, candidate, _ = probe.candidate_config(hosts[PROFILE])
+    assert candidate.max_timeout_seconds == 3600 and candidate.revision == '3'
+    assert report['combinations'][0]['max_model_calls_per_attempt'] == 16
+    handler = implementation_for_binding(candidate)
+    assert handler.preview and handler.profile_revision == '3'
+    assert handler.required_tools == implementation_for_binding(old).required_tools
+    with pytest.raises(ServiceError, match='film_module_profile_binding_mismatch'):
+        from agent_service.engines import StopEvidence
+        proof = StopEvidence(execution_id='a', resource_ids=('b',), all_writers_stopped=True)
+        wrong = SimpleNamespace(profile=PROFILE, profile_revision='2', attempt_id='a')
+        handler.collect_output_with_host_evidence(None, wrong, proof, {})

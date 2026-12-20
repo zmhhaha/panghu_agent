@@ -28,6 +28,7 @@ from fastapi import Request
 from agent_service.contracts import (ExecutionEnvelope, InlineFile, StagedInputFile, JobRequest, ServiceError,
     TERMINAL_STATES, WorkerResult, canonical_bytes, digest, verify_receipt)
 from agent_service.confinement import ensure_controller_confinement
+from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILES
 from agent_service.profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
 from agent_service.runtime import RuntimeExecutionError
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
@@ -37,7 +38,6 @@ from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
 STAGED_CREATIVE_PROFILE = 'video.joint-plan-creative.v1'
 STAGED_TECHNICAL_PROFILE = 'video.joint-plan-technical.v1'
 STAGED_JOINT_PLAN_PROFILES = {STAGED_CREATIVE_PROFILE, STAGED_TECHNICAL_PROFILE}
-FILM_PREVIEW = ('video.animation-film-module.v2', '2')
 
 PROFILES = {'ppt.' + stage + '.v1' for stage in (
     'plan_initial', 'plan_options', 'prepare', 'generate', 'revise')} | {
@@ -109,7 +109,7 @@ def _bounded_review_candidate(profile, task, *, profile_revision=None, bundle_re
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
-    if (profile, profile_revision) == FILM_PREVIEW and bundle_revision == 'animation-film-module-v7':
+    if (profile, profile_revision) in FILM_PREVIEW_PROFILES and bundle_revision == 'animation-film-module-v7':
         from agent_service.profiles import implementation
         implementation(profile, profile_revision).validate_task(task)
         return True
@@ -256,7 +256,7 @@ class ProbeAuthority:
                     authority.require_staged_model_admission()
                     return grant
             proxy_type = StagedCandidateProxy
-        self.bounded_calls = 16 if (self.policy.name, self.policy.revision) == FILM_PREVIEW else 8
+        self.bounded_calls = 16 if (self.policy.name, self.policy.revision) in FILM_PREVIEW_PROFILES else 8
         self.proxy = proxy_type(self.store, ModelProxySettings(secrets.token_bytes(48),
             'http://llm-service.llm.svc.cluster.local/v1', upstream_token,
             max_calls_per_attempt=self.bounded_calls if self.bounded_review_candidate else 40,
@@ -722,7 +722,7 @@ def _record_learning_source_check(event, observations):
 
 
 def _native_readiness_before_model(policy):
-    if (policy.name, policy.revision) == FILM_PREVIEW:
+    if (policy.name, policy.revision) in FILM_PREVIEW_PROFILES:
         return policy.engine == 'pi'
     return (policy.engine == 'pi' and policy.revision == '1' and policy.name in {
         'video.joint-plan.v3', 'video.animation-film-module.v2', 'video.resource-plan.v2',
@@ -833,7 +833,7 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
         profile_class = CandidateCheckedLearningProfile
     profile = profile_class(policy, policy.execution_binding.bundle_revision, extensions=extensions)
     profile.agent_uid, profile.preview_uid, profile.control_root = scope.agent_uid, scope.preview_uid, CONTROL
-    if (policy.name, policy.revision) == FILM_PREVIEW:
+    if (policy.name, policy.revision) in FILM_PREVIEW_PROFILES:
         observations['film_previews'] = profile.film_preview_receipts
         profile.preview_denied_paths = (BOOTSTRAP, CONTROL / 'private-sentinel')
     staged_creative = policy.name == STAGED_CREATIVE_PROFILE
@@ -1039,6 +1039,7 @@ def render_probe(config, *, name, worker_image, node, uid_start, bootstrap_secre
     from agent_service.profiles.video_joint_plan_mixed import PROFILE as joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION
     extended_budget = ((policy.name == 'video.animation-wikiskill-compile.v4' and policy.revision in {'4', '5'})
         or (policy.name, policy.revision) == (joint_plan, JOINT_PLAN_TIMEOUT_PROFILE_REVISION)
+        or (policy.name, policy.revision) in FILM_PREVIEW_PROFILES
         or policy.name in STAGED_JOINT_PLAN_PROFILES)
     items.append(obj('Pod', 'agent-service', name + '-proxy', spec={**base_spec,
         'activeDeadlineSeconds': policy.max_timeout_seconds + 180 if extended_budget else 1200,

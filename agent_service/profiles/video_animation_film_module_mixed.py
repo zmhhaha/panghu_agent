@@ -18,6 +18,10 @@ from ..skill_tool_evidence import load_skill_bundle, SkillToolObserver, validate
 
 PROFILE = 'video.animation-film-module.v2'
 FILM_PREVIEW_PROFILE_REVISION = '2'
+FILM_CHARACTER_PROFILE_REVISION = '3'
+FILM_CHARACTER_TIMEOUT_SECONDS = 3600
+FILM_PREVIEW_REVISIONS = frozenset({FILM_PREVIEW_PROFILE_REVISION, FILM_CHARACTER_PROFILE_REVISION})
+FILM_PREVIEW_PROFILES = frozenset((PROFILE, rev) for rev in FILM_PREVIEW_REVISIONS)
 FILM_PREVIEW_INSTRUCTION_REVISION = 'animation-film-module-preview-instructions-1'
 INPUT_NAME = 'animation-film-module-input.json'
 INPUT_ROLE = 'animation_film_module_input'
@@ -124,7 +128,13 @@ class VideoAnimationFilmModuleMixedProfile:
         max_artifact_bytes=OUTPUT_MAX_BYTES + MAX_TOOL_EVIDENCE_BYTES,
         max_artifact_file_bytes=max(OUTPUT_MAX_BYTES, MAX_TOOL_EVIDENCE_BYTES), max_artifact_files=2)
 
-    def __init__(self, bundle_revision=BUNDLE_REVISION, *, revision_vision=False, preview=False):
+    def __init__(self, bundle_revision=BUNDLE_REVISION, *, revision_vision=False, preview=False,
+                 profile_revision=None):
+        if profile_revision is None:
+            profile_revision = FILM_PREVIEW_PROFILE_REVISION if preview else '1'
+        require(profile_revision in FILM_PREVIEW_REVISIONS if preview else profile_revision == '1',
+                'film_module_profile_binding_mismatch')
+        self.profile_revision = profile_revision
         self.preview = preview
         if preview:
             from ..skill_tools import FILM_PREVIEW_TOOLS
@@ -205,8 +215,7 @@ class VideoAnimationFilmModuleMixedProfile:
     def collect_output_with_host_evidence(self, workspace, envelope, proof, evidence):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id
             and proof.all_writers_stopped is True and bool(proof.resource_ids), 'writers_not_stopped')
-        require(envelope.profile == self.name and envelope.profile_revision == (
-                FILM_PREVIEW_PROFILE_REVISION if self.preview else '1'),
+        require(envelope.profile == self.name and envelope.profile_revision == self.profile_revision,
                 'film_module_profile_binding_mismatch')
         context, snapshot, packages, expected = self._input(workspace, envelope.task)
         verified_bundle()

@@ -6,6 +6,9 @@ import re
 from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
 from .production_layers import require
 
+FRAME_GUIDANCE = ('试画和正式镜头的 draw(ctx,frame,options) 共用同一种帧对象。'
+                  '请从 frame.local_frame 读取从零开始的镜头帧号，正式镜头将 renderAt 收到的帧对象原样传给 draw。')
+
 EXPRESSION_STUDY = """自主角色原画 · 表情试画
 造型和画法由你决定。先想人物的性格、视线和当下的念头。先看整个人的轮廓、服装、受光与五官是否像同一件作品，再看表演。像素画尤其要保持概括程度一致，体积可以靠遮挡、色块和光影表达。近距离留意肢体的尺度与附着。细微的神态也能传达心理。不要为了区分情绪而加符号、堆细节或夸张五官。
 

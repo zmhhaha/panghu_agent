@@ -14,7 +14,10 @@ import re
 import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from agent_service.deploy.acceptance_probe import FILM_PREVIEW, candidate_config
+from agent_service.deploy.acceptance_probe import candidate_config
+from agent_service.profiles.video_animation_film_module_mixed import (
+    FILM_PREVIEW_PROFILES, FILM_CHARACTER_PROFILE_REVISION, FILM_CHARACTER_TIMEOUT_SECONDS, PROFILE as FILM_PROFILE,
+)
 from agent_service.deploy.animation_creation_acceptance import (
     CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
 from agent_service.deploy.candidate_scenario import PARENT_FILES, verify_parent
@@ -57,7 +60,7 @@ def sha(raw):
 
 def _profile_revision_allowed(profile, revision):
     return profile in PROFILES and (revision == '1' or
-        (profile, revision) == FILM_PREVIEW or
+        (profile, revision) in FILM_PREVIEW_PROFILES or
         (profile, revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION))
 
 
@@ -71,7 +74,7 @@ def _bundle(package, registry, binding, policy):
     bundle = registry.bundle(binding.bundle.name, binding.bundle.revision)
     environment = registry.environment(binding.tool_environment.name, binding.tool_environment.revision)
     tools = set(handler.required_tools)
-    preview = (binding.profile, binding.profile_revision) == FILM_PREVIEW
+    preview = (binding.profile, binding.profile_revision) in FILM_PREVIEW_PROFILES
     require(bundle.name == binding.profile.replace('.', '-') and bundle.revision == module.BUNDLE_REVISION
         and contract.task_schema == handler.task_schema and contract.output_schema == handler.output_schema
         and all(getattr(contract, key) == value for key, value in handler.limits.as_dict().items())
@@ -79,6 +82,9 @@ def _bundle(package, registry, binding, policy):
         and set(bundle.required_tools) == (TOOL_SCOPE if preview else tools)
         and set(contract.required_tools) == set(environment.tools) == tools,
         'mixed_rendering_admission_contract_mismatch')
+    if (binding.profile, binding.profile_revision) == (FILM_PROFILE, FILM_CHARACTER_PROFILE_REVISION):
+        require(contract.max_timeout_seconds == FILM_CHARACTER_TIMEOUT_SECONDS,
+            'mixed_rendering_admission_contract_mismatch')
     if (binding.profile, binding.profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         require(contract.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS,
             'mixed_rendering_admission_contract_mismatch')

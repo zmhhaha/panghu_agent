@@ -9,16 +9,16 @@ def implementation_for_binding(policy):
             raise ValueError('Missing joint planner execution binding')
         return VideoJointPlanMixedProfile(policy.execution_binding.bundle_revision)
     if policy.name == 'video.animation-film-module.v2':
-        from .video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION, VideoAnimationFilmModuleMixedProfile
+        from .video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS, VideoAnimationFilmModuleMixedProfile
         if policy.execution_binding is None:
             raise ValueError('Missing film module execution binding')
         from ..skill_tools import FILM_PREVIEW_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME
-        preview = policy.revision == FILM_PREVIEW_PROFILE_REVISION
+        preview = policy.revision in FILM_PREVIEW_REVISIONS
         if ((policy.revision != '1' and not preview)
                 or preview != (policy.execution_binding.tool_environment_name == FILM_PREVIEW_ENVIRONMENT_NAME)):
             raise ValueError('Incompatible film module execution binding')
         return VideoAnimationFilmModuleMixedProfile(policy.execution_binding.bundle_revision,
-            preview=preview,
+            preview=preview, profile_revision=policy.revision,
             revision_vision=policy.execution_binding.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME)
     return implementation(policy.name, policy.revision)
 
@@ -46,10 +46,11 @@ def implementation(name, revision='1'):
         from .video_joint_plan_editorial import VideoJointPlanEditorialProfile
         return VideoJointPlanEditorialProfile()
     if name == 'video.animation-film-module.v2':
-        from .video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION, VideoAnimationFilmModuleMixedProfile
-        if revision not in {'1', FILM_PREVIEW_PROFILE_REVISION}:
+        from .video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS, VideoAnimationFilmModuleMixedProfile
+        if revision != '1' and revision not in FILM_PREVIEW_REVISIONS:
             raise ValueError('No reviewed profile implementation')
-        return VideoAnimationFilmModuleMixedProfile(preview=revision == FILM_PREVIEW_PROFILE_REVISION)
+        return VideoAnimationFilmModuleMixedProfile(preview=revision in FILM_PREVIEW_REVISIONS,
+                                                    profile_revision=revision)
     if name == 'video.resource-plan.v2':
         if revision != '1':
             raise ValueError('No reviewed profile implementation')

@@ -14,7 +14,8 @@ from agent_service.input_tools import READ_INPUTS_ENVIRONMENT_NAME, read_inputs_
 from agent_service.model_proxy import profile_model_call_limit
 from agent_service.profiles import implementation
 from agent_service.profiles.video_animation_film_module_mixed import (
-    PROFILE as FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION,
+    PROFILE as FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION, FILM_PREVIEW_PROFILES,
+    FILM_CHARACTER_PROFILE_REVISION, FILM_CHARACTER_TIMEOUT_SECONDS,
 )
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
@@ -70,7 +71,7 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     bundle_revision = module.BUNDLE_REVISION
     bundle_manifest_sha = module.BUNDLE_MANIFEST_SHA256
     handler = implementation(profile, profile_revision)
-    preview = (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION)
+    preview = (profile, profile_revision) in FILM_PREVIEW_PROFILES
     skills = 'skill_search' in handler.required_tools
     before = deepcopy(current)
     existing = registry(current)
@@ -93,6 +94,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     model = _model(source_binding.model_policy if model_policy is None else model_policy,
                    model_capabilities, 'animation_production_model_policy_required')
     max_timeout_seconds = 1200 if profile == 'video.animation-film-module.v2' else 600
+    if (profile, profile_revision) == (FILM_PROFILE, FILM_CHARACTER_PROFILE_REVISION):
+        max_timeout_seconds = FILM_CHARACTER_TIMEOUT_SECONDS
     if profile in STAGED_PROFILES or (profile == JOINT_PLAN_PROFILE
             and profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         max_timeout_seconds = JOINT_PLAN_TIMEOUT_SECONDS
@@ -185,20 +188,25 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
 
 
 def prepare_film_preview_candidate(current, *, expected_binding_id, expected_binding_revision,
-        worker_image, model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
-    """Add a separately admitted visual author without replacing in-flight revision-1 jobs."""
-    active = registry(current).profiles().policy(FILM_PROFILE, '1')
+        worker_image, profile_revision=FILM_PREVIEW_PROFILE_REVISION,
+        model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
+    """Append a disabled preview route without modifying an existing contract or binding."""
+    require((FILM_PROFILE, profile_revision) in FILM_PREVIEW_PROFILES, 'mixed_rendering_profile_revision_invalid')
+    character = profile_revision == FILM_CHARACTER_PROFILE_REVISION
+    source = FILM_PREVIEW_PROFILE_REVISION if character else '1'
+    source_env = FILM_PREVIEW_ENVIRONMENT_NAME if character else FILM_REVISION_ENVIRONMENT_NAME
+    active = registry(current).profiles().policy(FILM_PROFILE, source)
     selector = expected_binding_id, expected_binding_revision
     require(active is not None and active.enabled and active.execution_binding is not None
         and (active.execution_binding.binding_id, active.execution_binding.binding_revision) == selector
-        and active.execution_binding.tool_environment_name == FILM_REVISION_ENVIRONMENT_NAME,
+        and active.execution_binding.tool_environment_name == source_env,
         'film_preview_active_vision_binding_required')
     pools = [row for row in current['kubernetes_workers'] if row['enabled']
              and (row.get('binding_id'), row.get('binding_revision')) == selector]
     require(len(pools) == 1, 'film_preview_active_pool_required')
     manifests, _ = measure_mixed_rendering_bundle(FILM_PROFILE)
     candidate, hosts, report = prepare_mixed_rendering_catalog(current, profile=FILM_PROFILE,
-        profile_revision=FILM_PREVIEW_PROFILE_REVISION, worker_image=worker_image,
+        profile_revision=profile_revision, worker_image=worker_image,
         resource_manifests=manifests, source_pool_id=pools[0]['pool_id'], model_proxy_url=model_proxy_url)
     report['caller_permission_update_required'] = not any(
         FILM_PROFILE in row['profiles'] for row in current['callers'])
@@ -247,7 +255,7 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
     """Prepare a disabled replacement and retain the active binding's immutable records."""
     role_module = role(profile)
     require(profile_revision == '1'
-        or (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION)
+        or (profile, profile_revision) in FILM_PREVIEW_PROFILES
         or (profile, profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION),
         'mixed_rendering_profile_revision_invalid')
     previous = registry(current)
@@ -259,7 +267,7 @@ def prepare_mixed_rendering_upgrade_candidate(current, *, profile, expected_bind
             'joint_plan_upgrade_active_binding_mismatch')
     old_binding = previous.binding(*selector)
     old_bundle = old_binding.bundle.revision
-    if (profile, profile_revision) == (FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION):
+    if (profile, profile_revision) in FILM_PREVIEW_PROFILES:
         source_bundle_valid = (old_bundle == role_module.BUNDLE_REVISION
             and old_binding.tool_environment.name == FILM_PREVIEW_ENVIRONMENT_NAME)
     elif profile == 'video.resource-plan.v2':

@@ -319,8 +319,8 @@ def _identity(contract, bundle, environment, binding):
     from .skill_tools import (FILM_PREVIEW_ENVIRONMENT_NAME, FILM_REVISION_ENVIRONMENT_NAME,
                               JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, TOOL_SCOPE)
     if e.name == FILM_PREVIEW_ENVIRONMENT_NAME:
-        from .profiles.video_animation_film_module_mixed import BUNDLE_REVISION, FILM_PREVIEW_PROFILE_REVISION, PROFILE
-        if ((c.name, c.revision) != (PROFILE, FILM_PREVIEW_PROFILE_REVISION)
+        from .profiles.video_animation_film_module_mixed import BUNDLE_REVISION, FILM_PREVIEW_PROFILES, PROFILE
+        if ((c.name, c.revision) not in FILM_PREVIEW_PROFILES
                 or x.engine != 'pi' or b.revision != BUNDLE_REVISION or b.name != PROFILE.replace('.', '-')
                 or set(b.required_tools) != TOOL_SCOPE or 'vision' not in x.model_policy.capabilities):
             raise ValueError('Film preview requires the fixed Pi author revision, v7 bundle and vision')
