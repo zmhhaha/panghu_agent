@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from . import character_acting as acting, character_art as art, character_rig as rig, character_style as style
-from .character_author import _model, _review
+from .character_author import _model, _needs_redraw, _review
 from .character_pixel_media import art_sheet, sample_frames
 from .character_rehearsal import render_rehearsal
 from .production_layers import require
@@ -116,7 +116,7 @@ def _commission(brief, index, base, feedback, previous, client, performance, sto
             if story_action:
                 candidate.update(story_action=story_action, label='剧情试演')
             attempts.append(candidate)
-            if geometry['passed'] and review['passed']:
+            if not _needs_redraw(review, geometry):
                 break
             task.pop('format_feedback', None)
             task.pop('format_hint', None)

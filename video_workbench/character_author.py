@@ -54,6 +54,15 @@ def _review(value):
     return {key: value[key] for key in ('summary', 'issues', 'passed','aesthetics','comparison','style_scores') if key in value}
 
 
+def _needs_redraw(review, geometry):
+    """Missing views alone never justify paying an author to change the artwork."""
+    if not geometry['passed']:
+        return True
+    # Older review packages have untagged repair instructions. Preserve those
+    # and any concrete defect alongside a request for more visual evidence.
+    return any(not issue.lstrip().startswith('【补看】') for issue in review['issues'])
+
+
 def author(brief, index, *, base=None, feedback=None, previous=None, client=None, render=None):
     from .character_rehearsal import render_rehearsal
     render = render or render_rehearsal
@@ -91,7 +100,7 @@ def author(brief, index, *, base=None, feedback=None, previous=None, client=None
                            video_sha256=sha256(video).hexdigest(),
                            source_sha256=sha256(source).hexdigest())
             attempts.append(attempt)
-            if geometry['passed'] and review['passed']:
+            if not _needs_redraw(review, geometry):
                 break
             task.update(previous_design=design, review=review, geometry=geometry)
     except (json.JSONDecodeError, ServiceError) as exc:

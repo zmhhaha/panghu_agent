@@ -57,6 +57,20 @@ def test_approved_artwork_rehearsal_and_repair_keep_exact_design(painted, monkey
     assert files['character.mjs'] == studio.rig.compile_module(role['design']).encode()
 
 
+def test_missing_evidence_cannot_start_another_paid_redraw_or_pass(painted, monkeypatch):
+    monkeypatch.setattr(studio, 'render_rehearsal', lambda d: (b'acting', b'film'))
+    review = dict(summary='需要上下文', passed=False, issues=['【补看】补充停下前后的呼吸动作'])
+    for performance in [False, True]:
+        model = Model(keys() if performance else artwork(), review)
+        role = (studio.perform_artwork('storybook', 0, base=painted, client=model) if performance
+                else studio.design_artwork('storybook', 0, client=model))
+        assert len(model.prompts) == 2 and role['revisions'] == 0
+        assert role['review'] == review and not role['history']
+    assert studio._needs_redraw(review, dict(passed=False))
+    mixed = dict(review, issues=review['issues'] + ['【修订】握笔时手与笔分开'])
+    assert studio._needs_redraw(mixed, dict(passed=True))
+
+
 def test_art_rejection_and_printer_changes_stop_before_performance(painted):
     painted['review'] = FAIL
     with pytest.raises(ServiceError, match='approval_required'):
