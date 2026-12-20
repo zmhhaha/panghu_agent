@@ -1,0 +1,160 @@
+{
+  "model": "gpt-6.3-astra",
+  "runs": {
+    "max-R1": {
+      "job": "4e211fe1-93f3-4423-96a0-243c59cc9473",
+      "normalized": "2f092f8f27773c63604e6d85c594ec4ea993a028cb5ff13160e7e51dec5cb543",
+      "effort": "max",
+      "requests": 9,
+      "seconds": 950.2,
+      "output_tokens": 33949,
+      "writes": [
+        2,
+        6
+      ],
+      "verified_frames": [
+        0,
+        35,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        96,
+        140,
+        191
+      ]
+    },
+    "max-R2": {
+      "job": "8800e447-2812-44c2-bc7b-4f83c9b1f5af",
+      "normalized": "2f092f8f27773c63604e6d85c594ec4ea993a028cb5ff13160e7e51dec5cb543",
+      "effort": "max",
+      "requests": 9,
+      "seconds": 1005.3,
+      "output_tokens": 34530,
+      "writes": [
+        2,
+        6
+      ],
+      "verified_frames": [
+        0,
+        36,
+        68,
+        89,
+        145,
+        146,
+        147,
+        148,
+        149,
+        150,
+        191
+      ]
+    },
+    "max-R3": {
+      "job": "430d03e1-98af-4314-9a1c-bcde171d41bd",
+      "normalized": "74b6c51f7bd45e6fbb028a7952dc449d6715f883f9095aceea94a83c3b0637d2",
+      "effort": "max",
+      "requests": 11,
+      "seconds": 1015.3,
+      "output_tokens": 34824,
+      "writes": [
+        2,
+        6
+      ],
+      "verified_frames": [
+        0,
+        38,
+        42,
+        49,
+        65,
+        117,
+        127,
+        128,
+        150,
+        191
+      ]
+    },
+    "medium-R1": {
+      "job": "285e2c0e-1e18-4859-847c-0d73d3953a03",
+      "normalized": "2f092f8f27773c63604e6d85c594ec4ea993a028cb5ff13160e7e51dec5cb543",
+      "effort": "medium",
+      "requests": 9,
+      "seconds": 323.5,
+      "output_tokens": 10404,
+      "writes": [
+        2,
+        6
+      ],
+      "verified_frames": [
+        0,
+        26,
+        48,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        90,
+        151,
+        164,
+        191
+      ]
+    },
+    "medium-R2": {
+      "job": "6671e2f0-2c1b-4995-b35d-9ae12b80736b",
+      "normalized": "2f092f8f27773c63604e6d85c594ec4ea993a028cb5ff13160e7e51dec5cb543",
+      "effort": "medium",
+      "requests": 9,
+      "seconds": 317.6,
+      "output_tokens": 9493,
+      "writes": [
+        2,
+        6
+      ],
+      "verified_frames": [
+        0,
+        36,
+        79,
+        112,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147,
+        191
+      ]
+    },
+    "max-expression": {
+      "job": "ef69a4dd-3e74-47a5-a13a-b76c37453a8f",
+      "model": "gpt-6.3-astra",
+      "effort": "max",
+      "requests": 12,
+      "writes": [
+        2,
+        5,
+        9
+      ],
+      "sketch_sha256": "1a4f2b51e71143e7a0af82f72723472eef5fdb7295260f120c900780ca3a36db",
+      "changed": true,
+      "original_brief_same": true,
+      "seconds": 1049.5,
+      "output_tokens": 36357
+    }
+  },
+  "sha256": {
+    "contour.png": "869745fa14abba823c0675efb1ca6f7126bd80998ac984f6db7a8f70cdd9b98e",
+    "briefs.png": "223aebb85b9a7a58ad76ccb39525af724c82ac71835f5a3cc0a4b2c9c5feb4d0",
+    "comparisons.png": "42cd322784fe97ba804de8deb16d0772cf1b7ab65a3ba26e938332d0a5963693",
+    "volume.png": "955c01a59f84141dcd61a15131901260cdae3bcf53e3683c756473527226dbbb",
+    "independent.png": "1f1b60de27a0b38b50bf58e87c830b154042153ab726a55fe1ef0083480516a7",
+    "performance.png": "77ae57a5e5ed6c9eaa4165d5f8a3405dd427a554dc10285ad72491984915e25c",
+    "poses.png": "9bfc7c3419e5639768e94a5687bae68e0ab574a75108c82860a04e9c113a770e",
+    "faces.png": "f8a63c3c267c242991d472a41843a6e8453dc7d20961cf1d6d42d93cfa5beada",
+    "revision.png": "542ebfe3426691d55278a0e1e99c92635a53ea5ea74a62e32d09fa507b50b4ba",
+    "blind.png": "3c48dc7d0825ad62cbbebd4d560d0890f4f430001f77e8ff353815ee7fe580f3"
+  }
+}
