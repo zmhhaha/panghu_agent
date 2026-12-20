@@ -20,6 +20,14 @@ def _artwork_digest(design):
     return digest({k: v for k, v in design.items() if k != 'acting'})
 
 
+def _effective_review(candidate):
+    human = candidate.get('human_rejection')
+    if not human:
+        return candidate['review']
+    return dict(passed=False, summary='人工复核未通过', issues=[human['reason']],
+                previous_review=candidate['review'], reviewed_at=human['at'])
+
+
 def matches_published_character(db, owner, project, lock):
     if not lock['series_id'].startswith('cast-') or not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_studies'").fetchone():
@@ -89,13 +97,15 @@ class CharacterStudies:
         for (raw,) in db.execute('SELECT document FROM character_drafts WHERE study=? ORDER BY rowid', (sid,)):
             c = json.loads(raw)
             kind = c.get('kind', 'classic')
-            item = dict(id=c['id'], kind=kind, label=c['label'], review=c['review'], geometry=c['geometry'],
+            item = dict(id=c['id'], kind=kind, label=c['label'], review=_effective_review(c), geometry=c['geometry'],
                         revisions=c['revisions'], repair_failed=bool(c.get('repair_error')),
                         poster_url=prefix+c['id']+'.png')
             if kind != 'artwork':
                 item['media_url'] = prefix+c['id']+'.mp4'
             if kind == 'performance':
                 item['artwork_candidate_id'] = c['artwork_candidate_id']
+            if c.get('style_plan'):
+                item['style_plan'] = c['style_plan']
             candidates.append(item)
         return dict(id=sid, mode=request.get('mode', 'classic'), brief=request['brief'],
                     story_action=request.get('story_action'),
@@ -124,6 +134,9 @@ class CharacterStudies:
                          (owner,pid,cid)).fetchone()
         require(row and (not sid or sid==row[0]), 'character_candidate_not_found', 404)
         draft = dict(json.loads(row[1]), poster=row[2], source=row[3])
+        draft['review'] = _effective_review(draft)
+        if 'style_plan' in draft:
+            require(digest(draft['style_plan']) == draft.get('style_sha256'), 'character_snapshot_changed', 409)
         kind = draft.get('kind', 'classic')
         parent = json.loads(row[5])
         require(draft['id'] == cid and _KINDS.get(parent.get('mode', 'classic')) == kind
@@ -139,6 +152,9 @@ class CharacterStudies:
             require(kind == expected, 'character_candidate_kind_invalid', 409)
             require(row[4] == 'completed', 'character_approval_required', 409)
             if mode == 'perform':
+                if not selection:
+                    origin = CharacterStudies._draft(db,owner,pid,draft['artwork_candidate_id'])
+                    require(origin['review']['passed'], 'character_approval_required', 409)
                 require(parent['brief'] == request['brief'], 'character_brief_changed', 409)
                 if selection:
                     require(draft['geometry']['passed'] and draft['review']['passed'],
@@ -208,6 +224,24 @@ class CharacterStudies:
         require(sha256(row[1]).hexdigest()==document[column+'_sha256'],'character_media_changed',409)
         return row[1]
 
+    def reject_artwork(self, owner, pid, sid, cid, reason):
+        require(type(reason) is str and 0 < len(reason.strip()) <= 400, 'character_brief_invalid', 422)
+        with self.store.transaction() as db:
+            self.store._project(db, owner, pid)
+            draft = self._draft(db, owner, pid, cid, sid)
+            require(draft['kind'] == 'artwork', 'character_candidate_kind_invalid', 409)
+            if 'human_rejection' in draft:
+                require(draft['human_rejection']['reason'] == reason, 'character_already_reviewed', 409)
+                return self._get(db, owner, pid, sid)
+            require(self._get(db, owner, pid, sid)['status'] == 'completed' and not db.execute(
+                "SELECT 1 FROM character_studies WHERE owner=? AND project=? AND "
+                "(status IN ('queued','running') OR art IS NOT NULL AND id IN "
+                "(SELECT study FROM character_drafts WHERE json_extract(document,'$.artwork_candidate_id')=?))",
+                (owner,pid,cid)).fetchone(), 'character_approval_required', 409)
+            db.execute("UPDATE character_drafts SET document=json_set(document,'$.human_rejection',"
+                       "json_object('reason',?,'at',?)) WHERE study=? AND id=?", (reason,time.time(),sid,cid))
+            return self._get(db, owner, pid, sid)
+
     def publish(self, owner, pid, sid, cid):
         with self.store.transaction() as db:
             study = self._get(db,owner,pid,sid)
@@ -215,6 +249,9 @@ class CharacterStudies:
                 require(study['selected_candidate_id']==cid,'character_already_selected',409)
                 return study
             c = self._draft(db,owner,pid,cid,sid)
+            if c.get('artwork_candidate_id'):
+                require(self._draft(db,owner,pid,c['artwork_candidate_id'])['review']['passed'],
+                        'character_approval_required',409)
             require(study['status']=='completed' and study['mode'] != 'artwork'
                     and c['geometry']['passed'] and c['review']['passed'],
                     'character_approval_required',409)

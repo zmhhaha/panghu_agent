@@ -89,6 +89,7 @@ function portrait(){
     if(joy)pixel(l+1,my-1,w-2,1,'#fffcdf');
   }
 }
+// begin soft limbs
 function limb(b,w,c){
   for(const [d,fill,offset] of [[w+3,ink,0],[w,tint(c,-28),0],[w-3,c,-1],[2,tint(c,44),-w*.32]]){
     for(const p of [b.root,b.tip]){
@@ -131,6 +132,66 @@ function sleeve(b,w,back){
   span(rim(-r),rim(r),2,2,ink,0);
   span(rim(-r),rim(r),1,1,tint(shade,-31),0);
 }
+// begin block limbs
+// Scan each rigid rectangular face in local pixel space. Outline both pieces
+// before filling so a bent joint stays attached without a dark hinge disc.
+function blocks(b,w,back,arm){
+  const ramp=art.limbStyle[arm?'sleeve':'pants'].map(k=>pal[k]);
+  const [base,light,shadow]=back?ramp.map(c=>tint(c,-13)):ramp;
+  const r=R(w*.5);
+  // Snap shared row edges once in output pixels. With fractional camera zoom,
+  // antialiasing adjacent single rows independently leaves horizontal stripes.
+  const m=ctx.getTransform?.();
+  const snap=m&&ctx.setTransform&&!m.b&&!m.c&&Math.abs(m.a)>=1&&Math.abs(m.d)>=1;
+  if(snap){ctx.save();ctx.setTransform(1,0,0,1,0,0)}
+  function row(x,y,end,c){
+    if(!snap)return box(x,y,end-x,1,c);
+    const u=R(m.a*x+m.e),v=R(m.d*y+m.f);
+    ctx.fillStyle=o.silhouette?ink:c;
+    ctx.fillRect(u,v,R(m.a*end+m.e)-u,R(m.d*(y+1)+m.f)-v);
+  }
+  function face(a,z,distal,border){
+    const dx=z[0]-a[0],dy=z[1]-a[1],len=Math.hypot(dx,dy);
+    if(len<.01)return;
+    const u=dx/len,v=dy/len,sign=v>u?1:-1;
+    const strength=Math.min(1,2*Math.abs(v-u));
+    const cut=distal?Math.min(r*.55,len*.55):0;
+    const end=len-cut+(distal?0:r*.55);
+    const m=r+border,lo=-.55*r-border;
+    // Screen-space stair steps with one solid shadow plane and a rim.
+    const x0=R(Math.min(a[0],z[0]))-2*m,x1=R(Math.max(a[0],z[0]))+2*m;
+    const y0=R(Math.min(a[1],z[1]))-2*m,y1=R(Math.max(a[1],z[1]))+2*m;
+    for(let y=y0;y<=y1;y++){
+      let last,start=x0;
+      for(let x=x0;x<=x1;x++){
+        const X=x+.5-a[0],Y=y+.5-a[1],t=u*X+v*Y,s=(v*X-u*Y)*sign;
+        let c;
+        if(t>=lo&&t<end+border&&s>=-m&&s<m){
+          if(border)c=ink;
+          else if(distal&&end-t<3)c=end-t<1?ink:shadow;
+          else if(s>=r*(1-.6*strength)||distal&&t<0)c=shadow;
+          else if(s<r*(.45*strength-1)||!distal&&t<0)c=light;
+          else c=base;
+        }
+        if(last!==c){
+          if(last)row(start,y,x,last);
+          start=x;last=c;
+        }
+      }
+    }
+  }
+  for(const edge of [1,0]){
+    face(b.root,b.joint,false,edge);
+    face(b.joint,b.tip,true,edge);
+  }
+  if(snap)ctx.restore();
+}
+function blockLimb(b,w){
+  const back=b.root===legs[1].root;
+  blocks(legs[+back],w,back,false);
+}
+function blockSleeve(b,w,back){blocks(b,w,back,true)}
+// end limbs
 function hand(b,grip=false){
   const [x,y]=b.tip,back=b!==arms[0],w=P.sleeve*.86;
   if(!grip)sleeve(b,w,back);

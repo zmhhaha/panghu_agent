@@ -44,25 +44,41 @@ For a pass, include concrete comparisons in the Chinese summary using the three 
 """
 
 
+NEGATIVE = """
+The middle strip is the project's accepted minimum craft example. The LAST strip below
+the second divider is a rejected sample. It has legible poses and emotions but too little
+block construction, hair modeling and intentional cluster work. If the candidate resembles
+that shortfall, do not pass it. Compare the candidate against both. Evaluate the candidate
+alone for the requested role. Never transfer the examples' flaws or scores to it."""
+
+
 @dataclass(frozen=True)
 class Reference:
     commit: str
     sha256: str
     png: bytes
+    rejected: bytes = b''
 
     def compare(self, poster):
         with Image.open(BytesIO(poster)) as sample, Image.open(BytesIO(self.png)) as ref:
             width = max(sample.width, ref.width)
-            sheet = Image.new('RGB', (width, sample.height + 12 + ref.height), '#faf5ee')
+            height = sample.height + 12 + ref.height
+            sheet = Image.new('RGB', (width, height + (252 if self.rejected else 0)), '#faf5ee')
             sheet.paste(sample, (0, 0))
             sheet.paste('#352941', (0, sample.height, width, sample.height + 12))
             sheet.paste(ref, ((width - ref.width)//2, sample.height + 12))
+            extra = {}
+            if self.rejected:
+                with Image.open(BytesIO(self.rejected)) as rejected:
+                    sheet.paste('#8b3826', (0, height, width, height + 12))
+                    sheet.paste(rejected, ((width - rejected.width)//2, height+12))
+                extra['rejected_sha256'] = sha256(self.rejected).hexdigest()
             out = BytesIO()
             sheet.save(out, 'PNG')
             data = out.getvalue()
             return data, dict(commit=self.commit, sha256=self.sha256,
                               candidate_sha256=sha256(poster).hexdigest(),
-                              sheet_sha256=sha256(data).hexdigest(), candidate_height=sample.height)
+                              sheet_sha256=sha256(data).hexdigest(), candidate_height=sample.height, **extra)
 
 
 def load_reference(repository, pid):
@@ -74,18 +90,21 @@ def load_reference(repository, pid):
         if pid not in entries:
             return None
         pin = entries[pid]
-        require(type(pin) is dict and set(pin) == {'commit', 'sha256'}
+        require(type(pin) is dict and set(pin) - {'rejected_sha256'} == {'commit', 'sha256'}
                 and re.fullmatch('[a-f0-9]{40}', pin['commit'])
                 and re.fullmatch('[a-f0-9]{64}', pin['sha256'])
                 and re.fullmatch('[a-zA-Z0-9_-]+', pid), error, 503)
         require(repository is not None, 'series_art_repository_unavailable', 503)
         files = repository.git.read_files(pin['commit'], f'projects/{pid}/review-reference')
-        raw = files.get('quality.png')
-        require(bool(raw) and len(raw) <= 512 * 1024 and sha256(raw).hexdigest() == pin['sha256'], error, 503)
-        with Image.open(BytesIO(raw)) as img:
-            require(img.format == 'PNG' and img.size == (1228, 240) and img.mode == 'RGB', error, 503)
-            img.load()
-        return Reference(**pin, png=raw)
+        def checked(name, expected):
+            raw = files.get(name)
+            require(bool(raw) and len(raw) <= 512 * 1024 and sha256(raw).hexdigest() == expected, error, 503)
+            with Image.open(BytesIO(raw)) as img:
+                require(img.format == 'PNG' and img.size == (1228, 240) and img.mode == 'RGB', error, 503)
+                img.load()
+            return raw
+        return Reference(pin['commit'], pin['sha256'], checked('quality.png',pin['sha256']),
+                         checked('rejected.png',pin['rejected_sha256']) if 'rejected_sha256' in pin else b'')
     except (ValueError, TypeError, OSError, Image.DecompressionBombError) as exc:
         raise ServiceError(error, 503) from exc
 

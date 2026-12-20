@@ -165,6 +165,15 @@ def compile_module(design):
     if 'art' in checked:
         # Both painters share the skeleton, the world transform and preview evidence.
         painter = _RUNTIME.with_name('character_pixel.mjs').read_text(encoding='utf8')
+        # Link only the selected limb painter. Preserve the previous soft painter
+        # byte-for-byte so previously accepted drawings can still be rehearsed.
+        common, choices = painter.split('// begin soft limbs\n')
+        soft, choices = choices.split('// begin block limbs\n')
+        block, rest = choices.split('// end limbs\n')
+        if 'limbStyle' in checked['art']:
+            painter = common + block + 'const limb=blockLimb, sleeve=blockSleeve;\n' + rest
+        else:
+            painter = common + soft + rest
         before, rest = module.split('  // begin character painter\n')
         _, after = rest.split('  // end character painter\n')
         module = before + painter + '\n' + after

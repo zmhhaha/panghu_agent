@@ -22,6 +22,10 @@ class PublishRequest(BaseModel):
     candidate_id: str = Field(pattern=r'^[0-9a-f]{32}$')
 
 
+class RejectArtworkRequest(PublishRequest):
+    reason: str = Field(min_length=1, max_length=400)
+
+
 def register_character_routes(app, studies, identity, human_mutation, idempotency):
     path = '/api/v1/projects/{project_id}/character-studies'
     alias = '/api/projects/{project_id}/character-studies'
@@ -36,6 +40,11 @@ def register_character_routes(app, studies, identity, human_mutation, idempotenc
     def create_study(project_id: str, body: StudyRequest, owner=Depends(human_mutation),
                      key: str | None=Header(default=None, alias='Idempotency-Key')):
         return studies.create(owner,project_id,body.model_dump(exclude_none=True),idempotency(key))
+
+    @app.post(path+'/{study_id}/reject-artwork')
+    @app.post(alias+'/{study_id}/reject-artwork')
+    def reject_artwork(project_id: str, study_id: str, body: RejectArtworkRequest, owner=Depends(human_mutation)):
+        return studies.reject_artwork(owner, project_id, study_id, body.candidate_id, body.reason)
 
     @app.post(path+'/{study_id}/publish')
     @app.post(alias+'/{study_id}/publish')

@@ -209,7 +209,20 @@ def geometry(design):
 
 def module(design):
     source = Path(__file__).with_name('motion_renderer') / 'character_story.mjs'
-    return source.read_text(encoding='utf8').replace('/*track*/null', _encode(track(design)))
+    rows = track(design)
+    if 'limbStyle' in design['art'] or 'drawingVersion' in design['art']:
+        # Authored tiles need more of the 24 KiB rehearsal budget. The preflight's
+        # nonnegative tenths of a pixel in this 320x180 world fit two base64
+        # digits per coordinate. Decode once, retaining the exact integer rows.
+        alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_'
+        _check(all(0 <= n < 4096 for row in rows for n in row), 'track')
+        packed = [''.join(alphabet[n >> 6] + alphabet[n & 63] for n in row) for row in rows]
+        data = (_encode(packed) + '.map(s=>{const v=i=>"' + alphabet + '".indexOf(s[i]);'
+                'return Array.from({length:s.length/2},(_,j)=>v(j*2)*64+v(j*2+1))})')
+    else:
+        # Keep existing actor digests stable for outstanding commissions.
+        data = _encode(rows)
+    return source.read_text(encoding='utf8').replace('/*track*/null', data)
 
 
 STAGE = """

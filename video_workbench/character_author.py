@@ -4,7 +4,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
-from . import character_quality as quality, character_rig as rig
+from . import character_quality as quality, character_rig as rig, character_style as style
 from .production_layers import require
 
 
@@ -23,11 +23,15 @@ def _model(client, mode, system, task, poster, receipts):
     comparison = None
     if mode in ('art-review', 'performance-review'):
         system += quality.STANDARD
+        if getattr(client, 'style_stage', False):
+            system += style.GRADE
         reference = getattr(client, 'reference', None)
         if reference:
             poster, comparison = reference.compare(poster)
             task = dict(task, comparison=comparison)
             system += quality.COMPARE
+            if comparison.get('rejected_sha256'):
+                system += quality.NEGATIVE
     else:
         system += quality.CRAFT
     value, receipt = client.execute(mode, system, task, poster)
@@ -36,6 +40,8 @@ def _model(client, mode, system, task, poster, receipts):
         images = receipt.get('model_image_evidence', {}).get('images', [])
         require(any(r.get('model_request_completed') is True and r.get('sha256') == sha256(poster).hexdigest()
                     for r in images), 'character_review_evidence_missing', 409)
+    if mode in ('art-review', 'performance-review') and getattr(client, 'style_stage', False):
+        value = style.grade(value, pixel=mode == 'art-review' or bool(task.get('pixel_actor')))
     return quality.check_comparison(value, comparison) if comparison else value
 
 
@@ -45,7 +51,7 @@ def _review(value):
             and type(value.get('issues')) is list and len(value['issues']) <= 6
             and all(type(i) is str and 0 < len(i.strip()) <= 400 for i in value['issues'])
             and value['passed'] == (not value['issues']), 'character_review_invalid', 422)
-    return {key: value[key] for key in ('summary', 'issues', 'passed','aesthetics','comparison') if key in value}
+    return {key: value[key] for key in ('summary', 'issues', 'passed','aesthetics','comparison','style_scores') if key in value}
 
 
 def author(brief, index, *, base=None, feedback=None, previous=None, client=None, render=None):

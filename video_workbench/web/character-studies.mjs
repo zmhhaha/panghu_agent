@@ -152,7 +152,24 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
         + geometry.worst_target.frame + ' 帧，请调整站位或道具距离。'));
       div.append(metrics);
     }
-    if (candidate.review?.summary) div.append(node('p', candidate.review.summary));
+    if (candidate.style_plan) {
+      const details = node('details');
+      details.append(node('summary', '美术方向 · ' + (candidate.style_plan.limbs === 'block' ? '方块体' : '常规造型')));
+      for (const [key,name] of Object.entries({silhouette:'轮廓',light:'光影',material:'材质',pixel:'像素组织',acting:'表演'})) {
+        details.append(node('p', name + ' · ' + candidate.style_plan[key]));
+      }
+      div.append(details);
+    }
+    if (candidate.review?.style_scores) {
+      div.append(node('p', Object.entries(candidate.review.style_scores)
+        .map(([key,v]) => key + ' ' + (v == null ? '不适用' : v + '/3')).join(' · ') + '（单项至少 2 分）'));
+    }
+    if (candidate.review?.summary) div.append(node('p', candidate.review.summary.replace(/^【风格评分[^】]*】/, '')));
+    if (candidate.review?.previous_review) {
+      const prior = node('details');
+      prior.append(node('summary','查看原自动评价'), node('p',candidate.review.previous_review.summary));
+      div.append(prior);
+    }
     if (candidate.review?.aesthetics) appendAesthetics(node, div, candidate.review,
       art ? '原画样张 · 视觉美学评价' : '试演抽帧 · 视觉美学评价');
     if (candidate.review?.issues?.length) {
@@ -215,6 +232,17 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
     }));
     label.append(feedback);
     div.append(label, revise);
+    if (art && approved(candidate)) {
+      const reject = node('button','标记原画未通过','button secondary');
+      reject.type = 'button';
+      updates.push(blocked => { reject.disabled = blocked || !feedback.value.trim() || feedback.value.trim().length > 400; });
+      reject.addEventListener('click', () => {
+        if (!reject.disabled && current(snapshot) && confirmPublish('标记此款未通过并保留原评价？')) {
+          return submit(snapshot, {candidate_id:candidate.id, reason:feedback.value.trim()}, study.id, true);
+        }
+      });
+      div.append(reject);
+    }
     if (!art && !study.selected_candidate_id && (!study.pending_candidate_id || reserved)
         && approved(candidate) && playable(url, candidate.media_url)) {
       const publish = node('button', reserved ? '重试发布此款' : '发布到视频仓库', 'button primary');
@@ -284,22 +312,25 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
       if (current(state)) { state.loading = false; setControls(); }
     }
   }
-  async function submit(state, body, publishId) {
+  async function submit(state, body, publishId, reject = false) {
     if (!current(state) || !open() || state.locked || state.loading || state.pending || state.items.some(active)) return;
-    const path = pathFor(state.id) + (publishId ? '/' + encodeURIComponent(publishId) + '/publish' : '');
+    const path = pathFor(state.id) + (publishId ? '/' + encodeURIComponent(publishId) + (reject ? '/reject-artwork' : '/publish') : '');
     const signature = JSON.stringify([path, body]);
     if (state.retry?.signature !== signature) state.retry = {signature, key:makeKey()};
-    state.pending = publishId ? '正在发布角色…' : '正在提交' + modeLabel(body) + '…';
+    state.pending = reject ? '正在保存复核…' : publishId ? '正在发布角色…' : '正在提交' + modeLabel(body) + '…';
     state.message = '';
     error(''); setControls();
     try {
       const study = await request(path, {method:'POST', body, idempotencyKey:state.retry.key});
       if (!current(state)) return;
-      if (!study?.id || (publishId && (study.id !== publishId || study.selected_candidate_id !== body.candidate_id))) {
+      if (!study?.id || (publishId && (study.id !== publishId || (reject
+          ? !study.candidates?.some(c => c.id === body.candidate_id && c.review?.previous_review)
+          : study.selected_candidate_id !== body.candidate_id)))) {
         throw new Error('unconfirmed');
       }
       state.retry = null;
-      if (publishId) state.message = '已发布。' + publicationHint();
+      if (reject) state.message = '已标记未通过，原评价已保留。';
+      else if (publishId) state.message = '已发布。' + publicationHint();
       else if (body.base_candidate_id) {
         state.drafts.delete(body.base_candidate_id);
         if (body.mode === 'perform') state.drafts.delete('action:' + body.base_candidate_id);
@@ -312,7 +343,7 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
         if (failure.status < 500) state.retry = null;
         // A lost publish response can hide an existing reservation or completed commit.
         // Reconcile with one GET. Retrying publication still needs an explicit click.
-        if (publishId) {
+        if (publishId && !reject) {
           try {
             const {items} = await request(pathFor(state.id));
             if (!current(state)) return;

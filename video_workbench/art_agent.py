@@ -64,6 +64,8 @@ class ArtAgent:
 
 
 class Commission:
+    style_stage = True
+
     def __init__(self, agent, study, index, role, binding, deadline, stopping):
         self.agent, self.study, self.index = agent, study, index
         self.role, self.binding = role, binding
