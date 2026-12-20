@@ -141,6 +141,27 @@ async function closeDirectionPanel(h){
   await h.$('film-direction').emit('toggle');
 }
 
+test('Canvas sheets and two reviews never release a character without a separate decision', async () => {
+  const h=harness(), waiting=directionJob({status:'awaiting_review',phase:'canvas_review',
+    intent:{creation_method:'canvas-author',publish_cast:false},canvas_images:{blind:'b',context:'c'},
+    review_sha256:'b'.repeat(64),character_sha256:'c'.repeat(64),
+    canvas_review:{passed:true,blind:{summary:'第一眼印象',issues:[]},context:{summary:'实景成立',issues:[]}}});
+  await openDirectionPanel(h,[waiting]);
+  assert.equal(h.$('canvas-sheets').hidden,false);
+  assert.equal(h.$('canvas-release').hidden,false);
+  assert.equal(posts(h).length,0);
+  assert.equal(h.$('start-production-run').disabled,true);
+  h.state.transport=()=>({...waiting,phase:'canvas_publication',status:'active'});
+  await h.$('canvas-release').emit('click');
+  assert.equal(posts(h).length,0);
+  h.state.confirmAbandon=true;
+  await h.$('canvas-release').emit('click');
+  assert.deepEqual(posts(h).map(r=>r.options.body),[{approve:true,
+    review_sha256:waiting.review_sha256,character_sha256:waiting.character_sha256}]);
+  assert.equal(h.$('canvas-release').hidden,true);
+  await closeDirectionPanel(h);
+});
+
 test('adopted direction is displayed without a new brief or opt-in, only a lead needs a cast job', async () => {
   assert.doesNotMatch(html,/id="(?:direction-brief|direction-lead|new-direction-[^"]+)"/);
   for (const depth of ['assets','direct']) {
@@ -203,7 +224,7 @@ test('manual Canvas studies require separate consent, cannot publish, and stop a
   assert.match(h.$('direction-status').textContent,/自绘试画中/);
   assert.equal(approve.checked,false);
   assert.deepEqual(posts(h).map(row=>row.options.body),
-    [{expected_revision:4,creation_method:'canvas-author',approve_canvas:true,publish_cast:false}]);
+    [{expected_revision:4,creation_method:'canvas-author',approve_canvas:true,approve_review:true,publish_cast:false}]);
   const waiting={...drawing,status:'awaiting_review',phase:'canvas_review'};
   h.state.transport=()=>({items:[waiting]});
   await h.$('direction-refresh').emit('click');
