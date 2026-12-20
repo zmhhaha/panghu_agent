@@ -240,7 +240,7 @@ def art_sources(context, files, paths):
 
 def _art_direction(value, engines):
     """Creative direction may change in-scene framing, never the film clock."""
-    require(type(value) is dict and set(value) == {'style', 'continuity', 'scene_plan', 'assets', 'components'},
+    require(type(value) is dict and set(value) - {'character_windows'} == {'style', 'continuity', 'scene_plan', 'assets', 'components'},
             'film_module_art_direction_invalid')
     text(value['style'], 10000, empty=True)
     text(value['continuity'], 16000, empty=True)
@@ -474,6 +474,19 @@ def validate_core_task(document):
                           directed=index == 0 or 'art_direction' in document)
     if 'art_direction' in document:
         _art_direction(document['art_direction'], engines)
+        if 'character_windows' in document['art_direction']:
+            windows = document['art_direction']['character_windows']
+            require(character_study(document) and type(windows) is dict and set(windows) in (
+                {'motion'}, {'gait'}, {'contact'}, {'gait','contact'}), 'film_module_character_windows_invalid')
+            length = round((row['end_seconds'] - row['start_seconds'])*24)
+            cuts = [min(length-1, int(s['at']*length+.5)) for s in document['art_direction']['scene_plan']['shots']]
+            for kind, frames in windows.items():
+                require(type(frames) is list and (1 <= len(frames) <= 3 if kind == 'motion'
+                        else len(frames) == (5 if kind == 'gait' else 3))
+                        and all(type(n) is int and 0 <= n < length for n in frames)
+                        and frames == sorted(set(frames))
+                        and not any(frames[0] < cut <= frames[-1] for cut in cuts),
+                        'film_module_character_windows_invalid')
         if character_study(document):
             direction = document['art_direction']
             require(index == 0 and engines == ['canvas'] and document['base_module'] is None

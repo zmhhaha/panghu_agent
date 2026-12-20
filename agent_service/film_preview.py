@@ -287,7 +287,7 @@ class FilmPreview:
             raise ServiceError('film_preview_receipt_mismatch', 409) from None
         if view is not None:
             self.character_views.append(dict(view, output_sha256=row['output_sha256'],
-                frames=row['frames'], image_sha256s=row['image_sha256s']))
+                frames=row['frames'], image_sha256s=row['image_sha256s'], images=images))
         if 'components' in row:
             self.studies.update(art.items())
         elif art:
@@ -321,7 +321,20 @@ class FilmPreview:
                     and (path, painted[path]) not in self.studies):
                 raise ServiceError('film_preview_art_unseen', 409)
         if character_study(self.context):
-            self.character_receipt = dict(output_sha256=checksum, views=self.character_views)
+            path = art_paths(self.context)['character']
+            windows = self.context['art_direction'].get('character_windows', {})
+            selected, seen = [], set()
+            for view in self.character_views:
+                matching = (windows and view['source_sha256'] == painted[path] and view['painted_frames']
+                            and (view['view'] == 'study' or view['output_sha256'] == checksum))
+                if matching and view['view'] == 'scene':
+                    seen.update(view['painted_frames'])
+                # Superseded drafts keep their hashes for transport verification only.
+                selected.append({k:v for k,v in view.items() if k != 'images' or matching})
+            for name, frames in windows.items():
+                if not seen.issuperset(frames):
+                    raise ServiceError('film_character_' + name + '_unseen', 409)
+            self.character_receipt = dict(output_sha256=checksum, views=selected)
 
     def stop(self):
         # Close admission *before* the worker's independent two-UID stop proof.

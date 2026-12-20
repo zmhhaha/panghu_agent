@@ -7,7 +7,7 @@ import time
 import pytest
 
 from agent_service.api import _usage
-from agent_service.character_delivery import KEY, host_usage, verify_delivery
+from agent_service.character_delivery import KEY, host_usage, verify_delivery, without_views
 from agent_service.contracts import ServiceError, canonical_bytes
 from agent_service.contracts import InlineFile, WorkerResult, sign_receipt
 from agent_service.dispatcher import Dispatcher
@@ -33,6 +33,7 @@ def send(run, batches):
 def test_real_browser_to_proxy_ledger_with_mock_upstream(execution, session, tmp_path, chromium, monkeypatch):
     profile, preview, draft = session
     context = commission(preview, draft)
+    context['art_direction']['character_windows'] = {'motion':[4,12]}
     monkeypatch.setattr(preview, '_render', renderer.render)
     raw = canonical_bytes(context)
     task = dict(input_sha256=sha256(raw).hexdigest())
@@ -60,7 +61,16 @@ def test_real_browser_to_proxy_ledger_with_mock_upstream(execution, session, tmp
     send(run, [board['images']])
     reject()
     send(run, [board['images'], scene['images']])
-    verify_delivery(run.store,job,env,usage,files)
+    matched = verify_delivery(run.store,job,env,usage,files)
+    assert matched['job_id']==job['job_id'] and matched['windows']=={'motion':[4,12]}
+    assert [row['images'] for row in matched['views']] == [board['images'], scene['images']]
+    assert without_views(usage) == {'input_tokens':9}
+    bad = deepcopy(usage)
+    bad[KEY]['views'][0]['images'][0] = scene['images'][0]
+    reject(bad)
+    bad = deepcopy(usage)
+    bad[KEY]['views'][1]['painted_frames'] = [4]
+    reject(bad)
     reject(None)
     reject({})
     reject(current=dict(job, attempt_id='other'))
@@ -89,6 +99,59 @@ def test_no_trigger_for_ordinary_frozen_task(execution):
     verify_delivery(run.store, job, run.envelope, None, [])
     with pytest.raises(ServiceError,match='film_character_delivery_unverified'):
         verify_delivery(run.store, job, run.envelope, {KEY: {}}, [])
+
+
+def test_required_windows_must_be_painted_and_seen_on_final_output(session, tmp_path, monkeypatch):
+    import json
+    from test_film_preview import write,event
+    _,preview,draft=session
+    core=commission(preview,draft)
+    core['art_direction']['character_windows']={'gait':[0,3,6,9,12], 'contact':[17,18,19]}
+    base = preview._render
+    def fake(payload):
+        value=json.loads(payload)
+        return dict(base(payload), art_draws={value['art']['paths'][0]:value['frames']})
+    monkeypatch.setattr(preview,'_render',fake)
+    def inspect(frames,**kwargs):
+        request=dict(write(tmp_path,draft),frames=frames,**kwargs)
+        result=preview.request(request)
+        assert 'error' not in result,result
+        preview.observe(event(request,result))
+    inspect([0],components=['character'])
+    inspect([0,3,6,9,12])
+    with pytest.raises(ServiceError,match='contact_unseen'):
+        preview.verify_final()
+    inspect([17,18,19])
+    preview.verify_final()
+    draft['module']['files'][draft['module']['entry']]+='\n// revised shot'
+    inspect([17,18,19])
+    with pytest.raises(ServiceError,match='gait_unseen'):
+        preview.verify_final()
+    assert preview.character_receipt is None
+
+
+def test_private_views_scoped_to_owner_and_output_retention(tmp_path):
+    from fastapi.testclient import TestClient
+    from test_api import create_app,settings,ProfileRegistry,PROFILE,Ready,headers,OTHER,COLLEAGUE,request_body
+    from agent_service.store import Store
+    store=Store('sqlite:///'+str(tmp_path/'private.db'),allow_sqlite=True)
+    store.initialize()
+    store.submit('tenant-a','ppt-service','one',request_body(),PROFILE.pins())
+    job=store.claim(lease_seconds=300)
+    doc=dict(job_id=job['job_id'], attempt_id=job['attempt_id'], payload='x'*100000)
+    url='/v1/jobs/'+job['job_id']
+    with TestClient(create_app(settings(),store,ProfileRegistry([PROFILE]),{'pi':Ready()})) as client:
+        assert client.get(url+'/character-views',headers=headers()).status_code==404
+        store.finish(job['job_id'],job['attempt_id'],job['fence'],dict(state='completed'),[],stopped=True,
+                     character_views=doc)
+        assert 'x'*100 not in client.get(url,headers=headers()).text
+        views=client.get(url+'/character-views',headers=headers())
+        assert views.json()==doc and 'no-store' in views.headers['cache-control']
+        for token in [OTHER,COLLEAGUE]:
+            assert client.get(url+'/character-views',headers=headers(token)).status_code==404
+        store.release_job_resources('tenant-a','ppt-service',job['job_id'],inputs=False,artifacts=True)
+        assert client.get(url+'/character-views',headers=headers()).status_code==404
+    store.engine.dispose()
 
 
 def test_dispatcher_denies_even_a_correctly_signed_worker_without_observations(execution, monkeypatch):

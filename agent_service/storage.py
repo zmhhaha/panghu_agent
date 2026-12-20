@@ -313,6 +313,10 @@ class FileStoreMixin:
             else:
                 conn.execute(update(retention).where(retention.c.job_id == job_id).values(**values))
             kinds = (['job_input', 'job_checkpoint'] if inputs else []) + (['job_output'] if artifacts else [])
+            if artifacts and job['attempt_id']:
+                from .store import character_view_blobs
+                conn.execute(delete(character_view_blobs).where(
+                    character_view_blobs.c.attempt_id == job['attempt_id']))
             if kinds:
                 conn.execute(delete(refs).where(refs.c.owner_id == job_id, refs.c.owner_kind.in_(kinds)))
             return dict(job_id=job_id, **values, deletion_performed=False)

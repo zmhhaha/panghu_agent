@@ -105,6 +105,11 @@ class AgentClient:
     def get_job(self, job_id: str):
         return self._request('GET', '/v1/jobs/' + self._id(job_id))
 
+    def character_views(self, job_id: str):
+        """Verified final study and motion samples for this caller only."""
+        return self._request('GET', '/v1/jobs/' + self._id(job_id) + '/character-views',
+                             limit=4 * 1024 * 1024)
+
     def model_image_evidence(self, job_id: str):
         """Fetch control-measured image transport hashes, never Agent claims."""
         return self._request('GET', '/v1/jobs/' + self._id(job_id) + '/model-image-evidence',

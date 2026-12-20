@@ -420,6 +420,13 @@ def create_app(settings: ApiSettings, store, registry: ProfileRegistry,
         await authorized_job(principal, job_id)
         return await run_in_threadpool(store.get_artifact_manifest, principal.tenant, principal.caller, _id(job_id))
 
+    @app.get('/v1/jobs/{job_id}/character-views')
+    async def character_views(request: Request, job_id: str):
+        principal = request.state.principal
+        await authorized_job(principal, job_id)
+        views = await run_in_threadpool(store.get_character_views, principal.tenant, principal.caller, _id(job_id))
+        return JSONResponse(views, headers={'Cache-Control':'private, no-store'})
+
     @app.get('/v1/jobs/{job_id}/model-image-evidence')
     async def model_image_evidence(request: Request, job_id: str):
         job = await authorized_job(request.state.principal, job_id)

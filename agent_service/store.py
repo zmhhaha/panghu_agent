@@ -74,6 +74,12 @@ attempts = Table(
     Column("outcome", JSON),
     UniqueConstraint("job_id", "fence", name="agent_attempt_fence"),
 )
+character_view_blobs = Table(
+    "agent_character_views", metadata,
+    Column("attempt_id", String(36), ForeignKey("agent_attempts.id"), primary_key=True),
+    Column("sha256", String(64), nullable=False),
+    Column("content", LargeBinary, nullable=False),
+)
 worker_allocations = Table(
     "agent_worker_allocations", metadata,
     Column("attempt_id", String(36), ForeignKey("agent_attempts.id"), primary_key=True),
@@ -1179,8 +1185,9 @@ class Store(FileStoreMixin):
             state = ("cancelled" if row["cancel_requested"] else
                      "timed_out" if row["deadline_at"] <= self.clock() else "failed")
             candidate = allocation["candidate_result"]
+            from .character_delivery import without_views
             outcome = {"state": state, "error_code": "quarantine_stopped",
-                       "usage": candidate.get("usage"), "stop_receipt": candidate.get("stop_receipt"),
+                       "usage": without_views(candidate.get("usage")), "stop_receipt": candidate.get("stop_receipt"),
                        "_service_stop_proven": True}
             row.update(state=state, outcome=outcome)
             conn.execute(update(jobs).where(jobs.c.id == job_id).values(state=state, outcome=outcome))
@@ -1319,7 +1326,7 @@ class Store(FileStoreMixin):
                 return False
             return self._event(conn, row, event_type, payload)
 
-    def finish(self, job_id, attempt_id, fence, outcome, artifacts=None, *, stopped):
+    def finish(self, job_id, attempt_id, fence, outcome, artifacts=None, *, stopped, character_views=None):
         """Trusted controller-only commit, after authenticating exact stop evidence.
 
         ``stopped`` is deliberately not an HTTP callback contract. It must be
@@ -1384,6 +1391,13 @@ class Store(FileStoreMixin):
             final.setdefault("usage", None)
             final.setdefault("stop_receipt", None)
             row.update(state=state, outcome=final)
+            if character_views is not None and state == "completed":
+                raw = canonical_bytes(character_views)
+                if (len(raw) > 4*1024*1024 or character_views.get('attempt_id') != attempt_id
+                        or character_views.get('job_id') != job_id):
+                    raise ServiceError('film_character_delivery_unverified', 409)
+                conn.execute(insert(character_view_blobs).values(attempt_id=attempt_id,
+                             sha256=hashlib.sha256(raw).hexdigest(), content=raw))
             if state in {"completed", "needs_input"}:
                 if checked:
                     conn.execute(insert(globals()["artifacts"]), checked)
@@ -1396,6 +1410,20 @@ class Store(FileStoreMixin):
             if state != "quarantined":
                 conn.execute(update(slot).where(slot.c.id == control['id'], slot.c.job_id == job_id).values(job_id=None))
             return _job(row)
+
+    def get_character_views(self, tenant, caller, job_id):
+        import json
+        with self._tx() as conn:
+            job = self._find(conn, job_id, tenant, caller)
+            if job['state'] != 'completed':
+                raise ServiceError("not_found", 404)
+            row = conn.execute(select(character_view_blobs).where(
+                character_view_blobs.c.attempt_id == job['attempt_id'])).mappings().first()
+            if row is None:
+                raise ServiceError("not_found", 404)
+            if hashlib.sha256(row['content']).hexdigest() != row['sha256']:
+                raise ServiceError('film_character_delivery_unverified', 409)
+            return json.loads(row['content'])
 
     def get_artifacts(self, tenant, caller, job_id):
         with self._tx() as conn:

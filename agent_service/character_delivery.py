@@ -1,9 +1,10 @@
 """Join signed, attempt-local drawing observations to completed transport records.
 
-Only the trusted Worker sees the preview socket; only control has the proxy
-ledger. No scene code, image bytes, artist statements or credentials are copied.
+Only the trusted Worker sees the preview socket. Control joins signed image
+batches to the proxy ledger before retaining final views in private storage.
 """
 from collections import defaultdict
+import base64
 from hashlib import sha256
 import json
 import re
@@ -13,6 +14,13 @@ from .contracts import ServiceError
 
 KEY = '_canvas_character_views_v1'
 SHA = re.compile(r'[a-f0-9]{64}')
+
+
+def without_views(usage):
+    """The signed transport can carry pixels. The ordinary job journal never does."""
+    if isinstance(usage, dict) and KEY in usage:
+        return {k:v for k,v in usage.items() if k != KEY}
+    return usage
 
 
 def _require(condition):
@@ -51,12 +59,13 @@ def _observations(receipt, envelope):
     return {(item, tuple(parts[k] for k in sorted(parts))) for (_, item), parts in groups.items()}
 
 
-def _check_views(manifest, source, receipt, envelope):
+def _check_views(manifest, source, receipt, envelope, windows):
     batches = _observations(receipt, envelope)
     final = manifest['output_sha256']
     views = manifest['views']
     _require(SHA.fullmatch(final) and type(views) is list and 2 <= len(views) <= 4)
-    seen = set()
+    seen, painted, selected = set(), set(), []
+    remaining = 3 * 1024 * 1024
     for row in views:
         frames, images = row['frames'], row['image_sha256s']
         _require(row['view'] in ('study', 'scene') and SHA.fullmatch(row['source_sha256'])
@@ -73,7 +82,26 @@ def _check_views(manifest, source, receipt, envelope):
         if row['source_sha256'] == source and row['painted_frames']:
             if row['view'] == 'study' or row['output_sha256'] == final:
                 seen.add(row['view'])
+                if row['view'] == 'scene':
+                    painted.update(row['painted_frames'])
+                if not windows:
+                    continue  # Existing hashes-only commissions remain replayable.
+                pixels = row['images']
+                _require(type(pixels) is list and len(pixels) == len(images))
+                for data, expected in zip(pixels, images):
+                    _require(type(data) is str and len(data) <= min(174764, remaining))
+                    remaining -= len(data)
+                    jpeg = base64.b64decode(data, validate=True)
+                    _require(len(jpeg) <= 128 * 1024 and jpeg.startswith(b'\xff\xd8\xff')
+                             and jpeg.endswith(b'\xff\xd9') and sha256(jpeg).hexdigest() == expected)
+                selected.append({key:row[key] for key in (
+                    'view','frames','painted_frames','images','image_sha256s','output_sha256','source_sha256')})
     _require(seen == {'study', 'scene'})
+    if windows:
+        _require(all(painted.issuperset(required) for required in windows.values()))
+        return dict(schema='canvas-character-views.v1', job_id=envelope.job_id, attempt_id=envelope.attempt_id,
+            request_sha256=envelope.request_sha256, input_sha256=manifest['input_sha256'],
+            output_sha256=final, source_sha256=source, windows=windows, views=selected)
 
 
 def verify_delivery(store, job, envelope, usage, files):
@@ -102,6 +130,7 @@ def verify_delivery(store, job, envelope, usage, files):
         _require(result['input_sha256'] == checksum)
         path = art_paths(context)['character']
         source = sha256(result['module']['files'][path].encode()).hexdigest()
-        _check_views(manifest, source, image_evidence_for_job(store, job), envelope)
+        return _check_views(manifest, source, image_evidence_for_job(store, job), envelope,
+                            context['art_direction'].get('character_windows'))
     except (KeyError, ValueError, TypeError, StopIteration, AttributeError, RecursionError):
         raise ServiceError('film_character_delivery_unverified', 409) from None

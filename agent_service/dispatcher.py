@@ -233,6 +233,9 @@ class Dispatcher:
                     or sum(len(f['content']) for f in files) > envelope.max_artifact_bytes):
                 return self._quarantine(job, 'worker_artifacts_invalid')
             outcome = result.model_dump(exclude={'artifacts'})
+            views = None
+            from .character_delivery import without_views
+            outcome['usage'] = without_views(outcome.get('usage'))
             if current['cancel_requested']:
                 outcome['state'], files = 'cancelled', []
             elif self.clock() >= job['deadline_at']:
@@ -242,7 +245,7 @@ class Dispatcher:
                     and envelope.profile_revision == '2'):
                 from .character_delivery import verify_delivery
                 try:
-                    verify_delivery(self.store, current, envelope, result.usage, files)
+                    views = verify_delivery(self.store, current, envelope, result.usage, files)
                 except ServiceError as exc:
                     if exc.code != 'film_character_delivery_unverified':
                         raise
@@ -251,7 +254,8 @@ class Dispatcher:
                     outcome.update(state='failed', error_code=exc.code)
             if outcome['state'] not in {'completed', 'needs_input'}:
                 files = []
-            return self.store.finish(job['job_id'], job['attempt_id'], job['fence'], outcome, files, stopped=True)
+            extra = {'character_views':views} if views is not None and outcome['state'] == 'completed' else {}
+            return self.store.finish(job['job_id'], job['attempt_id'], job['fence'], outcome, files, stopped=True, **extra)
         except (ServiceError, ValueError, RecursionError, TypeError) as exc:
             unallocated = self._resolve_uncreated(adapter, envelope, exc)
             if unallocated is not None:
