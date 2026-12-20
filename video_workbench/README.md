@@ -1,5 +1,7 @@
 # 动态视频工作台
 
+角色创作交接请先读[方一鸣实验复盘与证据](docs/canvas-character-experiments-20261220.md)，再读[自绘 Canvas 角色设计与实施顺序](docs/canvas-character-art-direction.md)和[现有正式制作流程](docs/production-art-direction.md)。
+
 2026-11-25：图片、视频学习默认只复现与优化，用户认可具体已生成作品后才显式发起换内容验证，见[流程与API](docs/user-approved-learning-transfer.md)。
 
 2026-11-24主线合并纳入视频学习及场景空间/共享几何实现；源码、历史运行记录和未完成
