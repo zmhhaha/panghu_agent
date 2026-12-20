@@ -117,6 +117,8 @@ def review_context(run,index,relation):
     last = plan['scenes'][index-1]['handoff'] if index else ''
     text = '\n'.join([relation[:950],
         '按实际可见证据检查造型、色彩、动作动机、关节与道具接触。场内机位允许调整，构图改变本身不计为缺陷。',
+        ('同景别比较双侧肩肘腕长度、袖宽和手掌大小。区分躯干遮挡与肢体缩短。检查切镜前后视线、握点和动作方向。'
+         if scene['actor'] else ''),
         '美术要求 ' + guide['style'][:240], '连续性 ' + guide['continuity'][:180],
         '动作 ' + scene['action'][:220], '走位 ' + scene['blocking'][:180],
         '上段预期结束状态 ' + last[:120], '本段预期结束状态 ' + scene['handoff'][:120],

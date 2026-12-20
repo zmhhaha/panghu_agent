@@ -51,8 +51,16 @@ RUNTIME_GUIDE = (
     'drop (0..1 crouch), look (-1..1 local), down (-1..1), blink,talk (0..1), '
     'expression=neutral/happy/focus/wow/worried. Optional hands and feet each take '
     '[trailing,leading] absolute [x,y] pairs, null uses default. Move hips closer if '
-    'targets are out of reach. Returns {arms,legs,head}, each limb has root, joint, tip '
-    '([x,y] in user space) and miss distance. Use arms[1].tip to drive held props; before '
+    'targets are out of reach. The preview checks explicit hand targets and contact=true '
+    'with prop=[x,y] within one design pixel. On a reach error, move the actor or adjust the '
+    'target at the reported frames. farArm defaults to automatic depth. Use farArm="behind" '
+    'for a back swing or "across" for deliberate foreground crossing. '
+    'The elbows are planar hinges. Choose farElbow="out" (default, hands lowered) or '
+    '"down" (arm raised forward) for a shot. Hold the choice across frames. Change at a cut '
+    'or full extension. Keep a single scale for the whole actor. Design separate key poses '
+    'for locomotion, work surfaces and close-up acting. Returns {arms,legs,head}, each limb '
+    'has root, joint, tip ([x,y] in user space) and miss distance. The leading '
+    'arm is on the far side. Mirror with facing, keep hand order. Use arms[1].tip to drive held props; before '
     'grasp require miss near zero. To place a desk between torso and arms, call twice with '
     'part="body" and then part="arms" around the desk. For a held object, deferGrip=true '
     'draws the palm only. Paint the item across the palm, then part="grip" for folded fingers.'
@@ -123,16 +131,26 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False)
 
 
+def shoulder_offset(p, far):
+    """Three-quarter projection relative to the chest, before mirroring."""
+    w = p['shoulders']
+    return (.39*w, 3-.04*w) if far else (-.44*w, 3)
+
+
 def rig_interface(design):
     validated = validate_design(design)
     p = validated['proportions']
     chest_y = p['torso'] + .987 * (p['thigh'] + p['shin']) + 4
     h = chest_y + p['headHeight']
     w = p['shoulders'] + 2 * (p['upperArm'] + p['forearm'])
+
+    def anchor(far):
+        x, y = shoulder_offset(p, far)
+        return [.5+x/w, (p['headHeight']+y)/h]
+
     return dict(
         anchors=dict(ground=[.5, 1], head=[.5, .55 * p['headHeight'] / h],
-                     shoulderL=[.5 - .44*p['shoulders']/w, (p['headHeight']+3)/h],
-                     shoulderR=[.5 + .44*p['shoulders']/w, (p['headHeight']+3)/h]),
+                     shoulderL=anchor(False), shoulderR=anchor(True)),
         appearance=dict(design_sha256=digest(validated), **validated),
         actions={k: {'progress': [0, 1]} for k in _ACTIONS},
         expressions={k: True for k in _EXPRESSIONS + (('pant',) if 'art' in validated else ())},
@@ -251,6 +269,10 @@ def rehearsal_code(design, side=1):
         stage = (_STAGE.replace('TRACKSTOP', str(marks[-1][2])).replace('SIDE', str(side))
                  .replace('TRACK', _encode(marks)).replace('ACTIONS', _encode(_ACTIONS)))
     result = compile_module(checked).replace('export function ', 'function ') + stage
+    # The bounded rehearsal includes both the actor and a baked 96-frame track.
+    # Omit whole-line comments and indentation in this transport only.
+    result = '\n'.join(line.strip() for line in result.splitlines()
+                       if line.strip() and not line.lstrip().startswith('//'))
     validate_code(result)
     return result
 
@@ -265,6 +287,12 @@ def _ik(root, target, a, b, side):
     joint = (root[0]+u*along-v*normal, root[1]+v*along+u*normal)
     tip = (root[0]+u*d, root[1]+v*d)
     return root, joint, tip, abs(d-dist)
+
+
+def _length_error(limb, lengths):
+    root, joint, tip, _ = limb
+    return max(abs(math.dist(point, joint)-length)
+               for point, length in zip((root, tip), lengths))
 
 
 def _preflight_pose(p, mark):
@@ -286,7 +314,8 @@ def _preflight_pose(p, mark):
 
     limbs = []
     for s in (-1, 1):
-        shoulder = cx+s*half, cy+3
+        dx, dy = shoulder_offset(p, s > 0)
+        shoulder = cx+dx, cy+dy
         rest = shoulder[0]+(.34 if s>0 else -.13)*arm, shoulder[1]+(.83 if s>0 else .93)*arm
         u, v = .02-1.04*s*math.sin(angle), 1.36-.98*s*math.sin(angle)
         swing = (shoulder[0]+p['upperArm']*math.sin(u)+p['forearm']*math.sin(v),
@@ -298,7 +327,7 @@ def _preflight_pose(p, mark):
             x, y = blend(target, grasp, reach)
             target = blend((x, y-math.sin(reach*math.pi)*.12*arm),
                            (shoulder[0]+.74*arm, shoulder[1]-.46*arm), lift)
-        arm_joint = _ik(shoulder, target, p['upperArm'], p['forearm'], 1)
+        arm_joint = _ik(shoulder, target, p['upperArm'], p['forearm'], -s)
         pelvis = center+s*half*.5, hip
         kick = run*max(0, s*math.cos(angle))
         heel = (pelvis[0]+(s*.09+.24*s*math.sin(angle)*run-.36*kick)*leg,
@@ -320,9 +349,9 @@ def geometry_report(design):
     for side in (1, -1):
         marks = _walkthrough(p, side)
         for mark in marks:
-            for (root, joint, tip, gap), (a,b) in zip(_preflight_pose(p, mark), targets):
-                max_error = max(max_error, abs(math.dist(root,joint)-a), abs(math.dist(joint,tip)-b))
-                miss = max(miss, gap)
+            for limb, lengths in zip(_preflight_pose(p, mark), targets):
+                max_error = max(max_error, _length_error(limb, lengths))
+                miss = max(miss, limb[3])
         trials.append(dict(side=side, frames=len(marks), approach=marks[-1][2]-marks[0][2],
                            grasp_frame=69, lift_start=73))
     return dict(passed=max_error < 1e-5 and miss < 1e-5,

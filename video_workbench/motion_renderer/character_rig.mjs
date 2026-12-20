@@ -1,18 +1,22 @@
 // The workbench replaces this literal with validated, bounded design data.
 const design = /*design*/null;
 let characterDraws = 0;
+let reachErrors = 0;
+export function characterReachErrorCount(){ return reachErrors; }
 export function characterDrawCount(){ return characterDraws; }
 const P = design.proportions, C = design.palette, F = design.features;
 const mix = (a,b,t)=>a+(b-a)*t, clamp = (x,a=0,b=1)=>Math.min(b,Math.max(a,x));
 const point = (a,x,y)=>[a[0]+x,a[1]+y], blend = (a,b,t)=>a.map((v,i)=>mix(v,b[i],t));
 const arm=P.upperArm+P.forearm, leg=P.thigh+P.shin, half=.44*P.shoulders;
 
-// Keep one elbow/knee branch. Only clamp the target, never the bone lengths.
+// Cut-out parts are rigid in the image plane. Depth changes paint order,
+// never scale. Choose a hinge at shot setup, not from the wrist angle.
 function solve(root,goal,a,b,side){
   const dx=goal[0]-root[0], dy=goal[1]-root[1], dist=Math.hypot(dx,dy);
   const u=dist?dx/dist:0, v=dist?dy/dist:1;
   const d=clamp(dist,Math.abs(a-b)+1e-6,a+b);
-  const along=(a*a-b*b+d*d)/(2*d), normal=side*Math.sqrt(Math.max(0,a*a-along*along));
+  const along=(a*a-b*b+d*d)/(2*d), radius=Math.sqrt(Math.max(0,a*a-along*along));
+  const normal=radius*side;
   return {root, joint:point(root,u*along-v*normal,v*along+u*normal),
           tip:point(root,u*d,v*d), miss:Math.abs(d-dist)};
 }
@@ -32,7 +36,9 @@ function skeleton(o){
   const arms=[], legs=[];
   for (const s of [-1,1]){
     const front=s===1, i=+front, step=s*Math.sin(angle)*run;
-    const shoulder=point(chest,s*half,3), pelvis=[s*half*.5,hip];
+    // Three-quarter view in actor space. Mirror the whole pose, including depth.
+    const shoulder=front?point(chest,.39*P.shoulders,3-.04*P.shoulders):point(chest,-half,3);
+    const pelvis=[s*half*.5,hip];
     const kick=run*Math.max(0,s*Math.cos(angle));
     const foot=point([pelvis[0],-4],(s*.09+.24*step-.36*kick)*leg,-.235*leg*kick);
     const heel=o.feet?.[i];
@@ -51,9 +57,34 @@ function skeleton(o){
       target=blend(target,point(shoulder,.74*arm,-.46*arm),lift);
     }
     const hand=o.hands?.[i];
-    arms.push(solve(shoulder,hand?local(hand):target,P.upperArm,P.forearm,1));
+    const outward=front&&o.farElbow!=='down';
+    arms.push(solve(shoulder,hand?local(hand):target,P.upperArm,P.forearm,outward?-1:1));
   }
   return {arms,legs,head,chest,hip,run,press,reach,lift};
+}
+
+// In actor coordinates the chest and hips define a sheared torso box.
+// Test the upper-arm capsule against its outer side. The centreline emerges
+// through that side continuously, with a radius of overlap at the seam.
+function armLayers(o,arms,chest,hip,run){
+  const [near,far]=arms, r=P.sleeve/2;
+  if(!o.contact&&(o.farArm==='behind'||(!o.farArm&&run>0)))return {back:far,front:[near]};
+  const axis=y=>chest[0]*clamp((hip-y)/(hip-chest[1]));
+  const side=([x,y])=>x-axis(y)-P.shoulders/2;
+  const a=side(far.root), b=side(far.joint);
+  const exit=b>0?b/(b-a):0;
+  // When the wrist comes across the centre line it travels in front,
+  // not through the trunk. Keep the shoulder cap in the rear plane.
+  const across=o.farArm==='across'||far.tip[0]<axis(far.tip[1]);
+  // A lowered elbow can sit entirely behind the shirt. The complete sleeve
+  // is already painted there. Only a split desk pass needs to expose the
+  // part emerging from the far edge over the desk.
+  if(!across&&!o.contact&&b<=0)
+    return {back:far,front:[near],emerging:side(far.tip)>0};
+  const visible=Math.min(1-r/P.upperArm,exit);
+  const forearm={...far,root:blend(far.joint,far.root,visible)};
+  const front=across?[near,forearm]:[forearm,near];
+  return {back:far,front};
 }
 
 function tint(c,n){
@@ -64,6 +95,25 @@ export function drawCharacter(ctx, pose={}){
   const o={...pose,x:pose.x??0,y:pose.y??0,scale:pose.scale??1,facing:pose.facing===-1?-1:1};
   if(!(o.scale>0)||![o.x,o.y,o.scale].every(Number.isFinite)) throw Error('character_pose_invalid');
   const {arms,legs,head,chest,hip,run,press,reach,lift}=skeleton(o);
+  const layers=armLayers(o,arms,chest,hip,run);
+  // Both painters use this order, even across separate desk/prop passes.
+  function compose(armPaint,bodyPaint,headPaint,gripPaint){
+    if(o.part==='grip'){gripPaint();return}
+    if(o.part!=='arms'){armPaint(layers.back);bodyPaint()}
+    if(o.part!=='body'){
+      if(o.part==='arms'&&layers.emerging){
+        const edge=P.shoulders/2, top=edge+chest[0];
+        ctx.save();ctx.beginPath();
+        ctx.moveTo(top,chest[1]-arm);ctx.lineTo(top,chest[1]);
+        ctx.lineTo(edge,hip);ctx.lineTo(edge,hip+arm);
+        ctx.lineTo(top+2*arm,hip+arm);ctx.lineTo(top+2*arm,chest[1]-arm);
+        ctx.clip();armPaint(layers.back);ctx.restore();
+      }
+      for(const limb of layers.front)armPaint(limb);
+      if(reach>.97&&!o.deferGrip)gripPaint();
+    }
+    headPaint();
+  }
   // begin character painter
   const stroke=C.ink, shade=tint(C.top,-34), highlight=tint(C.top,35);
   const expression=o.expression??(lift>.4?'wow':press>.2?'focus':'neutral');
@@ -265,21 +315,13 @@ export function drawCharacter(ctx, pose={}){
     }else path([[m-4,11],[m,expression==='happy'?14:low?9:12],[m+3,11]],stroke,1.4);
     ctx.restore();
   }
-  const swingingBehind=run>0&&Math.sin(Math.PI*2*o.progress)>.12;
-  if(o.part!=='arms'&&o.part!=='grip'){
-    if(swingingBehind)sleeve(arms[1]);
-    body();
-  }
-  if(o.part==='grip')grasp();
-  else if(o.part!=='body') {
-    if(!swingingBehind)sleeve(arms[1]);
-    sleeve(arms[0]);
-    if(reach>.97&&!o.deferGrip)grasp();
-  }
-  if(o.part!=='arms'&&o.part!=='grip')face();
+  compose(sleeve,body,face,grasp);
   ctx.restore();
   // end character painter
   const toWorld=([x,y])=>[o.x+o.scale*o.facing*x,o.y+o.scale*y];
+  const grip=toWorld(arms[1].tip);
+  if(arms.some((b,i)=>o.hands?.[i]&&b.miss>1)||
+     (o.contact&&o.prop&&Math.hypot(grip[0]-o.prop[0],grip[1]-o.prop[1])>o.scale))reachErrors++;
   if(((typeof CanvasRenderingContext2D!=='undefined'&&ctx instanceof CanvasRenderingContext2D)||
       (typeof OffscreenCanvasRenderingContext2D!=='undefined'&&ctx instanceof OffscreenCanvasRenderingContext2D))&&
       ctx.globalAlpha>0&&ctx.canvas.width&&ctx.canvas.height){

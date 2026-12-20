@@ -67,6 +67,7 @@ class Commission:
     def __init__(self, agent, study, index, role, binding, deadline, stopping):
         self.agent, self.study, self.index = agent, study, index
         self.role, self.binding = role, binding
+        self.reference = None
         self.deadline, self.stopping, self.sequence = deadline, stopping, 0
 
     def execute(self, mode, system, task, poster):

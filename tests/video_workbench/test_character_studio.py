@@ -43,7 +43,9 @@ def test_approved_artwork_rehearsal_and_repair_keep_exact_design(painted, monkey
     corrected['keys'][2][1] = 'worried'
     model = Model(keys(), FAIL, corrected, PASS)
     role = studio.perform_artwork('storybook', 0, base=painted, client=model)
-    assert [p[0] for p in model.prompts] == [studio.acting.ACTING_PROMPT, studio.acting.ACTING_REVIEW]*2
+    from video_workbench import character_quality
+    assert [p[0] for p in model.prompts] == [studio.acting.ACTING_PROMPT + character_quality.CRAFT,
+                                            studio.acting.ACTING_REVIEW + character_quality.STANDARD]*2
     assert all(row[2] for row in model.prompts)
     assert model.prompts[2][1]['review'] == FAIL
     assert role['design'] == dict(painted['design'], acting=corrected)

@@ -264,6 +264,10 @@ def test_only_selected_artwork_reaches_acting_and_publication(studio, directors,
     # The API hands the exact design to the rig and keeps the chosen source ID in Git metadata.
     from video_workbench import character_rig
     monkeypatch.setattr(character_rig, 'rig_interface', lambda design: dict(hair=design['art']['hair']))
+    # Do not publish an older rehearsal with a newer painter's interface.
+    monkeypatch.setattr(character_rig, 'compile_module', lambda design: 'export const actor = 2')
+    assert c.post(path+'/'+revised['id']+'/publish', json=dict(candidate_id=child['id'])).status_code == 409
+    monkeypatch.setattr(character_rig, 'compile_module', lambda design: 'export const actor = 1')
     assert c.post(path+'/'+revised['id']+'/publish', json=dict(candidate_id=child['id'])).status_code == 200
     lock = s.lock_for('local-developer', pid, child['id'])
     assert lock['modules']['character']['source']['artwork_candidate_id'] == selected_id

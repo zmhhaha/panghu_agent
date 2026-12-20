@@ -109,3 +109,75 @@ def test_real_canvas_actor_requires_observed_draw_in_final_draft(chromium, sessi
         preview.verify_final()
     write(tmp_path, draft)
     preview.verify_final()
+
+
+def test_reach_feedback_blocks_only_the_observed_draft(chromium, session, tmp_path, monkeypatch):
+    from video_workbench.character_rig import compile_module, example_design
+    _, preview, draft = session
+    identity(preview.context, compile_module(example_design()))
+    monkeypatch.setattr(preview, '_render', renderer.render)
+    module = draft['module']
+    module['assets'] = [ASSET]
+    module['files'][module['entry']] = """
+        import {drawCharacter} from '/project/ASSET';
+        let ctx;
+        export function mount(root) {
+          const c = document.createElement('canvas'); c.width=1280; c.height=720;
+          root.appendChild(c); ctx=c.getContext('2d');
+        }
+        export function renderAt(f) {
+          const x = f.local_frame===4 ? 1100 : 760;
+          drawCharacter(ctx,{x:640,y:620,scale:3,hands:[null,[x,400]],
+            contact:f.local_frame===6,prop:[770,400]});
+        }
+        export function dispose() {}
+    """.replace('ASSET', ASSET)
+    request = write(tmp_path, draft)
+    clean = dict(request, frames=[2])
+    preview.observe(event(clean, preview.request(clean)))
+    preview.verify_final()
+    failed = dict(request, frames=[2,4,5,6])
+    assert preview.request(failed) == {'error': 'preview_hand_target_miss_adjust_pose_frames_4_6'}
+    assert preview.remaining == 2 and not preview.pending
+    preview.observe(event(clean, preview.request(clean)))
+    with pytest.raises(ServiceError, match='film_preview_hand_target_miss'):
+        preview.verify_final()
+    module['files'][module['entry']] = module['files'][module['entry']].replace('1100', '730').replace('770', '760')
+    repaired = dict(write(tmp_path, draft), frames=failed['frames'])
+    preview.observe(event(repaired, preview.request(repaired)))
+    preview.verify_final()
+
+
+def test_older_locked_character_with_only_a_draw_counter(chromium, session, tmp_path, monkeypatch):
+    _, preview, draft = session
+    identity(preview.context, """
+        let count=0;
+        export function characterDrawCount() { return count; }
+        export function drawCharacter(ctx) { ctx.fillRect(1,1,25,25); count++; }
+    """)
+    module = draft['module']
+    module['assets'] = [ASSET]
+    module['files'][module['entry']] = """
+        import {drawCharacter} from '/project/ASSET';
+        let ctx;
+        export function mount(root) {
+          const c = document.createElement('canvas'); root.appendChild(c); ctx=c.getContext('2d');
+        }
+        export function renderAt() { drawCharacter(ctx); }
+        export function dispose() {}
+    """.replace('ASSET', ASSET)
+    monkeypatch.setattr(preview, '_render', renderer.render)
+    request = write(tmp_path, draft)
+    preview.observe(event(request, preview.request(request)))
+    preview.verify_final()
+
+
+@pytest.mark.parametrize('missed', [[], [True], [9], [2,2], [4,2], ['4']])
+def test_reach_feedback_accepts_only_requested_frames(session, tmp_path, monkeypatch, missed):
+    _, preview, draft = session
+    identity(preview.context, 'test code')
+    draft['module']['assets'] = [ASSET]
+    render = preview._render
+    monkeypatch.setattr(preview, '_render', lambda data: dict(render(data), character_reach_errors=missed))
+    assert preview.request(write(tmp_path, draft)) == {'error': 'preview_renderer_unavailable'}
+    assert not preview.pending and not preview.unreachable_drafts

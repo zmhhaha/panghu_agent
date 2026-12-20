@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
-from . import character_author, character_rig
+from . import character_author, character_quality, character_rig
 from .art_library import SCHEMA, validate_lock
 from .production_layers import require
 
@@ -37,7 +37,8 @@ def package(pid, candidate):
     source = candidate['source']
     design = candidate['design']
     require(sha256(source).hexdigest() == candidate['source_sha256'] ==
-            candidate['geometry']['module_sha256'] and digest(design) == candidate['design_sha256'],
+            candidate['geometry']['module_sha256'] and digest(design) == candidate['design_sha256']
+            and source == character_rig.compile_module(design).encode(),
             'character_snapshot_changed', 409)
     files = {'character.mjs': source, 'design.json': canonical_bytes(design)}
     guide = character_rig.RUNTIME_GUIDE
@@ -245,7 +246,7 @@ class CharacterStudies:
             require(matches_published_character(db,owner,pid,lock),'character_snapshot_changed',409)
             return lock
 
-    def _generate(self, body, index, base, previous, *, study_id, deadline):
+    def _generate(self, body, index, base, previous, *, study_id, deadline, reference=None):
         mode = body.get('mode', 'classic')
         generate = self.author
         if mode == 'artwork':
@@ -261,6 +262,8 @@ class CharacterStudies:
         options = {'story_action': body['story_action']} if body.get('story_action') else {}
         if self.agent is not None and (mode != 'classic' or self.author is character_author.author):
             options['client'] = self.agent.bind(study_id,index,mode,deadline,self.stopping)
+            if reference:
+                options['client'].reference = reference
         candidate = generate(body['brief'], index, base=base, feedback=body.get('feedback'), previous=previous,
                              **options)
         require(candidate.get('kind', 'classic') == _KINDS[mode], 'character_candidate_kind_invalid', 409)
@@ -287,7 +290,7 @@ class CharacterStudies:
             db.execute("UPDATE character_studies SET status='running', deadline=? WHERE id=?",
                        (deadline,sid))
         body = json.loads(raw)
-        previous = error = None
+        previous = error = reference = None
         interrupted = False
         for index in range(body['count']):
             try:
@@ -295,7 +298,9 @@ class CharacterStudies:
                     self.store._project(db,owner,pid)
                     base = (self._draft(db, owner, pid, body['base_candidate_id'], request=body)
                             if 'base_candidate_id' in body else None)
-                c = self._generate(body,index,base,previous,study_id=sid,deadline=deadline)
+                if reference is None:
+                    reference = character_quality.load_reference(self.repository, pid)
+                c = self._generate(body,index,base,previous,study_id=sid,deadline=deadline,reference=reference)
                 blobs = [c.pop(key) for key in ('poster','video','source')]
                 with self.store.transaction() as db:
                     self.store._project(db,owner,pid)

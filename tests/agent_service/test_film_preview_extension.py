@@ -219,6 +219,9 @@ def test_busy_cancel_bad_host_data_and_controlled_errors():
     await assert.rejects(call('render_preview', {}, cancel.signal), /cancelled/);
     reply = async () => ({error:'preview_policy_blocked'});
     await assert.rejects(call('render_preview'), /film_preview_policy_blocked/);
+    const miss = 'preview_hand_target_miss_adjust_pose_frames_1434_1435_1436_1437_1438_1439';
+    reply = async () => ({error:miss});
+    await assert.rejects(call('render_preview'), {message:'film_' + miss});
     reply = async () => ({remaining:2,images:['invalid']});
     await assert.rejects(call('inspect_frames', {frames:[1]}), /bad_image/);
     reply = async () => ({remaining:2,images:[jpeg(1,131073)]});

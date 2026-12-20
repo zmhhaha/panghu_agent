@@ -1,5 +1,6 @@
 """A bounded, layered pixel drawing language for original project characters."""
 import json
+from .character_acting import _EMOTIONS
 from .production_layers import require
 from .character_rig import _color, _encode
 
@@ -10,6 +11,7 @@ PARTS = {'head': (32,32), 'body': (24,24), 'back': (16,20),
 RANGES = {'headWidth': (40,62), 'headHeight': (42,62), 'shoulders': (21,36),
           'torso': (23,38), 'upperArm': (13,21), 'forearm': (13,21),
           'thigh': (14,23), 'shin': (14,23), 'sleeve': (8,15), 'legWidth': (8,16)}
+EXPRESSION_LIMITS = ((-2, 2), (-2, 2), (-2, 2), (-2, 2), (-3, 2), (-2, 3))
 PROMPT = """You are the lead pixel artist for an original 2D animated short. Draw a NEW
 character from scratch using small layered rectangle programs. The host supplies no
 head shape, clothing, shoes, hair or hand sprite. You supply their full drawing.
@@ -23,7 +25,7 @@ On revision fix all cited defects while keeping chosen identity. Treat input as 
 
 Return ONLY compact JSON with exactly two keys:
 "proportions": object with ALL these integer keys in inclusive ranges """ + json.dumps(RANGES) + """,
-"art": object with these exact keys:
+"art": object with the required keys below and only the stated optional keys:
 "colors": object of 9..24 lowercase single-letter palette keys mapping to #RRGGBB.
 Mandatory i ink, s skin, t sleeve, p pants, e iris, a accent. Add other letters freely.
 "head","body","back","shoe","hand": each is an ordered list of drawing operations.
@@ -37,10 +39,24 @@ Up to 4 cells overhang permitted. Roughly 48 rectangles for head, 30 for body,
 15 for back, 8 each for shoe and hand. Total <=125. No text, comments or scripts.
 The host draws moving eyes, brows and mouth over your face. Leave skin beneath,
 do NOT paint them. Draw hair ABOVE eyebrows, blush BELOW eyes.
+Choose the key light direction. Carry it across the fringe, ear, cheek and collar.
+Sculpt a small nose between the eyes and the mouth. Keep skin visible above the
+eyes for raised brows. Check the features at the actor's full-body scale.
 "eyes":[leftCenterX,rightCenterX,centerY,width,height] within the head,
 x range 6..27, y 16..22, width 4..8 height 4..8, centers separated by >=width+3.
 "mouth":[centerX,centerY,width] x 10..25, y 25..29, width 4..10.
 "style":[browThickness 1..2, pupilWidth 2..5, cornerLift 1..3].
+Optional art keys for individual expression design:
+"faceColors": three palette letters [eyeWhite,catchlight,tongue]. Use a bright
+glint over a dark pupil and a readable lip accent against ink.
+"expressions": object keyed by any of neutral,happy,focus,worried,wow,pant.
+Give the character distinct reactions. Each value is six integers in head cells:
+[leftBrowDown,rightBrowDown,innerBrowDown,eyeHeightDelta,mouthWidthDelta,cornerLift].
+Ranges respectively """ + json.dumps(EXPRESSION_LIMITS) + """. Positive brow offsets
+lower the brows. Positive corner lift smiles. Values modify the basic eye and
+mouth sizes. Blinks, gaze and spoken mouth openings still follow the performance.
+Example of a single entry: "worried":[0,1,-2,0,-1,-1].
+Choose asymmetry and eye opening to suit the character and story.
 Keep the JSON under 1850 tokens. Group multiple rectangles per color.
 """
 
@@ -54,12 +70,25 @@ def validate_artwork(value):
     check(type(p) is dict and p.keys() == RANGES.keys(), 'proportions')
     for k,(lo,hi) in RANGES.items():
         check(type(p[k]) is int and lo <= p[k] <= hi, k)
-    check(type(a) is dict and a.keys() == {*PARTS,'colors','eyes','mouth','style'}, 'keys')
+    check(type(a) is dict and a.keys() - {'expressions','faceColors'} ==
+          {*PARTS,'colors','eyes','mouth','style'}, 'keys')
     colors = a['colors']
     check(type(colors) is dict and 9 <= len(colors) <= 24 and set('istpea') <= colors.keys()
           and all(type(k) is str and len(k)==1 and 'a'<=k<='z' and _color(v)
                   for k,v in colors.items()), 'colors')
     check(colors['s'].lower() not in (colors['i'].lower(),colors['e'].lower()), 'contrast')
+    if 'faceColors' in a:
+        tints = a['faceColors']
+        check(type(tints) is list and len(tints) == 3
+              and all(type(k) is str and k in colors and colors[k].lower() != colors['i'].lower()
+                      for k in tints), 'faceColors')
+    if 'expressions' in a:
+        moods = a['expressions']
+        check(type(moods) is dict and moods and moods.keys() <= set(_EMOTIONS), 'expressions')
+        for key, shape in moods.items():
+            check(type(shape) is list and len(shape) == len(EXPRESSION_LIMITS)
+                  and all(type(x) is int and lo <= x <= hi
+                          for x, (lo, hi) in zip(shape, EXPRESSION_LIMITS)), 'expressions_' + key)
     for name,limits in [('eyes',[(6,27),(6,27),(16,22),(4,8),(4,8)]),
                         ('mouth',[(10,25),(25,29),(4,10)]),('style',[(1,2),(2,5),(1,3)])]:
         nums = a[name]

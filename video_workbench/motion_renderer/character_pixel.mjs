@@ -40,41 +40,52 @@ function portrait(){
   const pixel=(u,v,w,h,c)=>box(x+u*sx,y+v*sy,w*sx,h*sy,c);
   const e=face.expression??(lift>.35?'wow':press>.3?'focus':'neutral');
   const wow=e==='wow',joy=e==='happy',focus=e==='focus',tense=e==='worried',pant=e==='pant';
+  const shape=Array.isArray(art.expressions?.[e])?art.expressions[e]:null;
+  const [white,glint,tongue]=art.faceColors?.map(k=>pal[k])??['#fff9e8','#fffef0','#ff8077'];
   const look=clamp(face.look??.45,-1,1),down=clamp(face.down??0,-1,1);
   const blink=clamp(face.blink??0),brow=face.brow??0;
+  const heightOpen=clamp(height+(shape?.[3]??(wow?1:focus||joy||pant?-1:0)),3,10);
+  const bottom=cy+R(.5*height);
   for(const ex of [left,right]){
     const far=ex===right,w=width-(far?1:0),l=ex-(w>>1);
-    const heightOpen=clamp(height+(wow?1:focus||joy||pant?-1:0),3,9);
-    const h=R(heightOpen*(1-blink)),v=cy+R(.5*height)-h;
-    const by=cy-(height>>1)-2+R(brow)+(wow?-1:0)-bx;
-    const tilt=(focus?1:tense||pant?-1:0)*(far?-1:1);
-    pixel(l,by,Math.ceil(w/2),bx,ink);pixel(ex,by+tilt,Math.ceil(w/2),bx,ink);
+    const h=R(heightOpen*(1-blink)),v=bottom-h;
+    const by=cy-(height>>1)-2+R(brow)+(shape?shape[+far]-1:wow?-1:0)-bx;
+    const tilt=shape?.[2]??(focus?1:tense||pant?-1:0);
+    // Keep the brow off the lid even on a wide-eyed reaction. A blink
+    // must not drag the brow down along with the closing eye.
+    const base=shape?Math.min(by,bottom-heightOpen-2-bx-Math.max(0,tilt)):by;
+    const outer=shape?base:by-(far?tilt:0);
+    const inner=outer+tilt, span=Math.ceil(w/2);
+    pixel(l,far?inner:outer,span,bx,ink);
+    pixel(ex,far?outer:inner,span,bx,ink);
+    if(shape&&Math.abs(tilt)>bx)pixel(ex,Math.min(inner,outer)+1,1,1,ink);
     if(h<2){
       pixel(l,v-1,w,1,ink);pixel(l+1,v,w-2,1,tint(pal.s,-60));
       continue;
     }
-    pixel(l,v,w,h,'#fff9e8');pixel(l,v-1,w,1,ink);
+    pixel(l,v,w,h,white);pixel(l,v-1,w,1,ink);
     const iw=Math.min(w-1,pw),ih=Math.min(h,Math.max(2,h-(wow?1:2)));
     const u=l+R((w-iw)*(look+1)/2),t=v+R((h-ih)*(1+down)/2);
     pixel(u,t,iw,ih,ink);
     if(ih>=4){
       pixel(u,t+ih-2,iw,2,pal.e);pixel(u+1,t+ih-1,iw-2,1,tint(pal.e,56));
-      pixel(u,t,Math.min(2,iw-1),2,'#fffef0');
+      pixel(u,t,Math.min(2,iw-1),2,glint);
       if(wow||joy)pixel(u+iw-1,t+ih-2,1,1,'#fff5af');
     }
     if(joy)pixel(l,v+h-1,w,1,pal.s);
   }
   const [mx,anchor,mw]=art.mouth;
   const open=clamp(face.talk??face.mouth??(joy?.8:wow?1:pant?.55:0));
-  const w=wow||pant?Math.max(3,R(mw*.55)):mw;
+  const w=shape?Math.max(3,mw+shape[4]):wow||pant?Math.max(3,R(mw*.55)):mw;
   const l=mx-(w>>1),h=R(open*(wow?4:3)),my=Math.min(anchor,30-h);
-  const liftCorner=joy?corner:tense?-1:focus?0:1;
+  let liftCorner=shape?.[5]??(joy?corner:tense?-1:focus?0:1);
+  if(shape)liftCorner=Math.min(liftCorner,Math.max(0,my-bottom-1));
   pixel(l,my-1,w,h+1,ink);
-  if(!wow&&!pant&&liftCorner){
+  if((shape||!wow&&!pant)&&liftCorner){
     for(const u of [l-1,l+w])pixel(u,my-1-Math.max(liftCorner,0),1,Math.abs(liftCorner)+1,ink);
   }
   if(h>=2){
-    pixel(l+1,my+h-2,w-2,1,'#ff8077');
+    pixel(l+1,my+h-2,w-2,1,tongue);
     if(joy)pixel(l+1,my-1,w-2,1,'#fffcdf');
   }
 }
@@ -89,20 +100,59 @@ function limb(b,w,c){
     }
   }
 }
+// Rasterise a tapered sleeve to the wrist. The hand target is the palm,
+// not the centre of a square sleeve cap.
+function sleeve(b,w,back){
+  const [x,y]=b.tip,[ex,ey]=b.joint;
+  const d=Math.hypot(x-ex,y-ey)||1;
+  const k=Math.min(.65,w*.57/d), wrist=blend(b.tip,b.joint,k);
+  const shade=tint(pal.t,back?-18:0);
+  function dab(p,r,c){
+    const a=R(p[0]),v=R(p[1]),m=Math.max(1,R(r)),e=Math.max(1,R(.48*m));
+    box(a-m,v-e,2*m,2*e,c);
+    box(a-e,v-m,2*e,2*m,c);
+    if(m>2)box(a-m+1,v-m+1,2*m-2,2*m-2,c);
+  }
+  function span(a,z,r,t,c,offset){
+    const n=Math.ceil(Math.hypot(a[0]-z[0],a[1]-z[1]));
+    for(let i=0;i<=n;i++){
+      const u=i/(n||1);
+      dab(point(blend(a,z,u),offset,offset),mix(r,t,u),c);
+    }
+  }
+  for(const [pad,off,c] of [[1.3,0,ink],[0,0,tint(shade,-35)],[-1,-1,shade]]){
+    span(b.root,b.joint,w*.52+pad,w*.45+pad,c,off);
+    span(b.joint,wrist,w*.45+pad,w*.36+pad,c,off);
+  }
+  span(blend(b.root,b.joint,.2),blend(b.root,b.joint,.66),1,1,tint(shade,39),-w*.21);
+  span(blend(b.joint,wrist,.22),blend(b.joint,wrist,.72),1,1,tint(shade,35),-w*.24);
+  const n=[(y-ey)/d,(ex-x)/d],r=w*.28;
+  const rim=t=>point(wrist,n[0]*t,n[1]*t);
+  span(rim(-r),rim(r),2,2,ink,0);
+  span(rim(-r),rim(r),1,1,tint(shade,-31),0);
+}
 function hand(b,grip=false){
-  const [x,y]=b.tip,w=P.sleeve;
-  if(!grip)limb(b,w,pal.t);
-  const flat=press>.9&&(b===arms[0]||reach<.25);
-  const h=flat?8:w+2;
-  paint('hand',x-w/2,y-h/2,(w+(flat?5:2))/8,h/8);
+  const [x,y]=b.tip,back=b!==arms[0],w=P.sleeve*.86;
+  if(!grip)sleeve(b,w,back);
+  const flat=press>.9&&(!back||reach<.25);
+  if(flat){
+    const side=back?-1:1;
+    const px=(a,z,u,h,c)=>box(x+(side>0?a:-a-u),y+z,u,h,c);
+    const fold=tint(pal.s,-53);
+    px(-6,-3,11,8,ink);px(-4,-5,7,3,ink);
+    px(3,-2,5,6,ink);px(7,0,2,3,ink);
+    px(-4,-2,8,5,pal.s);px(-3,-3,6,4,pal.s);
+    px(3,0,4,2,pal.s);px(-4,2,8,1,fold);
+    px(1,1,5,1,fold);px(-3,-2,5,2,tint(pal.s,32));
+    return;
+  }
+  paint('hand',x-w/2,y-w/2,(w+2)/8,(w+2)/8);
   if(grip){
     box(x-4,y-3,7,3,pal.s);box(x-4,y-3,5,1,tint(pal.s,34));
     for(const dy of [-2,1])box(x+2,y+dy,3,1,tint(pal.s,-49));
   }
 }
-const behind=run>0&&Math.sin(o.progress*2*Math.PI)>.12;
-if(o.part!=='arms'&&o.part!=='grip'){
-  if(behind)hand(arms[1]);
+function body(){
   const l=P.legWidth;
   box(-half*.5-l/2,hip-4,half+l,10,ink);
   for(const b of [legs[1],legs[0]]){
@@ -115,13 +165,5 @@ if(o.part!=='arms'&&o.part!=='grip'){
   paint('back',backX-13,chest[1]+1+R(run*Math.sin((o.progress??0)*4*Math.PI)*2),1.5,1.5);
   paint('body',chest[0]-w/2,chest[1]-3,w/24,(hip-chest[1]+7)/24,-chest[0]/24);
 }
-if(o.part==='grip')hand(arms[1],true);
-else if(o.part!=='body'){
-  if(!behind)hand(arms[1]);
-  hand(arms[0]);
-  if(reach>.97&&!o.deferGrip)hand(arms[1],true);
-}
-// The split pass draws the arms over the desk. Restore the face above the
-// shoulder cap, matching the single-pass depth order, then layer props.
-if(o.part!=='grip')portrait();
+compose(hand,body,portrait,()=>hand(arms[1],true));
 ctx.restore();

@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 from .character_acting import FACE_KEYS
-from .character_rig import _color, _ease, _encode, _ik
+from .character_rig import _color, _ease, _encode, _ik, _length_error, shoulder_offset
 from .production_layers import require
 
 
@@ -33,7 +33,9 @@ pixels is 1..18 rectangles ["#RRGGBB",dx,dy,width,height] in drawing order relat
 the grip. Use positive sizes, edges within [-30,30], include the origin and stay on screen.
 On repair use geometry and visible evidence to fix timing and missed targets. Move the
 actor closer if the object must stay put. Do not change the approved character."""
-REVIEW = "Twelve chronological scene and face pairs depict the requested story action on a plain background."
+REVIEW = ("Twelve chronological scene and upper-body pairs show the action. Check the far shoulder "
+          "stays behind the chest while the forearm can reach in front. Flag a sleeve crossing the "
+          "chest from the neck, disconnected elbows or sliding grips. Cite the frames.")
 GUIDE = (
     ' For the approved story beat this module also exports storyPose(frame) and '
     'drawStoryProp(ctx, frame). Use 0..95 at 24 fps, in 320x180 design space. '
@@ -47,8 +49,9 @@ GUIDE = (
 
 def dimensions(p):
     arm = p['upperArm'] + p['forearm']
-    return dict(shoulderX=round(.44*p['shoulders'], 2),
-                shoulderY=round(165 - .987*(p['thigh'] + p['shin']) - p['torso'], 2),
+    dx, dy = shoulder_offset(p, True)
+    return dict(shoulderX=round(dx, 2),
+                shoulderY=round(162+dy - .987*(p['thigh'] + p['shin']) - p['torso'], 2),
                 leanShift=round(.36*p['torso'], 2),
                 minReach=abs(p['upperArm']-p['forearm'])+2, maxReach=arm-2)
 
@@ -145,11 +148,12 @@ def track(design):
         pose, x0, x1, t = _sample(motion['poses'], frame)
         x, lean, drop = map(round, pose[:3])
         chest = x + .36*p['torso']*lean/100
-        shoulder_y = 165 - .987*leg - p['torso'] + (4*drop + 3*lean)/100
+        chest_y = 162 - .987*leg - p['torso'] + (4*drop + 3*lean)/100
         hands = []
-        for i, sign in enumerate((-1, 1)):
+        for i in range(2):
+            sx, sy = shoulder_offset(p, i == 1)
             dx, dy = pose[3+2*i:5+2*i]
-            hands.extend((chest+sign*half+dx*arm/100, shoulder_y+dy*arm/100))
+            hands.extend((chest+sx+dx*arm/100, chest_y+sy+dy*arm/100))
         target = []
         if motion['prop']:
             path = motion['prop']['path']
@@ -167,7 +171,8 @@ def skeleton(p, row):
     hip = 162 - .987*(p['thigh']+p['shin']) + 4*drop
     limbs = []
     for i, sign in enumerate((-1, 1)):
-        shoulder = (x+.36*p['torso']*lean+sign*half, hip-p['torso']+3*lean+3)
+        dx, dy = shoulder_offset(p, i == 1)
+        shoulder = (x+.36*p['torso']*lean+dx, hip-p['torso']+3*lean+dy)
         pelvis = (x+sign*.5*half, hip)
         hand = row[3+2*i]/10, row[4+2*i]/10
         foot = row[7+2*i]/10, row[8+2*i]/10
@@ -186,8 +191,9 @@ def geometry(design):
     rows = track(design)
     for frame, row in enumerate(rows):
         limbs = skeleton(p, row)
-        for i, ((root, joint, tip, gap), (a, b)) in enumerate(zip(limbs, targets)):
-            error = max(error, abs(math.dist(root, joint)-a), abs(math.dist(joint, tip)-b))
+        for i, (limb, lengths) in enumerate(zip(limbs, targets)):
+            root, _, _, gap = limb
+            error = max(error, _length_error(limb, lengths))
             if gap > miss:
                 miss = gap
                 worst = dict(frame=frame, limb=('left_arm','left_leg','right_arm','right_leg')[i],

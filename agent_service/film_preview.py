@@ -58,6 +58,7 @@ class FilmPreview:
         self.remaining = RENDERS
         self.pending, self.unavailable = [], set()
         self.character_draws = {}
+        self.unreachable_drafts = set()
         self.studies = set()
         self.scene_draws = {}
         self.closed = threading.Event()
@@ -192,6 +193,18 @@ class FilmPreview:
                     or any(type(n) is not int or n not in frames for n in seen)
                     for name, seen in drawn.items()):
                 raise ValueError()
+            if 'character_reach_errors' in result:
+                missed = result['character_reach_errors']
+                if (not characters or not characters['required']
+                        or type(missed) is not list or not 1 <= len(missed) <= len(frames)
+                        or any(type(n) is not int or n not in frames for n in missed)
+                        or missed != sorted(set(missed))):
+                    raise ValueError()
+                # Remember observed failures even if the agent previews a different
+                # window of the same draft. The Pi error channel accepts 70 suffix
+                # characters, enough for all six local frame numbers.
+                self.unreachable_drafts.add(checksum)
+                return dict(error='preview_hand_target_miss_adjust_pose_frames_' + '_'.join(map(str, missed)))
             row = dict(output_sha256=checksum, frames=frames, image_sha256s=_image_hashes(images))
             art_draws = result.get('art_draws', {})
             if type(art_draws) is not dict or any(
@@ -276,6 +289,8 @@ class FilmPreview:
 
     def verify_final(self):
         checksum = sha256(_read(self.workspace, 'output.json', OUTPUT_MAX_BYTES)).hexdigest()
+        if checksum in self.unreachable_drafts:
+            raise ServiceError('film_preview_hand_target_miss', 409)
         if checksum not in self.unavailable and not any(
                 row['output_sha256'] == checksum and 'components' not in row
                 for row in self.profile.film_preview_receipts):

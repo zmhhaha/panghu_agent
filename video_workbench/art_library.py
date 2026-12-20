@@ -429,7 +429,11 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
             ('\nDirected scene. ' if 'art_direction' in core else '\nFirst-shot character trial. ')
             + 'Select Canvas and draw every locked Canvas character in '
             'the active scene. Call drawCharacter in renderAt with the shot pose. Preview frames '
-            'showing the characters before submission. Use only character and built-in preview assets.')
+            'showing the characters before submission. Use only character and built-in preview assets. '
+            'Stage the whole composition before animating. Define a readable silhouette for each '
+            'shot, with separate blocking for locomotion, interactions and reaction close-ups when '
+            'needed. Compose the set around reachable marks. Keep the actor model and the object '
+            'contact across cuts. Inspect the anticipation, contact and release in context.')
     if sources:
         core['constraints']['online_characters'] = dict(sources=sources, required=require_online_character)
     require(len(core['scene']['instruction']) <= 16000,

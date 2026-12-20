@@ -271,9 +271,10 @@ LOAD = """async ({entry, frames, guard, required}) => {
     const observe = installFilmRealmGuard(frames[0].engine);
     const counters = [];
     for (const url of required) {
-      const {characterDrawCount} = await import(url);
+      const {characterDrawCount, characterReachErrorCount} = await import(url);
       if (typeof characterDrawCount !== 'function') throw Error();
-      counters.push({ read: characterDrawCount });
+      // Older locked characters and the art probe only export the draw counter.
+      counters.push({ read: characterDrawCount, reach: characterReachErrorCount });
     }
     const module = await import(entry);
     for (const key of ['mount', 'renderAt', 'dispose'])
@@ -281,12 +282,20 @@ LOAD = """async ({entry, frames, guard, required}) => {
     Object.defineProperty(window, '__scene', {value: Object.freeze({
       async mount() { await module.mount(root, frames[0]); await document.fonts.ready; },
       async render(i) {
-        for (let j = 0; j < counters.length; j++) counters[j].before = counters[j].read();
+        for (let j = 0; j < counters.length; j++) {
+          const counter = counters[j];
+          counter.before = counter.read();
+          counter.misses = counter.reach?.();
+        }
         await module.renderAt(frames[i]); await document.fonts.ready; observe();
         const draws = [];
-        for (let j = 0; j < counters.length; j++)
-          draws[j] = counters[j].read() > counters[j].before;
-        return draws;
+        let missed = false;
+        for (let j = 0; j < counters.length; j++) {
+          const counter = counters[j];
+          draws[j] = counter.read() > counter.before;
+          if (counter.reach && counter.reach() > counter.misses) missed = true;
+        }
+        return {draws, missed};
       },
       async dispose() { await module.dispose(); }
     })});
@@ -305,11 +314,13 @@ def _capture(browser, resources, entry, frames, required=()):
                                    required=[ORIGIN + '/project/' + name for name in required]))
         stage = 'preview_mount_failed'
         realm.evaluate('() => window.__scene.mount()')
-        images, draws = [], {}
+        images, draws, missed = [], {}, []
         stage = 'preview_render_failed'
         for index in range(len(frames)):
             performed = realm.evaluate('i => window.__scene.render(i)', index)
-            for name, call in zip(required, performed, strict=True):
+            if performed['missed']:
+                missed.append(frames[index]['local_frame'])
+            for name, call in zip(required, performed['draws'], strict=True):
                 if call is True:
                     draws.setdefault(name, []).append(frames[index]['local_frame'])
             for quality in (82, 60, 38):
@@ -322,7 +333,10 @@ def _capture(browser, resources, entry, frames, required=()):
         realm.evaluate('() => window.__scene.dispose()')
         _require(not blocked, 'preview_policy_blocked')
         _require(not page_errors, 'preview_render_failed')
-        return dict(images=images, character_draws=draws) if required else {'images': images}
+        result = dict(images=images, character_draws=draws) if required else {'images': images}
+        if missed:
+            result['character_reach_errors'] = missed
+        return result
     except PreviewError:
         raise
     except Exception:

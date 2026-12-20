@@ -9,7 +9,7 @@ from PIL import Image
 import pytest
 
 from agent_service.contracts import ServiceError
-from video_workbench import character_rig as rig, character_story as story
+from video_workbench import character_pixel_media as media, character_rig as rig, character_story as story
 from video_workbench import character_studio as studio
 from video_workbench.art_library import validate_package
 from video_workbench.character_studies import package
@@ -117,6 +117,40 @@ def test_missed_contact_triggers_repair_even_if_visual_review_passes(monkeypatch
         studio.perform_artwork('student', 0, base=role, feedback='看向铅笔', client=Model(take(),take()))
 
 
+def test_story_sheet_keeps_head_torso_and_extended_arms_in_same_frame():
+    design = dict(artwork(), acting=beat())
+    p = design['proportions']
+    p.update(upperArm=21, forearm=21, headHeight=62)
+    motion = design['acting']['motion']
+    motion.update(prop=None, poses=[[f,x,lean,0,-95,0,95,0] for f,x,lean in
+                                    [(0,60,0),(30,140,100),(60,180,0),(95,250,100)]])
+    rows = story.track(design)
+    samples, expected = {}, []
+    for frame in media.sample_frames(design):
+        row = rows[frame]
+        near, leg, far, _ = story.skeleton(p, row)
+        image = Image.new('RGB',(640,360),'white')
+        points = [(row[0],leg[0][1]), (row[0],leg[0][1]-p['torso']-p['headHeight']),
+                  near[1], near[2], far[1], far[2]]
+        colors = {(frame,20+i,150) for i in range(len(points))}
+        for (x,y), color in zip(points, sorted(colors)):
+            x,y = round(x*2),round(y*2)
+            image.paste(color,(x-3,y-3,x+3,y+3))
+        buf = BytesIO()
+        image.save(buf,'PNG')
+        samples[frame] = buf.getvalue()
+        expected.append(colors)
+
+    sheet = Image.open(BytesIO(media.acting_sheet(design,samples)))
+    assert sheet.size == (3*664,4*292) and max(sheet.size) <= 2000
+    for n, colors in enumerate(expected):
+        x,y = n%3*664,n//3*292
+        for view in (sheet.crop((x,y+42,x+368,y+249)), sheet.crop((x+372,y+2,x+660,y+290))):
+            pixels = {c for _,c in view.getcolors()}
+            assert colors <= pixels
+            assert (0,0,0) not in pixels  # No padding from cropping beyond the stage.
+
+
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg required')
 def test_story_frames_render_with_dynamic_sheet_and_prop(monkeypatch):
     playwright = pytest.importorskip('playwright.sync_api')
@@ -125,7 +159,12 @@ def test_story_frames_render_with_dynamic_sheet_and_prop(monkeypatch):
             pytest.skip('Chromium required')
     monkeypatch.delenv('VIDEO_LAYER_RUNTIME_URL', raising=False)
     monkeypatch.delenv('KUBERNETES_SERVICE_HOST', raising=False)
-    sheet, movie = studio.render_rehearsal(dict(artwork(), acting=beat()))
+    design = dict(artwork(), acting=beat())
+    sheet, movie = studio.render_rehearsal(design)
     frame = Image.open(BytesIO(sheet)).convert('RGB')
-    assert frame.size == (4*568, 3*210) and b'ftyp' in movie[:32]
-    assert (34,170,102) in {color for _, color in frame.crop((0,0,368,207)).getcolors(maxcolors=368*207)}
+    assert max(frame.size) <= 2000 and b'ftyp' in movie[:32]
+    assert (34,170,102) in {color for _, color in frame.crop((0,42,368,249)).getcolors()}
+    n = media.sample_frames(design).index(50)
+    x,y = n%3*664,n//3*292
+    detail = frame.crop((x+372,y+2,x+660,y+290))
+    assert {(34,170,102), (113,55,49)} <= {color for _,color in detail.getcolors()}  # Prop and hair.
