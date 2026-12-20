@@ -1,0 +1,119 @@
+{
+  "subject": "林小禾 · 接住一颗小月亮",
+  "prior_trial_document_commit": "d7abf2c0",
+  "canvas_px": [
+    512,
+    512
+  ],
+  "body_frames_inclusive": [
+    0,
+    191
+  ],
+  "face_indices_at_frame_0": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "rgba8_sha256_order": "Concatenate raw 512x512 RGBA8 bytes in row-major order, separately for ascending body frames and face indices.",
+  "replays": {
+    "online": {
+      "author": "Pi",
+      "source_file_sha256": {
+        "character.mjs": "b2a61601ab7d3b7c85a50b9349561716892a5c0535659b375ab00a461de15afb",
+        "moon.mjs": "a2f6f678e0be12fce2ea11dcc7aaaa7c3672743665117cd889c539f44eb4ff24"
+      },
+      "wrapped_utf8_sha256": "1efe7471eedb62ab17251471ee64b38df2685d5c2c1c415a2cbdcfff6f62fae7",
+      "body_rgba8_sha256": "873d223fc8d420d6f94cee5284b8cc802801cd3e79e60153e3acac9cf8ae19d3",
+      "face_rgba8_sha256": "a487bf40e321bf057438e5c4ce2ec5cc2d706b5a07204e9285b422d634450fd9",
+      "exact_rgba8_matches": 197,
+      "alpha_ge_200_bbox_matches": 197
+    },
+    "local": {
+      "author": "Codex",
+      "source_file_sha256": {
+        "character.js": "1ccf7f11a55e3d5182bd0c62201da157814d89a6ca42dee291f3929a123df515"
+      },
+      "wrapped_utf8_sha256": "e5dda3d9832617492dea5322ffdcdde08426a09e5670b4b8cd5c798bf87b0bd8",
+      "body_rgba8_sha256": "c693e04871cae55ddb8276a3cb0037f1a13df2d52ae4fb9fe28bf4b7a4493a7a",
+      "face_rgba8_sha256": "368d87779a543ee8d825ad55babb4484cde0bd6afa4544e72e5e42b9f19d6c2c",
+      "exact_rgba8_matches": 197,
+      "alpha_ge_200_bbox_matches": 197
+    },
+    "original": {
+      "author": "Dalton",
+      "source_file_sha256": {
+        "character.js": "02b4a33ec50f588b4498461580efcd5ac1fcf5d6d3ee333d2734d5a06827fc46"
+      },
+      "wrapped_utf8_sha256": "bb551052d8d6295872a1d0e8f17ab0b87e2eabae522de378dda09131270ba1fb",
+      "body_rgba8_sha256": "4e69f09776918654e4f5ba2d15635682c04251d68925dc2d423e26f17839b93d",
+      "face_rgba8_sha256": "23ddd4553f2257c2bc5c7c0185f42142cde83249569b22f9a6b3ce7169a0ea97",
+      "exact_rgba8_matches": 197,
+      "alpha_ge_200_bbox_matches": 197
+    }
+  },
+  "chromium_version": "149.0.7827.55",
+  "external_files": {
+    "林小禾-三版原画.png": {
+      "sha256": "9ebb7cb2345152ca0805c97f9d18c6d4fd21e537e2375b42dea89372e9bd98c2"
+    },
+    "林小禾-三版同步试演.mp4": {
+      "sha256": "00de244536dfe924bf8bebe853efc4c9ba6a66e0df4d9d4e4166bb9a1289234e",
+      "ffprobe": {
+        "codec_name": "h264",
+        "width": 1632,
+        "height": 912,
+        "avg_frame_rate": "24/1",
+        "duration": "8.000000",
+        "nb_read_frames": "192"
+      },
+      "rgb24_panel_check": {
+        "panel_order": [
+          "online",
+          "local",
+          "original"
+        ],
+        "panel_x_px": [
+          32,
+          560,
+          1088
+        ],
+        "panel_y_px": 173,
+        "panel_side_px": 512,
+        "panels_compared_with_composited_png": 576,
+        "maximum_per_panel_mean_absolute_error_0_to_255": 2.2276
+      }
+    }
+  },
+  "archived_pngs": {
+    "moon-cast.png": {
+      "sha256": "380f141b2e4a7cbed8338d00e690a64654b92999a80bc959d2b09f6bebd057e7",
+      "body_frames": [
+        0,
+        64,
+        128
+      ],
+      "face_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "moon-acting.png": {
+      "sha256": "d825c90b621e8ed378c6b6397d3a3ed8f8618408c4a15d26836fd7e6d54c4c21",
+      "body_frames": [
+        29,
+        54,
+        114,
+        125,
+        128,
+        134,
+        155,
+        187
+      ]
+    }
+  }
+}
