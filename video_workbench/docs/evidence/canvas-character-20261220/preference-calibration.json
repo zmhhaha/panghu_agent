@@ -1,0 +1,39 @@
+{
+  "groups": [
+    {
+      "id": "ultra-appearance",
+      "authorization": "offline-review",
+      "revoked": false,
+      "source": "canvas-character-experiments-20261220.md §二，同题推理档，performance.png",
+      "split": "calibration",
+      "character": "方一鸣",
+      "style": "像素方块人物",
+      "candidates": ["ultra-a", "ultra-b"],
+      "user_feedback": "两份 Ultra 造型中更喜欢 B，认可人物可用。",
+      "user_pairs": [["ultra-b", "ultra-a"]],
+      "blind": {
+        "pairs": [["ultra-a", "ultra-b"]]
+      }
+    },
+    {
+      "id": "expression-style",
+      "authorization": "offline-review",
+      "revoked": false,
+      "source": "canvas-character-experiments-20261220.md §四，faces.png 和 blind.png",
+      "split": "calibration",
+      "character": "方一鸣",
+      "style": "像素方块人物",
+      "candidates": ["original", "local-redraw", "expression-trial"],
+      "user_feedback": "原版和本地复做的表情更克制，像素概括更统一。新试画变化更大，但表情夸张。",
+      "user_pairs": [["original", "expression-trial"], ["local-redraw", "expression-trial"]],
+      "targets": {"expression-trial": ["微笑", "专注", "开心", "惊讶", "喘气"]},
+      "blind": {
+        "note": "原版最自然，新试画最有表现力。只有分项意见，未记录同一口径的整体选择。",
+        "readings": [
+          {"candidate": "expression-trial", "target": "专注", "perceived": "生气", "misread": true},
+          {"candidate": "expression-trial", "target": "喘气", "perceived": "担心", "misread": true}
+        ]
+      }
+    }
+  ]
+}
