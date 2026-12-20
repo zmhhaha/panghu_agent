@@ -1299,6 +1299,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         from .visual_sampling_http import VisualSamplingClient
         shot_review = ProductionClipReview(VisualSamplingClient(method_client), FilmReviewGateway(method_client),
             evaluation_skills=configured_repository(evaluation_skills))
+        directions.sampler = shot_review.sampler
         shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
         shot_previews.budgets = production_revision_budget_store
         production_run_store.shot_previews = shot_previews

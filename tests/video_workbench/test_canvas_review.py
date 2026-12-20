@@ -48,10 +48,12 @@ def test_wrong_version_or_missing_poses_never_become_a_review():
             review.sheets(changed,job,'author',w)
 
 
-@pytest.mark.parametrize('decision',['keep','observe','revise','blocked'])
-def test_blind_then_scene_then_authorization(env,monkeypatch,decision):
+@pytest.mark.parametrize('decision,extra',[
+    ('keep',False),('observe',False),('revise',True),('blocked',True),('keep',True),
+    ('observe',True),('observe','missing'),('observe','again')])
+def test_blind_then_scene_then_authorization(env,monkeypatch,decision,extra):
     studio,pid,body=setup_project(env)
-    job=studio.create(OWNER,pid,dict(body,approve_review=True),'casting')
+    job=studio.create(OWNER,pid,dict(body,approve_review=True,approve_supplement=bool(extra)),'casting')
     calls=[]
     binding=dict(content_version='commit',catalog_sha256='c'*64,
                  files={'references/guidance.md':'【保留】【补看】【修订】【技术阻断】'})
@@ -64,6 +66,12 @@ def test_blind_then_scene_then_authorization(env,monkeypatch,decision):
         calls.append((role,task))
         issues={'keep':[],'observe':['【补看】呼吸动作'],'revise':['【修订】抬手'],'blocked':['【技术阻断】断臂']}
         problems=['【补看】需要实景'] if role=='art-review' else issues[decision]
+        if client.index==2:
+            assert role=='performance-review' and task['questions']==['【补看】呼吸动作']
+            assert task['frames']==[0,1,2] and task['previous_frames']
+            if extra!='again':
+                problems=[]
+            role='supplement'
         return dict(summary='【风格评分 3/3/3】安静',passed=not problems,issues=problems),dict(job_id=role)
 
     monkeypatch.setattr(review.Commission,'execute',execute)
@@ -90,6 +98,32 @@ def test_blind_then_scene_then_authorization(env,monkeypatch,decision):
     assert tick()['phase']=='canvas_blind'
     assert tick()['phase']=='canvas_context'
     state=tick()
+    if extra and decision=='observe':
+        assert state['phase']=='canvas_supplement' and state['commission']['budget']['reviews']==3
+        def generate(studio,owner,pid,job):
+            if extra=='missing':
+                raise ServiceError('canvas_followup_media_changed',409)
+            data=review.load_sheet(studio,owner,pid,job['id'],'context')
+            r=job['canvas_review']
+            r.update(supplement_source=dict(context_sha256=digest(r['context']),
+                     timeline_sha256=job['commission']['timeline_sha256'],version_id='v1'),
+                     supplement_frames=[0,1,2])
+            job['phase']='canvas_recheck'
+            job['canvas_images']['supplement']=sha256(data).hexdigest()
+            return {'supplement':data}
+        monkeypatch.setattr('video_workbench.canvas_supplement.generate',generate)
+        state=tick()
+        if extra=='missing':
+            assert state['canvas_review']['supplement_error']=='canvas_followup_media_changed'
+        else:
+            assert state['phase']=='canvas_recheck'
+            state=tick()
+            assert state['canvas_review']['context']['issues']==['【补看】呼吸动作']
+            assert state['canvas_review']['supplement_frames']==[0,1,2]
+            assert review.load_sheet(studio,OWNER,pid,job['id'],'supplement')
+            if extra!='again':
+                decision='keep'
+    assert len(calls)==(3 if 'supplement' in state['canvas_review'] else 2)
     assert state['status']=='awaiting_review' and state['canvas_review']['decision']==decision
     assert calls[0]==('art-review',{}) and calls[1][1]['character']=='original child'
     assert calls[1][1]['blind_to_original']!=list(range(5))

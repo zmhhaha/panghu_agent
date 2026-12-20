@@ -18,6 +18,7 @@ class Submission(Strict):
     creation_method: Literal['structured','canvas-author'] = 'structured'
     approve_canvas: bool = False
     approve_review: bool = False
+    approve_supplement: bool = False
 
 
 class CanvasApproval(Strict):
@@ -44,6 +45,7 @@ def adopted_direction(project):
 class DirectionStudio:
     def __init__(self, store, studies, *, film=None):
         self.film = film
+        self.sampler = None
         self.store, self.studies = store, studies
         self.stopping = threading.Event()
         self.wake = threading.Event()
@@ -67,8 +69,8 @@ class DirectionStudio:
             if job.get('canvas_review'):
                 review = job['canvas_review']
                 view['review_sha256'] = digest(review)
-                view['canvas_review'] = {k:review[k] for k in ('passed','decision','issues') if k in review}
-                for stage in ('blind','context'):
+                view['canvas_review'] = {k:review[k] for k in ('passed','decision','issues','supplement_error','supplement_frames') if k in review}
+                for stage in ('blind','context','supplement'):
                     if stage in review:
                         view['canvas_review'][stage] = review[stage]['result']
         return view
@@ -82,6 +84,11 @@ class DirectionStudio:
 
     def create(self, owner, pid, body, idem):
         body = Submission.model_validate(body).model_dump()
+        if body['approve_supplement']:
+            require(body['creation_method']=='canvas-author' and body['approve_review'],
+                    'direction_canvas_consent_invalid',422)
+        else:
+            del body['approve_supplement']
         if not body['approve_review']:
             del body['approve_review']
         if body['creation_method'] == 'structured':
@@ -120,7 +127,10 @@ class DirectionStudio:
                 from .canvas_commission import freeze
                 freeze(db, self, owner, project, direction, job)
                 if body.get('approve_review'):
-                    job['commission']['budget']['reviews']=2
+                    budget=job['commission']['budget']
+                    budget['reviews']=2
+                    if body.get('approve_supplement'):
+                        budget.update(reviews=3,supplement_renders=1,supplement_frames=24)
                     job.update(phase='canvas_prepare',commission_sha256=digest(job['commission']))
             db.execute("INSERT INTO film_directions VALUES(?,?,?,?,?,?,'active',0,NULL)",
                        (job['id'],owner,pid,idem,fp,json.dumps(job)))
@@ -252,6 +262,8 @@ class DirectionStudio:
         images = None
         try:
             # Do not replay an interrupted external publication.
+            if status == 'working' and before in ('canvas_supplement','canvas_recheck'):
+                raise ServiceError('canvas_followup_interrupted',409)
             require(status != 'working' or before in ('artwork','perform','canvas_author','canvas_prepare',
                     'canvas_evidence','canvas_publication'), 'direction_interrupted',409)
             with self.store.transaction() as db:
@@ -275,6 +287,9 @@ class DirectionStudio:
         except Exception as exc:
             logging.warning('Film direction %s: %s', job['id'], type(exc).__name__)
             job.update(status='failed', error='direction_failed')
+        if before in ('canvas_supplement','canvas_recheck') and job['status']=='failed':
+            job['canvas_review'].update(passed=False,decision='observe',supplement_error=job.pop('error'))
+            job.update(status='awaiting_review',phase='canvas_review')
         with self.store.transaction() as db:
             delay = (4 if before == job['phase'] else 0)
             saved=db.execute("UPDATE film_directions SET status=?,document=?,claim=NULL,next_check=? WHERE id=? AND claim=?",
@@ -328,7 +343,7 @@ def register_routes(app, studio, identity, human_mutation, idempotency):
         return studio.abandon(owner,project_id,job_id)
 
     @app.get(path+'/{job_id}/canvas/{view}.png')
-    def sheet(project_id:str, job_id:str, view:Literal['blind','context'], owner=Depends(identity)):
+    def sheet(project_id:str, job_id:str, view:Literal['blind','context','supplement'], owner=Depends(identity)):
         from fastapi import Response
         from .canvas_review import load_sheet
         return Response(load_sheet(studio,owner,project_id,job_id,view),media_type='image/png',

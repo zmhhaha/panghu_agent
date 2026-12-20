@@ -18,6 +18,17 @@ GUIDE = ("Synchronous draw(ctx,frame,options={}) with the scene frame, full-body
 def _approval(job):
     consent = job.get('canvas_consent') or {}
     review = job.get('canvas_review') or {}
+    final=review.get('context',{})
+    if 'supplement' in review:
+        source=review.get('supplement_source',{})
+        issues=final['result']['issues']
+        require(job['intent'].get('approve_supplement') is True and job['commission']['budget']['reviews']==3
+                and source.get('version_id')==job['canvas_version_id']
+                and source.get('timeline_sha256')==job['commission']['timeline_sha256']
+                and source.get('context_sha256')==digest(final)
+                and not final['result']['passed'] and issues and all(s.startswith('【补看】') for s in issues),
+                'direction_canvas_evidence_changed',409)
+        final=review['supplement']
     require(job['intent'].get('creation_method') == 'canvas-author'
             and job['intent'].get('approve_review') is True and not job.get('human_rejection')
             and consent.get('approve') is True and type(consent.get('key')) is str and consent['key'].strip()
@@ -25,14 +36,18 @@ def _approval(job):
             and consent.get('review_sha256') == digest(review)
             and review.get('input_sha256') == job['input_sha256']
             and review.get('passed') is True and review.get('decision') == 'keep'
-            and not review.get('issues') and review.get('context',{}).get('result',{}).get('passed') is True,
+            and not review.get('issues') and not review.get('supplement_error')
+            and final.get('result',{}).get('passed') is True,
             'character_approval_required',409)
 
 
 def _verified_evidence(db, job):
     """Both signed evaluation jobs and the exact pictures are required at publication."""
     seen = {job['canvas_observations']['author_job']}
-    for view, mode in [('blind','art-review'), ('context','performance-review')]:
+    stages=[('blind','art-review'),('context','performance-review')]
+    if 'supplement' in job['canvas_review']:
+        stages.append(('supplement','performance-review'))
+    for view, mode in stages:
         item = job['canvas_review'][view]
         receipt = item['receipt']
         row = db.execute("""SELECT receipt_sha FROM art_studio_calls WHERE operation=? AND study=?

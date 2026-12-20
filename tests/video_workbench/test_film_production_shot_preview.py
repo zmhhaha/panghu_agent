@@ -113,3 +113,12 @@ def test_preview_rejects_an_unrelated_renderer_or_a_mismatched_predecessor(tmp_p
     release['trusted_host_sha256']['hyperframes_film.mjs'] = 'a' * 64
     with pytest.raises(ServiceError, match='film_shot_preview_release_unavailable'):
         assemble_film_shot_preview(**value, preview_release=release)
+
+
+def test_preview_snapshot_binds_the_same_production_timeline(tmp_path, monkeypatch):
+    value = prefix_fixture(tmp_path, monkeypatch)
+    release = release_for(value)
+    timeline = 'd' * 64
+    result = assemble_film_shot_preview(**dict(value, production_timeline_sha256=timeline), preview_release=release)
+    assert result['snapshot']['production_timeline_sha256'] == result['manifest']['production_timeline_sha256'] == timeline
+    assert decoded(result, release)
