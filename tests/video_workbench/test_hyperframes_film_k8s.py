@@ -11,6 +11,8 @@ from agent_service.contracts import ServiceError, digest
 from video_workbench import hyperframes_film_execution as E
 from video_workbench import hyperframes_film_k8s as K
 from video_workbench import motion_render_service as S
+from video_workbench.film_render_adapter import validate_film_render_result
+from video_workbench.hyperframes_film_snapshot import freeze_film_execution_snapshot
 from video_workbench.motion_render_k8s import ExecutionJournal, operation_key
 from test_hyperframes_film_snapshot import snapshot_fixture
 from test_hyperframes_film_execution import arguments, fixture_export
@@ -92,8 +94,13 @@ class Kube:
         raise AssertionError((method, resource, name))
 
 
-def setup(tmp_path, monkeypatch, **options):
-    snapshot, _, release = snapshot_fixture()
+def setup(tmp_path, monkeypatch, *, timeline=None, window=None, **options):
+    snapshot, bundle, release = snapshot_fixture()
+    if timeline:
+        snapshot = freeze_film_execution_snapshot(bundle,
+            expected_bundle_sha256=snapshot['bundle_sha256'], project_revision=4,
+            production_run_id='production-run-1', production_timeline_sha256=timeline,
+            frame_window=window, **release)
     pvc, root = tmp_path / 'pvc', tmp_path / 'runs'
     pvc.mkdir()
     root.mkdir()
@@ -108,7 +115,7 @@ def setup(tmp_path, monkeypatch, **options):
     # exercised separately below, and actual execution belongs to cluster QA.
     def fake_media(path, snapshot, **kwargs):
         return dict(sha256=E.sha(path.read_bytes()), bytes=path.stat().st_size,
-            duration_seconds=snapshot['clock']['frame_count'] / 24)
+            duration_seconds=len(K.film_frame_range(snapshot['clock']['frame_count'], snapshot.get('frame_window'))) / 24)
     monkeypatch.setattr(K, 'verify_film_media', fake_media)
     key = operation_key(OWNER, 'film-1')
     return snapshot, release, journal, kube, renderer, key
@@ -116,6 +123,24 @@ def setup(tmp_path, monkeypatch, **options):
 
 def render(snapshot, renderer, key, **options):
     return renderer.render(snapshot, renderer.root / key / 'result', key=key, **options)
+
+
+@pytest.mark.parametrize('window', [None, dict(start_frame=13, end_frame=17)])
+def test_executor_receipt_keeps_production_timeline_through_workbench_validation(tmp_path, monkeypatch, window):
+    snapshot, release, _, kube, renderer, key = setup(tmp_path, monkeypatch, timeline='a' * 64, window=window)
+    for _ in range(2):
+        result = render(snapshot, renderer, key)
+        assert result['film_export']['production_timeline_sha256'] == snapshot['production_timeline_sha256']
+        validate_film_render_result(result, snapshot, runtime_fingerprint=release['runtime_fingerprint'])
+    assert [call[:2] for call in kube.calls].count(('POST', 'jobs')) == 1
+    for bad in (None, 'b' * 64):
+        broken = deepcopy(result)
+        if bad is None:
+            del broken['film_export']['production_timeline_sha256']
+        else:
+            broken['film_export']['production_timeline_sha256'] = bad
+        with pytest.raises(ServiceError, match='film_render_response_invalid'):
+            validate_film_render_result(broken, snapshot, runtime_fingerprint=release['runtime_fingerprint'])
 
 
 def test_lost_create_response_recovers_exact_job_and_delivers_one_whole_film(tmp_path, monkeypatch):
