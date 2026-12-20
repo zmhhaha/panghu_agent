@@ -13,7 +13,9 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.mixed_rendering_contract import choice_engines
-from agent_service.profiles.video_animation_film_module_mixed import PROFILE, BUNDLE_MANIFEST_SHA256
+from agent_service.profiles.video_animation_film_module_mixed import (
+    PROFILE, BUNDLE_MANIFEST_SHA256, FILM_CHARACTER_PROFILE_REVISION, FILM_PREVIEW_REVISIONS,
+)
 from agent_service.profiles.video_animation_film_module_contract import (
     CONTEXT_SCHEMA, EXPLICIT_CONTEXT_SCHEMA, FILM_CLOCK_SCHEMA, validate_author_film,
 )
@@ -25,7 +27,7 @@ from . import gpu_speech
 from .creative_film_module_contract import (prepare_core_task, build_module_input,
     collect_module_result, validate_module_package, predecessor_from_package)
 from .film_production_assembly import assemble_film_production
-from .film_production_config import FILM_MODULE_TIMEOUTS
+from .film_production_config import FILM_MODULE_TIMEOUTS, FILM_AUTHOR_TIMEOUTS, author_revision
 from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
 from .motion import estimated_alignment
@@ -161,6 +163,8 @@ class FilmCreationStore:
             'error', 'job_id', 'version_id', 'film_sha256', 'input_sha256', 'snapshot_sha256',
             'configuration_sha256', 'stop_proven', 'cancel_requested', 'created_at', 'finished_at')
         result = {name: op.get(name) for name in names}
+        if 'author_profile_revision' in op:
+            result['author_profile_revision'] = op['author_profile_revision']
         if op['kind'] == 'render':
             result.update(renderer_mode='hyperframes-film', visual_mode='hyperframes-film', quality='draft',
                 duration_seconds=op['duration_seconds'], result=deepcopy(op.get('result')),
@@ -741,7 +745,8 @@ class FilmCreationStore:
                 (owner, operation_id))}
             return validate_revision_evidence(dict(manifest=manifest, files=files))
 
-    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None):
+    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
+                     character_revision=None):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
@@ -780,6 +785,12 @@ class FilmCreationStore:
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
         identity = dict(project_id=project_id, scene_id=scene_id, request=request)
+        if character_revision is not None:
+            require(character_revision in FILM_PREVIEW_REVISIONS and request.get('character_drawing') is True
+                    and idem.startswith('canvas-author:'), 'direction_canvas_changed', 409)
+            # Historical rev2 directions used the original request fingerprint.
+            if character_revision == FILM_CHARACTER_PROFILE_REVISION:
+                identity['author_profile_revision'] = character_revision
         if revision_evidence is not None:
             from agent_service.film_revision_evidence import validate_revision_evidence
             revision_evidence = validate_revision_evidence(revision_evidence)
@@ -959,11 +970,13 @@ class FilmCreationStore:
                 request_key=idem, request_sha256=digest(request), request=deepcopy(request),
                 configuration_sha256=self.configuration_sha256, configuration=deepcopy(self.configuration),
                 status='queued', error=None, created_at=now, finished_at=None,
-                deadline_at=now + FILM_MODULE_TIMEOUTS[self.configuration['profile_revision']],
+                deadline_at=now + FILM_AUTHOR_TIMEOUTS[character_revision or self.configuration['profile_revision']],
                 document=dict(schema=PENDING_SCHEMA, core_task=core), input_sha256=None,
                 film_sha256=request['film_sha256'], predecessor_version_id=request['predecessor_version_id'],
                 version_id=None, input_ref=None, job_id=None, submit_attempted=False, cancel_requested=False,
                 cancel_attempts=0, next_cancel_at=0, stop_proven=False)
+            if character_revision is not None:
+                op['author_profile_revision'] = character_revision
             op['resource_dependencies'] = resource_dependencies
             if spatial_offer is not None:
                 op['spatial_rendering'] = deepcopy(spatial_offer)
@@ -1212,7 +1225,7 @@ class FilmCreationStore:
         spatial_offer = self._check_spatial_binding(op)
         configuration = op['configuration']
         package = collect_module_result(op['document'], **delivered,
-            profile_revision=configuration['profile_revision'],
+            profile_revision=author_revision(op),
             bundle_manifest_sha256=configuration['bundle_manifest_sha256'],
             revision_evidence_sha256=digest(op['revision_evidence']) if 'revision_evidence' in op else None)
         if spatial_offer is not None and 'choices' in spatial_offer:

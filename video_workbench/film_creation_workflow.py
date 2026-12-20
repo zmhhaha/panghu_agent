@@ -14,10 +14,10 @@ import time
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video_animation_film_module import PROFILE as HISTORICAL_PROFILE
-from agent_service.profiles.video_animation_film_module_mixed import PROFILE
+from agent_service.profiles.video_animation_film_module_mixed import PROFILE, FILM_CHARACTER_PROFILE_REVISION
 from .agent import _uuid
 from .film_creation_store import ACTIVE, PENDING_SCHEMA
-from .film_production_config import FILM_MODULE_TIMEOUTS
+from .film_production_config import FILM_AUTHOR_TIMEOUTS, author_revision
 from .hyperframes_film_limits import MAX_SECONDS
 
 LOG = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def stopped_module_job(job, profile=HISTORICAL_PROFILE, profile_revision='1'):
             and proof.get('attempt_id') == attempt['attempt_id']
             and type(proof.get('fence')) is int and proof['fence'] == attempt['fence']
             and type(pins) is dict and pins.get('profile') == profile
-            and type(profile_revision) is str and profile_revision in FILM_MODULE_TIMEOUTS
+            and type(profile_revision) is str and profile_revision in FILM_AUTHOR_TIMEOUTS
             and (profile == PROFILE or profile_revision == '1') and pins.get('profile_revision') == profile_revision
             and all(type(proof.get(name)) is str and _SHA.fullmatch(proof[name])
                 for name in ('request_sha256', 'result_sha256'))
@@ -58,7 +58,7 @@ def module_completion_evidence(op, job):
     bundle_name = role.PROFILE.replace('.', '-') if role is mixed else 'animation-film-module'
     if not (job.get('job_id') == op['job_id'] and job.get('business_ref') == 'video-film-module:' + op['id']
             and job.get('state') == 'completed' and stopped_module_job(job, role.PROFILE,
-                op['configuration'].get('profile_revision'))
+                author_revision(op))
             and job.get('not_started') is False and job.get('publication_authorized') is False
             and job.get('error_code') is None and job.get('checkpoint_ref') is None
             and type(job.get('event_cursor')) is int and job['event_cursor'] > 0
@@ -265,18 +265,24 @@ class FilmCreationWorkflow:
             raise ServiceError('film_resource_not_admitted', 503)
         return validate_producer_capabilities(self.resource_client.capabilities(owner), context)
 
-    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None):
+    def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
+                     character_revision=None):
         try:
             self.creation.module_by_request_key(owner, idem)
         except ServiceError as exc:
             if exc.status != 404:
                 raise
             self.readiness()
+            if character_revision == FILM_CHARACTER_PROFILE_REVISION:
+                self.gateway.for_profile_revision(character_revision).preflight(
+                    time.time() + FILM_AUTHOR_TIMEOUTS[character_revision])
             if revision_evidence is not None:
                 self.gateway.for_revision_evidence(revision_evidence).preflight(time.time() + 600)
             if 'resource_authoring' in request:
                 self.preflight_resources(owner)
         options = {} if revision_evidence is None else {'revision_evidence': revision_evidence}
+        if character_revision is not None:
+            options['character_revision'] = character_revision
         return self.creation.start_module(owner, project_id, scene_id, request, idem, **options)
 
     def start_render(self, owner, project_id, request, idem):
@@ -396,9 +402,12 @@ class FilmCreationWorkflow:
 
     def _module_gateway(self, op):
         gateway = self.gateway
-        revision = op['configuration']['profile_revision']
+        revision = author_revision(op)
         if getattr(gateway, 'profile_revision', '1') != revision:
-            if not op['submit_attempted'] or not hasattr(gateway, 'for_profile_revision'):
+            authorized = (revision == FILM_CHARACTER_PROFILE_REVISION
+                          and op['configuration']['profile_revision'] == getattr(gateway, 'profile_revision', None)
+                          and op['request'].get('character_drawing') is True)
+            if (not authorized and not op['submit_attempted']) or not hasattr(gateway, 'for_profile_revision'):
                 raise ServiceError('film_creation_configuration_changed', 409)
             gateway = gateway.for_profile_revision(revision)
         if 'revision_evidence' in op:
@@ -462,7 +471,7 @@ class FilmCreationWorkflow:
         state = job['state']
         if state in {'completed', 'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
             expected_profile = PROFILE if op['document'].get('schema') == 'video.animation-film-module-input.v2' else HISTORICAL_PROFILE
-            if not stopped_module_job(job, expected_profile, op['configuration']['profile_revision']):
+            if not stopped_module_job(job, expected_profile, author_revision(op)):
                 self.creation.update_operation('module', op['id'], status='cancelling', error='film_module_stop_unproven')
                 return
             self.creation.update_operation('module', op['id'], stop_proven=True)
@@ -473,6 +482,13 @@ class FilmCreationWorkflow:
                     options['revision_delivery'] = gateway.verify_revision_delivery(job)
                 self.creation.complete_module(op['id'], delivered,
                     read_completion=lambda: self._verified_module_completion(op, job), **options)
+            elif (op['request'].get('character_drawing') and not op['cancel_requested']
+                    and (state == 'timed_out' or state == 'cancelled' and op['cancel_attempts'] > 0
+                         and time.time() >= op['deadline_at'])):
+                # A workbench deadline triggers a remote cancellation. Preserve
+                # its cause once the original writer has actually stopped.
+                self.creation.update_operation('module', op['id'], status='timed_out',
+                    error='direction_canvas_timeout', stop_proven=True)
             else:
                 self.creation.update_operation('module', op['id'],
                     status='failed' if state == 'quarantined' else state,

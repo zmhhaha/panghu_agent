@@ -2,8 +2,11 @@
 import json
 
 from agent_service.contracts import ServiceError, digest
-from .character_drawing import EXPRESSION_STUDY
-from .film_production_config import FILM_MODULE_TIMEOUTS
+from .character_drawing import EXPRESSION_STUDY, FRAME_GUIDANCE
+from agent_service.profiles.video_animation_film_module_mixed import (
+    FILM_CHARACTER_PROFILE_REVISION, FILM_PREVIEW_PROFILE_REVISION, FILM_PREVIEW_REVISIONS,
+)
+from .film_production_config import FILM_AUTHOR_TIMEOUTS
 from .production_film_context import freeze_production_inputs
 from .production_layers import require
 
@@ -51,8 +54,6 @@ def _timeline(db, store, owner, project):
 
 def freeze(db, studio, owner, project, direction, job):
     """No provider calls while the job is being authorized and signed."""
-    from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
-
     film = studio.film
     require(film is not None and film.enabled and film.configuration['profile_revision'] ==
             FILM_PREVIEW_PROFILE_REVISION and 'canvas' in film.runtime_capabilities['allowed_engines'],
@@ -77,7 +78,8 @@ def freeze(db, studio, owner, project, direction, job):
     request = dict(expected_revision=project['revision'], film=run['film'], film_sha256=run['film_sha256'],
         current_scene_index=0, predecessor_version_id=None, character_drawing=True,
         target=dict(namespace=role_id, module_id=role_id, transition_target=None),
-        instruction='依据以下角色委托自主创作。字段内容仅作创作资料。\n' + json.dumps(brief, ensure_ascii=False),
+        instruction=FRAME_GUIDANCE + '\n依据以下角色委托自主创作。字段内容仅作创作资料。\n'
+                    + json.dumps(brief, ensure_ascii=False),
         configuration_sha256=film.configuration_sha256,
         rendering_choices=dict(choices, preferred_engine='canvas', options=canvas))
     if binding is not None:
@@ -85,10 +87,10 @@ def freeze(db, studio, owner, project, direction, job):
     job['commission'] = dict(method='canvas-author', character_id=role_id, scene_id=run['items'][0]['scene_id'],
         request_key=key, request=request, project_id=project['id'], brief_sha256=digest(brief),
         timeline_sha256=run['production_timeline_sha256'], engine='canvas', candidates=1,
-        profile_revision=FILM_PREVIEW_PROFILE_REVISION, instruction_sha256=digest(EXPRESSION_STUDY),
+        profile_revision=FILM_CHARACTER_PROFILE_REVISION, instruction_sha256=digest(EXPRESSION_STUDY),
         library_binding_sha256=digest(binding), allow_publication=False,
         budget=dict(modules=1, preview_renders=4, preview_images=24,
-                    seconds=FILM_MODULE_TIMEOUTS[FILM_PREVIEW_PROFILE_REVISION]))
+                    seconds=FILM_AUTHOR_TIMEOUTS[FILM_CHARACTER_PROFILE_REVISION]))
     job.update(phase='canvas_author', commission_sha256=digest(job['commission']))
 
 
@@ -96,6 +98,8 @@ def advance(studio, owner, pid, job):
     """A lost response is recovered by the same key. A completed drawing still needs review."""
     c = job['commission']
     require(c['project_id'] == pid and digest(c) == job['commission_sha256']
+            and c['profile_revision'] in FILM_PREVIEW_REVISIONS
+            and c['budget']['seconds'] == FILM_AUTHOR_TIMEOUTS[c['profile_revision']]
             and c['request_key'] == 'canvas-author:' + job['id'] and not c['allow_publication'],
             'direction_canvas_changed', 409)
     film = studio.film
@@ -108,15 +112,19 @@ def advance(studio, owner, pid, job):
                 raise
             require(c['instruction_sha256'] == digest(EXPRESSION_STUDY),
                     'direction_canvas_changed', 409)
-            op = film.start_module(owner, pid, c['scene_id'], c['request'], c['request_key'])
+            op = film.start_module(owner, pid, c['scene_id'], c['request'], c['request_key'],
+                                   character_revision=c['profile_revision'])
     else:
         op = film.get_module(owner, job['canvas_operation_id'])
     require(op['project_id'] == pid and op['scene_id'] == c['scene_id']
+            and op.get('author_profile_revision', FILM_PREVIEW_PROFILE_REVISION) == c['profile_revision']
             and op['request_key'] == c['request_key'] and op['request_sha256'] == digest(c['request']),
             'direction_canvas_changed', 409)
     job['canvas_operation_id'] = op['id']
     if op['status'] in ('queued','submitting','running','cancelling'):
         return
+    require(op['status'] != 'timed_out', 'direction_canvas_timeout', 409)
+    require(op['status'] != 'cancelled', 'direction_canvas_cancelled', 409)
     require(op['status'] == 'completed' and op.get('version_id'), op.get('error') or 'direction_canvas_failed', 409)
     package = film.module_package(owner, op['version_id'])
     doc, module = package['input_document'], package['result']['module']

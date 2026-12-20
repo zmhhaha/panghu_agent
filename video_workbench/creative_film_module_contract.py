@@ -98,13 +98,17 @@ def _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, r
                      if checksum == bundle_manifest_sha256), None)
     require(revision is not None, 'creative_film_module_profile_unknown', 409)
     task = {'input_sha256': input_sha256}
-    if profile_revision == mixed.FILM_PREVIEW_PROFILE_REVISION:
+    if profile_revision in mixed.FILM_PREVIEW_REVISIONS:
         require(role is mixed and revision == mixed.BUNDLE_REVISION, 'creative_film_module_profile_unknown', 409)
+        if profile_revision == mixed.FILM_CHARACTER_PROFILE_REVISION:
+            require(revision_evidence_sha256 is None and (document.get('art_direction') or {}).get('character_windows'),
+                    'creative_film_module_profile_changed', 409)
         if revision_evidence_sha256 is not None:
             require(document.get('base_module') is not None, 'creative_film_module_profile_changed', 409)
             task['revision_evidence_sha256'] = revision_evidence_sha256
         instruction_revision = mixed.FILM_PREVIEW_INSTRUCTION_REVISION
-        prompt = mixed.VideoAnimationFilmModuleMixedProfile(revision, preview=True).build_prompt(task)
+        prompt = mixed.VideoAnimationFilmModuleMixedProfile(
+            revision, preview=True, profile_revision=profile_revision).build_prompt(task)
     else:
         require(profile_revision == '1', 'creative_film_module_profile_unknown', 409)
         # Historical packages record the base prompt, even on attached-image revisions.

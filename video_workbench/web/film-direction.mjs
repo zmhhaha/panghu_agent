@@ -23,6 +23,10 @@ const canvasErrors = {
   direction_canvas_clock_conflict:'配音与无旁白设置冲突，请核对项目时间轴。',
   direction_canvas_not_planned:'第一段的画面策划中缺少 Canvas 方案。',
   direction_canvas_unavailable:'自绘试点需要启用 Canvas 预览服务。',
+  direction_canvas_budget_unavailable:'角色自绘服务未提供完整时限，本次未提交绘制。',
+  direction_canvas_timeout:'角色自绘已超出本次委托的时限，任务已停止。请重新确认后再试。',
+  direction_canvas_cancelled:'角色自绘已取消。',
+  skill_production_profile_unavailable:'本次自绘需要的 Agent 服务暂不可用，请核对服务版本。',
   direction_canvas_changed:'自绘任务的输入已变化，请刷新导演方案。',
   direction_cast_already_assigned:'当前方案已有角色或待审阅的试画，请刷新记录。',
 };

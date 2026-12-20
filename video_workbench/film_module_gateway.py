@@ -10,9 +10,9 @@ from agent_service.profiles.video_animation_film_module import (
     VideoAnimationFilmModuleProfile,
 )
 from agent_service.profiles.video_animation_film_module_contract import validate_result
-from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
+from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS, FILM_CHARACTER_PROFILE_REVISION
 from .creative_film_module_contract import validate_module_input
-from .film_production_config import FILM_MODULE_TIMEOUTS
+from .film_production_config import FILM_AUTHOR_TIMEOUTS
 from .skill_production_gateway import SkillProductionAgentGateway, _require
 from .visual_sampling import verify_delivery
 
@@ -36,8 +36,8 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
 
     def __init__(self, client, skill_adapter, profile_revision='1'):
         super().__init__(client, skill_adapter, profile_revision)
-        _require(profile_revision in FILM_MODULE_TIMEOUTS, 'film_module_profile_unavailable', 503)
-        self.max_timeout_seconds = FILM_MODULE_TIMEOUTS[profile_revision]
+        _require(profile_revision in FILM_AUTHOR_TIMEOUTS, 'film_module_profile_unavailable', 503)
+        self.max_timeout_seconds = FILM_AUTHOR_TIMEOUTS[profile_revision]
 
     def for_profile_revision(self, revision):
         """Reconcile an already-submitted job using its exact original profile."""
@@ -45,8 +45,11 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
 
     def preflight(self, deadline_at):
         route = super().preflight(deadline_at)
-        if self.profile_revision == FILM_PREVIEW_PROFILE_REVISION:
+        if self.profile_revision in FILM_PREVIEW_REVISIONS:
             _require('vision' in route['required_model_capabilities'], 'film_preview_vision_not_admitted', 503)
+        if self.profile_revision == FILM_CHARACTER_PROFILE_REVISION:
+            _require(route['max_timeout_seconds'] == self.max_timeout_seconds,
+                     'direction_canvas_budget_unavailable', 503)
         return route
 
     def for_revision_evidence(self, evidence):
