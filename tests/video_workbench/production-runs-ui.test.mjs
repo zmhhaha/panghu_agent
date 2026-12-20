@@ -148,6 +148,8 @@ test('Canvas sheets and two reviews never release a character without a separate
     canvas_review:{passed:true,blind:{summary:'第一眼印象',issues:[]},context:{summary:'实景成立',issues:[]}}});
   await openDirectionPanel(h,[waiting]);
   assert.equal(h.$('canvas-sheets').hidden,false);
+  assert.doesNotMatch(h.$('canvas-sheets').textContent,/补帧|补看/);
+  assert.equal(h.$('canvas-sheets').children.filter(n=>n.tagName==='a').length,2);
   assert.equal(h.$('canvas-release').hidden,false);
   assert.equal(posts(h).length,0);
   assert.equal(h.$('start-production-run').disabled,true);
@@ -159,6 +161,71 @@ test('Canvas sheets and two reviews never release a character without a separate
   assert.deepEqual(posts(h).map(r=>r.options.body),[{approve:true,
     review_sha256:waiting.review_sha256,character_sha256:waiting.character_sha256}]);
   assert.equal(h.$('canvas-release').hidden,true);
+  await closeDirectionPanel(h);
+});
+
+test('Canvas supplement preview, frames and recheck arrive independently without authorizing release', async () => {
+  const h=harness(), job=directionJob({status:'active',phase:'canvas_supplement',
+    intent:{creation_method:'canvas-author',publish_cast:false},canvas_images:{blind:'b',context:'c'},
+    review_sha256:'b'.repeat(64),character_sha256:'c'.repeat(64),
+    canvas_review:{passed:false,context:{summary:'需补看开场和结尾',issues:[]}}});
+  await openDirectionPanel(h,[job]);
+  const sheets=h.$('canvas-sheets'), refresh=()=>h.$('direction-refresh').emit('click');
+  const links=()=>sheets.children.filter(n=>n.tagName==='a');
+  assert.match(h.$('direction-status').textContent,/正在生成补看图/);
+  assert.equal(links().length,2);
+  assert.equal(h.$('direction-canvas').hidden,true);
+  assert.equal(h.$('canvas-release').hidden,true);
+  // Each poll supplies a new snapshot, even before the review digest changes.
+  h.state.transport=()=>({items:[structuredClone(job)]});
+  job.canvas_review.supplement_frames=[0,29,187];
+  await refresh();
+  assert.match(sheets.textContent,/补看帧号 · 0、29、187/);
+  assert.equal(links().length,2);
+  job.phase='canvas_recheck';
+  job.canvas_images.supplement='s';
+  await refresh();
+  assert.match(h.$('direction-status').textContent,/补帧复核中/);
+  assert.equal(links().length,3);
+  const link=links()[2];
+  assert.equal(link.href,'/api/v1/projects/p1/directions/'+job.id+'/canvas/supplement.png');
+  assert.equal(lookup(link,'img').src,link.href);
+  assert.equal(lookup(link,'img').alt,'补帧复核');
+  assert.equal(link.rel,'noopener');
+  await refresh();
+  assert.equal(links()[2],link);
+  job.status='awaiting_review';
+  job.phase='canvas_review';
+  job.canvas_review.supplement={summary:'开场能够辨认',issues:['尾帧需确认']};
+  await refresh();
+  assert.match(sheets.textContent,/需补看开场和结尾[\s\S]*开场能够辨认[\s\S]*尾帧需确认/);
+  assert.equal(h.$('canvas-release').hidden,true);
+  assert.equal(h.$('start-production-run').disabled,true);
+  job.canvas_review.passed=true;
+  job.canvas_review.supplement={summary:'首尾动作完整',issues:[]};
+  job.review_sha256='a'.repeat(64);
+  await refresh();
+  assert.equal(h.$('canvas-release').hidden,false);
+  assert.match(h.$('direction-status').textContent,/补帧复核通过，待你确认定型/);
+  assert.doesNotMatch(sheets.textContent,/尾帧需确认/);
+  assert.equal(posts(h).length,0);
+  assert.equal(h.$('start-production-run').disabled,true);
+  await closeDirectionPanel(h);
+});
+
+test('a failed Canvas supplement preserves the original review and shows no missing image or empty frames', async () => {
+  const h=harness(), job=directionJob({status:'awaiting_review',phase:'canvas_review',
+    review_sha256:'b'.repeat(64),canvas_images:{blind:'b',context:'c'},
+    canvas_review:{passed:false,context:{summary:'需要查看结尾',issues:[]},
+      supplement_frames:[],supplement_error:'direction_canvas_timeout'}});
+  await openDirectionPanel(h,[job]);
+  const sheets=h.$('canvas-sheets');
+  assert.match(sheets.textContent,/需要查看结尾[\s\S]*补看未完成.*direction_canvas_timeout/);
+  assert.doesNotMatch(sheets.textContent,/补看帧号/);
+  assert.equal(sheets.children.filter(n=>n.tagName==='a').length,2);
+  assert.equal(h.$('canvas-release').hidden,true);
+  assert.equal(h.$('direction-abandon').hidden,false);
+  assert.equal(posts(h).length,0);
   await closeDirectionPanel(h);
 });
 
@@ -204,6 +271,7 @@ test('a lead blocks trial until a rehearsal is published, with separate consent 
 });
 
 test('manual Canvas studies require separate consent, cannot publish, and stop at review', async () => {
+  assert.match(html,/id="direction-canvas-approve"[^>]*>[^<]*一次自绘及预览、两次独立评价。若实景复核仅要求补看，最多追加一次局部预览和抽帧、一次评价/);
   const h=harness(), drawing=directionJob({status:'active',phase:'canvas_author',
     intent:{creation_method:'canvas-author',publish_cast:false}});
   await openDirectionPanel(h);
@@ -224,7 +292,8 @@ test('manual Canvas studies require separate consent, cannot publish, and stop a
   assert.match(h.$('direction-status').textContent,/自绘试画中/);
   assert.equal(approve.checked,false);
   assert.deepEqual(posts(h).map(row=>row.options.body),
-    [{expected_revision:4,creation_method:'canvas-author',approve_canvas:true,approve_review:true,publish_cast:false}]);
+    [{expected_revision:4,creation_method:'canvas-author',approve_canvas:true,approve_review:true,
+      approve_supplement:true,publish_cast:false}]);
   const waiting={...drawing,status:'awaiting_review',phase:'canvas_review'};
   h.state.transport=()=>({items:[waiting]});
   await h.$('direction-refresh').emit('click');

@@ -2,7 +2,8 @@
 import { studioError } from './character-studies.mjs';
 const active = job => job && ['active','working'].includes(job.status);
 const canvasJob = job => job?.intent?.creation_method === 'canvas-author' ||
-  job?.commission?.method === 'canvas-author' || ['canvas_author','canvas_review'].includes(job?.phase);
+  job?.commission?.method === 'canvas-author' ||
+  ['canvas_author','canvas_review','canvas_supplement','canvas_recheck'].includes(job?.phase);
 const awaitingCanvas = job => job?.status === 'awaiting_review' && job.phase === 'canvas_review' && job.current;
 const ready = job => job?.status === 'ready' && job.current === true &&
   (!canvasJob(job) || !!job.candidate_id && job.canvas_review?.passed === true);
@@ -14,6 +15,7 @@ const status = job => job.status === 'abandoned' ? '已放弃' : !job.current ? 
   : needsRelease(job) ? '等待手动发布'
   : awaitingCanvas(job) ? '自绘完成，待审阅'
   : canvasJob(job) ? ({canvas_prepare:'核对评价规则',canvas_blind:'无标盲评中',canvas_context:'实景复核中',
+      canvas_supplement:'正在生成补看图',canvas_recheck:'补帧复核中',
       canvas_evidence:'核对试画帧',canvas_publication:'发布中',ready:'已发布'})[job.phase] || '自绘试画中'
   : ({artwork:'绘制原画中', perform:'试演中', publication:'发布中', ready:'已发布'})[job.phase] || '处理中';
 const label = job => (canvasJob(job) ? '自绘 ' : '试演 ') + job.id.slice(0,8) + ' · ' + status(job);
@@ -78,6 +80,39 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     $('direction-error').hidden = !text;
     $('direction-error').textContent = text;
   }
+  function showCanvasSheets(s, job) {
+    const images = job?.canvas_images, review = job?.canvas_review;
+    // A sheet or frame list can arrive before its review is complete.
+    const stamp = images || review ? JSON.stringify([s.id, job.id, job.review_sha256, images, review]) : '';
+    if (stamp === sheets.viewKey) return;
+    sheets.viewKey = stamp;
+    sheets.replaceChildren();
+    sheets.hidden = true;
+    const stages = [['blind','无标神态盲评'], ['context','实际镜头复核'], ['supplement','补帧复核']];
+    for (const [stage,title] of stages) {
+      const result = review?.[stage];
+      const frames = stage === 'supplement' && review?.supplement_frames;
+      const failure = stage === 'supplement' && review?.supplement_error;
+      if (!images?.[stage] && !result && !frames?.length && !failure) continue;
+      sheets.hidden = false;
+      sheets.append(node('h4', title));
+      if (frames?.length) sheets.append(node('p', '补看帧号 · ' + frames.join('、')));
+      if (images?.[stage]) {
+        const image = node('img','');
+        image.alt = title;
+        image.src = url(s) + '/' + encodeURIComponent(job.id) + '/canvas/' + stage + '.png';
+        const link = node('a','');
+        link.href = image.src;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.append(image);
+        sheets.append(link);
+      }
+      if (result?.summary) sheets.append(node('p', result.summary));
+      for (const item of result?.issues || []) sheets.append(node('p', item));
+      if (failure) sheets.append(node('p', '补看未完成（错误码 ' + failure + '）'));
+    }
+  }
   function controls() {
     const s = session;
     const pending = s.jobs.find(j => active(j) && j.current || awaitingCanvas(j)), job = viewed();
@@ -86,25 +121,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     release.hidden = !releaseAllowed(job) || s.automatic;
     release.disabled = blocked;
     release.textContent = job?.status==='failed' ? '核对并重试原发布任务' : '确认定型并发布到视频仓库';
-    sheets.hidden = !job?.canvas_images;
-    const stamp = sheets.hidden ? '' : JSON.stringify([s.id,job.id,job.review_sha256]);
-    if (stamp!==sheets.viewKey) {
-      sheets.viewKey=stamp;
-      sheets.replaceChildren();
-      if (stamp) for (const [stage,title] of [['blind','无标神态盲评'],['context','实际镜头复核']]) {
-        const result = job.canvas_review?.[stage];
-        const image = node('img','');
-        image.alt=title;
-        image.src=url(s)+'/'+encodeURIComponent(job.id)+'/canvas/'+stage+'.png';
-        const link=node('a','');
-        link.href=image.src; link.target='_blank'; link.rel='noopener'; link.append(image);
-        sheets.append(node('h4',title),link);
-        if (result) {
-          sheets.append(node('p',result.summary));
-          for (const item of result.issues) sheets.append(node('p',item));
-        }
-      }
-    }
+    showCanvasSheets(s, job);
     $('direction-create-fields').hidden = s.automatic || !!pending;
     const available = s.jobs.some(ready);
     const project = getContext().project;
@@ -129,7 +146,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
       : s.sending === 'canvas' ? '正在提交一次自绘试画…'
       : s.sending ? '正在提交原画与试演任务…'
       : s.loading && !s.loaded ? '正在读取试演记录…'
-      : awaitingCanvas(job) ? (releaseAllowed(job) ? '实景复核通过，待你确认定型。'
+      : awaitingCanvas(job) ? (releaseAllowed(job) ? (job.canvas_review.supplement ? '补帧' : '实景') + '复核通过，待你确认定型。'
         : '自绘完成，待审阅。当前版本不能发布。' + (job.canvas_review?.issues || []).join(' '))
       : canvasJob(job) && job.status === 'abandoned' ? '已放弃本次自绘，试画记录已保留。'
       : needsRelease(job) ? '请确认试演效果并发布到视频仓库。' + (s.automatic ? '发布后自动继续制作。' : '')
@@ -176,7 +193,8 @@ export function createDirectionPanel({document, getContext, request, onChange, s
           (publishing ? '/canvas/publish' : '/abandon') : url(s);
         const body = publishing ? {approve:true,character_sha256:target.character_sha256,
           review_sha256:target.review_sha256} : dropping ? {} : {expected_revision:getContext().project.revision,
-          ...(action === 'canvas' ? {creation_method:'canvas-author', approve_canvas:true, approve_review:true, publish_cast:false}
+          ...(action === 'canvas' ? {creation_method:'canvas-author', approve_canvas:true, approve_review:true,
+            approve_supplement:true, publish_cast:false}
             : {publish_cast:publish.checked === true})};
         const signature = JSON.stringify([path, body]);
         if (s.retry?.signature!==signature) s.retry = {signature, key:makeKey()};
