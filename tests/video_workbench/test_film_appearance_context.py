@@ -148,7 +148,10 @@ def test_actual_store_freezes_previous_source_before_skill_selection_or_paid_cla
     first = env.creation.operation('module', first['id'])
     second = start_module(env, 1, first['version_id'])
     frozen = env.creation.operation('module', second['id'])
-    reference = instruction_reference(frozen['document']['core_task'])
+    core_task = frozen['document']['core_task']
+    reference = core_task['film_context']['predecessor_appearance']
+    assert appearance.BEGIN not in core_task['scene']['instruction']
+    assert 'art_direction' not in core_task
     prior = env.creation.module_package(OWNER, first['version_id'])
     assert reference['files'] == prior['result']['module']['files']
     assert reference['exit_states'] == prior['result']['module']['states']['exit']
@@ -156,7 +159,7 @@ def test_actual_store_freezes_previous_source_before_skill_selection_or_paid_cla
     assert env.gateway.calls.count(('submit', second['id'])) == 0
     env.workflow.tick()
     delivered = env.gateway.documents[second['id']]
-    assert instruction_reference(delivered) == reference
+    assert delivered['film_context']['predecessor_appearance'] == reference
     assert delivered['skill_catalog']['task_sha256'] == digest(frozen['document']['core_task'])
     assert env.creation.operation('module', second['id'])['status'] == 'completed'
 
@@ -178,6 +181,9 @@ def test_store_adds_all_generated_library_guidance_before_budgeting_complete_pre
             module['files'][module['entry']] = original['source']
             module['states']['exit'] = original['exit_states']
             module['engine'] = 'canvas'
+            raw['rendering_selection'] = dict(primary_engine='canvas',
+                techniques=[dict(engine='canvas', purpose='Draw the original ink scene')],
+                reason='The original ink library uses Canvas.')
             module['assets'] = ['assets/ink-landscape.mjs', 'assets/ink-landscape.LICENSE.txt']
         return raw
     monkeypatch.setattr(workflow_fixture, 'raw_result', counterexample_result)
@@ -193,7 +199,7 @@ def test_store_adds_all_generated_library_guidance_before_budgeting_complete_pre
     first = start_module(env)
     env.workflow.tick()
     first = env.creation.operation('module', first['id'])
-    assert first['status'] == 'completed'
+    assert first['status'] == 'completed', first.get('error')
     request = module_request(env, 1, first['version_id'])
     user = '保留山脊和细小芦影。'
     request['instruction'] = user
@@ -202,28 +208,39 @@ def test_store_adds_all_generated_library_guidance_before_budgeting_complete_pre
     frozen = env.creation.operation('module', second['id'])
     pending_core = frozen['document']['core_task']
     prior = env.creation.module_package(OWNER, first['version_id'])
-    reference = instruction_reference(pending_core)
+    reference = pending_core['film_context']['predecessor_appearance']
+    assert appearance.BEGIN not in pending_core['scene']['instruction']
     assert reference == appearance.predecessor_appearance_reference(pending_core, prior)
     assert reference['files'][reference['entry']] == original['source']
     assert reference['exit_states'] == original['exit_states']
     assert pending_core['scene']['instruction'].startswith(user + '\n\n')
     assert len(pending_core['scene']['instruction']) <= 16000
-    assert 'resets transforms' in pending_core['scene']['instruction']
+    assert 'resets the Canvas transform' in pending_core['scene']['instruction']
+    assert 'APP-FROZEN-DRAWING-LIBRARIES' in pending_core['scene']['instruction']
     assert not frozen['submit_attempted'] and ('submit', second['id']) not in env.gateway.calls
     prepared = env.creation.prepare_module(second['id'], env.adapter)
-    assert instruction_reference(prepared['document']) == reference
+    assert prepared['document']['film_context']['predecessor_appearance'] == reference
     assert prepared['document']['skill_catalog']['task_sha256'] == digest(pending_core)
 
 
-def test_oversized_combined_reference_stops_before_next_operation_or_gateway_upload(env):
+def test_oversized_instruction_stops_before_next_operation_or_gateway_upload(env):
     first = start_module(env)
     env.workflow.tick()
     first = env.creation.operation('module', first['id'])
     calls = deepcopy(env.gateway.calls)
     request = module_request(env, 1, first['version_id'])
     request['instruction'] = 'a' * 15900
-    with pytest.raises(ServiceError, match='instruction_too_large'):
+    # The current mixed contract limits the instruction independently of the
+    # structured predecessor. Legacy inline limits are covered above.
+    assert len(request['instruction'] + appearance.STRUCTURED_GUIDANCE) > appearance.MAX_INSTRUCTION_CHARACTERS
+    with pytest.raises(ServiceError, match='animation_production_contract_invalid'):
         env.workflow.start_module(OWNER, env.project['id'], env.project['scenes'][1]['id'],
             request, 'too-large-next-module')
     assert env.gateway.calls == calls
     assert not env.creation.active_operations()
+    request['instruction'] = 'a' * 13000
+    accepted = env.workflow.start_module(OWNER, env.project['id'], env.project['scenes'][1]['id'],
+        request, 'large-valid-next-module')
+    task = env.creation.operation('module', accepted['id'])['document']['core_task']
+    assert task['scene']['instruction'].startswith(request['instruction'])
+    assert task['film_context']['predecessor_appearance']['files']
