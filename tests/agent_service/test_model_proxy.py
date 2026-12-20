@@ -36,17 +36,20 @@ def execution(tmp_path):
     opened = []
 
     def make(*, engine='pi', profile='workspace-task.v1', allocation=True, task_document=None,
-             complete_usage=False, model_limits=None, **settings):
+             complete_usage=False, model_limits=None, model=None, **settings):
         configured = make_catalog(engine, True)
         registry = DeploymentRegistry.from_config(**{
             key: value for key, value in configured.items() if key != 'schema_version'})
         policy = registry.profiles().policy('workspace-task.v1', 'v1')
         model_policy = registry.binding('workspace-' + engine, 'binding-v1').model_policy
-        if profile != policy.name:
+        if profile != policy.name or model is not None:
             # Only model scope is under test. This explicitly synthetic binding
             # supplies no native profile acceptance or production route.
             identity = policy.execution_binding.model_dump(mode='json', exclude={'sha256', 'schema_version'})
             identity['profile'] = profile
+            if model is not None:
+                model_policy = model_policy.model_copy(update={'model': model})
+                identity['model_policy_sha256'] = digest(model_policy.model_dump(mode='json'))
             policy = replace(policy, name=profile,
                 execution_binding=ExecutionBindingPins.create(**identity))
         store = Store('sqlite:///' + str(tmp_path / (str(len(opened)) + '.db')),
@@ -111,6 +114,41 @@ def test_both_engines_use_scoped_responses_and_replay_without_spending_again(exe
     assert sent['model'] == run.model_policy.model
     assert request.headers['authorization'] == 'Bearer offline-provider-token'
     assert 'offline-provider-token' not in run.token
+
+
+@pytest.mark.parametrize('profile', ['video.art-studio.v1', 'video.animation-film-module.v2'])
+@pytest.mark.parametrize('model', ['llm-trusted', 'custom-trusted'])
+def test_video_pi_ultra_normalizes_before_admission_and_replay(execution, monkeypatch, profile, model):
+    monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', '1')
+    run = execution(profile=profile, model=model, complete_usage=True,
+                    model_limits=dict(max_requests=1, max_output_tokens=8192))
+    first = run.proxy.respond(run.token, run.body)
+    assert run.proxy.respond(run.token, dict(run.body, reasoning={'effort': 'low'})) == first
+    assert len(run.calls) == 1
+    sent = json.loads(run.calls[0].content)
+    assert sent == dict(run.body, store=False, max_output_tokens=8192, reasoning={'effort': 'ultra'})
+    assert 'reasoning' not in run.body
+    with run.store.engine.connect() as db:
+        assert db.execute(select(requests.c.body_sha256)).scalar_one() == digest(sent)
+
+
+@pytest.mark.parametrize('flag,profile,engine,model', [
+    (None, 'video.art-studio.v1', 'pi', 'llm-trusted'),
+    ('0', 'video.animation-film-module.v2', 'pi', 'custom-trusted'),
+    ('1', 'video.animation-film-module.v1', 'pi', 'llm-trusted'),
+    ('1', 'video.art-studio.v1', 'hermes', 'llm-trusted'),
+    ('1', 'video.art-studio.v1', 'pi', 'fixture-model'),
+])
+def test_video_pi_ultra_is_opt_in_and_scoped_to_authenticated_job(
+        execution, monkeypatch, flag, profile, engine, model):
+    if flag is None:
+        monkeypatch.delenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', raising=False)
+    else:
+        monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', flag)
+    run = execution(profile=profile, engine=engine, model=model)
+    body = dict(run.body, metadata={'profile': 'video.art-studio.v1'})
+    run.proxy.respond(run.token, body)
+    assert json.loads(run.calls[0].content) == dict(body, store=False, max_output_tokens=32768)
 
 
 @pytest.mark.parametrize('profile,engine,authorized,native,ceiling,expected', [

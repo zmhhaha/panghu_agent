@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import time
 from urllib.parse import urlsplit
@@ -35,6 +36,7 @@ from .store import metadata, jobs, attempts, worker_allocations
 MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS = 3600.0
 CREATIVE_PLANNER_PROFILE = 'video.joint-plan-creative.v1'
 CREATIVE_STEP_REQUEST_LIMIT = 8
+VIDEO_PI_ULTRA_PROFILES = frozenset({'video.art-studio.v1', 'video.animation-film-module.v2'})
 
 
 requests = Table('agent_model_requests', metadata,
@@ -464,6 +466,7 @@ class ModelGrantIssuer:
 class ModelProxy:
     def __init__(self, store, settings: ModelProxySettings, *, client=None):
         self.store, self.settings = store, settings
+        self.video_pi_ultra = os.environ.get('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA') == '1'
         self.issuer = ModelGrantIssuer(settings.signing_key)
         self.client = client or httpx.Client(trust_env=False, follow_redirects=False,
             transport=httpx.HTTPTransport(retries=0))
@@ -495,6 +498,11 @@ class ModelProxy:
             raise ServiceError('model_grant_scope_mismatch', 401)
         if staged_creative:
             grant = dict(grant, staged_creative=True)
+        # Derive the override from the authenticated job and allocated worker.
+        if (self.video_pi_ultra and allocation['engine'] == 'pi'
+                and job['request'].get('profile') in VIDEO_PI_ULTRA_PROFILES
+                and grant['model'] in {'llm-trusted', 'custom-trusted'}):
+            grant = dict(grant, video_pi_ultra=True)
         if job['request'].get('model_limits') is not None:
             try:
                 limits = JobModelLimits.model_validate(job['request']['model_limits'])
@@ -546,6 +554,9 @@ class ModelProxy:
         # Conversation/model/tool content remains unchanged.
         value = {key: item for key, item in value.items() if key != 'prompt_cache_key'}
         value.update(store=False, max_output_tokens=bound)
+        if grant.get('video_pi_ultra'):
+            # Admission, replay and forwarding all use this same gateway request.
+            value['reasoning'] = {'effort': 'ultra'}
         return value
 
     @staticmethod

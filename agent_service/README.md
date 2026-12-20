@@ -88,6 +88,11 @@ flowchart LR
   科研保留固定证据修订及原有报告版本/发布事务。
 - 模型使用 attempt/request/binding/deadline 绑定的短期 Responses grant；固定上游
   key 只在代理侧。持久调用 admission 防止失联后重新付费；学术调用另有受保护观测。
+- `agent-model-proxy` 启动时读取 `AGENT_MODEL_PROXY_VIDEO_PI_ULTRA`（默认关闭）。
+  设为 `1` 后，仅对 `video.art-studio.v1` 和 `video.animation-film-module.v2` 的
+  Pi 任务使用 `llm-trusted` 或 `custom-trusted` 时，在计算请求哈希前将
+  `reasoning.effort` 设为 `ultra`。先确认 llm-service 可映射到供应商支持的 `max`，
+  并在目标任务结束后切换开关，避免同一次执行重放时哈希改变。
 
 ## 当前边界
 
