@@ -82,14 +82,43 @@ def _contexts(request):
     return result
 
 
-def _artboard(paths):
+def _artboard(paths, *, character_study=False):
     """Render every selected source on a separate, full-resolution Canvas2D surface."""
-    imports = [f"import {{draw as d{i}}} from '/project/{name}';" for i, name in enumerate(paths)]
-    draws = ','.join('d' + str(i) for i in range(len(paths)))
-    return '\n'.join(imports) + '\nconst brushes=[' + draws + """]; const contexts=[];
+    if character_study:
+        # One observer wraps the shared source. Check each slot separately so
+        # a successful face cannot give credit for an empty body (or vice versa).
+        setup = f"import {{draw,characterDrawCount}} from '/project/{paths[0]}';\n" + """
+        const count=6;
+        export function renderAt(frame) {
+          contexts.forEach((ctx, i) => {
+            ctx.reset();
+            const before = characterDrawCount();
+            draw(ctx, frame, i < 5 ? {view:'face', expression:i} : {view:'body'});
+            if(characterDrawCount() !== before + 1) throw Error();
+          });
+          // Another slot may have hidden or cleared an earlier surface.
+          for(const ctx of contexts) {
+            const c=ctx.canvas;
+            if(!c.isConnected || c.width!==1280 || c.height!==720 ||
+               !c.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
+               !new Uint32Array(ctx.getImageData(0,0,1280,720).data.buffer).some(p=>p!==0))
+              throw Error();
+          }
+        }
+        """
+    else:
+        imports = [f"import {{draw as d{i}}} from '/project/{name}';" for i, name in enumerate(paths)]
+        draws = ','.join('d' + str(i) for i in range(len(paths)))
+        setup = '\n'.join(imports) + '\nconst brushes=[' + draws + """], count=brushes.length;
+        export function renderAt(frame){
+          contexts.forEach((ctx,i)=>{ctx.reset();brushes[i](ctx,frame,{});});
+        }
+        """
+    return setup + """
+    const contexts=[];
     export function mount(root){
-      const cols=Math.ceil(Math.sqrt(brushes.length)), rows=Math.ceil(brushes.length/cols);
-      for(let i=0;i<brushes.length;i++){
+      const cols=Math.ceil(Math.sqrt(count)), rows=Math.ceil(count/cols);
+      for(let i=0;i<count;i++){
         const c=document.createElement('canvas');
         c.width=1280; c.height=720;
         Object.assign(c.style,{position:'absolute',width:1280/cols+'px',height:720/cols+'px',
@@ -97,9 +126,6 @@ def _artboard(paths):
           background:'#e2e5e8',outline:'1px solid #69727b'});
         root.appendChild(c); contexts.push(c.getContext('2d'));
       }
-    }
-    export function renderAt(frame){
-      contexts.forEach((ctx,i)=>{ctx.reset();brushes[i](ctx,frame,{});});
     }
     export function dispose(){for(const ctx of contexts) ctx.canvas.remove();}
     """
@@ -139,7 +165,7 @@ def _resources(request):
     art_paths = []
     if 'art' in request:
         art = request['art']
-        _require(type(art) is dict and set(art) == {'paths', 'study'}
+        _require(type(art) is dict and set(art) - {'character_study'} == {'paths', 'study'}
                  and type(art['study']) is bool and module['engine'] == 'canvas'
                  and type(art['paths']) is list and 1 <= len(art['paths']) <= 8
                  and type(files) is dict)
@@ -150,10 +176,13 @@ def _resources(request):
                  and path in files and type(files[path]) is str
                  and len(files[path].encode()) <= 128 * 1024 for path in art_paths)
                  and len(set(art_paths)) == len(art_paths) and entry not in art_paths)
+        if 'character_study' in art:
+            _require(art['character_study'] is True and art['study']
+                     and art_paths == [prefix + 'character.mjs'])
         if art['study']:
             _require(set(files) == set(art_paths) and names == [] and 'online_characters' not in request
                      and entry == 'modules/' + module['namespace'] + '/study.mjs')
-            files = {**files, entry: _artboard(art_paths)}
+            files = {**files, entry: _artboard(art_paths, character_study='character_study' in art)}
     _require(type(files) is dict and 1 <= len(files) <= 32
              and len({name.casefold() for name in files}) == len(files)
              and entry in files and entry.endswith('.mjs')
