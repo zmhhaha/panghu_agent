@@ -1,14 +1,27 @@
 /** Direction belongs to the adopted plan. Only a required cast has a separate task queue. */
 import { studioError } from './character-studies.mjs';
 const active = job => job && ['active','working'].includes(job.status);
-const ready = job => job?.status === 'ready' && job.current === true;
+const canvasJob = job => job?.intent?.creation_method === 'canvas-author' ||
+  job?.commission?.method === 'canvas-author' || ['canvas_author','canvas_review'].includes(job?.phase);
+const awaitingCanvas = job => job?.status === 'awaiting_review' && job.phase === 'canvas_review' && job.current;
+const ready = job => job?.status === 'ready' && job.current === true && !canvasJob(job);
 const needsRelease = job => active(job) && job.phase === 'publication' && !job.intent?.publish_cast;
-const canAbandon = job => job?.status === 'active' && needsRelease(job) && job.current;
+const canAbandon = job => awaitingCanvas(job) || job?.status === 'active' && needsRelease(job) && job.current;
 const status = job => job.status === 'abandoned' ? '已放弃' : !job.current ? '原方案已变更' : job.status === 'failed' ? '未完成'
   : needsRelease(job) ? '等待手动发布'
+  : awaitingCanvas(job) ? '自绘完成，待审阅'
+  : canvasJob(job) ? '自绘试画中'
   : ({artwork:'绘制原画中', perform:'试演中', publication:'发布中', ready:'已发布'})[job.phase] || '处理中';
-const label = job => '试演 ' + job.id.slice(0,8) + ' · ' + status(job);
+const label = job => (canvasJob(job) ? '自绘 ' : '试演 ') + job.id.slice(0,8) + ' · ' + status(job);
 const depthLabel = {direct:'直接制作镜头', assets:'先预制美术组件', performance:'先绘制角色并试演'};
+const canvasErrors = {
+  direction_canvas_recording_required:'请先确认配音与时间轴，再提交自绘。',
+  direction_canvas_clock_conflict:'配音与无旁白设置冲突，请核对项目时间轴。',
+  direction_canvas_not_planned:'第一段的画面策划中缺少 Canvas 方案。',
+  direction_canvas_unavailable:'自绘试点需要启用 Canvas 预览服务。',
+  direction_canvas_changed:'自绘任务的输入已变化，请刷新导演方案。',
+  direction_cast_already_assigned:'当前方案已有角色或待审阅的试画，请刷新记录。',
+};
 
 function showPlan(out, direction, node) {
   out.replaceChildren();
@@ -39,6 +52,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   const $ = id => document.getElementById(id);
   const panel = $('film-direction'), pick = $('production-direction'), history = $('direction-history');
   const publish = $('direction-publish'), create = $('direction-create'), refresh = $('direction-refresh');
+  const trial = $('direction-canvas'), approve = $('direction-canvas-approve'), draw = $('direction-canvas-create');
   const cast = $('direction-cast'), abandon = $('direction-abandon');
   const node = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
   const option = (value, text) => Object.assign(node('option', text), {value});
@@ -57,25 +71,37 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   }
   function controls() {
     const s = session;
-    const pending = s.jobs.find(j => active(j) && j.current), job = viewed();
+    const pending = s.jobs.find(j => active(j) && j.current || awaitingCanvas(j)), job = viewed();
     const pendingRead = s.loading || s.sending;
     const blocked = !!(pendingRead || s.locked);
     $('direction-create-fields').hidden = s.automatic || !!pending;
-    create.disabled = publish.disabled = blocked || s.automatic || !s.loaded || !!pending;
+    const available = s.jobs.some(ready);
+    const project = getContext().project;
+    const choices = project?.scenes?.[0]?.joint_plan?.rendering_choices?.options;
+    trial.hidden = panel.hidden || $('direction-performance').hidden || project?.workflow_mode !== 'manual' ||
+      !s.performance || !project.joint_plan.direction.plan.scenes[0]?.actor || !!pending || available ||
+      choices?.filter(item => item.engine === 'canvas').length !== 1;
+    approve.disabled = trial.hidden || blocked || !s.loaded;
+    if (trial.hidden) approve.checked = false;
+    draw.disabled = approve.disabled || !approve.checked;
+    create.disabled = publish.disabled = blocked || s.automatic || !s.loaded || !!pending || !!approve.checked;
     refresh.disabled = abandon.disabled = cast.disabled = !!pendingRead;
     history.disabled = !!s.sending;
-    const available = s.jobs.some(ready);
     pick.disabled = blocked || !available;
     $('production-direction-choice').hidden = panel.hidden || s.automatic || !s.performance || !available;
-    cast.hidden = !job?.perform_id || !job.current || job.status === 'abandoned';
+    cast.hidden = canvasJob(job) || !job?.perform_id || !job.current || job.status === 'abandoned';
     cast.textContent = needsRelease(job) ? '查看试演并确认发布' : '查看试演';
     abandon.hidden = s.automatic || !canAbandon(job);
-    $('direction-status').textContent = s.sending === 'abandon' ? '正在放弃待发布试演…'
+    abandon.textContent = awaitingCanvas(job) ? '放弃本次自绘' : '放弃待发布试演';
+    $('direction-status').textContent = s.sending === 'abandon' ? '正在放弃本次任务…'
+      : s.sending === 'canvas' ? '正在提交一次自绘试画…'
       : s.sending ? '正在提交原画与试演任务…'
       : s.loading && !s.loaded ? '正在读取试演记录…'
+      : awaitingCanvas(job) ? '自绘完成，待审阅。当前试点暂不能发布或用于正片。放弃本次自绘后可重新委托。'
+      : canvasJob(job) && job.status === 'abandoned' ? '已放弃本次自绘，试画记录已保留。'
       : needsRelease(job) ? '请确认试演效果并发布到视频仓库。' + (s.automatic ? '发布后自动继续制作。' : '')
       : job?.status === 'abandoned' ? '已放弃本次试演，原画和试演记录已保留。'
-      : job ? label(job) + (job.error ? ' · ' + (studioError(job.error) || job.error) : '')
+      : job ? label(job) + (job.error ? ' · ' + (canvasErrors[job.error] || studioError(job.error) || job.error) : '')
       : s.automatic ? '等待自动流程生成角色。' : '发布通过评价的试演角色后，即可试制第一段。';
     $('direction-summary').textContent = depthLabel[s.depth] + (pending ? ' · ' + status(pending)
       : available ? ' · 可用角色 ' + s.jobs.filter(ready).length + ' 款' : '');
@@ -102,14 +128,19 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     if (!current(s) || panel.hidden || $('direction-performance').hidden || !s.performance || s.sending || s.loading
         || (post && (s.automatic || !panel.open)) || (action === 'create' && create.disabled)) return;
     const target = viewed();
-    if (dropping && (!canAbandon(target) || !confirmAbandon('放弃试演 ' + target.id.slice(0,8)
-      + ' 并允许重新绘制？原画和试演记录会保留。'))) return;
+    if (action === 'canvas' && (draw.disabled || !approve.checked || trial.hidden ||
+        getContext().project.workflow_mode !== 'manual')) return;
+    if (dropping && (!canAbandon(target) || !confirmAbandon(awaitingCanvas(target)
+      ? '放弃本次自绘并允许重新委托？试画记录会保留。'
+      : '放弃试演 ' + target.id.slice(0,8) + ' 并允许重新绘制？原画和试演记录会保留。'))) return;
     clearTimeout(timer);
     error('');
     try {
       if (post) {
         const path = dropping ? url(s) + '/' + encodeURIComponent(target.id) + '/abandon' : url(s);
-        const body = dropping ? {} : {expected_revision:getContext().project.revision,publish_cast:publish.checked === true};
+        const body = dropping ? {} : {expected_revision:getContext().project.revision,
+          ...(action === 'canvas' ? {creation_method:'canvas-author', approve_canvas:true, publish_cast:false}
+            : {publish_cast:publish.checked === true})};
         const signature = JSON.stringify([path, body]);
         if (s.retry?.signature!==signature) s.retry = {signature, key:makeKey()};
         s.sending = action;
@@ -118,7 +149,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
         if (!current(s)) return;
         if (!job?.id || (dropping && (job.id !== target.id || job.status !== 'abandoned'))) throw Error('unconfirmed');
         s.retry = null;
-        publish.checked = false;
+        publish.checked = approve.checked = false;
         sync([job,...s.jobs.filter(j=>j.id!==job.id)], job.id);
       } else {
         s.loading = true;
@@ -129,7 +160,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     } catch (err) {
       if (current(s)) {
         if (post && err.status < 500) s.retry = null;
-        error(post ? (err.status < 500 ? err.message : '提交结果待确认，请先刷新试演记录。')
+        error(post ? (err.status < 500 ? canvasErrors[err.code] || err.message : '提交结果待确认，请先刷新试演记录。')
           : '暂时无法读取试演记录，请刷新重试。');
       }
     } finally {
@@ -152,7 +183,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
         depth:direction?.depth, jobs:[], performance};
       panel.open = false;
       pick.value = history.value = '';
-      publish.checked = false;
+      publish.checked = approve.checked = false;
       history.replaceChildren(); pick.replaceChildren();
       $('direction-history-label').hidden = true;
       $('direction-summary').textContent = direction ? depthLabel[direction.depth] : '';
@@ -184,6 +215,11 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   panel.addEventListener('toggle', () => panel.open ? submit() : clearTimeout(timer));
   refresh.addEventListener('click', () => submit());
   create.addEventListener('click', () => submit('create'));
+  approve.addEventListener('change', () => {
+    if (approve.checked) publish.checked = false;
+    controls();
+  });
+  draw.addEventListener('click', () => submit('canvas'));
   abandon.addEventListener('click', () => submit('abandon'));
   history.addEventListener('change', controls);
   pick.addEventListener('change', () => { session.choice = pick.value; error(''); onChange(); });

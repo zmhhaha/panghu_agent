@@ -125,6 +125,11 @@
                 <p id="direction-cost" class="field-note">按画面策划绘制两款原画，选出通过评审的一款，按角色首次出场的剧情试演。原画、试演和评价会消耗模型额度。</p>
                 <label class="checkbox-label"><input id="direction-publish" type="checkbox">允许自动将评审通过的试演角色发布到视频仓库</label>
                 <button type="button" id="direction-create" class="button primary" disabled aria-describedby="direction-cost">绘制原画并试演</button>
+                <div id="direction-canvas" hidden>
+                  <p id="direction-canvas-cost" class="field-note">Canvas 自绘试点 · 由 Pi 独立设计一款角色，在第一段试画。完成后停在待审阅，暂不能发布或用于正片。</p>
+                  <label class="checkbox-label"><input id="direction-canvas-approve" type="checkbox" disabled>同意本次自绘使用模型和预览额度</label>
+                  <button type="button" id="direction-canvas-create" class="button secondary" disabled aria-describedby="direction-canvas-cost">提交一次自绘试画</button>
+                </div>
               </div>
               <button type="button" id="direction-refresh" class="text-button">刷新试演记录</button>
               <p id="direction-status" class="field-note" role="status"></p>

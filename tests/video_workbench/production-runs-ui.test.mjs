@@ -119,7 +119,7 @@ const directionJob = (overrides={}) => ({
 const directedPlan = (depth = 'performance') => ({
   depth, reason:'沿用版式', sha256:'d'.repeat(64), lead:depth==='performance'?'短发学生':'',
   plan:{guide:{style:'晨光',continuity:'保持朝右',assets:depth==='direct'?[]:[{id:'pen',kind:'prop',brief:'铅笔'}]},
-    scenes:[{action:'拿起铅笔',blocking:'先走两步',shots:[{at:0,camera:'全景'},{at:.45,camera:'手部特写'}],
+    scenes:[{actor:depth==='performance',action:'拿起铅笔',blocking:'先走两步',shots:[{at:0,camera:'全景'},{at:.45,camera:'手部特写'}],
       uses:depth==='direct'?[]:['pen'],handoff:'看向窗外'}]},
 });
 
@@ -127,6 +127,7 @@ async function openDirectionPanel(h, items=[], depth='performance', mode='manual
   h.state.context.workflowView='assets';
   h.state.context.project.workflow_mode=mode;
   h.state.context.project.joint_plan.direction=directedPlan(depth);
+  h.state.context.project.scenes[0].joint_plan={rendering_choices:{options:[{engine:'canvas'}]}};
   h.state.transport=path=>path.endsWith('/directions')?{items}:h.state.data;
   await h.load();
   h.panel.render();
@@ -178,6 +179,87 @@ test('a lead blocks trial until a rehearsal is published, with separate consent 
     assert.equal(h.$('direction-create').disabled,true);
     assert.equal(h.$('direction-publish').checked,false);
     assert.equal(h.$('start-production-run').disabled,true);
+  }
+});
+
+test('manual Canvas studies require separate consent, cannot publish, and stop at review', async () => {
+  const h=harness(), drawing=directionJob({status:'active',phase:'canvas_author',
+    intent:{creation_method:'canvas-author',publish_cast:false}});
+  await openDirectionPanel(h);
+  const approve=h.$('direction-canvas-approve'), draw=h.$('direction-canvas-create');
+  assert.equal(h.$('direction-canvas').hidden,false);
+  assert.equal(approve.checked,false);
+  await draw.emit('click');
+  assert.equal(posts(h).length,0);
+  h.$('direction-publish').checked=true;
+  approve.checked=true;
+  await approve.emit('change');
+  assert.equal(h.$('direction-publish').checked,false);
+  assert.equal(h.$('direction-create').disabled,true);
+  assert.equal(draw.disabled,false);
+  assert.equal(posts(h).length,0);
+  h.state.transport=()=>drawing;
+  await draw.emit('click');
+  assert.match(h.$('direction-status').textContent,/自绘试画中/);
+  assert.equal(approve.checked,false);
+  assert.deepEqual(posts(h).map(row=>row.options.body),
+    [{expected_revision:4,creation_method:'canvas-author',approve_canvas:true,publish_cast:false}]);
+  const waiting={...drawing,status:'awaiting_review',phase:'canvas_review'};
+  h.state.transport=()=>({items:[waiting]});
+  await h.$('direction-refresh').emit('click');
+  assert.match(h.$('direction-status').textContent,/待审阅.*不能发布/);
+  assert.equal(h.$('direction-abandon').hidden,false);
+  assert.equal(h.$('direction-cast').hidden,true);
+  assert.equal(h.$('direction-create-fields').hidden,true);
+  assert.equal(h.$('start-production-run').disabled,true);
+  await h.panel.start();
+  await h.$('direction-abandon').emit('click');
+  assert.equal(posts(h).length,1);
+  h.state.confirmAbandon=true;
+  h.state.transport=()=>({...waiting,status:'abandoned'});
+  await h.$('direction-abandon').emit('click');
+  assert.equal(posts(h)[1].path,'/api/v1/projects/p1/directions/'+waiting.id+'/abandon');
+  assert.equal(h.$('direction-create').disabled,false);
+  assert.equal(draw.disabled,true);
+  await closeDirectionPanel(h);
+});
+
+test('Canvas retry is manual and keeps the same idempotency key', async () => {
+  const h=harness();
+  await openDirectionPanel(h);
+  const approve=h.$('direction-canvas-approve'), draw=h.$('direction-canvas-create');
+  approve.checked=true;
+  await approve.emit('change');
+  h.state.transport=()=>{throw Error('lost');};
+  await draw.emit('click');
+  assert.match(h.$('direction-error').textContent,/刷新试演记录/);
+  h.state.transport=()=>({items:[]});
+  await h.$('direction-refresh').emit('click');
+  assert.equal(posts(h).length,1);
+  h.state.transport=()=>directionJob({status:'active',phase:'canvas_author'});
+  await draw.emit('click');
+  assert.deepEqual(posts(h).map(row=>row.options.idempotencyKey),['director:1','director:1']);
+  await closeDirectionPanel(h);
+});
+
+test('automatic, late-appearing, non-Canvas or already cast roles cannot submit a Canvas study', async () => {
+  for (const reason of ['automatic','late','ready','svg']) {
+    const h=harness();
+    await openDirectionPanel(h,reason==='ready'?[directionJob()]:[],'performance',
+      reason==='automatic'?'automatic':'manual');
+    if (reason==='late') {
+      h.state.context.project.joint_plan.direction.plan.scenes[0].actor=false;
+      h.panel.render();
+    }
+    if (reason==='svg') {
+      h.state.context.project.scenes[0].joint_plan.rendering_choices.options=[{engine:'html-svg'}];
+      h.panel.render();
+    }
+    assert.equal(h.$('direction-canvas').hidden,true);
+    h.$('direction-canvas-approve').checked=true;
+    await h.$('direction-canvas-create').emit('click');
+    assert.equal(posts(h).length,0);
+    await closeDirectionPanel(h);
   }
 });
 
