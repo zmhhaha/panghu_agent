@@ -211,14 +211,20 @@ def _resources(request):
     for name, checksum in allowed.items():
         _path(name, 'assets/')
         _require(re.fullmatch('[0-9a-f]{64}', checksum))
-    characters = {}
+    characters, authored = {}, []
     if 'online_characters' in request:
         binding = request['online_characters']
-        _require(type(binding) is dict and set(binding) == {'sources', 'required'}
+        _require(type(binding) is dict and set(binding) - {'authored'} == {'sources', 'required'}
                  and type(binding['required']) is bool and type(binding['sources']) is dict
                  and 1 <= len(binding['sources']) <= 8)
+        if 'authored' in binding:
+            authored = binding['authored']
+            _require(type(authored) is list and len(authored) == 1 and type(authored[0]) is str
+                     and set(authored) == set(binding['sources']) and binding['required']
+                     and re.fullmatch(r'assets/art/canvas-author-[a-f0-9]{32}/character/character\.mjs', authored[0]))
         for key, source in binding['sources'].items():
             _path(key, 'assets/art/')
+            _require(not key.startswith('assets/art/canvas-author-') or key in authored)
             _require(key.endswith('.mjs') and type(source) is str and key in allowed)
             data = source.encode()
             _require(0 < len(data) <= 128 * 1024 and hashlib.sha256(data).hexdigest() == allowed[key])
@@ -232,6 +238,15 @@ def _resources(request):
                  'preview_asset_unavailable')
         raw = characters[name] if name in characters else LIBRARIES[name].read_bytes()
         _require(hashlib.sha256(raw).hexdigest() == allowed[name], 'preview_asset_unavailable')
+        if name in authored:
+            # Only the host supplies the counter. Do not trust any counter
+            # exposed by free-form artist code or change its production bytes.
+            result[ORIGIN + '/project/__preview/observe.mjs'] = ART_PROBE
+            internal = '/project/__preview/' + name
+            result[ORIGIN + internal] = raw
+            raw = ("import {instrument} from '/project/__preview/observe.mjs';\n"
+                   f"import {{draw as brush}} from '{internal}';\n"
+                   "export const {draw,read:characterDrawCount}=instrument(brush);").encode()
         result[ORIGIN + '/project/' + name] = raw
     result[GUARD] = (ASSETS / 'hyperframes_film_realm_guard.mjs').read_bytes()
     return result

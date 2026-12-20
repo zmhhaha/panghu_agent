@@ -281,16 +281,24 @@ def _art_direction(value, engines):
 
 def _character_inputs(binding, assets, *, engines, directed):
     # Signed into the task and catalog along with the ordinary asset hashes.
-    # Only the entry ESM for each approved, standalone rig is transported.
-    require(type(binding) is dict and set(binding) == {'sources', 'required'}
+    # Only the entry ESM for each approved, standalone character is transported.
+    require(type(binding) is dict and set(binding) - {'authored'} == {'sources', 'required'}
         and type(binding['required']) is bool
         and (not binding['required'] or directed and 'canvas' in engines)
         and type(binding['sources']) is dict and 1 <= len(binding['sources']) <= 8,
         'film_module_character_invalid')
+    if 'authored' in binding:
+        names = binding['authored']
+        require(type(names) is list and len(names) == 1 and type(names[0]) is str
+                and set(names) == set(binding['sources']) and binding['required']
+                and re.fullmatch(r'assets/art/canvas-author-[a-f0-9]{32}/character/character\.mjs', names[0]),
+                'film_module_character_invalid')
     for name, source in binding['sources'].items():
         require(type(name) is str and name.startswith('assets/art/') and name.endswith('.mjs')
             and name in assets and type(source) is str, 'film_module_character_invalid')
         _path(name, 'assets/art/')
+        require(not name.startswith('assets/art/canvas-author-') or 'authored' in binding,
+                'film_module_character_invalid')
         data = source.encode('utf-8')
         require(0 < len(data) <= 128 * 1024, 'film_module_character_size_invalid', 413)
         require(hashlib.sha256(data).hexdigest() == assets[name],
