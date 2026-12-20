@@ -747,7 +747,7 @@ class FilmCreationStore:
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
              'rendering_intent', 'rendering_quality', 'rendering_choices', 'rendering_qualities',
              'predecessor_cut_placement', 'art_lock', 'require_online_character', 'cross_shot_references',
-             'layer_manifests', 'production_timeline_sha256', 'art_direction'})
+             'layer_manifests', 'production_timeline_sha256', 'art_direction', 'character_drawing'})
         if 'cross_shot_references' in request:
             references = request['cross_shot_references']
             require(type(references) is list and len(references) <= 16
@@ -885,6 +885,10 @@ class FilmCreationStore:
                     if name in available_assets and available_assets[name] != raw:
                         require(False, 'series_art_file_collision', 409)
                     available_assets[name] = raw
+            from .character_drawing import drawing_assignment
+            engines = choice_engines(spatial_offer['choices'])
+            drawing = drawing_assignment(request, self.configuration['profile_revision'], engines,
+                                         correcting=revision_evidence is not None)
             core = prepare_core_task(scene_id=scene_id, title=row['title'], visual_description=row['visual_intent'],
                 narration=row['narration'], beats=beats,
                 alignment=None if silent else estimated_alignment(beats, row['audio_sha256'], row['audio_seconds']),
@@ -895,7 +899,7 @@ class FilmCreationStore:
                     current_scene_index=index, predecessor=predecessor), instruction=instruction,
                 module_id=target['module_id'], namespace=target['namespace'], transition_target=target['transition_target'],
                 runtime_identity=caps['runtime_identity'],
-                allowed_engines=choice_engines(spatial_offer['choices']),
+                allowed_engines=engines, character_drawing=drawing,
                 assets={name: hashlib.sha256(raw).hexdigest() for name, raw in
                     available_assets.items()}, style=film['style'],
                 base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective)
