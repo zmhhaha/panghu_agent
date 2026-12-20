@@ -16,7 +16,7 @@ import time
 from .contracts import ServiceError, canonical_bytes
 from .profiles.video import _read, decode_video_json
 from .profiles.video_animation_film_module_mixed_contract import (
-    OUTPUT_MAX_BYTES, art_paths, art_sources, scene_draft,
+    OUTPUT_MAX_BYTES, art_paths, art_sources, character_study, scene_draft,
 )
 from .runtime.adapter import PiRuntime
 
@@ -166,6 +166,8 @@ class FilmPreview:
                 start_frame=self.start_frame, end_frame=self.end_frame, assets=self.context['assets'])
             if paths:
                 payload['art'] = dict(paths=list(paths.values()), study=study)
+                if study and character_study(self.context):
+                    payload['art']['character_study'] = True
             characters = None if study else self.context['constraints'].get('online_characters')
             if characters:
                 payload['online_characters'] = characters

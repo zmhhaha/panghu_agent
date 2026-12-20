@@ -1,16 +1,14 @@
-"""Canvas author direction included in the frozen task before the Pi session starts."""
-
-import re
+"""Private original-character studies for explicitly commissioned Canvas pilots."""
 
 from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
 from .production_layers import require
 
 EXPRESSION_STUDY = """自主角色原画 · 表情试画
-你是这位角色的原画作者。造型、画法和表演语言由你决定。先想清楚这个人平时是什么性子，每一种表情下他正在想什么。用同一张脸画出不同的念头，让人单看一张静止画就能认出他的个性。留意目光在看谁、眼睑如何包住眼睛、眉毛和嘴角如何配合。让相近的情绪也有各自的神态，允许克制和不对称。眨眼、换视线、加符号或只换嘴形都不能代替表情设计。
+造型和画法由你决定。先想人物的性格、视线和当下的念头。先看整个人的轮廓、服装、受光与五官是否像同一件作品，再看表演。像素画尤其要保持概括程度一致，体积可以靠遮挡、色块和光影表达。近距离留意肢体的尺度与附着。细微的神态也能传达心理。不要为了区分情绪而加符号、堆细节或夸张五官。
 
-先做一次独立原画试画。用第一次 write 写出有效的完整草稿，临时入口在第 0 帧并排展示同一角色的各款表情，使用交付用的同一个头部绘制函数。固定头部角度、大小、视线输入和光照，睁眼，去掉文字与身体动作的提示。让脸在缩小的预览图上仍清晰，必要时分两排。先用 inspect_frames 看第 0 帧。对照实际图像，指出最容易混淆的一对，遮住嘴想一想眉眼传达了什么。保持角色身份，按实际判断重画缺乏个性的表情，保留有说服力的设计。
+将角色独立写到 modules/<target.namespace>/art/character.mjs，只导出同步函数 draw(ctx,frame,options={})，无外部依赖。调用 inspect_frames 时传 components:["character"] 和 frames:[0]，可先只写 module.files。宿主用同一份源码和同一时点排成六格，每格使用 1280×720 的绘制空间。前五格 options.view 为 face，options.expression 为 0 至 4，由你选择角色的五个心理瞬间，可有相近神态。保持头部角度、尺度、视线输入与光照一致，画清楚脸，不写标签。末格 view 为 body，画这一时点的全身姿态。与正片共用绘制函数，不要在正片排试画表。
 
-下一次 write 换回正式入口，使用同一套修订后的绘制代码完成交付。成片任何帧都不能残留表情表或测试画面。用 inspect_frames 复看成稿第 0 帧和关键表情，用 inspect_motion 检查动作。预算内优先留足成稿复看。strategy 简记实际看到的区别、取舍和仍有的不足。"""
+看实际图判断，成立的初稿可以保留。若单张脸看不清动机，先补看实际景别和前后动作，例如呼吸要结合全身判断。只对确认的问题改画。改过角色源码后用同一参数再看试画。正式场景导入该 draw，在 renderAt 里实际绘制。省略 components 用 inspect_frames 复看成稿的出场和关键表情，运动用 inspect_motion 检查完整步态或接触前后。四次渲染共用，留足成稿复看。strategy 简记观察、取舍和仍有的不确定性。"""
 
 
 def author_instruction(instruction):
@@ -20,30 +18,25 @@ def author_instruction(instruction):
     return '\n\n'.join(filter(None, (instruction, EXPRESSION_STUDY)))
 
 
-def artist_brief(instruction):
-    """Recognize an explicit reusable actor handoff, never infer a new actor from a name or style."""
-    return (isinstance(instruction, str)
-            and not re.search(r'沿用|(?<!可)复用|(?:不要|不得).*(?:重画|设计)|use the existing', instruction, re.I)
-            and bool(re.search(r'独立设计(?:角色|人物|主角)|原创(?:一个|一位)?(?:主角|角色|人物)|'
-                               r'角色(?:美术|作者)|design (?:an? )?(?:original |new )?(?:character|actor)\b',
-                               instruction, re.I))
-            and bool(re.search(r'表情|神态|expressions?\b|emotion\b', instruction, re.I))
-            and bool(re.search(r'\.m?js\b|绘制函数|独立模块|reusable (?:actor|character)', instruction, re.I)))
+def study_direction():
+    """Only the controller constructs this component. Never repurpose a scene/prop named character."""
+    return dict(style='', continuity='', components={},
+        assets=[dict(id='character', kind='character', brief='按 scene.instruction 自主设计并试演同一角色。')],
+        scene_plan=dict(action='按当前镜头的内容表演。', blocking='保持角色与环境的空间关系。',
+                        shots=[dict(at=0, camera='由作者按镜头意图构图。')]))
 
 
 def drawing_assignment(request, revision, engines, *, correcting):
-    """Only new character commissions may spend a preview on a private model sheet."""
-    explicit = request.get('character_drawing')
-    if 'character_drawing' in request:
-        require(type(explicit) is bool, 'film_character_drawing_invalid', 422)
-    if explicit is False or (explicit is None and not artist_brief(request.get('instruction'))):
+    """No natural-language triggers or inherited art in an original-character pilot."""
+    explicit = request.get('character_drawing', False)
+    require(type(explicit) is bool, 'film_character_drawing_invalid', 422)
+    if not explicit:
         return False
-    eligible = (revision == FILM_PREVIEW_PROFILE_REVISION and engines == ['canvas']
-            and not correcting and not request.get('require_online_character')
-            and not any(request.get(k) for k in ('art_direction', 'base_module_version_id',
-                                                 'layer_manifests', 'cross_shot_references'))
-            and not any(m['kind'] == 'character' for m in
-                        (request.get('art_lock') or {}).get('modules', {}).values()))
-    if explicit is True:
-        require(eligible, 'film_character_drawing_conflict', 409)
-    return eligible
+    require(revision == FILM_PREVIEW_PROFILE_REVISION and engines == ['canvas']
+            and not correcting and request.get('current_scene_index', 0) == 0
+            and not any(request.get(k) for k in (
+                'art_direction', 'art_lock', 'require_online_character', 'base_module_version_id',
+                'predecessor_version_id', 'layer_manifests', 'resource_references',
+                'resource_authoring', 'cross_shot_references')),
+            'film_character_drawing_conflict', 409)
+    return True

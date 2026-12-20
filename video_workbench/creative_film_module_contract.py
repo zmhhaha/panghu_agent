@@ -37,7 +37,7 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
                       character_drawing=False):
     """Exact task for SkillProductionAdapter.freeze, including the new targets."""
     if character_drawing:
-        from .character_drawing import author_instruction
+        from .character_drawing import author_instruction, study_direction
         require(character_drawing is True and allowed_engines == ['canvas'] and base_module is None,
                 'film_character_drawing_conflict', 409)
         instruction = author_instruction(instruction)
@@ -51,6 +51,8 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
         film_context=deepcopy(film_context),
         target=dict(module_id=module_id, namespace=namespace, transition_target=deepcopy(transition_target)),
         assets={} if assets is None else deepcopy(assets), base_module=deepcopy(base_module))
+    if character_drawing:
+        value['art_direction'] = study_direction()
     if communication_objective is not None:
         value['scene']['communication_objective'] = deepcopy(communication_objective)
     if spatial_rendering is not None:

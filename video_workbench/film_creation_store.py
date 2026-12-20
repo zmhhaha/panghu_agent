@@ -919,6 +919,11 @@ class FilmCreationStore:
             from .film_composition_library import attach_composition_library
             core = attach_composition_library(core, caps)
             if 'art_direction' in request:
+                # A client-provided scene plan cannot grant a character commission.
+                direction = request['art_direction']
+                require(not drawing and type(direction) is dict and type(direction.get('assets')) is list
+                        and all(type(asset) is dict and asset.get('kind') in ('scene', 'prop')
+                                for asset in direction['assets']), 'direction_plan_invalid')
                 from .film_direction import resolve
                 from .mixed_rendering import validate_core_task
                 from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
@@ -941,7 +946,7 @@ class FilmCreationStore:
                 from .film_appearance_context import attach_structured_recording_predecessor_appearance
                 core = attach_structured_recording_predecessor_appearance(core, predecessor_package,
                                                                          placed_module=placed_module)
-            if base_reference is not None or 'art_direction' in request:
+            if base_reference is not None or 'art_direction' in core:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
             require(db.execute('SELECT count(*) FROM film_module_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 256,

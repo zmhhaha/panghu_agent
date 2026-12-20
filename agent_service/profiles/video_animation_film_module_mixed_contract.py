@@ -202,7 +202,15 @@ def validate_module(module, *, context=None, role='scene'):
             require(module['engine'] == 'canvas' and module['entry'] not in paths.values(),
                     'film_module_art_canvas_required', 409)
             art_sources(context, files, paths)
+            if character_study(context):
+                require('modules/' + target['namespace'] + '/study.mjs' not in files,
+                        'film_module_character_study_entry', 409)
     return deepcopy(module)
+
+
+def character_study(context):
+    return any(asset['kind'] == 'character'
+               for asset in context.get('art_direction', {}).get('assets', []))
 
 
 def art_paths(context):
@@ -256,7 +264,7 @@ def _art_direction(value, engines):
     for row in assets:
         require(type(row) is dict and set(row) == {'id', 'kind', 'brief'}
                 and type(row['id']) is str and ART_ID.fullmatch(row['id']) and row['id'] not in seen
-                and row['kind'] in ('scene', 'prop'), 'film_module_art_assets_invalid')
+                and row['kind'] in ('scene', 'prop', 'character'), 'film_module_art_assets_invalid')
         text(row['brief'], 4000)
         seen.add(row['id'])
     require(components.keys() <= seen, 'film_module_art_assets_invalid')
@@ -458,6 +466,12 @@ def validate_core_task(document):
                           directed=index == 0 or 'art_direction' in document)
     if 'art_direction' in document:
         _art_direction(document['art_direction'], engines)
+        if character_study(document):
+            direction = document['art_direction']
+            require(index == 0 and engines == ['canvas'] and document['base_module'] is None
+                    and 'online_characters' not in bounds and not direction['components']
+                    and len(direction['assets']) == 1 and direction['assets'][0]['id'] == 'character',
+                    'film_module_character_study_invalid', 409)
     if 'three' in engines:
         require({'assets/three.module.min.js', 'assets/three.LICENSE.txt'} <= set(assets),
                 'film_module_three_assets_required')
