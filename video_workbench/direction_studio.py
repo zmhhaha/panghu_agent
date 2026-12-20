@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 import time
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import Field
@@ -14,6 +15,8 @@ from .production_layers import require
 class Submission(Strict):
     publish_cast: bool = False
     expected_revision: int = Field(ge=1)
+    creation_method: Literal['structured','canvas-author'] = 'structured'
+    approve_canvas: bool = False
 
 
 def adopted_direction(project):
@@ -32,7 +35,8 @@ def adopted_direction(project):
 
 
 class DirectionStudio:
-    def __init__(self, store, studies):
+    def __init__(self, store, studies, *, film=None):
+        self.film = film
         self.store, self.studies = store, studies
         self.stopping = threading.Event()
         self.wake = threading.Event()
@@ -46,7 +50,10 @@ class DirectionStudio:
 
     @staticmethod
     def _view(job, source):
-        return dict(job, current=job['source_sha256'] == digest(source))
+        view = dict(job, current=job['source_sha256'] == digest(source))
+        if 'commission' in view:
+            view['commission'] = {k:v for k,v in job['commission'].items() if k != 'request'}
+        return view
 
     def list(self, owner, pid):
         with self.store.transaction() as db:
@@ -57,6 +64,10 @@ class DirectionStudio:
 
     def create(self, owner, pid, body, idem):
         body = Submission.model_validate(body).model_dump()
+        if body['creation_method'] == 'structured':
+            require(not body['approve_canvas'], 'direction_canvas_consent_invalid', 422)
+            # Retain the original request fingerprint for historical journals.
+            del body['creation_method'], body['approve_canvas']
         fp = digest([pid,body])
         with self.store.transaction() as db:
             project = self.store._project(db,owner,pid)
@@ -77,11 +88,17 @@ class DirectionStudio:
                         'direction_automatic_consent_required',403)
             require(not db.execute("SELECT 1 FROM film_directions WHERE owner=? AND project=? "
                 "AND status IN ('active','working')", (owner,pid)).fetchone(), 'direction_busy',409)
+            for pending in db.execute("SELECT document FROM film_directions WHERE owner=? AND project=? "
+                                      "AND status='awaiting_review'", (owner,pid)):
+                require(json.loads(pending[0])['source_sha256'] != digest(source), 'direction_busy', 409)
             plan = direction['plan']
             intent = dict(body,brief=plan['guide']['style'],lead=direction['lead'])
             job = dict(id=uuid4().hex, source_sha256=digest(source), intent=intent, phase='artwork',
                        plan=plan,plan_sha256=digest(plan),direction_sha256=direction['sha256'],
                        version=source['version'], status='active', created=time.time())
+            if body.get('creation_method') == 'canvas-author':
+                from .canvas_commission import freeze
+                freeze(db, self, owner, project, direction, job)
             db.execute("INSERT INTO film_directions VALUES(?,?,?,?,?,?,'active',0,NULL)",
                        (job['id'],owner,pid,idem,fp,json.dumps(job)))
         self.wake.set()
@@ -94,8 +111,10 @@ class DirectionStudio:
                              (owner,pid,key)).fetchone()
             require(row, 'direction_not_found',404)
             job = json.loads(row[0])
-            require(self.store._project(db,owner,pid).get('workflow_mode')!='automatic' and job['phase']=='publication' and not job['intent']['publish_cast']
-                    and job['status'] in ('active','abandoned'), 'direction_not_pending',409)
+            pending = (job['phase']=='publication' and job['status'] in ('active','abandoned')
+                       or job['phase']=='canvas_review' and job['status'] in ('awaiting_review','abandoned'))
+            require(self.store._project(db,owner,pid).get('workflow_mode')!='automatic'
+                    and pending and not job['intent']['publish_cast'], 'direction_not_pending',409)
             job.update(status='abandoned')
             db.execute("UPDATE film_directions SET status='abandoned',document=?,claim=NULL WHERE id=?",
                        (json.dumps(job),key))
@@ -117,6 +136,10 @@ class DirectionStudio:
     def _advance(self, owner, pid, job, source):
         require(job['source_sha256'] == digest(source), 'direction_changed',409)
         intent = job['intent']
+        if intent.get('creation_method') == 'canvas-author':
+            from .canvas_commission import advance
+            require(job['phase']=='canvas_author', 'direction_canvas_changed', 409)
+            return advance(self, owner, pid, job)
         brief = intent['lead'] + '\n' + job['plan']['guide']['style']
         phase = job['phase']
         art = phase == 'artwork'
@@ -168,7 +191,7 @@ class DirectionStudio:
         before = job['phase']
         try:
             # Do not replay an interrupted external publication.
-            require(status != 'working' or before in ('artwork','perform'), 'direction_interrupted',409)
+            require(status != 'working' or before in ('artwork','perform','canvas_author'), 'direction_interrupted',409)
             with self.store.transaction() as db:
                 project = self.store._project(db,owner,pid)
                 source = inputs(project)
@@ -177,6 +200,10 @@ class DirectionStudio:
                         and digest(direction['plan']) == job['plan_sha256'] == digest(job['plan'])
                         and direction['lead'] == job['intent']['lead']
                         and not project.get('workflow_needs_plan'), 'direction_changed',409)
+                if before == 'canvas_author':
+                    from .canvas_commission import _unlocked
+                    require(project.get('workflow_mode') != 'automatic', 'direction_canvas_consent_required', 403)
+                    _unlocked(db, owner, project, direction)
                 if project.get('workflow_mode') == 'automatic':
                     require(job['intent']['publish_cast'] == project.get('auto_publish_cast',False),
                             'direction_automatic_consent_required',403)

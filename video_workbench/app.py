@@ -1237,7 +1237,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     character_studies = CharacterStudies(store, getattr(film_creation, 'art_repository', None),
                                          agent=ArtAgent(store, art_gateway, evaluation_skills))
     production_run_store.character_studies = character_studies
-    directions = DirectionStudio(store, character_studies)
+    directions = DirectionStudio(store, character_studies, film=film_creation)
     production_run_store.directions = directions
     author_configured = ((skill_gateway is not None and skill_adapter is not None) if skill_production
                          else (creative_gateway is not None and method_adapter is not None))
