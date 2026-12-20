@@ -90,7 +90,12 @@ class WorkspaceGit:
                     self._git(root, 'hash-object', '-w', '--stdin', data=data).stdout.strip()
                 for name, data in files.items()
             }
-            return self._publish_entries(root, prefix, entries, immutable=not prefix.startswith('art/'))
+            # A self-drawn character gets one private namespace per approved
+            # candidate. Retrying its publication must recover the first commit,
+            # even after another project has advanced the workspace branch.
+            immutable = (not prefix.startswith('art/') or
+                         re.fullmatch(r'art/canvas-author-[a-f0-9]{32}', prefix) is not None)
+            return self._publish_entries(root, prefix, entries, immutable=immutable)
 
     def _publish_entries(self, root, prefix, entries, *, immutable):
         for _ in range(3):
@@ -100,13 +105,18 @@ class WorkspaceGit:
                 if immutable:
                     if existing != entries:
                         raise ServiceError('production_workspace_remote_version_conflict', 409)
+                    marker = '/manifest.json' if prefix.startswith('art/') else '/workspace.json'
                     history = self._git(root, 'log', '-1', '--format=%H', '--diff-filter=A',
-                                        head, '--', prefix + '/workspace.json').stdout.strip()
+                                        head, '--', prefix + marker).stdout.strip()
                     if not _COMMIT.fullmatch(history) or self._tree(root, history.decode(), prefix) != entries:
                         raise ServiceError('production_workspace_remote_version_conflict', 409)
                     return history.decode()
                 if all(existing.get(name) == identity for name, identity in entries.items()):
                     return head
+            elif immutable and head and prefix.startswith('art/') and self._git(
+                    root, 'log', '-1', '--format=%H', head, '--', prefix + '/').stdout.strip():
+                # A withdrawn character must not reappear after a stale retry.
+                raise ServiceError('production_workspace_remote_version_conflict', 409)
             elif head and self._git(root, 'cat-file', '-e', f'{head}:{prefix}',
                     allowed=(0, 128)).returncode == 0:
                 raise ServiceError('production_workspace_remote_path_conflict', 409)

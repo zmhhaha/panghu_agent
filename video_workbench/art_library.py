@@ -369,10 +369,20 @@ def module_assets(lock, files_by_module, *, prefix='assets/art'):
     return result
 
 
+def authored_character(module):
+    return (module['kind'] == 'character' and type(module['interface']) is dict
+            and module['interface'].get('online_character') == 'canvas-author.v1')
+
+
+def authored_lock(lock):
+    return (lock['series_id'].startswith('canvas-author-')
+            or any(authored_character(m) for m in lock['modules'].values()))
+
+
 def _online_character(module):
     interface = module['interface']
     return (module['kind'] == 'character' and type(interface) is dict
-            and interface.get('online_character') == 'canvas-rig.v1')
+            and interface.get('online_character') in ('canvas-rig.v1', 'canvas-author.v1'))
 
 
 def art_guidance(lock):
@@ -388,7 +398,8 @@ def art_guidance(lock):
             guide = module['interface'].get('guide', '')
             require(type(guide) is str and 0 < len(guide) <= 4000,
                     'series_character_guide_invalid')
-            lines.append(f"- {name} [Canvas character]. Import {{drawCharacter}} from "
+            function = 'draw' if authored_character(module) else 'drawCharacter'
+            lines.append(f"- {name} [Canvas character]. Import {{{function}}} from "
                 f"'{prefix}{module['entry']}'. Declare '{prefix[9:]}{module['entry']}' in module.assets. "
                 f"Use the frozen character to perform the shot. No copies or substitutes. API: {guide}")
             continue
@@ -412,10 +423,13 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
     current = core['scene']['instruction']
     core['scene']['instruction'] = current + ('\n\n' if current else '') + art_guidance(lock)
     sources = {}
+    authored = []
     for name, module in sorted(lock['modules'].items()):
         if not _online_character(module):
             continue
         key = f"assets/art/{lock['series_id']}/{name}/{module['entry']}"
+        if authored_character(module):
+            authored.append(key)
         raw = (assets or {}).get(key)
         require(type(raw) is bytes and _sha(raw) == module['files'][module['entry']],
                 'series_character_source_changed', 409)
@@ -423,12 +437,16 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
             sources[key] = raw.decode('utf-8')
         except UnicodeDecodeError as exc:
             raise ServiceError('series_character_source_invalid', 422) from exc
+    if authored_lock(lock):
+        require(require_online_character and len(authored) == len(lock['modules']) == 1,
+                'series_character_source_invalid', 409)
     if require_online_character:
         require(sources, 'series_character_source_missing', 409)
+        call = 'draw(ctx, frame, options)' if authored else 'drawCharacter'
         core['scene']['instruction'] += (
             ('\nDirected scene. ' if 'art_direction' in core else '\nFirst-shot character trial. ')
             + 'Select Canvas and draw every locked Canvas character in '
-            'the active scene. Call drawCharacter in renderAt with the shot pose. Preview frames '
+            f'the active scene. Call {call} in renderAt with the shot pose. Preview frames '
             'showing the characters before submission. Use only character and built-in preview assets. '
             'Stage the whole composition before animating. Define a readable silhouette for each '
             'shot, with separate blocking for locomotion, interactions and reaction close-ups when '
@@ -436,6 +454,8 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
             'contact across cuts. Inspect the anticipation, contact and release in context.')
     if sources:
         core['constraints']['online_characters'] = dict(sources=sources, required=require_online_character)
+        if authored:
+            core['constraints']['online_characters']['authored'] = authored
     require(len(core['scene']['instruction']) <= 16000,
         'series_art_instruction_too_large', 413)
     return validate_core_task(core)

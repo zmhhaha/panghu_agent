@@ -1434,8 +1434,9 @@ class ProductionRunStore:
                     'character_trial_required', 409)
             art_lock = self.character_studies.lock_for(owner, project_id, candidate_id)
         elif art_lock is not None:
-            from .art_library import validate_lock
+            from .art_library import authored_lock, validate_lock
             art_lock = validate_lock(art_lock)
+            require(not authored_lock(art_lock), 'direction_cast_required', 409)
             require(rendering_project.get('series_id') == art_lock['series_id'],
                 'production_run_art_series_mismatch', 409)
         rendering_route = None
@@ -3367,7 +3368,7 @@ class ProductionRunStore:
             result['art_lock'] = deepcopy(run['art_lock'])
             if (index == 0 and run.get('production_scope', {}).get('mode') == 'trial'
                     and any(isinstance(m['interface'], dict)
-                            and m['interface'].get('online_character') == 'canvas-rig.v1'
+                            and m['interface'].get('online_character') in ('canvas-rig.v1','canvas-author.v1')
                             for m in run['art_lock']['modules'].values())):
                 result['require_online_character'] = True
         if 'direction' in run:

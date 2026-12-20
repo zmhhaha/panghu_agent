@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from . import character_author, character_quality, character_rig
-from .art_library import SCHEMA, validate_lock
+from .art_library import SCHEMA, authored_lock, validate_lock
 from .production_layers import require
 
 
@@ -29,6 +29,9 @@ def _effective_review(candidate):
 
 
 def matches_published_character(db, owner, project, lock):
+    if authored_lock(lock):
+        from .canvas_publication import published_lock
+        return published_lock(db, owner, project, lock['series_id'].removeprefix('canvas-author-')) == lock
     if not lock['series_id'].startswith('cast-') or not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_studies'").fetchone():
         return False
@@ -278,7 +281,11 @@ class CharacterStudies:
             self.store._project(db,owner,pid)
             row = db.execute('SELECT art FROM character_studies WHERE owner=? AND project=? AND selected=?',
                              (owner,pid,cid)).fetchone()
-            require(row, 'character_not_published',409)
+            if not row:
+                from .canvas_publication import published_lock
+                canvas = published_lock(db, owner, pid, cid)
+                require(canvas, 'character_not_published',409)
+                return canvas
             lock = validate_lock(json.loads(row[0]))
             require(matches_published_character(db,owner,pid,lock),'character_snapshot_changed',409)
             return lock
