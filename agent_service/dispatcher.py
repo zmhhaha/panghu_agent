@@ -237,6 +237,18 @@ class Dispatcher:
                 outcome['state'], files = 'cancelled', []
             elif self.clock() >= job['deadline_at']:
                 outcome['state'], files = 'timed_out', []
+            elif (outcome['state'] in {'completed', 'needs_input'}
+                    and envelope.profile == 'video.animation-film-module.v2'
+                    and envelope.profile_revision == '2'):
+                from .character_delivery import verify_delivery
+                try:
+                    verify_delivery(self.store, current, envelope, result.usage, files)
+                except ServiceError as exc:
+                    if exc.code != 'film_character_delivery_unverified':
+                        raise
+                    # Physical stop was proven. Keep the signed receipt for
+                    # diagnosis, but never export an unobserved candidate.
+                    outcome.update(state='failed', error_code=exc.code)
             if outcome['state'] not in {'completed', 'needs_input'}:
                 files = []
             return self.store.finish(job['job_id'], job['attempt_id'], job['fence'], outcome, files, stopped=True)

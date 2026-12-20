@@ -61,6 +61,8 @@ class FilmPreview:
         self.unreachable_drafts = set()
         self.studies = set()
         self.scene_draws = {}
+        self.character_views = []
+        self.character_receipt = None
         self.closed = threading.Event()
         self.thread = self.listener = self.process = self.home = self.launch = None
         self.lock = threading.Lock()
@@ -217,7 +219,13 @@ class FilmPreview:
             if study:
                 row['components'] = ids
             art = {path: sha256(module['files'][path].encode()).hexdigest() for path in art_draws}
-            self.pending.append((row, drawn, art))
+            view = None
+            if character_study(self.context):
+                path = paths['character']
+                view = dict(view='study' if study else 'scene',
+                    source_sha256=sha256(module['files'][path].encode()).hexdigest(),
+                    painted_frames=art_draws.get(path, []))
+            self.pending.append((row, drawn, art, view))
             reply = dict(images=images, remaining=self.remaining)
             if paths:
                 reply['painted'] = [key for key, path in paths.items() if path in art]
@@ -273,10 +281,13 @@ class FilmPreview:
                        image_sha256s=_image_hashes(images))
             if 'components' in details:
                 row['components'] = details['components']
-            pos = next(i for i, (candidate, _, _) in enumerate(self.pending) if candidate == row)
-            _, drawn, art = self.pending.pop(pos)
+            pos = next(i for i, (candidate, *_) in enumerate(self.pending) if candidate == row)
+            _, drawn, art, view = self.pending.pop(pos)
         except (KeyError, TypeError, ValueError, StopIteration):
             raise ServiceError('film_preview_receipt_mismatch', 409) from None
+        if view is not None:
+            self.character_views.append(dict(view, output_sha256=row['output_sha256'],
+                frames=row['frames'], image_sha256s=row['image_sha256s']))
         if 'components' in row:
             self.studies.update(art.items())
         elif art:
@@ -290,6 +301,7 @@ class FilmPreview:
         self.profile.film_preview_receipts.append(row)
 
     def verify_final(self):
+        self.character_receipt = None
         checksum = sha256(_read(self.workspace, 'output.json', OUTPUT_MAX_BYTES)).hexdigest()
         if checksum in self.unreachable_drafts:
             raise ServiceError('film_preview_hand_target_miss', 409)
@@ -308,6 +320,8 @@ class FilmPreview:
             if (key not in self.context['art_direction']['components']
                     and (path, painted[path]) not in self.studies):
                 raise ServiceError('film_preview_art_unseen', 409)
+        if character_study(self.context):
+            self.character_receipt = dict(output_sha256=checksum, views=self.character_views)
 
     def stop(self):
         # Close admission *before* the worker's independent two-UID stop proof.

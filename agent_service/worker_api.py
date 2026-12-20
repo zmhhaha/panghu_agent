@@ -557,6 +557,11 @@ class WorkerHost:
                                                           collect_evidence(request))
                     else:
                         artifacts = profile.collect_output(workspace, envelope, proof)
+            usage = native.usage
+            if (state == 'completed' and envelope.profile == 'video.animation-film-module.v2'
+                    and envelope.profile_revision == '2'):
+                from .character_delivery import host_usage
+                usage = host_usage(self.driver, envelope, usage)
             try:
                 stage = 'release_context'
                 self._release_context(request, context)
@@ -573,7 +578,7 @@ class WorkerHost:
                 self._freeze_manifest(envelope, artifacts)
             stage = 'sign_result'
             code = self._cancel_cause if state == 'failed' and self._cancel_cause else native.error_code
-            result = WorkerResult(state=state, error_code=code, usage=native.usage, artifacts=artifacts)
+            result = WorkerResult(state=state, error_code=code, usage=usage, artifacts=artifacts)
             receipt = sign_receipt(envelope, result, self.receipt_key, native.resource_ids, self.clock())
             result = result.model_copy(update={'stop_receipt': receipt})
         except Exception as error:
