@@ -21,6 +21,23 @@ def test_lantern_adds_opening_foot_switches_approach_and_release():
     assert any(80<n<122 for n in chosen) and any(150<n<191 for n in chosen)
 
 
+def test_verified_stance_intervals_do_not_displace_requested_landings_and_reach():
+    chosen=extra.select_frames(WINDOWS,192,[
+        '【补看】第54帧已在跑。请补开场和察觉。',
+        '【补看】第54与59帧、第64与69帧两组中支撑鞋落点接近。请补第59与64帧、第69与74帧之间的换脚。',
+        '【补看】F74灯还高，F125已迎在灯下，F128、F131已接住。请补F74与F125之间俯身伸手。',
+        '【补看】F131仍低身。请补此后到收尾微笑。'])
+    assert len(chosen)<=24
+    assert {60,61,62,63,64,70,71,72,73,74,124,125}<=set(chosen)
+    assert any(115<n<124 for n in chosen)
+    assert any(0<n<54 for n in chosen) and any(161<n<191 for n in chosen)
+
+
+def test_implicit_request_keeps_referenced_interval():
+    chosen=extra.select_frames(WINDOWS,192,['【补看】第35至37帧看不清。请补相邻画面。'])
+    assert {35,36,37}<=set(chosen)
+
+
 @pytest.mark.parametrize('phrase',['第30到31帧','第30帧至第31帧','F30–F31','请补看F30和F31'])
 def test_requested_short_interval_and_non_actionable_prose(phrase):
     frames=extra.select_frames(WINDOWS,192,['【补看】'+phrase+'，还有F9000'])

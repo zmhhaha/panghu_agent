@@ -15,6 +15,19 @@ from .visual_sampling_http import FORMAL_SHOT, shot_sampling_layers
 MAX_FRAMES = 24
 RANGE = re.compile(r'(?:第\s*)?(\d{1,4})\s*帧?\s*(?:至|到|与|和|~|～|—|-)\s*第?\s*(\d{1,4})\s*帧')
 POINT = re.compile(r'(?:第\s*)?(\d{1,4})\s*帧')
+REQUEST = re.compile(r'请(?:再|另)?(?:补|提供|展示)|需(?:要)?补|希望补')
+
+
+def _request_text(issue):
+    # Reviews often describe several already verified intervals before asking
+    # about a different one. Do not let those observations consume the budget.
+    issue=re.sub(r'(?i)(?<![a-z0-9_])F\s*(\d{1,4})(?!\d)', r'第\1帧', issue.replace('–','-'))
+    marker=REQUEST.search(issue)
+    if marker:
+        request=issue[marker.end():]
+        if POINT.search(request) or re.search('开场|开头|起步|收尾|结尾|此后|末尾', request):
+            return request
+    return issue
 
 
 def select_frames(windows, count, issues):
@@ -26,21 +39,21 @@ def select_frames(windows, count, issues):
     require(issues and all(s.startswith('【补看】') for s in issues), 'canvas_followup_invalid', 409)
     # Include both ends, a few known anchors and fresh samples per requested interval.
     groups = [[0, count - 1]]
-    text = ' '.join(issues)
+    requests = [_request_text(issue) for issue in issues]
+    text = ' '.join(requests)
     first, last = min(seen), max(seen)
     if re.search('开场|开头|起步|起跑|察觉|最初|之前', text):
-        groups.append([round(first * t) for t in (.5, .8, .25, .9)])
+        groups.append([round(first * t) for t in (.5, .8, .25)])
     if re.search('末尾|收尾|结尾|结局|之后|此后|微笑|放松|后续|最后', text):
-        groups.append([last + round((count - 1 - last) * t) for t in (.5, .85, .2, .9)])
-    for issue in issues:
-        issue=re.sub(r'(?i)(?<![a-z0-9_])F\s*(\d{1,4})(?!\d)', r'第\1帧', issue.replace('–','-'))
+        groups.append([last + round((count - 1 - last) * t) for t in (.5, .85, .2)])
+    for issue in requests:
         for a,b in RANGE.findall(issue):
             a,b = int(a), int(b)
             if 0 <= a < b < count:
                 if b - a <= 8:
                     groups.append([n for n in range(a,b+1) if n not in seen])
                 else:
-                    groups.append([n for n in (a,b) if n not in seen]+[round(a+(b-a)*t) for t in (.5,.8,.25,.94)])
+                    groups.append([n for n in (a,b) if n not in seen]+[round(a+(b-a)*t) for t in (.5,.8,.94)])
         for n in POINT.findall(RANGE.sub('',issue)):
             n=int(n)
             if 0<=n<count and n not in seen:
@@ -49,10 +62,15 @@ def select_frames(windows, count, issues):
     if len(gait)==5 and re.search('脚|步态|换步|着地|腾空',text):
         for a,b in [(gait[1],gait[2]),(gait[3],gait[4])]:
             mid=(a+b)//2
-            groups.append([mid,mid+1,mid-1,mid+2])
+            # Keep the first known loaded pose next to the preceding landing.
+            groups.append([b-1,b,mid,mid+1,mid-1,mid+2])
     if 'contact' in windows:
-        mid=windows['contact'][len(windows['contact'])//2]
-        groups.append([mid,mid-1,mid+1])
+        contact=windows['contact']
+        mid=contact[len(contact)//2]
+        if re.search('伸手|俯身|迎接|触碰前|接触前|靠近|追近',text):
+            groups.append([contact[0]-1,contact[0],mid,contact[0]-2,mid-1,mid+1])
+        else:
+            groups.append([mid,mid-1,mid+1])
     groups=[g for g in groups if g]
     # Avoid spending the full budget on the first issue.
     chosen={0,count-1}

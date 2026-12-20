@@ -1,0 +1,136 @@
+{
+  "scope": "Isolated production replay of Lin Xiaohe, one independent follow-up. Original task unchanged.",
+  "timeline_sha256": "86671801a6a84ae8c966736bb31fe473ad75a86bf4c709fc261ad43338f46522",
+  "fps": 24,
+  "render": {
+    "full": {
+      "frames": 192,
+      "window": null,
+      "video_sha256": "24650ac61668cd3f2e342c10e5bf275eaaab5eab6a4e0611ecffcc89d337e16d",
+      "snapshot_sha256": "7a203c4540d094e62470ee7c67703c5c45805a8f32aac49f5b602f0a9e15a770",
+      "image_digest": "sha256:d44ee20a72e5d0060be71147b0fe19e0ca142aac3f5caed3aa561f78517d9e0b"
+    },
+    "preview": {
+      "frames": 48,
+      "window": {
+        "start_frame": 110,
+        "end_frame": 158
+      },
+      "video_sha256": "0ef4c0b5bc8de4236680dbc93bfdb9871f12f2646a06e6b9b2b55d0e8140ae17",
+      "snapshot_sha256": "9ca1a9e2f24022dcb4094db14dbc587ccd390362af59c9fb8452a8d9832fed89",
+      "image_digest": "sha256:a2b37234f1d9805f61ad866a80ff854ff5f3ee27de7e61a125b3cba4d54e8a87"
+    }
+  },
+  "alignment": {
+    "previous": 2.9849131793740358,
+    "same": 0.8178777096595292,
+    "next": 2.9369727316020438
+  },
+  "deployed_sources": {
+    "wb": "82dd11ebff0e12c7243d413b31aafc349ff9bcbd",
+    "creator": "d7abf2c033edc23b8d1fabbe7dc7d3d0f6d40042",
+    "film": "d7abf2c033edc23b8d1fabbe7dc7d3d0f6d40042",
+    "preview": "d7abf2c033edc23b8d1fabbe7dc7d3d0f6d40042",
+    "control": "82dd11ebff0e12c7243d413b31aafc349ff9bcbd"
+  },
+  "receipt_validation": "accepted by workbench for full film and window",
+  "original_decision": "observe",
+  "publication": false,
+  "author_rerun": false,
+  "supplement": {
+    "frames": [
+      0,
+      14,
+      27,
+      43,
+      55,
+      56,
+      57,
+      60,
+      61,
+      62,
+      65,
+      66,
+      67,
+      70,
+      71,
+      72,
+      100,
+      115,
+      127,
+      128,
+      143,
+      161,
+      182,
+      191
+    ],
+    "image_sha256s": [
+      "f0c52aa20e483a3e6dc419c6c3261ecf14feec08c489f6e0340248d01df1bca0",
+      "ae05318e626876496da272508262b3d032020a4c1e5acd5699bbdd9ac3131862",
+      "79927b58819a24193347665e0446034fc9cb91d7322bc93ff25b11fe75d5c189",
+      "b9483ff6de9bc6dea968ccdc45a7b297139475b8be741897ac37ee143906f794",
+      "797cae2fa0c0462d52fa570138684c3a22f774e3927c6b6c8253d5eb468c22d3",
+      "c8bc456ed4f2bceb1fd71438291a5d1b2a4104a4d877d2317408d4957e2496fe",
+      "6fab2cfaa35e91fdc7dfb0d5039cb47be7bdfa9ba8cc17493eb8bf451da29c82",
+      "cbb0ddc820e99988da3ab5db2ffeeedb0e3834325d5ef4b0673b24319b150a8c",
+      "088fd9273b679c4389d6613ae6fdc93b8ea94640df4aeab84b1b8ca5cf558afc",
+      "7954c8b67c74a1fd3d9add7c0fbdec8009d0651baaee9c52103cd538eb0072ec",
+      "3e423ed52c15ff6fd5fb48e5c53da00cbfc3b86eef0ecf46272093f606e748c9",
+      "0522a7f288fbe4ac430c200628a20cb9bc23337be145ad44ffda1cb233917a6a",
+      "f6764eed8e6acc2ed84dc33eeaaa57bfee52d37bafdb8528ea430c9f52a33fec",
+      "b230917e18b21be5c2c2305aaa3514ee92cfee9e5db45442ca7104c610cfda94",
+      "40eb111b598538e414b344728c8a8ffca093d5cc242f1a159e7726d640ff258a",
+      "7a3fe5d1583b2078d30dc92e657565ae82ba795659cf3548c4774bdaec874d56",
+      "69d6bb7fb7594a97e1ce1dfffe409a6d6610e0e1d0ac68bbd67ac29e6ec387b0",
+      "38110a5c0ca0805dfc5888f2c18e00a7ce84b4e6f4beeaf250a66c1b35cd40b0",
+      "1a4a65b56c66740918df3b17d246107b9d9ac48cf2c18a688a24123bf9a3966f",
+      "e2db503f24410ee916183596b1c25e08734952c2995b6b6c75a9427020cfb6c8",
+      "fc381389a31d8a82f78037bdffd3c9a780dce2ccb32faed0b25c782cd37d2bc7",
+      "7296fc3276bfc5e6a308e649a92e09026d80207453a8eb3ef16a63fcf3fc5546",
+      "83b52df4c485b093d69cec676c6f21ae99d8e3cf78222b81001039646390c561",
+      "25c439aaf769360f29250fcc42395c5ad8fdcf9ff831893b4d9b58b8e3100435"
+    ],
+    "sheet_sha256": "2085d47f630bf391b66969509dd10a51a42860e6fe0d77eee8bee8f493f85339",
+    "manifest_sha256": "39c65ed7cebc000047407d44e55ea419263b3cb96549a11a3202fb2cc5e8189a",
+    "snapshot_sha256": "639e05b68e329368f381a84c9fe14f4a6b8acd10547696b9cbe233dd336db811",
+    "media_sha256": "24650ac61668cd3f2e342c10e5bf275eaaab5eab6a4e0611ecffcc89d337e16d",
+    "model_request_with_sheet_completed": true,
+    "decision": "observe",
+    "state": "awaiting_review",
+    "summary": "【风格评分 2/2/2】【轮廓】sheet F0小禾已在画内。F55前倾追跑、F128低身托灯时，宽方头、侧马尾和短身比例与F0一致。F55至F57、F65至F67两侧支撑鞋各自相对砖缝位置稳定，腰胯前移，两组摆臂换边。【光影】F115、F128发束亮带、颊侧暖影和青袖折面清晰。F127、F128两掌贴住灯底，亮光中仍分得清袖口、掌缘和灯穗。【表情】F14灯还垂在绳下，F27灯穗斜飞，小禾惊得张圆了嘴。F43灯已离绳，她屈肘蓄势，F55向灯追去。F100到F115灯降到眼前。F143她低身护灯，F161站起仍蹙眉看着亮灯，F182闭眼笑，F191睁眼留着浅笑，全身景别里能读出她放下了心。第二次换脚落地和触灯前伸手的姿态还需补看。",
+    "issues": [
+      "【补看】sheet F60至F62可见支撑脚抬跟、另一脚前送，F65已换脚承重。F70至F72换回时，F72前脚仍悬在砖面上方，下一张F100已远离这处落点。请补紧接F72后前脚初触地到承重的相邻全身帧，保留脚下砖缝和阴影，核对这一侧落地时腰胯如何移到支撑脚上方。",
+      "【补看】sheet F115灯已到眼前，小禾仍一手握拳前摆、另一手在身后。F127她已蹲低，双掌托在灯底。请补F115与F127之间开始俯身伸手和即将触灯时的同机位全身帧，让脸、双肘、手腕和灯底同框，核对视线如何随灯下移、双手怎样从跑步摆臂转为迎接落灯。"
+    ]
+  },
+  "revised_selection_offline": {
+    "frames": [
+      0,
+      14,
+      27,
+      43,
+      60,
+      61,
+      62,
+      63,
+      64,
+      70,
+      71,
+      72,
+      73,
+      74,
+      100,
+      115,
+      122,
+      124,
+      125,
+      128,
+      143,
+      161,
+      182,
+      191
+    ],
+    "sheet_sha256": "238d7e15049eee0949d22ce53cfec4f0649aba67c71116b31ede53af13161b17",
+    "model_review": false
+  }
+}
