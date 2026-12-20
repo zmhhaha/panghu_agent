@@ -299,7 +299,9 @@ def test_pinned_pi_configuration_keeps_control_credentials_out_of_agent(monkeypa
     monkeypatch.setattr('agent_service.worker_entry.PiRuntime', Runtime)
     value = config()
     value = config(profile={**value.profile.model_dump(), 'max_timeout_seconds': max_timeout_seconds})
-    driver = build_pi_driver(value, credentials(), scope(), Stopper(), acceptance=True, now=lambda: 100)
+    # Keep the grant within each policy's lifetime, including the 60s case.
+    grant = credentials(model_proxy_expires_at=100.0 + min(100, max_timeout_seconds))
+    driver = build_pi_driver(value, grant, scope(), Stopper(), acceptance=True, now=lambda: 100)
     s = captured['settings']
     assert s.command == ('/usr/local/bin/node', '/usr/local/lib/pi-cage/worker-cli.mjs')
     assert s.model_api == 'openai-responses' and s.fixture_mode is False
