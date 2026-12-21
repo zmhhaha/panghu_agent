@@ -1367,6 +1367,19 @@ class ProductionRunStore:
                 return self.public(run,current=current and self._matches(run,project,db))
             project = self.store._project(db, owner, project_id)
             adopted = project.get('joint_plan') or {}
+            if ('reuse_audio_from_run_id' in request
+                    and (self.sequence_store is None or self.film_creation is None)):
+                original = self._read(db, request['reuse_audio_from_run_id'], owner)
+                require(original['project_id'] == project_id, 'not_found', 404)
+                if 'sequence_registration' in original:
+                    self.store._revision(project, request['expected_revision'])
+                    head = self.joint._head(db, owner, project_id)
+                    require(head['version_id'] == request['joint_plan_version_id']
+                            and adopted.get('version_id') == head['version_id'],
+                            'joint_plan_head_conflict', 409)
+                    require(head['applied_binding_sha256'] == self.joint._binding(project),
+                            'joint_plan_stale', 409)
+                    raise ServiceError('production_run_sequence_unavailable', 503)
             silent_handoff = adopted.get('silent_handoff')
             if self.joint.recording_first_enabled and project.get('production_mode') == 'motion':
                 require(silent_handoff is not None or 'recording_adoption' in adopted,
