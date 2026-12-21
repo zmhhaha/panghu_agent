@@ -437,7 +437,7 @@ def validate_core_task(document):
         require(beats['source_text'] == scene['narration']
             and alignment['audio_sha256'] == scene['audio_sha256'], 'film_module_audio_binding_mismatch')
     required_bounds = {'width', 'height', 'fps', 'duration_seconds', 'allowed_engines', 'runtime_identity'}
-    require(type(bounds) is dict and set(bounds) - {'online_characters'} == required_bounds | {'spatial_rendering'},
+    require(type(bounds) is dict and set(bounds) - {'online_characters', 'canvas_revision'} == required_bounds | {'spatial_rendering'},
         'film_module_constraints_invalid')
     require(all(type(bounds[key]) is int and bounds[key] == value
         for key, value in [('width', 1280), ('height', 720), ('fps', 24)]), 'film_module_constraints_invalid')
@@ -489,7 +489,8 @@ def validate_core_task(document):
                         'film_module_character_windows_invalid')
         if character_study(document):
             direction = document['art_direction']
-            require(index == 0 and engines == ['canvas'] and document['base_module'] is None
+            require(index == 0 and engines == ['canvas'] and (document['base_module'] is None
+                    or 'canvas_revision' in bounds)
                     and 'online_characters' not in bounds and not direction['components']
                     and len(direction['assets']) == 1 and direction['assets'][0]['id'] == 'character',
                     'film_module_character_study_invalid', 409)
@@ -521,6 +522,11 @@ def validate_core_task(document):
             validate_predecessor_appearance(context['predecessor_appearance'], document)
     if document['base_module'] is not None:
         validate_module(document['base_module'], context=document)
+    if 'canvas_revision' in bounds:
+        from ..canvas_revision import validate_control
+        require(character_study(document) and bool(document['art_direction'].get('character_windows')),
+                'canvas_revision_character_required', 409)
+        validate_control(bounds['canvas_revision'], document['base_module'])
     _bounded_json(document, STRUCTURED_INPUT_MAX_BYTES if structured else INPUT_MAX_BYTES,
         'film_module_input_too_large')
     return deepcopy(document)
@@ -555,6 +561,11 @@ def _normalize_module(module):
 
 def scene_draft(module, context):
     """The author may omit inherited bytes. Preview and collection mount the same exact source."""
+    control = context['constraints'].get('canvas_revision')
+    if control:
+        from ..canvas_revision import merge_sources
+        require(type(module) is dict and type(module.get('files')) is dict, 'film_module_files_invalid')
+        module = dict(module, files=merge_sources(control, context['base_module'], module['files']))
     pinned = context.get('art_direction', {}).get('components', {})
     if pinned:
         require(type(module) is dict and type(module.get('files')) is dict, 'film_module_files_invalid')
@@ -562,6 +573,9 @@ def scene_draft(module, context):
         files = {paths[key]: value['source'] for key, value in pinned.items()}
         module = dict(module, files={**files, **module['files']})
     checked = validate_module(_normalize_module(module), context=context)
+    if control:
+        from ..canvas_revision import validate_change
+        validate_change(control, context['base_module'], checked, final=False)
     return checked
 
 

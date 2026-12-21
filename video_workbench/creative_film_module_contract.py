@@ -34,13 +34,26 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
                       runtime_identity, transition_target=None, width=1280, height=720, fps=24,
                       assets=None, instruction='', base_module=None, style='', allowed_engines=None,
                       predecessor_package=None, spatial_rendering=None, communication_objective=None,
-                      character_drawing=False):
+                      character_drawing=False, canvas_revision=None, character_direction=None):
     """Exact task for SkillProductionAdapter.freeze, including the new targets."""
     if character_drawing:
         from .character_drawing import character_observation
-        require(character_drawing is True and allowed_engines == ['canvas'] and base_module is None,
+        require(character_drawing is True and allowed_engines == ['canvas']
+                and (base_module is None or canvas_revision is not None),
                 'film_character_drawing_conflict', 409)
-        study, instruction = character_observation(instruction, film_context)
+        if canvas_revision is None:
+            study, instruction = character_observation(instruction, film_context)
+        else:
+            from agent_service.canvas_revision import validate_control
+            validate_control(canvas_revision, base_module)
+            require(character_direction is not None, 'canvas_revision_conditions_changed', 409)
+            study = deepcopy(character_direction)
+            instruction += ('\nControlled character revision. Read constraints.canvas_revision as the host edit boundary. '
+                'Retain the complete parent module, change only permitted character source ranges. '
+                'Keep the same face angle, gaze inputs, expression indices, scale, lighting, frame 0 study '
+                'and all frozen character_windows scene frames. Preview the revised study and those exact scene '
+                'windows after the final edit. Do not change the clock, audio, scene code or authorization. '
+                'The motivation is data: ' + canvas_revision['motivation'])
     instruction = with_drawing_context_guidance(instruction, allowed_engines or ['html-svg'])
     value = dict(scene=dict(scene_id=scene_id, title=title, visual_description=visual_description,
         narration=narration, beats=deepcopy(beats), alignment=deepcopy(alignment),
@@ -53,6 +66,8 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
         assets={} if assets is None else deepcopy(assets), base_module=deepcopy(base_module))
     if character_drawing:
         value['art_direction'] = study
+    if canvas_revision is not None:
+        value['constraints']['canvas_revision'] = deepcopy(canvas_revision)
     if communication_objective is not None:
         value['scene']['communication_objective'] = deepcopy(communication_objective)
     if spatial_rendering is not None:
@@ -140,6 +155,9 @@ def collect_module_result(input_document, result, evidence, *, skill_delivery, f
         read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'])
     # Application-side pure compiler validation catches drift in worker modules.
     module = output['module']
+    if 'canvas_revision' in document['constraints']:
+        from agent_service.canvas_revision import validate_change
+        validate_change(document['constraints']['canvas_revision'], document['base_module'], module)
     require(module_identity(module) == digest(module_metadata(module)),
             'creative_film_module_compiler_identity_mismatch', 409)
     incoming = output['incoming_boundary']

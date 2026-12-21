@@ -737,3 +737,125 @@ dialog.preview-viewing { width: min(96vw, 1080px); max-height: 95dvh; color: #ee
 .layer-editor label { display:grid; gap:.3rem; max-width:15rem; }
 .layer-editor video { width:min(36rem,100%); }
 .layer-editor p { overflow-wrap:anywhere; }
+
+/* Keep private character revision controls inside their own responsive regions. */
+#canvas-budget-fields,
+#canvas-budget-status,
+#canvas-director-actions,
+#canvas-source-editor,
+#canvas-version-comparison {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+#canvas-budget-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  margin: 12px 0;
+  padding-bottom: 6px;
+}
+
+#canvas-budget-scroll table {
+  width: 100%;
+  min-width: 42rem;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 11px;
+}
+
+#canvas-budget-scroll :is(th, td) {
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+#canvas-budget-scroll th:first-child {
+  min-width: 7rem;
+}
+
+#canvas-budget-scroll input {
+  width: 6.5rem;
+  min-width: 6rem;
+  padding: 8px;
+}
+
+#canvas-budget-fields > label:not(.checkbox-label) {
+  max-width: 28rem;
+}
+
+#canvas-director-actions :is(.button, .text-button) {
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  margin: 10px 8px 0 0;
+}
+
+#canvas-source-editor textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  max-height: 32rem;
+  overflow: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  tab-size: 2;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+#canvas-source-snippets {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#canvas-version-comparison .canvas-revision-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 16px;
+}
+
+#canvas-version-comparison figure {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+#canvas-version-comparison figcaption {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+#canvas-version-comparison a {
+  display: block;
+  max-width: 100%;
+  cursor: zoom-in;
+}
+
+#canvas-version-comparison img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+@media (max-width: 600px) {
+  #canvas-budget-fields > label:not(.checkbox-label) {
+    max-width: 100%;
+  }
+
+  #canvas-director-actions :is(.button, .text-button) {
+    display: flex;
+    width: 100%;
+    min-height: 40px;
+    margin-right: 0;
+  }
+
+  #canvas-source-editor textarea {
+    max-height: 24rem;
+  }
+}

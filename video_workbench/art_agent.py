@@ -26,6 +26,15 @@ class StudioGateway(_AnimationGateway):
         require(route.get('engine') == 'pi', 'art_studio_pi_required', 503)
         return route
 
+    def preflight_model_limits(self, deadline_at, model_limits):
+        from agent_service.contracts import JobModelLimits
+        from .scene_review_continuation import MODEL_LIMIT_CAPABILITY
+        JobModelLimits.model_validate(model_limits)
+        route = self.preflight(deadline_at)
+        require(route.get('model_request_limits') == MODEL_LIMIT_CAPABILITY,
+                'canvas_budget_model_limits_unavailable',503)
+        return route
+
 
 def from_env(env=None):
     env = os.environ if env is None else env
@@ -66,11 +75,12 @@ class ArtAgent:
 class Commission:
     style_stage = True
 
-    def __init__(self, agent, study, index, role, binding, deadline, stopping):
+    def __init__(self, agent, study, index, role, binding, deadline, stopping, *, model_limits=None):
         self.agent, self.study, self.index = agent, study, index
         self.role, self.binding = role, binding
         self.reference = None
         self.deadline, self.stopping, self.sequence = deadline, stopping, 0
+        self.model_limits = model_limits
 
     def execute(self, mode, system, task, poster):
         gateway = self.agent.gateway
@@ -86,7 +96,10 @@ class Commission:
         end = min(self.deadline, time.time()+gateway.task_timeout_seconds)
         require(not self.stopping.is_set() and end > time.time(), 'art_studio_expired',409)
         refs = gateway.upload(document,payload)
-        admit = gateway.prepare_submission(operation,document,end,refs,evaluation_skill_binding=binding)
+        options = dict(evaluation_skill_binding=binding)
+        if self.model_limits is not None:
+            options['model_limits'] = self.model_limits
+        admit = gateway.prepare_submission(operation,document,end,refs,**options)
         # Reserve before calling the paid endpoint. An interrupted POST can only be looked up.
         with self.agent.store.transaction() as db:
             inserted = db.execute("""INSERT OR IGNORE INTO art_studio_calls
@@ -113,10 +126,15 @@ class Commission:
             self._mark(operation,job_id,job['state'])
             raise ServiceError('art_studio_job_failed',409)
         require((job.get('pins') or {}).get('engine') == 'pi', 'art_studio_pi_required',409)
+        if self.model_limits is not None:
+            require(job.get('model_limits') == self.model_limits,'canvas_budget_model_limits_changed',409)
         result = gateway.collect(job_id,checksum,document)['result']
         receipt = dict(operation_id=operation,job_id=job_id,profile=studio.PROFILE,mode=mode,
                        profile_revision=studio.PROFILE_REVISION,engine='pi',
                        input_sha256=checksum,result_sha256=digest(result))
+        if self.model_limits is not None:
+            receipt['usage_receipt'] = {key:job.get(key) for key in
+                ('job_id','stop_proven','stop_proof','attempt','usage_evidence','model_limits')}
         if poster:
             evidence = gateway.model_frame_receipt(job_id)
             require(any(r.get('model_request_completed') is True and r.get('media_type') == 'image/png'

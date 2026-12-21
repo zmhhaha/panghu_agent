@@ -3,7 +3,9 @@
 Reuse the frozen Skill transport and host-observed tool evidence. A registered
 implementation does not grant a caller or make an unadmitted profile ready.
 """
-from agent_service.contracts import canonical_bytes, digest
+from copy import copy
+from pydantic import ValidationError
+from agent_service.contracts import canonical_bytes, digest, JobModelLimits
 from agent_service.film_revision_evidence import MANIFEST_NAME, validate_revision_evidence
 from agent_service.profiles.video_animation_film_module import (
     PROFILE, INPUT_NAME, INPUT_ROLE, RESULT_NAME, INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
@@ -41,10 +43,32 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
 
     def for_profile_revision(self, revision):
         """Reconcile an already-submitted job using its exact original profile."""
-        return self if revision == self.profile_revision else FilmModuleAgentGateway(self.client, self.skill_adapter, revision)
+        if revision == self.profile_revision:
+            return self
+        gateway = FilmModuleAgentGateway(self.client, self.skill_adapter, revision)
+        gateway.model_limits = self.model_limits
+        return gateway
+
+    def with_model_limits(self, limits):
+        gateway = copy(self)
+        try:
+            gateway.model_limits = JobModelLimits.model_validate(limits)
+        except (ValidationError, TypeError, ValueError):
+            _require(False, 'canvas_model_limits_invalid', 409)
+        return gateway
+
+    def _checked_job(self, response, **bindings):
+        job = super()._checked_job(response, **bindings)
+        if self.model_limits is not None:
+            _require(job.get('model_limits') == self.model_limits.model_dump(),
+                     'canvas_model_limits_mismatch', 502)
+        return job
 
     def preflight(self, deadline_at):
         route = super().preflight(deadline_at)
+        if self.model_limits is not None:
+            from .skill_production_gateway import model_limit_fields
+            model_limit_fields(route, self.model_limits)
         if self.profile_revision in FILM_PREVIEW_REVISIONS:
             _require('vision' in route['required_model_capabilities'], 'film_preview_vision_not_admitted', 503)
         if self.profile_revision == FILM_CHARACTER_PROFILE_REVISION:
@@ -53,7 +77,9 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
         return route
 
     def for_revision_evidence(self, evidence):
-        return _FilmModuleRevisionAgentGateway(self.client, self.skill_adapter, self.profile_revision, evidence)
+        gateway = _FilmModuleRevisionAgentGateway(self.client, self.skill_adapter, self.profile_revision, evidence)
+        gateway.model_limits = self.model_limits
+        return gateway
 
     def _historical(self, document):
         return (HistoricalFilmModuleAgentGateway(self.client, self.skill_adapter, '1')

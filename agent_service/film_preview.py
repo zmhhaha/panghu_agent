@@ -143,6 +143,10 @@ class FilmPreview:
             if request['output_sha256'] != checksum:
                 return dict(error='preview_file_changed')
             draft = decode_video_json(raw)['module']
+            control = self.context['constraints'].get('canvas_revision')
+            if control and study:
+                from .canvas_revision import merge_sources
+                draft = dict(draft, files=merge_sources(control, self.context['base_module'], draft['files']))
             if study:
                 # A first sketch needs neither a working scene nor its dependencies.
                 # Supply only the requested sources and the controller's own entry.

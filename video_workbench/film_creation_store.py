@@ -165,6 +165,9 @@ class FilmCreationStore:
         result = {name: op.get(name) for name in names}
         if 'author_profile_revision' in op:
             result['author_profile_revision'] = op['author_profile_revision']
+        for key in ('canvas_revision', 'canvas_revision_diff', 'canvas_model_limits'):
+            if key in op:
+                result[key] = deepcopy(op[key])
         if op['kind'] == 'render':
             result.update(renderer_mode='hyperframes-film', visual_mode='hyperframes-film', quality='draft',
                 duration_seconds=op['duration_seconds'], result=deepcopy(op.get('result')),
@@ -746,7 +749,8 @@ class FilmCreationStore:
             return validate_revision_evidence(dict(manifest=manifest, files=files))
 
     def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
-                     character_revision=None):
+                     character_revision=None, canvas_revision=None, canvas_parent_evidence=None,
+                     canvas_model_limits=None):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
@@ -785,6 +789,23 @@ class FilmCreationStore:
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
         identity = dict(project_id=project_id, scene_id=scene_id, request=request)
+        if canvas_model_limits is not None:
+            from agent_service.contracts import JobModelLimits
+            from pydantic import ValidationError
+            try:
+                canvas_model_limits = JobModelLimits.model_validate(canvas_model_limits).model_dump()
+            except (ValidationError, TypeError, ValueError):
+                raise ServiceError('canvas_model_limits_invalid', 409) from None
+            require(character_revision == FILM_CHARACTER_PROFILE_REVISION,
+                    'canvas_model_limits_invalid', 409)
+            identity['canvas_model_limits'] = canvas_model_limits
+        if canvas_revision is not None:
+            require(type(canvas_revision) is dict
+                    and character_revision == FILM_CHARACTER_PROFILE_REVISION and revision_evidence is None
+                    and canvas_model_limits is not None
+                    and request.get('base_module_version_id') == canvas_revision.get('parent_version_id'),
+                    'canvas_revision_parent_changed', 409)
+            identity['canvas_revision'] = deepcopy(canvas_revision)
         if character_revision is not None:
             require(character_revision in FILM_PREVIEW_REVISIONS and request.get('character_drawing') is True
                     and idem.startswith('canvas-author:'), 'direction_canvas_changed', 409)
@@ -851,6 +872,20 @@ class FilmCreationStore:
                 library_binding = deepcopy(original_binding)
                 resource_dependencies.append(base_version['operation_id'])
                 base_package = self._version(db, owner, request['base_module_version_id'])[1]
+                if canvas_revision is not None:
+                    from .canvas_revision import verify_rollback
+                    from agent_service.canvas_revision import validate_control
+                    validate_control(canvas_revision, base_module)
+                    require(base_op['status'] == 'completed' and base_op.get('job_id')
+                            and base_op.get('author_profile_revision') == FILM_CHARACTER_PROFILE_REVISION
+                            and canvas_revision['parent_package_sha256'] == digest(base_package)
+                            and canvas_revision['parent_observations_sha256'] == digest(canvas_parent_evidence),
+                            'canvas_revision_parent_changed', 409)
+                    verify_rollback(base_package, canvas_parent_evidence, job_id=base_op['job_id'])
+                    ignored = {'expected_revision', 'instruction', 'base_module_version_id'}
+                    require({k:v for k,v in request.items() if k not in ignored}
+                            == {k:v for k,v in base_op['request'].items() if k not in ignored},
+                            'canvas_revision_conditions_changed', 409)
                 inherited_offer = base_package['input_document']['constraints'].get('spatial_rendering')
                 if inherited_offer is not None:
                     from agent_service.mixed_rendering_contract import OFFER_SCHEMA, validate_rendering_offer
@@ -899,8 +934,8 @@ class FilmCreationStore:
                     available_assets[name] = raw
             from .character_drawing import drawing_assignment
             engines = choice_engines(spatial_offer['choices'])
-            drawing = drawing_assignment(request, self.configuration['profile_revision'], engines,
-                                         correcting=revision_evidence is not None)
+            drawing = (True if canvas_revision is not None else drawing_assignment(
+                request, self.configuration['profile_revision'], engines, correcting=revision_evidence is not None))
             core = prepare_core_task(scene_id=scene_id, title=row['title'], visual_description=row['visual_intent'],
                 narration=row['narration'], beats=beats,
                 alignment=None if silent else estimated_alignment(beats, row['audio_sha256'], row['audio_seconds']),
@@ -914,7 +949,9 @@ class FilmCreationStore:
                 allowed_engines=engines, character_drawing=drawing,
                 assets={name: hashlib.sha256(raw).hexdigest() for name, raw in
                     available_assets.items()}, style=film['style'],
-                base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective)
+                base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective,
+                canvas_revision=canvas_revision,
+                character_direction=base_package['input_document']['art_direction'] if canvas_revision is not None else None)
             from .film_authoring_resources import attach_authoring_libraries
             core = attach_authoring_libraries(core, caps)
             from .spatial_three_library import attach_spatial_libraries
@@ -977,6 +1014,10 @@ class FilmCreationStore:
                 cancel_attempts=0, next_cancel_at=0, stop_proven=False)
             if character_revision is not None:
                 op['author_profile_revision'] = character_revision
+            if canvas_revision is not None:
+                op['canvas_revision'] = deepcopy(canvas_revision)
+            if canvas_model_limits is not None:
+                op['canvas_model_limits'] = deepcopy(canvas_model_limits)
             op['resource_dependencies'] = resource_dependencies
             if spatial_offer is not None:
                 op['spatial_rendering'] = deepcopy(spatial_offer)
@@ -1253,6 +1294,13 @@ class FilmCreationStore:
 
     @staticmethod
     def register_module_result(db, op, package, *, completion=None, revision_delivery=None):
+        if 'canvas_revision' in op:
+            from agent_service.canvas_revision import validate_change
+            control = op['canvas_revision']
+            require(package['input_document']['constraints'].get('canvas_revision') == control,
+                    'canvas_revision_parent_changed', 409)
+            op['canvas_revision_diff'] = validate_change(control, package['input_document']['base_module'],
+                                                        package['result']['module'])
         if 'revision_evidence' in op:
             expected_frames = [row['frame_id'] for row in op['revision_evidence']['frames']]
             require(type(revision_delivery) is dict and revision_delivery.get('frame_ids') == expected_frames

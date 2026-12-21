@@ -11,12 +11,14 @@ from .production_film_context import freeze_production_inputs
 from .production_layers import require
 
 
-def _unlocked(db, owner, project, direction):
+def _unlocked(db, owner, project, direction, *, ignore_direction_ids=()):
     """A past publication alone is not a current casting decision."""
     pid, version = project['id'], project['joint_plan']['version_id']
     for row in db.execute("SELECT document FROM film_directions WHERE owner=? AND project=? "
                           "AND status IN ('ready','awaiting_review')", (owner, pid)):
         prior = json.loads(row[0])
+        if prior['id'] in ignore_direction_ids:
+            continue
         if prior['version'] == version and prior['direction_sha256'] == direction['sha256']:
             require(False, 'direction_cast_already_assigned', 409)
     for row in db.execute("SELECT document FROM production_runs WHERE owner=? AND project_id=?", (owner,pid)):
@@ -112,8 +114,17 @@ def advance(studio, owner, pid, job):
                 raise
             require(c['instruction_sha256'] == digest(EXPRESSION_STUDY),
                     'direction_canvas_changed', 409)
+            from .canvas_budget import reserve,model_limits
+            reserve(studio,job,'author:'+job['id'],renders=c['budget']['preview_renders'],
+                    images=c['budget']['preview_images'],seconds=c['budget']['seconds'])
+            options={}
+            if job.get('canvas_revision'):
+                options['canvas_revision']=job['canvas_revision']
+            limits=model_limits(studio,job)
+            if limits is not None:
+                options['canvas_model_limits']=limits
             op = film.start_module(owner, pid, c['scene_id'], c['request'], c['request_key'],
-                                   character_revision=c['profile_revision'])
+                                   character_revision=c['profile_revision'],**options)
     else:
         op = film.get_module(owner, job['canvas_operation_id'])
     require(op['project_id'] == pid and op['scene_id'] == c['scene_id']
@@ -126,6 +137,13 @@ def advance(studio, owner, pid, job):
     require(op['status'] != 'timed_out', 'direction_canvas_timeout', 409)
     require(op['status'] != 'cancelled', 'direction_canvas_cancelled', 409)
     require(op['status'] == 'completed' and op.get('version_id'), op.get('error') or 'direction_canvas_failed', 409)
+    if job.get('canvas_budget_id'):
+        from .canvas_budget import settle,model_limits
+        remote=film.gateway.client.get_job(op['job_id'])
+        require(op.get('canvas_model_limits')==remote.get('model_limits')==model_limits(studio,job),
+                'canvas_budget_model_limits_changed',409)
+        settle(studio,job,'author:'+job['id'],remote,renders=c['budget']['preview_renders'],
+               images=c['budget']['preview_images'])
     package = film.module_package(owner, op['version_id'])
     doc, module = package['input_document'], package['result']['module']
     path = 'modules/' + c['character_id'] + '/art/character.mjs'

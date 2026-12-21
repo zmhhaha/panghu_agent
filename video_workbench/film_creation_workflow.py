@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_animation_film_module import PROFILE as HISTORICAL_PROFILE
 from agent_service.profiles.video_animation_film_module_mixed import PROFILE, FILM_CHARACTER_PROFILE_REVISION
 from .agent import _uuid
@@ -266,7 +266,31 @@ class FilmCreationWorkflow:
         return validate_producer_capabilities(self.resource_client.capabilities(owner), context)
 
     def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
-                     character_revision=None):
+                     character_revision=None, canvas_revision=None, canvas_model_limits=None):
+        parent_evidence = None
+        if canvas_revision is not None and not isinstance(canvas_revision, dict):
+            raise ServiceError('canvas_revision_invalid', 409)
+        try:
+            existing = self.creation.module_by_request_key(owner, idem)
+        except ServiceError as exc:
+            if exc.status != 404:
+                raise
+            existing = None
+        if canvas_revision is not None and existing is None:
+            # Resolve real service custody before queue admission or any paid call.
+            from .canvas_revision import verify_rollback
+            with self.creation.store.transaction() as db:
+                version, package = self.creation._version(db, owner, canvas_revision['parent_version_id'])
+                parent = self.creation._read(db, 'module', version['operation_id'], owner)
+            if (version['project_id'] != project_id or version['scene_id'] != scene_id
+                    or parent.get('status') != 'completed' or not parent.get('job_id')):
+                raise ServiceError('canvas_revision_parent_changed', 409)
+            if self.gateway is None:
+                raise ServiceError('direction_canvas_unavailable', 503)
+            parent_evidence = self.gateway.client.character_views(parent['job_id'])
+            verify_rollback(package, parent_evidence, job_id=parent['job_id'])
+            if digest(package) != canvas_revision['parent_package_sha256'] or digest(parent_evidence) != canvas_revision['parent_observations_sha256']:
+                raise ServiceError('canvas_revision_parent_changed', 409)
         try:
             self.creation.module_by_request_key(owner, idem)
         except ServiceError as exc:
@@ -274,7 +298,10 @@ class FilmCreationWorkflow:
                 raise
             self.readiness()
             if character_revision == FILM_CHARACTER_PROFILE_REVISION:
-                self.gateway.for_profile_revision(character_revision).preflight(
+                character_gateway = self.gateway.for_profile_revision(character_revision)
+                if canvas_model_limits is not None:
+                    character_gateway = character_gateway.with_model_limits(canvas_model_limits)
+                character_gateway.preflight(
                     time.time() + FILM_AUTHOR_TIMEOUTS[character_revision])
             if revision_evidence is not None:
                 self.gateway.for_revision_evidence(revision_evidence).preflight(time.time() + 600)
@@ -283,6 +310,10 @@ class FilmCreationWorkflow:
         options = {} if revision_evidence is None else {'revision_evidence': revision_evidence}
         if character_revision is not None:
             options['character_revision'] = character_revision
+        if canvas_revision is not None:
+            options.update(canvas_revision=canvas_revision, canvas_parent_evidence=parent_evidence)
+        if canvas_model_limits is not None:
+            options['canvas_model_limits'] = canvas_model_limits
         return self.creation.start_module(owner, project_id, scene_id, request, idem, **options)
 
     def start_render(self, owner, project_id, request, idem):
@@ -410,6 +441,8 @@ class FilmCreationWorkflow:
             if (not authorized and not op['submit_attempted']) or not hasattr(gateway, 'for_profile_revision'):
                 raise ServiceError('film_creation_configuration_changed', 409)
             gateway = gateway.for_profile_revision(revision)
+        if 'canvas_model_limits' in op:
+            gateway = gateway.with_model_limits(op['canvas_model_limits'])
         if 'revision_evidence' in op:
             evidence = self.creation.module_revision_evidence(op['owner'], op['id'])
             return gateway.for_revision_evidence(evidence)

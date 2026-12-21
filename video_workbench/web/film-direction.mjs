@@ -1,13 +1,14 @@
 /** Direction belongs to the adopted plan. Only a required cast has a separate task queue. */
 import { studioError } from './character-studies.mjs';
+import { createCanvasRevisionControls } from './canvas-revision-controls.mjs';
 const active = job => job && ['active','working'].includes(job.status);
 const canvasJob = job => job?.intent?.creation_method === 'canvas-author' ||
   job?.commission?.method === 'canvas-author' ||
   ['canvas_author','canvas_review','canvas_supplement','canvas_recheck'].includes(job?.phase);
-const awaitingCanvas = job => job?.status === 'awaiting_review' && job.phase === 'canvas_review' && job.current;
-const ready = job => job?.status === 'ready' && job.current === true &&
+const awaitingCanvas = job => job?.status === 'awaiting_review' && job.phase === 'canvas_review' && job.current && job.is_head !== false;
+const ready = job => job?.status === 'ready' && job.current === true && job.is_head !== false &&
   (!canvasJob(job) || !!job.candidate_id && job.canvas_review?.passed === true);
-const releaseAllowed = j => j?.current && j.canvas_review?.passed && !!j.review_sha256 &&
+const releaseAllowed = j => j?.current && j.is_head !== false && j.canvas_review?.passed && !!j.review_sha256 &&
   (awaitingCanvas(j) || j.status==='failed' && j.phase==='canvas_publication');
 const needsRelease = job => active(job) && job.phase === 'publication' && !job.intent?.publish_cast;
 const canAbandon = job => awaitingCanvas(job) || job?.status === 'active' && needsRelease(job) && job.current;
@@ -21,6 +22,24 @@ const status = job => job.status === 'abandoned' ? '已放弃' : !job.current ? 
 const label = job => (canvasJob(job) ? '自绘 ' : '试演 ') + job.id.slice(0,8) + ' · ' + status(job);
 const depthLabel = {direct:'直接制作镜头', assets:'先预制美术组件', performance:'先绘制角色并试演'};
 const canvasErrors = {
+  canvas_budget_required:'本次未授权共用修订预算，无法新增改稿。',
+  canvas_budget_exhausted:'剩余额度不足，最终复看和失败恢复的预留已保留。',
+  canvas_budget_usage_unknown:'已有用量尚未核实，新增付费任务已暂停。',
+  canvas_budget_cost_unknown:'真实费用尚未核实，金额授权已暂停。',
+  canvas_budget_cost_limit_unavailable:'服务尚未提供可核验的费用硬上限，金额授权已暂停。',
+  canvas_revision_range_violation:'实际改动超出授权片段，父稿已保留。',
+  canvas_revision_scope_violation:'实际改动超出角色授权范围，父稿已保留。',
+  canvas_revision_conditions_changed:'前后观察条件不一致，当前稿暂不能采用。',
+  canvas_revision_evidence_mismatch:'观察证据与当前稿不匹配，当前稿暂不能采用。',
+  canvas_revision_kind_mismatch:'实际改动与格式修复或重画的声明不符。',
+  canvas_revision_no_change:'角色源码没有实际变化，保留原稿即可。',
+  canvas_revision_comparison_too_large:'多个片段之间的改动跨度过大，请缩小片段范围或明确授权整份重构。',
+  canvas_revision_snippet_ambiguous:'授权原文片段不唯一，请重新选择完整片段。',
+  canvas_director_stale_parent:'当前角色版本已变更，请刷新后从当前稿操作。',
+  canvas_model_limits_mismatch:'服务回执中的请求上限不一致，任务已暂停核对。',
+  joint_plan_model_request_limits_unavailable:'服务未提供可核验的模型请求硬上限，本次未提交。',
+  missing_or_ambiguous_recommendation:'实景评价没有给出唯一、完整的导演建议。请根据保留的图证手动选择。',
+  recommendation_verdict_conflict:'导演建议与独立评价结论不一致，请手动核对图证。',
   direction_canvas_recording_required:'请先确认配音与时间轴，再提交自绘。',
   direction_canvas_clock_conflict:'配音与无旁白设置冲突，请核对项目时间轴。',
   direction_canvas_not_planned:'第一段的画面策划中缺少 Canvas 方案。',
@@ -76,6 +95,13 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   const selected = () => current(session) && session.performance && !session.automatic &&
     session.jobs.some(j => j.id === pick.value && ready(j)) ? pick.value : '';
   const invalid = () => getContext().project?.joint_plan?.direction?.depth === 'performance' && !selected();
+  const revisionControls = createCanvasRevisionControls({document,getSession:() => session,
+    getJob:viewed,current,url,request,node,error,onChange,makeKey,
+    errorLabel:code => canvasErrors[code] || studioError(code),
+    update:async job => {
+      if (job) { sync([job,...session.jobs.filter(j => j.id !== job.id)],job.id); onChange(); }
+      else await submit();
+    }});
   function error(text) {
     $('direction-error').hidden = !text;
     $('direction-error').textContent = text;
@@ -122,6 +148,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     release.disabled = blocked;
     release.textContent = job?.status==='failed' ? '核对并重试原发布任务' : '确认定型并发布到视频仓库';
     showCanvasSheets(s, job);
+    revisionControls.render();
     $('direction-create-fields').hidden = s.automatic || !!pending;
     const available = s.jobs.some(ready);
     const project = getContext().project;
@@ -142,6 +169,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     abandon.hidden = s.automatic || !canAbandon(job);
     abandon.textContent = awaitingCanvas(job) ? '放弃本次自绘' : '放弃待发布试演';
     $('direction-status').textContent = s.sending === 'abandon' ? '正在放弃本次任务…'
+      : typeof s.sending === 'string' && s.sending.startsWith('director:') ? '正在核对父稿、实景证据和修订授权…'
       : s.sending === 'release' ? '正在核对审阅结果并提交定型…'
       : s.sending === 'canvas' ? '正在提交一次自绘试画…'
       : s.sending ? '正在提交原画与试演任务…'
@@ -194,7 +222,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
         const body = publishing ? {approve:true,character_sha256:target.character_sha256,
           review_sha256:target.review_sha256} : dropping ? {} : {expected_revision:getContext().project.revision,
           ...(action === 'canvas' ? {creation_method:'canvas-author', approve_canvas:true, approve_review:true,
-            approve_supplement:true, publish_cast:false}
+            approve_supplement:true, publish_cast:false,...revisionControls.creationOptions()}
             : {publish_cast:publish.checked === true})};
         const signature = JSON.stringify([path, body]);
         if (s.retry?.signature!==signature) s.retry = {signature, key:makeKey()};
@@ -236,6 +264,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
       clearTimeout(timer);
       session = {id:project?.id, version:project?.joint_plan?.version_id, hash:direction?.sha256,
         depth:direction?.depth, jobs:[], performance};
+      revisionControls.reset();
       panel.open = false;
       pick.value = history.value = '';
       publish.checked = approve.checked = false;

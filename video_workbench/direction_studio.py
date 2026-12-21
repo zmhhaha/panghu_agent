@@ -10,6 +10,8 @@ from pydantic import Field
 from agent_service.contracts import ServiceError, digest
 from .film_direction import Strict, inputs, validate
 from .production_layers import require
+from .canvas_budget import Authorization as CanvasBudgetAuthorization
+from .canvas_director import Decision as CanvasDecision
 
 
 class Submission(Strict):
@@ -19,6 +21,9 @@ class Submission(Strict):
     approve_canvas: bool = False
     approve_review: bool = False
     approve_supplement: bool = False
+    canvas_budget: CanvasBudgetAuthorization | None = None
+    director_policy: Literal['manual','keep','return','derive','evidence'] = 'manual'
+    director_scope: list[Literal['expression','body','contact','whole']] | None = None
 
 
 class CanvasApproval(Strict):
@@ -58,6 +63,13 @@ class DirectionStudio:
             db.execute('CREATE INDEX IF NOT EXISTS film_directions_project ON film_directions(owner,project)')
             from .canvas_review import initialize
             initialize(db)
+            from .canvas_budget import initialize as initialize_budget
+            initialize_budget(db)
+            db.execute('''CREATE TABLE IF NOT EXISTS canvas_director_decisions(
+                owner TEXT NOT NULL,idem TEXT NOT NULL,direction TEXT NOT NULL,fingerprint TEXT NOT NULL,
+                result_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(owner,idem))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS canvas_director_heads(
+                root TEXT PRIMARY KEY,current_id TEXT NOT NULL,last_valid_id TEXT)''')
 
     @staticmethod
     def _view(job, source):
@@ -69,21 +81,58 @@ class DirectionStudio:
             if job.get('canvas_review'):
                 review = job['canvas_review']
                 view['review_sha256'] = digest(review)
-                view['canvas_review'] = {k:review[k] for k in ('passed','decision','issues','supplement_error','supplement_frames') if k in review}
+                view['canvas_review'] = {k:review[k] for k in ('passed','decision','issues','supplement_error','supplement_frames',
+                    'director_recommendation','director_wait_reason') if k in review}
                 for stage in ('blind','context','supplement'):
                     if stage in review:
                         view['canvas_review'][stage] = review[stage]['result']
+            if job.get('director_decision'):
+                view['director_decision']={k:v for k,v in job['director_decision'].items()
+                                           if k not in ('source_snippets','source_ranges')}
+            if job.get('rollback_selection'):
+                selection=dict(job['rollback_selection'])
+                selection['decision']={k:v for k,v in selection['decision'].items()
+                                       if k not in ('source_snippets','source_ranges')}
+                view['rollback_selection']=selection
+        return view
+
+    def _view_with_budget(self,db,job,source):
+        view=self._view(job,source)
+        if job.get('commission'):
+            from .canvas_director import head
+            current,last=head(db,job)
+            if current==job['id'] and job.get('canvas_review',{}).get('passed') is True:
+                last=job['id']
+            view.update(is_head=current==job['id'],last_valid_direction_id=last)
+            view['review_sha256']=digest(job.get('canvas_review') or {})
+            if not view.get('character_sha256') and job.get('parent_character_sha256'):
+                view['character_sha256']=job['parent_character_sha256']
+        if job.get('canvas_budget_id'):
+            from .canvas_budget import snapshot
+            view['canvas_budget']=snapshot(db,job['canvas_budget_id'])
         return view
 
     def list(self, owner, pid):
         with self.store.transaction() as db:
             source = inputs(self.store._project(db, owner, pid))
-            return [self._view(json.loads(row[0]), source) for row in db.execute(
+            return [self._view_with_budget(db,json.loads(row[0]), source) for row in db.execute(
                 'SELECT document FROM film_directions WHERE owner=? AND project=? ORDER BY rowid DESC LIMIT 40',
                 (owner, pid))]
 
     def create(self, owner, pid, body, idem):
         body = Submission.model_validate(body).model_dump()
+        authorization=body.pop('canvas_budget')
+        policy=body.get('director_policy','manual')
+        if policy=='manual':
+            body.pop('director_policy')
+        if body.get('director_scope') is None:
+            body.pop('director_scope')
+        require(policy not in ('return','derive','evidence') or authorization is not None
+                and body.get('director_scope')==['whole'], 'canvas_director_authorization_required',403)
+        require(authorization is None or body['creation_method']=='canvas-author'
+                and body['approve_review'], 'direction_canvas_consent_invalid',422)
+        require(policy=='manual' or body['creation_method']=='canvas-author' and body['approve_review'],
+                'direction_canvas_consent_invalid',422)
         if body['approve_supplement']:
             require(body['creation_method']=='canvas-author' and body['approve_review'],
                     'direction_canvas_consent_invalid',422)
@@ -95,7 +144,7 @@ class DirectionStudio:
             require(not body['approve_canvas'] and not body.get('approve_review'), 'direction_canvas_consent_invalid', 422)
             # Retain the original request fingerprint for historical journals.
             del body['creation_method'], body['approve_canvas']
-        fp = digest([pid,body])
+        fp = digest([pid,body] if authorization is None else [pid,body,authorization])
         with self.store.transaction() as db:
             project = self.store._project(db,owner,pid)
             source = inputs(project)
@@ -103,7 +152,7 @@ class DirectionStudio:
                              (owner,idem)).fetchone()
             if row:
                 require(fp == row[0], 'idempotency_conflict', 409)
-                return self._view(json.loads(row[1]), source)
+                return self._view_with_budget(db,json.loads(row[1]), source)
             self.store._revision(project,body.pop('expected_revision'))
             direction = adopted_direction(project)
             require(source['version'] and source['scenes'] and direction and direction['depth']=='performance',
@@ -132,10 +181,18 @@ class DirectionStudio:
                     if body.get('approve_supplement'):
                         budget.update(reviews=3,supplement_renders=1,supplement_frames=24)
                     job.update(phase='canvas_prepare',commission_sha256=digest(job['commission']))
+                if authorization is not None:
+                    from .canvas_budget import freeze as freeze_budget
+                    freeze_budget(db,owner,pid,job,authorization)
             db.execute("INSERT INTO film_directions VALUES(?,?,?,?,?,?,'active',0,NULL)",
                        (job['id'],owner,pid,idem,fp,json.dumps(job)))
         self.wake.set()
-        return self._view(job, source)
+        with self.store.transaction() as db:
+            return self._view_with_budget(db,job,source)
+
+    def decide_canvas(self,owner,pid,key,body,idem):
+        from .canvas_director import decide
+        return decide(self,owner,pid,key,body,idem)
 
     def abandon(self,owner,pid,key):
         with self.store.transaction() as db:
@@ -153,7 +210,7 @@ class DirectionStudio:
                 job['human_rejection']=True
             db.execute("UPDATE film_directions SET status='abandoned',document=?,claim=NULL WHERE id=?",
                        (json.dumps(job),key))
-            return self._view(job,source)
+            return self._view_with_budget(db,job,source)
 
     def approve_canvas(self,owner,pid,key,approval,idem):
         with self.store.transaction() as db:
@@ -169,10 +226,12 @@ class DirectionStudio:
                     and approval.approve and review.get('passed') is True and review.get('decision')=='keep'
                     and job['character_sha256']==approval.character_sha256 and approval.review_sha256==digest(review),
                     'direction_canvas_approval_required',409)
+            from .canvas_director import head
+            require(head(db,job)[0]==key,'canvas_director_stale_parent',409)
             if job.get('canvas_consent'):
                 require(job['canvas_consent']['key']==idem or job['status']=='failed','idempotency_conflict',409)
                 if job['status']!='failed':
-                    return self._view(job,source)
+                    return self._view_with_budget(db,job,source)
                 require(job['phase']=='canvas_publication','direction_not_pending',409)
             else:
                 require(job['phase']=='canvas_review' and job['status']=='awaiting_review','direction_not_pending',409)
@@ -182,7 +241,8 @@ class DirectionStudio:
             db.execute("UPDATE film_directions SET status='active',document=?,next_check=0,claim=NULL WHERE id=?",
                        (json.dumps(job),key))
         self.wake.set()
-        return self._view(job,source)
+        with self.store.transaction() as db:
+            return self._view_with_budget(db,job,source)
 
     def freeze(self, owner, pid, key):
         with self.store.transaction() as db:
@@ -193,6 +253,9 @@ class DirectionStudio:
             job = json.loads(row[0])
             require(job['status'] == 'ready' and digest(source) == job['source_sha256']
                     and digest(job['plan']) == job['plan_sha256'], 'direction_changed',409)
+            if job.get('commission'):
+                from .canvas_director import head
+                require(head(db,job)[0]==key,'canvas_director_stale_parent',409)
             require(bool(job.get('candidate_id')) == bool(job['intent']['lead']), 'direction_cast_required',409)
             require(validate(job['plan'],source,job['intent']['lead']) == job['plan'], 'direction_changed',409)
             return job['plan'], job.get('candidate_id')
@@ -277,7 +340,17 @@ class DirectionStudio:
                 if before.startswith('canvas_'):
                     from .canvas_commission import _unlocked
                     require(project.get('workflow_mode') != 'automatic', 'direction_canvas_consent_required', 403)
-                    _unlocked(db, owner, project, direction)
+                    ignored=[]
+                    if job.get('parent_direction_id'):
+                        from .canvas_director import _ancestry
+                        ignored=_ancestry(db,owner,pid,job)
+                    if job.get('canvas_budget_id') or job.get('rollback_selection'):
+                        root=job.get('root_direction_id',job['id'])
+                        for row in db.execute('SELECT document FROM film_directions WHERE owner=? AND project=?',(owner,pid)):
+                            relative=json.loads(row[0])
+                            if relative.get('root_direction_id',relative['id'])==root and relative['id']!=job['id']:
+                                ignored.append(relative['id'])
+                    _unlocked(db, owner, project, direction,ignore_direction_ids=ignored)
                 if project.get('workflow_mode') == 'automatic':
                     require(job['intent']['publish_cast'] == project.get('auto_publish_cast',False),
                             'direction_automatic_consent_required',403)
@@ -297,6 +370,20 @@ class DirectionStudio:
             if saved.rowcount and images:
                 db.executemany('INSERT INTO canvas_review_sheets(direction,view,sha,content) VALUES(?,?,?,?)',
                                [(job['id'],view,job['canvas_images'][view],raw) for view,raw in images.items()])
+        if saved.rowcount and job['status']=='awaiting_review' and job['phase']=='canvas_review':
+            from .canvas_director import automatic,decide
+            body=automatic(self,owner,pid,job)
+            if body:
+                try:
+                    decide(self,owner,pid,job['id'],body,'canvas-auto-director:'+job['id'],automatic=True)
+                except ServiceError as exc:
+                    # Evidence and the last viewable version remain available.
+                    # Never retry uncertain paid work under another key.
+                    with self.store.transaction() as db:
+                        row=db.execute('SELECT document FROM film_directions WHERE id=?',(job['id'],)).fetchone()
+                        current=json.loads(row[0])
+                        current['director_error']=exc.code
+                        db.execute('UPDATE film_directions SET document=? WHERE id=?',(json.dumps(current),job['id']))
         return True
 
     def start(self):
@@ -343,7 +430,7 @@ def register_routes(app, studio, identity, human_mutation, idempotency):
         return studio.abandon(owner,project_id,job_id)
 
     @app.get(path+'/{job_id}/canvas/{view}.png')
-    def sheet(project_id:str, job_id:str, view:Literal['blind','context','supplement'], owner=Depends(identity)):
+    def sheet(project_id:str, job_id:str, view:Literal['blind','context','supplement','comparison'], owner=Depends(identity)):
         from fastapi import Response
         from .canvas_review import load_sheet
         return Response(load_sheet(studio,owner,project_id,job_id,view),media_type='image/png',
@@ -353,3 +440,13 @@ def register_routes(app, studio, identity, human_mutation, idempotency):
     def publish(project_id:str,job_id:str,body:CanvasApproval,owner=Depends(human_mutation),
                 key: str | None=Header(default=None, alias='Idempotency-Key')):
         return studio.approve_canvas(owner,project_id,job_id,body,idempotency(key))
+
+    @app.post(path+'/{job_id}/canvas/decision',status_code=202)
+    def canvas_decision(project_id:str,job_id:str,body:CanvasDecision,owner=Depends(human_mutation),
+                        key: str | None=Header(default=None,alias='Idempotency-Key')):
+        return studio.decide_canvas(owner,project_id,job_id,body,idempotency(key))
+
+    @app.get(path+'/{job_id}/canvas/source')
+    def canvas_source(project_id:str,job_id:str,owner=Depends(identity)):
+        from .canvas_director import source
+        return source(studio,owner,project_id,job_id)

@@ -128,6 +128,21 @@
                 <div id="direction-canvas" hidden>
                   <p id="direction-canvas-cost" class="field-note">由 Pi 独立设计一款角色，在第一段试画，绘制时限为 60 分钟。先盲评，再看实景。通过后仍需你确认发布。</p>
                   <label class="checkbox-label"><input id="direction-canvas-approve" type="checkbox" disabled>同意使用模型额度进行一次自绘及预览、两次独立评价。若实景复核仅要求补看，最多追加一次局部预览和抽帧、一次评价。</label>
+                  <label class="checkbox-label"><input id="canvas-budget-enable" type="checkbox">另行授权共用修订预算，覆盖作者、导演和独立复评</label>
+                  <div id="canvas-budget-fields" hidden>
+                    <p class="field-note">最终复看与失败恢复额度从总额中预留。请求按服务核实的实际用量结算；渲染、图片和时间展示预留上限。用量不完整时停止新增任务。</p>
+                    <div id="canvas-budget-scroll" tabindex="0" role="region" aria-label="共用预算明细，可横向滚动"><table><thead><tr><th>授权范围</th><th>任务</th><th>模型请求</th><th>渲染</th><th>图片</th><th>分钟</th></tr></thead><tbody>
+                      <tr><th>共用总额</th><td><input id="canvas-budget-total-tasks" aria-label="总任务数" type="number" min="0" max="1000" value="10"></td><td><input id="canvas-budget-total-requests" aria-label="总请求数" type="number" min="0" max="100000" value="160"></td><td><input id="canvas-budget-total-renders" aria-label="总渲染数" type="number" min="0" max="10000" value="16"></td><td><input id="canvas-budget-total-images" aria-label="总图片数" type="number" min="0" max="100000" value="144"></td><td><input id="canvas-budget-total-minutes" aria-label="总时限分钟" type="number" min="0" value="240"></td></tr>
+                      <tr><th>最终复看预留</th><td><input id="canvas-budget-final-tasks" aria-label="最终复看任务数" type="number" min="0" value="2"></td><td><input id="canvas-budget-final-requests" aria-label="最终复看请求数" type="number" min="0" value="32"></td><td><input id="canvas-budget-final-renders" aria-label="最终复看渲染数" type="number" min="0" value="4"></td><td><input id="canvas-budget-final-images" aria-label="最终复看图片数" type="number" min="0" value="24"></td><td><input id="canvas-budget-final-minutes" aria-label="最终复看分钟" type="number" min="0" value="20"></td></tr>
+                      <tr><th>失败恢复预留</th><td><input id="canvas-budget-recovery-tasks" aria-label="恢复任务数" type="number" min="0" value="1"></td><td><input id="canvas-budget-recovery-requests" aria-label="恢复请求数" type="number" min="0" value="16"></td><td><input id="canvas-budget-recovery-renders" aria-label="恢复渲染数" type="number" min="0" value="4"></td><td><input id="canvas-budget-recovery-images" aria-label="恢复图片数" type="number" min="0" value="24"></td><td><input id="canvas-budget-recovery-minutes" aria-label="恢复分钟" type="number" min="0" value="60"></td></tr>
+                    </tbody></table></div>
+                    <label>每项任务的模型请求硬上限<input id="canvas-budget-request-limit" type="number" min="1" max="1000" value="16"></label>
+                    <label>每次请求的输出 token 上限<input id="canvas-budget-output-limit" type="number" min="1" max="131072" value="8192"></label>
+                    <label>费用上限（美元，可不填）<input id="canvas-budget-cost" type="number" min="0" step="0.01" placeholder="仅按上述额度授权"></label>
+                    <p class="field-note">未获得可核验的费用硬上限时，金额授权会暂停任务；按次数授权仍显示真实费用或“费用未知”。</p>
+                    <label>独立实景复核后的导演处理<select id="canvas-director-policy"><option value="manual">手动决定</option><option value="evidence">导演按实景判断</option><option value="keep">通过时自动保留</option><option value="return">确认问题后退回作者一次</option><option value="derive">确认问题后由导演派生一次</option></select></label>
+                    <label class="checkbox-label" id="canvas-director-whole-label" hidden><input id="canvas-director-whole" type="checkbox">同意自动修改整份角色源码，最多一次；保持场景、声音和时间轴，并重新独立复评</label>
+                  </div>
                   <button type="button" id="direction-canvas-create" class="button secondary" disabled aria-describedby="direction-canvas-cost">提交一次自绘试画</button>
                 </div>
               </div>
@@ -136,6 +151,29 @@
               <p id="direction-error" class="message error-message" role="alert" hidden></p>
               <label id="direction-history-label" hidden>查看试演记录<select id="direction-history"></select></label>
               <div id="canvas-sheets" hidden></div>
+              <div id="canvas-budget-status" class="field-note" role="status" hidden></div>
+              <div id="canvas-version-comparison" hidden></div>
+              <div id="canvas-director-actions" hidden>
+                <h4>按实景证据处理当前稿</h4>
+                <p id="canvas-director-note" class="field-note"></p>
+                <label>观察与修改动机<textarea id="canvas-revision-motivation" rows="3" maxlength="4000" placeholder="描述已看到的问题、希望改善的感受，或保留、回退的理由"></textarea></label>
+                <label>允许修改的范围<select id="canvas-revision-scope"><option value="expression">表情局部</option><option value="body">肢体局部</option><option value="contact">道具接触局部</option><option value="whole">整份角色重构</option></select></label>
+                <label>修改性质<select id="canvas-revision-kind"><option value="redraw">重画</option><option value="format">仅修复换行或保存格式</option></select></label>
+                <button id="canvas-source-load" type="button" class="text-button">读取当前源码及父稿对照</button>
+                <div id="canvas-source-editor" hidden>
+                  <p class="field-note">在当前源码中选中允许修改的完整原文，再点击“授权所选片段”。局部修改只允许发生在这些片段内；整份重构可不选片段。</p>
+                  <label>当前角色源码<textarea id="canvas-revision-source" readonly rows="14" spellcheck="false" aria-describedby="canvas-source-snippets"></textarea></label>
+                  <button id="canvas-source-select" type="button" class="button secondary">授权所选片段</button>
+                  <button id="canvas-source-clear" type="button" class="text-button">清空片段授权</button>
+                  <p id="canvas-source-snippets" class="field-note"></p>
+                  <label id="canvas-parent-source-label" hidden>父稿源码<textarea id="canvas-parent-source" readonly rows="10" spellcheck="false"></textarea></label>
+                </div>
+                <button id="canvas-director-keep" type="button" class="button secondary">保留当前稿</button>
+                <button id="canvas-director-return" type="button" class="button secondary">退回作者局部修订</button>
+                <button id="canvas-director-derive" type="button" class="button secondary">由导演派生修改稿</button>
+                <label id="canvas-rollback-label" hidden>恢复有观察证据的父稿<select id="canvas-rollback-target"></select></label>
+                <button id="canvas-director-rollback" type="button" class="text-button" hidden>恢复所选父稿，重新确认发布</button>
+              </div>
               <button type="button" id="canvas-release" class="button secondary" hidden>确认定型并发布到视频仓库</button>
               <button type="button" id="direction-cast" class="button secondary" hidden>查看试演并确认发布</button>
               <button type="button" id="direction-abandon" class="text-button" hidden>放弃待发布试演</button>

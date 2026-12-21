@@ -50,15 +50,22 @@ def _verified_evidence(db, job):
     for view, mode in stages:
         item = job['canvas_review'][view]
         receipt = item['receipt']
+        sheet_view=item.get('sheet_view',view)
+        if job.get('parent_direction_id') and view=='context':
+            require(sheet_view=='comparison','canvas_revision_comparison_changed',409)
+            from .canvas_review import verify_comparison
+            verify_comparison(db,job)
+        else:
+            require(sheet_view==view,'direction_canvas_evidence_changed',409)
         row = db.execute("""SELECT receipt_sha FROM art_studio_calls WHERE operation=? AND study=?
               AND mode=? AND job=? AND skill_sha=? AND state='completed' AND result_sha=?""",
               (receipt['operation_id'],job['id'],mode,receipt['job_id'],receipt['skill_sha256'],
                digest(item['result']))).fetchone()
         sheet = db.execute("SELECT content,sha FROM canvas_review_sheets WHERE direction=? AND view=?",
-                           (job['id'],view)).fetchone()
+                           (job['id'],sheet_view)).fetchone()
         require(row and row[0] == digest(receipt) and receipt['mode'] == mode
                 and receipt['job_id'] not in seen and sheet and sha256(sheet[0]).hexdigest() == sheet[1]
-                == item['sheet_sha256'] == job['canvas_images'][view]
+                == item['sheet_sha256'] == job['canvas_images'][sheet_view]
                 and any(i.get('model_request_completed') is True and i.get('sha256') == sheet[1]
                         for i in receipt.get('model_image_evidence',{}).get('images', [])),
                 'direction_canvas_evidence_changed',409)
@@ -87,6 +94,14 @@ def _source(studio, owner, pid, job):
             and op['job_id'] == job['canvas_observations']['author_job']
             and op['input_sha256'] == job['input_sha256'], 'direction_canvas_changed',409)
     package = studio.film.module_package(owner,job['canvas_version_id'])
+    if job.get('canvas_revision'):
+        from .canvas_director import verify_child
+        evidence=studio.film.gateway.client.character_views(op['job_id'])
+        require(digest(evidence)==job['canvas_observations']['evidence_sha256'],
+                'direction_canvas_evidence_changed',409)
+        verified=verify_child(studio,owner,pid,job,op,package,evidence)
+        require(verified==job.get('canvas_revision_verification')
+                and verified['diff']==job.get('canvas_revision_diff'),'canvas_revision_changed',409)
     doc, module = package['input_document'], package['result']['module']
     path = 'modules/' + c['character_id'] + '/art/character.mjs'
     require(digest(doc) == job['input_sha256'] and doc['target'] == c['request']['target']
@@ -112,6 +127,11 @@ def _check_reservation(studio,owner,pid,job):
         require(row and digest(job) == digest(json.loads(row[0])) and job['phase'] == 'canvas_publication'
                 and not project.get('workflow_needs_plan') and digest(inputs(project)) == job['source_sha256'],
                 'direction_canvas_changed',409)
+        from .canvas_director import head
+        require(head(db,job)[0]==job['id'],'canvas_director_stale_parent',409)
+        if job.get('parent_direction_id'):
+            require(job.get('canvas_revision_verification') and job.get('canvas_revision_diff'),
+                    'canvas_revision_observations_required',409)
         _verified_evidence(db,job)
 
 
@@ -143,6 +163,8 @@ def published_lock(db,owner,pid,cid):
     job = json.loads(row[0])
     if not job.get('canvas_lock'):
         return None
+    from .canvas_director import head
+    require(head(db,job)[0]==job['id'],'canvas_director_stale_parent',409)
     _approval(job)
     lock = validate_lock(job['canvas_lock'])
     require(job['id'] == job.get('candidate_id') == cid and set(lock['modules']) == {'character'},

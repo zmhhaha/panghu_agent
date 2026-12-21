@@ -234,5 +234,8 @@ class VideoAnimationFilmModuleMixedProfile:
         result = normalize_agent_result(raw, context, tool_evidence_sha256=evidence['sha256'])
         result = validate_result(result, envelope.task['input_sha256'], context,
             read_package_sha256s=reads, tool_evidence_sha256=evidence['sha256'])
+        if 'canvas_revision' in context['constraints']:
+            from ..canvas_revision import validate_change
+            validate_change(context['constraints']['canvas_revision'], context['base_module'], result['module'])
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(result)),
                 InlineFile.from_bytes(EVIDENCE_NAME, canonical_bytes(evidence))]

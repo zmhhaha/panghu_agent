@@ -178,6 +178,9 @@ def generate(studio,owner,pid,job):
     indices=select_frames(job['canvas_observations']['windows'],count,review['issues'])
     shot_sampling_layers(indices)
     key='actor-'+job['id']
+    from .canvas_budget import reserve,settle_render
+    reserve(studio,job,'supplement:'+job['id'],tasks=0,renders=1,images=len(indices),
+            seconds=snapshot['timeout_seconds'])
     result,raw=studio.film.render_git_preview(snapshot,owner=owner,operation_id=key,
         deadline_at=time.time()+snapshot['timeout_seconds'],stopping=studio.stopping)
     require(len(raw)==result['bytes'] and sha256(raw).hexdigest()==result['sha256'],
@@ -187,6 +190,7 @@ def generate(studio,owner,pid,job):
     policy=dict(strategy=FORMAL_SHOT,frame_indices=indices,clip_id=key,review_profile=REVIEW_PACKED_PROFILE,
         source_sha256=snapshot['sha256'],goal='核对首段角色在补看窗口中的实际表演。')
     images,evidence=_frames(studio.sampler,owner,key,source,policy,raw,studio.stopping)
+    settle_render(studio,job,'supplement:'+job['id'],result,frames=indices,evidence=evidence)
     data=sheet(indices,images)
     review.update(supplement_frames=indices,supplement_source=dict(evidence,
         snapshot_sha256=snapshot['sha256'],media_sha256=result['sha256'],
