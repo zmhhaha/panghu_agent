@@ -1,6 +1,7 @@
 """Reconcile paid creative work with explicit authorization and immutable adopted inputs."""
 import json
 import logging
+import os
 import threading
 import time
 from typing import Literal
@@ -22,6 +23,7 @@ class Submission(Strict):
     approve_review: bool = False
     approve_supplement: bool = False
     canvas_budget: CanvasBudgetAuthorization | None = None
+    canvas_candidates: Literal[1,2] = 1
     director_policy: Literal['manual','keep','return','derive','evidence'] = 'manual'
     director_scope: list[Literal['expression','body','contact','whole']] | None = None
 
@@ -48,8 +50,10 @@ def adopted_direction(project):
 
 
 class DirectionStudio:
-    def __init__(self, store, studies, *, film=None):
+    def __init__(self, store, studies, *, film=None, canvas_candidates_enabled=None):
         self.film = film
+        self.canvas_candidates_enabled = (os.environ.get("VIDEO_CANVAS_CANDIDATES_ENABLED", "1") == "1"
+                                          if canvas_candidates_enabled is None else bool(canvas_candidates_enabled))
         self.sampler = None
         self.store, self.studies = store, studies
         self.stopping = threading.Event()
@@ -74,6 +78,9 @@ class DirectionStudio:
     @staticmethod
     def _view(job, source):
         view = dict(job, current=job['source_sha256'] == digest(source))
+        if job.get('canvas_candidates'):
+            from .canvas_candidates import public
+            view['canvas_candidates']=public(job['canvas_candidates'])
         if 'commission' in view:
             view['commission'] = {k:v for k,v in job['commission'].items() if k != 'request'}
             for key in ('review_bindings','canvas_observations','canvas_consent','canvas_lock'):
@@ -122,6 +129,12 @@ class DirectionStudio:
     def create(self, owner, pid, body, idem):
         body = Submission.model_validate(body).model_dump()
         authorization=body.pop('canvas_budget')
+        count=body.get('canvas_candidates',1)
+        if count==1:
+            body.pop('canvas_candidates',None)
+        else:
+            require(body['creation_method']=='canvas-author' and body['approve_review']
+                    and authorization is not None,'canvas_candidates_authorization_required',403)
         policy=body.get('director_policy','manual')
         if policy=='manual':
             body.pop('director_policy')
@@ -184,6 +197,16 @@ class DirectionStudio:
                 if authorization is not None:
                     from .canvas_budget import freeze as freeze_budget
                     freeze_budget(db,owner,pid,job,authorization)
+                if count==2:
+                    require(getattr(self,'canvas_candidates_enabled',True),'canvas_candidates_disabled',409)
+                    from .canvas_candidates import freeze as freeze_candidates
+                    final=authorization['final_review']
+                    timeout=self.studies.agent.gateway.task_timeout_seconds if self.studies.agent else 1200
+                    minimum=dict(tasks=3,requests=3*authorization['max_requests_per_task'],renders=4,
+                                 images=26,seconds=3600+2*timeout)
+                    require(all(final[k]>=v for k,v in minimum.items()),
+                            'canvas_candidates_final_budget_required',403)
+                    freeze_candidates(job)
             db.execute("INSERT INTO film_directions VALUES(?,?,?,?,?,?,'active',0,NULL)",
                        (job['id'],owner,pid,idem,fp,json.dumps(job)))
         self.wake.set()
@@ -202,7 +225,8 @@ class DirectionStudio:
             require(row, 'direction_not_found',404)
             job = json.loads(row[0])
             pending = (job['phase']=='publication' and job['status'] in ('active','abandoned')
-                       or job['phase']=='canvas_review' and job['status'] in ('awaiting_review','abandoned'))
+                       or job['phase'] in ('canvas_review','canvas_candidate_selection')
+                       and job['status'] in ('awaiting_review','abandoned'))
             require(self.store._project(db,owner,pid).get('workflow_mode')!='automatic'
                     and pending and not job['intent']['publish_cast'], 'direction_not_pending',409)
             job.update(status='abandoned')
@@ -263,6 +287,9 @@ class DirectionStudio:
     def _advance(self, owner, pid, job, source):
         require(job['source_sha256'] == digest(source), 'direction_changed',409)
         intent = job['intent']
+        if job['phase']=='canvas_candidates':
+            from .canvas_candidates import advance as advance_candidates
+            return advance_candidates(self,owner,pid,job)
         if intent.get('creation_method') == 'canvas-author':
             require(digest(job['commission'])==job['commission_sha256'],'direction_canvas_changed',409)
             if job['phase']=='canvas_author':
@@ -328,7 +355,7 @@ class DirectionStudio:
             if status == 'working' and before in ('canvas_supplement','canvas_recheck'):
                 raise ServiceError('canvas_followup_interrupted',409)
             require(status != 'working' or before in ('artwork','perform','canvas_author','canvas_prepare',
-                    'canvas_evidence','canvas_publication'), 'direction_interrupted',409)
+                    'canvas_evidence','canvas_publication','canvas_candidates'), 'direction_interrupted',409)
             with self.store.transaction() as db:
                 project = self.store._project(db,owner,pid)
                 source = inputs(project)
@@ -446,7 +473,26 @@ def register_routes(app, studio, identity, human_mutation, idempotency):
                         key: str | None=Header(default=None,alias='Idempotency-Key')):
         return studio.decide_canvas(owner,project_id,job_id,body,idempotency(key))
 
+    from .canvas_candidates import Selection as CanvasCandidateSelection
+
+    @app.post(path+'/{job_id}/canvas/candidates/selection',status_code=202)
+    def candidate_selection(project_id:str,job_id:str,body:CanvasCandidateSelection,
+                            owner=Depends(human_mutation),
+                            key: str | None=Header(default=None,alias='Idempotency-Key')):
+        from .canvas_candidates import select
+        return select(studio,owner,project_id,job_id,body,idempotency(key))
+
+    @app.get(path+'/{job_id}/canvas/candidates/{candidate_id}/blind.png')
+    def candidate_sheet(project_id:str,job_id:str,candidate_id:str,owner=Depends(identity)):
+        from fastapi import Response
+        from .canvas_candidates import load_sheet
+        return Response(load_sheet(studio,owner,project_id,job_id,candidate_id),media_type='image/png',
+                        headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+
     @app.get(path+'/{job_id}/canvas/source')
     def canvas_source(project_id:str,job_id:str,owner=Depends(identity)):
         from .canvas_director import source
         return source(studio,owner,project_id,job_id)
+
+
+# Candidate selection is separate from immutable-asset publication consent.

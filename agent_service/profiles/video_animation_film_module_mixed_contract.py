@@ -234,6 +234,10 @@ def art_sources(context, files, paths):
                 'film_module_art_size_invalid', 413)
         require(key not in inherited or source == inherited[key]['source'],
                 'film_module_art_changed', 409)
+        if (key == 'character' and context['constraints'].get('canvas_candidate') == 'promotion'
+                and 'canvas_revision' not in context['constraints']):
+            require(source == context['base_module']['files'][path],
+                    'canvas_candidate_source_changed',409)
         selected[path] = source
     return selected
 
@@ -436,8 +440,11 @@ def validate_core_task(document):
         checksum(scene['audio_sha256'])
         require(beats['source_text'] == scene['narration']
             and alignment['audio_sha256'] == scene['audio_sha256'], 'film_module_audio_binding_mismatch')
+    if 'canvas_candidate' in bounds:
+        require(bounds['canvas_candidate'] in ('draft', 'promotion') and character_study(document),
+                'canvas_candidate_invalid')
     required_bounds = {'width', 'height', 'fps', 'duration_seconds', 'allowed_engines', 'runtime_identity'}
-    require(type(bounds) is dict and set(bounds) - {'online_characters', 'canvas_revision'} == required_bounds | {'spatial_rendering'},
+    require(type(bounds) is dict and set(bounds) - {'online_characters', 'canvas_revision', 'canvas_candidate'} == required_bounds | {'spatial_rendering'},
         'film_module_constraints_invalid')
     require(all(type(bounds[key]) is int and bounds[key] == value
         for key, value in [('width', 1280), ('height', 720), ('fps', 24)]), 'film_module_constraints_invalid')
@@ -490,8 +497,10 @@ def validate_core_task(document):
         if character_study(document):
             direction = document['art_direction']
             require(index == 0 and engines == ['canvas'] and (document['base_module'] is None
-                    or 'canvas_revision' in bounds)
-                    and 'online_characters' not in bounds and not direction['components']
+                    or 'canvas_revision' in bounds or bounds.get('canvas_candidate') == 'promotion')
+                    and 'online_characters' not in bounds
+                    and (not direction['components'] or bounds.get('canvas_candidate') == 'promotion'
+                         and set(direction['components']) == {'character'})
                     and len(direction['assets']) == 1 and direction['assets'][0]['id'] == 'character',
                     'film_module_character_study_invalid', 409)
     if 'three' in engines:

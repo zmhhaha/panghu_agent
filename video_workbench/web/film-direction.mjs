@@ -1,3 +1,4 @@
+import { createCanvasCandidateControls } from './canvas-candidate-controls.mjs';
 /** Direction belongs to the adopted plan. Only a required cast has a separate task queue. */
 import { studioError } from './character-studies.mjs';
 import { createCanvasRevisionControls } from './canvas-revision-controls.mjs';
@@ -5,23 +6,26 @@ const active = job => job && ['active','working'].includes(job.status);
 const canvasJob = job => job?.intent?.creation_method === 'canvas-author' ||
   job?.commission?.method === 'canvas-author' ||
   ['canvas_author','canvas_review','canvas_supplement','canvas_recheck'].includes(job?.phase);
+const awaitingCandidates = job => job?.status==='awaiting_review' && job.phase==='canvas_candidate_selection' && job.current && job.is_head!==false;
 const awaitingCanvas = job => job?.status === 'awaiting_review' && job.phase === 'canvas_review' && job.current && job.is_head !== false;
 const ready = job => job?.status === 'ready' && job.current === true && job.is_head !== false &&
   (!canvasJob(job) || !!job.candidate_id && job.canvas_review?.passed === true);
 const releaseAllowed = j => j?.current && j.is_head !== false && j.canvas_review?.passed && !!j.review_sha256 &&
   (awaitingCanvas(j) || j.status==='failed' && j.phase==='canvas_publication');
 const needsRelease = job => active(job) && job.phase === 'publication' && !job.intent?.publish_cast;
-const canAbandon = job => awaitingCanvas(job) || job?.status === 'active' && needsRelease(job) && job.current;
+const canAbandon = job => awaitingCandidates(job) || awaitingCanvas(job) || job?.status === 'active' && needsRelease(job) && job.current;
 const status = job => job.status === 'abandoned' ? '已放弃' : !job.current ? '原方案已变更' : job.status === 'failed' ? '未完成'
   : needsRelease(job) ? '等待手动发布'
-  : awaitingCanvas(job) ? '自绘完成，待审阅'
-  : canvasJob(job) ? ({canvas_prepare:'核对评价规则',canvas_blind:'无标盲评中',canvas_context:'实景复核中',
+  : awaitingCandidates(job) ? '独立小稿待选择' : awaitingCanvas(job) ? '自绘完成，待审阅'
+  : canvasJob(job) ? ({canvas_candidates:'独立小稿绘制与盲评中',canvas_candidate_selection:'独立小稿待选择',canvas_prepare:'核对评价规则',canvas_blind:'无标盲评中',canvas_context:'实景复核中',
       canvas_supplement:'正在生成补看图',canvas_recheck:'补帧复核中',
       canvas_evidence:'核对试画帧',canvas_publication:'发布中',ready:'已发布'})[job.phase] || '自绘试画中'
   : ({artwork:'绘制原画中', perform:'试演中', publication:'发布中', ready:'已发布'})[job.phase] || '处理中';
 const label = job => (canvasJob(job) ? '自绘 ' : '试演 ') + job.id.slice(0,8) + ' · ' + status(job);
 const depthLabel = {direct:'直接制作镜头', assets:'先预制美术组件', performance:'先绘制角色并试演'};
 const canvasErrors = {
+  canvas_candidates_final_budget_required:'最终复看预留不足：至少需 3 项任务、每任务请求上限的 3 倍、4 次渲染、26 张图片，以及 60 分钟加服务端两次评审时限。请提高预算后重新确认。',
+  canvas_candidates_disabled:'双稿新建入口已关闭，已冻结任务仍可继续与重放。',
   canvas_budget_required:'本次未授权共用修订预算，无法新增改稿。',
   canvas_budget_exhausted:'剩余额度不足，最终复看和失败恢复的预留已保留。',
   canvas_budget_usage_unknown:'已有用量尚未核实，新增付费任务已暂停。',
@@ -102,6 +106,8 @@ export function createDirectionPanel({document, getContext, request, onChange, s
       if (job) { sync([job,...session.jobs.filter(j => j.id !== job.id)],job.id); onChange(); }
       else await submit();
     }});
+  const candidateControls = createCanvasCandidateControls({document,getSession:() => session, getJob:viewed,current,url,request,node,error,makeKey,onChange,
+    update:async job => { if(job) { sync([job,...session.jobs.filter(j => j.id !== job.id)],job.id); onChange(); } }});
   function error(text) {
     $('direction-error').hidden = !text;
     $('direction-error').textContent = text;
@@ -141,7 +147,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   }
   function controls() {
     const s = session;
-    const pending = s.jobs.find(j => active(j) && j.current || awaitingCanvas(j)), job = viewed();
+    const pending = s.jobs.find(j => active(j) && j.current || awaitingCanvas(j) || awaitingCandidates(j)), job = viewed();
     const pendingRead = s.loading || s.sending;
     const blocked = !!(pendingRead || s.locked);
     release.hidden = !releaseAllowed(job) || s.automatic;
@@ -149,6 +155,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     release.textContent = job?.status==='failed' ? '核对并重试原发布任务' : '确认定型并发布到视频仓库';
     showCanvasSheets(s, job);
     revisionControls.render();
+    candidateControls.render();
     $('direction-create-fields').hidden = s.automatic || !!pending;
     const available = s.jobs.some(ready);
     const project = getContext().project;
@@ -158,7 +165,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
       choices?.filter(item => item.engine === 'canvas').length !== 1;
     approve.disabled = trial.hidden || blocked || !s.loaded;
     if (trial.hidden) approve.checked = false;
-    draw.disabled = approve.disabled || !approve.checked;
+    draw.disabled = approve.disabled || !approve.checked || !!candidateControls.validationError();
     create.disabled = publish.disabled = blocked || s.automatic || !s.loaded || !!pending || !!approve.checked;
     refresh.disabled = abandon.disabled = cast.disabled = !!pendingRead;
     history.disabled = !!s.sending;
@@ -167,13 +174,14 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     cast.hidden = canvasJob(job) || !job?.perform_id || !job.current || job.status === 'abandoned';
     cast.textContent = needsRelease(job) ? '查看试演并确认发布' : '查看试演';
     abandon.hidden = s.automatic || !canAbandon(job);
-    abandon.textContent = awaitingCanvas(job) ? '放弃本次自绘' : '放弃待发布试演';
+    abandon.textContent = awaitingCandidates(job) ? '放弃本次独立小稿' : awaitingCanvas(job) ? '放弃本次自绘' : '放弃待发布试演';
     $('direction-status').textContent = s.sending === 'abandon' ? '正在放弃本次任务…'
       : typeof s.sending === 'string' && s.sending.startsWith('director:') ? '正在核对父稿、实景证据和修订授权…'
       : s.sending === 'release' ? '正在核对审阅结果并提交定型…'
       : s.sending === 'canvas' ? '正在提交一次自绘试画…'
       : s.sending ? '正在提交原画与试演任务…'
       : s.loading && !s.loaded ? '正在读取试演记录…'
+      : awaitingCandidates(job) ? '独立小稿已保留，请比较盲读和画风适配，明确选择晋级者或放弃本次委托。'
       : awaitingCanvas(job) ? (releaseAllowed(job) ? (job.canvas_review.supplement ? '补帧' : '实景') + '复核通过，待你确认定型。'
         : '自绘完成，待审阅。当前版本不能发布。' + (job.canvas_review?.issues || []).join(' '))
       : canvasJob(job) && job.status === 'abandoned' ? '已放弃本次自绘，试画记录已保留。'
@@ -222,7 +230,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
         const body = publishing ? {approve:true,character_sha256:target.character_sha256,
           review_sha256:target.review_sha256} : dropping ? {} : {expected_revision:getContext().project.revision,
           ...(action === 'canvas' ? {creation_method:'canvas-author', approve_canvas:true, approve_review:true,
-            approve_supplement:true, publish_cast:false,...revisionControls.creationOptions()}
+            approve_supplement:true, publish_cast:false,...revisionControls.creationOptions(),...candidateControls.creationOptions()}
             : {publish_cast:publish.checked === true})};
         const signature = JSON.stringify([path, body]);
         if (s.retry?.signature!==signature) s.retry = {signature, key:makeKey()};
@@ -265,6 +273,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
       session = {id:project?.id, version:project?.joint_plan?.version_id, hash:direction?.sha256,
         depth:direction?.depth, jobs:[], performance};
       revisionControls.reset();
+      candidateControls.reset();
       panel.open = false;
       pick.value = history.value = '';
       publish.checked = approve.checked = false;

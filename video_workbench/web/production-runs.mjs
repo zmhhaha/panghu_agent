@@ -1,3 +1,4 @@
+import { createCanvasContinuityControls } from './canvas-continuity-controls.mjs';
 import {layerControls} from './production-layer-panel.mjs';
 import { createCharacterStudiesPanel } from './character-studies.mjs';
 import { createDirectionPanel } from './film-direction.mjs';
@@ -10,7 +11,7 @@ import { appendAesthetics } from './refinements.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
-const PHASE = { audio: '制作全片配音', resources: '按方案准备动画与声音资源', motion: '按实际录音制作动画', module: '编排完整视频画面', shot_preview: '预览与评审重点镜头', draft: '渲染整片草稿', completed: '草稿待审阅' };
+const PHASE = { character_continuity:'等待角色跨镜头六项复核', audio: '制作全片配音', resources: '按方案准备动画与声音资源', motion: '按实际录音制作动画', module: '编排完整视频画面', shot_preview: '预览与评审重点镜头', draft: '渲染整片草稿', completed: '草稿待审阅' };
 Object.assign(PHASE,{scene_space_author:'规划并绘制完整场景',scene_space_preview:'制作取景预演',
   scene_space_clip_preview:'制作短片预演',scene_space_repair:'修正本次预演画面',
   scene_space_review:'核对预演画面',scene_space_planned:'准备场景漫游',scene_space_rendering:'渲染完整漫游'});
@@ -75,6 +76,8 @@ export function productionRunActualSeconds(run, renders = []) {
 
 export function productionRunErrorLabel(code) {
   const labels = {
+    character_continuity_review_required:'角色升级已重做相关镜头，请逐镜头与衔接填写六项复核后继续。',
+    character_upgrade_reference_evidence_required:'无法核实旧角色的全部实际引用，原镜头和录音已保留，暂不能升级。',
     direction_incompatible: '请按已采用的导演方案试制，不可另选独立角色或复用原镜头。',
     direction_plan_required: '请先采用包含主角试演的画面策划方案。',
     direction_cast_required: '请先完成主角试演并发布角色。',
@@ -282,6 +285,10 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (className) node.className = className;
     return node;
   };
+  const characterContinuity = createCanvasContinuityControls({document,getContext,request,makeKey:makeRequestKey,
+    confirmAction:confirmPublish,onError,
+    onBusy:(id,pending)=>{ if(pending)busy.add(id);else busy.delete(id);notify(); },
+    onResult:async run=>{ lists.set(run.project_id,rowsFor(run.project_id).map(row=>row.id===run.id?run:row));notify();await refresh(); }});
   function pauseArchivedAudio(except) {
     for (const audio of archivedAudio) if (audio !== except) audio.pause();
   }
@@ -477,6 +484,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : gitVisible || formalVisible ? '制作与预览' : '整片草稿';
     $('production-run-controls').hidden = !wholeDraft;
     if (!project) {
+      characterContinuity.render(null);
       renderItems(null, false);
       clearMedia();
       $('production-run-player').hidden = true;
@@ -547,6 +555,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     $('production-run-result').hidden = !run;
     if (!run) {
+      characterContinuity.render(null);
       renderItems(null, false);
       renderPlayer(value, run, false, preview, formal);
       return;
@@ -583,13 +592,14 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     if (reason && (!awaitingUpstream || reason !== 'production_run_cancellation_pending')) {
       problems.push(productionRunErrorLabel(reason));
     }
-    if (awaitingUpstream && !uncertain(reason)) {
+    if (awaitingUpstream && reason!=='character_continuity_review_required' && !uncertain(reason)) {
       problems.push('本次制作仍在等待上游停止或结果确认，后续任务已暂停。请重新读取制作状态。');
     }
     if (deliveryBlocked) problems.push('正式版本登记遇到问题，暂时无法确认审阅。已生成的草稿仍可查看，请重新读取制作状态。');
     $('production-run-problem').hidden = problems.length === 0;
     $('production-run-problem').textContent = problems.join(' ');
     renderScope(run, history, value, project, id);
+    characterContinuity.render(run,{history,blocked:!value.enabled||busy.has(id)||scopePending.has(run.id)||!!value.unsaved||!!value.projectBusy||!contentKnown});
     const publicPrefix=`/api/v1/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const storedPrefix=`/api/production-runs/${encodeURIComponent(run.id)}/scene-previews/`;
     const publicPreview=item=>{

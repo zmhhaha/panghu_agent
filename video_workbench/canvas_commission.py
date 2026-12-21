@@ -116,8 +116,11 @@ def advance(studio, owner, pid, job):
                     'direction_canvas_changed', 409)
             from .canvas_budget import reserve,model_limits
             reserve(studio,job,'author:'+job['id'],renders=c['budget']['preview_renders'],
-                    images=c['budget']['preview_images'],seconds=c['budget']['seconds'])
+                    images=c['budget']['preview_images'],seconds=c['budget']['seconds'],
+                    final=job.get('canvas_candidate_mode')=='promotion')
             options={}
+            if job.get('canvas_candidate_mode'):
+                options['canvas_candidate']=job['canvas_candidate_mode']
             if job.get('canvas_revision'):
                 options['canvas_revision']=job['canvas_revision']
             limits=model_limits(studio,job)
@@ -151,5 +154,8 @@ def advance(studio, owner, pid, job):
             and doc['art_direction']['assets'][0]['kind'] == 'character'
             and module['engine'] == 'canvas' and path in module['files_sha256'],
             'direction_canvas_changed', 409)
+    if job.get('promoted_character_sha256'):
+        require(module['files_sha256'][path]==job['promoted_character_sha256'],
+                'canvas_candidate_source_changed',409)
     job.update(status='awaiting_review', phase='canvas_review', canvas_version_id=op['version_id'],
                character_sha256=module['files_sha256'][path], input_sha256=op['input_sha256'])

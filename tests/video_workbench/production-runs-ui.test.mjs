@@ -1772,3 +1772,109 @@ test('a first-shot trial offers the exact next batch without adopting it', async
   assert.equal(post.options.body.count, 1);
   assert.equal(post.options.body.expected_sha256, 'a'.repeat(64));
 });
+const descendants = root => root.children.flatMap(child=>[child,...descendants(child)]);
+const actorRun = fields => run({status:'completed',phase:'completed',current:true,renderer_mode:'hyperframes-film',
+  character_candidate_id:'old-character',art_lock:{modules:{character:{interface:{online_character:'canvas-author.v1'}}}},
+  art_lock_sha256:'a'.repeat(64),items:[{scene_id:'p1-scene',module_version_id:'old-module',status:'completed'}],...fields});
+
+test('production upgrade controls require this project published actor, explicit mapping and paid approval',async()=>{
+ const h=harness();h.state.data={runs:[actorRun({})]};await h.load();h.panel.render();
+ const root=h.$('production-character-continuity');assert.equal(root.hidden,false);assert.equal(posts(h).length,0);
+ h.state.transport=(path,options)=>{
+  if(path.endsWith('/directions'))return {items:[
+   {status:'ready',candidate_id:'new-character',canvas_version_id:'actor-v2',character_sha256:'b'.repeat(64),canvas_review:{passed:true}},
+   {status:'awaiting_review',candidate_id:'unpublished',canvas_version_id:'actor-v3',character_sha256:'c'.repeat(64),canvas_review:{passed:true}}]};
+  return actorRun({status:'queued',phase:'module',character_upgrade:{status:'rebuilding',affected_indices:[0],seams:[]},character_upgrade_sha256:'d'.repeat(64)});
+ };
+ await action(root,'读取本项目已发布新角色').emit('click');
+ const select=lookup(root,'select');assert.equal(select.children.length,2);assert.equal(select.value,'');
+ assert.match(select.children[1].textContent,/actor-v2/);
+ const send=action(root,'确认角色升级并重做受影响镜头');await send.emit('click');assert.equal(posts(h).length,0);
+ select.value='new-character';await select.emit('change');
+ const checks=descendants(root).filter(n=>n.tagName==='input');
+ checks[0].checked=true;await checks[0].emit('change');assert.equal(send.disabled,true);
+ checks[1].checked=true;await checks[1].emit('change');assert.equal(send.disabled,false);
+ h.state.confirmPublish=true;await send.emit('click');
+ assert.equal(posts(h).length,1);assert.equal(posts(h)[0].path,'/api/v1/production-runs/run-1/character-upgrade');
+ assert.deepEqual(posts(h)[0].options.body,{expected_revision:4,old_candidate_id:'old-character',new_candidate_id:'new-character',confirm_same_character:true,approve_reproduction:true});
+ h.state.context.workflowView='history';h.panel.render();assert.equal(root.hidden,true);
+});
+
+test('actual production continuity path has six empty human checks bound to scene version and receipt',async()=>{
+ const h=harness(), upgraded=actorRun({status:'needs_input',phase:'character_continuity',blocked_reason:'character_continuity_review_required',
+  character_upgrade:{status:'awaiting_review',affected_indices:[0],seams:[],timeline_sha256:'t'.repeat(64)},
+  character_upgrade_sha256:'d'.repeat(64),character_call_evidence:[{scene_id:'p1-scene',module_version_id:'old-module',
+    character_calls:{status:'verified',sha256:'e'.repeat(64)}}]});
+ h.state.data={runs:[upgraded]};await h.load();h.panel.render();
+ const root=h.$('production-character-continuity'), fields=descendants(root).filter(n=>n.tagName==='textarea');
+ const statuses=descendants(root).filter(n=>n.tagName==='select');
+ assert.equal(fields.length,6);assert.equal(statuses.length,6);
+ assert.ok(fields.every(n=>n.value===''));assert.ok(statuses.every(n=>n.value===''));
+ assert.match(root.textContent,/old-module/);assert.match(root.textContent,/e{64}/);
+ const send=action(root,'提交六项人工复核并继续制作');assert.equal(send.disabled,true);
+ for(const status of statuses){status.value='pass';await status.emit('change');}
+ assert.equal(send.disabled,true);
+ for(const field of fields){field.value='已观看当前版本：此项与前后镜头一致';await field.emit('input');}
+ assert.equal(send.disabled,false);
+ h.panel.render();assert.equal(lookup(root,'fieldset').children[1].children[1].value,'已观看当前版本：此项与前后镜头一致');
+ h.state.transport=()=>actorRun({status:'queued'});await send.emit('click');
+ const post=posts(h)[0];assert.equal(post.path,'/api/v1/production-runs/run-1/character-continuity-review');
+ assert.equal(post.options.body.upgrade_sha256,'d'.repeat(64));
+ assert.equal(post.options.body.scenes[0].receipt_sha256,'e'.repeat(64));
+ assert.equal(Object.keys(post.options.body.scenes[0].checks).length,6);assert.deepEqual(post.options.body.seams,[]);
+});
+
+test('actual direction selection state fences new drafts, shows two readable reviews and allows abandon',async()=>{
+ const h=harness(), waiting=directionJob({status:'awaiting_review',phase:'canvas_candidate_selection',
+  intent:{creation_method:'canvas-author'},canvas_candidates:{selection_sha256:'d'.repeat(64),selected_id:null,items:[
+   {id:'opaque-author-id',status:'awaiting_review',review:{passed:true,decision:'keep',blind:{summary:'第一眼克制'},style:{summary:'画风统一'}}},
+   {id:'other-author-id',status:'failed',error:'missing_image',review:null}]}});
+ await openDirectionPanel(h,[waiting]);
+ assert.equal(h.$('direction-create-fields').hidden,true);assert.equal(h.$('direction-create').disabled,true);
+ assert.equal(h.$('direction-canvas-create').disabled,true);assert.equal(h.$('direction-abandon').hidden,false);
+ assert.match(h.$('direction-status').textContent,/明确选择晋级者/);
+ assert.match(h.$('canvas-candidate-list').textContent,/候选 A/);assert.match(h.$('canvas-candidate-list').textContent,/第一眼克制/);
+ assert.match(h.$('canvas-candidate-list').textContent,/画风统一/);assert.doesNotMatch(h.$('canvas-candidate-list').textContent,/opaque-author-id/);
+ assert.equal(descendants(h.$('canvas-candidate-list')).filter(n=>n.tagName==='img').length,1);
+ h.state.confirmAbandon=true;h.state.transport=()=>({...waiting,status:'abandoned'});
+ await h.$('direction-abandon').emit('click');assert.match(posts(h)[0].path,/\/abandon$/);
+ await closeDirectionPanel(h);
+});
+test('actual two-draft creation path keeps budget fill, shared consent and candidate consent separate',async()=>{
+ const h=harness();await openDirectionPanel(h,[]);
+ h.$('canvas-candidate-count').value='2';await h.$('canvas-candidate-count').emit('change');
+ assert.equal(h.$('canvas-double-budget').hidden,false);
+ h.$('direction-canvas-approve').checked=true;await h.$('direction-canvas-approve').emit('change');
+ assert.equal(h.$('direction-canvas-create').disabled,true);
+ h.$('canvas-candidate-review-minutes').value='60';h.$('canvas-budget-request-limit').value='16';
+ for(const [k,v] of Object.entries({tasks:1,requests:16,renders:4,images:24,minutes:60}))h.$('canvas-budget-recovery-'+k).value=String(v);
+ await h.$('canvas-candidate-budget-suggest').emit('click');
+ assert.notEqual(h.$('canvas-budget-enable').checked,true);assert.notEqual(h.$('canvas-candidate-approve').checked,true);
+ h.$('canvas-budget-enable').checked=true;await h.$('canvas-budget-enable').emit('change');
+ assert.equal(h.$('direction-canvas-create').disabled,true);
+ h.$('canvas-candidate-approve').checked=true;await h.$('canvas-candidate-approve').emit('change');
+ assert.equal(h.$('direction-canvas-create').disabled,false);
+ h.state.transport=()=>directionJob({status:'awaiting_review',phase:'canvas_candidate_selection'});
+ await h.$('direction-canvas-create').emit('click');
+ const body=posts(h)[0].options.body;assert.equal(body.canvas_candidates,2);
+ assert.equal(body.canvas_budget.limits.tasks,10);assert.equal(body.canvas_budget.limits.seconds,600*60);
+ assert.equal(body.canvas_budget.final_review.seconds,180*60);assert.equal(body.canvas_budget.final_review.images,26);
+ await closeDirectionPanel(h);
+});
+
+test('every affected scene and seam requires its own six observations, leaving unrelated scene intact',async()=>{
+ const h=harness();h.state.context.project.scenes=[0,1,2].map(i=>({id:'s'+i,title:'段'+i,narration:'旁白'}));
+ const current=actorRun({status:'needs_input',phase:'character_continuity',items:[0,1,2].map(i=>({scene_id:'s'+i,module_version_id:'module-'+i})),
+  character_upgrade:{status:'awaiting_review',affected_indices:[0,2],seams:[[0,1],[1,2]]},character_upgrade_sha256:'d'.repeat(64),
+  character_call_evidence:[0,2].map(i=>({scene_id:'s'+i,module_version_id:'module-'+i,character_calls:{status:'verified',sha256:String(i+1).repeat(64)}}))});
+ h.state.data={runs:[current]};await h.load();h.panel.render();
+ const root=h.$('production-character-continuity'), selects=descendants(root).filter(n=>n.tagName==='select'), fields=descendants(root).filter(n=>n.tagName==='textarea');
+ assert.equal(selects.length,24);assert.equal(fields.length,24);
+ const send=action(root,'提交六项人工复核并继续制作');
+ for(const input of selects){input.value='pass';await input.emit('change');}
+ for(const input of fields.slice(0,-1)){input.value='已核对实际镜头';await input.emit('input');}
+ assert.equal(send.disabled,true);fields.at(-1).value='已核对衔接的故事状态';await fields.at(-1).emit('input');
+ assert.equal(send.disabled,false);h.state.transport=()=>({...current,status:'queued'});await send.emit('click');
+ const body=posts(h)[0].options.body;assert.deepEqual(body.scenes.map(r=>r.scene_id),['s0','s2']);
+ assert.deepEqual(body.seams.map(r=>r.module_version_ids),[['module-0','module-1'],['module-1','module-2']]);
+});

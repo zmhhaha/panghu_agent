@@ -750,7 +750,7 @@ class FilmCreationStore:
 
     def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
                      character_revision=None, canvas_revision=None, canvas_parent_evidence=None,
-                     canvas_model_limits=None):
+                     canvas_model_limits=None, canvas_candidate=None):
         self._validate_request(request, {'expected_revision', 'film', 'film_sha256', 'current_scene_index',
             'predecessor_version_id', 'target', 'instruction', 'configuration_sha256'},
             {'base_module_version_id', 'resource_authoring', 'resource_references', 'library_binding',
@@ -789,6 +789,13 @@ class FilmCreationStore:
         if 'base_module_version_id' in request:
             require(type(request['base_module_version_id']) is str and 1 <= len(request['base_module_version_id']) <= 100)
         identity = dict(project_id=project_id, scene_id=scene_id, request=request)
+        if canvas_candidate is not None:
+            require(canvas_candidate in ("draft", "promotion") and character_revision == FILM_CHARACTER_PROFILE_REVISION
+                    and canvas_model_limits is not None and request.get("character_drawing") is True,
+                    "canvas_candidate_invalid",409)
+            require((canvas_candidate == "promotion") == bool(request.get("base_module_version_id")),
+                    "canvas_candidate_invalid",409)
+            identity["canvas_candidate"] = canvas_candidate
         if canvas_model_limits is not None:
             from agent_service.contracts import JobModelLimits
             from pydantic import ValidationError
@@ -934,7 +941,7 @@ class FilmCreationStore:
                     available_assets[name] = raw
             from .character_drawing import drawing_assignment
             engines = choice_engines(spatial_offer['choices'])
-            drawing = (True if canvas_revision is not None else drawing_assignment(
+            drawing = (True if canvas_revision is not None or canvas_candidate == 'promotion' else drawing_assignment(
                 request, self.configuration['profile_revision'], engines, correcting=revision_evidence is not None))
             core = prepare_core_task(scene_id=scene_id, title=row['title'], visual_description=row['visual_intent'],
                 narration=row['narration'], beats=beats,
@@ -951,7 +958,8 @@ class FilmCreationStore:
                     available_assets.items()}, style=film['style'],
                 base_module=base_module, spatial_rendering=spatial_offer, communication_objective=objective,
                 canvas_revision=canvas_revision,
-                character_direction=base_package['input_document']['art_direction'] if canvas_revision is not None else None)
+                character_direction=base_package['input_document']['art_direction'] if canvas_revision is not None else None,
+                canvas_candidate=canvas_candidate)
             from .film_authoring_resources import attach_authoring_libraries
             core = attach_authoring_libraries(core, caps)
             from .spatial_three_library import attach_spatial_libraries
@@ -1146,6 +1154,17 @@ class FilmCreationStore:
             hosts = self.hosts if recorded is None else recorded.trusted_host_sha256
             host_files = self.host_files if recorded is None else recorded.host_files
             image = self.image if recorded is None else recorded.image
+            character_upgrade = None
+            upgrade_row = (db.execute('SELECT document FROM production_runs WHERE id=? AND owner=? AND project_id=?',
+                (request['production_run_id'], owner, project_id)).fetchone()
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='production_runs'").fetchone()
+                else None)
+            if upgrade_row:
+                upgrade_run = json.loads(upgrade_row[0])
+                if upgrade_run.get('character_upgrade'):
+                    from .canvas_continuity import assembly_admission
+                    character_upgrade = assembly_admission(upgrade_run, packages, ids,
+                        request.get('production_timeline_sha256'))
             assembled = assemble_film_production(packages=packages, film=film, film_sha256=request['film_sha256'],
                 recordings=self._recordings(db, project, film), assets=self._assets_for_operations(db, owner, source_operations), runtime_fingerprint=runtime,
                 runtime_identity=caps['runtime_identity'], module_targets=request['module_targets'],
@@ -1157,6 +1176,7 @@ class FilmCreationStore:
                 execution_mode=request.get('execution_mode'), word_keywords=keywords,
                 ordinary_capture_policy=configuration.get('capture_policy') if recorded is None else None,
                 cut_placements=cuts or None,
+                character_upgrade=character_upgrade,
                 production_timeline_sha256=request.get('production_timeline_sha256'))
             require(db.execute('SELECT count(*) FROM film_render_operations WHERE project_id=?', (project_id,)).fetchone()[0] < 64,
                 'film_creation_render_limit', 409)

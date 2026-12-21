@@ -266,7 +266,7 @@ class FilmCreationWorkflow:
         return validate_producer_capabilities(self.resource_client.capabilities(owner), context)
 
     def start_module(self, owner, project_id, scene_id, request, idem, *, revision_evidence=None,
-                     character_revision=None, canvas_revision=None, canvas_model_limits=None):
+                     character_revision=None, canvas_revision=None, canvas_model_limits=None, canvas_candidate=None):
         parent_evidence = None
         if canvas_revision is not None and not isinstance(canvas_revision, dict):
             raise ServiceError('canvas_revision_invalid', 409)
@@ -308,6 +308,8 @@ class FilmCreationWorkflow:
             if 'resource_authoring' in request:
                 self.preflight_resources(owner)
         options = {} if revision_evidence is None else {'revision_evidence': revision_evidence}
+        if canvas_candidate is not None:
+            options['canvas_candidate'] = canvas_candidate
         if character_revision is not None:
             options['character_revision'] = character_revision
         if canvas_revision is not None:

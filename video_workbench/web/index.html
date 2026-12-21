@@ -128,6 +128,15 @@
                 <div id="direction-canvas" hidden>
                   <p id="direction-canvas-cost" class="field-note">由 Pi 独立设计一款角色，在第一段试画，绘制时限为 60 分钟。先盲评，再看实景。通过后仍需你确认发布。</p>
                   <label class="checkbox-label"><input id="direction-canvas-approve" type="checkbox" disabled>同意使用模型额度进行一次自绘及预览、两次独立评价。若实景复核仅要求补看，最多追加一次局部预览和抽帧、一次评价。</label>
+                  <label>独立小稿数量<select id="canvas-candidate-count"><option value="1">一份（沿用原流程）</option><option value="2">两份（须授权共用预算；选定后才制作完整动作）</option></select></label>
+                  <div id="canvas-double-budget" hidden>
+                    <p class="field-note">双稿需另行授权：两名作者、四次独立小稿评审，晋级后完整动作与两次终审，以及失败恢复。预算建议不会勾选授权。</p>
+                    <label>估算每次独立评审时限（分钟）<input id="canvas-candidate-review-minutes" type="number" min="1" value="60"></label>
+                    <p class="field-note">建议按每次评审 60 分钟保守预留；若服务端实际评审时限更长，请提高该值，最终仍以服务端门槛核验。</p>
+                    <button id="canvas-candidate-budget-suggest" type="button" class="button secondary">填入双稿预算建议（不授予权限）</button>
+                    <label class="checkbox-label"><input id="canvas-candidate-approve" type="checkbox">同意按下方共用预算委托两名隔离作者和四次独立小稿评审；晋级另行选择，发布另行许可</label>
+                    <p id="canvas-candidate-budget-note" class="field-note" role="status"></p>
+                  </div>
                   <label class="checkbox-label"><input id="canvas-budget-enable" type="checkbox">另行授权共用修订预算，覆盖作者、导演和独立复评</label>
                   <div id="canvas-budget-fields" hidden>
                     <p class="field-note">最终复看与失败恢复额度从总额中预留。请求按服务核实的实际用量结算；渲染、图片和时间展示预留上限。用量不完整时停止新增任务。</p>
@@ -153,6 +162,7 @@
               <div id="canvas-sheets" hidden></div>
               <div id="canvas-budget-status" class="field-note" role="status" hidden></div>
               <div id="canvas-version-comparison" hidden></div>
+              <div id="canvas-candidate-list" hidden></div>
               <div id="canvas-director-actions" hidden>
                 <h4>按实景证据处理当前稿</h4>
                 <p id="canvas-director-note" class="field-note"></p>
@@ -296,6 +306,7 @@
               <p id="production-run-status" class="production-run-status" role="status" aria-live="polite"></p>
               <p id="production-run-voice" class="field-note"></p>
               <p id="production-run-problem" class="message error-message" role="alert" hidden></p>
+              <section id="production-character-continuity" hidden></section>
               <section id="production-scope" hidden>
                 <h3>镜头制作范围</h3>
                 <p id="production-scope-status" class="field-note" role="status" aria-live="polite"></p>

@@ -292,7 +292,7 @@ def _review(studio,owner,pid,job,stage):
             '画面成立且通过评价建议保留；确需修订时依据问题性质决定退回作者或导演从父稿派生。'
             '建议不能授权付费、修改权限或时钟，也不能代替发布许可。补看或技术阻断时不要给出上述建议标记。')
     operation='review:'+job['id']+':'+stage
-    reserve(studio,job,operation,images=1,seconds=agent.gateway.task_timeout_seconds,final=not blind)
+    reserve(studio,job,operation,images=1,seconds=agent.gateway.task_timeout_seconds,final=not blind or job.get('canvas_candidate_mode')=='promotion')
     result,receipt=client.execute(role,prompt+FORMAT,task,image)
     if limits is not None:
         settle(studio,job,operation,receipt.get('usage_receipt') or {},images=1)

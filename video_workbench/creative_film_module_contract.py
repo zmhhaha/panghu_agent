@@ -34,15 +34,19 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
                       runtime_identity, transition_target=None, width=1280, height=720, fps=24,
                       assets=None, instruction='', base_module=None, style='', allowed_engines=None,
                       predecessor_package=None, spatial_rendering=None, communication_objective=None,
-                      character_drawing=False, canvas_revision=None, character_direction=None):
+                      character_drawing=False, canvas_revision=None, character_direction=None, canvas_candidate=None):
     """Exact task for SkillProductionAdapter.freeze, including the new targets."""
     if character_drawing:
         from .character_drawing import character_observation
         require(character_drawing is True and allowed_engines == ['canvas']
-                and (base_module is None or canvas_revision is not None),
+                and (base_module is None or canvas_revision is not None or canvas_candidate == "promotion"),
                 'film_character_drawing_conflict', 409)
         if canvas_revision is None:
             study, instruction = character_observation(instruction, film_context)
+            if canvas_candidate == "draft":
+                # Only one actual static scene sample; complete acting is commissioned after selection.
+                study["character_windows"] = {"motion": [0]}
+                instruction = instruction.split("正式镜头必看帧按本地")[0] + "\n本次仅交静态立绘和同脸神态小稿，正式镜头只需在 frame 0 绘制同源角色。用 inspect_frames 复看 frames:[0]。"
         else:
             from agent_service.canvas_revision import validate_control
             validate_control(canvas_revision, base_module)
@@ -66,6 +70,8 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
         assets={} if assets is None else deepcopy(assets), base_module=deepcopy(base_module))
     if character_drawing:
         value['art_direction'] = study
+    if canvas_candidate is not None:
+        value['constraints']['canvas_candidate'] = canvas_candidate
     if canvas_revision is not None:
         value['constraints']['canvas_revision'] = deepcopy(canvas_revision)
     if communication_objective is not None:

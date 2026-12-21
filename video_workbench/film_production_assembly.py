@@ -111,7 +111,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         trusted_host_sha256, image, project_revision, production_run_id, timeout_seconds=600,
         source_runtime_admission=None, source_runtime_admission_receipt=None,
         target_configuration_sha256=None, execution_mode=None, word_keywords=None, ordinary_capture_policy=None,
-        cut_placements=None, _preview_release=None, production_timeline_sha256=None):
+        cut_placements=None, _preview_release=None, production_timeline_sha256=None, character_upgrade=None):
     """Return a snapshot and provenance manifest for the exact ordered handoffs.
 
     ``module_targets`` and ``runtime_identity`` are externally frozen author
@@ -193,7 +193,18 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
                 and context['current_scene_index'] == index
                 and document['scene']['scene_id'] == rows[index]['scene_id'],
                 'film_production_package_order_mismatch', 409)
-            _require(context['predecessor'] == predecessor,
+            seam_reuse = bool(character_upgrade and index in character_upgrade['retained_seams'])
+            if seam_reuse:
+                _require(character_upgrade['run_id'] == production_run_id
+                    and character_upgrade['film_sha256'] == film_sha256
+                    and character_upgrade['timeline_sha256'] == production_timeline_sha256
+                    and character_upgrade['package_sha256s'] == [digest(p) for p in packages]
+                    and type(context.get('predecessor')) is dict and type(predecessor) is dict
+                    and context['predecessor']['module']['states'] == predecessor['module']['states']
+                    and type(result.get('incoming_boundary')) is dict
+                    and result['incoming_boundary']['transition_module'] is None,
+                    'character_continuity_seam_reuse_changed', 409)
+            _require(context['predecessor'] == predecessor or seam_reuse,
                 'film_production_exact_predecessor_mismatch', 409)
             _require(document['target'] == module_targets[index], 'film_production_target_mismatch', 409)
         _require(bounds['runtime_identity'] == author_identity, 'film_production_runtime_binding_mismatch', 409)
@@ -203,6 +214,7 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
         _require(current_dimensions == dimensions, 'film_production_dimensions_mismatch', 409)
         _require(all(asset_sha.get(name) == checksum for name, checksum in document['assets'].items()),
             'film_production_asset_binding_mismatch', 409)
+        seam_from_sha = module_identity(previous_module) if previous_module is not None else None
         if placement:
             from .film_cut_placement import place_shot_cut, placed_predecessor
             module, boundary = place_shot_cut(package, frozen[-1] if index else None, previous_module,
@@ -219,7 +231,10 @@ def assemble_film_production(*, packages, film, film_sha256, recordings, assets,
             predecessor = predecessor_from_package(package)
             incoming = result['incoming_boundary']
             if incoming is not None:
-                boundaries.append(incoming['boundary'])
+                boundary = deepcopy(incoming['boundary'])
+                if character_upgrade and index in character_upgrade['retained_seams']:
+                    boundary['from_module_sha256'] = seam_from_sha
+                boundaries.append(boundary)
                 if incoming['transition_module'] is not None:
                     modules.append(incoming['transition_module'])
         source = dict(scene_id=rows[index]['scene_id'], package_sha256=digest(package),

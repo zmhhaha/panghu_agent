@@ -38,7 +38,8 @@ def host_usage(driver, envelope, usage):
         return usage
     from .profiles.video_animation_film_module_mixed_contract import character_study
     from .profiles.video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS
-    _require(envelope.profile_revision in FILM_PREVIEW_REVISIONS and character_study(preview.context))
+    _require(envelope.profile_revision in FILM_PREVIEW_REVISIONS
+             and (character_study(preview.context) or preview.context['constraints'].get('online_characters')))
     return {**(usage or {}), KEY: dict(manifest, input_sha256=envelope.task['input_sha256'])}
 
 
@@ -121,14 +122,39 @@ def verify_delivery(store, job, envelope, usage, files):
         raw = store.get_input(job['tenant'], job['caller'], ref['input_id'])['content']
         _require(sha256(raw).hexdigest() == checksum)
         context = json.loads(raw)
-        if not character_study(context):
+        if not character_study(context) and not context.get('constraints', {}).get('online_characters'):
             _require(KEY not in (usage or {}))
             return
+        if not character_study(context) and KEY not in (usage or {}):
+            return  # Frozen workers remain replayable; consumers mark the reference unknown.
         manifest = (usage or {})[KEY]
         _require(manifest['input_sha256'] == checksum)
         artifact = next(f for f in files if f['name'] == RESULT_NAME)
         result = json.loads(artifact['content'])
         _require(result['input_sha256'] == checksum)
+        if not character_study(context):
+            from .contracts import digest
+            _require(manifest['module_sha256'] == digest(result['module']))
+            sources = context['constraints']['online_characters']['sources']
+            calls = manifest['calls']
+            _require(len(calls) == len(sources) and {row['path'] for row in calls} == set(sources))
+            batches = _observations(image_evidence_for_job(store, job), envelope)
+            frames = set()
+            _require(SHA.fullmatch(manifest['output_sha256']) and manifest['previews'])
+            for row in manifest['previews']:
+                _require(row['output_sha256'] == manifest['output_sha256']
+                         and len(row['frames']) == len(row['image_sha256s'])
+                         and any(batch[1] == tuple(row['image_sha256s']) for batch in batches))
+                frames.update(row['frames'])
+            for row in calls:
+                _require(row['source_sha256'] == sha256(sources[row['path']].encode()).hexdigest()
+                         and type(row['frames']) is list and row['frames'] == sorted(set(row['frames']))
+                         and all(type(n) is int and n in frames for n in row['frames']))
+            if context['constraints']['online_characters']['required']:
+                _require(all(row['frames'] for row in calls))
+            return dict(schema='canvas-character-calls.v1', job_id=envelope.job_id,
+                attempt_id=envelope.attempt_id, request_sha256=envelope.request_sha256,
+                **manifest)
         path = art_paths(context)['character']
         source = sha256(result['module']['files'][path].encode()).hexdigest()
         return _check_views(manifest, source, image_evidence_for_job(store, job), envelope,

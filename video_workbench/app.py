@@ -2221,6 +2221,19 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         return production_layer_store.composition(owner, project_id,
             body.get('shot'))
 
+    @app.post('/api/v1/production-runs/{run_id}/character-upgrade')
+    @app.post('/api/production-runs/{run_id}/character-upgrade')
+    def upgrade_run_character(run_id: str, body: dict, owner=Depends(human_mutation),
+                              idempotency_key: str | None = Header(default=None, alias='Idempotency-Key')):
+        production_run_workflow.require_enabled()
+        return production_run_store.upgrade_character(owner, run_id, body, idempotency(idempotency_key))
+
+    @app.post('/api/v1/production-runs/{run_id}/character-continuity-review')
+    @app.post('/api/production-runs/{run_id}/character-continuity-review')
+    def review_run_character_continuity(run_id: str, body: dict, owner=Depends(human_mutation)):
+        production_run_workflow.require_enabled()
+        return production_run_store.review_character_continuity(owner, run_id, body)
+
     @app.post('/api/v1/production-runs/{run_id}/layers/prepare')
     @app.post('/api/production-runs/{run_id}/layers/prepare')
     def prepare_trial_layers(run_id: str, body: dict, owner=Depends(human_mutation)):

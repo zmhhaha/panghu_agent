@@ -105,6 +105,13 @@ class ProductionRunStore:
             result['art_lock_sha256'] = run['art_lock_sha256']
             if run.get('character_candidate_id'):
                 result['character_candidate_id'] = run['character_candidate_id']
+        if 'character_upgrade' in run:
+            result['character_upgrade'] = {key:deepcopy(value) for key,value in run['character_upgrade'].items()
+                if not key.startswith('previous_') and key not in {'old_lock','new_lock'}}
+            result['character_upgrade_sha256'] = digest(run['character_upgrade'])
+            result['character_call_evidence'] = [dict(scene_id=item['scene_id'],
+                module_version_id=item.get('module_version_id'), character_calls=deepcopy(item.get('character_calls')))
+                for item in run['items']]
         if 'direction' in run:
             result.update(direction_id=run['direction_id'], direction_sha256=run['direction_sha256'],
                           art_components=[deepcopy(item.get('art_components', {})) for item in run['items']])
@@ -411,6 +418,8 @@ class ProductionRunStore:
             key='production-sequence:' + run['id'] + ':' + action + ':0',
             binding=deepcopy(binding), sequence_id=sequence_id, expected_revision=revision,
             parent=deepcopy(parent), attempt=0)
+        if run.get('character_upgrade'):
+            intent['key'] += ':character-upgrade:' + run['character_upgrade']['request_sha256'][:24]
         registration.update(status='pending', source=deepcopy(binding['source']), error=None)
         run['sequence_registration'], run['sequence_intent'] = registration, intent
         run['sequence_intent_sha256'] = digest(intent)
@@ -2436,6 +2445,15 @@ class ProductionRunStore:
                     and inspect_wav(data).duration_seconds == metadata['duration_seconds'] == item['audio_seconds'],
                     'production_run_audio_binding_mismatch', 409)
 
+    def upgrade_character(self, owner, run_id, request, idem):
+        from .canvas_continuity import upgrade
+        require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
+        return upgrade(self, owner, run_id, request, idem)
+
+    def review_character_continuity(self, owner, run_id, request):
+        from .canvas_continuity import review
+        return review(self, owner, run_id, request)
+
     def retry_module(self, owner, run_id, expected_revision, idem):
         """Retry stopped deadline work or one narrowly verified module failure."""
         from .production_module_reuse import _child
@@ -2777,6 +2795,21 @@ class ProductionRunStore:
             return
         package = validate_module_package(self._film_service().module_package(run['owner'], version_id))
         self._bind_module_result(run, index, child, package, self._film_predecessor(run, index))
+        if run.get('art_lock'):
+            from .canvas_continuity import bind_calls
+            evidence = None
+            service = self._film_service()
+            creation = getattr(service, 'creation', service)
+            client = getattr(getattr(service, 'gateway', None), 'client', None)
+            if client is not None and hasattr(client, 'character_views') and child.get('job_id'):
+                try:
+                    evidence = client.character_views(child['job_id'])
+                except ServiceError as exc:
+                    if exc.status != 404:
+                        raise
+            if evidence is not None:
+                require(evidence.get('job_id') == child.get('job_id'), 'character_calls_changed', 409)
+            bind_calls(run, item, package, evidence)
 
     def _film_predecessor(self, run, index):
         if index == 0:
@@ -3402,6 +3435,8 @@ class ProductionRunStore:
 
     @staticmethod
     def _film_render_request(run, revision, exported=None):
+        require(not run.get('character_upgrade') or run['character_upgrade']['status'] == 'reviewed',
+                'character_continuity_review_required', 409)
         result = dict(expected_revision=revision, film=deepcopy(run['film']),
             film_sha256=run['film_sha256'],
             module_version_ids=[item['module_version_id'] for item in run['items']],
@@ -3542,7 +3577,7 @@ class ProductionRunStore:
                     run['phase'] = 'shot_preview'
                     self._save(run)
                     return
-            if (scope and scope.get('requires_selection') and authorized_ready
+            if (scope and scope.get('requires_selection') and not run.get('character_upgrade') and authorized_ready
                     and (not shot_scope.complete(scope, len(run['items'])) or any(
                         scope['adopted'].get(item['scene_id'], {}).get('module_version_id')
                         != item['module_version_id'] for item in run['items']))):
@@ -3556,6 +3591,10 @@ class ProductionRunStore:
                 self._save(run)
                 return
             if all_modules_ready:
+                from .canvas_continuity import wait_for_review
+                if wait_for_review(run):
+                    self._save(run)
+                    return
                 if self._wait_for_checkpoint(run, 'preview'):
                     run['phase'] = 'shot_preview'
                     self._save(run)

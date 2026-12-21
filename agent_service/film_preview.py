@@ -55,7 +55,7 @@ class FilmPreview:
                 or not 0 <= self.start_frame < self.end_frame <= 14400
                 or self.end_frame - self.start_frame > 1440):
             raise ServiceError('film_preview_clock_invalid', 422)
-        self.remaining = RENDERS
+        self.remaining = 2 if context['constraints'].get('canvas_candidate') == 'draft' else RENDERS
         self.pending, self.unavailable = [], set()
         self.character_draws = {}
         self.unreachable_drafts = set()
@@ -317,6 +317,16 @@ class FilmPreview:
         if (characters and characters['required']
                 and not characters['sources'].keys() <= self.character_draws.get(checksum, {}).keys()):
             raise ServiceError('film_preview_character_not_drawn', 409)
+        if characters and not character_study(self.context):
+            from .contracts import digest
+            self.character_receipt = dict(output_sha256=checksum,
+                module_sha256=digest(scene_draft(decode_video_json(
+                    _read(self.workspace, 'output.json', OUTPUT_MAX_BYTES))['module'], self.context)),
+                calls=[dict(path=path, source_sha256=sha256(source.encode()).hexdigest(),
+                            frames=sorted(self.character_draws.get(checksum, {}).get(path, ())))
+                       for path, source in sorted(characters['sources'].items())],
+                previews=[row for row in self.profile.film_preview_receipts
+                          if row['output_sha256'] == checksum and 'components' not in row])
         painted = self.scene_draws.get(checksum, {})
         for key, path in art_paths(self.context).items():
             if path not in painted:

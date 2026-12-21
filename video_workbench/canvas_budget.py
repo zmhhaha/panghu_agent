@@ -79,7 +79,8 @@ def model_limits(studio, job):
         return None
     with studio.store.transaction() as db:
         grant,_ = _load(db,job['canvas_budget_id'])
-    return dict(max_requests=grant['max_requests_per_task'],
+    return dict(max_requests=min(grant['max_requests_per_task'],4) if job.get('canvas_candidate_mode')=='draft'
+                else grant['max_requests_per_task'],
                 max_output_tokens=grant['max_output_tokens_per_request'])
 
 
@@ -91,7 +92,8 @@ def reserve(studio, job, operation, *, tasks=1, renders=0, images=0, seconds=0, 
         return None
     with studio.store.transaction() as db:
         grant, _ = _load(db, account)
-        reserved = dict(tasks=tasks, requests=grant['max_requests_per_task'] if tasks else 0,
+        reserved = dict(tasks=tasks, requests=(min(grant['max_requests_per_task'],4)
+                            if job.get('canvas_candidate_mode')=='draft' else grant['max_requests_per_task']) if tasks else 0,
                         renders=renders, images=images, seconds=seconds)
         fp = digest([operation, reserved, final])
         old = db.execute('SELECT fingerprint,document FROM canvas_budget_calls WHERE account=? AND operation=?',
@@ -192,3 +194,40 @@ def settle_render(studio, job, operation, result, *, frames, evidence):
                 call['reason']='renderer_usage_unavailable'
             db.execute('UPDATE canvas_budget_calls SET document=? WHERE account=? AND operation=?',
                        (json.dumps(call),job['canvas_budget_id'],operation))
+
+def reserve_parallel(studio, job, operations):
+    """Admit an entire frozen independent-author group atomically before submission.
+
+    This is the only exception to serial unknown-usage admission: both requests
+    share one known, bounded grant and neither consumes the other's output.
+    """
+    account = job.get('canvas_budget_id')
+    require(account, 'canvas_budget_required', 403)
+    with studio.store.transaction() as db:
+        grant, calls = _load(db, account)
+        old = {c['operation']:c for c in calls}
+        names = {name for name,_ in operations}
+        require(len(names)==len(operations), 'canvas_budget_changed',409)
+        pending = [c for c in calls if c['state']=='unknown' or
+                   c['state']!='settled' and c['operation'] not in names]
+        require(not pending, 'canvas_budget_usage_unknown',409)
+        state=snapshot(db,account)
+        require(grant['cost_usd'] is None, 'canvas_budget_cost_limit_unavailable',409)
+        new=[]
+        for name,resources in operations:
+            reserved=dict(tasks=1,requests=grant['max_requests_per_task'],**{k:v for k,v in resources.items() if k!='requests'})
+            reserved['requests']=resources.get('requests',grant['max_requests_per_task'])
+            require(type(reserved['requests']) is int and 1<=reserved['requests']<=grant['max_requests_per_task'],
+                    'canvas_budget_changed',409)
+            fp=digest([name,reserved,False])
+            row=db.execute('SELECT fingerprint FROM canvas_budget_calls WHERE account=? AND operation=?',
+                           (account,name)).fetchone()
+            if row:
+                require(row[0]==fp,'idempotency_conflict',409)
+            else:
+                new.append((name,fp,dict(operation=name,state='reserved',reserved=reserved)))
+        hold={k:grant['recovery'][k]+grant['final_review'][k] for k in FIELDS}
+        require(all(sum(c['reserved'][k] for _,_,c in new)+hold[k]<=state['remaining'][k]
+                    for k in FIELDS),'canvas_budget_exhausted',409)
+        db.executemany('INSERT INTO canvas_budget_calls VALUES(?,?,?,?)',
+                       [(account,name,fp,json.dumps(call)) for name,fp,call in new])

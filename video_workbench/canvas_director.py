@@ -185,7 +185,7 @@ def decide(studio,owner,pid,key,body,idem,*,automatic=False):
                     "AND status IN ('active','working')",(owner,pid)).fetchone(),'direction_busy',409)
             child_id=uuid4().hex
             result={k:deepcopy(job[k]) for k in ('source_sha256','intent','plan','plan_sha256','direction_sha256',
-                'version','commission','review_bindings','review_binding_sha256') if k in job}
+                'version','commission','review_bindings','review_binding_sha256','canvas_candidate_mode') if k in job}
             result.update(id=child_id,status='active',phase='canvas_author',created=time.time(),
                 parent_direction_id=key,root_direction_id=job.get('root_direction_id',key),
                 canvas_budget_id=job['canvas_budget_id'],canvas_revision=control,

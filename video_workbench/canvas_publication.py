@@ -152,7 +152,7 @@ def publish(studio,owner,pid,job):
     return job['id']
 
 
-def published_lock(db,owner,pid,cid):
+def published_lock(db,owner,pid,cid, *, require_head=True):
     """Resolve only a completed, selected job within the owning project."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='film_directions'").fetchone():
         return None
@@ -164,7 +164,8 @@ def published_lock(db,owner,pid,cid):
     if not job.get('canvas_lock'):
         return None
     from .canvas_director import head
-    require(head(db,job)[0]==job['id'],'canvas_director_stale_parent',409)
+    if require_head:
+        require(head(db,job)[0]==job['id'],'canvas_director_stale_parent',409)
     _approval(job)
     lock = validate_lock(job['canvas_lock'])
     require(job['id'] == job.get('candidate_id') == cid and set(lock['modules']) == {'character'},

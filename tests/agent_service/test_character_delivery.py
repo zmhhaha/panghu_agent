@@ -101,6 +101,54 @@ def test_no_trigger_for_ordinary_frozen_task(execution):
         verify_delivery(run.store, job, run.envelope, {KEY: {}}, [])
 
 
+def test_formal_character_calls_normalized_module_and_proxy_transport(execution, session, tmp_path, monkeypatch):
+    import json
+    from agent_service.contracts import digest
+    from agent_service.profiles.video_animation_film_module_mixed_contract import scene_draft
+    from test_film_preview import write, event
+    profile, preview, draft = session
+    path='assets/art/canvas-author-'+'1'*32+'/character/character.mjs'
+    preview.context['constraints']['online_characters'] = dict(sources={path:'export function draw(){}'}, required=True)
+    preview.context['assets'][path]=sha256(b'export function draw(){}').hexdigest()
+    draft['module']['assets'].append(path)
+    base=preview._render
+    def fake(payload):
+        value=json.loads(payload)
+        return dict(base(payload), character_draws={path:value['frames']})
+    monkeypatch.setattr(preview,'_render',fake)
+    request=write(tmp_path,draft)
+    response=preview.request(request)
+    assert 'error' not in response,response
+    preview.observe(event(request,response))
+    preview.verify_final()
+    raw=canonical_bytes(preview.context)
+    task=dict(input_sha256=sha256(raw).hexdigest())
+    run=execution(task_document=task)
+    job=run.store.get_job('tenant','business',run.envelope.job_id)
+    job['request']['inputs']=[run.store.put_input('tenant','business','formal.json',raw)]
+    envelope=SimpleNamespace(profile_revision='2',job_id=run.envelope.job_id,
+        attempt_id=run.envelope.attempt_id,fence=run.envelope.fence,
+        request_sha256=run.envelope.request_sha256,task=task)
+    usage=host_usage(SimpleNamespace(runtime=SimpleNamespace(profile=profile)),envelope,{})
+    final=scene_draft(draft['module'],preview.context)
+    assert usage[KEY]['module_sha256']==digest(final)
+    assert 'files_sha256' in final and 'files_sha256' not in draft['module']
+    files=[dict(name=RESULT_NAME,content=canonical_bytes(dict(module=final,**task)))]
+    with pytest.raises(ServiceError,match='delivery_unverified'):
+        verify_delivery(run.store,job,envelope,usage,files)
+    send(run,[response['images']])
+    verified=verify_delivery(run.store,job,envelope,usage,files)
+    assert verified['schema']=='canvas-character-calls.v1'
+    assert verified['calls'][0]['frames']==request['frames']
+    run.store.finish(job['job_id'],job['attempt_id'],job['fence'],{'state':'completed'},
+        stopped=True,character_views=verified)
+    assert run.store.get_character_views('tenant','business',job['job_id'])==verified
+    bad=deepcopy(usage)
+    bad[KEY]['module_sha256']='a'*64
+    with pytest.raises(ServiceError,match='delivery_unverified'):
+        verify_delivery(run.store,job,envelope,bad,files)
+
+
 def test_required_windows_must_be_painted_and_seen_on_final_output(session, tmp_path, monkeypatch):
     import json
     from test_film_preview import write,event
