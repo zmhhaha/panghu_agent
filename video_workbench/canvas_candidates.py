@@ -1,6 +1,7 @@
 """Independent bounded original drafts; explicit human promotion, never publication."""
 from copy import deepcopy
 from hashlib import sha256
+from .film_direction import require_character_work
 import json
 import secrets
 import time
@@ -175,6 +176,7 @@ def select(studio,owner,pid,key,body,idem):
     # selection snapshot is rechecked atomically before applying the result.
     if body.approve:
         with studio.store.transaction() as db:
+            observed_project=studio.store._project(db,owner,pid)
             row=db.execute('SELECT document FROM film_directions WHERE id=? AND owner=? AND project=?',
                            (key,owner,pid)).fetchone()
             require(row,'direction_not_found',404)
@@ -182,6 +184,7 @@ def select(studio,owner,pid,key,body,idem):
         batch=observed.get('canvas_candidates') or {}
         replay=next((v for v in batch.get('selection_history',[]) if v['key']==idem),None)
         if not replay:
+            require_character_work(observed_project)
             winner=next((c for c in batch.get('items',[]) if c['id']==body.candidate_id),None)
             require(winner and not winner.get('human_rejection') and winner.get('draft_review',{}).get('passed') is True,
                     'canvas_candidate_selection_required',409)
@@ -198,6 +201,7 @@ def select(studio,owner,pid,key,body,idem):
         if previous:
             require(previous['sha256']==fp,'idempotency_conflict',409)
             return studio._view_with_budget(db,job,source)
+        require_character_work(project)
         require(project.get('workflow_mode')!='automatic' and digest(source)==job['source_sha256']
                 and not project.get('workflow_needs_plan') and job['status']=='awaiting_review'
                 and job['phase']=='canvas_candidate_selection'

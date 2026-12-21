@@ -10,6 +10,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from . import character_author, character_quality, character_rig
 from .art_library import SCHEMA, authored_lock, validate_lock
 from .production_layers import require
+from .film_direction import require_character_work
 
 
 _KINDS = {'classic': 'classic', 'artwork': 'artwork', 'perform': 'performance'}
@@ -198,6 +199,7 @@ class CharacterStudies:
             if old:
                 require(old[1]==fingerprint,'idempotency_conflict',409)
                 return self._get(db,owner,pid,old[0])
+            require_character_work(self.store._project(db,owner,pid))
             if base:
                 parent = self._draft(db, owner, pid, base, request=request)
                 # Pin both the design and the image the user selected across the queue.
@@ -251,6 +253,7 @@ class CharacterStudies:
             if study['selected_candidate_id']:
                 require(study['selected_candidate_id']==cid,'character_already_selected',409)
                 return study
+            require_character_work(self.store._project(db,owner,pid))
             c = self._draft(db,owner,pid,cid,sid)
             if c.get('artwork_candidate_id'):
                 require(self._draft(db,owner,pid,c['artwork_candidate_id'])['review']['passed'],
@@ -339,7 +342,7 @@ class CharacterStudies:
         for index in range(body['count']):
             try:
                 with self.store.transaction() as db:
-                    self.store._project(db,owner,pid)
+                    require_character_work(self.store._project(db,owner,pid))
                     base = (self._draft(db, owner, pid, body['base_candidate_id'], request=body)
                             if 'base_candidate_id' in body else None)
                 if reference is None:

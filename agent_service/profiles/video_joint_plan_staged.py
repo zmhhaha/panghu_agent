@@ -42,7 +42,6 @@ from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..mixed_rendering_contract import mixed_foundation_guidance
 from ..mounts import ReadOnlyInputs
 from ..narrative_skill_contract import GUIDANCE as NARRATIVE_GUIDANCE
-from ..runtime.adapter import RuntimeExecutionError
 from ..skill_tool_evidence import SkillToolObserver, load_skill_bundle, validate_tool_evidence
 from ..staging import ExecutionContext, stage_inputs
 
@@ -663,6 +662,8 @@ class VideoJointPlanCreativeProfile:
             if stage == 'storyboard' and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION:
                 setting = visual_setting_sha256(creative_input['planning_input'], prior['script'])
                 runtime_profile._stage_prompt += '\nFrozen visual_setting_sha256: ' + setting
+            # Runtime exceptions belong to execution, not API-side task validation.
+            from ..runtime.adapter import RuntimeExecutionError
             try:
                 if not per_step:
                     raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')

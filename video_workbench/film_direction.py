@@ -38,6 +38,14 @@ class Scene(Strict):
     handoff: str = Field(min_length=1, max_length=400)
 
 
+def require_character_work(project):
+    """Reject fresh character work for explicit or adopted no-performance scope."""
+    direction = (project.get('joint_plan') or {}).get('direction')
+    require(project.get('workflow_brief_visual_cast') != 'none'
+            and (direction is None or bool(direction.get('lead'))),
+            'character_not_in_visual_plan', 409)
+
+
 def inputs(project):
     plan = project.get('joint_plan') or {}
     recordings = {r['scene_id']: r for r in (plan.get('recording_adoption') or {}).get('recordings', [])}
@@ -60,9 +68,12 @@ def inputs(project):
             visual=s.get('visual_description', ''), duration=lead+seconds+tail if recording else s.get('duration_seconds'),
             confirmed_cues=beats, leading_seconds=lead, trailing_seconds=tail,
             recording=digest(recording), plan_sha256=digest(s.get('joint_plan') or {})))
-    return dict(version=plan.get('version_id'), style=project.get('style'), scenes=scenes,
+    result = dict(version=plan.get('version_id'), style=project.get('style'), scenes=scenes,
                 direction_sha256=digest(plan.get('direction')),
                 library_binding=plan.get('library_binding'))
+    if 'workflow_brief_visual_cast' in project:
+        result['visual_cast'] = project['workflow_brief_visual_cast']
+    return result
 
 
 def validate(plan, source, cast):
@@ -74,6 +85,7 @@ def validate(plan, source, cast):
     ids = {r['id'] for r in guide['assets']}
     require(len(rows) == len(source['scenes']) > 0 and len(ids) == len(guide['assets'])
             and any(r['actor'] for r in rows) == bool(cast), 'direction_plan_invalid')
+    require(source.get('visual_cast') != 'none' or not cast, 'direction_visual_cast_forbidden', 409)
     for row in rows:
         times = [s['at'] for s in row['shots']]
         require(times[0] == 0 and times == sorted(set(times))
@@ -123,6 +135,8 @@ def review_context(run,index,relation):
         '动作 ' + scene['action'][:220], '走位 ' + scene['blocking'][:180],
         '上段预期结束状态 ' + last[:120], '本段预期结束状态 ' + scene['handoff'][:120],
         '场景道具 ' + assets[:260]])
+    if run.get('visual_cast') == 'none':
+        text += '\nNo-cast requirement: flag added hosts, narrator avatars or performing characters. Audio narration does not authorize visible performers.'
     return dict(visual_relation=text,directed_cuts=[s['at'] for s in scene['shots'][1:]])
 
 

@@ -130,6 +130,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   const briefScript = $('workflow-brief-script');
   const briefStyle = $('workflow-brief-style');
   const briefAudio = $('workflow-brief-audio-mode');
+  const briefVisualCast = $('workflow-brief-visual-cast');
   const briefSave = $('workflow-brief-save');
   const briefClose = $('workflow-brief-editor-close');
   const briefError = $('workflow-brief-editor-error');
@@ -469,6 +470,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const saved = project.workflow_brief_draft ?? project;
     return { script: saved.script ?? '', style: saved.style ?? '',
       audioMode: project.workflow_brief_audio_mode ?? 'narration',
+      visualCast: project.workflow_brief_visual_cast ?? 'auto',
       draftRevision: project.workflow_brief_draft?.revision ?? 0 };
   }
 
@@ -488,11 +490,14 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const available = context().silentPlanning;
     $('workflow-brief-audio-choice').hidden = !available && brief.audioMode !== 'silent';
     briefAudio.value = brief.audioMode;
+    briefVisualCast.value = brief.visualCast;
+    briefVisualCast.disabled = Boolean(context().visualPlanning);
     $('workflow-brief-editor-effect').textContent = current === 'brief'
       ? '保存后请确认新版需求，再开始联合策划。'
       : (briefStyle.readOnly ? '请在第 4 阶段「画面策划」调整视觉表现。' : '')
         + '修改需求后请重新确认，后续阶段将从文稿策划重新开始。之前的方案和产物仍可回看。'
         + (project.workflow_mode === 'automatic' ? '新版需求将改用逐步确认。' : '');
+    if (briefVisualCast.disabled) $('workflow-brief-editor-effect').textContent += ' 人物出镜请在第 4 阶段「画面策划」调整，提交时会保留已确认的录音。';
     showBriefError('');
     briefEditor.showModal();
   });
@@ -516,15 +521,18 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     }
     const saved = currentBrief(project);
     if (saved.draftRevision !== briefEdit.draftRevision || saved.script !== briefEdit.script
-      || saved.style !== briefEdit.style || saved.audioMode !== briefEdit.audioMode) {
+      || saved.style !== briefEdit.style || saved.audioMode !== briefEdit.audioMode
+      || saved.visualCast !== briefEdit.visualCast) {
       showBriefError('已有更新的资料。请复制本次修改，重新打开编辑窗口后合并。');
       return;
     }
     showBriefError('');
     briefPending = true;
     briefScript.disabled = briefStyle.disabled = briefAudio.disabled = briefClose.disabled = briefSave.disabled = true;
+    briefVisualCast.disabled = true;
     const body = { expected_revision: project.revision, script, style };
     if (briefAudio.value !== saved.audioMode) body.audio_mode = briefAudio.value;
+    if (briefVisualCast.value !== saved.visualCast) body.visual_cast = briefVisualCast.value;
     try {
       await request('/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/brief', {
         method: 'PATCH',
@@ -541,6 +549,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       try { await refresh(); } catch (error) { onError(error); }
       briefPending = false;
       briefScript.disabled = briefStyle.disabled = briefAudio.disabled = briefClose.disabled = briefSave.disabled = false;
+      briefVisualCast.disabled = Boolean(context().visualPlanning);
       render();
     }
   });

@@ -1,5 +1,6 @@
 """Explicit project-owned character upgrades; preserve recordings and the film clock."""
 from copy import deepcopy
+from .film_direction import require_character_work
 import json
 from uuid import uuid4
 
@@ -71,6 +72,7 @@ def upgrade(runs, owner, run_id, request, idem):
         if previous.get('request_id') == idem:
             require(previous['request_sha256'] == fingerprint, 'idempotency_conflict', 409)
             return runs.public(run, current=runs._matches(run, project, db))
+        require_character_work(project)
         require(not previous, 'character_upgrade_already_opened', 409)
         runs.store._revision(project, request['expected_revision'])
         require(run.get('status') == 'completed' and runs._matches(run, project, db)

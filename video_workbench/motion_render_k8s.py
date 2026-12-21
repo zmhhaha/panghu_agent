@@ -26,6 +26,7 @@ import zlib
 import httpx
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from .execution_identity import LABEL, ANNOTATION, _subset
 from .animation_runtime_capabilities import MAX_CANVAS_CONTEXTS
 from .motion import COMPILER_TEMPLATES, compile_project
 from .continuity import (ALL_CONTINUITY_COMPILER_TEMPLATES,
@@ -42,8 +43,6 @@ CHUNK_BYTES = 512 * 1024
 BUNDLE_BYTES = 16 * 1024 * 1024
 ARCHIVE_BYTES = 6 * 1024 * 1024
 EXTRACT_BYTES = 32 * 1024 * 1024
-LABEL = 'video-workbench.panghuer.top/'
-ANNOTATION = LABEL + 'binding'
 CHUNK_INIT = INIT.replace("raw=Path('/bundle/input.tgz').read_bytes()", """count=int(os.environ['MOTION_BUNDLE_PARTS'])
 if not 1<=count<=32: raise RuntimeError('bundle_parts')
 parts=[Path('/bundle/part-%04d'%index).read_bytes() for index in range(count)]
@@ -276,14 +275,6 @@ class KubeHTTP:
                 return bytes(raw) if logs else json.loads(raw)
         except (httpx.HTTPError, OSError, ValueError):
             raise ServiceError(UNAVAILABLE, 503) from None
-
-
-def _subset(expected, actual):
-    if isinstance(expected, dict):
-        return isinstance(actual, dict) and all(k in actual and _subset(v, actual[k]) for k, v in expected.items())
-    if isinstance(expected, list):
-        return isinstance(actual, list) and len(expected) == len(actual) and all(_subset(a, b) for a, b in zip(expected, actual))
-    return expected == actual
 
 
 def unpack_artifacts(logs):

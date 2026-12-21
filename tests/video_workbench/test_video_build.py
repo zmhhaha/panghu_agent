@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import posixpath
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -125,7 +127,44 @@ def test_context_is_exact_deterministic_file_allowlist_and_rejects_private_state
         assert set(archive.getnames()) == builder.SOURCE_FILES
         assert all(item.mtime == 0 and item.isfile() for item in archive.getmembers())
     assert 'agent_service/store.py' not in builder.SOURCE_FILES
-    assert 'agent_service/runtime/adapter.py' not in builder.SOURCE_FILES
+    assert not any(name.startswith('agent_service/runtime/') for name in builder.SOURCE_FILES)
+
+
+def test_python2d_preview_layer_is_packaged_and_checked_by_docker(source, tmp_path):
+    destination = tmp_path / 'python2d-context.tar'
+    builder.context_archive(source, destination)
+    name = 'video_workbench/web/python2d-frame-layer.mjs'
+    with tarfile.open(destination) as archive:
+        assert archive.extractfile(name).read() == (builder.ROOT / name).read_bytes()
+        dockerfile = archive.extractfile(builder.DOCKERFILE).read().decode('utf-8')
+        # Execute the actual image guard against the packaged source, then prove
+        # an incomplete incremental context fails before a release is built.
+        guard = next(line for line in dockerfile.splitlines()
+                     if line.startswith('RUN python -c ') and 'python2d_preview_layer_missing' in line)
+        code = guard.removeprefix('RUN python -c "').removesuffix('"')
+        code = code.replace('/app/video_workbench/', (source / 'video_workbench').as_posix() + '/')
+        subprocess.run([sys.executable, '-c', code], check=True, capture_output=True)
+        (source / name).unlink()
+        result = subprocess.run([sys.executable, '-c', code], capture_output=True)
+        assert result.returncode != 0
+    with pytest.raises(OSError):
+        builder.context_archive(source, tmp_path / 'incomplete.tar')
+
+
+def test_packaged_browser_entry_points_have_their_local_module_dependencies():
+    for name in sorted(builder.SOURCE_FILES):
+        if not name.startswith('video_workbench/web/') or not name.endswith(('.mjs', '.html')):
+            continue
+        raw = (builder.ROOT / name).read_text(encoding='utf-8')
+        for relative in re.findall(r'''(?:from\s*|import\s*\(?\s*|src=)["'](\./[^"']+\.mjs)["']''', raw):
+            dependency = posixpath.normpath(posixpath.join(posixpath.dirname(name), relative))
+            assert dependency in builder.SOURCE_FILES, (name, dependency)
+
+
+def test_evaluation_resources_are_verified_before_packaging(source, tmp_path):
+    (source / 'agent_service/resources/evaluation-skills-v1/catalog.json').write_bytes(b'{}')
+    with pytest.raises(builder.BuildError, match='invalid_evaluation_resource_manifest'):
+        builder.context_archive(source, tmp_path / 'invalid.tar')
 
 
 def test_packaged_runtime_imports_and_opens_its_database_without_repository_access(source, tmp_path):
@@ -139,6 +178,9 @@ def test_packaged_runtime_imports_and_opens_its_database_without_repository_acce
             'a=create_app(db_path=sys.argv[2],local_mode=True,background=False);'
             'assert a.state.store.list_projects("local-developer")==[];'
             'assert "agent_service.store" not in sys.modules;'
+            'assert "agent_service.runtime.adapter" not in sys.modules;'
+            'from video_workbench.python2d_preview import _LAYER;'
+            'assert "createPython2DFrameLayer" in _LAYER.read_text(encoding="utf-8");'
             'assert "video_workbench.motion_render_k8s" not in sys.modules;'
             'assert "video_workbench.motion_render_service" not in sys.modules;'
             'from video_workbench.motion_render_adapter import configured_motion_renderer;'

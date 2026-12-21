@@ -26,7 +26,7 @@ from .hyperframes_film_export import MAX_MEDIA_BYTES
 from .hyperframes_film_limits import film_frame_range
 from .hyperframes_film_snapshot import decode_film_execution_snapshot, require
 from .motion_render_adapter import UNAVAILABLE
-from .motion_render_k8s import ANNOTATION, _subset
+from .execution_identity import ANNOTATION, _subset
 
 SCHEMA = 'video.hyperframes-film-execution-snapshot.v1'
 ADMISSION_SCHEMA = 'video.hyperframes-film-execution-admission.v1'

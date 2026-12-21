@@ -245,6 +245,7 @@
               <button class="text-button" id="cancel-joint-plan" type="button" hidden>申请取消</button>
             </div>
             <form id="visual-planning" class="joint-plan-refinement" aria-labelledby="visual-planning-heading" hidden>
+              <label>人物出镜<select id="visual-planning-cast"><option value="auto">按内容决定</option><option value="none">无人出镜</option></select></label>
               <h3 id="visual-planning-heading">4.1 视觉表现设计</h3>
               <label>画风、角色造型与动作表现
                 <textarea id="visual-planning-style" rows="4" required maxlength="1200" aria-describedby="visual-planning-note" placeholder="例如，暖色绘本风格。用人物的眼神、手势和表情特写带出笑点。"></textarea>
@@ -550,6 +551,7 @@
         <label class="checkbox-label"><input type="checkbox" id="new-cast-publish">允许自动将评审通过的角色发布到视频仓库并用于本片</label>
         <p class="field-note">画面策划会判断是否需要角色试演。不勾选时，自动流程会在发布角色前等你确认。</p>
       </div>
+      <label>人物出镜<select id="new-brief-visual-cast" name="visual_cast"><option value="auto">按内容决定</option><option value="none">无人出镜</option></select></label>
       <label id="new-brief-audio-choice" hidden>声音方式
         <select id="new-brief-audio-mode" name="audio_mode"><option value="narration">有旁白</option><option value="silent">无旁白，按画面节拍策划</option></select>
       </label>
@@ -564,6 +566,7 @@
       <label>讲解方向与初始视觉偏好 <span class="optional">选填</span>
         <textarea id="workflow-brief-style" name="style" rows="4" maxlength="4000"></textarea>
       </label>
+      <label>人物出镜<select id="workflow-brief-visual-cast" name="visual_cast"><option value="auto">按内容决定</option><option value="none">无人出镜</option></select></label>
       <label id="workflow-brief-audio-choice" hidden>声音方式
         <select id="workflow-brief-audio-mode" name="audio_mode"><option value="narration">有旁白</option><option value="silent">无旁白，按画面节拍策划</option></select>
       </label>

@@ -88,6 +88,7 @@ def test_backpressure_supersession_and_disposal(page):
 
 
 @pytest.mark.parametrize(('operation', 'reason'), [
+    ("create({...options,canvas:null})", 'canvas_invalid'),
     ("create({...options,placement:{...placement,binding:'b'.repeat(64)}})", 'placement_invalid'),
     ("create({...options,placement:{...placement,project_frame_count:49}})", 'placement_invalid'),
     ("create({...options,descriptor:{...descriptor,fps:25}})", 'descriptor_invalid'),

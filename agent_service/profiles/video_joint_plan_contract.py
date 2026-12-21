@@ -34,8 +34,14 @@ def planning_method_task(document):
 def validate_joint_plan_input(document):
     fields = {'schema_version', 'project', 'scenes', 'brief', 'instruction',
               'method_delivery', 'allowed_engines'}
-    optional = {'skill_catalog', 'rendering_foundation', 'require_communication_objectives'}
+    optional = {'visual_cast_guidance', 'visual_cast', 'skill_catalog', 'rendering_foundation', 'require_communication_objectives'}
     _require(type(document) is dict and fields <= set(document) <= fields | optional)
+    _require('visual_cast' not in document or document['visual_cast'] in ('auto', 'none'),
+             'joint_plan_visual_cast_invalid')
+    if 'visual_cast_guidance' in document:
+        from .video_joint_plan_direction import VISUAL_CAST_GUIDANCE
+        _require('visual_cast' in document and document['visual_cast_guidance'] == VISUAL_CAST_GUIDANCE,
+                 'joint_plan_visual_cast_invalid')
     _require('require_communication_objectives' not in document
              or document['require_communication_objectives'] is True)
     _require(document['schema_version'] == 'video-joint-plan-input.v1')

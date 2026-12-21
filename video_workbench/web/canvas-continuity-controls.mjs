@@ -1,17 +1,18 @@
 /** Project-owned published actor upgrades and explicit per-shot continuity reviews. */
+import { hasNoVisualCast } from './visual-cast.mjs';
 const checkLabels={appearance:'造型与身份',lighting:'受光',gaze:'视线',action_direction:'动作方向',prop_holding:'道具持有',story_state:'故事状态'};
 export function createCanvasContinuityControls({document,getContext,request,onResult,onBusy=()=>{},onError=()=>{},makeKey,
   confirmAction=message=>globalThis.confirm(message)}) {
   const root=document.getElementById('production-character-continuity');
   const node=(tag,text='')=>Object.assign(document.createElement(tag),{textContent:text});
   let active=null, stamp='', pending=false, retry=null;
-  const same=state=>active===state&&getContext().project?.id===state.projectId&&getContext().epoch===state.epoch&&
+  const same=state=>!hasNoVisualCast(getContext().project)&&active===state&&getContext().project?.id===state.projectId&&getContext().epoch===state.epoch&&
     getContext().project?.revision===state.revision;
   const current=state=>same(state)&&state.run.current===true&&!state.history&&!state.blocked;
   function button(label,fn){const b=node('button',label);b.type='button';b.className='button secondary';b.addEventListener('click',fn);return b;}
   function render(run,{history=false,blocked=false}={}) {
     const context=getContext(), project=context.project;
-    const relevant=!!(run?.current===true&&run.project_id===project?.id&&run.art_lock?.modules?.character?.interface?.online_character==='canvas-author.v1'&&run.character_candidate_id&&
+    const relevant=!!(!hasNoVisualCast(project)&&run?.current===true&&run.project_id===project?.id&&run.art_lock?.modules?.character?.interface?.online_character==='canvas-author.v1'&&run.character_candidate_id&&
       (run.status==='completed'||run.character_upgrade));
     root.hidden=!relevant||history;
     if(root.hidden){active=null;stamp='';root.replaceChildren();return;}

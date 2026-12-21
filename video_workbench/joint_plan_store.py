@@ -215,7 +215,7 @@ class JointPlanStore:
             # Restoring old wording still starts a new production cycle.
             content['workflow_brief_generation'] = project['workflow_brief_generation']
         for key in ('workflow_brief_locked_facts', 'workflow_brief_duration_range_seconds',
-                'workflow_brief_duration_mode', 'workflow_brief_audio_mode'):
+                'workflow_brief_duration_mode', 'workflow_brief_audio_mode', 'workflow_brief_visual_cast'):
             if key in project:
                 content[key] = project[key]
         return digest(content)
@@ -672,6 +672,10 @@ class JointPlanStore:
                             brief=brief, instruction=instruction,
                             method_delivery=None, allowed_engines=engines,
                             require_communication_objectives=True)
+            from agent_service.profiles.video_joint_plan_direction import VISUAL_CAST_GUIDANCE
+            # Freeze only on newly created tasks; historical operations retain exact input bytes.
+            document['visual_cast'] = project.get('workflow_brief_visual_cast', 'auto')
+            document['visual_cast_guidance'] = VISUAL_CAST_GUIDANCE
             if refinement is not None:
                 document['refinement'] = dict(refinement,
                     previous_plan={key: base_version['result'][key] for key in PLAN_CONTENT_FIELDS})
@@ -1301,9 +1305,11 @@ class JointPlanStore:
                 writing=digest(outputs), dispatch=stage_dispatch_id(op)))
         return dict(token=token, style=outputs['script']['visual_style'], pending=not adopted, requires_grant=fork)
 
-    def start_visual_planning(self, owner, operation_id, token, style, *, confirmed_holds=None, transaction=None):
+    def start_visual_planning(self, owner, operation_id, token, style, *, confirmed_holds=None,
+                              visual_cast=None, transaction=None):
         style = style.strip()
         _require(0 < len(style) <= 1200, 'joint_plan_visual_style_invalid')
+        _require(visual_cast in (None, 'auto', 'none'), 'joint_plan_visual_cast_invalid')
         from contextlib import nullcontext
         with (self.store.transaction() if transaction is None else nullcontext(transaction)) as db:
             source = self._op(db, operation_id, owner)
@@ -1324,6 +1330,14 @@ class JointPlanStore:
                 if project.get('joint_plan') and not project.get('workflow_needs_plan'):
                     project['workflow_needs_plan'] = True
                     self.store._save(db, project)
+            if visual_cast is not None and project.get('workflow_brief_visual_cast', 'auto') != visual_cast:
+                self.store._project_delete_busy(db, pid, allow_paused_production=True,
+                    exclude_joint_plan_operation=operation_id)
+                project['workflow_brief_visual_cast'] = visual_cast
+                if visual_cast == 'none':
+                    project.pop('auto_publish_cast', None)
+                self.store._save(db, project)
+                binding = self._binding(project)
             op = visual_planning.revise(db, source, project, binding, style, fork=fork, confirmed_holds=confirmed_holds)
             self._reset_staged_job(op)
             if fork:

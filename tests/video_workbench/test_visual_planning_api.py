@@ -81,6 +81,39 @@ def _cancel(run):
     assert preview.status_code == 200 and preview.content == run.speech.data
 
 
+@pytest.mark.parametrize('fork', [False, True])
+def test_visual_cast_only_brief_edit_reuses_confirmed_recordings(tmp_path, fork):
+    with recording_run(tmp_path) as run:
+        timeline = _record(run)
+        if fork:
+            _cancel(run)
+        original = run.store.operation(run.operation_id)
+        path = f'/api/projects/{run.project["id"]}'
+        project = run.client.get(path).json()
+        response = run.client.patch(path + '/workflow/brief', json=dict(
+            expected_revision=project['revision'], script=project['script'],
+            style=project.get('style', ''), visual_cast='none'))
+        assert response.status_code == 409, response.text
+        assert run.store.operation(run.operation_id) == original
+        visual = _plan(run)['operation']['visual_planning']
+        response = run.client.post(run.path + '/visual-planning', json=dict(
+            token=visual['token'], style=visual['style'], visual_cast='none'))
+        assert response.status_code == 202, response.text
+        project = run.client.get(path).json()
+        assert project['workflow_brief_visual_cast'] == 'none'
+        assert project['workflow_brief_confirmed']
+        op = _plan(run)['operation']
+        updated = run.store.operation(op['id'])
+        assert updated['document']['visual_cast'] == 'none'
+        assert updated['staged']['recording_timeline'] == timeline
+        assert (updated['staged']['independent']['steps']['narration']['stage']['result']
+                == original['staged']['independent']['steps']['narration']['stage']['result'])
+        assert len(run.speech.calls) == 1
+        run.workflow.tick()
+        assert list(run.independent.inputs.values())[-1]['step'] == 'storyboard'
+        assert len(run.speech.calls) == 1
+
+
 def test_confirm_recording_waits_for_art_direction_and_keeps_writing_approval(tmp_path):
     reviewer = Reviewer(tmp_path)
     with recording_run(tmp_path, editorial_gateway=reviewer) as run:

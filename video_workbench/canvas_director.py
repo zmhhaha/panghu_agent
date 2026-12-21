@@ -1,5 +1,6 @@
 """Evidence-bound director decisions on immutable, privately derived actors."""
 from copy import deepcopy
+from .film_direction import require_character_work
 import json
 import re
 import time
@@ -99,6 +100,7 @@ def decide(studio,owner,pid,key,body,idem,*,automatic=False):
         if old:
             require(old[0]==fp,'idempotency_conflict',409)
             return studio._view_with_budget(db,_job(db,owner,pid,old[1]),inputs(studio.store._project(db,owner,pid)))
+        require_character_work(studio.store._project(db,owner,pid))
         require(head(db,original)[0]==key,'canvas_director_stale_parent',409)
         target=(_job(db,owner,pid,body['target_direction_id']) if body['action']=='rollback'
                 and body['target_direction_id'] else original)

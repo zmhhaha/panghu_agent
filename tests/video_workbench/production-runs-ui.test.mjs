@@ -1878,3 +1878,62 @@ test('every affected scene and seam requires its own six observations, leaving u
  const body=posts(h)[0].options.body;assert.deepEqual(body.scenes.map(r=>r.scene_id),['s0','s2']);
  assert.deepEqual(body.seams.map(r=>r.module_version_ids),[['module-0','module-1'],['module-1','module-2']]);
 });
+
+test('adopted actorless plans suppress cast panels and hidden events in every formal stage', async () => {
+  for (const depth of ['direct','assets']) for (const workflow_mode of ['manual','automatic']) {
+    const h=harness();
+    h.state.context.project.workflow_mode=workflow_mode;
+    h.state.context.project.joint_plan.direction=directedPlan(depth);
+    for (const stage of ['plan','audio','assets','shots']) {
+      h.state.context.workflowView=stage;h.state.context.workflowPlanning='visuals';
+      h.panel.render();
+      assert.equal(h.$('character-studies').hidden,true);
+      assert.equal(h.$('production-character-choice').hidden,true);
+      assert.equal(h.$('direction-performance').hidden,true);
+      h.$('character-studies').open=true;
+      for(const id of ['character-studies','character-refresh','character-create','character-draw','direction-create','direction-canvas-create','direction-refresh','canvas-source-load'])
+        await h.$(id).emit(id==='character-studies'?'toggle':'click');
+    }
+    assert.equal(h.state.calls.length,0);
+    assert.equal(h.$('production-character-continuity').hidden,true);
+    assert.equal(h.$('film-direction').hidden,false);
+    assert.match(h.$('direction-detail').textContent,depth==='assets'?/铅笔/:/直接制作/);
+  }
+});
+
+test('explicit no visual cast closes independent entry while ordinary projects retain it',async()=>{
+  const h=harness();h.state.context.workflowView='assets';h.panel.render();
+  assert.equal(h.$('character-studies').hidden,false);
+  h.state.context.project.workflow_brief_visual_cast='none';h.panel.render();
+  assert.equal(h.$('character-studies').hidden,true);
+  h.$('character-studies').open=true;await h.$('character-studies').emit('toggle');
+  await h.$('character-refresh').emit('click');assert.equal(h.state.calls.length,0);
+  delete h.state.context.project.workflow_brief_visual_cast;h.panel.render();
+  assert.equal(h.$('character-studies').hidden,false);
+});
+
+test('same-project actorless adoption discards old cast selection and ignores pending history',async()=>{
+  const h=harness();h.state.context.workflowView='assets';h.panel.render();
+  let finish;h.state.transport=()=>new Promise(resolve=>{finish=resolve;});
+  h.$('character-studies').open=true;const loading=h.$('character-studies').emit('toggle');
+  h.$('production-character').value='old-actor';
+  h.state.context.project.joint_plan.direction=directedPlan('assets');h.panel.render();
+  finish({items:[study({selected_candidate_id:'sun'})]});await loading;
+  assert.equal(h.$('character-candidates').children.length,0);
+  assert.equal(h.$('production-character').value,'');
+  assert.equal(h.$('character-studies').hidden,true);
+  h.state.context.project=project('p2');h.panel.render();
+  assert.equal(h.$('production-character').value,'');
+  assert.equal(h.$('character-candidates').children.length,0);
+});
+
+test('actorless adoption disables retained upgrade and continuity controls before another render',async()=>{
+  const h=harness();h.state.data={runs:[actorRun()]};await h.load();
+  const root=h.$('production-character-continuity');
+  assert.equal(root.hidden,false);
+  const retained=descendants(root).filter(n=>n.tagName==='button');
+  h.state.context.project.joint_plan.direction=directedPlan('direct');
+  for(const button of retained) await button.emit('click');
+  assert.equal(h.state.calls.filter(c=>/character-upgrade|character-studies/.test(c.path)).length,0);
+  h.panel.render();assert.equal(root.hidden,true);assert.equal(root.children.length,0);
+});

@@ -1433,6 +1433,9 @@ class ProductionRunStore:
                     and not any(k.startswith('reuse_') for k in request),
                     'production_layer_team_scope_invalid',422)
         art_lock = request.get('art_lock')
+        if 'character_candidate_id' in request:
+            from .film_direction import require_character_work
+            require_character_work(rendering_project)
         direction = planned['plan'] if planned else None
         if planned:
             require(has_scene_choices and self.film_creation is not None
@@ -1458,6 +1461,9 @@ class ProductionRunStore:
         elif art_lock is not None:
             from .art_library import authored_lock, validate_lock
             art_lock = validate_lock(art_lock)
+            if any(module.get('kind') == 'character' for module in art_lock['modules'].values()):
+                from .film_direction import require_character_work
+                require_character_work(rendering_project)
             require(not authored_lock(art_lock), 'direction_cast_required', 409)
             require(rendering_project.get('series_id') == art_lock['series_id'],
                 'production_run_art_series_mismatch', 409)
@@ -1668,6 +1674,7 @@ class ProductionRunStore:
                     audio_seconds=None, motion_operation_id=None, motion_version_id=None)
                     for scene in frozen['scenes']], production_scope=deepcopy(scope))
             if direction is not None:
+                run['visual_cast'] = project.get('workflow_brief_visual_cast', 'auto')
                 run.update(direction_id=request.get('direction_id',planned['sha256']), direction=direction,
                            direction_sha256=digest(direction),direction_depth=planned['depth'])
             if art_lock is not None:
@@ -3422,6 +3429,10 @@ class ProductionRunStore:
             result['art_direction'] = direction_for(run, index)
             if run['direction']['scenes'][index]['actor']:
                 result['require_online_character'] = True
+            elif run.get('visual_cast') in ('auto', 'none'):
+                result['instruction'] += ('\nThis frozen shot has no independent performing character. '
+                    'Narration/dialogue is audio context, not an instruction to add a host, narrator avatar '
+                    'or character performance. Follow the approved visible subjects, sets and props.')
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
         if references:
             result['resource_references'] = deepcopy(references)

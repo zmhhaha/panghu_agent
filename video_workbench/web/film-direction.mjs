@@ -1,4 +1,5 @@
 import { createCanvasCandidateControls } from './canvas-candidate-controls.mjs';
+import { hasNoVisualCast } from './visual-cast.mjs';
 /** Direction belongs to the adopted plan. Only a required cast has a separate task queue. */
 import { studioError } from './character-studies.mjs';
 import { createCanvasRevisionControls } from './canvas-revision-controls.mjs';
@@ -93,20 +94,22 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   let session, timer;
   const current = s => s && s === session && s.id === getContext().project?.id &&
     s.version === getContext().project?.joint_plan?.version_id &&
-    s.hash === getContext().project?.joint_plan?.direction?.sha256;
+    s.hash === getContext().project?.joint_plan?.direction?.sha256 &&
+    s.noCast === hasNoVisualCast(getContext().project);
   const url = s => '/api/v1/projects/' + encodeURIComponent(s.id) + '/directions';
   const viewed = () => session.jobs.find(j => j.id === history.value);
   const selected = () => current(session) && session.performance && !session.automatic &&
     session.jobs.some(j => j.id === pick.value && ready(j)) ? pick.value : '';
-  const invalid = () => getContext().project?.joint_plan?.direction?.depth === 'performance' && !selected();
+  const invalid = () => !hasNoVisualCast(getContext().project) && getContext().project?.joint_plan?.direction?.depth === 'performance' && !selected();
+  const currentCast = s => current(s) && !hasNoVisualCast(getContext().project) && s.performance;
   const revisionControls = createCanvasRevisionControls({document,getSession:() => session,
-    getJob:viewed,current,url,request,node,error,onChange,makeKey,
+    getJob:viewed,current:currentCast,url,request,node,error,onChange,makeKey,
     errorLabel:code => canvasErrors[code] || studioError(code),
     update:async job => {
       if (job) { sync([job,...session.jobs.filter(j => j.id !== job.id)],job.id); onChange(); }
       else await submit();
     }});
-  const candidateControls = createCanvasCandidateControls({document,getSession:() => session, getJob:viewed,current,url,request,node,error,makeKey,onChange,
+  const candidateControls = createCanvasCandidateControls({document,getSession:() => session, getJob:viewed,current:currentCast,url,request,node,error,makeKey,onChange,
     update:async job => { if(job) { sync([job,...session.jobs.filter(j => j.id !== job.id)],job.id); onChange(); } }});
   function error(text) {
     $('direction-error').hidden = !text;
@@ -267,11 +270,12 @@ export function createDirectionPanel({document, getContext, request, onChange, s
   function render(locked) {
     const {project, enabled, workflowView, workflowPlanning, unsaved} = getContext();
     const direction = project?.joint_plan?.direction;
-    const performance = direction?.depth === 'performance';
+    const noCast = hasNoVisualCast(project);
+    const performance = !noCast && direction?.depth === 'performance';
     if (!current(session)) {
       clearTimeout(timer);
       session = {id:project?.id, version:project?.joint_plan?.version_id, hash:direction?.sha256,
-        depth:direction?.depth, jobs:[], performance};
+        depth:direction?.depth, jobs:[], performance, noCast};
       revisionControls.reset();
       candidateControls.reset();
       panel.open = false;
@@ -291,7 +295,7 @@ export function createDirectionPanel({document, getContext, request, onChange, s
     if (panel.hidden) { clearTimeout(timer); panel.open = false; }
     $('direction-performance').hidden = !performance || planning;
     $('production-team-choice').hidden = !!direction && (performance || session.automatic);
-    $('character-independent').hidden = !!direction;
+    $('character-independent').hidden = !!direction || noCast;
     if (direction) {
       $('production-character-choice').hidden = true;
       $('production-character').disabled = true;

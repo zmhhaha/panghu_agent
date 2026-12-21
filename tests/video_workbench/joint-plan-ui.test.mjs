@@ -238,6 +238,21 @@ test('confirmed narration waits for explicit visual design and does not issue an
   assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/visual-planning',
     options: { method: 'POST', body: { token: h.op.visual_planning.token, style: '水墨绘本' } } }]);
 });
+test('visual cast drafts survive refresh and require the existing explicit visual authorization', async () => {
+  const h = visualHarness();
+  await h.load();
+  const cast = h.$('visual-planning-cast');
+  assert.equal(cast.value, 'auto');
+  cast.value = 'none';
+  await cast.emit('change');
+  await h.load();
+  assert.equal(cast.value, 'none');
+  assert.deepEqual(posts(h), []);
+  await h.form.emit('submit');
+  assert.deepEqual(posts(h)[0].options.body,
+    { token: h.op.visual_planning.token, style: '旧画风', visual_cast: 'none' });
+});
+
 test('cancelled visual replan keeps the confirmed recording playable and never regenerates the script', async () => {
   const h = visualHarness();
   h.state.context.project.workflow_needs_plan = true;

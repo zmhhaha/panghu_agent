@@ -72,6 +72,10 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     independent.update(current_step='storyboard', dispatch_id=str(uuid4()))
     document = deepcopy(source['document'])
     document['project']['style'] = style
+    if 'workflow_brief_visual_cast' in project:
+        from agent_service.profiles.video_joint_plan_direction import VISUAL_CAST_GUIDANCE
+        document['visual_cast'] = project['workflow_brief_visual_cast']
+        document['visual_cast_guidance'] = VISUAL_CAST_GUIDANCE
     document.pop('skill_catalog', None)
     document['method_delivery'] = None
     # The skill ledger keys each freeze by consumer. A changed style is a

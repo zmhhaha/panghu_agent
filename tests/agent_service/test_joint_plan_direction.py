@@ -92,3 +92,28 @@ def test_director_track_local_revision_cannot_restyle_the_project_or_restage_oth
     revised['direction']['guide']['style'] = 'new look'
     with pytest.raises(ServiceError, match='outside_target'):
         validate_narration_storyboard_scope(board, revised, ['b'])
+
+
+@pytest.mark.parametrize('audio_mode', ['narration', 'silent'])
+def test_explicit_no_cast_rejects_performers_independent_of_audio(audio_mode):
+    board, work, timeline = fixtures()
+    planning = dict(allowed_engines=['canvas'], visual_cast='none', audio_mode=audio_mode)
+    with pytest.raises(ServiceError, match='visual_cast_forbidden'):
+        validate_direction(board, planning)
+    board['direction']['lead'] = ''
+    for row in board['direction']['shots']:
+        row['actor'] = False
+    validate_direction(board, planning)
+    work['direction_work']['depth'] = 'assets'
+    compiled = compile_direction(board, work, recording_timeline=timeline)
+    assert compiled['depth'] == 'assets'
+    assert compiled['plan']['guide']['assets']
+
+
+@pytest.mark.parametrize('visual_cast', [None, 'auto'])
+def test_auto_preserves_requested_performers_with_or_without_narration(visual_cast):
+    board, _, _ = fixtures()
+    planning = dict(allowed_engines=['canvas'])
+    if visual_cast:
+        planning['visual_cast'] = visual_cast
+    validate_direction(board, planning)

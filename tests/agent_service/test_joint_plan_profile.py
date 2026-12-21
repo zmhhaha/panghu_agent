@@ -103,3 +103,13 @@ def test_stopped_artifact_custody_and_canonical_input(tmp_path):
     (tmp_path / 'inputs' / profile.INPUT_NAME).write_text(json.dumps(context, indent=2), encoding='utf-8')
     with pytest.raises(ServiceError, match='input_binding_mismatch'):
         handler.validate_inputs(tmp_path, envelope.task)
+
+
+@pytest.mark.parametrize('mode', ['auto', 'none'])
+def test_visual_cast_is_structured_and_bound_in_planning_input(mode):
+    from agent_service.profiles.video_joint_plan_direction import VISUAL_CAST_GUIDANCE
+    context = dict(document(), visual_cast=mode, visual_cast_guidance=VISUAL_CAST_GUIDANCE)
+    assert profile.validate_joint_plan_input(context) == context
+    context['visual_cast'] = 'voiceover'
+    with pytest.raises(ServiceError, match='visual_cast_invalid'):
+        profile.validate_joint_plan_input(context)

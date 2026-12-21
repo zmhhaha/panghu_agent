@@ -7,6 +7,16 @@ from ..contracts import digest
 from .video_explanation_contract import _fields, _require, _text
 
 
+VISUAL_CAST_GUIDANCE = """Treat narration and dialogue as audio tracks, separate from visible performing roles.
+A narrator, lecturer or storyteller voice does not authorize a visible host or presenter.
+Choose visible performers only from the requested visual story, including explicitly requested hosts,
+story characters and silent performances; narration never rules out requested characters.
+When planning_input.visual_cast is "none", use lead="" and actor=false on every shot; do not invent
+performers, character design, rehearsal, candidate selection or upgrades. Sets and props remain allowed.
+When visual_cast is absent or "auto", respect the actual visual requirements without inferring a host
+from speech. Action and blocking may describe diagrams, objects, camera and visible state changes."""
+
+
 STORYBOARD_DIRECTION = """Direct the film in this same storyboard. Add the required top-level field
 direction = {guide:{style,continuity,assets},lead,shots}. Respect the project style and script visual
 direction. In guide.style define the palette, silhouette, proportions and light. In guide.continuity
@@ -72,6 +82,8 @@ def validate_direction(board, planning):
             _text(row[field], 700 if field in ('action','blocking') else 400, prose=True)
     actor = any(r['actor'] for r in rows)
     _require(names == used and actor == bool(direction['lead'].strip()), code)
+    _require(planning.get('visual_cast') != 'none' or not actor,
+             'joint_plan_visual_cast_forbidden')
     _require(not (actor or used) or 'canvas' in planning['allowed_engines'],
              'joint_plan_direction_canvas_required')
 

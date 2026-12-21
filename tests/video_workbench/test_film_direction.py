@@ -292,3 +292,45 @@ def test_consistency_review_and_cut_samples_include_lead_in():
     row['snapshot_manifest'] = dict(shot_start_frame=40,shot_end_frame=140,
         frame_window={'start_frame':30,'end_frame':140})
     assert {74,75,76} <= set(shot_sampling(row)['frame_indices'])
+
+
+def test_explicit_no_cast_blocks_independent_direction_bypass_and_keeps_props():
+    source = dict(scenes=[dict(id='one')], visual_cast='none')
+    with pytest.raises(ServiceError, match='visual_cast_forbidden'):
+        validate(plan(source, 'Ink', 'unrequested presenter'), source, 'unrequested presenter')
+    checked = validate(plan(source, 'Ink', ''), source, '')
+    assert checked['guide']['assets'][0]['kind'] == 'prop'
+    assert not checked['scenes'][0]['actor']
+
+
+@pytest.mark.parametrize('scope', ['none', 'direct', 'assets'])
+def test_no_cast_scope_blocks_fresh_character_studies_before_authoring(env, scope):
+    with env.store.transaction() as db:
+        project = env.store._project(db, OWNER, env.project['id'])
+        if scope == 'none':
+            project['workflow_brief_visual_cast'] = 'none'
+        else:
+            project['joint_plan'] = dict(direction=dict(lead='', depth=scope))
+        env.store._save(db, project)
+    studies = CharacterStudies(env.store, None)
+    with pytest.raises(ServiceError, match='character_not_in_visual_plan'):
+        studies.create(OWNER, project['id'], dict(brief='invent host', count=1), 'no-cast')
+    assert studies.list(OWNER, project['id']) == []
+
+
+
+def test_explicit_no_cast_is_frozen_into_new_formal_module_instruction(env):
+    _, project, _ = prepare(env)
+    with env.store.transaction() as db:
+        current = env.store._project(db, OWNER, project['id'])
+        current['workflow_brief_visual_cast'] = 'none'
+        env.store._save(db, current)
+        db.execute('UPDATE joint_plan_heads SET applied_binding_sha256=? WHERE project_id=?',
+                   (env.joint._binding(current), current['id']))
+    run = env.runs.start(OWNER, project['id'], dict(expected_revision=current['revision'],
+        joint_plan_version_id='adopted-plan-1', audio_mode='silent', production_scope={'mode':'trial'}),
+        'explicit-no-cast-formal')
+    env.runs.tick()
+    child, = children(env, 'film_module_operations')
+    assert 'not an instruction to add a host' in child['request']['instruction']
+    assert not child['request'].get('require_online_character')

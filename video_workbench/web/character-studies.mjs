@@ -1,5 +1,6 @@
 /** Asset publication can unblock an authorized automatic production. */
 import { appendAesthetics } from './refinements.mjs';
+import { hasNoVisualCast } from './visual-cast.mjs';
 
 export function studioError(code) {
   if (code?.startsWith('evaluation_skill_') || code?.startsWith('art_studio_skill')) {
@@ -47,8 +48,9 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
   };
   const option = (label, value) => Object.assign(node('option', label), {value});
   let session, timer, videos = [], updates = [];
-  const current = item => !!item && session === item && getContext().project?.id === item.id;
-  const open = () => !panel.hidden && panel.open;
+  const current = item => !!item && session === item && getContext().project?.id === item.id
+    && !hasNoVisualCast(getContext().project);
+  const open = () => !hasNoVisualCast(getContext().project) && !panel.hidden && panel.open;
   function publicationHint() {
     const project = getContext().project;
     if (!project?.joint_plan?.direction) return '发布后可在制作区选用，不会启动视频制作。';
@@ -62,7 +64,7 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
   };
   function setControls() {
     const inProgress = session.items.find(active);
-    const blocked = !!(session.pending || inProgress || session.loading || session.locked || !session.loaded);
+    const blocked = !!(!current(session) || session.pending || inProgress || session.loading || session.locked || !session.loaded);
     draw.disabled = create.disabled = blocked || !brief.value.trim();
     $('character-refresh').disabled = session.loading || !!session.pending;
     history.disabled = !!session.pending;
@@ -370,9 +372,10 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
   }
   function render(locked) {
     const value = getContext(), id = value.project?.id;
-    if (!session || session.id !== id) {
+    const noCast = hasNoVisualCast(value.project);
+    if (!session || session.id !== id || session.noCast !== noCast) {
       clearTimeout(timer); pause(); videos = []; updates = [];
-      session = {id, items:[], drafts:new Map(), published:new Set(), message:''};
+      session = {id, noCast, items:[], drafts:new Map(), published:new Set(), message:''};
       panel.open = false;
       brief.value = ''; selection.value = ''; history.value = '';
       selection.replaceChildren(); history.replaceChildren();
@@ -384,7 +387,7 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
     }
     session.locked = locked;
     const stage = value.workflowView;
-    panel.hidden = !id || !value.enabled || !(stage === 'plan' && value.workflowPlanning === 'visuals'
+    panel.hidden = noCast || !id || !value.enabled || !(stage === 'plan' && value.workflowPlanning === 'visuals'
       || stage === 'assets' || stage === 'shots' || stage === 'audio' && value.project?.joint_plan?.version_id);
     if (panel.hidden) { clearTimeout(timer); pause(); panel.open = false; }
     $('production-character-choice').hidden = panel.hidden || stage === 'plan' || !session.published.size;
@@ -406,7 +409,7 @@ export function createCharacterStudiesPanel({document, getContext, request, onCh
   create.addEventListener('click', () => !create.disabled && start({}));
   brief.addEventListener('input', setControls);
   $('character-refresh').addEventListener('click', load);
-  history.addEventListener('change', () => { session.message = ''; showStudy(); });
+    history.addEventListener('change', () => { if (!current(session) || !open()) return; session.message = ''; showStudy(); });
   selection.addEventListener('change', onChange);
   $('production-team-budget').addEventListener('change', onChange);
   function reveal(id) {

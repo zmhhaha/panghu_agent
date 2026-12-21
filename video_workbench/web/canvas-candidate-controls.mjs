@@ -31,7 +31,7 @@ export function createCanvasCandidateControls({document,getSession,getJob,curren
     return double() ? {canvas_candidates:2} : {};
   }
   $('canvas-candidate-budget-suggest').addEventListener('click',()=>{
-    if($('canvas-candidate-budget-suggest').disabled) return;
+    if(!current(getSession()) || $('canvas-candidate-budget-suggest').disabled) return;
     const {final,drafts}=requirements();
     for(const [key,value] of Object.entries(final)) {
       $('canvas-budget-final-'+key).value=String(value);
@@ -49,7 +49,7 @@ export function createCanvasCandidateControls({document,getSession,getJob,curren
     const s=getSession(), job=getJob(), batch=job?.canvas_candidates, out=$('canvas-candidate-list');
     out.replaceChildren();
     out.hidden=!batch?.items?.length;
-    const locked=!!(pending||s.loading||s.sending||s.locked||s.automatic);
+    const locked=!!(!current(s)||pending||s.loading||s.sending||s.locked||s.automatic);
     $('canvas-candidate-count').disabled=locked;
     $('canvas-double-budget').hidden=!double();
     for(const id of ['canvas-candidate-budget-suggest','canvas-candidate-approve','canvas-candidate-review-minutes']) $(id).disabled=locked;

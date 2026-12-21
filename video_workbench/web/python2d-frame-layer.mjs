@@ -39,6 +39,7 @@ export function createPython2DFrameLayer({canvas, descriptor, placement, readFra
       || placement.frame_count !== count || !Number.isSafeInteger(placement.project_frame_count)
       || !integer(start, 0, placement.project_frame_count - count)) throw new Error('python2d_placement_invalid');
   const frozenHashes = hashes.slice();
+  if (!canvas || typeof canvas.getContext !== 'function') throw new Error('python2d_canvas_invalid');
   const context = canvas.getContext('2d', {alpha: true});
   if (!context || context.getContextAttributes?.().alpha === false) throw new Error('python2d_alpha_required');
   canvas.width = width;

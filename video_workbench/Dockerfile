@@ -26,6 +26,9 @@ RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" -r /app/requireme
 COPY agent_service /app/agent_service
 COPY video_workbench /app/video_workbench
 COPY service_auth /app/service_auth
+# The preview exporter embeds this module at runtime; fail the image build if a
+# staged or incremental context dropped the otherwise non-Python dependency.
+RUN python -c "from pathlib import Path; p=Path('/app/video_workbench/web/python2d-frame-layer.mjs'); assert 'export function createPython2DFrameLayer' in p.read_text(encoding='utf-8'), 'python2d_preview_layer_missing'"
 RUN python -c "from agent_service.evaluation_skills import configured_repository,SURFACES; r=configured_repository(); [r.freeze(s) for s in SURFACES]"
 ARG SOURCE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/zmhhaha/panghu_agent" \

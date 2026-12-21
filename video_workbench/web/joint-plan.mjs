@@ -883,6 +883,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
 
   const visualForm = $('visual-planning'), visualStyle = $('visual-planning-style');
   const visualSubmit = $('visual-planning-submit');
+  const visualCast = $('visual-planning-cast');
   function renderVisualPlanning(context) {
     const project = context.project, design = visualPlanning(project);
     const visible = design && !context.readOnly && context.planningStep === 'visuals';
@@ -893,6 +894,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const style = draft && draft.token === design.token ? draft.value : design.style;
     if (visualStyle.value !== style) visualStyle.value = style;
     visualStyle.readOnly = !design.token || !recordingAvailable(context) || busy.has(project.id);
+    visualCast.value = draft?.token === design.token ? (draft.visualCast ?? project.workflow_brief_visual_cast ?? 'auto')
+      : project.workflow_brief_visual_cast ?? 'auto';
+    visualCast.disabled = visualStyle.readOnly;
     const blocked = context.unsaved || context.projectBusy || readErrors.has(project.id);
     visualSubmit.hidden = !design.token || !recordingAvailable(context);
     visualSubmit.disabled = visualStyle.readOnly || blocked || !style.trim() || style.length > 1200;
@@ -906,8 +910,13 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   visualStyle.addEventListener('input', () => {
     const context = current(), design = visualPlanning(context.project);
     if (!design?.token || visualForm.hidden || visualStyle.readOnly) return;
-    if (visualStyle.value === design.style) visualDrafts.delete(context.project.id);
-    else visualDrafts.set(context.project.id, { token: design.token, value: visualStyle.value });
+    visualDrafts.set(context.project.id, { token: design.token, value: visualStyle.value, visualCast: visualCast.value });
+    renderVisualPlanning(context);
+  });
+  visualCast.addEventListener('change', () => {
+    const context = current(), design = visualPlanning(context.project);
+    if (!design?.token || visualCast.disabled) return;
+    visualDrafts.set(context.project.id, { token: design.token, value: visualStyle.value, visualCast: visualCast.value });
     renderVisualPlanning(context);
   });
   visualForm.addEventListener('submit', async event => {
@@ -918,7 +927,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (visualSubmit.disabled) return;
     const data = dataFor(project.id), token = design.token, style = visualStyle.value.trim();
     const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(data.operation.id) + '/visual-planning';
-    await mutate(context, () => request(path, { method: 'POST', body: { token, style } }), updated => {
+    const body = { token, style };
+    if (visualCast.value !== (project.workflow_brief_visual_cast ?? 'auto')) body.visual_cast = visualCast.value;
+    await mutate(context, () => request(path, { method: 'POST', body }), updated => {
       visualDrafts.delete(project.id);
       selections.delete(project.id);
       if (updated?.id && visualPlanning(project)?.token === token) {

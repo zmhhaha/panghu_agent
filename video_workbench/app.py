@@ -131,6 +131,8 @@ MESSAGES = {
     'joint_plan_editorial_review_required': '这份草案需要通过剧本和分镜评审才能采用。',
     'production_workflow_brief_unconfirmed': '请先确认本项目的制作需求，再开始联合策划。',
     'production_workflow_brief_busy': '当前仍有制作任务在执行，请等它暂停或结束后再保存新版需求。',
+    'joint_plan_visual_cast_requires_visual_planning': '录音已确认，请到画面策划调整人物出镜并明确提交，已确认的录音会保留。',
+    'direction_visual_cast_conflict': '无人出镜时无需授权发布角色，请取消角色发布授权。',
     'joint_plan_silent_unavailable': '无旁白策划暂未开放，可在需求确认里选择有旁白。',
     'production_workflow_replan_required': '需求已有修改，请先确认新版需求并采用重新生成的方案。',
     'production_workflow_automatic_running': '项目正在自动制作，可查看进度和阶段产物。',
@@ -306,6 +308,7 @@ class ProjectFields(Fields):
     production_mode: Literal['static', 'motion'] | None = None
     workflow_mode: Literal['manual', 'automatic'] | None = None
     audio_mode: Literal['narration', 'silent'] | None = None
+    visual_cast: Literal['auto', 'none'] | None = None
 
 
 class WorkflowConfirmation(Fields):
@@ -337,6 +340,7 @@ class WorkflowBriefEdit(WorkflowBriefConfirmation):
     script: str = Field(min_length=1, max_length=50000)
     style: str = Field(max_length=4000)
     audio_mode: Literal['narration', 'silent'] | None = None
+    visual_cast: Literal['auto', 'none'] | None = None
     locked_facts: list[WorkflowLockedFact] | None = Field(default=None, max_length=192)
     duration_range_seconds: tuple[
         Annotated[float, Field(gt=0, allow_inf_nan=False)],
@@ -502,6 +506,7 @@ class JointPlanTechnicalRetry(Fields):
 
 
 class VisualPlanningRequest(Fields):
+    visual_cast: Literal['auto', 'none'] | None = None
     confirmed_holds: list[dict] | None = Field(default=None, max_length=96)
     token: str = Field(pattern=r'^[0-9a-f]{64}$')
     style: str = Field(min_length=1, max_length=1200)
@@ -1677,9 +1682,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
 
     @app.post('/api/projects')
     def create_project(body: ProjectFields, request: Request, owner=Depends(mutation)):
-        fields = body.model_dump(exclude={'workflow_mode', 'audio_mode', 'auto_publish_cast'})
+        fields = body.model_dump(exclude={'workflow_mode', 'audio_mode', 'visual_cast', 'auto_publish_cast'})
+        if body.visual_cast is not None:
+            fields['workflow_brief_visual_cast'] = body.visual_cast
         if body.auto_publish_cast:
             require_workflow_human(request)
+            if body.visual_cast == 'none':
+                raise ServiceError('direction_visual_cast_conflict', 422)
             if body.workflow_mode != 'automatic':
                 raise ServiceError('direction_automatic_consent_required',422)
             fields['auto_publish_cast'] = True
@@ -1729,6 +1738,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 raise ServiceError('production_workflow_requires_motion', 409)
             store._revision(project, body.expected_revision)
             values = dict(script=body.script, style=body.style)
+            if body.visual_cast is not None and body.visual_cast != project.get('workflow_brief_visual_cast', 'auto'):
+                values['workflow_brief_visual_cast'] = body.visual_cast
             if body.audio_mode is not None and body.audio_mode != project.get('workflow_brief_audio_mode', 'narration'):
                 if body.audio_mode == 'silent' and not silent_planning_available():
                     raise ServiceError('joint_plan_silent_unavailable', 503)
@@ -1762,6 +1773,15 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 if mode is not None or 'workflow_brief_duration_mode' in project:
                     values['workflow_brief_duration_mode'] = mode
             changed = any(project.get(key, '') != value for key, value in values.items())
+            visual_only = (changed and body.visual_cast is not None
+                and all(key == 'workflow_brief_visual_cast' or project.get(key, '') == value
+                        for key, value in values.items()))
+            if visual_only:
+                latest = db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? '
+                                    'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
+                source = json.loads(latest['document']) if latest else None
+                if source and source.get('staged', {}).get('recording_first', {}).get('status') == 'confirmed':
+                    raise ServiceError('joint_plan_visual_cast_requires_visual_planning', 409)
             if changed:
                 if not brief_can_apply(db, owner, project_id):
                     raise ServiceError('production_workflow_brief_busy', 409)
@@ -2694,7 +2714,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
     def start_visual_planning(operation_id: str, body: VisualPlanningRequest, owner=Depends(human_mutation)):
         joint_plan_workflow.require_gateway()
-        return joint_plan_store.start_visual_planning(owner, operation_id, body.token, body.style, confirmed_holds=body.confirmed_holds)
+        return joint_plan_store.start_visual_planning(owner, operation_id, body.token, body.style,
+            confirmed_holds=body.confirmed_holds, visual_cast=body.visual_cast)
 
     @app.post('/api/joint-plan-operations/{operation_id}/recording-first')
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')

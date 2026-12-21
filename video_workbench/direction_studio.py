@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import Field
 from agent_service.contracts import ServiceError, digest
-from .film_direction import Strict, inputs, validate
+from .film_direction import Strict, inputs, validate, require_character_work
 from .production_layers import require
 from .canvas_budget import Authorization as CanvasBudgetAuthorization
 from .canvas_director import Decision as CanvasDecision
@@ -166,6 +166,7 @@ class DirectionStudio:
             if row:
                 require(fp == row[0], 'idempotency_conflict', 409)
                 return self._view_with_budget(db,json.loads(row[1]), source)
+            require(project.get('workflow_brief_visual_cast') != 'none', 'direction_plan_required', 409)
             self.store._revision(project,body.pop('expected_revision'))
             direction = adopted_direction(project)
             require(source['version'] and source['scenes'] and direction and direction['depth']=='performance',
@@ -240,6 +241,7 @@ class DirectionStudio:
         with self.store.transaction() as db:
             project=self.store._project(db,owner,pid)
             source=inputs(project)
+            require_character_work(project)
             row=db.execute('SELECT document FROM film_directions WHERE id=? AND owner=? AND project=?',
                            (key,owner,pid)).fetchone()
             require(row,'direction_not_found',404)

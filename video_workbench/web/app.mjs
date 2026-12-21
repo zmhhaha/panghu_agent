@@ -1609,10 +1609,11 @@ function updateWorkflowChoices() {
   $('workflow-mode-choices').hidden = manualOnly;
   $('workflow-automatic').disabled = manualOnly;
   if (manualOnly) $('workflow-manual').checked = true;
-  $('new-cast-consent').hidden = manualOnly || !$('workflow-automatic').checked;
+  $('new-cast-consent').hidden = manualOnly || !$('workflow-automatic').checked
+    || $('new-brief-visual-cast').value === 'none';
   if ($('new-cast-consent').hidden) $('new-cast-publish').checked = false;
 }
-for (const id of ['workflow-manual','workflow-automatic','new-brief-audio-mode']) {
+for (const id of ['workflow-manual','workflow-automatic','new-brief-audio-mode','new-brief-visual-cast']) {
   $(id).addEventListener('change',updateWorkflowChoices);
 }
 function openCreateDialog() {
@@ -1651,6 +1652,7 @@ $('create-project-form').addEventListener('submit', async event => {
     production_mode: 'motion', workflow_mode: !$('workflow-automatic').disabled
       && $('workflow-automatic').checked ? 'automatic' : 'manual' };
   const seriesId = $('new-series-id').value.trim();
+  body.visual_cast = $('new-brief-visual-cast').value;
   if (seriesId) body.series_id = seriesId;
   if (sessionSettings.staged_silent_joint_plan_enabled && $('new-brief-audio-mode').value === 'silent') {
     body.audio_mode = 'silent';

@@ -9,6 +9,43 @@ from video_workbench.app import create_app
 from video_workbench.production_refinement_service import ProductionRefinementService
 
 
+def test_visual_cast_is_optional_independent_and_preserved_on_brief_edits(tmp_path):
+    app = create_app(db_path=tmp_path / 'cast.db', local_mode=True, background=False, motion_enabled=True)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        headers = {'Origin': 'http://127.0.0.1',
+                   'X-CSRF-Token': client.get('/api/session').json()['csrf_token']}
+        fields = dict(title='Test', script='A landscape.', production_mode='motion')
+        old = client.post('/api/projects', headers=headers, json=fields).json()
+        assert 'workflow_brief_visual_cast' not in old
+        no_op = client.patch(f"/api/projects/{old['id']}/workflow/brief", headers=headers,
+            json=dict(expected_revision=old['revision'], script=old['script'], style='', visual_cast='auto'))
+        assert no_op.status_code == 200, no_op.text
+        assert no_op.json()['restarted'] is False
+        assert 'workflow_brief_visual_cast' not in no_op.json()['project']
+        response = client.post('/api/projects', headers=headers, json=dict(fields, visual_cast='none'))
+        assert response.status_code == 200, response.text
+        project = response.json()
+        assert project['workflow_brief_visual_cast'] == 'none'
+        assert 'workflow_brief_audio_mode' not in project
+        conflict = client.post('/api/projects', headers=headers,
+            json=dict(fields, visual_cast='none', workflow_mode='automatic', auto_publish_cast=True))
+        assert conflict.status_code == 422
+        assert conflict.json()['detail']['code'] == 'direction_visual_cast_conflict'
+        path = f"/api/projects/{project['id']}/workflow/brief"
+        response = client.patch(path, headers=headers, json=dict(expected_revision=project['revision'],
+            script='Updated landscape.', style=''))
+        assert response.status_code == 200, response.text
+        project = response.json()['project']
+        assert project['workflow_brief_visual_cast'] == 'none'
+        response = client.patch(path, headers=headers, json=dict(expected_revision=project['revision'],
+            script=project['script'], style='', visual_cast='auto'))
+        assert response.status_code == 200, response.text
+        assert response.json()['project']['workflow_brief_visual_cast'] == 'auto'
+        for invalid in ('silent', '', False):
+            assert client.post('/api/projects', headers=headers,
+                               json=dict(fields, visual_cast=invalid)).status_code == 422
+
+
 def test_new_motion_project_confirms_brief_before_joint_plan(tmp_path, monkeypatch):
     app = create_app(db_path=tmp_path / 'workbench.db', local_mode=True, background=False,
                      motion_enabled=True, joint_plan_enabled=True, joint_plan_gateway=object())

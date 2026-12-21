@@ -35,7 +35,7 @@ class ProjectLifecycleMixin:
             deleted_at=lifecycle['deleted_at'] if lifecycle else None)
 
     @staticmethod
-    def _project_delete_busy(db, project_id, *, allow_paused_production=False):
+    def _project_delete_busy(db, project_id, *, allow_paused_production=False, exclude_joint_plan_operation=None):
         """Check work under the same IMMEDIATE transaction as a project update.
 
         Admissions also read _project under an IMMEDIATE transaction. A new
@@ -54,6 +54,8 @@ class ProjectLifecycleMixin:
                 continue
             for row in db.execute('SELECT document FROM ' + table + ' WHERE project_id=?', (project_id,)):
                 work = json.loads(row[0])
+                if table == 'joint_plan_operations' and work.get('id') == exclude_joint_plan_operation:
+                    continue
                 terminal = (frozenset({'completed', 'partial_failed', 'cancelled'}) if table == 'video_batches'
                     else frozenset({'completed', 'failed', 'cancelled', 'stale'}) if table == 'production_runs'
                     else CHILD_TERMINAL)
