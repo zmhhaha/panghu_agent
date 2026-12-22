@@ -1,5 +1,7 @@
 # 正式 Canvas 角色的动作约束与复核
 
+> 历史方案。新任务使用[动作画面评价](canvas-motion-visual-review.md)。下文的姿态库绑定、逐帧报告及相应验收条件仅用于已冻结该依赖的旧任务和研究回放。
+
 2026-12-22 · OpenSpec `add-canvas-pose-evidence` · [双版本复盘](luobi-arm-motion-review-20261222.md) · [角色创作流程](canvas-character-art-direction.md)
 
 ## 决策
