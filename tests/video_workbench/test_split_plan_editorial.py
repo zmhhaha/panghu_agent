@@ -70,6 +70,7 @@ def test_real_recording_flow_has_two_frozen_jobs_and_no_paid_retry(tmp_path):
         initial = op()['script_review']
         assert initial['skill']['skill_id'] == 'script-editorial-review'
         assert len(reviewer.documents) == 1 and reviewer.documents[0]['draft']['shots'] == []
+        assert 'actor_staging_guidance' not in reviewer.documents[0]['brief']
         assert reviewer.documents[0]['draft']['narration']['segments'][0]['recording_hint']
         run.confirm('narration')
         assert run.action('start').status_code == 200
@@ -87,8 +88,11 @@ def test_real_recording_flow_has_two_frozen_jobs_and_no_paid_retry(tmp_path):
         assert op()['status'] == 'completed', op()['error']
         assert len(reviewer.documents) == 2 and len(run.speech.calls) == 1
         board = reviewer.documents[1]
+        from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+        assert board['brief']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
         assert board['evaluation_skill_binding']['skill_id'] == 'storyboard-editorial-review'
         context = board['draft']['staged_context']
+        assert context['frozen_brief']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
         assert context['script_approval']['operation_id'] == initial['operation_id']
         assert context['recording_timeline'] == op()['staged']['recording_timeline']
         assert context['recording_timeline']['segments'][0]['duration_seconds'] == 13

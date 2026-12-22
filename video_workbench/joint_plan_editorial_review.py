@@ -83,6 +83,10 @@ class JointPlanEditorialReview:
             _require(draft['sha256'] == op['editorial_review']['draft_sha256'],
                      'joint_plan_editorial_draft_changed', 409)
             return self.gateway.document(brief, draft, op['script_editorial_skill'])
+        from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+        policy = (op.get('staged') or {}).get('binding', {}).get('actor_staging_guidance')
+        if policy == ACTOR_STAGING_GUIDANCE and rules.get('visual_cast') != 'none':
+            brief['actor_staging_guidance'] = ACTOR_STAGING_GUIDANCE
         version = self.store.version(op['owner'], op['version_id'])
         draft = version['result']
         _require(digest(draft) == version['editorial_review']['draft_sha256'],

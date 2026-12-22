@@ -84,6 +84,11 @@ def validate_creative_input(document):
     binding = document['binding']
     _require(type(binding) is dict and bool(binding)
              and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    if 'actor_staging_guidance' in binding:
+        from .video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+        _require(binding['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
+                 and document['planning_input'].get('visual_cast') != 'none',
+                 'joint_plan_actor_staging_invalid')
     _require('recording_timeline' not in binding, 'joint_plan_recording_timing_source_invalid')
     if 'timing_source' in binding or 'recording_timeline' in document or 'recording_prompt_sha256s' in binding:
         _require(binding.get('timing_source') == CONFIRMED_RECORDING
@@ -261,6 +266,8 @@ def creative_step_input(creative_input, step):
             section[key] = rows
     if 'whole_script' not in libraries:
         binding.pop('whole_script_guidance', None)
+    if step not in ('storyboard', 'technical'):
+        binding.pop('actor_staging_guidance', None)
     if step != 'technical':
         planning.pop('skill_catalog', None)
     return {**_stage_source(creative_input, step), 'planning_input': planning, 'binding': binding}

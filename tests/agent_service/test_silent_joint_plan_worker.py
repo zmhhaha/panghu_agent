@@ -87,7 +87,8 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         task_sha256=digest(planning_method_task(planning)), allowed_engines=planning['allowed_engines'])
     planning['skill_catalog'] = catalog
     creative = make_creative_input(planning, dict(
-        **({'direction_prompt_sha256s':profile.DIRECTION_PROMPT_SHA256S} if directed else {}),
+        **(dict(direction_prompt_sha256s=profile.DIRECTION_PROMPT_SHA256S,
+                actor_staging_guidance=profile.ACTOR_STAGING_GUIDANCE) if directed else {}),
         instruction_revision=profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION,
         prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION],
         silent_prompt_sha256s=profile.SILENT_PROMPT_SHA256S,
@@ -125,6 +126,8 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
 
     def inspect_storyboard(prompt, view):
         assert ('direction.shots' in prompt) == directed
+        assert (profile.ACTOR_STAGING_PROMPT in prompt) == directed
+        assert ('actor_staging_guidance' in view['binding']) == directed
         assert 'The narration step is skipped.' in prompt and 'visual_beats' in prompt
         assert setting in prompt and canonical_bytes(SKIPPED_NARRATION).decode() in prompt
         assert view['binding']['silent_prompt_sha256s'] == profile.SILENT_PROMPT_SHA256S
@@ -155,6 +158,8 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
 
     def inspect_technical(prompt, view):
         assert ('direction_work' in prompt) == directed
+        assert (profile.ACTOR_STAGING_PROMPT in prompt) == directed
+        assert ('actor_staging_guidance' in view['creative_input']['binding']) == directed
         assert SILENT_TECHNICAL_RESULT_SCHEMA in prompt and technical_input.sha256 in prompt
         assert 'resource_placements' in prompt and 'relative to the referenced shot' in prompt
         assert view['creative_result']['stages'][1]['result'] == SKIPPED_NARRATION

@@ -185,6 +185,13 @@ def test_staged_jobs_use_frozen_creative_handoff(tmp_path, rewrite, lost_technic
         operation = store.operation(operation_id)
         assert len(creative.inputs) == len(technical.inputs) == 1
         assert next(iter(technical.inputs.values()))['creative_result'] == saved
+        from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+        creative_input = next(iter(creative.inputs.values()))
+        technical_input = next(iter(technical.inputs.values()))['creative_input']
+        assert creative_input['binding']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
+        assert technical_input == creative_input
+        assert creative_input['planning_input'] == operation['document']
+        assert creative_input['planning_input']['project']['script'] == 'A task enters the queue. A worker accepts it.'
         assert operation['staged']['creative_input_sha256'] == digest(next(iter(creative.inputs.values())))
         assert operation['staged']['technical_input_sha256'] == digest(next(iter(technical.inputs.values())))
         assert legacy.submits == 0

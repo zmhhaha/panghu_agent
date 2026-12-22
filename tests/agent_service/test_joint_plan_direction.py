@@ -7,6 +7,22 @@ from agent_service.profiles.video_joint_plan_direction import validate_direction
 from agent_service.profiles.video_joint_plan_staged_contract import validate_narration_storyboard_scope
 
 
+def test_staging_guidance_is_fixed_and_only_reaches_visual_steps():
+    from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+    from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input, creative_step_input
+    from test_joint_plan_profile import document
+    source = dict(document(), schema_version='video-joint-plan-input.v2', visual_cast='auto')
+    binding = dict(project_id='p', actor_staging_guidance=ACTOR_STAGING_GUIDANCE)
+    creative = make_creative_input(source, binding)
+    for step in ('script', 'narration', 'storyboard', 'technical'):
+        view = creative_step_input(creative, step)
+        assert ('actor_staging_guidance' in view['binding']) == (step in ('storyboard', 'technical'))
+    with pytest.raises(ServiceError, match='joint_plan_actor_staging_invalid'):
+        make_creative_input(source, dict(binding, actor_staging_guidance='force a specific hand'))
+    with pytest.raises(ServiceError, match='joint_plan_actor_staging_invalid'):
+        make_creative_input(dict(source, visual_cast='none'), binding)
+
+
 def fixtures():
     board = dict(shots=[dict(shot_id='door',segment_id='a',start_seconds=0,end_seconds=1),
                         dict(shot_id='sit',segment_id='b',start_seconds=0,end_seconds=0.5),

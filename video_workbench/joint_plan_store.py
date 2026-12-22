@@ -771,6 +771,9 @@ class JointPlanStore:
                     rendering_capabilities=capabilities, library_binding=library_binding,
                     use_wikiskill=use_wikiskill, whole_script_guidance=whole_script_guidance,
                     narrative_reference_versions=reference_versions))
+                if document.get('visual_cast') != 'none':
+                    from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+                    op['staged']['binding']['actor_staging_guidance'] = ACTOR_STAGING_GUIDANCE
                 if locked_facts:
                     op['staged']['binding']['locked_facts'] = deepcopy(locked_facts)
                 if duration_range:

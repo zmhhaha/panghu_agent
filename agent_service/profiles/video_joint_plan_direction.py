@@ -7,6 +7,22 @@ from ..contracts import digest
 from .video_explanation_contract import _fields, _require, _text
 
 
+ACTOR_STAGING_GUIDANCE = """For requested performers, direct the intention, event, confirmed word cues,
+timing, physical cause and effect, and readable result. In action, blocking, guide.continuity,
+entry/exit state and handoff, identify required details and their source (explicit user request,
+story fact, physical necessity or continuity already established on screen). Carry those forward.
+Otherwise let the shot Agent choose the acting hand, stance, facing, movable prop positions and
+composition. Distinguish anatomical left/right, screen left/right and camera-near/far. If a hand
+is fixed, leave room to adjust the camera and reachable props. Keep optional choices out of
+continuity and later shot requirements. Preserve this freedom in technical planning and editorial
+review. Leaving such choices open is intentional. Never add performers to no-cast shots."""
+
+ACTOR_STAGING_PROMPT = (
+    '\nApply binding.actor_staging_guidance when interpreting generic spatial detail and handoff '
+    'requirements. Keep all other frozen requirements.'
+)
+
+
 VISUAL_CAST_GUIDANCE = """Treat narration and dialogue as audio tracks, separate from visible performing roles.
 A narrator, lecturer or storyteller voice does not authorize a visible host or presenter.
 Choose visible performers only from the requested visual story, including explicitly requested hosts,

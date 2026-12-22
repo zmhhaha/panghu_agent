@@ -85,6 +85,11 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
               input_sha256=digest(document), input_binding_sha256=binding)
     bound = dict(deepcopy(original['binding']), project_revision=project['revision'],
                  project_input_sha256=binding, workflow_brief_generation=project.get('workflow_brief_generation'))
+    # Only the new task changes; the source binding remains frozen.
+    bound.pop('actor_staging_guidance', None)
+    if document.get('visual_cast') != 'none':
+        from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
+        bound['actor_staging_guidance'] = ACTOR_STAGING_GUIDANCE
     staged = op['staged'] = dict(phase='creative', independent=independent, binding=bound,
         recording_first=deepcopy(original['recording_first']), recording_timeline=original['recording_timeline'])
     for step, output in outputs.items():

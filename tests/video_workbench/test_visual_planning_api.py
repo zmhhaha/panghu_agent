@@ -47,7 +47,10 @@ def _submit(run, style, token):
 
 
 def _start_visuals(run, style, *, new_candidate):
+    from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
     operation = _plan(run)['operation']
+    source_id = run.operation_id
+    source_document = run.store.operation(source_id)['document']
     settings = operation['visual_planning']
     assert settings['token'] and settings['requires_grant'] is new_candidate
     response = _submit(run, style, settings['token'])
@@ -65,6 +68,13 @@ def _start_visuals(run, style, *, new_candidate):
     assert script == dict(original_script, visual_style=style)
     assert narration == original_narration
     assert board['creative_input']['planning_input']['project']['style'] == style
+    creative_input = board['creative_input']
+    if creative_input['planning_input'].get('visual_cast') == 'none':
+        assert 'actor_staging_guidance' not in creative_input['binding']
+    else:
+        assert creative_input['binding']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
+    if new_candidate:
+        assert run.store.operation(source_id)['document'] == source_document
     assert len(run.speech.calls) == 1
     return board['creative_input']['recording_timeline']
 
@@ -105,12 +115,15 @@ def test_visual_cast_only_brief_edit_reuses_confirmed_recordings(tmp_path, fork)
         op = _plan(run)['operation']
         updated = run.store.operation(op['id'])
         assert updated['document']['visual_cast'] == 'none'
+        assert 'actor_staging_guidance' not in updated['staged']['binding']
+        assert 'actor_staging_guidance' in original['staged']['binding']
         assert updated['staged']['recording_timeline'] == timeline
         assert (updated['staged']['independent']['steps']['narration']['stage']['result']
                 == original['staged']['independent']['steps']['narration']['stage']['result'])
         assert len(run.speech.calls) == 1
         run.workflow.tick()
         assert list(run.independent.inputs.values())[-1]['step'] == 'storyboard'
+        assert 'actor_staging_guidance' not in list(run.independent.inputs.values())[-1]['creative_input']['binding']
         assert len(run.speech.calls) == 1
 
 

@@ -75,7 +75,9 @@ def test_creative_job_launches_only_steps_with_validated_upstream(
     sound = dict(id='test-pause', library='sound_narration', title='停顿', technique='在变化前停顿',
                  evidence={'state': 'source_observation'})
     sound['sha256'] = digest(sound)
+    staging = revision == profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION
     input_doc = make_creative_input(source, dict(instruction_revision=revision,
+        **(dict(actor_staging_guidance=profile.ACTOR_STAGING_GUIDANCE) if staging else {}),
         prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[revision], use_wikiskill=True, whole_script_guidance='先讲水滴。',
         sound_references=[sound], narrative_reference_versions=[
             dict(id='order', library='script', sha256='a' * 64),
@@ -159,6 +161,8 @@ def test_creative_job_launches_only_steps_with_validated_upstream(
             domain.prepare_workspace(wire, workdir)
             prompt = domain.build_prompt(wire)
             view = profile.decode_video_json((workdir / 'inputs' / input_file.name).read_bytes())
+            assert (profile.ACTOR_STAGING_PROMPT in prompt) == (staging and stage == 'storyboard')
+            assert ('actor_staging_guidance' in view['binding']) == (staging and stage == 'storyboard')
             if revision == profile._LEGACY_INSTRUCTION_REVISION:
                 assert view == input_doc
             else:
