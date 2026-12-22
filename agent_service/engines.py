@@ -292,7 +292,8 @@ class PiDriver(_BaseDriver):
             if not safe_script_output and (type(code) is not str or code not in {
                     "cancelled", "timed_out", "runtime_not_ready", "runtime_busy",
                     "runtime_exit", "runtime_protocol_error", "runtime_idle_timeout",
-                    "runtime_output_limit", "process_safety_unverified", "model_error",
+                    "runtime_output_limit", "runtime_raw_output_limit", "runtime_raw_line_limit",
+                    "runtime_output_line_limit", "runtime_event_limit", "process_safety_unverified", "model_error",
                     "model_http_transient", "model_mismatch"}):
                 code = "engine_error"
             outcome = NativeOutcome(code if code in {"cancelled", "timed_out"} else "failed", error_code=code)
