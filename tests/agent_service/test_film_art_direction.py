@@ -167,13 +167,20 @@ def test_studies_cannot_use_unassigned_paths_or_forge_receipts(session, tmp_path
         preview.verify_final()
 
 
-def test_original_preview_registry_entry_remains_readable_but_cannot_run_new_code():
+@pytest.mark.parametrize('historical', ['original_preview', 'previous_preview'])
+def test_original_preview_registry_entry_remains_readable_but_cannot_run_new_code(historical):
     data = dict(name=skill_tools.FILM_PREVIEW_ENVIRONMENT_NAME,
         tools=sorted(skill_tools.TOOL_SCOPE.union(skill_tools.FILM_PREVIEW_TOOLS)),
         capabilities=['video-animation-film-module-output.v2'], image_digest='sha256:'+'a'*64,
         runtime_revision='1')
-    prior = skill_tools.skill_tools_environment_revision(data, original_preview=True)
+    prior = skill_tools.skill_tools_environment_revision(data, **{historical: True})
+    if historical == 'previous_preview':
+        extensions = dict(skill_tools._PREVIEW_FILES, **{'film_preview_extension.mjs':
+            'c243e73501097ded09f79a62c3b57d917fbd47124215fc9c0c460a09c7ffecbf'})
+        assert prior == 'skills-' + skill_tools.digest(dict(environment=data, extensions=extensions))
     assert prior != skill_tools.skill_tools_environment_revision(data)
     old = ToolEnvironment.model_validate(dict(data, revision=prior))
     with pytest.raises(ValueError, match='extension_integrity'):
         skill_tools.verified_skill_tools_extensions(old)
+    with pytest.raises(ValueError, match='Film preview requires'):
+        ToolEnvironment.model_validate(dict(data, revision='skills-' + '0' * 64))

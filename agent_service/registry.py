@@ -205,7 +205,8 @@ class ToolEnvironment(_Record):
             if (set(self.tools) != TOOL_SCOPE.union(FILM_PREVIEW_TOOLS)
                     or self.capabilities != ('video-animation-film-module-output.v2',)
                     or self.revision not in {skill_tools_environment_revision(data),
-                                             skill_tools_environment_revision(data, original_preview=True)}):
+                                             skill_tools_environment_revision(data, original_preview=True),
+                                             skill_tools_environment_revision(data, previous_preview=True)}):
                 raise ValueError('Film preview requires the measured extension and exact author tool scope')
         elif len(self.tools) > 6 or set(self.tools).intersection(FILM_PREVIEW_TOOLS):
             raise ValueError('Invalid tools outside the film preview environment')
