@@ -124,8 +124,7 @@ def test_adopted_actor_cannot_be_bypassed(env):
     assert not children(env,'film_module_operations')
 
 
-@pytest.mark.parametrize('publish', [False,True])
-def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path,publish):
+def ready_cast(env, monkeypatch, tmp_path, *, publish):
     from video_workbench import character_studio
     from test_character_story import beat
     from test_character_art import artwork
@@ -160,6 +159,13 @@ def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path
         studio.studies.publish(*args)
     job = advance()
     assert job['status']=='ready',job
+    return p, job, repo
+
+
+@pytest.mark.parametrize('publish', [False,True])
+def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path,publish):
+    p, job, _ = ready_cast(env, monkeypatch, tmp_path, publish=publish)
+    pid = p['id']
     request = dict(expected_revision=p['revision'],direction_id=job['id'],
         joint_plan_version_id='adopted-plan-1',audio_mode='silent',production_scope={'mode':'trial'})
     run = env.runs.start(OWNER,pid,request,'with-cast')

@@ -1433,6 +1433,7 @@ class ProductionRunStore:
                     and not any(k.startswith('reuse_') for k in request),
                     'production_layer_team_scope_invalid',422)
         art_lock = request.get('art_lock')
+        archive_trial = False
         if 'character_candidate_id' in request:
             from .film_direction import require_character_work
             require_character_work(rendering_project)
@@ -1444,10 +1445,22 @@ class ProductionRunStore:
                     'direction_incompatible',409)
         if planned and planned['lead']:
             require(type(request.get('direction_id')) is str and re.fullmatch('[0-9a-f]{32}',request['direction_id'])
-                    and not team_budget and art_lock is None, 'direction_cast_required',409)
+                    and not team_budget, 'direction_cast_required',409)
             rehearsed,candidate = self.directions.freeze(owner, project_id, request['direction_id'])
             require(candidate and rehearsed == direction,'direction_changed',409)
-            request = dict(request, character_candidate_id=candidate)
+            if art_lock is None:
+                request = dict(request, character_candidate_id=candidate)
+            else:
+                # Keep the approved staging, but do not attribute this role to the previous actor.
+                from .art_library import project_cast, validate_lock
+                require((request.get('production_scope') or {}).get('mode') == 'trial'
+                        and direction['scenes'][0]['actor'] and project_cast(validate_lock(art_lock), project_id),
+                        'direction_cast_required', 409)
+                repository = self.film_creation.art_repository
+                require(repository is not None and repository.git.remote == art_lock['repository'],
+                        'series_art_repository_invalid', 409)
+                repository.locked_files(art_lock)
+                archive_trial = True
         else:
             require('direction_id' not in request,'direction_changed',409)
         if 'character_candidate_id' in request:
@@ -1465,7 +1478,7 @@ class ProductionRunStore:
                 from .film_direction import require_character_work
                 require_character_work(rendering_project)
             require(not authored_lock(art_lock), 'direction_cast_required', 409)
-            require(rendering_project.get('series_id') == art_lock['series_id'],
+            require(archive_trial or rendering_project.get('series_id') == art_lock['series_id'],
                 'production_run_art_series_mismatch', 409)
         rendering_route = None
         if has_scene_choices:
@@ -1680,6 +1693,8 @@ class ProductionRunStore:
             if art_lock is not None:
                 run['art_lock'] = deepcopy(art_lock)
                 run['art_lock_sha256'] = art_lock['manifest_sha256']
+                if archive_trial:
+                    run['project_cast'] = True
                 if 'character_candidate_id' in request:
                     run['character_candidate_id'] = request['character_candidate_id']
             if project.get('workflow_brief_duration_range_seconds') is not None:
@@ -3416,7 +3431,7 @@ class ProductionRunStore:
             result['rendering_quality']=deepcopy(run['rendering_route']['quality'])
         if 'library_binding' in run:
             result['library_binding'] = deepcopy(run['library_binding'])
-        if 'art_lock' in run and (not run.get('character_candidate_id') or 'direction' not in run
+        if 'art_lock' in run and (not (run.get('character_candidate_id') or run.get('project_cast')) or 'direction' not in run
                                   or run['direction']['scenes'][index]['actor']):
             result['art_lock'] = deepcopy(run['art_lock'])
             if (index == 0 and run.get('production_scope', {}).get('mode') == 'trial'

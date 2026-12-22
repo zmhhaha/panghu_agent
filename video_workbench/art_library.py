@@ -379,6 +379,24 @@ def authored_lock(lock):
             or any(authored_character(m) for m in lock['modules'].values()))
 
 
+def project_cast(lock, project_id):
+    """Identify a project-private archived rig in an already validated lock.
+
+    This only checks scope. ArtRepository.locked_files verifies the actual
+    manifest, module permissions and source at the pinned commit.
+    """
+    if lock['series_id'] != 'project-cast-' + project_id or len(lock['modules']) != 1:
+        return False
+    module, = lock['modules'].values()
+    interface, source = module['interface'], module.get('source')
+    return (module['kind'] == 'character' and module.get('allowed_projects') == [project_id]
+            and module['entry'] == 'character.mjs' and len(module['files']) == 1
+            and type(interface) is dict and interface.get('online_character') == 'canvas-rig.v1'
+            and type(interface.get('guide')) is str and 0 < len(interface['guide'].strip()) <= 4000
+            and type(source) is dict and source.get('kind') == 'project-archive'
+            and type(source.get('sha256')) is str and bool(SHA.fullmatch(source['sha256'])))
+
+
 def _online_character(module):
     interface = module['interface']
     return (module['kind'] == 'character' and type(interface) is dict

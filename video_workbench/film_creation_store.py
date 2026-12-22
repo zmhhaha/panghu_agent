@@ -834,8 +834,11 @@ class FilmCreationStore:
             project, film = self._film(db, owner, project_id, request)
             if art_lock is not None:
                 from .character_studies import matches_published_character
-                from .art_library import authored_lock
+                from .art_library import authored_lock, project_cast
                 require((not authored_lock(art_lock) and project.get('series_id') == art_lock['series_id'])
+                    or (request.get('require_online_character') and 'art_direction' in request
+                        and project_cast(art_lock, project_id) and self.art_repository is not None
+                        and self.art_repository.git.remote == art_lock['repository'])
                     or matches_published_character(db, owner, project_id, art_lock),
                     'series_art_series_changed', 409)
             library_binding = deepcopy(request.get('library_binding', project.get('joint_plan', {}).get('library_binding')))

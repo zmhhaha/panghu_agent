@@ -572,6 +572,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const status = scope?.paused ? '镜头制作已暂停'
       : scopeLabel ?? (run.workflow_checkpoint ? '等待阶段确认' : STATUS[run.status] ?? '状态待确认');
     const labels = [status];
+    if (run.art_lock?.series_id === 'project-cast-' + id) {
+      const actor = Object.values(run.art_lock.modules ?? {})[0];
+      if (actor?.source?.kind === 'project-archive') {
+        labels.push(`项目归档角色 · ${actor.id} · ${actor.commit.slice(0, 8)}`);
+      }
+    }
     const showPhase = !TERMINAL.has(run.status) || run.status === 'failed' || run.status === 'cancelled';
     if (showPhase && PHASE[run.phase] && PHASE[run.phase] !== status) labels.push(PHASE[run.phase]);
     if (progress) labels.push(progress);
