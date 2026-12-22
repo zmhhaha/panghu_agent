@@ -1,5 +1,6 @@
 """Bounded shot review on the frozen 24 fps clip clock."""
 from math import ceil
+from itertools import zip_longest
 
 
 def _prior_frames(prior):
@@ -24,6 +25,26 @@ def _prior_frames(prior):
     return sorted(pinned), concerns, missing
 
 
+def _pose_windows(row):
+    report = (row.get('pose_binding') or {}).get('report') or {}
+    if not report:
+        return []
+    manifest = row['snapshot_manifest']
+    start = manifest['frame_window']['start_frame']
+    origin = manifest['shot_start_frame']
+    incoming = manifest.get('incoming_transition') or {}
+    first = max(start, origin, incoming.get('end_frame', origin))
+    end = min(manifest['frame_window']['end_frame'], manifest['shot_end_frame'])
+    points = []
+    for kind in ('risks', 'events'):
+        for cue in report.get(kind, ()):
+            frame = origin + cue['frame']
+            if first <= frame < end:
+                points.append(dict(frame=frame - start, code=cue['code'], kind=kind,
+                    frames=[n - start for n in (frame - 1, frame, frame + 1) if first <= n < end]))
+    return points
+
+
 def shot_sampling(row, prior=None):
     """Pin every cited position across rounds, then spend remaining slots on action and coverage."""
     window = row['snapshot_manifest']['frame_window']
@@ -39,6 +60,31 @@ def shot_sampling(row, prior=None):
 
     for n in pinned:
         add(n)
+    pose_windows = _pose_windows(row)
+    # Keep cited evidence; use a second pass to prioritize still-uncovered windows.
+    prior_sampling = (prior or {}).get('review_sampling') or {}
+    old_frames = set(prior_sampling.get('frame_indices', ()))
+    # Contact centers are distinct evidence, not three independently weighted events.
+    centers = [w for w in pose_windows if w['kind'] == 'events'
+               and not w['code'].startswith(('contact_before_', 'contact_after_'))]
+    centers.sort(key=lambda w: not w['code'].startswith(('contact_attach_', 'contact_release_')))
+    others = [w for w in pose_windows if w['kind'] == 'risks']
+    ordered = []
+    for group in (centers, others):
+        group.sort(key=lambda w: (not w['code'].startswith(('contact_attach_', 'contact_release_')),
+            all(n in old_frames for n in w['frames']), w['frame']))
+        quarters = [[w for w in group if min(3, w['frame'] * 4 // count) == i] for i in range(4)]
+        ordered.extend(w for batch in zip_longest(*quarters) for w in batch if w is not None)
+    for n in (0, count - 1):
+        add(n)
+    # Cover separate action centers before spending on neighboring poses.
+    for cue in ordered:
+        if len(chosen) < min(limit, 10):
+            add(cue['frame'])
+    for cue in ordered:
+        if len(chosen | set(cue['frames'])) <= min(limit, 16):
+            for n in cue['frames']:
+                add(n)
     binding = row.get('staged_review_binding') or {}
     cues = []
     for beat in sorted(binding.get('beats', ()), key=lambda b: b['technique_priority'] != 'key'):
@@ -76,8 +122,12 @@ def shot_sampling(row, prior=None):
         ordered = sorted(chosen)
         left, right = max(zip(ordered, ordered[1:]), key=lambda pair: pair[1] - pair[0])
         add((left + right) // 2)
-    return dict(frame_indices=sorted(chosen), pinned=pinned, concerns=concerns,
-                incomplete=missing or not set(pinned).issubset(chosen))
+    uncovered = [w for w in pose_windows if not set(w['frames']).issubset(chosen)]
+    result = dict(frame_indices=sorted(chosen), pinned=pinned, concerns=concerns,
+        incomplete=missing or not set(pinned).issubset(chosen) or bool(prior_sampling.get('incomplete')))
+    if pose_windows:
+        result.update(pose_windows=pose_windows, uncovered_pose_windows=uncovered)
+    return result
 
 
 def revision_checks(sampling, available):

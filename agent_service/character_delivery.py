@@ -7,9 +7,11 @@ from collections import defaultdict
 import base64
 from hashlib import sha256
 import json
+import math
 import re
 
 from .contracts import ServiceError
+from .film_pose import POSE_ASSET, pose_required, validate_pose_report
 
 
 KEY = '_canvas_character_views_v1'
@@ -125,7 +127,9 @@ def verify_delivery(store, job, envelope, usage, files):
         if not character_study(context) and not context.get('constraints', {}).get('online_characters'):
             _require(KEY not in (usage or {}))
             return
+        needs_pose = pose_required(context)
         if not character_study(context) and KEY not in (usage or {}):
+            _require(not needs_pose)
             return  # Frozen workers remain replayable; consumers mark the reference unknown.
         manifest = (usage or {})[KEY]
         _require(manifest['input_sha256'] == checksum)
@@ -135,6 +139,23 @@ def verify_delivery(store, job, envelope, usage, files):
         if not character_study(context):
             from .contracts import digest
             _require(manifest['module_sha256'] == digest(result['module']))
+            if needs_pose:
+                pose = manifest['pose_report']
+                film = context['film_context']
+                scene = film['film']['scenes'][film['current_scene_index']]
+                start, end = scene['start_seconds'] * 24, scene['end_seconds'] * 24
+                _require(math.isfinite(start) and math.isfinite(end)
+                         and abs(start - round(start)) <= 1e-5 and abs(end - round(end)) <= 1e-5
+                         and 0 <= round(start) < round(end) <= 14400
+                         and round(end) - round(start) <= 1440)
+                validate_pose_report(pose, round(end) - round(start), bound=True)
+                _require(not pose['errors']
+                         and pose['output_sha256'] == manifest['output_sha256']
+                         and pose['module_sha256'] == manifest['module_sha256']
+                         and pose['asset_sha256'] == context['assets'][POSE_ASSET]
+                         and pose['start_frame'] == round(start) and pose['end_frame'] == round(end)
+                         and result['module']['engine'] == 'canvas'
+                         and POSE_ASSET in result['module']['assets'])
             sources = context['constraints']['online_characters']['sources']
             calls = manifest['calls']
             _require(len(calls) == len(sources) and {row['path'] for row in calls} == set(sources))

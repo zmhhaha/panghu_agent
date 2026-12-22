@@ -445,7 +445,7 @@ def context_archive(service, target, destination):
     if target == 'pi':
         # Keep the preview renderer offline. No workbench Python, database,
         # remote assets or caller-selected paths enter the worker image.
-        for asset in ('hyperframes_film_realm_guard.mjs', 'film_composition.mjs',
+        for asset in ('hyperframes_film_realm_guard.mjs', 'film_composition.mjs', 'film_pose.mjs',
                       'vendor/three.module.min.js', 'vendor/three.LICENSE.txt',
                       'vendor/anime_timeline.mjs', 'vendor/anime.esm.min.js', 'vendor/animejs.LICENSE.txt'):
             files['agent_service/film_preview_assets/' + asset] = read_regular(

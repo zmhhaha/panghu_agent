@@ -19,10 +19,12 @@ from .profiles.video_animation_film_module_mixed_contract import (
     OUTPUT_MAX_BYTES, art_paths, art_sources, character_study, scene_draft,
 )
 from .runtime.adapter import PiRuntime
+from .film_pose import POSE_ASSET, POSE_SCHEMA, pose_required, validate_pose_report
 
 
 RENDERS = 4
 RENDER_SECONDS = 30
+POSE_RENDER_SECONDS = 120
 RENDER_TOOLS = {'render_preview', 'inspect_frames', 'inspect_motion'}
 ERRORS = {'preview_invalid_request', 'preview_asset_unavailable', 'preview_renderer_unavailable',
           'preview_load_failed', 'preview_mount_failed', 'preview_render_failed',
@@ -63,6 +65,7 @@ class FilmPreview:
         self.scene_draws = {}
         self.character_views = []
         self.character_receipt = None
+        self.pose_reports = {}
         self.closed = threading.Event()
         self.thread = self.listener = self.process = self.home = self.launch = None
         self.lock = threading.Lock()
@@ -177,7 +180,14 @@ class FilmPreview:
             characters = None if study else self.context['constraints'].get('online_characters')
             if characters:
                 payload['online_characters'] = characters
-            result = self._render(canonical_bytes(payload))
+            pose = not study and pose_required(self.context, module['engine'])
+            if pose:
+                cached = self.pose_reports.get(checksum)
+                if cached and cached['errors']:
+                    return self._pose_error(cached)
+                payload['pose_scan'] = cached is None
+            encoded = canonical_bytes(payload)
+            result = self._render(encoded, pose=True) if pose else self._render(encoded)
             if 'error' in result:
                 code = result['error']
                 if code == 'preview_asset_unavailable':
@@ -194,6 +204,18 @@ class FilmPreview:
             images = result['images']
             if type(images) is not list or len(images) != len(frames):
                 raise ValueError()
+            report = None
+            if pose:
+                if cached is None:
+                    try:
+                        report = validate_pose_report(result.get('pose_report'), self.end_frame - self.start_frame)
+                    except ValueError:
+                        return dict(error='preview_pose_incomplete_recheck_all_frames')
+                    self.pose_reports[checksum] = report
+                else:
+                    report = cached
+                if report['errors']:
+                    return self._pose_error(report)
             drawn = result.get('character_draws', {})
             if type(drawn) is not dict or any(
                     not characters or name not in characters['sources']
@@ -231,6 +253,8 @@ class FilmPreview:
                     painted_frames=art_draws.get(path, []))
             self.pending.append((row, drawn, art, view))
             reply = dict(images=images, remaining=self.remaining)
+            if report is not None:
+                reply['pose_report'] = report
             if paths:
                 reply['painted'] = [key for key, path in paths.items() if path in art]
                 if not study:
@@ -241,7 +265,12 @@ class FilmPreview:
         except (OSError, ValueError, KeyError, TypeError, RecursionError, ServiceError):
             return dict(error='preview_renderer_unavailable')
 
-    def _render(self, payload):
+    @staticmethod
+    def _pose_error(report):
+        first = report['errors'][0]
+        return dict(error='preview_pose_' + first['code'] + '_frame_' + str(first['frame']))
+
+    def _render(self, payload, *, pose=False):
         env = dict(HOME=str(self.home), TMPDIR=str(self.home), PATH='/usr/local/bin:/usr/bin:/bin',
                    LANG='C.UTF-8', PLAYWRIGHT_BROWSERS_PATH='/opt/ms-playwright')
         with self.lock:
@@ -252,8 +281,9 @@ class FilmPreview:
                 env=env, cwd=self.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 start_new_session=True, close_fds=True)
         try:
-            output, _ = process.communicate(payload, timeout=min(RENDER_SECONDS, max(.001, self.deadline-time.time())))
-            if process.returncode != 0 or len(output) > 1024 * 1024 + 4096:
+            output, _ = process.communicate(payload, timeout=min(
+                POSE_RENDER_SECONDS if pose else RENDER_SECONDS, max(.001, self.deadline-time.time())))
+            if process.returncode != 0 or len(output) > 1024 * 1024 + 16384:
                 return dict(error='preview_renderer_unavailable')
             return decode_video_json(output)
         except subprocess.TimeoutExpired:
@@ -314,6 +344,14 @@ class FilmPreview:
                 for row in self.profile.film_preview_receipts):
             raise ServiceError('film_preview_final_draft_unseen', 409)
         characters = self.context['constraints'].get('online_characters')
+        pose = pose_required(self.context)
+        if pose:
+            try:
+                report = validate_pose_report(self.pose_reports[checksum], self.end_frame - self.start_frame)
+            except (KeyError, ValueError, TypeError):
+                raise ServiceError('film_preview_pose_report_missing', 409) from None
+            if report['errors']:
+                raise ServiceError('film_preview_pose_errors', 409)
         if (characters and characters['required']
                 and not characters['sources'].keys() <= self.character_draws.get(checksum, {}).keys()):
             raise ServiceError('film_preview_character_not_drawn', 409)
@@ -327,6 +365,11 @@ class FilmPreview:
                        for path, source in sorted(characters['sources'].items())],
                 previews=[row for row in self.profile.film_preview_receipts
                           if row['output_sha256'] == checksum and 'components' not in row])
+            if pose:
+                self.character_receipt['pose_report'] = dict(report, schema=POSE_SCHEMA,
+                    output_sha256=checksum, module_sha256=self.character_receipt['module_sha256'],
+                    asset_sha256=self.context['assets'][POSE_ASSET], fps=24,
+                    start_frame=self.start_frame, end_frame=self.end_frame)
         painted = self.scene_draws.get(checksum, {})
         for key, path in art_paths(self.context).items():
             if path not in painted:

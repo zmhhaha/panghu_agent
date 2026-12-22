@@ -11,7 +11,7 @@ FILM_REVISION_ENVIRONMENT_NAME = 'tools-pi-film-revision-vision'
 FILM_PREVIEW_ENVIRONMENT_NAME = 'tools-pi-film-preview'
 FILM_PREVIEW_TOOLS = ('render_preview', 'inspect_frames', 'inspect_motion',
                       'compare_versions', 'save_checkpoint', 'restore_checkpoint')
-FILM_PREVIEW_EXTENSION_SHA256 = 'c243e73501097ded09f79a62c3b57d917fbd47124215fc9c0c460a09c7ffecbf'
+FILM_PREVIEW_EXTENSION_SHA256 = '679eefff51329bc5aecea5bb9e30ae9473273dd00fcf1ddcf34f25d7ee450f36'
 _ORIGINAL_PREVIEW_SHA256 = 'ad8f75a8e3b7a8551bf14496ac7c9b973c117e997b09cded556876d99f3f8c63'
 JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME = 'tools-pi-joint-plan-technical'
 FILM_REVISION_EXTENSION_SHA256 = '82f61fe6a142a3ff1a9b00a118cbb90c1a77bef1803cdee84b0029640b58db28'

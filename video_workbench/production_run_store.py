@@ -110,7 +110,8 @@ class ProductionRunStore:
                 if not key.startswith('previous_') and key not in {'old_lock','new_lock'}}
             result['character_upgrade_sha256'] = digest(run['character_upgrade'])
             result['character_call_evidence'] = [dict(scene_id=item['scene_id'],
-                module_version_id=item.get('module_version_id'), character_calls=deepcopy(item.get('character_calls')))
+                module_version_id=item.get('module_version_id'), character_calls={key: deepcopy(value)
+                    for key, value in (item.get('character_calls') or {}).items() if key != 'receipt'})
                 for item in run['items']]
         if 'direction' in run:
             result.update(direction_id=run['direction_id'], direction_sha256=run['direction_sha256'],

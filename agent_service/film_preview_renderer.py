@@ -25,6 +25,7 @@ if not ASSETS.exists():  # Same files in a source checkout.
 LIBRARIES = {'assets/' + name: ASSETS / 'vendor' / name for name in (
     'three.module.min.js', 'three.LICENSE.txt', 'anime_timeline.mjs', 'anime.esm.min.js', 'animejs.LICENSE.txt')}
 LIBRARIES['assets/film_composition.mjs'] = ASSETS / 'film_composition.mjs'
+LIBRARIES['assets/film_pose.mjs'] = ASSETS / 'film_pose.mjs'
 MIME = {'mjs': 'text/javascript', 'js': 'text/javascript', 'css': 'text/css',
         'html': 'text/html', 'svg': 'image/svg+xml', 'txt': 'text/plain'}
 PARENT_HTML = b'''<!doctype html><body style="margin:0;overflow:hidden;background:white">
@@ -301,7 +302,7 @@ def _page(browser, resources, blocked):
 
 # Preserve the production frame contract while Chromium scales the embedded
 # scene down to 640x360. Authored code only runs inside the opaque frame.
-LOAD = """async ({entry, frames, guard, required}) => {
+LOAD = """async ({entry, frames, guard, required, pose, poseSources, clock}) => {
     if (window.origin !== 'null' || navigator.serviceWorker !== undefined) throw Error();
     function freeze(value) {
       if (value && typeof value === 'object') {
@@ -313,40 +314,81 @@ LOAD = """async ({entry, frames, guard, required}) => {
     const root = document.getElementById('film-module-root');
     const {installFilmRealmGuard} = await import(guard);
     const observe = installFilmRealmGuard(frames[0].engine);
+    const poseLibrary = clock ? await import('/project/assets/film_pose.mjs') : null;
     const counters = [];
+    const sourceCounters = new Map();
+    const monitor = pose ? poseLibrary.createPoseMonitor(clock.end-clock.start, {
+      root, sources:poseSources, readSource:path=>sourceCounters.get(path)?.read()
+    }) : null;
+    function at(i) {
+      if (!clock) return frames[i];
+      const global = clock.start + i;
+      let a=global,b=24;
+      while(b) [a,b]=[b,a%b];
+      const frame={...frames[0],local_frame:i,global_frame:global,
+        time:{numerator:global/a,denominator:24/a}};
+      freeze(frame);
+      return frame;
+    }
     for (const url of required) {
       const {characterDrawCount, characterReachErrorCount} = await import(url);
       if (typeof characterDrawCount !== 'function') throw Error();
       // Older locked characters and the art probe only export the draw counter.
-      counters.push({ read: characterDrawCount, reach: characterReachErrorCount });
+      const counter = { read: characterDrawCount, reach: characterReachErrorCount };
+      counters.push(counter);
+      sourceCounters.set(new URL(url).pathname.slice('/project/'.length), counter);
     }
     const module = await import(entry);
     for (const key of ['mount', 'renderAt', 'dispose'])
       if (typeof module[key] !== 'function') throw Error();
+    const poseErrors = [];
+    function poseError(frame,code) { if(poseErrors.length<24) poseErrors.push({frame,code}); }
     Object.defineProperty(window, '__scene', {value: Object.freeze({
-      async mount() { await module.mount(root, frames[0]); await document.fonts.ready; },
-      async render(i) {
+      async mount() { await module.mount(root, clock ? at(0) : frames[0]); await document.fonts.ready; },
+      async render(first, last, sampled) {
+        let performed;
+        for (let i = first; i <= last; i++) {
+        const sample = sampled && i === last;
         for (let j = 0; j < counters.length; j++) {
           const counter = counters[j];
-          counter.before = counter.read();
+          if (sample) counter.before = counter.read();
           counter.misses = counter.reach?.();
         }
-        await module.renderAt(frames[i]); await document.fonts.ready; observe();
+        const frame=at(i);
+        monitor?.begin(frame.local_frame);
+        try { await module.renderAt(frame); }
+        catch(error) {
+          if (!monitor) throw error;
+          poseError(frame.local_frame,'render_failed');
+        }
+        finally { monitor?.end(); }
+        // Font readiness is stable after mount. Avoid an extra browser round trip
+        // and layout/font wait for every unrequested validation frame.
+        if (sample) await document.fonts.ready;
+        observe();
         const draws = [];
         let missed = false;
         for (let j = 0; j < counters.length; j++) {
           const counter = counters[j];
-          draws[j] = counter.read() > counter.before;
+          if (sample) draws[j] = counter.read() > counter.before;
           if (counter.reach && counter.reach() > counter.misses) missed = true;
         }
-        return {draws, missed};
+        if (monitor && missed) poseError(frame.local_frame,'hand_target_miss');
+        performed = {draws, missed:sample && missed};
+        }
+        return performed;
+      },
+      finishPose() {
+        if (!monitor) return null;
+        const report=monitor.finish();
+        return {...report,errors:[...report.errors,...poseErrors].slice(0,24)};
       },
       async dispose() { await module.dispose(); }
     })});
 }"""
 
 
-def _capture(browser, resources, entry, frames, required=()):
+def _capture(browser, resources, entry, frames, required=(), *, pose=False, clock=None, pose_sources=None):
     blocked = set()
     stage = 'preview_load_failed'
     try:
@@ -355,24 +397,33 @@ def _capture(browser, resources, entry, frames, required=()):
         page.on('pageerror', lambda _: page_errors.add('error'))
         realm = page.frame(name='scene')
         realm.evaluate(LOAD, dict(entry=ORIGIN + '/project/' + entry, frames=frames, guard=GUARD,
+                                   pose=pose, clock=clock, poseSources=list(required if pose_sources is None else pose_sources),
                                    required=[ORIGIN + '/project/' + name for name in required]))
         stage = 'preview_mount_failed'
         realm.evaluate('() => window.__scene.mount()')
         images, draws, missed = [], {}, []
         stage = 'preview_render_failed'
-        for index in range(len(frames)):
-            performed = realm.evaluate('i => window.__scene.render(i)', index)
+        previous = -1
+        for sample, context in enumerate(frames):
+            index = context['local_frame'] if clock else sample
+            performed = realm.evaluate('([first,last]) => window.__scene.render(first,last,true)',
+                                       [previous + 1 if clock else index, index])
+            previous = index
             if performed['missed']:
-                missed.append(frames[index]['local_frame'])
+                missed.append(context['local_frame'])
             for name, call in zip(required, performed['draws'], strict=True):
                 if call is True:
-                    draws.setdefault(name, []).append(frames[index]['local_frame'])
+                    draws.setdefault(name, []).append(context['local_frame'])
             for quality in (82, 60, 38):
                 raw = page.screenshot(type='jpeg', quality=quality)
                 if len(raw) <= MAX_IMAGE:
                     break
             _require(0 < len(raw) <= MAX_IMAGE, 'preview_image_too_large')
             images.append(base64.b64encode(raw).decode('ascii'))
+        if pose and previous < clock['end'] - clock['start'] - 1:
+            realm.evaluate('([first,last]) => window.__scene.render(first,last,false)',
+                           [previous + 1, clock['end'] - clock['start'] - 1])
+        report = realm.evaluate('() => window.__scene.finishPose()') if pose else None
         stage = 'preview_dispose_failed'
         realm.evaluate('() => window.__scene.dispose()')
         _require(not blocked, 'preview_policy_blocked')
@@ -380,6 +431,8 @@ def _capture(browser, resources, entry, frames, required=()):
         result = dict(images=images, character_draws=draws) if required else {'images': images}
         if missed:
             result['character_reach_errors'] = missed
+        if pose:
+            result['pose_report'] = report
         return result
     except PreviewError:
         raise
@@ -391,13 +444,23 @@ def render(raw):
     try:
         _require(len(raw) <= MAX_REQUEST)
         request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
-        _require(type(request) is dict and set(request) - {'online_characters', 'art'} ==
+        _require(type(request) is dict and set(request) - {'online_characters', 'art', 'pose_scan'} ==
                  {'module', 'start_frame', 'end_frame', 'frames', 'assets'})
         frames = _contexts(request)
         resources = _resources(request)
         characters = request.get('online_characters', {})
         art_paths = request.get('art', {}).get('paths', [])
         required = [*art_paths, *(characters['sources'] if characters.get('required') else ())]
+        pose_enabled = (request['module']['engine'] == 'canvas' and characters.get('required') is True
+                        and 'assets/film_pose.mjs' in request['assets']
+                        and not request.get('art', {}).get('study', False))
+        _require('pose_scan' not in request or pose_enabled and type(request['pose_scan']) is bool)
+        _require(not pose_enabled or 'assets/film_pose.mjs' in request['module']['assets'])
+        pose = pose_enabled and request.get('pose_scan', True)
+        clock = None
+        if pose_enabled:
+            _require(request['frames'] == sorted(request['frames']))
+            clock = dict(start=request['start_frame'], end=request['end_frame'])
     except PreviewError as exc:
         return {'error': str(exc)}
     except OSError:
@@ -413,7 +476,9 @@ def render(raw):
                 '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
             try:
-                result = _capture(browser, resources, request['module']['entry'], frames, required)
+                result = _capture(browser, resources, request['module']['entry'], frames, required,
+                                  pose=pose, clock=clock,
+                                  pose_sources=characters.get('sources', {}) if characters.get('required') else ())
                 if art_paths:
                     draws = result['character_draws']
                     result['art_draws'] = {name: draws.pop(name) for name in art_paths if name in draws}

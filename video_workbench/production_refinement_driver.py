@@ -109,6 +109,7 @@ class ProductionRefinementDriver:
             revision = project['revision']
             goals = frozen_shot_objectives(request['film'], project)
         modules = []
+        pose_shots = []
         binding = None
         for version_id in request['module_version_ids']:
             package = self.film.module_package(owner, version_id)
@@ -130,6 +131,8 @@ class ProductionRefinementDriver:
                 require(original['film_sha256'] == request['film_sha256']
                     and package['input_document']['target'] == request['module_targets'][len(modules)],
                     'production_refinement_module_changed', 409)
+            from .film_pose_library import enabled as pose_enabled
+            has_pose = pose_enabled(package['input_document'])
             module_binding = module_op.get('library_binding', original.get('library_binding'))
             if not modules:
                 binding = module_binding
@@ -139,6 +142,11 @@ class ProductionRefinementDriver:
                 module_sha256=snapshot['module_sha256'][request['module_targets'][len(modules)]['module_id']],
                 resource_references=deepcopy(original.get('resource_references', [])),
                 resource_authoring=deepcopy(original.get('resource_authoring'))))
+            if has_pose:
+                index = len(modules) - 1
+                scene = request['film']['scenes'][index]
+                pose_shots.append(dict(index=index, start_seconds=scene['start_seconds'],
+                    end_seconds=scene['end_seconds']))
             for key in ('cross_shot_references', 'layer_manifests', 'production_timeline_sha256', 'art_lock',
                         'art_direction', 'require_online_character'):
                 if key in original:
@@ -164,6 +172,8 @@ class ProductionRefinementDriver:
         if request.get('production_timeline_sha256'):
             result['production_timeline_sha256'] = deepcopy(
                 request['production_timeline_sha256'])
+        if pose_shots:
+            result['pose_character_shots'] = pose_shots
         if goals:
             result['shot_objectives'] = goals
         if len(overlays) == 1:
@@ -217,6 +227,12 @@ class ProductionRefinementDriver:
             return self._verification_goal(context['verification_findings'], context.get('verification_scope'))
         goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
+        if context.get('pose_character_shots'):
+            spans = '；'.join(f"第{s['index'] + 1}镜 {s['start_seconds']:.3f}–{s['end_seconds']:.3f}秒"
+                             for s in context['pose_character_shots'])
+            goal += ('\n人物姿态镜头：' + spans[:1200] + '。仅据当前已供样帧检查这些镜头与前后镜的动作朝向、'
+                     '持物手和道具归属、接触或放手及动作接续；允许局部入镜。前后状态或接触时刻没有画面证据时'
+                     '明确记为证据不足，不推测完整连续运动或因姿态报告存在而判通过。')
         revision = context.get('review_goal_revision')
         if revision == CONTINUITY_REVIEW_GOAL_REVISION:
             goal = CONTINUITY_REVIEW_GUIDANCE + goal

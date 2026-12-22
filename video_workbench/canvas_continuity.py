@@ -20,13 +20,18 @@ def bind_calls(run, item, package, evidence):
         item['character_calls'] = dict(status='not_referenced', input_sha256=package['input_sha256'],
             module_version_id=item['module_version_id'])
         return
+    from .film_pose_library import enabled, validate_binding
     if evidence is None:
+        require(not enabled(package['input_document']), 'film_pose_evidence_invalid', 409)
         item['character_calls'] = dict(status='unknown')
         return
     require(evidence.get('schema') == 'canvas-character-calls.v1'
             and evidence.get('input_sha256') == package['input_sha256']
             and evidence.get('module_sha256') == digest(package['result']['module']),
             'character_calls_changed', 409)
+    if enabled(package['input_document']):
+        core = package['input_document']
+        validate_binding(core, evidence)
     item['character_calls'] = dict(status='verified', lock_sha256=run['art_lock_sha256'],
         module_version_id=item['module_version_id'], receipt=deepcopy(evidence), sha256=digest(evidence))
 

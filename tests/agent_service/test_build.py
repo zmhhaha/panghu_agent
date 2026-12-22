@@ -13,7 +13,7 @@ from agent_service.build_image import BuildError, PYTHON_BASE, build, immutable_
 
 
 PREVIEW_FILES = (
-    'hyperframes_film_realm_guard.mjs', 'film_composition.mjs',
+    'hyperframes_film_realm_guard.mjs', 'film_composition.mjs', 'film_pose.mjs',
     'vendor/three.module.min.js', 'vendor/three.LICENSE.txt',
     'vendor/anime_timeline.mjs', 'vendor/anime.esm.min.js', 'vendor/animejs.LICENSE.txt',
 )
@@ -59,7 +59,16 @@ def animation_profile_bundles():
         video_joint_plan_editorial as editorial,
         video_joint_plan_mixed as mixed_joint, video_animation_film_module_mixed as mixed_film,
         video_resource_plan_mixed as mixed_resource)
+    studio = Path(__file__).parents[2] / 'agent_service/resources/video-art-studio-v1'
+    def verified_studio():
+        raw = (studio / 'manifest.json').read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == '8640d4d6c7c2934b6c8b69722f9c937042210f488765c88142e2005b2f3d082e'
+        rows = json.loads(raw)['local_files']
+        files = {row['path']: (studio / row['path']).read_bytes() for row in rows}
+        assert all(hashlib.sha256(files[row['path']]).hexdigest() == row['sha256'] for row in rows)
+        return files
     return (
+        (studio, frozenset({'CONTRACT.md'}), verified_studio),
         (editorial.BUNDLE_ROOT, editorial.BUNDLE_FILES, editorial.verified_bundle),
         (mixed_joint.BUNDLE_ROOT, mixed_joint.BUNDLE_FILES, mixed_joint.verified_bundle),
         (mixed_joint.bundle_root('video-joint-plan-v8'), mixed_joint.BUNDLE_FILES,
@@ -518,6 +527,8 @@ def test_pi_build_copies_only_neutral_context_and_passes_donor_as_one_argument(s
         'agent_service/film_preview_assets/' + name for name in PREVIEW_FILES}
     from agent_service.profiles.video_motion import BUNDLE_REVISION as MOTION_REVISION
     assert set(name for name in runner.names if "/resources/" in name) == set(evaluation_runtime_resources(service)) | {
+        'agent_service/resources/video-art-studio-v1/manifest.json',
+        'agent_service/resources/video-art-studio-v1/CONTRACT.md',
         "agent_service/resources/workspace-text-v1/CONTRACT.md",
         "agent_service/resources/workspace-text-v1/manifest.json",
         "agent_service/resources/video-workbench-v1/manifest.json",

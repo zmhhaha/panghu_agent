@@ -73,6 +73,7 @@
 
 | 主题 | 证据入口 |
 | --- | --- |
+| 正式 Canvas 角色动作与预演 | [动作约束与复核](canvas-pose-evidence.md)、[绘制 API](film-pose-api.md)、[本地验证记录](canvas-pose-validation.md) |
 | 《落笔成真》首段手臂动作与抽帧盲评 | [2026-12-22 复盘](luobi-arm-motion-review-20261222.md)、[脱敏证据摘要](evidence/luobi-arm-motion-20261222.json)；两版来源、二维几何与同预算取样诊断，不代表人工动作采用 |
 | 视频学习产品与浏览器技术证据 | [2026-11-18 验证记录](video-learning-validation-20261118.md)、[精简回执](evidence/video-learning-20261118.json)；内部参考范围，WikiSkill 仅离线兼容、未发布 |
 | 主线合并、文档与临时产物整理 | [2026-11-16 收尾记录](mainline-cleanup-20261116.md) |

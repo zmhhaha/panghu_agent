@@ -1,6 +1,6 @@
 // Pi author-only, attempt-local visual feedback. The host owns all rendering.
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, lstatSync, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -11,6 +11,46 @@ const need = (ok, code = 'film_preview_invalid_arguments') => { if (!ok) throw E
 const active = signal => need(!signal?.aborted, 'film_preview_cancelled');
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
   && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && b.nlink === 1;
+const usesPose = task => task.constraints?.online_characters?.required === true
+  && Object.hasOwn(task.assets ?? {}, 'assets/film_pose.mjs')
+  && !(task.art_direction?.assets ?? []).some(asset => asset.kind === 'character');
+
+const POSE_INSTRUCTIONS = `
+This required Canvas character scene admits assets/film_pose.mjs. Declare it in module.assets.
+The host checks every local frame at 24 fps; only requested frames produce screenshots.
+Import and use the trusted helper, including frame.local_frame for random-access final rendering:
+import {createCharacter,drawPoseLayers} from '/project/assets/film_pose.mjs';
+const rig=createCharacter({id:'actor',limbs:{arm:{lengths:[40,38],anchor:[0,0],side:1,joint:[.04,2.8]}}});
+// One required actor source binds automatically. For multiple locked sources, each rig must
+// set source:'assets/.../character.mjs' to its own exact constraints.online_characters path.
+const segment=(ctx,s)=>{ctx.beginPath();ctx.moveTo(...s.a);ctx.lineTo(...s.b);ctx.stroke();};
+const hand=(ctx,s)=>{ctx.beginPath();ctx.arc(...s.point,3,0,Math.PI*2);ctx.fill();};
+// Inside renderAt(frame), after clearing your attached Canvas:
+const p=rig.solve('arm',{frame:frame.local_frame,root:[80,80],target:[135,110],
+  layers:{upper:-1,lower:1,end:2},contact:{id:'shared_pen',point:[135,110],
+    phase:frame.local_frame===0?'attach':'hold'}});
+rig.draw(p,{upper:segment,lower:segment,end:hand},ctx);
+// Instead of rig.draw, insert body/props between solved arm segments:
+drawPoseLayers(ctx,[{pose:p,part:'upper',draw:segment},{layer:0,draw:ctx=>drawBody(ctx)},
+  {pose:p,part:'lower',draw:segment},{pose:p,part:'end',draw:hand}]);
+Use exactly one of those draw paths. The example lines/circles demonstrate the interface only:
+preserve the locked character's original artwork and body; never replace it with this stick figure.
+Adapt callbacks to that artwork and call its locked draw function in the same frame as rig drawing.
+Use the real Canvas 2D context on a canvas under mount(root). A native low-resolution work canvas
+is allowed when you actually drawImage it onto that mounted canvas during the same frame.
+Plain objects with drawing method names and unrelated offscreen canvases are not drawing evidence.
+Each character must draw all three callbacks of every solved limb in each frame, or explicitly
+rig.hold({kind:'offscreen',reason:'actor leaves this camera',frame:frame.local_frame});
+Do not solve/draw and hold the same character in one frame. Other hold kinds are closeup and still;
+still requires an earlier complete drawing. Offscreen/closeup require visual inspection; an entire
+scene of holds is geometry_unobserved, never a verified joint-motion result.
+Share the same root/rotation and projection across all limbs of one actor in each frame.
+Actors sharing a contact id must agree on both model-space and projected visible contact positions.
+Use a shared hand/prop contact point with phases attach, hold, release; draw the prop once there.
+Move the shoulder or prop when unreachable; keep upper/lower/end segment geometry from the solver.
+Fix blocking pose errors and missing frames in output.json, then preview the revision. Reports use
+zero-based local frame and code to locate issues. pose_report.risks request visual inspection and
+improvement but do not automatically reject delivery; events preserve observed contact changes.`;
 
 async function fixedFile(file, limit, signal) {
   active(signal);
@@ -69,7 +109,8 @@ async function clock(root, signal) {
   need(length >= 1 && length <= 1440, 'film_preview_clock_invalid');
   const planned = (task.art_direction?.scene_plan?.shots ?? [])
     .map(shot => Math.min(length - 1, Math.round(shot.at * length)));
-  return { start, length, planned, ids: new Set((task.art_direction?.assets ?? []).map(asset => asset.id)) };
+  const pose = usesPose(task);
+  return { start, length, planned, pose, ids: new Set((task.art_direction?.assets ?? []).map(asset => asset.id)) };
 }
 
 function span(first, last, max) {
@@ -84,14 +125,14 @@ function overview({length, planned}) {
   return span(0, points.length - 1, 6).map(i => points[i]);
 }
 
-async function render(root, output_sha256, frames, signal, components) {
+async function render(root, output_sha256, frames, signal, components, pose = false) {
   const address = path.join(root, '.film-preview.sock');
   need((await fs.lstat(address)).isSocket(), 'film_preview_unavailable');
   active(signal);
   const raw = await new Promise((resolve, reject) => {
     const socket = net.createConnection(address);
     const abort = () => finish('film_preview_cancelled');
-    const timer = setTimeout(() => finish('film_preview_timeout'), 33000);
+    const timer = setTimeout(() => finish('film_preview_timeout'), pose ? 123000 : 33000);
     function finish(error, result) {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
@@ -106,7 +147,7 @@ async function render(root, output_sha256, frames, signal, components) {
     socket.setEncoding('utf8');
     socket.on('data', chunk => {
       received += chunk;
-      if (received.length > MiB + 4096) return finish('film_preview_response_too_large');
+      if (received.length > MiB + 16384) return finish('film_preview_response_too_large');
       if (received.includes('\n')) finish(null, received);
     });
     signal?.addEventListener('abort', abort, { once: true });
@@ -129,6 +170,13 @@ async function render(root, output_sha256, frames, signal, components) {
 
 export default function (pi) {
   const root = process.cwd(), output = path.join(root, 'output.json');
+  let poseInstructions = '';
+  try {
+    const input = path.join(root, 'inputs', 'animation-film-module-input.json');
+    const info = lstatSync(input);
+    if (info.isFile() && info.size > 0 && info.size <= 4 * MiB
+        && usesPose(JSON.parse(readFileSync(input, 'utf8')))) poseInstructions = POSE_INSTRUCTIONS;
+  } catch { /* The authoritative read_inputs/clock validation reports missing or invalid inputs. */ }
   const checkpoints = new Map();
   let current, timing, busy = false, left = 24, bytesLeft = 3 * MiB;
   const integer = { type: 'integer', minimum: 0, maximum: 1439 };
@@ -203,12 +251,25 @@ export default function (pi) {
   async function inspect(frames, signal, components) {
     need(frames.length <= left && bytesLeft > 0, 'film_preview_image_budget_exhausted');
     const bytes = await fixedFile(output, 6 * MiB, signal), digest = sha(bytes);
-    const result = await render(root, digest, frames, signal, components);
+    const result = await render(root, digest, frames, signal, components, timing.pose && !components);
     need(sha(await fixedFile(output, 6 * MiB, signal)) === digest, 'film_preview_file_changed');
     active(signal);
     const label = components ? 'study (row order) ' + components.join(', ') : 'current';
     const samples = frames.map((frame, i) => ({ frame, label, data: result.images[i] }));
     const details = { remaining: result.remaining };
+    if (timing.pose && !components) {
+      const report = result.pose_report;
+      need(report && typeof report === 'object' && !Array.isArray(report)
+        && Object.keys(report).sort().join(',') === 'errors,events,frames,risks'
+        && report.frames === timing.length
+        && ['errors', 'risks', 'events'].every(key => Array.isArray(report[key]) && report[key].length <= 24
+          && report[key].every(row => row && typeof row === 'object' && !Array.isArray(row)
+            && Object.keys(row).sort().join(',') === 'code,frame' && isFinite(row.frame)
+            && Number.isInteger(row.frame) && row.frame >= 0 && row.frame < timing.length
+            && typeof row.code === 'string' && /^[a-z0-9_]{1,40}$/.test(row.code)))
+        && report.errors.length === 0, 'film_preview_bad_pose_report');
+      details.pose_report = report;
+    }
     if (components) details.components = components;
     if (timing.ids.size) {
       need(Array.isArray(result.painted) && result.painted.every(id => timing.ids.has(id)),
@@ -239,7 +300,7 @@ When art_direction is supplied, stage scene_plan.action and blocking according t
 shots[].at is normalized scene progress. Inspect hard poses and both sides of cuts. If an action reads
 poorly, reblock the camera, cut or change shot size within this scene, respecting explicit user limits.
 Keep approved speech, timing, action and boundary continuity. Compare matching frames before/after and
-explain the final shot plan, cut frames and any changes in strategy.`, {},
+explain the final shot plan, cut frames and any changes in strategy.` + poseInstructions, {},
     (_, signal) => inspect(overview(timing), signal));
   register('inspect_frames', `Preview 1–6 increasing zero-based local frames at 24 fps including silence.
 For art_direction.assets use Canvas. Put each new scene or prop in a self-contained

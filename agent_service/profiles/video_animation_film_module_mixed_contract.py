@@ -197,6 +197,9 @@ def validate_module(module, *, context=None, role='scene'):
             require(module['engine'] == 'canvas'
                 and set(characters['sources']) <= set(module['assets']),
                 'film_module_character_required', 409)
+            from ..film_pose import POSE_ASSET, pose_required
+            if pose_required(context, module['engine']):
+                require(POSE_ASSET in module['assets'], 'film_module_pose_required', 409)
         if role == 'scene' and context.get('art_direction', {}).get('assets'):
             paths = art_paths(context)
             require(module['engine'] == 'canvas' and module['entry'] not in paths.values(),

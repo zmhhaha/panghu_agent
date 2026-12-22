@@ -286,6 +286,15 @@ class FilmCreationStore:
             if name in assets and assets[name] != raw:
                 require(False, 'series_art_file_collision', 409)
             assets[name] = raw
+        from .film_pose_library import ASSET, enabled, restore_asset
+        for operation_id in operation_ids:
+            operation = self._read(db, 'module', operation_id, owner)
+            document = operation['document']
+            core = document.get('core_task', document)
+            if enabled(core):
+                raw = restore_asset(operation.get('pose_asset_source'), core)
+                require(ASSET not in assets or assets[ASSET] == raw, 'film_pose_asset_collision', 409)
+                assets[ASSET] = raw
         return assets
 
     def _art_assets_for_lock(self, lock):
@@ -942,6 +951,8 @@ class FilmCreationStore:
                     if name in available_assets and available_assets[name] != raw:
                         require(False, 'series_art_file_collision', 409)
                     available_assets[name] = raw
+            if request.get('require_online_character') is not True:
+                available_assets.pop('assets/film_pose.mjs', None)
             from .character_drawing import drawing_assignment
             engines = choice_engines(spatial_offer['choices'])
             drawing = (True if canvas_revision is not None or canvas_candidate == 'promotion' else drawing_assignment(
@@ -999,6 +1010,13 @@ class FilmCreationStore:
                     from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
                     require(self.configuration['profile_revision'] in FILM_SHOT_REVISIONS,
                             'film_module_character_preview_required', 409)
+            pose_source = None
+            from agent_service.profiles.video_animation_film_module_mixed_contract import character_study
+            if ((core['constraints'].get('online_characters') or {}).get('required') is True
+                    and not character_study(core)):
+                from .film_pose_library import ASSET, freeze_asset
+                pose_source = freeze_asset()
+                core['assets'][ASSET] = hashlib.sha256(pose_source.encode('utf-8')).hexdigest()
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)
@@ -1023,6 +1041,8 @@ class FilmCreationStore:
                 film_sha256=request['film_sha256'], predecessor_version_id=request['predecessor_version_id'],
                 version_id=None, input_ref=None, job_id=None, submit_attempted=False, cancel_requested=False,
                 cancel_attempts=0, next_cancel_at=0, stop_proven=False)
+            if pose_source is not None:
+                op['pose_asset_source'] = pose_source
             if character_revision is not None:
                 op['author_profile_revision'] = character_revision
             if canvas_revision is not None:
@@ -1313,6 +1333,9 @@ class FilmCreationStore:
                 *(row['path'] for row in descriptor['manifest']['frames'])}
             require(required <= set(package['result']['module']['assets']),
                 'film_resource_not_declared_by_module', 409)
+        from .film_pose_library import ASSET, enabled
+        if enabled(package['input_document']):
+            require(ASSET in package['result']['module']['assets'], 'film_pose_asset_not_declared', 409)
         return package
 
     @staticmethod
