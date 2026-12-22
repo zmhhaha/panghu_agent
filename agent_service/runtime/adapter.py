@@ -31,7 +31,7 @@ from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
 from ..pi_cage import PI_PACKAGE, PI_VERSION, PI_CLI, verify_runtime
 
 COMPACTOR_PATH = Path(__file__).with_name("jsonl_compactor.mjs")
-COMPACTOR_SHA256 = "7d7b158694e9b2eca70770ca657d3e945e3f2998c5f8328d4f193de1b426c791"
+COMPACTOR_SHA256 = "a6c4a583c0f8e4790260913597c9028df3efb42d60727d644dff887632db9d22"
 RUNTIME_VERSION_PROBE_TIMEOUT_SECONDS = 60.0
 OUTPUT_STAT_KEYS = frozenset({"raw_bytes", "raw_lines", "raw_max_line_bytes", "output_bytes",
                               "output_lines", "output_max_line_bytes", "message_updates", "tool_updates"})
@@ -816,7 +816,7 @@ class PiRuntime:
                 if event_type == "runtime_stream_error":
                     code = event.get("code")
                     if not s.compact_events or code not in {"runtime_output_limit", "runtime_raw_output_limit",
-                            "runtime_output_line_limit", "runtime_event_limit", "runtime_protocol_error"}:
+                            "runtime_output_line_limit", "runtime_raw_line_limit", "runtime_event_limit", "runtime_protocol_error"}:
                         code = "runtime_protocol_error"
                     raise RuntimeExecutionError(code, "Pinned Pi event transport exceeded its bound or protocol")
                 if event_type == "runtime_launcher_error":

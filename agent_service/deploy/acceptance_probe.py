@@ -737,7 +737,8 @@ def _candidate_failure(error):
             'runtime_not_ready', 'configuration_missing', 'process_safety_unverified',
             'runtime_busy', 'runtime_error', 'unsafe_workspace', 'cancelled', 'timed_out',
             'runtime_protocol_error', 'runtime_idle_timeout', 'runtime_output_limit',
-            'runtime_raw_output_limit', 'runtime_exit', 'event_sink_error', 'model_mismatch',
+            'runtime_raw_output_limit', 'runtime_raw_line_limit', 'runtime_output_line_limit',
+            'runtime_event_limit', 'runtime_exit', 'event_sink_error', 'model_mismatch',
             'model_error', 'model_http_transient'}:
         value['runtime_error_code'] = error.code
     return value

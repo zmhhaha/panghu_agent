@@ -17,7 +17,7 @@ _STAGES = frozenset({'check_settings', 'validate_request', 'prepare_workspace',
     'freeze_manifest', 'sign_result'})
 _CODES = frozenset({'cancelled', 'timed_out', 'runtime_not_ready', 'runtime_busy',
     'runtime_exit', 'runtime_protocol_error', 'runtime_idle_timeout', 'runtime_output_limit',
-    'runtime_raw_output_limit', 'runtime_output_line_limit', 'runtime_event_limit',
+    'runtime_raw_output_limit', 'runtime_raw_line_limit', 'runtime_output_line_limit', 'runtime_event_limit',
     'process_safety_unverified', 'model_error', 'model_http_transient', 'model_mismatch',
     'runtime_error', 'unsafe_workspace', 'configuration_missing', 'invalid_timestamp',
     'invalid_native_request', 'invalid_native_output', 'invalid_profile_provenance',
