@@ -946,13 +946,30 @@ class FilmCreationStore:
                     f'and the corresponding module.files key, for example {path}.')
                 instruction = '\n\n'.join(filter(None, (instruction, guidance)))
             available_assets = self._assets_for_operations(db, owner, resource_dependencies)
+            from .production_terminal_module_retry import frozen_child
+            frozen_retry = frozen_child(db, owner, project_id, scene_id, request, idem)
+            legacy_retry = None
+            retry_pose_source = None
+            if frozen_retry is not None:
+                original, _ = frozen_retry
+                from .film_pose_library import ASSET, enabled, restore_asset
+                if enabled(original['document']):
+                    legacy_retry = original['document']
+                    retry_pose_source = original.get('pose_asset_source')
+                    retry_pose_asset = restore_asset(retry_pose_source, legacy_retry)
             if art_lock is not None:
                 for name, raw in self._art_assets_for_lock(art_lock).items():
                     if name in available_assets and available_assets[name] != raw:
                         require(False, 'series_art_file_collision', 409)
                     available_assets[name] = raw
-            if request.get('require_online_character') is not True:
-                available_assets.pop('assets/film_pose.mjs', None)
+            # Dependencies may restore an older shot for replay, but never grant
+            # its pose protocol to a newly commissioned author or revision.
+            available_assets.pop('assets/film_pose.mjs', None)
+            if legacy_retry is not None:
+                # Only a receipt-authorized retry may reconstruct the retired
+                # framework fields. The exact core guard below still compares
+                # every newly resolved user, clock, asset and continuity byte.
+                available_assets[ASSET] = retry_pose_asset
             from .character_drawing import drawing_assignment
             engines = choice_engines(spatial_offer['choices'])
             drawing = (True if canvas_revision is not None or canvas_candidate == 'promotion' else drawing_assignment(
@@ -1002,21 +1019,28 @@ class FilmCreationStore:
                         'direction_preview_required', 409)
                 core['art_direction'] = resolve(self, db, owner, project_id, request)
                 core = validate_core_task(core)
+            from agent_service.profiles.video_animation_film_module_mixed_contract import character_study
             if art_lock is not None:
                 from .art_library import attach_series_art
+                from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_PROFILE_REVISION
                 core = attach_series_art(core, art_lock, assets=available_assets,
-                    require_online_character=request.get('require_online_character', False))
+                    require_online_character=request.get('require_online_character', False),
+                    shot_staging=(legacy_retry is None
+                        and self.configuration['profile_revision'] == FILM_SHOT_PROFILE_REVISION
+                        and not character_study(core)))
+                if legacy_retry is not None:
+                    core['constraints'].pop('observed_character_calls_required', None)
                 if 'online_characters' in core['constraints']:
                     from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
                     require(self.configuration['profile_revision'] in FILM_SHOT_REVISIONS,
                             'film_module_character_preview_required', 409)
-            pose_source = None
-            from agent_service.profiles.video_animation_film_module_mixed_contract import character_study
-            if ((core['constraints'].get('online_characters') or {}).get('required') is True
-                    and not character_study(core)):
-                from .film_pose_library import ASSET, freeze_asset
-                pose_source = freeze_asset()
-                core['assets'][ASSET] = hashlib.sha256(pose_source.encode('utf-8')).hexdigest()
+            if legacy_retry is None and any('assets/film_pose.mjs' in module.get('assets', ()) for module in
+                   (base_module or {}, (predecessor or {}).get('module', {}))):
+                core['scene']['instruction'] += (
+                    '\nHistorical source is read-only continuity reference. Its film_pose dependency '
+                    'is unavailable. Recreate the current shot with admitted assets and your chosen '
+                    'drawing or algorithms; preserve required appearance, states and clock. '
+                    'Preview the final draft.')
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)
@@ -1041,8 +1065,8 @@ class FilmCreationStore:
                 film_sha256=request['film_sha256'], predecessor_version_id=request['predecessor_version_id'],
                 version_id=None, input_ref=None, job_id=None, submit_attempted=False, cancel_requested=False,
                 cancel_attempts=0, next_cancel_at=0, stop_proven=False)
-            if pose_source is not None:
-                op['pose_asset_source'] = pose_source
+            if retry_pose_source is not None:
+                op['pose_asset_source'] = retry_pose_source
             if character_revision is not None:
                 op['author_profile_revision'] = character_revision
             if canvas_revision is not None:

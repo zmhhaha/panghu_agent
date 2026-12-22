@@ -110,6 +110,7 @@ class ProductionRefinementDriver:
             goals = frozen_shot_objectives(request['film'], project)
         modules = []
         pose_shots = []
+        performance_shots = []
         binding = None
         for version_id in request['module_version_ids']:
             package = self.film.module_package(owner, version_id)
@@ -133,6 +134,11 @@ class ProductionRefinementDriver:
                     'production_refinement_module_changed', 409)
             from .film_pose_library import enabled as pose_enabled
             has_pose = pose_enabled(package['input_document'])
+            from .character_motion_review import required_performance
+            if required_performance(package['input_document'], original):
+                scene = request['film']['scenes'][len(modules)]
+                performance_shots.append(dict(index=len(modules), start_seconds=scene['start_seconds'],
+                    end_seconds=scene['end_seconds']))
             module_binding = module_op.get('library_binding', original.get('library_binding'))
             if not modules:
                 binding = module_binding
@@ -174,6 +180,13 @@ class ProductionRefinementDriver:
                 request['production_timeline_sha256'])
         if pose_shots:
             result['pose_character_shots'] = pose_shots
+        if performance_shots:
+            from .character_motion_review import VISUAL_MOTION_REVIEW
+            result.update(actor_motion_review=VISUAL_MOTION_REVIEW, performance_character_shots=performance_shots)
+        if pose_shots or performance_shots or any(module.get('require_online_character') for module in modules):
+            # Freeze the wording with this review. Existing sampling intents must replay byte-for-byte.
+            from .film_direction import ACTOR_STAGING_REVIEW
+            result['actor_staging_review'] = ACTOR_STAGING_REVIEW
         if goals:
             result['shot_objectives'] = goals
         if len(overlays) == 1:
@@ -223,10 +236,18 @@ class ProductionRefinementDriver:
             state_windows=frozen_state_windows(snapshot, shots, fps))
 
     def _timeline_goal(self, context):
+        staging = context.get('actor_staging_review')
         if 'verification_findings' in context:
-            return self._verification_goal(context['verification_findings'], context.get('verification_scope'))
+            return self._verification_goal(context['verification_findings'], context.get('verification_scope'),
+                                           actor_staging=bool(staging or context.get('actor_motion_review')))
         goal = ('检查这条完整表达的可见构图、因果清晰度与镜头衔接。只依据提供的有序抽帧指出可核对问题，'
                 '不能声称连续播放或听过音频；不因存在限制而编造问题。整片目标：' + context['film']['understanding_goal'])
+        if staging and not context.get('actor_motion_review'):
+            goal = staging + '\n' + goal
+        if motion := context.get('actor_motion_review'):
+            spans = '；'.join(f"第{s['index'] + 1}镜 {s['start_seconds']:.3f}–{s['end_seconds']:.3f}秒"
+                             for s in context['performance_character_shots'])
+            goal = motion + '\n人物表演镜头：' + spans[:1200] + '。\n' + goal
         if context.get('pose_character_shots'):
             spans = '；'.join(f"第{s['index'] + 1}镜 {s['start_seconds']:.3f}–{s['end_seconds']:.3f}秒"
                              for s in context['pose_character_shots'])
@@ -492,12 +513,19 @@ class ProductionRefinementDriver:
         return findings
 
     @staticmethod
-    def _verification_goal(findings, scope=None):
-        goal = ('仅复核下列选中问题。对每条问题，若修订版在原证据时间附近抽帧能支持结论，'
-                '用 resolved-、persists- 或 uncertain- 加上原问题 ID 作为 issue_id。'
-                '引用相应的新证据帧，在 problem 写下观察。缺少对应抽帧或无法判断时保留不确定。'
-                '不要将未出现的问题当作已解决。选中问题\n'
-                + json.dumps(findings, ensure_ascii=False, separators=(',', ':')))
+    def _verification_goal(findings, scope=None, *, actor_staging=False):
+        if actor_staging:
+            # Stay within the same admission budget as verification_findings.
+            prompt = ('仅复核选中问题。尊重明确要求和已建立的连续性，允许等效表演。'
+                      '按有序帧核对关节连接、接触碰撞、遮挡层次与自然表演。'
+                      '用 resolved-、persists- 或 uncertain- 加原问题 ID 作 issue_id。'
+                      '在 problem 记录原时刻附近新帧的观察。缺帧记证据不足，未见不等于解决。选中问题\n')
+        else:
+            prompt = ('仅复核下列选中问题。对每条问题，若修订版在原证据时间附近抽帧能支持结论，'
+                      '用 resolved-、persists- 或 uncertain- 加上原问题 ID 作为 issue_id。'
+                      '引用相应的新证据帧，在 problem 写下观察。缺少对应抽帧或无法判断时保留不确定。'
+                      '不要将未出现的问题当作已解决。选中问题\n')
+        goal = prompt + json.dumps(findings, ensure_ascii=False, separators=(',', ':'))
         if scope:
             goal += ('\n同时查看下列镜头时间范围的实际抽帧。用 summary 简述有两侧抽帧支持的相邻镜头衔接，'
                      '以及在受影响镜头中可见的连续性或共享素材表现，引用帧 ID。将缺少样本的范围写入 limitations。'

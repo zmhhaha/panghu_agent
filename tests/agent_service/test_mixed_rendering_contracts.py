@@ -89,6 +89,24 @@ def raw_result(context, engine, techniques):
             reason='Canvas handles the authored shape without approximating it through SVG paths.'))
 
 
+def test_old_pose_base_is_read_only_and_cannot_authorize_new_output():
+    old = module_document('canvas')
+    old['assets']['assets/film_pose.mjs'] = 'a' * 64
+    draft = raw_result(old, 'canvas', ['canvas'])['module']
+    draft['assets'] = ['assets/film_pose.mjs']
+    base = C.scene_draft(draft, old)
+    core = {key: deepcopy(old[key]) for key in C.CORE_FIELDS}
+    core['base_module'] = base
+    core['assets'].pop('assets/film_pose.mjs')
+    core['constraints']['historical_pose_reference'] = True
+    assert C.validate_core_task(core)['base_module'] == base
+    with pytest.raises(ServiceError, match='film_module_resources_not_admitted'):
+        C.scene_draft(draft, core)
+    del core['constraints']['historical_pose_reference']
+    with pytest.raises(ServiceError, match='film_module_resources_not_admitted'):
+        C.validate_core_task(core)
+
+
 def test_planner_can_choose_distinct_scenes_and_rejects_old_top_level_singleton():
     context, output = plan()
     checked = J.validate_joint_plan_result(output, digest(context), context)

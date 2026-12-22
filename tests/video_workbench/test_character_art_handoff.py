@@ -93,12 +93,13 @@ def test_workbench_publication_and_film_workflow_share_the_git_repository(env, t
     assert creation._art_assets_for_lock(lock) == {f'assets/art/{SERIES}/lead/character.mjs': files['character.mjs']}
 
 
-def test_same_character_bytes_in_frozen_trial_and_production(env, tmp_path):
+@pytest.mark.parametrize('revision', ['2', '4'])
+def test_same_character_bytes_in_frozen_trial_and_production(env, tmp_path, revision):
     repo = repository(tmp_path)
     manifest, files = package()
     commit = repo.publish(manifest, files)['commit']
     lock = repo.lock(SERIES, commit)
-    creation = canvas_creation(env, repo)
+    creation = canvas_creation(env, repo, revision=revision)
     with env.store.transaction() as db:
         project = env.store._project(db, OWNER, env.project['id'])
         project['series_id'] = SERIES
@@ -117,6 +118,14 @@ def test_same_character_bytes_in_frozen_trial_and_production(env, tmp_path):
     assert doc['constraints']['online_characters'] == dict(
         required=True, sources={asset:files['character.mjs'].decode()})
     assert RUNTIME_GUIDE in doc['scene']['instruction']
+    instruction = doc['scene']['instruction']
+    if revision == '4':
+        assert 'Shot staging:' in instruction
+        assert 'unspecified anatomical left/right hands' in instruction
+        assert 'Explicit user requirements' in instruction
+        assert 'predecessor continuity' in instruction
+    else:
+        assert 'Shot staging:' not in instruction
     assert f"'/project/{asset}'" in doc['scene']['instruction']
     with env.store.transaction() as db:
         rendered = creation._assets_for_operations(db, OWNER, [op['id']])

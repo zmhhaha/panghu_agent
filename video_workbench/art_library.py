@@ -430,7 +430,8 @@ def art_guidance(lock):
     return '\n'.join(lines)
 
 
-def attach_series_art(core, lock, *, assets=None, require_online_character=False):
+def attach_series_art(core, lock, *, assets=None, require_online_character=False,
+                      shot_staging=False):
     from .mixed_rendering import validate_core_task
     lock = validate_lock(lock)
     core = validate_core_task(core)
@@ -461,17 +462,33 @@ def attach_series_art(core, lock, *, assets=None, require_online_character=False
     if require_online_character:
         require(sources, 'series_character_source_missing', 409)
         call = 'draw(ctx, frame, options)' if authored else 'drawCharacter'
-        core['scene']['instruction'] += (
-            ('\nDirected scene. ' if 'art_direction' in core else '\nFirst-shot character trial. ')
-            + 'Select Canvas and draw every locked Canvas character in '
-            f'the active scene. Call {call} in renderAt with the shot pose. Preview frames '
-            'showing the characters before submission. Use only character and built-in preview assets. '
-            'Stage the whole composition before animating. Define a readable silhouette for each '
-            'shot, with separate blocking for locomotion, interactions and reaction close-ups when '
-            'needed. Compose the set around reachable marks. Keep the actor model and the object '
-            'contact across cuts. Inspect the anticipation, contact and release in context.')
+        core['scene']['instruction'] += ('\nDirected scene. ' if 'art_direction' in core
+                                         else '\nFirst-shot character trial. ')
+        # Replace the old paragraph within its budget. Never truncate user or character instructions.
+        if shot_staging:
+            core['scene']['instruction'] += (
+                f'Canvas: call {call} in renderAt for each locked actor. Use only character and built-in '
+                'preview assets. Preview silhouette, reach, grip, release and occlusion.\nShot staging: '
+                'choose unspecified anatomical left/right hands, stance, facing and prop layout. '
+                'Screen side and depth do not identify hands. Explicit user requirements, story, physics, '
+                'cue times and proven predecessor continuity override suggestions and future drafts. '
+                'For a fixed hand, move free props or camera. Keep shoulder-elbow-wrist connected. '
+                'No chest penetration or unexplained hand swaps.')
+        else:
+            core['scene']['instruction'] += (
+                'Select Canvas and draw every locked Canvas character in '
+                f'the active scene. Call {call} in renderAt with the shot pose. Preview frames '
+                'showing the characters before submission. Use only character and built-in preview assets. '
+                'Stage the whole composition before animating. Define a readable silhouette for each '
+                'shot, with separate blocking for locomotion, interactions and reaction close-ups when '
+                'needed. Compose the set around reachable marks. Keep the actor model and the object '
+                'contact across cuts. Inspect the anticipation, contact and release in context.')
     if sources:
         core['constraints']['online_characters'] = dict(sources=sources, required=require_online_character)
+        if require_online_character:
+            # New commissions require authenticated host-observed calls even
+            # without the historical pose protocol. Frozen older inputs omit it.
+            core['constraints']['observed_character_calls_required'] = True
         if authored:
             core['constraints']['online_characters']['authored'] = authored
     require(len(core['scene']['instruction']) <= 16000,

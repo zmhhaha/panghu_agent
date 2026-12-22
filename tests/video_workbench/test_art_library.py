@@ -153,7 +153,12 @@ def test_production_run_keeps_the_locked_series_art(env):
     assert _plan(journal)['art_lock'] == lock
 
 
-def test_locked_art_files_enter_the_module_input_and_render_asset_inventory(env):
+@pytest.mark.parametrize('revision', ['1', '4'])
+def test_locked_art_files_enter_the_module_input_and_render_asset_inventory(env, revision):
+    from agent_service.contracts import digest
+    env.creation.configuration['profile_revision'] = revision
+    env.creation.configuration['sha256'] = digest({k: v for k, v in env.creation.configuration.items() if k != 'sha256'})
+    env.facade.identity = env.creation.configuration_sha256
     manifest, files = consistent([module('yiming', b'A')])
     lock = build_lock(manifest, files, commit='a' * 40, repository='https://example.test/art.git')
     class ArtRepo:
@@ -178,6 +183,8 @@ def test_locked_art_files_enter_the_module_input_and_render_asset_inventory(env)
     assert asset in task['assets']
     assert 'Frozen series art library' in task['scene']['instruction']
     assert 'yiming' in task['scene']['instruction']
+    instruction = task['scene']['instruction']
+    assert 'Shot staging:' not in instruction
     with env.store.transaction() as db:
         available = env.creation._assets_for_operations(db, OWNER, [operation['id']])
     assert available[asset] == files['characters/yiming.mjs']

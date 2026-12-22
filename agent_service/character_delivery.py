@@ -129,7 +129,8 @@ def verify_delivery(store, job, envelope, usage, files):
             return
         needs_pose = pose_required(context)
         if not character_study(context) and KEY not in (usage or {}):
-            _require(not needs_pose)
+            _require(not needs_pose and not context.get('constraints', {}).get(
+                'observed_character_calls_required'))
             return  # Frozen workers remain replayable; consumers mark the reference unknown.
         manifest = (usage or {})[KEY]
         _require(manifest['input_sha256'] == checksum)

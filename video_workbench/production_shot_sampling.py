@@ -106,6 +106,23 @@ def shot_sampling(row, prior=None):
     for n in (row.get('diagnostics') or {}).get('motion_peak_frames', ()):
         if all(abs(n - other) >= 12 for other in motion):
             motion.append(n)
+    visual_windows = []
+    if row.get('actor_motion_review') and not pose_windows:
+        manifest = row['snapshot_manifest']
+        first = max(0, manifest['shot_start_frame'] - start,
+                    (manifest.get('incoming_transition') or {}).get('end_frame', start) - start)
+        end = min(count, manifest['shot_end_frame'] - start)
+        for points, deltas, kind in ((cues, (-1, 0, 1), 'beat'), (motion, (-2, -1, 0, 1), 'motion')):
+            for n in points:
+                frames = [n + delta for delta in deltas if first <= n + delta < end]
+                if frames:
+                    visual_windows.append(dict(frame=n, kind=kind, frames=frames))
+        # A later professional pass spends the same budget on unobserved action windows.
+        ordered_windows = sorted(visual_windows, key=lambda w: set(w['frames']) <= old_frames)
+        for cue in ordered_windows:
+            if len(chosen | set(cue['frames'])) <= min(limit, 18):
+                for n in cue['frames']:
+                    add(n)
     for n in [0, count - 1, *cues]:
         add(n)
     for delta in (-1, 1):
@@ -127,6 +144,9 @@ def shot_sampling(row, prior=None):
         incomplete=missing or not set(pinned).issubset(chosen) or bool(prior_sampling.get('incomplete')))
     if pose_windows:
         result.update(pose_windows=pose_windows, uncovered_pose_windows=uncovered)
+    if visual_windows:
+        result.update(visual_motion_windows=visual_windows, uncovered_motion_windows=[
+            w for w in visual_windows if not set(w['frames']) <= chosen])
     return result
 
 

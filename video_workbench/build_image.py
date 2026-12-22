@@ -230,6 +230,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/canvas_director.py',
     'video_workbench/canvas_publication.py',
     'video_workbench/canvas_review.py',
+    'video_workbench/character_motion_review.py',
     'video_workbench/canvas_revision.py',
     'video_workbench/canvas_supplement.py',
     'video_workbench/catalog_history.py',

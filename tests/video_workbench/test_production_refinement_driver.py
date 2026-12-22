@@ -47,7 +47,39 @@ def test_real_source_media_snapshot_and_module_context_are_frozen(env, tmp_path)
     assert len(context['modules']) == 2
     assert context['configuration_sha256'] == env.creation.configuration_sha256
     assert context['review_profile'] == REVIEW_PACKED_PROFILE
+    assert 'actor_staging_review' not in context
     assert len(env.renderer.calls) == 1
+
+
+def test_staging_review_is_frozen_for_required_actor_even_without_pose_helper(env, tmp_path, monkeypatch):
+    from video_workbench.film_direction import ACTOR_STAGING_REVIEW
+    from video_workbench.character_motion_review import VISUAL_MOTION_REVIEW
+    source = baseline(env)
+    real = driver(env, tmp_path)
+    operation = real.film.operation
+
+    def actor_module(kind, *args):
+        op = operation(kind, *args)
+        if kind == 'module' and op['request']['current_scene_index'] == 0:
+            return dict(op, request=dict(op['request'], require_online_character=True))
+        return op
+
+    monkeypatch.setattr(real.film, 'operation', actor_module)
+    context = real.freeze(OWNER, env.project['id'], source)
+    assert 'pose_character_shots' not in context
+    assert context['actor_staging_review'] == ACTOR_STAGING_REVIEW
+    goal = real._timeline_goal(context)
+    assert goal.count(VISUAL_MOTION_REVIEW) == 1 and ACTOR_STAGING_REVIEW not in goal
+    assert '不能声称连续播放' in goal
+    old = dict(context)
+    old.pop('actor_motion_review')
+    old.pop('performance_character_shots')
+    assert real._timeline_goal(old).count(ACTOR_STAGING_REVIEW) == 1
+    assert '人物姿态镜头' not in goal
+    findings = [dict(id='contact', problem='穿胸', expected='握点连贯', time_seconds=[1.25])]
+    verify = real._timeline_goal(dict(context, verification_findings=findings))
+    assert '允许等效表演' in verify and 'uncertain-' in verify and '握点连贯' in verify
+    assert len(verify) <= len(real._verification_goal(findings))
 
 
 def test_revision_submits_original_exact_module_with_same_target_audio_and_predecessor(env, tmp_path):

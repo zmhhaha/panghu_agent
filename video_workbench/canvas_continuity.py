@@ -23,11 +23,25 @@ def bind_calls(run, item, package, evidence):
     from .film_pose_library import enabled, validate_binding
     if evidence is None:
         require(not enabled(package['input_document']), 'film_pose_evidence_invalid', 409)
+        require(not package['input_document']['constraints'].get(
+            'observed_character_calls_required'), 'character_calls_changed', 409)
         item['character_calls'] = dict(status='unknown')
         return
     require(evidence.get('schema') == 'canvas-character-calls.v1'
             and evidence.get('input_sha256') == package['input_sha256']
             and evidence.get('module_sha256') == digest(package['result']['module']),
+            'character_calls_changed', 409)
+    if package['input_document']['constraints'].get('observed_character_calls_required'):
+        import hashlib
+        sources = package['input_document']['constraints']['online_characters']['sources']
+        calls = evidence.get('calls')
+        require(type(calls) is list and len(calls) == len(sources)
+            and all(type(row) is dict and type(row.get('path')) is str for row in calls)
+            and {row['path'] for row in calls} == set(sources), 'character_calls_changed', 409)
+        require(all(row.get('source_sha256') == hashlib.sha256(sources[row['path']].encode()).hexdigest()
+            and type(row.get('frames')) is list and bool(row['frames'])
+            and all(type(frame) is int and frame >= 0 for frame in row['frames'])
+            and row['frames'] == sorted(set(row['frames'])) for row in calls),
             'character_calls_changed', 409)
     if enabled(package['input_document']):
         core = package['input_document']

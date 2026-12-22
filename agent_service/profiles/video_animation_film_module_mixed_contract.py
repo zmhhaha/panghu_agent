@@ -169,7 +169,7 @@ def _validate_metadata(module):
     return deepcopy(module)
 
 
-def validate_module(module, *, context=None, role='scene'):
+def validate_module(module, *, context=None, role='scene', reference=False):
     require(type(module) is dict and set(module) == _MODULE_FIELDS,
             'film_module_composable_module_required')
     metadata = _validate_metadata(module_metadata(module))
@@ -190,8 +190,14 @@ def validate_module(module, *, context=None, role='scene'):
             and module['film_sha256'] == context['film_context']['film_sha256']
             and module['scene_id'] == (context['scene']['scene_id'] if role == 'scene' else None),
             'film_module_target_mismatch', 409)
+        # A historical base is inert source, not an execution authorization.
+        # Only its retired pose dependency may be absent from the new task;
+        # ordinary output validation always checks every declared asset.
+        reference_assets = ({'assets/film_pose.mjs'} if reference and
+            context['constraints'].get('historical_pose_reference') is True else set())
         require(module['engine'] in context['constraints']['allowed_engines']
-            and set(module['assets']) <= set(context['assets']), 'film_module_resources_not_admitted', 409)
+            and set(module['assets']) <= set(context['assets']) | reference_assets,
+            'film_module_resources_not_admitted', 409)
         characters = context['constraints'].get('online_characters')
         if role == 'scene' and characters and characters['required']:
             require(module['engine'] == 'canvas'
@@ -400,7 +406,9 @@ def validate_predecessor_appearance(reference, document):
         'film_module_predecessor_appearance_assets_changed', 409)
     for value in reference['assets_sha256'].values():
         checksum(value)
-    require(all(name in document['assets'] and document['assets'][name] == value
+    require(all((name == 'assets/film_pose.mjs' and name not in document['assets']
+        and document['constraints'].get('historical_pose_reference') is True)
+        or name in document['assets'] and document['assets'][name] == value
         for name, value in reference['assets_sha256'].items()),
         'film_module_predecessor_appearance_assets_changed', 409)
     # Reuse the full source validator, including original file hashes, allowed
@@ -447,7 +455,8 @@ def validate_core_task(document):
         require(bounds['canvas_candidate'] in ('draft', 'promotion') and character_study(document),
                 'canvas_candidate_invalid')
     required_bounds = {'width', 'height', 'fps', 'duration_seconds', 'allowed_engines', 'runtime_identity'}
-    require(type(bounds) is dict and set(bounds) - {'online_characters', 'canvas_revision', 'canvas_candidate'} == required_bounds | {'spatial_rendering'},
+    require(type(bounds) is dict and set(bounds) - {'online_characters', 'canvas_revision', 'canvas_candidate',
+        'observed_character_calls_required', 'historical_pose_reference'} == required_bounds | {'spatial_rendering'},
         'film_module_constraints_invalid')
     require(all(type(bounds[key]) is int and bounds[key] == value
         for key, value in [('width', 1280), ('height', 720), ('fps', 24)]), 'film_module_constraints_invalid')
@@ -479,9 +488,23 @@ def validate_core_task(document):
     require(type(assets) is dict and len(assets) <= 128, 'film_module_assets_invalid')
     for name, sha in assets.items():
         _path(name, 'assets/'); checksum(sha)
+    if 'historical_pose_reference' in bounds:
+        previous = context['predecessor']
+        require((document['base_module'] is None or type(document['base_module']) is dict)
+            and (previous is None or type(previous) is dict and type(previous.get('module')) is dict),
+            'film_module_resources_not_admitted', 409)
+        references = (document['base_module'] or {}, (previous or {}).get('module', {}))
+        require(bounds['historical_pose_reference'] is True and 'assets/film_pose.mjs' not in assets
+            and all(type(module.get('assets', [])) is list for module in references)
+            and any('assets/film_pose.mjs' in module.get('assets', ()) for module in references),
+            'film_module_resources_not_admitted', 409)
     if 'online_characters' in bounds:
         _character_inputs(bounds['online_characters'], assets, engines=engines,
                           directed=index == 0 or 'art_direction' in document)
+    if 'observed_character_calls_required' in bounds:
+        require(bounds['observed_character_calls_required'] is True
+            and bounds.get('online_characters', {}).get('required') is True,
+            'film_module_character_invalid')
     if 'art_direction' in document:
         _art_direction(document['art_direction'], engines)
         if 'character_windows' in document['art_direction']:
@@ -533,7 +556,7 @@ def validate_core_task(document):
         else:
             validate_predecessor_appearance(context['predecessor_appearance'], document)
     if document['base_module'] is not None:
-        validate_module(document['base_module'], context=document)
+        validate_module(document['base_module'], context=document, reference=True)
     if 'canvas_revision' in bounds:
         from ..canvas_revision import validate_control
         require(character_study(document) and bool(document['art_direction'].get('character_windows')),

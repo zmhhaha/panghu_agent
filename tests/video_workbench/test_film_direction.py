@@ -21,8 +21,8 @@ def plan(source, brief, cast, **kwargs):
         for _ in source['scenes']])
 
 
-def prepare(env,lead='',publish_cast=False,late=False):
-    canvas_creation(env,None)
+def prepare(env,lead='',publish_cast=False,late=False, *, revision='2'):
+    canvas_creation(env,None,revision=revision)
     project = current_plan_fixture(env.store,env.joint,env.project,engines=('canvas',))
     studio = env.runs.directions = DirectionStudio(env.store,CharacterStudies(env.store,None))
     pid = project['id']
@@ -66,6 +66,22 @@ def test_directed_trial_freezes_same_plan_in_real_module_input(env):
     assert doc['art_direction'] == child['request']['art_direction']
     assert doc['art_direction']['assets'][0]['id'] == 'pencil'
     assert doc['art_direction']['scene_plan']['shots'][1]['camera'] == 'insert'
+    assert digest(doc) == op['input_sha256']
+
+
+def test_formal_empty_shot_has_no_performance_guidance(env):
+    _, project, _ = prepare(env, revision='4')
+    request = dict(expected_revision=project['revision'],
+        joint_plan_version_id='adopted-plan-1', audio_mode='silent', production_scope={'mode':'trial'})
+    env.runs.start(OWNER, project['id'], request, 'formal-no-art')
+    env.runs.tick()
+    child, = children(env, 'film_module_operations')
+    op = env.creation.prepare_module(child['id'], env.adapter)
+    doc = op['document']
+    instruction = doc['scene']['instruction']
+    assert 'Shot staging:' not in instruction
+    assert 'no independent performing character' in instruction
+    assert doc['art_direction'] == child['request']['art_direction']
     assert digest(doc) == op['input_sha256']
 
 
@@ -124,7 +140,7 @@ def test_adopted_actor_cannot_be_bypassed(env):
     assert not children(env,'film_module_operations')
 
 
-def ready_cast(env, monkeypatch, tmp_path, *, publish):
+def ready_cast(env, monkeypatch, tmp_path, *, publish, revision='2'):
     from video_workbench import character_studio
     from test_character_story import beat
     from test_character_art import artwork
@@ -135,7 +151,7 @@ def ready_cast(env, monkeypatch, tmp_path, *, publish):
     monkeypatch.setattr(model,'close',lambda:None,raising=False)
     monkeypatch.setattr(character_studio,'art_sheet',lambda d:b'art')
     monkeypatch.setattr(character_studio,'render_rehearsal',render)
-    studio,p,job = prepare(env,lead='painter',publish_cast=publish,late=publish)
+    studio,p,job = prepare(env,lead='painter',publish_cast=publish,late=publish,revision=revision)
     studio.studies.agent=SimpleNamespace(bind=lambda *args:model)
     pid = p['id']
     repo = repository(tmp_path)
@@ -163,8 +179,9 @@ def ready_cast(env, monkeypatch, tmp_path, *, publish):
 
 
 @pytest.mark.parametrize('publish', [False,True])
-def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path,publish):
-    p, job, _ = ready_cast(env, monkeypatch, tmp_path, publish=publish)
+@pytest.mark.parametrize('revision', ['2', '4'])
+def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path,publish,revision):
+    p, job, _ = ready_cast(env, monkeypatch, tmp_path, publish=publish, revision=revision)
     pid = p['id']
     request = dict(expected_revision=p['revision'],direction_id=job['id'],
         joint_plan_version_id='adopted-plan-1',audio_mode='silent',production_scope={'mode':'trial'})
@@ -174,6 +191,9 @@ def test_cast_rehearsal_and_selected_version_end_to_end(env,monkeypatch,tmp_path
     child, = children(env,'film_module_operations')
     doc = env.creation.prepare_module(child['id'],env.adapter)['document']
     assert ('online_characters' in doc['constraints']) == (not publish)
+    assert ('Shot staging:' in doc['scene']['instruction']) == (revision == '4' and not publish)
+    assert 'assets/film_pose.mjs' not in doc['assets']
+    assert doc['art_direction'] == child['request']['art_direction']
     assert doc['art_direction']['scene_plan']['action']==('establishing' if publish else 'lift')
     if publish:
         frozen, = children(env,'production_runs')
@@ -298,6 +318,22 @@ def test_consistency_review_and_cut_samples_include_lead_in():
     row['snapshot_manifest'] = dict(shot_start_frame=40,shot_end_frame=140,
         frame_window={'start_frame':30,'end_frame':140})
     assert {74,75,76} <= set(shot_sampling(row)['frame_indices'])
+
+
+def test_review_allows_reblocking_but_preserves_user_constraints_and_contact_evidence():
+    from video_workbench.film_direction import ACTOR_STAGING_REVIEW, review_context
+    guide = plan(dict(scenes=[0, 1]), 'ink', 'actor')
+    guide['guide']['continuity'] = '用户明确指定左手持笔'
+    guide['scenes'][1].update(actor=False, action='笔尖特写')
+    run = dict(direction=guide, direction_sha256=digest(guide))
+    first = review_context(run, 0, '取笔' * 2000)
+    text = first['visual_relation']
+    assert ACTOR_STAGING_REVIEW in text[:2200] and len(text) <= 3500
+    assert all(s in text for s in ('用户明确指定左手持笔', '未指定时', '画面左右', '无故换手', '证据不足'))
+    assert first['directed_cuts'] == [0.65]
+    second = review_context(run, 1, '笔尖')
+    assert ACTOR_STAGING_REVIEW not in second['visual_relation']
+    assert digest(guide) == run['direction_sha256']
 
 
 def test_explicit_no_cast_blocks_independent_direction_bypass_and_keeps_props():

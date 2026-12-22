@@ -8,6 +8,14 @@ from agent_service.contracts import ServiceError, digest
 from .production_layers import require
 
 
+ACTOR_STAGING_REVIEW = (
+    '仅对有表演的镜头，核对用户明示要求、剧情事实、词点时序、动作因果和前镜已建立的持物状态。'
+    '未指定时允许自主决定用哪只手、如何站位和朝向、怎样摆放可移动道具，不因偏离建议或后续草案判错。'
+    '区分人物自身左右、画面左右和镜头远近侧。按可见证据检查肩肘腕连接、躯干遮挡、握点和交接，'
+    '指出穿胸、断臂或无故换手的具体帧。缺少交接画面时记为证据不足。'
+)
+
+
 class Strict(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', str_strip_whitespace=True, allow_inf_nan=False)
 
@@ -129,7 +137,7 @@ def review_context(run,index,relation):
     last = plan['scenes'][index-1]['handoff'] if index else ''
     text = '\n'.join([relation[:950],
         '按实际可见证据检查造型、色彩、动作动机、关节与道具接触。场内机位允许调整，构图改变本身不计为缺陷。',
-        ('同景别比较双侧肩肘腕长度、袖宽和手掌大小。区分躯干遮挡与肢体缩短。检查切镜前后视线、握点和动作方向。'
+        (ACTOR_STAGING_REVIEW + '同景别比较双侧肩肘腕长度、袖宽和手掌大小。区分躯干遮挡与肢体缩短。检查切镜前后视线、握点和动作方向。'
          if scene['actor'] else ''),
         '美术要求 ' + guide['style'][:240], '连续性 ' + guide['continuity'][:180],
         '动作 ' + scene['action'][:220], '走位 ' + scene['blocking'][:180],

@@ -263,8 +263,8 @@ def verify(runs, db, run):
     _no_orphans(db, run)
 
 
-def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, document=None, operation_id=None):
-    """Check unchanged creative bytes before local child/consumer admission."""
+def frozen_child(db, owner, project_id, scene_id, request, key):
+    """Read a receipt-verified stopped parent; no creative bytes are replaced."""
     if ':terminal-retry:' not in key or not key.startswith('production-run:'):
         return
     run_id = key.split(':', 2)[1]
@@ -278,6 +278,15 @@ def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, doc
     require(row is not None); old = json.loads(row[0]); verify_failed_child(db, run, receipt, old)
     require(scene_id == receipt['scene_id'] and {k: v for k, v in request.items() if k != 'expected_revision'}
         == {k: v for k, v in old['request'].items() if k != 'expected_revision'})
+    return old, receipt
+
+
+def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, document=None, operation_id=None):
+    """Check unchanged creative bytes before local child/consumer admission."""
+    frozen = frozen_child(db, owner, project_id, scene_id, request, key)
+    if frozen is None:
+        return
+    old, receipt = frozen
     require(digest(task if task is not None else core(document)) == receipt['previous_core_task_sha256'])
     if document is not None:
         before, after = old['document']['skill_catalog'], document['skill_catalog']

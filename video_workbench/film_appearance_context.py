@@ -71,7 +71,9 @@ def predecessor_appearance_reference(core_task, package, *, placed_module=None):
         and core['film_context']['predecessor'] == expected,
         'film_appearance_reference_predecessor_mismatch', 409)
     used_assets = {name: package['input_document']['assets'][name] for name in module['assets']}
-    require(all(core['assets'].get(name) == checksum for name, checksum in used_assets.items()),
+    require(all((name == 'assets/film_pose.mjs' and name not in core['assets']
+        and core['constraints'].get('historical_pose_reference') is True)
+        or core['assets'].get(name) == checksum for name, checksum in used_assets.items()),
         'film_appearance_reference_assets_changed', 409)
     reference = dict(schema=SCHEMA, film_sha256=module['film_sha256'], scene_id=module['scene_id'],
         module_sha256=expected['module_sha256'], input_sha256=package['input_sha256'],

@@ -50,6 +50,10 @@ def test_locked_artist_has_to_paint_a_visible_surface(chromium, session, tmp_pat
         req=write(tmp_path,draft)
         reply=preview.request(req)
         assert 'images' in reply,reply
+        assert 'pose_report' not in reply
+        if place.startswith('draw('):
+            with pytest.raises(ServiceError, match='final_draft_unseen'):
+                preview.verify_final()
         preview.observe(event(req,reply))
         if place.startswith('draw('):
             preview.verify_final()

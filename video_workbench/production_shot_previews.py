@@ -15,6 +15,7 @@ from .production_layer_revision import prepare, target
 from .production_layer_producers import planned_layers
 from .production_revision_evidence import revision_instruction, revision_issues, revision_selection
 from .production_shot_sampling import revision_checks, shot_sampling
+from .character_motion_review import VISUAL_MOTION_REVIEW, required_performance, verified_performance_calls
 from .staged_preview_evidence import (
     assess_preview, preview_binding, required_beat_checks, staged_beats,
 )
@@ -161,7 +162,12 @@ class ProductionShotPreviews:
                        original_film_sha256=run['film_sha256'], status='queued',
                        baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
+            # Only new reservations opt in. Retained review intents keep their frozen wording.
+            row['character_motion_review_version'] = 'visual-1'
             calls = item.get('character_calls') or {}
+            if (verified_performance_calls(calls, version_id) and run.get('visual_cast') != 'none'
+                    and ('direction' not in run or run['direction']['scenes'][index]['actor'])):
+                row['actor_motion_review'] = VISUAL_MOTION_REVIEW
             if calls.get('status') == 'verified' and calls.get('module_version_id') == version_id:
                 receipt = calls.get('receipt') or {}
                 if 'pose_report' in receipt:
@@ -174,6 +180,10 @@ class ProductionShotPreviews:
             if 'direction' in run:
                 from .film_direction import review_context
                 row.update(review_context(run,index,row['visual_relation']))
+            elif 'pose_binding' in row:
+                # A first-shot character trial can precede the director plan.
+                from .film_direction import ACTOR_STAGING_REVIEW
+                row['visual_relation'] = ACTOR_STAGING_REVIEW + '\n' + row['visual_relation'][:3200]
             if (run.get('production_scope') or {}).get('requires_selection'):
                 row['review_stage'] = 'independent'
             placements = [cut for item, version in zip(run['items'][:index + 1], versions, strict=True)
@@ -623,6 +633,12 @@ class ProductionShotPreviews:
         from .film_pose_library import enabled, validate_binding
         package = packages[-1]
         core = package['input_document']
+        if (row.get('character_motion_review_version') == 'visual-1'
+                and run.get('visual_cast') != 'none'
+                and ('direction' not in run or run['direction']['scenes'][row['index']]['actor'])
+                and required_performance(core)):
+            # Revisions have a new version ID and cannot borrow the prior receipt.
+            row['actor_motion_review'] = VISUAL_MOTION_REVIEW
         if enabled(core):
             binding = row.get('pose_binding')
             if binding is None:
@@ -747,6 +763,18 @@ class ProductionShotPreviews:
                 options['visual_check_scope'] = (f'必检项仅使用片段内 {start:.6f} 秒起、{end:.6f} 秒前的帧。'
                                                  '若没有覆盖该镜头或指定状态的帧，记为证据不足。')
         relation = row['visual_relation']
+        if motion := row.get('actor_motion_review'):
+            from .film_direction import ACTOR_STAGING_REVIEW
+            # The new visual guidance includes these staging rules. Preserve old frozen rows as-is.
+            relation = relation.replace(ACTOR_STAGING_REVIEW, '')
+            relation = motion + '\n' + relation[:2800]
+            sampling = row.get('review_sampling') or {}
+            windows = sampling.get('visual_motion_windows', ())
+            if windows:
+                uncovered = sampling.get('uncovered_motion_windows', ())
+                relation += ('\n抽帧动作线索仅用于定位，不证明人物动作或接触已经通过。'
+                    + ('未完整覆盖的动作窗口：' + '、'.join(f"片段F{w['frame']}" for w in uncovered)[:180]
+                       if uncovered else '动作线索已含相邻有序帧，仍须逐项核对实际可见状态。'))
         if pose := row.get('pose_binding'):
             relation += ('\n宿主姿态报告仅标记动作与风险窗口，不是画面质量通过。检查接触前后、最大弯折和遮挡变化，'
                          '允许镜头仅露角色局部；缺少前中后画面时记证据不足，不能由单帧通过推断动作顺滑。'
@@ -807,7 +835,7 @@ class ProductionShotPreviews:
             return
         if row.get('review_stage') == 'recall_saved':
             # The independent response is durable before any directing notes are released.
-            if row.get('pose_binding'):
+            if row.get('pose_binding') or row.get('actor_motion_review'):
                 row['review_sampling'] = shot_sampling(row, dict(review_sampling=row['review_sampling'],
                     review_progress={}))
             row.update(review_stage='professional', review_intent=self._freeze_review(

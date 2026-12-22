@@ -68,6 +68,12 @@ def prepare_core_task(*, scene_id, title, visual_description, narration, beats, 
         film_context=deepcopy(film_context),
         target=dict(module_id=module_id, namespace=namespace, transition_target=deepcopy(transition_target)),
         assets={} if assets is None else deepcopy(assets), base_module=deepcopy(base_module))
+    # Retain exact historical source as inert reference without admitting its
+    # retired helper. The frozen marker keeps older input validation unchanged.
+    pose = 'assets/film_pose.mjs'
+    if pose not in value['assets'] and any(pose in module.get('assets', ()) for module in
+            (base_module or {}, (film_context.get('predecessor') or {}).get('module', {}))):
+        value['constraints']['historical_pose_reference'] = True
     if character_drawing:
         value['art_direction'] = study
     if canvas_candidate is not None:

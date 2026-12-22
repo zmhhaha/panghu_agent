@@ -109,6 +109,7 @@ def test_formal_character_calls_normalized_module_and_proxy_transport(execution,
     profile, preview, draft = session
     path='assets/art/canvas-author-'+'1'*32+'/character/character.mjs'
     preview.context['constraints']['online_characters'] = dict(sources={path:'export function draw(){}'}, required=True)
+    preview.context['constraints']['observed_character_calls_required'] = True
     preview.context['assets'][path]=sha256(b'export function draw(){}').hexdigest()
     draft['module']['assets'].append(path)
     base=preview._render
@@ -134,6 +135,8 @@ def test_formal_character_calls_normalized_module_and_proxy_transport(execution,
     assert usage[KEY]['module_sha256']==digest(final)
     assert 'files_sha256' in final and 'files_sha256' not in draft['module']
     files=[dict(name=RESULT_NAME,content=canonical_bytes(dict(module=final,**task)))]
+    with pytest.raises(ServiceError,match='delivery_unverified'):
+        verify_delivery(run.store,job,envelope,None,files)
     with pytest.raises(ServiceError,match='delivery_unverified'):
         verify_delivery(run.store,job,envelope,usage,files)
     send(run,[response['images']])
