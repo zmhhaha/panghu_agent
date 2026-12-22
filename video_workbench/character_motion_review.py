@@ -3,7 +3,7 @@
 from agent_service.contracts import ServiceError, digest
 
 
-VISUAL_MOTION_REVIEW = (
+LEGACY_VISUAL_MOTION_REVIEW = (
     '核对用户明示要求、剧情事实、词点时序、动作因果及前镜已建立的持物状态，允许满足原意的等效表演。'
     '未指定的用手、站位、朝向与可移动道具位置由作者决定。'
     '仅评价已供有序帧中有表演的人物及其可见局部，混剪中的空镜不做人体专项。'
@@ -15,6 +15,31 @@ VISUAL_MOTION_REVIEW = (
     '引用可见问题帧与期待结果；缺少相关前中后帧时写明未能观察的动作并记证据不足。'
     '角色锁、实际调用、源码或几何报告均不证明连续观看或画面通过。'
 )
+
+
+VISUAL_MOTION_REVIEW = LEGACY_VISUAL_MOTION_REVIEW + (
+    '对同一人物，跨动作追踪同一部位。发现疑似身体结构问题时，回看其他动作的肩肘腕、'
+    '身体体积与遮挡，结合转身和机位判断。逐处引用可见证据，说明未覆盖的动作。'
+    '这类问题在普通 issues 的 problem 开头标注【人物结构】，局部道具、颜色等问题不标。'
+)
+
+
+def structure_finding(finding):
+    """A review hint determines where to look, never whether the image passes."""
+    if finding.get('status', 'needs_revision') != 'needs_revision':
+        return False
+    text = finding.get('problem') or finding.get('observation') or finding.get('reason') or ''
+    if text.lstrip().startswith('【人物结构】'):
+        return True
+    # A reviewer may describe the defect without the optional prefix.
+    return (any(part in text for part in ('上臂', '远臂', '远肩', '袖根', '肩肘', '四肢', '肢体'))
+            and any(fault in text for fault in ('截断', '脱节', '断开', '穿出', '胸口', '遮挡异常',
+                                               '连接不清', '比例失调', '异常伸缩', '错层')))
+
+
+def structure_review(row):
+    return (row.get('character_motion_review_version') == 'visual-2'
+            and bool(row.get('actor_motion_review')) and not row.get('pose_binding'))
 
 
 def verified_performance_calls(calls, version_id):

@@ -188,6 +188,30 @@ def test_next_module_waits_for_review_and_uses_a_verified_correction(preview_flo
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize('structural', [False, True])
+def test_correction_scope_and_author_images_follow_structure_findings(preview_flow, structural):
+    from video_workbench.production_revision_evidence import revision_selection
+    flow = preview_flow
+    assert flow.advance()
+    frames = [dict(time_seconds=n/24, frame_id=str(n)) for n in (52, 124, 168, 188, 189, 198, 252)]
+    issue = dict(severity='minor', frame_ids=['168', '188', '198'],
+                 problem='【人物结构】肩臂连接异常' if structural else '纸的颜色变化')
+    sampling = dict(frame_indices=[52, 124, 168, 188, 189, 198, 252], action_cuts=[199],
+                    visual_motion_windows=[dict(kind='motion', frame=n) for n in (52, 124, 168, 252)])
+    flow.saved['original'].update(status='completed', clip={}, actor_motion_review=True,
+        character_motion_review_version='visual-2', review_sampling=sampling,
+        review_progress=dict(clip=dict(issues=[issue], frames=frames)))
+    requests = []
+    flow.worker._start_correction = lambda *args: requests.append(args[3])
+    assert flow.advance()
+    state = flow.item['shot_preview']
+    selected = revision_selection(state['revision_issues'], frames, context_frames=state.get('structure_anchors', ()))
+    assert ('124' in selected['frame_ids']) == structural
+    assert ('Other action samples' in requests[0]['instruction']) == structural
+    assert '188' in selected['frame_ids'] and '252' not in selected['frame_ids']
+    assert len(selected['frame_ids']) <= 4
+
+
 def test_revision_requires_observed_baseline_at_the_same_time():
     root = dict(review_progress=dict(clip=dict(issues=[]), comparison=dict(
         aligned_frames=[], baseline=dict(issues=[dict(severity='major')]))))

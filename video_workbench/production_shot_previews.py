@@ -14,8 +14,11 @@ from .production_preview_choice import compare
 from .production_layer_revision import prepare, target
 from .production_layer_producers import planned_layers
 from .production_revision_evidence import revision_instruction, revision_issues, revision_selection
-from .production_shot_sampling import revision_checks, shot_sampling
-from .character_motion_review import VISUAL_MOTION_REVIEW, required_performance, verified_performance_calls
+from .production_shot_sampling import revision_checks, shot_sampling, structure_anchors
+from .character_motion_review import (
+    LEGACY_VISUAL_MOTION_REVIEW, VISUAL_MOTION_REVIEW, required_performance,
+    structure_finding, structure_review, verified_performance_calls,
+)
 from .staged_preview_evidence import (
     assess_preview, preview_binding, required_beat_checks, staged_beats,
 )
@@ -163,7 +166,7 @@ class ProductionShotPreviews:
                        baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
             # Only new reservations opt in. Retained review intents keep their frozen wording.
-            row['character_motion_review_version'] = 'visual-1'
+            row['character_motion_review_version'] = 'visual-2'
             calls = item.get('character_calls') or {}
             if (verified_performance_calls(calls, version_id) and run.get('visual_cast') != 'none'
                     and ('direction' not in run or run['direction']['scenes'][index]['actor'])):
@@ -337,6 +340,11 @@ class ProductionShotPreviews:
             return False
         observations = revision_issues(observations, spatial, staged_failures)
         state['revision_issues'] = observations
+        if structure_review(first) and any(map(structure_finding, observations)):
+            # One overlay cannot establish the continuity of a whole performance.
+            repair = None
+            state['structure_anchors'] = structure_anchors(first.get('review_sampling') or {},
+                observations, first['review_progress']['clip'].get('frames', ()))
         key = 'shot-preview:' + first['id'] + ':correction'
         if repair and first['status'] == 'completed' and not any(i.get('module_version_id') for i in run['items'][index+1:]):
             if not state.get('revision_attempt_id') and not self._reserve_revision(run, item, first, observations, key):
@@ -395,6 +403,16 @@ class ProductionShotPreviews:
                 request['base_module_version_id'] = state['original_version_id']
             instruction = ('Author a fresh module addressing the verified preview observations below.' if placed
                 else 'Review the supplied server preview evidence and improve the visible issues below.')
+            if 'structure_anchors' in state:
+                instruction += (
+                    ' For the reported character structure, check the same body part throughout this shot,'
+                    ' including other gestures, before and after the cited action. Correct the shared cause'
+                    ' wherever it recurs. Preserve believable turns, camera changes, contact and acting.'
+                    ' Trace the shoulder, elbow and wrist through occlusion. Preview the affected gestures,'
+                    ' not just the flagged instant. Keep unrelated edits local.')
+                if state['structure_anchors']:
+                    instruction += (' Other action samples to check (clip frames, not confirmed defects): '
+                                    + ', '.join(map(str, state['structure_anchors'])) + '.')
             request['instruction'] += ('\n' + instruction + ' '
                 'Keep the shot clock and communication objective. Fix every listed issue. '
                 'Check contact, joints, occlusion and neighboring poses at each cited clip frame '
@@ -564,7 +582,8 @@ class ProductionShotPreviews:
             spatial = (_spatial_review(first, first['required_visual_checks'])['checks']
                        if first.get('required_visual_checks') else ())
             issues = revision_issues(_issues(output), spatial, (state.get('staged_review') or {}).get('beats', ()))
-        selection = revision_selection(issues, output['clip'].get('frames', ()))
+        selection = revision_selection(issues, output['clip'].get('frames', ()),
+                                       context_frames=state.get('structure_anchors', ()))
         frame_ids = selection['frame_ids']
         state['revision_evidence'] = dict(frame_ids=list(frame_ids),
             covered_issue_indices=selection['covered_issue_indices'],
@@ -633,12 +652,13 @@ class ProductionShotPreviews:
         from .film_pose_library import enabled, validate_binding
         package = packages[-1]
         core = package['input_document']
-        if (row.get('character_motion_review_version') == 'visual-1'
+        if (row.get('character_motion_review_version') in ('visual-1', 'visual-2')
                 and run.get('visual_cast') != 'none'
                 and ('direction' not in run or run['direction']['scenes'][row['index']]['actor'])
                 and required_performance(core)):
             # Revisions have a new version ID and cannot borrow the prior receipt.
-            row['actor_motion_review'] = VISUAL_MOTION_REVIEW
+            row['actor_motion_review'] = (VISUAL_MOTION_REVIEW
+                if row['character_motion_review_version'] == 'visual-2' else LEGACY_VISUAL_MOTION_REVIEW)
         if enabled(core):
             binding = row.get('pose_binding')
             if binding is None:

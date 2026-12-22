@@ -23,6 +23,9 @@ def compare(second, first=None, *, mandatory=False):
         if sampling['incomplete'] or actual != sampling['frame_indices'] or set(sampling['pinned']) - set(actual):
             return keep('原问题帧缺少同帧对照')
         required = second.get('revision_check_frames', {})
+        cross_action = set(sampling.get('structure_anchors', ()))
+        if cross_action and (cross_action - set(actual) or cross_action - set().union(*required.values())):
+            return keep('人物结构缺少跨动作同帧复核')
         if sampling['concerns'] and not required:
             return keep('缺少原问题复核结果')
         checks = {c['id']: c for c in new.get('visual_checks', ())}

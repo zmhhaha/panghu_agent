@@ -27,6 +27,11 @@ from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording
 
 
 ACTIVE = frozenset({'queued', 'running'})
+CHARACTER_AUTHOR_GUIDANCE = (
+    '人物先看身体朝向、体块、剪影与重心，再看细节。肩肘腕连接自然，手臂体积与长度连贯。'
+    '按画面朝向区分近臂与远臂。远肩被躯干遮挡时，远侧上臂应有相应遮挡，前臂和手可随动作自然绕出轮廓。'
+    '跨动作段保持同一空间关系，转身或机位变化时依据实际画面重新判断。'
+    '试画时对照不同动作的关节、伸展、接触与遮挡，让表演清楚自然。具体表演与绘制技术由你选择。')
 CHILD_ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
 REFERENCE_REOPEN_SCHEMA = 'video.production-reference-reopen-plan.v1'
 CHILD_TERMINAL = frozenset({'completed', 'failed', 'needs_input', 'cancelled', 'timed_out'})
@@ -1732,6 +1737,7 @@ class ProductionRunStore:
                 run['library_binding'] = deepcopy(project['joint_plan']['library_binding'])
             if configuration is not None:
                 run.update(renderer_mode=FILM_RENDERER, draft_render_source=FILM_RENDERER,
+                    character_author_guidance=CHARACTER_AUTHOR_GUIDANCE,
                     film_creation_configuration=configuration,
                     module_targets=self._module_targets(run['id'], len(run['items'])))
                 for item in run['items']:
@@ -3450,6 +3456,12 @@ class ProductionRunStore:
                     'Narration/dialogue is audio context, not an instruction to add a host, narrator avatar '
                     'or character performance. Follow the approved visible subjects, sets and props.')
         references = run.get('prepared_resource_references', {}).get(run['items'][index]['scene_id'], [])
+        # New runs freeze the actual prose. Never retrofit historical request bytes.
+        if (run.get('character_author_guidance') and result.get('require_online_character') is True
+                and run.get('visual_cast') != 'none'
+                and ('direction' not in run or run['direction']['scenes'][index]['actor'])):
+            result['instruction'] = '\n\n'.join(filter(None, (
+                result['instruction'], run['character_author_guidance'])))
         if references:
             result['resource_references'] = deepcopy(references)
         cross_shot = (run.get('cross_shot_references') or {}).get(run['items'][index]['scene_id'])

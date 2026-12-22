@@ -45,7 +45,7 @@ def revision_instruction(issues, frames, *, limit):
     raise ServiceError('production_revision_instruction_too_large', 413)
 
 
-def revision_selection(issues, frames):
+def revision_selection(issues, frames, *, context_frames=()):
     """Prioritize representative poses, then add real neighboring observations."""
     if not frames:
         return select_revision_frames(issues)
@@ -65,6 +65,11 @@ def revision_selection(issues, frames):
             selected.append(ids[0])
     anchors = list(selected)
     by_time = {n: k for k, n in times.items()}
+    # Show the author a second gesture before filling spare slots with neighbors.
+    # No cited issue loses its representative, and no new frame is synthesized.
+    for n in context_frames:
+        if n in by_time and by_time[n] not in selected and len(selected) < 4:
+            selected.append(by_time[n])
     for delta in (-1, 1):
         for anchor in anchors:
             adjacent = by_time.get(times[anchor] + delta)
@@ -73,6 +78,12 @@ def revision_selection(issues, frames):
     for anchor in select_revision_frames(ordered)['frame_ids']:
         if anchor not in selected and len(selected) < 4:
             selected.append(anchor)
+    if context_frames:
+        # The ordinary selector may repeat an already selected representative.
+        for i in ranked:
+            for frame in ordered[i]['frame_ids']:
+                if frame not in selected and len(selected) < 4:
+                    selected.append(frame)
     result = dict(schema=SCHEMA, max_frames=4)
     result['frame_ids'] = sorted(selected, key=times.get)
     result['covered_issue_indices'] = [i for i, row in enumerate(ordered) if set(row['frame_ids']).intersection(selected)]
