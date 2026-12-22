@@ -4,7 +4,7 @@ import json
 from agent_service.contracts import ServiceError, digest
 from .character_drawing import EXPRESSION_STUDY, FRAME_GUIDANCE
 from agent_service.profiles.video_animation_film_module_mixed import (
-    FILM_CHARACTER_PROFILE_REVISION, FILM_PREVIEW_PROFILE_REVISION, FILM_PREVIEW_REVISIONS,
+    FILM_CHARACTER_PROFILE_REVISION, FILM_PREVIEW_PROFILE_REVISION, FILM_PREVIEW_REVISIONS, FILM_SHOT_REVISIONS,
 )
 from .film_production_config import FILM_AUTHOR_TIMEOUTS
 from .production_film_context import freeze_production_inputs
@@ -57,8 +57,8 @@ def _timeline(db, store, owner, project):
 def freeze(db, studio, owner, project, direction, job):
     """No provider calls while the job is being authorized and signed."""
     film = studio.film
-    require(film is not None and film.enabled and film.configuration['profile_revision'] ==
-            FILM_PREVIEW_PROFILE_REVISION and 'canvas' in film.runtime_capabilities['allowed_engines'],
+    require(film is not None and film.enabled and film.configuration['profile_revision'] in FILM_SHOT_REVISIONS
+            and 'canvas' in film.runtime_capabilities['allowed_engines'],
             'direction_canvas_unavailable', 409)
     require(project.get('workflow_mode') != 'automatic' and not job['intent']['publish_cast']
             and job['intent'].get('approve_canvas') is True, 'direction_canvas_consent_required', 403)

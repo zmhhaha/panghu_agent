@@ -119,9 +119,10 @@ def test_new_task_contract_cannot_reuse_an_old_output_schema_or_profile_revision
         required_model_capabilities=list(required_model_capabilities(handler)), max_timeout_seconds=1200,
         **handler.limits.as_dict())
     with pytest.raises(ValueError): TaskContract.model_validate(fields)
-    with pytest.raises(ValueError): implementation(handler.name, '4')
-    with pytest.raises(ValueError):
-        TaskContract.model_validate(dict(fields, revision='2', output_schema=handler.output_schema))
+    with pytest.raises(ValueError): implementation(handler.name, '5')
+    for revision in ('2', '3', '4'):
+        with pytest.raises(ValueError):
+            TaskContract.model_validate(dict(fields, revision=revision, output_schema=handler.output_schema))
 
 
 def test_extended_joint_plan_budget_adds_a_binding_without_changing_the_current_route():

@@ -983,8 +983,8 @@ class FilmCreationStore:
                                 for asset in direction['assets']), 'direction_plan_invalid')
                 from .film_direction import resolve
                 from .mixed_rendering import validate_core_task
-                from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
-                require(self.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
+                require(self.configuration['profile_revision'] in FILM_SHOT_REVISIONS,
                         'direction_preview_required', 409)
                 core['art_direction'] = resolve(self, db, owner, project_id, request)
                 core = validate_core_task(core)
@@ -993,8 +993,8 @@ class FilmCreationStore:
                 core = attach_series_art(core, art_lock, assets=available_assets,
                     require_online_character=request.get('require_online_character', False))
                 if 'online_characters' in core['constraints']:
-                    from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
-                    require(self.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                    from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
+                    require(self.configuration['profile_revision'] in FILM_SHOT_REVISIONS,
                             'film_module_character_preview_required', 409)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance

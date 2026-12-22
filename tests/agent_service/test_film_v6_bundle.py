@@ -172,7 +172,8 @@ def test_known_film_bundle_still_validates_exact_task_before_bounded_gate(bundle
         _bounded_review_candidate(P.PROFILE, deepcopy(task), profile_revision='1', bundle_revision=bundle)
 
 
-@pytest.mark.parametrize(('revision', 'max_calls'), [('1', 8), (P.FILM_PREVIEW_PROFILE_REVISION, 16)])
+@pytest.mark.parametrize(('revision', 'max_calls'), [
+    ('1', 8), (P.FILM_PREVIEW_PROFILE_REVISION, 16), (P.FILM_SHOT_PROFILE_REVISION, 16)])
 def test_authority_persists_one_bounded_job_before_any_provider_or_native_execution(
         tmp_path, monkeypatch, revision, max_calls, synthetic_source_root_owner):
     import httpx

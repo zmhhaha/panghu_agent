@@ -45,7 +45,8 @@ def test_whole_film_never_reuses_legacy_agent_credentials():
     assert (value.base_url, value.revision) == ('http://film-agent', '1')
     assert 'zzzz' not in repr(value)
     credentials = {'VIDEO_FILM_MODULE_AGENT_URL': 'http://film-agent', 'VIDEO_FILM_MODULE_AGENT_TOKEN': 'z' * 40}
-    assert FilmModuleAgentSettings.from_env(credentials).revision == '2'
+    assert FilmModuleAgentSettings.from_env(credentials).revision == '4'
+    assert FilmModuleAgentSettings.from_env(dict(credentials, VIDEO_FILM_MODULE_PROFILE_REVISION='4')).revision == '4'
     assert FilmModuleAgentSettings.from_env(dict(credentials, VIDEO_FILM_MODULE_PROFILE_REVISION='2')).revision == '2'
     with pytest.raises(ValueError):
         FilmModuleAgentSettings.from_env(dict(credentials, VIDEO_FILM_MODULE_PROFILE_REVISION='3'))

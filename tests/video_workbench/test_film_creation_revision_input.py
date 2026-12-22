@@ -51,16 +51,17 @@ def reconfigure(env, *, caps=None, assets=None, profile_revision='1'):
         profile_revision=profile_revision)
 
 
-def test_preview_author_preflight_pins_submission_and_original_prompt_across_rollback(env):
+@pytest.mark.parametrize('revision,timeout', [('2', 1200), ('4', 3600)])
+def test_preview_author_preflight_pins_submission_and_original_prompt_across_rollback(env, revision, timeout):
     from agent_service.profiles import video_animation_film_module_mixed as mixed
     from video_workbench.creative_film_module_contract import validate_module_package
     old = env.creation
-    env.creation = reconfigure(env, profile_revision='2')
+    env.creation = reconfigure(env, profile_revision=revision)
     assert env.creation.configuration_sha256 != old.configuration_sha256
     peer = Peer()
-    peer.profile.update(profile=mixed.PROFILE, profile_revision='2', max_timeout_seconds=1200)
+    peer.profile.update(profile=mixed.PROFILE, profile_revision=revision, max_timeout_seconds=timeout)
     with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as client:
-        gateway = FilmModuleAgentGateway(client, env.adapter, '2')
+        gateway = FilmModuleAgentGateway(client, env.adapter, revision)
         workflow = FilmCreationWorkflow(env.creation, gateway, env.adapter, env.renderer, enabled=True,
             render_readiness=lambda: True)
         env.workflow = workflow
@@ -68,14 +69,21 @@ def test_preview_author_preflight_pins_submission_and_original_prompt_across_rol
             start_module(env)
         assert not peer.uploads and not env.creation.active_operations()
         peer.profile['required_model_capabilities'].append('vision')
+        if revision == '4':
+            peer.profile['max_timeout_seconds'] = 1200
+            with pytest.raises(ServiceError, match='film_shot_budget_unavailable'):
+                start_module(env)
+            assert not peer.uploads and not env.creation.active_operations()
+            peer.profile['max_timeout_seconds'] = timeout
         operation = start_module(env)
         workflow.tick()
         op = env.creation.operation('module', operation['id'])
-        assert op['deadline_at'] - op['created_at'] == 1200
-        assert peer.request['profile_revision'] == '2' and 600 < peer.request['timeout_seconds'] <= 1200
+        assert op['deadline_at'] - op['created_at'] == timeout
+        assert peer.request['profile_revision'] == revision
+        assert timeout - 60 < peer.request['timeout_seconds'] <= timeout
         assert peer.request['task'] == {'input_sha256': op['input_sha256']}
         rollback = FilmCreationWorkflow(old, gateway.for_profile_revision('1'), env.adapter, env.renderer)
-        assert rollback._module_gateway(op).profile_revision == '2'
+        assert rollback._module_gateway(op).profile_revision == revision
         with pytest.raises(ServiceError, match='film_creation_configuration_changed'):
             rollback._module_gateway(dict(op, submit_attempted=False))
         assert workflow._module_gateway(dict(op, configuration=old.configuration)).profile_revision == '1'
@@ -83,7 +91,7 @@ def test_preview_author_preflight_pins_submission_and_original_prompt_across_rol
     delivered = env.gateway.collect(op['job_id'], op['input_sha256'], op['document'])
     package = old.module_result_package(op, delivered)
     prompt = mixed.VideoAnimationFilmModuleMixedProfile(preview=True).build_prompt(peer.request['task'])
-    assert package['profile']['revision'] == '2'
+    assert package['profile']['revision'] == revision
     assert package['profile']['prompt_sha256'] == hashlib.sha256(prompt.encode()).hexdigest()
     assert package['profile']['instruction_revision'] == mixed.FILM_PREVIEW_INSTRUCTION_REVISION
     assert validate_module_package(package) == package

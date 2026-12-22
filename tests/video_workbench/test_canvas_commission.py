@@ -15,8 +15,8 @@ from video_workbench.character_studies import CharacterStudies
 from test_film_direction import OWNER, env, plan, children, canvas_creation, current_plan_fixture
 
 
-def setup_project(env, *, silent=True, actor=True):
-    canvas_creation(env, None)
+def setup_project(env, *, silent=True, actor=True, revision='2'):
+    canvas_creation(env, None, revision=revision)
     project = current_plan_fixture(env.store, env.joint, env.project, engines=('canvas',))
     studio = DirectionStudio(env.store, CharacterStudies(env.store, None), film=env.facade)
     pid = project['id']
@@ -35,8 +35,9 @@ def setup_project(env, *, silent=True, actor=True):
                              approve_canvas=True)
 
 
-def test_one_author_one_module_no_publication(env):
-    studio, pid, body = setup_project(env)
+@pytest.mark.parametrize('revision', ['2', '4'])
+def test_one_author_one_module_no_publication(env, revision):
+    studio, pid, body = setup_project(env, revision=revision)
     job = studio.create(OWNER,pid,body,'canvas-first')
     assert studio.create(OWNER,pid,body,'canvas-first') == job
     assert job['phase'] == 'canvas_author'
@@ -48,7 +49,7 @@ def test_one_author_one_module_no_publication(env):
     state, = studio.list(OWNER,pid)
     assert state['status']=='active', state.get('error')
     op, = children(env,'film_module_operations')
-    assert op['configuration']['profile_revision']=='2' and op['author_profile_revision']=='3'
+    assert op['configuration']['profile_revision']==revision and op['author_profile_revision']=='3'
     assert op['deadline_at']-op['created_at']==3600
     assert state['canvas_operation_id']==op['id'] and c['request_key']==op['request_key']
     core = op['document']['core_task']

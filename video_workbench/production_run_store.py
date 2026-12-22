@@ -1580,8 +1580,8 @@ class ProductionRunStore:
                 require('canvas' in rendering_route['scenes'][0]['qualities'],
                         'character_canvas_required', 409)
             if direction is not None:
-                from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
-                require(self.film_creation.configuration['profile_revision'] == FILM_PREVIEW_PROFILE_REVISION,
+                from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
+                require(self.film_creation.configuration['profile_revision'] in FILM_SHOT_REVISIONS,
                         'direction_preview_required', 409)
                 for row, route in zip(direction['scenes'], rendering_route['scenes'], strict=True):
                     if row['actor'] or row['uses']:

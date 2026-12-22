@@ -3,7 +3,7 @@
 import json
 import re
 
-from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILE_REVISION
+from agent_service.profiles.video_animation_film_module_mixed import FILM_SHOT_REVISIONS
 from .production_layers import require
 
 FRAME_GUIDANCE = ('试画和正式镜头的 draw(ctx,frame,options) 共用同一种帧对象。'
@@ -96,7 +96,7 @@ def drawing_assignment(request, revision, engines, *, correcting):
     require(type(explicit) is bool, 'film_character_drawing_invalid', 422)
     if not explicit:
         return False
-    require(revision == FILM_PREVIEW_PROFILE_REVISION and engines == ['canvas']
+    require(revision in FILM_SHOT_REVISIONS and engines == ['canvas']
             and not correcting and request.get('current_scene_index', 0) == 0
             and not any(request.get(k) for k in (
                 'art_direction', 'art_lock', 'require_online_character', 'base_module_version_id',

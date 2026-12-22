@@ -16,6 +16,7 @@ from agent_service.profiles import implementation
 from agent_service.profiles.video_animation_film_module_mixed import (
     PROFILE as FILM_PROFILE, FILM_PREVIEW_PROFILE_REVISION, FILM_PREVIEW_PROFILES,
     FILM_CHARACTER_PROFILE_REVISION, FILM_CHARACTER_TIMEOUT_SECONDS,
+    FILM_SHOT_PROFILE_REVISION, FILM_SHOT_TIMEOUT_SECONDS,
 )
 from agent_service.profiles.video_joint_plan_mixed import (
     PROFILE as JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION, JOINT_PLAN_TIMEOUT_SECONDS,
@@ -96,6 +97,8 @@ def prepare_mixed_rendering_catalog(current, *, profile, worker_image, resource_
     max_timeout_seconds = 1200 if profile == 'video.animation-film-module.v2' else 600
     if (profile, profile_revision) == (FILM_PROFILE, FILM_CHARACTER_PROFILE_REVISION):
         max_timeout_seconds = FILM_CHARACTER_TIMEOUT_SECONDS
+    if (profile, profile_revision) == (FILM_PROFILE, FILM_SHOT_PROFILE_REVISION):
+        max_timeout_seconds = FILM_SHOT_TIMEOUT_SECONDS
     if profile in STAGED_PROFILES or (profile == JOINT_PLAN_PROFILE
             and profile_revision == JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         max_timeout_seconds = JOINT_PLAN_TIMEOUT_SECONDS
@@ -192,9 +195,9 @@ def prepare_film_preview_candidate(current, *, expected_binding_id, expected_bin
         model_proxy_url='http://agent-model-proxy.agent-service.svc.cluster.local:8080/v1'):
     """Append a disabled preview route without modifying an existing contract or binding."""
     require((FILM_PROFILE, profile_revision) in FILM_PREVIEW_PROFILES, 'mixed_rendering_profile_revision_invalid')
-    character = profile_revision == FILM_CHARACTER_PROFILE_REVISION
-    source = FILM_PREVIEW_PROFILE_REVISION if character else '1'
-    source_env = FILM_PREVIEW_ENVIRONMENT_NAME if character else FILM_REVISION_ENVIRONMENT_NAME
+    from_preview = profile_revision in (FILM_CHARACTER_PROFILE_REVISION, FILM_SHOT_PROFILE_REVISION)
+    source = FILM_PREVIEW_PROFILE_REVISION if from_preview else '1'
+    source_env = FILM_PREVIEW_ENVIRONMENT_NAME if from_preview else FILM_REVISION_ENVIRONMENT_NAME
     active = registry(current).profiles().policy(FILM_PROFILE, source)
     selector = expected_binding_id, expected_binding_revision
     require(active is not None and active.enabled and active.execution_binding is not None

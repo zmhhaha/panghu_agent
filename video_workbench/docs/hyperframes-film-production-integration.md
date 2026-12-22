@@ -38,9 +38,9 @@ H.4 复用已有 Skill 协议，不另建一套包或发布系统。补齐新的
 
 ## 工作台配置
 
-正式镜头作者使用独立的 `VIDEO_FILM_MODULE_AGENT_URL` 和 `VIDEO_FILM_MODULE_AGENT_TOKEN_FILE`。工作台默认采用 `VIDEO_FILM_MODULE_PROFILE_REVISION=2`。启用前须先在 Agent 服务准入并开放 `video.animation-film-module.v2` 的修订版 2 和支持看图的模型。初制和返修共用受控预览，单次任务最长 1200 秒，仍须完成正式渲染和独立审阅。缺少该路由或视觉能力时，工作台在提交前停止。
+正式镜头作者使用独立的 `VIDEO_FILM_MODULE_AGENT_URL` 和 `VIDEO_FILM_MODULE_AGENT_TOKEN_FILE`。工作台默认采用 `VIDEO_FILM_MODULE_PROFILE_REVISION=4`。启用前须先在 Agent 服务准入并开放 `video.animation-film-module.v2` 的修订版 4 和支持看图的模型。初制和返修共用受控预览，单次镜头创作最长 3600 秒（60 分钟）。如果缺少该路由、模型不支持看图或路由公布的时限不符，工作台在提交前停止。镜头创作完成后，仍须完成正式渲染和独立审阅。
 
-显式设置 `VIDEO_FILM_MODULE_PROFILE_REVISION=1` 可回滚至原有作者，任务最长 600 秒。每个已提交任务按自己的冻结配置回收，提示词和返修附件摘要随修订版 2 的作品包保存。切换版本会改变制作配置摘要，旧配置下的执行授权不能移作新配置使用。`VIDEO_FILM_RENDER_URL` 和 `VIDEO_FILM_RENDER_TOKEN_FILE` 指向整片执行 API，业务 Pod 无需 Kubernetes 凭据。
+修订版 2 保留原有 1200 秒上限，修订版 3 仅供角色试演使用。显式设置 `VIDEO_FILM_MODULE_PROFILE_REVISION=1` 可回滚至原有作者，任务最长 600 秒。每个已提交任务按自己的冻结配置回收，提示词和返修附件摘要随修订版 2 和 4 的作品包保存。切换版本会改变制作配置摘要，旧配置下的执行授权不能移作新配置使用。`VIDEO_FILM_RENDER_URL` 和 `VIDEO_FILM_RENDER_TOKEN_FILE` 指向整片执行 API，业务 Pod 无需 Kubernetes 凭据。
 
 `VIDEO_FILM_PRODUCTION_RELEASE_FILE` 为普通、只读、绝对路径的 JSON 文件，schema 为 `video.film-production-release.v1`，精确包含 `image`、`runtime_fingerprint`、`runtime_capabilities`、`trusted_host_sha256`、`execution_admission`。最后一项由运维依据真实 Job／媒体／取消证据提供，业务代码不自动授予准入。`runtime_capabilities.runtime_identity.host_sha256` 绑定六个生命周期宿主摘要 map 的 canonical digest；不借用旧单镜宿主身份。工作台镜像自带六个宿主文件须与配置逐一匹配。资源从 `VIDEO_FILM_PRODUCTION_ASSET_DIRECTORY` 的普通文件按固定名称与摘要读取，不接受请求指定的宿主或外部脚本。
 

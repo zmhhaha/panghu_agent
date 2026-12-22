@@ -90,13 +90,14 @@ def test_preview_tools_are_separately_pinned_and_not_admitted_on_other_roles(mon
     assert tools.verified_skill_tools_extensions(tools.FILM_REVISION_ENVIRONMENT_NAME) == paths[:-1]
 
 
-def test_preview_worker_and_candidate_have_the_same_scoped_tools(tmp_path, monkeypatch):
+@pytest.mark.parametrize('revision', ['2', '4'])
+def test_preview_worker_and_candidate_have_the_same_scoped_tools(tmp_path, monkeypatch, revision):
     from agent_service.runtime import PiRuntime
     from agent_service import resources
 
     manifests, _ = measure_mixed_rendering_bundle(PROFILE)
     _, hosts, _ = prepare_mixed_rendering_catalog(public_config(), profile=PROFILE, worker_image=IMAGE,
-        resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=FILM_PREVIEW_PROFILE_REVISION)
+        resource_manifests=manifests, source_pool_id='existing-pool', profile_revision=revision)
     host = hosts[PROFILE]
     c = HostConfig.model_validate(host)
     monkeypatch.setattr(probe, 'CONTROL', tmp_path)
@@ -127,7 +128,7 @@ def test_preview_worker_and_candidate_have_the_same_scoped_tools(tmp_path, monke
     assert settings.model_input == ('text', 'image')
 
 
-@pytest.mark.parametrize('revision', ['2', '3'])
+@pytest.mark.parametrize('revision', ['2', '3', '4'])
 def test_preview_admission_requires_image_delivery(tmp_path, monkeypatch, synthetic_source_root_owner, revision):
     directory, root, _, _ = capture(tmp_path, monkeypatch, PROFILE, revision)
     source = Path(admission.__file__).parents[1]
@@ -159,7 +160,8 @@ def test_preview_admission_requires_image_delivery(tmp_path, monkeypatch, synthe
     assert not report['rendering_verified'] and not report['production_routes_enabled']
 
 
-def test_character_budget_preserves_the_existing_preview_contract_and_envelope():
+@pytest.mark.parametrize('revision', ['3', '4'])
+def test_extended_budget_preserves_the_existing_preview_contract_and_envelope(revision):
     manifests, _ = measure_mixed_rendering_bundle(PROFILE)
     live, _, _ = prepare_mixed_rendering_catalog(public_config(), profile=PROFILE, worker_image=IMAGE,
         resource_manifests=manifests, source_pool_id='existing-pool', profile_revision='2')
@@ -170,16 +172,30 @@ def test_character_budget_preserves_the_existing_preview_contract_and_envelope()
         combination_sha256=old.execution_binding.combination_sha256)
     live['routes'][-1]['enabled'] = True
     live['kubernetes_workers'][-1].update(enabled=True, uid_start=12000000, uid_count=65536)
+    if revision == '4':
+        live, _, _ = prepare_film_preview_candidate(live, expected_binding_id=selector[0],
+            expected_binding_revision=selector[1], worker_image=IMAGE, profile_revision='3')
+    with pytest.raises(VideoCatalogError, match='active_vision_binding_required'):
+        prepare_film_preview_candidate(live, expected_binding_id=selector[0],
+            expected_binding_revision='stale', worker_image=IMAGE, profile_revision=revision)
     staged, hosts, report = prepare_film_preview_candidate(live, expected_binding_id=selector[0],
-        expected_binding_revision=selector[1], worker_image=IMAGE, profile_revision='3')
+        expected_binding_revision=selector[1], worker_image=IMAGE, profile_revision=revision)
     assert staged['routes'][:-1] == live['routes'] and not staged['routes'][-1]['enabled']
+    assert staged['task_contracts'][:-1] == live['task_contracts']
+    assert registry(staged).binding_policy(*selector).pins() == registry(live).binding_policy(*selector).pins()
     assert registry(staged).binding_policy(*selector).max_timeout_seconds == 1200
     _, candidate, _ = probe.candidate_config(hosts[PROFILE])
-    assert candidate.max_timeout_seconds == 3600 and candidate.revision == '3'
+    assert candidate.max_timeout_seconds == 3600 and candidate.revision == revision
     assert report['combinations'][0]['max_model_calls_per_attempt'] == 16
     handler = implementation_for_binding(candidate)
-    assert handler.preview and handler.profile_revision == '3'
+    assert handler.preview and handler.profile_revision == revision
     assert handler.required_tools == implementation_for_binding(old).required_tools
+    if revision == '4':
+        task = dict(input_sha256='a' * 64, revision_evidence_sha256='b' * 64)
+        candidate.task_validator(task)
+        assert handler.build_prompt(task) == implementation_for_binding(old).build_prompt(task)
+        assert probe._bounded_review_candidate(PROFILE, task, profile_revision=revision,
+            bundle_revision=BUNDLE_REVISION)
     with pytest.raises(ServiceError, match='film_module_profile_binding_mismatch'):
         from agent_service.engines import StopEvidence
         proof = StopEvidence(execution_id='a', resource_ids=('b',), all_writers_stopped=True)

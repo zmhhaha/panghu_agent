@@ -12,7 +12,9 @@ from agent_service.profiles.video_animation_film_module import (
     VideoAnimationFilmModuleProfile,
 )
 from agent_service.profiles.video_animation_film_module_contract import validate_result
-from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_REVISIONS, FILM_CHARACTER_PROFILE_REVISION
+from agent_service.profiles.video_animation_film_module_mixed import (
+    FILM_PREVIEW_REVISIONS, FILM_CHARACTER_PROFILE_REVISION, FILM_SHOT_PROFILE_REVISION,
+)
 from .creative_film_module_contract import validate_module_input
 from .film_production_config import FILM_AUTHOR_TIMEOUTS
 from .skill_production_gateway import SkillProductionAgentGateway, _require
@@ -71,6 +73,9 @@ class FilmModuleAgentGateway(HistoricalFilmModuleAgentGateway):
             model_limit_fields(route, self.model_limits)
         if self.profile_revision in FILM_PREVIEW_REVISIONS:
             _require('vision' in route['required_model_capabilities'], 'film_preview_vision_not_admitted', 503)
+        if self.profile_revision == FILM_SHOT_PROFILE_REVISION:
+            _require(route['max_timeout_seconds'] == self.max_timeout_seconds,
+                     'film_shot_budget_unavailable', 503)
         if self.profile_revision == FILM_CHARACTER_PROFILE_REVISION:
             _require(route['max_timeout_seconds'] == self.max_timeout_seconds,
                      'direction_canvas_budget_unavailable', 503)

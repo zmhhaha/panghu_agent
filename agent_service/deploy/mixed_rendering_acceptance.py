@@ -17,6 +17,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.deploy.acceptance_probe import candidate_config
 from agent_service.profiles.video_animation_film_module_mixed import (
     FILM_PREVIEW_PROFILES, FILM_CHARACTER_PROFILE_REVISION, FILM_CHARACTER_TIMEOUT_SECONDS, PROFILE as FILM_PROFILE,
+    FILM_SHOT_PROFILE_REVISION, FILM_SHOT_TIMEOUT_SECONDS,
 )
 from agent_service.deploy.animation_creation_acceptance import (
     CHECKS, ISOLATION, _capture, _directory, _pod_stop, _save, _source_package)
@@ -84,6 +85,9 @@ def _bundle(package, registry, binding, policy):
         'mixed_rendering_admission_contract_mismatch')
     if (binding.profile, binding.profile_revision) == (FILM_PROFILE, FILM_CHARACTER_PROFILE_REVISION):
         require(contract.max_timeout_seconds == FILM_CHARACTER_TIMEOUT_SECONDS,
+            'mixed_rendering_admission_contract_mismatch')
+    if (binding.profile, binding.profile_revision) == (FILM_PROFILE, FILM_SHOT_PROFILE_REVISION):
+        require(contract.max_timeout_seconds == FILM_SHOT_TIMEOUT_SECONDS,
             'mixed_rendering_admission_contract_mismatch')
     if (binding.profile, binding.profile_revision) == (JOINT_PLAN_PROFILE, JOINT_PLAN_TIMEOUT_PROFILE_REVISION):
         require(contract.max_timeout_seconds == JOINT_PLAN_TIMEOUT_SECONDS,

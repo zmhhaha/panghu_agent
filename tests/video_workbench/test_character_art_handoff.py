@@ -62,13 +62,13 @@ def test_character_entry_is_a_real_asset_in_the_formal_browser_bundle():
     assert asset.encode() in bundle['realms/scene_0/index.html']
 
 
-def canvas_creation(env, repo):
+def canvas_creation(env, repo, *, revision='2'):
     old = env.creation
     caps = deepcopy(old.runtime_capabilities)
     caps['allowed_engines'] = ['canvas']
     creation = FilmCreationStore(env.store, runtime_capabilities=caps, runtime_fingerprint=old.runtime,
         host_files=old.host_files, trusted_host_sha256=old.hosts, image=old.image,
-        assets=old.assets, enabled=True, profile_revision='2')
+        assets=old.assets, enabled=True, profile_revision=revision)
     creation.art_repository = repo
     env.facade.creation = env.creation = creation
     env.facade.identity = creation.configuration_sha256

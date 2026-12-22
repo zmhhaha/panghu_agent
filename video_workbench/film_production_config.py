@@ -12,6 +12,7 @@ from pathlib import Path
 from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_animation_film_module_mixed import (
     FILM_PREVIEW_PROFILE_REVISION, FILM_CHARACTER_PROFILE_REVISION, FILM_CHARACTER_TIMEOUT_SECONDS,
+    FILM_SHOT_PROFILE_REVISION, FILM_SHOT_TIMEOUT_SECONDS,
 )
 from .config import AgentSettings
 from .hyperframes_film_browser import HOST_NAMES
@@ -23,9 +24,11 @@ from .hyperframes_film_limits import MAX_SECONDS, STREAM_MODE, validate_ordinary
 from .film_production_hosts import read_image_host_files
 
 
-FILM_MODULE_TIMEOUTS = {'1': 600, FILM_PREVIEW_PROFILE_REVISION: 1200}
-# Only a frozen character commission can opt into the longer author route.
-# Keep it out of the selectable workbench default and renderer configuration.
+FILM_MODULE_TIMEOUTS = {
+    '1': 600, FILM_PREVIEW_PROFILE_REVISION: 1200,
+    FILM_SHOT_PROFILE_REVISION: FILM_SHOT_TIMEOUT_SECONDS,
+}
+# A frozen character commission selects a dedicated route, never a workbench default.
 FILM_AUTHOR_TIMEOUTS = {**FILM_MODULE_TIMEOUTS, FILM_CHARACTER_PROFILE_REVISION: FILM_CHARACTER_TIMEOUT_SECONDS}
 
 
@@ -37,7 +40,7 @@ def author_revision(op):
 class FilmModuleAgentSettings:
     base_url: str
     token: str
-    revision: str = FILM_PREVIEW_PROFILE_REVISION
+    revision: str = FILM_SHOT_PROFILE_REVISION
 
     @classmethod
     def from_env(cls, env=None):
