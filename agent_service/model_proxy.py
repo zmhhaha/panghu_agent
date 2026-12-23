@@ -551,10 +551,14 @@ class ModelProxy:
                 and grant['model'] in {'llm-trusted', 'custom-trusted'}
                 and _production_video_job(self.store, job)):
             grant = dict(grant, production_video=True, video_pi_ultra=self.video_pi_ultra)
-            if job['request']['profile'] not in FORMAL_VIDEO_PROFILES:
-                # Shared workers cannot distinguish a production from a lab job.
-                grant['shared_native_default'] = (32_768 if job['request']['profile']
-                    == 'video.picture-learning-author.v1' else 8_192)
+            # Older dedicated workers and shared lab workers still emit their
+            # native defaults. Keep explicit operator and signed job caps below.
+            profile = job['request']['profile']
+            grant['production_native_default'] = {
+                'video.picture-learning-author.v1': 32_768,
+                'video.joint-plan-technical.v1': 16_384,
+                CREATIVE_PLANNER_PROFILE: 12_288 if grant.get('step') == 'storyboard' else 8_192,
+            }.get(profile, 8_192)
         if job['request'].get('model_limits') is not None:
             try:
                 limits = JobModelLimits.model_validate(job['request']['model_limits'])
@@ -589,7 +593,7 @@ class ModelProxy:
             raise ServiceError('model_output_bound_invalid', 422)
         # Only a trusted formal allocation may use the larger native value.
         # During a rolling upgrade a lower operator ceiling always wins.
-        if production and bound in (FORMAL_VIDEO_MAX_OUTPUT_TOKENS, grant.get('shared_native_default')):
+        if production and bound in (FORMAL_VIDEO_MAX_OUTPUT_TOKENS, grant.get('production_native_default')):
             bound = ceiling
         if bound > ceiling:
             raise ServiceError('model_output_bound_invalid', 422)

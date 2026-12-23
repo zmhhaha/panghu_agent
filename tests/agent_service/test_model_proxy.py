@@ -1512,6 +1512,9 @@ def test_formal_creative_pool_counts_actual_outputs_and_does_not_charge_replay(e
 
 @pytest.mark.parametrize('profile,ref,native,cap,expected', [
     ('video.art-studio.v1', 'studio', 65_536, 65_536, 65_536),
+    ('video.animation-film-module.v2', 'scene', 8192, 65_536, 65_536),
+    ('video.animation-film-module.v2', 'scene', 4096, 65_536, 4096),
+    ('video.joint-plan-technical.v1', 'technical', 16_384, 65_536, 65_536),
     ('video.animation-film-module.v2', 'scene', 65_536, 32_768, 32_768),
     ('video.animation-review.v4', 'animation-review-input:clip-review-x', 8192, 65_536, 65_536),
     ('video.animation-review.v4', 'animation-review-input:clip-review-x', 4096, 65_536, 4096),
