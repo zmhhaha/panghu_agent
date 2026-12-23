@@ -65,7 +65,16 @@ def studio(tmp_path,monkeypatch):
         yield client, service, model, project['id'], f"/api/v1/projects/{project['id']}/character-studies"
 
 
-def test_study_to_publish_without_implicit_production(studio):
+def run_round(service, monkeypatch, seconds):
+    with monkeypatch.context() as clock:
+        clock.setattr('video_workbench.character_studies.time', SimpleNamespace(time=lambda: 1000.))
+        assert service.step() and not service.step()
+    with service.store.transaction() as db:
+        deadline, = db.execute('SELECT deadline FROM character_studies ORDER BY created DESC LIMIT 1').fetchone()
+    assert deadline == 1000 + seconds
+
+
+def test_study_to_publish_without_implicit_production(studio, monkeypatch):
     c,s,m,pid,path = studio
     body=dict(brief='短发',count=2)
     assert c.post(path,json=dict(body,count=3)).status_code==422
@@ -73,7 +82,8 @@ def test_study_to_publish_without_implicit_production(studio):
     assert queued.status_code==202,queued.text
     assert c.post(path,json=body).json()==queued.json()
     assert c.post(path,json=dict(body,count=1)).status_code==409
-    assert not m.prompts and s.step() and not s.step()
+    assert not m.prompts
+    run_round(s, monkeypatch, 2100)
     study,=c.get(path).json()['items']
     assert study['status']=='completed' and not study['selected_candidate_id'],study
     first,second=study['candidates']
@@ -229,7 +239,7 @@ def test_only_selected_artwork_reaches_acting_and_publication(studio, directors,
     c, s, m, pid, path = studio
     request = dict(mode='artwork', brief='灯笼匠', count=2)
     assert c.post(path, json=request).status_code == 202
-    assert s.step() and not s.step()
+    run_round(s, monkeypatch, 7200)
     study, = c.get(path).json()['items']
     assert study['mode'] == 'artwork' and study['status'] == 'completed'
     first, selected = study['candidates']
@@ -246,7 +256,7 @@ def test_only_selected_artwork_reaches_acting_and_publication(studio, directors,
     assert submitted.status_code == 202
     assert c.post(path, json=selection, headers=key).json() == submitted.json()
     assert c.post(path, json=dict(selection, base_candidate_id=first['id']), headers=key).status_code == 409
-    assert s.step() and not s.step()
+    run_round(s, monkeypatch, 7200)
     acting, _ = c.get(path).json()['items']
     assert acting['mode'] == 'perform' and acting['base_candidate_id'] == selected_id
     perf, = acting['candidates']

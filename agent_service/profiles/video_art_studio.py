@@ -6,6 +6,7 @@ also verifies delivery of the actual image bytes against the stopped attempt.
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
 
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
@@ -19,7 +20,8 @@ from .video_animation_review import MAX_IMAGE_BYTES, _image_header
 
 
 PROFILE = 'video.art-studio.v1'
-PROFILE_REVISION = '1'
+TASK_TIMEOUT_SECONDS = 1800
+PROFILE_REVISION = '3'
 INPUT_NAME, INPUT_ROLE = 'art-studio.json', 'art_studio_input'
 RESULT_NAME, IMAGE_NAME = 'art-studio-result.json', 'sheet.png'
 INPUT_SCHEMA, RESULT_SCHEMA = 'video.art-studio-input.v1', 'video.art-studio-result.v1'
@@ -127,6 +129,13 @@ class VideoArtStudioProfile:
         max_input_files=2, max_artifact_bytes=OUTPUT_MAX_BYTES, max_artifact_file_bytes=OUTPUT_MAX_BYTES,
         max_artifact_files=1)
 
+    def __init__(self, revision='1'):
+        if revision not in {'1', PROFILE_REVISION}:
+            raise ValueError('No reviewed profile implementation')
+        self.profile_revision = revision
+        if revision == PROFILE_REVISION:
+            self.collect_output_with_host_evidence = self._collect_with_evidence
+
     def validate_task(self, task):
         require(type(task) is dict and set(task) in ({'input_sha256'}, {'input_sha256', FIELD})
                 and _checksum(task['input_sha256']), 'art_studio_task_invalid')
@@ -162,10 +171,37 @@ class VideoArtStudioProfile:
             prompt, _ = render_studio_review(prompt, task[FIELD], expected_skill_id=task[FIELD]['skill_id'])
         return prompt
 
-    def collect_output(self, workspace, envelope, proof):
+    def create_native_completion(self, workspace, task):
+        # Revision 1 retains its original agent_end completion contract.
+        if self.profile_revision != PROFILE_REVISION:
+            return None
+        return ArtStudioNativeCompletion(self, workspace, task)
+
+    def _validated_output(self, workspace, task, *, source=None, expected_write=None):
+        """Validate a stopped candidate independently of visual acceptance."""
+        if source is None:
+            verified_bundle()
+            source = self._input(workspace, task)
+        raw = _read(workspace, 'output.json', OUTPUT_MAX_BYTES)
+        if expected_write is not None:
+            require((sha256(raw).hexdigest(), len(raw)) == expected_write, 'art_studio_output_write_mismatch')
+        result = decode_video_json(raw)
+        document = validate_result(dict(schema=RESULT_SCHEMA, input_sha256=task['input_sha256'],
+            mode=source['mode'], result=result), task['input_sha256'], source)
+        if FIELD in task:
+            check_review_contract(result, task[FIELD])
+        return document
+
+    def _collect_with_evidence(self, workspace, envelope, proof, evidence):
+        # The host uses a fresh profile. Bind its independent read to the
+        # receipt retained by the runtime, never to a workspace sidecar.
+        require(evidence is not None, 'art_studio_output_not_written')
+        return self.collect_output(workspace, envelope, proof, expected_write=evidence)
+
+    def collect_output(self, workspace, envelope, proof, *, expected_write=None):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id
                 and proof.all_writers_stopped is True and proof.resource_ids, 'writers_not_stopped')
-        require(envelope.profile == PROFILE and envelope.profile_revision == PROFILE_REVISION,
+        require(envelope.profile == PROFILE and envelope.profile_revision == self.profile_revision,
                 'art_studio_profile_mismatch')
         verified_bundle()
         task = envelope.task
@@ -175,9 +211,61 @@ class VideoArtStudioProfile:
         require(not envelope.checkpoint_inputs and envelope.checkpoint_ref is None
                 and len(envelope.inputs) == len(expected)
                 and {row.name: row.sha256 for row in envelope.inputs} == expected, 'art_studio_input_changed')
-        result = decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES))
-        document = validate_result(dict(schema=RESULT_SCHEMA, input_sha256=task['input_sha256'],
-            mode=source['mode'], result=result), task['input_sha256'], source)
-        if FIELD in task:
-            check_review_contract(result, task[FIELD])
+        document = self._validated_output(workspace, task, source=source, expected_write=expected_write)
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(document))]
+
+
+class ArtStudioNativeCompletion:
+    """Keep only the latest native output receipt. A write never ends a turn."""
+
+    reserve_seconds = 10.0
+
+    def __init__(self, profile, workspace, task):
+        profile.validate_task(task)
+        self.profile = profile
+        self.workspace = Path(workspace).absolute()
+        self.task = deepcopy(task)
+        self._write_id = None
+        self._expected_write = None
+        self._successful = False
+        self.verified_write = None
+
+    def observe(self, event):
+        if event.get('toolName') != 'write':
+            return
+        self.verified_write = None
+        identity = event.get('toolCallId')
+        if event.get('type') == 'tool_execution_end':
+            if identity != self._write_id or event.get('isError') is not False:
+                self._expected_write = None
+            else:
+                self._successful = True
+            return
+        if event.get('type') != 'tool_execution_start':
+            return
+        # The only allowed output is output.json. Even a malformed replacement
+        # invalidates the earlier receipt before any of its fields are read.
+        self._write_id = self._expected_write = None
+        self._successful = False
+        args = event.get('args')
+        if type(args) is not dict or type(identity) is not str or not 0 < len(identity) <= 200:
+            return
+        name, content = args.get('path'), args.get('content')
+        if (type(name) is not str or '\x00' in name
+                or Path(os.path.abspath(self.workspace / name)) != self.workspace / 'output.json'
+                or type(content) is not str or not 0 < len(content) <= OUTPUT_MAX_BYTES):
+            return
+        # Match Node's UTF-8 encoding, including replacement of unpaired surrogates.
+        raw = content.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace').encode('utf-8')
+        if len(raw) <= OUTPUT_MAX_BYTES:
+            self._write_id = identity
+            self._expected_write = sha256(raw).hexdigest(), len(raw)
+
+    def validate_stopped_output(self, *, allow_pending=False):
+        # Only a deadline stop may interrupt delivery of the last write's end
+        # event. The complete file must still match the observed start bytes.
+        require(self._expected_write is not None and (self._successful or allow_pending),
+                'art_studio_output_not_written')
+        document = self.profile._validated_output(self.workspace, self.task, expected_write=self._expected_write)
+        self.verified_write = self._expected_write
+        return document

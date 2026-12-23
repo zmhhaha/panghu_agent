@@ -634,6 +634,10 @@ class PiRuntime:
         if prepare is not None:
             self._diagnostic_stage = 'prepare_profile_workspace'
             prepare(wire, workspace)
+        completion = getattr(profile, 'native_completion', None)
+        recovery_at = (end_time - min(completion.reserve_seconds, seconds / 10)
+                       if completion is not None else end_time)
+        recovering = False
         self._diagnostic_stage = 'verify_resources'
         self._verify_resources()
         env = self._environment(home, agent, tmp, model_step=model_step)
@@ -719,6 +723,18 @@ class PiRuntime:
         output_accounting = {}
         root_exited_at = None
 
+        def stop_writers():
+            nonlocal stopped
+            try:
+                if process:
+                    self._stop_tree(process, group, job_object, None if s.fixture_mode else uid)
+                stopped = True
+            except BaseException as exc:
+                self._diagnostic_stage = 'stop_processes'
+                self._unsafe = True
+                raise RuntimeExecutionError("process_safety_unverified",
+                    "Runtime process tree stop could not be confirmed; recovery must block") from exc
+
         def emit(kind, **values):
             try:
                 sink({"type": kind, "timestamp": utc_now(), **values})
@@ -766,6 +782,14 @@ class PiRuntime:
                     raise RuntimeExecutionError("cancelled", "Execution cancelled")
                 if now >= end_time:
                     raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
+                if completion is not None and root_exited_at is None and now >= recovery_at:
+                    # Never treat a write as the end of creative work. Only the
+                    # deadline can force a stop. Keep both readers alive so that
+                    # the normal event loop checks every trailing line to EOF.
+                    recovering = True
+                    stop_writers()
+                    root_exited_at = time.monotonic()
+                    continue
                 if root_exited_at is not None:
                     # An empty queue can coexist with a reader holding the
                     # terminal line. Wait for both readers to finish before
@@ -778,7 +802,7 @@ class PiRuntime:
                         # queued data still drains under the original deadline
                         # and byte limits. Finally fences the entire owned tree.
                         raise RuntimeExecutionError("runtime_protocol_error", "Pi output did not finish after root exit")
-                if now - last_output > s.idle_timeout_seconds:
+                if not recovering and now - last_output > s.idle_timeout_seconds:
                     raise RuntimeExecutionError("runtime_idle_timeout", "Pi produced no events within the bounded idle interval", True)
                 try:
                     kind, data = events.get(timeout=0.025)
@@ -838,14 +862,20 @@ class PiRuntime:
                     completed = True
                 # Emit metadata only, never prompts, args, message bodies, tool
                 # results, session cwd, or untrusted progress percentages.
-                if event_type in {"agent_start", "agent_end", "turn_start", "turn_end", "message_end", "tool_execution_start", "tool_execution_end"}:
+                if not recovering and event_type in {"agent_start", "agent_end", "turn_start", "turn_end", "message_end", "tool_execution_start", "tool_execution_end"}:
                     emit("pi_event", event=event_type)
                 # A slow durable event sink is progress, not an EOF wait.
                 last_output = time.monotonic()
             self._diagnostic_stage = 'validate_completion'
-            if process.returncode:
+            # A real process error can race the last poll before we stop Pi.
+            # Only the controller's own termination codes are expected here.
+            forced_exit = recovering and (process.returncode == 137 if os.name == "nt"
+                                          else process.returncode in (-signal.SIGTERM, -signal.SIGKILL))
+            if process.returncode and not forced_exit:
                 raise RuntimeExecutionError("runtime_exit", "Pi exited unsuccessfully", True)
-            if not completed or not assistant_seen or not observed_models:
+            if recovering and (not assistant_seen or not observed_models):
+                raise RuntimeExecutionError("timed_out", "No verified assistant before the execution deadline")
+            if not recovering and (not completed or not assistant_seen or not observed_models):
                 raise RuntimeExecutionError("runtime_protocol_error", "Pi exited without a complete assistant/agent event sequence")
         except BaseException as exc:
             failure = exc
@@ -858,17 +888,13 @@ class PiRuntime:
                           **output_accounting}
                 logging.getLogger(__name__).log(logging.WARNING if failure else logging.INFO,
                                                "%s", json.dumps(record, sort_keys=True))
-            # Every path fences the process tree, even normal root exit with
-            # lingering children. Returning/raising before confirmation is unsafe.
-            try:
-                if process:
-                    self._stop_tree(process, group, job_object, None if s.fixture_mode else uid)
-                stopped = True
-            except BaseException as cleanup_error:
-                self._diagnostic_stage = 'stop_processes'
-                self._unsafe = True
-                failure = RuntimeExecutionError("process_safety_unverified", "Runtime process tree stop could not be confirmed; recovery must block")
-                failure.__cause__ = cleanup_error
+            # Recovery already fenced the writers before draining their events.
+            # On every other path this includes children surviving a normal exit.
+            if not recovering:
+                try:
+                    stop_writers()
+                except RuntimeExecutionError as exc:
+                    failure = exc
             stop_readers.set()
             for thread in threads:
                 thread.join(timeout=0.2)
@@ -885,6 +911,23 @@ class PiRuntime:
                     and failure.retryable and job.get("attempt", 1) == 1):
                 self._wait_for_model_retry(cancel, end_time)
             raise failure
+        if completion is not None:
+            # The host still requires its own StopEvidence and re-reads the
+            # candidate. Neither validation nor handoff extends the deadline.
+            def check_deadline():
+                if cancel.is_set():
+                    raise RuntimeExecutionError("cancelled", "Execution cancelled")
+                if time.monotonic() >= end_time:
+                    raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
+
+            check_deadline()
+            try:
+                completion.validate_stopped_output(allow_pending=recovering)
+            except Exception as exc:
+                check_deadline()
+                code = "timed_out" if recovering else "runtime_protocol_error"
+                raise RuntimeExecutionError(code, "No valid completed output after writer stop") from exc
+            check_deadline()
         self._diagnostic_stage = 'write_provenance'
         finished = utc_now()
         provenance = {"model": s.model, "provider": s.provider, "pi_package": PI_PACKAGE,

@@ -35,7 +35,7 @@ def skills(tmp_path,monkeypatch):
     return repository(tmp_path)
 
 
-def staged(tmp_path,mode,*,skill=None,poster=None):
+def staged(tmp_path,mode,*,skill=None,poster=None,revision='1'):
     doc = studio.build_input(mode,CTX,poster)
     refs = [InlineFile.from_bytes(studio.INPUT_NAME,canonical_bytes(doc))]
     if poster:
@@ -47,9 +47,9 @@ def staged(tmp_path,mode,*,skill=None,poster=None):
     task = dict(input_sha256=digest(doc))
     if skill:
         task.update(evaluation_skill_binding=skill)
-    env = SimpleNamespace(task=task,inputs=refs,profile=studio.PROFILE,profile_revision='1',
+    env = SimpleNamespace(task=task,inputs=refs,profile=studio.PROFILE,profile_revision=revision,
                           attempt_id=str(uuid4()),checkpoint_inputs=[],checkpoint_ref=None)
-    return implementation(studio.PROFILE),env,doc
+    return implementation(studio.PROFILE,revision),env,doc
 
 
 def collect(tmp_path,job,result):
@@ -155,6 +155,8 @@ def test_catalog_uses_measured_input_tools_and_no_inherited_acceptance():
     assert initial==original
     host = hosts[studio.PROFILE]
     config,policy,binding = candidate_config(host)
+    assert host['profile']['revision'] == policy.revision == '3'
+    assert host['profile']['max_timeout_seconds'] == policy.max_timeout_seconds == 1800
     assert binding.acceptance is None and not policy.enabled
     assert project_animation_worker_host(host)==host
     assert not candidate['routes'][-1]['enabled'] and not candidate['kubernetes_workers'][-1]['enabled']
@@ -173,12 +175,26 @@ def test_catalog_uses_measured_input_tools_and_no_inherited_acceptance():
         prepare(initial)
 
 
+def test_catalog_preserves_revision_one_and_rejects_revision_two(monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(studio, 'PROFILE_REVISION', '1')
+        old.setattr(studio, 'TASK_TIMEOUT_SECONDS', 600)
+        previous, _, _ = prepare(public_config(vision=True))
+    upgraded, _, _ = prepare(previous)
+    assert all(row in upgraded['routes'] for row in previous['routes'])
+    assert all(row in upgraded['task_contracts'] for row in previous['task_contracts'])
+    assert {row['revision']: row['max_timeout_seconds'] for row in upgraded['task_contracts']
+            if row['name'] == studio.PROFILE} == {'1': 600, '3': 1800}
+    with pytest.raises(ValueError, match='No reviewed profile implementation'):
+        implementation(studio.PROFILE, '2')
+
+
 def test_candidate_scenario_uses_frozen_image_and_binding(tmp_path,skills,synthetic_source_root_owner):
     from agent_service.deploy.candidate_scenario import load_scenario
     _,hosts,_ = prepare(public_config(vision=True))
     _,policy,_ = candidate_config(hosts[studio.PROFILE])
     skill = skills.freeze('character-performance-review')
-    profile,env,doc = staged(tmp_path,'performance-review',skill=skill,poster=SHEET)
+    profile,env,doc = staged(tmp_path,'performance-review',skill=skill,poster=SHEET,revision=policy.revision)
     files = {item.name:item.content() for item in env.inputs}
     path,src,_ = write_scenario(tmp_path/'scenario',studio.PROFILE,env.task,files)
     scenario = load_scenario(path,src,None,policy)

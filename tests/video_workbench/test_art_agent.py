@@ -21,6 +21,7 @@ SHEET = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+
 
 class Client:
     engine = 'pi'
+    profile_revision = studio.PROFILE_REVISION
     uncertain = False
     lost = False
     wrong_image = False
@@ -29,8 +30,8 @@ class Client:
         self.keys, self.lookups, self.files = [], [], {}
 
     def capabilities(self):
-        return dict(profiles=[dict(profile=studio.PROFILE, profile_revision='1', engine=self.engine,
-            configured=True, ready=True, supports_inputs=True, max_timeout_seconds=600,
+        return dict(profiles=[dict(profile=studio.PROFILE, profile_revision=self.profile_revision, engine=self.engine,
+            configured=True, ready=True, supports_inputs=True, max_timeout_seconds=1800,
             required_model_capabilities=['vision','text','tool_calls'])])
 
     def upload_input(self, name, raw):
@@ -43,6 +44,8 @@ class Client:
         doc = json.loads(self.files[studio.INPUT_NAME])
         assert request['task']['input_sha256'] == digest(doc)
         result = dict(proportions={},art={})
+        if doc['mode'] == 'performance':
+            result = dict(keys=[[0,'happy']])
         if doc['mode'] in studio.REVIEWS:
             result = dict(passed=True,summary='clear silhouette',issues=[],aesthetics={
                 k:dict(status='positive',evidence='visible',suggestion='',frame_ids=['sheet'])
@@ -59,7 +62,8 @@ class Client:
                      result_sha256=digest(result),resource_ids=['worker'],observed_at=1)
         self.job = dict(job_id=job,state='completed',stop_proven=True,stop_proof=proof,
             publication_authorized=False,business_ref=request['business_ref'],attempt=dict(attempt_id=attempt,fence=1),
-            pins=dict(profile=studio.PROFILE,profile_revision='1',engine=self.engine),artifact_manifest_sha256=digest(manifest))
+            pins=dict(profile=studio.PROFILE,profile_revision=self.profile_revision,engine=self.engine),
+            artifact_manifest_sha256=digest(manifest))
         if self.uncertain:
             raise ServiceError('unavailable',503)
         return self.job
@@ -98,13 +102,45 @@ def bind(agent, mode='artwork'):
     return agent.bind('study',0,mode,time.time()+700,threading.Event())
 
 
+def test_studio_gateway_uses_current_revision_only_by_default(tmp_path):
+    from video_workbench.animation_review_gateway import _AnimationGateway
+    from video_workbench.art_agent import from_env
+    token = tmp_path/'token'
+    token.write_text('offline-test-token-' + 'x' * 32)
+    gateway = from_env({'VIDEO_ART_STUDIO_AGENT_URL': 'https://agent.test',
+                        'VIDEO_ART_STUDIO_AGENT_TOKEN_FILE': str(token)})
+    assert gateway.profile_revision == '3' and gateway.task_timeout_seconds == 1800
+    assert _AnimationGateway.task_timeout_seconds == 600
+    with pytest.raises(ServiceError, match='art_studio_profile_mismatch'):
+        StudioGateway(Client(), '2')
+
+
+@pytest.mark.parametrize('revision,kind,mode,remaining,expected', [
+    ('3', 'artwork', 'artwork', 7200, 1800),
+    ('3', 'artwork', 'art-review', 7200, 1800),
+    ('3', 'perform', 'performance', 7200, 1800),
+    ('3', 'perform', 'performance-review', 7200, 1800),
+    ('3', 'perform', 'performance-review', 275, 275),
+    ('1', 'artwork', 'artwork', 7200, 600)])
+def test_submission_respects_revision_and_round_deadline(tmp_path, monkeypatch, revision, kind, mode, remaining, expected):
+    client = Client()
+    client.profile_revision = revision
+    agent = ArtAgent(Store(tmp_path/'studio.db'), StudioGateway(client, revision), repository(tmp_path))
+    monkeypatch.setattr(time, 'time', lambda: 1000.)
+    commission = agent.bind('study', 0, kind, 1000 + remaining, threading.Event())
+    _, receipt = commission.execute(mode, 'draw or review', {}, None if mode == 'artwork' else SHEET)
+    assert client.request['timeout_seconds'] == expected
+    assert client.request['execution_deadline_at'] == 1000 + expected
+    assert receipt['profile_revision'] == client.request['profile_revision'] == revision
+
+
 @pytest.mark.parametrize('kind,role',[('artwork','art-review'),('perform','performance-review')])
 def test_pinned_skill_transport_and_original_image(tmp_path,kind,role):
     agent, client = setup_agent(tmp_path)
     result,receipt = bind(agent,kind).execute(role,'Independently review',dict(brief='hero'),SHEET)
     assert result['passed'] and receipt['mode']==role
     request = client.request
-    assert request['profile']==studio.PROFILE and request['profile_revision']=='1'
+    assert request['profile']==studio.PROFILE and request['profile_revision']=='3'
     assert [r['role'] for r in request['inputs']] == [studio.INPUT_ROLE,'animation_frame']
     binding = request['task']['evaluation_skill_binding']
     assert binding == agent.skills.freeze(studio.REVIEWS[role])
