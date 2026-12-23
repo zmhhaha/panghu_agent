@@ -95,6 +95,15 @@ def test_preview_author_preflight_pins_submission_and_original_prompt_across_rol
     assert package['profile']['prompt_sha256'] == hashlib.sha256(prompt.encode()).hexdigest()
     assert package['profile']['instruction_revision'] == mixed.FILM_PREVIEW_INSTRUCTION_REVISION
     assert validate_module_package(package) == package
+    from video_workbench.creative_film_module_contract import _profile
+    historical = deepcopy(package)
+    old_profile = historical['profile']
+    historical['profile'] = _profile(historical['input_document'], historical['input_sha256'],
+        old_profile['revision'], old_profile['bundle_manifest_sha256'], None,
+        instruction_revision='animation-film-module-preview-instructions-1')
+    assert historical['profile']['instruction_revision'] == 'animation-film-module-preview-instructions-1'
+    assert historical['profile']['prompt_sha256'] != package['profile']['prompt_sha256']
+    assert validate_module_package(historical) == historical
     package['profile']['revision'] = '1'
     with pytest.raises(ServiceError, match='profile_changed'):
         validate_module_package(package)

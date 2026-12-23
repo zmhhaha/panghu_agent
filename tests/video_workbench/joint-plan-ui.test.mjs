@@ -1064,6 +1064,29 @@ test('independent creative review confirms the current digest and revises a sele
   assert.doesNotMatch(panel.children[2].textContent, /确认并继续/);
 });
 
+test('technical objection displays its scope and requires the return confirmation token', async () => {
+  const h = harness();
+  const token = 'd'.repeat(64);
+  h.state.data.operation = { id: 'op-1', status: 'running', staged: {
+    mode: 'independent', phase: 'creative', awaiting_step: 'storyboard',
+    storyboard_return: { status: 'awaiting_confirmation', request: {
+      reason: '机位无法展示关系', affected_shot_ids: ['shot-1'] } },
+    creative_steps: [{ step: 'storyboard', status: 'validated', output_sha256: token,
+      result: { shots: [{ shot_id: 'shot-1', segment_id: 'queue', visual_description: '队列' }] } }],
+  } };
+  await h.load();
+  const panel = h.$('joint-plan-creative-steps');
+  assert.match(panel.textContent, /机位无法展示关系/);
+  assert.match(panel.textContent, /shot-1/);
+  assert.match(panel.textContent, /尚未生成可采用方案/);
+  const all = node => [node, ...node.children.flatMap(all)];
+  const confirm = all(panel).find(node => node.textContent === '确认退回创意分镜');
+  assert.ok(confirm);
+  assert.equal(posts(h).length, 0);
+  await confirm.emit('click');
+  assert.deepEqual(posts(h).at(-1).options.body, { action: 'confirm', expected_output_sha256: token });
+});
+
 test('the four planning steps stay visible from start through technical planning', async () => {
   const h = harness();
   h.state.context.stagedPlanning = true;
