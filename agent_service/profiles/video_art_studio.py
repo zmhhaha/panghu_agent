@@ -6,6 +6,7 @@ also verifies delivery of the actual image bytes against the stopped attempt.
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
 
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
@@ -19,7 +20,8 @@ from .video_animation_review import MAX_IMAGE_BYTES, _image_header
 
 
 PROFILE = 'video.art-studio.v1'
-PROFILE_REVISION = '1'
+TASK_TIMEOUT_SECONDS = 1800
+PROFILE_REVISION = '2'
 INPUT_NAME, INPUT_ROLE = 'art-studio.json', 'art_studio_input'
 RESULT_NAME, IMAGE_NAME = 'art-studio-result.json', 'sheet.png'
 INPUT_SCHEMA, RESULT_SCHEMA = 'video.art-studio-input.v1', 'video.art-studio-result.v1'
@@ -127,6 +129,11 @@ class VideoArtStudioProfile:
         max_input_files=2, max_artifact_bytes=OUTPUT_MAX_BYTES, max_artifact_file_bytes=OUTPUT_MAX_BYTES,
         max_artifact_files=1)
 
+    def __init__(self, revision='1'):
+        if revision not in {'1', PROFILE_REVISION}:
+            raise ValueError('No reviewed profile implementation')
+        self.profile_revision = revision
+
     def validate_task(self, task):
         require(type(task) is dict and set(task) in ({'input_sha256'}, {'input_sha256', FIELD})
                 and _checksum(task['input_sha256']), 'art_studio_task_invalid')
@@ -162,10 +169,31 @@ class VideoArtStudioProfile:
             prompt, _ = render_studio_review(prompt, task[FIELD], expected_skill_id=task[FIELD]['skill_id'])
         return prompt
 
+    def create_native_completion(self, workspace, task):
+        # Revision 1 retains its original agent_end completion contract.
+        if getattr(self, 'profile_revision', '1') != '2':
+            return None
+        return ArtStudioNativeCompletion(self, workspace, task)
+
+    def _validated_output(self, workspace, task, *, source=None, expected_write=None):
+        """Read candidate bytes; this does not confer stop or drawing approval."""
+        if source is None:
+            verified_bundle()
+            source = self._input(workspace, task)
+        raw = _read(workspace, 'output.json', OUTPUT_MAX_BYTES)
+        if expected_write is not None:
+            require((sha256(raw).hexdigest(), len(raw)) == expected_write, 'art_studio_output_write_mismatch')
+        result = decode_video_json(raw)
+        document = validate_result(dict(schema=RESULT_SCHEMA, input_sha256=task['input_sha256'],
+            mode=source['mode'], result=result), task['input_sha256'], source)
+        if FIELD in task:
+            check_review_contract(result, task[FIELD])
+        return document
+
     def collect_output(self, workspace, envelope, proof):
         require(type(proof) is StopEvidence and proof.execution_id == envelope.attempt_id
                 and proof.all_writers_stopped is True and proof.resource_ids, 'writers_not_stopped')
-        require(envelope.profile == PROFILE and envelope.profile_revision == PROFILE_REVISION,
+        require(envelope.profile == PROFILE and envelope.profile_revision == self.profile_revision,
                 'art_studio_profile_mismatch')
         verified_bundle()
         task = envelope.task
@@ -175,9 +203,70 @@ class VideoArtStudioProfile:
         require(not envelope.checkpoint_inputs and envelope.checkpoint_ref is None
                 and len(envelope.inputs) == len(expected)
                 and {row.name: row.sha256 for row in envelope.inputs} == expected, 'art_studio_input_changed')
-        result = decode_video_json(_read(workspace, 'output.json', OUTPUT_MAX_BYTES))
-        document = validate_result(dict(schema=RESULT_SCHEMA, input_sha256=task['input_sha256'],
-            mode=source['mode'], result=result), task['input_sha256'], source)
-        if FIELD in task:
-            check_review_contract(result, task[FIELD])
+        document = self._validated_output(workspace, task, source=source)
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(document))]
+
+
+class ArtStudioNativeCompletion:
+    """Complete a bounded commission from an actual native write, not prose.
+
+    Live validation is only a stop hint. The runtime rechecks after fencing its
+    process tree, and the host independently collects with exact StopEvidence.
+    Shape/geometry, rendering and visual acceptance remain workbench gates.
+    """
+    reserve_seconds = 10.0
+
+    def __init__(self, profile, workspace, task):
+        profile.validate_task(task)
+        self.profile, self.workspace, self.task = profile, Path(workspace).absolute(), deepcopy(task)
+        self._write_id = None
+        self._write_ended = False
+        self._write_failed = False
+        self._expected_write = None
+
+    def observe(self, event):
+        if type(event) is not dict or event.get('toolName') != 'write':
+            return
+        identity = event.get('toolCallId')
+        if event.get('type') == 'tool_execution_start':
+            args = event.get('args')
+            name = args.get('path') if type(args) is dict else None
+            if type(name) is not str or not name or '\x00' in name:
+                return
+            if Path(os.path.abspath(self.workspace / name)) != self.workspace / 'output.json':
+                return
+            # Keep only the latest output write; failed/replaced writes cannot
+            # borrow the success receipt of an earlier tool call.
+            self._write_id, self._write_ended, self._write_failed = None, False, True
+            self._expected_write = None
+            content = args.get('content')
+            if (type(identity) is not str or not 0 < len(identity) <= 200
+                    or type(content) is not str or len(content) > OUTPUT_MAX_BYTES):
+                return
+            # Pi 0.99.2 writes the string with Node's UTF-8 encoder, preserving
+            # line endings and replacing unpaired UTF-16 surrogates with U+FFFD.
+            raw = content.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace').encode('utf-8')
+            if not 0 < len(raw) <= OUTPUT_MAX_BYTES:
+                return
+            self._expected_write = sha256(raw).hexdigest(), len(raw)
+            self._write_id, self._write_failed = identity, False
+        elif (event.get('type') == 'tool_execution_end' and self._write_id is not None
+                and identity == self._write_id):
+            self._write_ended = event.get('isError') is False
+            self._write_failed = not self._write_ended
+
+    def validate_stopped_output(self):
+        # A started native write may finish on disk before its terminal JSONL
+        # event is delivered. After stop, those bytes can still be validated.
+        require(self._write_id is not None and not self._write_failed and self._expected_write is not None,
+                'art_studio_output_not_written')
+        return self.profile._validated_output(self.workspace, self.task, expected_write=self._expected_write)
+
+    def output_ready(self):
+        if not self._write_ended:
+            return False
+        try:
+            self.validate_stopped_output()
+        except (OSError, ServiceError):
+            return False
+        return True

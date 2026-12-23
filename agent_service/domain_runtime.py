@@ -56,6 +56,7 @@ class DomainExecutionProfile(ExecutionProfile):
         self._stage_prompt = None
         self._collection_mounts = None
         self._staged_model_inputs = None
+        self.native_completion = None
         if callable(getattr(self.impl, 'execute_native_stages', None)):
             self.execute_native_stages = partial(self.impl.execute_native_stages, self)
 
@@ -102,6 +103,7 @@ class DomainExecutionProfile(ExecutionProfile):
             self._handoff_inputs = self._handoff_workspace = self._handoff_task_digest = None
         self._context = None
         self._tool_observer = None
+        self.native_completion = None
 
     def _export_handoff_task(self, workspace, task):
         """Export the actual task outside the tree later chowned to the Agent.
@@ -170,6 +172,9 @@ class DomainExecutionProfile(ExecutionProfile):
         validate_inputs = getattr(self.impl, 'validate_inputs', None)
         if validate_inputs is not None:
             validate_inputs(workspace, wire['task'])
+        create_completion = getattr(self.impl, 'create_native_completion', None)
+        if callable(create_completion):
+            self.native_completion = create_completion(workspace, wire['task'])
         create_observer = getattr(self.impl, 'create_tool_observer', None)
         if create_observer is not None:
             self._tool_observer = create_observer(workspace, wire['task'])
@@ -269,6 +274,8 @@ class DomainExecutionProfile(ExecutionProfile):
             self._tool_observer.observe(event)
         if self._film_preview is not None:
             self._film_preview.observe(event)
+        if self.native_completion is not None:
+            self.native_completion.observe(event)
 
     def collect_tool_evidence(self, execution_id):
         if getattr(self.impl, 'preview', False):

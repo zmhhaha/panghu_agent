@@ -24,13 +24,15 @@ class Client:
     uncertain = False
     lost = False
     wrong_image = False
+    max_timeout = 600
+    profile_revision = studio.PROFILE_REVISION
 
     def __init__(self):
         self.keys, self.lookups, self.files = [], [], {}
 
     def capabilities(self):
-        return dict(profiles=[dict(profile=studio.PROFILE, profile_revision='1', engine=self.engine,
-            configured=True, ready=True, supports_inputs=True, max_timeout_seconds=600,
+        return dict(profiles=[dict(profile=studio.PROFILE, profile_revision=self.profile_revision, engine=self.engine,
+            configured=True, ready=True, supports_inputs=True, max_timeout_seconds=self.max_timeout,
             required_model_capabilities=['vision','text','tool_calls'])])
 
     def upload_input(self, name, raw):
@@ -59,7 +61,7 @@ class Client:
                      result_sha256=digest(result),resource_ids=['worker'],observed_at=1)
         self.job = dict(job_id=job,state='completed',stop_proven=True,stop_proof=proof,
             publication_authorized=False,business_ref=request['business_ref'],attempt=dict(attempt_id=attempt,fence=1),
-            pins=dict(profile=studio.PROFILE,profile_revision='1',engine=self.engine),artifact_manifest_sha256=digest(manifest))
+            pins=dict(profile=studio.PROFILE,profile_revision=studio.PROFILE_REVISION,engine=self.engine),artifact_manifest_sha256=digest(manifest))
         if self.uncertain:
             raise ServiceError('unavailable',503)
         return self.job
@@ -98,13 +100,49 @@ def bind(agent, mode='artwork'):
     return agent.bind('study',0,mode,time.time()+700,threading.Event())
 
 
+def test_studio_budget_applies_to_preflight_and_submission(tmp_path, monkeypatch):
+    from video_workbench.animation_review_gateway import _AnimationGateway
+    from video_workbench.art_agent import from_env
+    token = tmp_path/'token'
+    token.write_text('offline-test-token-' + 'x' * 32)
+    gateway = from_env({'VIDEO_ART_STUDIO_AGENT_URL': 'https://agent.test',
+                        'VIDEO_ART_STUDIO_AGENT_TOKEN_FILE': str(token)})
+    assert gateway.profile_revision == '2'
+    assert gateway.task_timeout_seconds == 1800
+    assert StudioGateway(Client(), '1').task_timeout_seconds == 600
+    assert _AnimationGateway.task_timeout_seconds == 600
+    agent, client = setup_agent(tmp_path)
+    client.max_timeout = 1800
+    monkeypatch.setattr('video_workbench.art_agent.time.time', lambda: 1000.)
+    commission = agent.bind('budget', 0, 'artwork', 8200., threading.Event())
+    commission.execute('artwork', 'draw', {}, None)
+    assert client.request['timeout_seconds'] == 1800
+    assert client.request['profile_revision'] == '2'
+
+
+def test_legacy_gateway_retains_600_second_submission(tmp_path, monkeypatch):
+    client = Client()
+    client.profile_revision = '1'
+    agent = ArtAgent(Store(tmp_path/'legacy.db'), StudioGateway(client, '1'), repository(tmp_path))
+    monkeypatch.setattr('video_workbench.art_agent.time.time', lambda: 1000.)
+    # The fixture's stopped job must reflect the same admitted revision.
+    submit = client.submit
+    def legacy_submit(request, idempotency_key):
+        job = submit(request, idempotency_key)
+        job['pins']['profile_revision'] = '1'
+        return job
+    monkeypatch.setattr(client, 'submit', legacy_submit)
+    agent.bind('legacy', 0, 'artwork', 8200., threading.Event()).execute('artwork', 'draw', {}, None)
+    assert client.request['profile_revision'] == '1' and client.request['timeout_seconds'] == 600
+
+
 @pytest.mark.parametrize('kind,role',[('artwork','art-review'),('perform','performance-review')])
 def test_pinned_skill_transport_and_original_image(tmp_path,kind,role):
     agent, client = setup_agent(tmp_path)
     result,receipt = bind(agent,kind).execute(role,'Independently review',dict(brief='hero'),SHEET)
     assert result['passed'] and receipt['mode']==role
     request = client.request
-    assert request['profile']==studio.PROFILE and request['profile_revision']=='1'
+    assert request['profile']==studio.PROFILE and request['profile_revision']==studio.PROFILE_REVISION
     assert [r['role'] for r in request['inputs']] == [studio.INPUT_ROLE,'animation_frame']
     binding = request['task']['evaluation_skill_binding']
     assert binding == agent.skills.freeze(studio.REVIEWS[role])

@@ -227,6 +227,13 @@ def directors(monkeypatch):
 
 def test_only_selected_artwork_reaches_acting_and_publication(studio, directors, monkeypatch):
     c, s, m, pid, path = studio
+    import time
+    budgets = []
+    generate = s._generate
+    def capture_budget(body, index, base, previous, **kwargs):
+        budgets.append((body['mode'], kwargs['deadline'] - time.time()))
+        return generate(body, index, base, previous, **kwargs)
+    monkeypatch.setattr(s, '_generate', capture_budget)
     request = dict(mode='artwork', brief='灯笼匠', count=2)
     assert c.post(path, json=request).status_code == 202
     assert s.step() and not s.step()
@@ -248,6 +255,8 @@ def test_only_selected_artwork_reaches_acting_and_publication(studio, directors,
     assert c.post(path, json=dict(selection, base_candidate_id=first['id']), headers=key).status_code == 409
     assert s.step() and not s.step()
     acting, _ = c.get(path).json()['items']
+    assert {mode for mode, _ in budgets} == {'artwork', 'perform'}
+    assert all(7190 < seconds <= 7200 for _, seconds in budgets)
     assert acting['mode'] == 'perform' and acting['base_candidate_id'] == selected_id
     perf, = acting['candidates']
     assert perf['kind'] == 'performance' and perf['artwork_candidate_id'] == selected_id
