@@ -1,6 +1,5 @@
 """Stage four edits use a verified recording timeline and the existing writing approval."""
 from copy import deepcopy
-import re
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
@@ -52,43 +51,6 @@ def bind_storyboard(op):
     staged['creative_input_sha256'] = digest(creative)
 
 
-
-def retire_soft_shot_preferences(instruction):
-    """Retire only unquoted advisory shot-count clauses in a derived brief.
-
-    Conservative recognition leaves ambiguous facts, prohibitions and hard
-    requirements untouched. Offsets always refer to the immutable source text.
-    """
-    number = r'(?:[0-9]+|[一二三四五六七八九十两]+)'
-    count = number + r'(?:\s*(?:至|到|[-—~～])\s*' + number + r')?\s*(?:个)?(?:镜头|镜)'
-    scope = r'(?:(?:每|各)(?:个)?(?:段|场|场景|段落|片段|镜段)|全片|整片)'
-    soft = r'(?:优先|建议|尽量|推荐|倾向于?)'
-    lead = r'(?:(?:' + scope + r')\s*' + soft + r'|' + soft + r'\s*(?:' + scope + r')?)'
-    advisory = re.compile(lead + r'\s*(?:使用|采用|安排|控制在|保持|以)?\s*' + count
-                          + r'(?:左右|为宜|即可)?')
-    removed = []
-    quoted = set()
-    # Quotes can span sentence boundaries. Leave an unmatched quoted suffix intact.
-    for match in re.finditer(r'“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"\n]*(?:"|$)|‘[^’]*(?:’|$)|`[^`]*(?:`|$)|\'[^\'\n]*(?:\'|$)', instruction):
-        quoted.update(range(match.start(), match.end()))
-    for sentence in re.finditer(r'[^。！？!?\n]+', instruction):
-        value = sentence.group()
-        # A mixed hard/soft sentence is ambiguous: preserve it in full.
-        if re.search(r'必须|严格|务必|不得|禁止|不能|不要|不应|无需|不必|不是|并非|不建议|不优先|不推荐|固定|限定|最多|至少|只能|不超过|上限|下限|原方案|原计划|上次|此前|曾经|已经|实际|共计|共有|已用|原本', value):
-            continue
-        for clause in re.finditer(r'[^，,；;]+[，,；;]?', value):
-            raw = clause.group()
-            text = raw.rstrip('，,；;').strip()
-            start = sentence.start() + clause.start()
-            end = sentence.start() + clause.end()
-            if advisory.fullmatch(text) and not any(i in quoted for i in range(start, end)):
-                removed.append(dict(start=start, end=end, text=instruction[start:end]))
-    derived = instruction
-    for clause in reversed(removed):
-        derived = derived[:clause['start']] + derived[clause['end']:]
-    return derived, removed
-
-
 def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     original = source['staged']
     outputs = check_source(db, source)
@@ -109,11 +71,6 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
         independent.pop('feedback', None)
     independent.update(current_step='storyboard', dispatch_id=str(uuid4()))
     document = deepcopy(source['document'])
-    retired = []
-    if fork:
-        document['instruction'], retired = retire_soft_shot_preferences(document['instruction'])
-        if 'user_instruction' in op:
-            op['user_instruction'], _ = retire_soft_shot_preferences(op['user_instruction'])
     document['project']['style'] = style
     if 'workflow_brief_visual_cast' in project:
         from agent_service.profiles.video_joint_plan_direction import VISUAL_CAST_GUIDANCE
@@ -157,10 +114,6 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     op['visual_replan'] = dict(parent_operation_id=source['id'], parent_version_id=source['version_id'],
         parent_timeline_sha256=timeline, trailing_seconds_by_segment=tails, style=style,
         holds=holds, recheck_writing=needs_recheck(source))
-    if retired:
-        op['visual_replan']['retired_shot_preferences'] = dict(
-            source_operation_id=source['id'], source_instruction_sha256=digest(source['document']['instruction']),
-            source_user_instruction=source.get('user_instruction'), clauses=retired)
     if fork:
         candidate_recording.reuse_visual_timeline(db, op, original, confirmed_holds=confirmed_holds)
         if confirmed_holds is not None:

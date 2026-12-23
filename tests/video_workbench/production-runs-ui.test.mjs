@@ -371,51 +371,6 @@ test('the newest current ready cast starts a trial by default and excludes actor
     direction_id:job.id,production_scope:{mode:'trial'}}]);
 });
 
-test('explicitly selected completed first shot reuses project cast without a ready direction', async () => {
-  for (const status of ['stale', 'cancelled']) {
-    const h=harness(), lock={series_id:'project-cast-p1',manifest_sha256:'a'.repeat(64),
-      modules:{painter:{id:'painter',commit:'b'.repeat(40),source:{kind:'project-archive'}}}};
-    h.state.context.project.joint_plan.scene_adaptation={status:'ready'};
-    h.state.data.runs=[run({status,project_cast:true,art_lock:lock,
-      items:[{module_version_id:'module',module_sha256:'c'.repeat(64)}]}),
-      run({id:'foreign',project_id:'p2',status:'completed',project_cast:true,art_lock:lock,
-        items:[{module_version_id:'module',module_sha256:'c'.repeat(64)}]}),
-      run({id:'missing-evidence',status:'completed',project_cast:true,art_lock:{...lock,manifest_sha256:'d'.repeat(64)},items:[{}]})];
-    await openDirectionPanel(h,[]);
-    const choice=h.$('production-project-cast');
-    assert.equal(h.$('production-project-cast-choice').hidden,false);
-    assert.deepEqual(choice.children.map(n=>n.value),['',lock.manifest_sha256]);
-    assert.equal(choice.value,'');
-    choice.value=lock.manifest_sha256;
-    await choice.emit('change');
-    h.panel.render();
-    assert.equal(h.$('start-production-run').disabled,false);
-    h.state.transport=()=>run();
-    await h.panel.start();
-    assert.deepEqual(posts(h).map(row=>row.options.body),[{expected_revision:4,
-      joint_plan_version_id:'approved-plan',production_scope:{mode:'trial'},art_lock:lock}]);
-  }
-});
-
-test('project cast selection is cleared on adopted direction or plan change', async () => {
-  for (const field of ['direction','plan']) {
-    const h=harness(), lock={series_id:'project-cast-p1',manifest_sha256:'a'.repeat(64),
-      modules:{painter:{id:'painter',commit:'b'.repeat(40),source:{kind:'project-archive'}}}};
-    h.state.data.runs=[run({status:'stale',project_cast:true,art_lock:lock,
-      items:[{module_version_id:'module',module_sha256:'c'.repeat(64)}]})];
-    await openDirectionPanel(h,[]);
-    const choice=h.$('production-project-cast');
-    choice.value=lock.manifest_sha256;
-    await choice.emit('change');
-    if (field==='direction') h.state.context.project.joint_plan.direction.sha256='e'.repeat(64);
-    else h.state.context.project.joint_plan.version_id='new-plan';
-    h.panel.render();
-    assert.equal(choice.value,'');
-    await h.panel.start();
-    assert.equal(posts(h).length,0);
-  }
-});
-
 test('the director explains a missing review release and uncertain paid outcomes', async () => {
   for (const [error,message] of [['evaluation_skill_release_missing',/十一项技能目录/],
                                 ['art_studio_submission_pending',/避免重复计费/]]) {

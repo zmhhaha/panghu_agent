@@ -35,7 +35,7 @@ def skills(tmp_path,monkeypatch):
     return repository(tmp_path)
 
 
-def staged(tmp_path,mode,*,skill=None,poster=None,revision='1'):
+def staged(tmp_path,mode,*,skill=None,poster=None):
     doc = studio.build_input(mode,CTX,poster)
     refs = [InlineFile.from_bytes(studio.INPUT_NAME,canonical_bytes(doc))]
     if poster:
@@ -47,9 +47,9 @@ def staged(tmp_path,mode,*,skill=None,poster=None,revision='1'):
     task = dict(input_sha256=digest(doc))
     if skill:
         task.update(evaluation_skill_binding=skill)
-    env = SimpleNamespace(task=task,inputs=refs,profile=studio.PROFILE,profile_revision=revision,
+    env = SimpleNamespace(task=task,inputs=refs,profile=studio.PROFILE,profile_revision='1',
                           attempt_id=str(uuid4()),checkpoint_inputs=[],checkpoint_ref=None)
-    return implementation(studio.PROFILE, revision),env,doc
+    return implementation(studio.PROFILE),env,doc
 
 
 def collect(tmp_path,job,result):
@@ -155,8 +155,6 @@ def test_catalog_uses_measured_input_tools_and_no_inherited_acceptance():
     assert initial==original
     host = hosts[studio.PROFILE]
     config,policy,binding = candidate_config(host)
-    assert host['profile']['max_timeout_seconds'] == 1800
-    assert next(row for row in candidate['task_contracts'] if row['name'] == studio.PROFILE)['max_timeout_seconds'] == 1800
     assert binding.acceptance is None and not policy.enabled
     assert project_animation_worker_host(host)==host
     assert not candidate['routes'][-1]['enabled'] and not candidate['kubernetes_workers'][-1]['enabled']
@@ -173,21 +171,6 @@ def test_catalog_uses_measured_input_tools_and_no_inherited_acceptance():
     initial['callers'][0]['token_ref']=CALLER
     with pytest.raises(VideoCatalogError):
         prepare(initial)
-
-
-def test_catalog_upgrade_keeps_revision_one_contract_and_route(monkeypatch):
-    with monkeypatch.context() as old:
-        old.setattr(studio, 'PROFILE_REVISION', '1')
-        old.setattr(studio, 'TASK_TIMEOUT_SECONDS', 600)
-        previous, _, _ = prepare(public_config(vision=True))
-    previous_contract = next(row for row in previous['task_contracts'] if row['name'] == studio.PROFILE)
-    previous_route = next(row for row in previous['routes'] if row['profile'] == studio.PROFILE)
-    upgraded, hosts, _ = prepare(previous)
-    assert previous_contract in upgraded['task_contracts'] and previous_contract['max_timeout_seconds'] == 600
-    assert previous_route in upgraded['routes'] and previous_route['profile_revision'] == '1'
-    assert hosts[studio.PROFILE]['profile']['revision'] == '2'
-    assert next(row for row in upgraded['task_contracts'] if row['name'] == studio.PROFILE
-                and row['revision'] == '2')['max_timeout_seconds'] == 1800
 
 
 def test_candidate_scenario_uses_frozen_image_and_binding(tmp_path,skills,synthetic_source_root_owner):

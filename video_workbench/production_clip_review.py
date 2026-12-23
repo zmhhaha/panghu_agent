@@ -69,7 +69,7 @@ class ProductionClipReview:
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
             and time.time() < deadline_at <= time.time() + 600, 'production_clip_review_deadline_invalid')
         repository = self.evaluation_skills or configured_repository()
-        value = dict(schema=SCHEMA, review_instruction_revision='2', owner=text(owner), project_id=text(project_id), operation_id=text(operation_id),
+        value = dict(schema=SCHEMA, owner=text(owner), project_id=text(project_id), operation_id=text(operation_id),
             clip=_clip(clip), baseline=_clip(baseline) if baseline is not None else None,
             narration='' if narration == '' else prose(narration, 3500),
             visual_relation=prose(visual_relation, 3500), deadline_at=deadline_at,
@@ -92,8 +92,6 @@ class ProductionClipReview:
     def _check_intent(intent):
         require(type(intent) is dict and intent.get('schema') == SCHEMA
             and intent.get('sha256') == digest({key: value for key, value in intent.items() if key != 'sha256'}),
-            'production_clip_review_intent_changed', 409)
-        require(intent.get('review_instruction_revision') in (None, '2'),
             'production_clip_review_intent_changed', 409)
 
     @staticmethod
@@ -133,13 +131,6 @@ class ProductionClipReview:
         goal = ('检查此正式片段的可见构图、因果表达和所供抽帧中可核对的动作。'
             '片段时间从零计，原片起点为 ' + str(clip['offset_seconds']) + ' 秒。'
             '旁白文本供画面语义对照。旁白文本：' + intent['narration'] + '\n画面关系：' + intent['visual_relation'])
-        if intent.get('review_instruction_revision') == '2':
-            goal += (
-            '依据实际供帧检查景别、机位、空间层次、主体与动作可读性，以及局部轮廓、比例、连接和材质是否延续既有造型语言。'
-            '检查关键动作前中后及机位切换两侧；单一长镜头也需检查动作窗口。构图或走位调整本身不是缺陷，'
-            '须区分透视、裁切、遮挡和实际造型变形；无人片同样检查主体与道具。缺少所需可比帧应记证据不足，'
-            '不能以导演说明、抽帧线索或提示词代替看图，也不能推断未抽帧区间通过。'
-            )
         if 'visual_check_scope' in intent:
             goal += ('\n必查画面项的证据范围，片段时间从零计：' + intent['visual_check_scope']
                      + '\n只有范围内的帧可以支持必查画面项的通过或需修正结论。')

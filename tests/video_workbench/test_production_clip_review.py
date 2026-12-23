@@ -128,23 +128,6 @@ def test_shared_evidence_and_ambiguous_admission_recover_once(env, monkeypatch, 
     assert all(row['role'] == 'clip' and hashlib.sha256(row['raw']).hexdigest() == row['sha256'] for row in frames)
 
 
-def test_legacy_frozen_clip_review_reconstructs_original_goal(env, monkeypatch):
-    fake_decoder(monkeypatch)
-    raw = b'legacy-review-clip'
-    peer = ReviewPeer()
-    adapter = ProductionClipReview(env.client, peer)
-    intent = freeze(adapter, env, metadata(raw))
-    intent.pop('review_instruction_revision', None)
-    intent['sha256'] = digest({key: value for key, value in intent.items() if key != 'sha256'})
-    progress = adapter.advance(intent, raw)
-    env.service.advance(OWNER, progress['sampling_id'])
-    adapter.advance(intent, raw, submit=True)
-    document, _ = next(iter(peer.jobs.values()))
-    assert document['goal'] == ('检查此正式片段的可见构图、因果表达和所供抽帧中可核对的动作。'
-        '片段时间从零计，原片起点为 6 秒。旁白文本供画面语义对照。旁白文本：阳光离开日缘。'
-        '\n画面关系：光点向画面右方离开。')
-
-
 def test_baseline_is_separately_bound_and_compares_aligned_samples(env, monkeypatch):
     fake_decoder(monkeypatch)
     peer = ReviewPeer()

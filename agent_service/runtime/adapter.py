@@ -634,12 +634,6 @@ class PiRuntime:
         if prepare is not None:
             self._diagnostic_stage = 'prepare_profile_workspace'
             prepare(wire, workspace)
-        # Only an admitted domain revision opts in. Leave a small part of the
-        # original budget for fencing writers and collecting a finished file;
-        # neither this window nor file validation extends the hard deadline.
-        completion = getattr(profile, 'native_completion', None)
-        collection_time = (end_time - min(completion.reserve_seconds, seconds / 10)
-                           if completion is not None else end_time)
         self._diagnostic_stage = 'verify_resources'
         self._verify_resources()
         env = self._environment(home, agent, tmp, model_step=model_step)
@@ -724,88 +718,12 @@ class PiRuntime:
         total = 0
         output_accounting = {}
         root_exited_at = None
-        output_completed = False
-        collection_window = False
-        completion_requested = False
-        completion_ready = False
-        completion_drain_until = None
 
         def emit(kind, **values):
             try:
                 sink({"type": kind, "timestamp": utc_now(), **values})
             except Exception as exc:
                 raise RuntimeExecutionError("event_sink_error", "Runtime event consumer failed") from exc
-
-        def consume_event(kind, data, *, finishing=False):
-            nonlocal total, last_output, output_accounting, assistant_seen, completed
-            nonlocal completion_ready, completion_requested, completion_drain_until
-            last_output = time.monotonic()
-            total += len(data)
-            if len(data) > s.max_line_bytes or total > s.max_output_bytes:
-                raise RuntimeExecutionError("runtime_output_limit", "Pi output limit exceeded")
-            if kind == "stderr":
-                # Consume, bound and discard: tool/provider diagnostics can
-                # contain credentials or arbitrary third-party text.
-                return
-            try:
-                event = json.loads(data.decode("utf-8"))
-                if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                    raise ValueError()
-            except (UnicodeError, ValueError) as exc:
-                raise RuntimeExecutionError("runtime_protocol_error", "Pi emitted malformed JSONL") from exc
-            event_type = event["type"]
-            # A separately admitted profile may capture fixed-tool receipts
-            # in controller memory. Raw tool payloads still never enter the
-            # progress stream, and model-written output is not consulted.
-            if event_type in {'tool_execution_start', 'tool_execution_end'}:
-                observe = getattr(self.profile, 'observe_native_tool_event', None)
-                if callable(observe):
-                    observe(event)
-            if event_type == "runtime_output_stats":
-                values = {key: event.get(key) for key in OUTPUT_STAT_KEYS}
-                if (not s.compact_events or any(type(value) is not int or not 0 <= value <= 1024**3
-                                              for value in values.values())):
-                    raise RuntimeExecutionError("runtime_protocol_error", "Invalid bounded output accounting")
-                output_accounting = values
-                return
-            if event_type == "runtime_stream_error":
-                code = event.get("code")
-                if not s.compact_events or code not in {"runtime_output_limit", "runtime_raw_output_limit",
-                        "runtime_output_line_limit", "runtime_raw_line_limit", "runtime_event_limit", "runtime_protocol_error"}:
-                    code = "runtime_protocol_error"
-                raise RuntimeExecutionError(code, "Pinned Pi event transport exceeded its bound or protocol")
-            if event_type == "runtime_launcher_error":
-                raise RuntimeExecutionError("runtime_not_ready", "Child privilege or isolation verification failed")
-            if event_type in ("message_end", "turn_end"):
-                message = event.get("message", {})
-                if isinstance(message, dict) and message.get("role") == "assistant":
-                    assistant_seen = True
-                    model = message.get("model")
-                    provider = message.get("provider")
-                    if not isinstance(model, str) or not isinstance(provider, str):
-                        raise RuntimeExecutionError("runtime_protocol_error", "Assistant event lacks actual provider/model")
-                    observed_models.add((provider, model))
-                    if (provider, model) != (s.provider, s.model):
-                        raise RuntimeExecutionError("model_mismatch", "Pi selected a different provider or model")
-                    if message.get("stopReason") in ("error", "aborted"):
-                        raise self._model_request_error(message, staged=model_step is not None)
-            if event_type == "agent_end":
-                completed = True
-            if (completion is not None and event_type in {'tool_execution_start', 'tool_execution_end'}
-                    and event.get('toolName') == 'write'):
-                # Validate a completed write once, rather than rereading
-                # images on every subsequent streamed assistant delta.
-                completion_ready = (event_type == 'tool_execution_end' and assistant_seen
-                                    and bool(observed_models) and completion.output_ready())
-                if completion_ready and not completion_requested:
-                    completion_requested = True
-                    completion_drain_until = min(end_time, time.monotonic() + 0.25)
-            # Emit metadata only, never prompts, args, message bodies, tool
-            # results, session cwd, or untrusted progress percentages.
-            if (not finishing and not completion_requested and event_type in {"agent_start", "agent_end", "turn_start", "turn_end", "message_end", "tool_execution_start", "tool_execution_end"}):
-                emit("pi_event", event=event_type)
-            # A slow durable event sink is progress, not an EOF wait.
-            last_output = time.monotonic()
 
         def reader(pipe, kind):
             try:
@@ -848,23 +766,11 @@ class PiRuntime:
                     raise RuntimeExecutionError("cancelled", "Execution cancelled")
                 if now >= end_time:
                     raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
-                if completion is not None and now >= collection_time:
-                    # Drain already-arrived native events before deciding to
-                    # stop. A failed tool receipt or a newer write must win
-                    # over an earlier ready candidate, even at this boundary.
-                    collection_window = True
-                    if not completion_requested:
-                        completion_requested = True
-                        completion_drain_until = min(end_time, now + 0.25)
-                if (completion_requested and now >= completion_drain_until and not events.empty()):
-                    # Never accept a candidate while known native events remain
-                    # unchecked, or let an event flood postpone stop indefinitely.
-                    raise RuntimeExecutionError("runtime_protocol_error", "Native completion events did not drain")
                 if root_exited_at is not None:
                     # An empty queue can coexist with a reader holding the
                     # terminal line. Wait for both readers to finish before
                     # accepting the drained event sequence.
-                    if not any(t.is_alive() for t in threads) and events.empty() and not completion_requested:
+                    if not any(t.is_alive() for t in threads) and events.empty():
                         break
                     if events.empty() and now - max(root_exited_at, last_output) >= PROCESS_EXIT_DRAIN_SECONDS:
                         # A descendant may retain a pipe indefinitely. Fail
@@ -875,36 +781,83 @@ class PiRuntime:
                 if now - last_output > s.idle_timeout_seconds:
                     raise RuntimeExecutionError("runtime_idle_timeout", "Pi produced no events within the bounded idle interval", True)
                 try:
-                    kind, data = (events.get_nowait() if completion_requested else events.get(timeout=0.025))
+                    kind, data = events.get(timeout=0.025)
                 except queue.Empty:
-                    if completion_requested:
-                        if cancel.is_set():
-                            raise RuntimeExecutionError("cancelled", "Execution cancelled")
-                        if time.monotonic() >= end_time:
-                            raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
-                        if process.poll():
-                            raise RuntimeExecutionError("runtime_exit", "Pi exited unsuccessfully", True)
-                        if collection_window or completion_ready:
-                            # A pending write is inspected only after the
-                            # existing full-tree stop in finally has succeeded.
-                            output_completed = True
-                            break
-                        completion_requested = False
-                        completion_drain_until = None
                     continue
-                consume_event(kind, data)
+                last_output = now
+                total += len(data)
+                if len(data) > s.max_line_bytes or total > s.max_output_bytes:
+                    raise RuntimeExecutionError("runtime_output_limit", "Pi output limit exceeded")
+                if kind == "stderr":
+                    # Consume, bound and discard: tool/provider diagnostics can
+                    # contain credentials or arbitrary third-party text.
+                    continue
+                try:
+                    event = json.loads(data.decode("utf-8"))
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        raise ValueError()
+                except (UnicodeError, ValueError) as exc:
+                    raise RuntimeExecutionError("runtime_protocol_error", "Pi emitted malformed JSONL") from exc
+                event_type = event["type"]
+                # A separately admitted profile may capture fixed-tool receipts
+                # in controller memory. Raw tool payloads still never enter the
+                # progress stream, and model-written output is not consulted.
+                if event_type in {'tool_execution_start', 'tool_execution_end'}:
+                    observe = getattr(self.profile, 'observe_native_tool_event', None)
+                    if callable(observe):
+                        observe(event)
+                if event_type == "runtime_output_stats":
+                    values = {key: event.get(key) for key in OUTPUT_STAT_KEYS}
+                    if (not s.compact_events or any(type(value) is not int or not 0 <= value <= 1024**3
+                                                  for value in values.values())):
+                        raise RuntimeExecutionError("runtime_protocol_error", "Invalid bounded output accounting")
+                    output_accounting = values
+                    continue
+                if event_type == "runtime_stream_error":
+                    code = event.get("code")
+                    if not s.compact_events or code not in {"runtime_output_limit", "runtime_raw_output_limit",
+                            "runtime_output_line_limit", "runtime_raw_line_limit", "runtime_event_limit", "runtime_protocol_error"}:
+                        code = "runtime_protocol_error"
+                    raise RuntimeExecutionError(code, "Pinned Pi event transport exceeded its bound or protocol")
+                if event_type == "runtime_launcher_error":
+                    raise RuntimeExecutionError("runtime_not_ready", "Child privilege or isolation verification failed")
+                if event_type in ("message_end", "turn_end"):
+                    message = event.get("message", {})
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        assistant_seen = True
+                        model = message.get("model")
+                        provider = message.get("provider")
+                        if not isinstance(model, str) or not isinstance(provider, str):
+                            raise RuntimeExecutionError("runtime_protocol_error", "Assistant event lacks actual provider/model")
+                        observed_models.add((provider, model))
+                        if (provider, model) != (s.provider, s.model):
+                            raise RuntimeExecutionError("model_mismatch", "Pi selected a different provider or model")
+                        if message.get("stopReason") in ("error", "aborted"):
+                            raise self._model_request_error(message, staged=model_step is not None)
+                if event_type == "agent_end":
+                    completed = True
+                # Emit metadata only, never prompts, args, message bodies, tool
+                # results, session cwd, or untrusted progress percentages.
+                if event_type in {"agent_start", "agent_end", "turn_start", "turn_end", "message_end", "tool_execution_start", "tool_execution_end"}:
+                    emit("pi_event", event=event_type)
+                # A slow durable event sink is progress, not an EOF wait.
+                last_output = time.monotonic()
             self._diagnostic_stage = 'validate_completion'
-            if not output_completed and process.returncode:
+            if process.returncode:
                 raise RuntimeExecutionError("runtime_exit", "Pi exited unsuccessfully", True)
-            if collection_window and (not assistant_seen or not observed_models):
-                raise RuntimeExecutionError("timed_out", "No completed output in the collection window")
-            if (not completed and not output_completed) or not assistant_seen or not observed_models:
+            if not completed or not assistant_seen or not observed_models:
                 raise RuntimeExecutionError("runtime_protocol_error", "Pi exited without a complete assistant/agent event sequence")
         except BaseException as exc:
             failure = exc
         finally:
-            if completion is not None and failure is None and process is not None and process.poll():
-                failure = RuntimeExecutionError("runtime_exit", "Pi exited unsuccessfully", True)
+            if s.compact_events:
+                output_accounting["physical_output_bytes"] = total
+                # All values are controller counters or bounded integers. Never
+                # log provider/model error text, prompt, tool data or credentials.
+                record = {"event": "runtime_output_accounting", "task_id": checked.task_id,
+                          **output_accounting}
+                logging.getLogger(__name__).log(logging.WARNING if failure else logging.INFO,
+                                               "%s", json.dumps(record, sort_keys=True))
             # Every path fences the process tree, even normal root exit with
             # lingering children. Returning/raising before confirmation is unsafe.
             try:
@@ -916,37 +869,9 @@ class PiRuntime:
                 self._unsafe = True
                 failure = RuntimeExecutionError("process_safety_unverified", "Runtime process tree stop could not be confirmed; recovery must block")
                 failure.__cause__ = cleanup_error
-            if completion is not None and stopped and failure is None:
-                # Readers can hold a line while the live queue looks empty.
-                # After writer stop, drain to actual reader EOF using the same
-                # protocol, model, tool and byte-limit checks as live events.
-                tail_end = min(end_time, time.monotonic() + PROCESS_EXIT_DRAIN_SECONDS)
-                try:
-                    while any(thread.is_alive() for thread in threads) or not events.empty():
-                        if cancel.is_set():
-                            raise RuntimeExecutionError("cancelled", "Execution cancelled")
-                        now = time.monotonic()
-                        if now >= tail_end:
-                            code = "timed_out" if now >= end_time else "runtime_protocol_error"
-                            raise RuntimeExecutionError(code, "Stopped Pi event readers did not finish")
-                        try:
-                            kind, data = events.get(timeout=0.025)
-                        except queue.Empty:
-                            continue
-                        consume_event(kind, data, finishing=True)
-                except BaseException as exc:
-                    failure = exc
             stop_readers.set()
             for thread in threads:
                 thread.join(timeout=0.2)
-            if s.compact_events:
-                output_accounting["physical_output_bytes"] = total
-                # All values are controller counters or bounded integers. Never
-                # log provider/model error text, prompt, tool data or credentials.
-                record = {"event": "runtime_output_accounting", "task_id": checked.task_id,
-                          **output_accounting}
-                logging.getLogger(__name__).log(logging.WARNING if failure else logging.INFO,
-                                               "%s", json.dumps(record, sort_keys=True))
             if stopped:
                 if job_object:
                     job_object.close()
@@ -955,23 +880,6 @@ class PiRuntime:
                 if config:
                     config.unlink(missing_ok=True)
                 journal.unlink(missing_ok=True)
-        if not failure and completion is not None and (output_completed or completed):
-            # This path is reached only after the existing full-tree stop
-            # succeeded. The WorkerHost still requires its own StopEvidence
-            # and independently rereads/binds the candidate before delivery.
-            if cancel.is_set():
-                raise RuntimeExecutionError("cancelled", "Execution cancelled")
-            if time.monotonic() >= end_time:
-                raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
-            try:
-                completion.validate_stopped_output()
-            except Exception as exc:
-                code = "timed_out" if collection_window else "runtime_protocol_error"
-                raise RuntimeExecutionError(code, "No valid completed output after writer stop") from exc
-            if cancel.is_set():
-                raise RuntimeExecutionError("cancelled", "Execution cancelled")
-            if time.monotonic() >= end_time:
-                raise RuntimeExecutionError("timed_out", "Execution deadline elapsed")
         if failure:
             if (isinstance(failure, RuntimeExecutionError) and failure.code == "model_http_transient"
                     and failure.retryable and job.get("attempt", 1) == 1):

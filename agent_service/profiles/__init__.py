@@ -25,10 +25,10 @@ def implementation_for_binding(policy):
 
 def implementation(name, revision='1'):
     if name == 'video.art-studio.v1':
-        if revision not in {'1', '2'}:
+        if revision != '1':
             raise ValueError('No reviewed profile implementation')
         from .video_art_studio import VideoArtStudioProfile
-        return VideoArtStudioProfile(revision)
+        return VideoArtStudioProfile()
     if name in {'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1'}:
         if revision != '1':
             raise ValueError('No reviewed profile implementation')

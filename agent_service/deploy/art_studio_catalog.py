@@ -43,14 +43,13 @@ def prepare_art_studio_catalog(current, *, worker_image, source_pool_id, resourc
     env = existing.environment(original.tool_environment.name, original.tool_environment.revision)
     model = _model(original.model_policy if model_policy is None else model_policy,
                    {'text', 'vision', 'tool_calls'}, 'art_studio_vision_required')
-    role = studio.VideoArtStudioProfile(studio.PROFILE_REVISION)
+    role = studio.VideoArtStudioProfile()
     caller = dict(tenant='internal', caller=CALLER, token_ref=CALLER, profiles=[role.name])
     require(not any(r != caller and (r['token_ref'] == CALLER or role.name in r['profiles'])
                     for r in current['callers']), 'art_studio_dedicated_caller_required')
     contract = TaskContract.model_validate(dict(name=role.name, revision=studio.PROFILE_REVISION,
         task_schema=role.task_schema, output_schema=role.output_schema, required_tools=role.required_tools,
-        required_model_capabilities=required_model_capabilities(role),
-        max_timeout_seconds=studio.TASK_TIMEOUT_SECONDS, **role.limits.as_dict()))
+        required_model_capabilities=required_model_capabilities(role), max_timeout_seconds=600, **role.limits.as_dict()))
     bundle = CapabilityBundle.model_validate(dict(name=CALLER, revision=studio.BUNDLE_REVISION,
         source='original-local-' + studio.BUNDLE_REVISION, license='MIT', required_tools=role.required_tools,
         resources=[dict(name='manifest.json', sha256=studio.BUNDLE_MANIFEST_SHA256),

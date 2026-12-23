@@ -816,15 +816,6 @@ class ProductionShotPreviews:
                         '镜头首帧为0，24fps，引用实际问题帧，无法定位时用文字。图层 ' + names[:600])
             if row.get('can_redraw'):
                 relation += ' 若必须重画单一对象，change_target 用 {"layer_id":"图层名","redraw":true}，problem 说明问题及改法。'
-        sampling = row.get('review_sampling') or {}
-        evidence = []
-        for key in ('camera_windows', 'visual_motion_windows', 'pose_windows'):
-            for window in sampling.get(key, ()):
-                covered = window.get('complete', True) and set(window['frames']) <= set(sampling.get('frame_indices', ()))
-                evidence.append(f"F{window['frame']} {window.get('kind', window.get('code', key))} {','.join(window.get('sources', ()))}: "
-                    + ('前中后已抽帧，仍须看图' if covered else '窗口缺证，不得推断通过'))
-        if evidence:
-            relation = relation[:2400] + '\n实际抽帧窗口（只作定位）：' + '；'.join(evidence)[:950]
         return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)

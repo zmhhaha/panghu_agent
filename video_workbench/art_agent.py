@@ -20,12 +20,6 @@ class StudioGateway(_AnimationGateway):
     validate_input = staticmethod(studio.validate_input)
     validate_result = staticmethod(studio.validate_result)
     visual_input = True
-    task_timeout_seconds = studio.TASK_TIMEOUT_SECONDS
-
-    def __init__(self, client, profile_revision=studio.PROFILE_REVISION):
-        super().__init__(client, profile_revision)
-        require(profile_revision in {'1', studio.PROFILE_REVISION}, 'art_studio_profile_mismatch', 503)
-        self.task_timeout_seconds = 600 if profile_revision == '1' else studio.TASK_TIMEOUT_SECONDS
 
     def preflight(self, deadline_at):
         route = super().preflight(deadline_at)
@@ -136,7 +130,7 @@ class Commission:
             require(job.get('model_limits') == self.model_limits,'canvas_budget_model_limits_changed',409)
         result = gateway.collect(job_id,checksum,document)['result']
         receipt = dict(operation_id=operation,job_id=job_id,profile=studio.PROFILE,mode=mode,
-                       profile_revision=gateway.profile_revision,engine='pi',
+                       profile_revision=studio.PROFILE_REVISION,engine='pi',
                        input_sha256=checksum,result_sha256=digest(result))
         if self.model_limits is not None:
             receipt['usage_receipt'] = {key:job.get(key) for key in

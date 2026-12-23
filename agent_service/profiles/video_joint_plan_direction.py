@@ -33,7 +33,7 @@ When visual_cast is absent or "auto", respect the actual visual requirements wit
 from speech. Action and blocking may describe diagrams, objects, camera and visible state changes."""
 
 
-LEGACY_STORYBOARD_DIRECTION = """Direct the film in this same storyboard. Add the required top-level field
+STORYBOARD_DIRECTION = """Direct the film in this same storyboard. Add the required top-level field
 direction = {guide:{style,continuity,assets},lead,shots}. Respect the project style and script visual
 direction. In guide.style define the palette, silhouette, proportions and light. In guide.continuity
 specify screen direction, identity, scale and contact rules (each field <=1600 characters).
@@ -51,17 +51,7 @@ Keep prose concise. Per scene allow up to 12 shots, 8 assets and 700 characters 
 action and blocking. camera and handoff each <=400 characters. Follow the frozen clock, cues and
 external holds. Do not supply new timing values or change spoken text."""
 
-STORYBOARD_DIRECTION = LEGACY_STORYBOARD_DIRECTION + """
-Choose framing from narrative attention, the action's center and the space needed for a readable
-performance or object transformation. Check reach, depth, contact, foreground occlusion and the
-visible result before committing to a camera. Motivate each cut by an attention shift, action beat,
-reaction or newly revealed information; hold when one view communicates these clearly. Do not pack
-incompatible close detail and broad physical action into one overloaded shot. There is no required
-shot count. Respect explicit user locks on camera and continuous takes; solve staging within those
-locks or expose the conflict for a decision. Do not prescribe a hand without a source requirement.
-Apply the same attention and action-space decisions to films without performers."""
-
-LEGACY_TECHNICAL_DIRECTION = """In this same technical plan include the required top-level field
+TECHNICAL_DIRECTION = """In this same technical plan include the required top-level field
 direction_work = {depth,reason}. Choose "direct" for shots without independent work, "assets" when
 independent sets or props are needed and "performance" when the lead appears anywhere in the film.
 Explain the decision against the film's goals, rendering capability, budget and authorized scope in
@@ -71,26 +61,8 @@ Python2D frame sequences to such a scene. Use at most 8 independent assets and 1
 Only schedule character rehearsal for an actual lead. A plan never authorizes publication, recording,
 paid work or expansion of scope. Do not change the storyboard, shot order, vocal timeline or holds."""
 
-TECHNICAL_DIRECTION = LEGACY_TECHNICAL_DIRECTION + """
-Check whether the frozen camera can actually show the action space, contact and required result
-without hiding the narrative focus. If no faithful technical implementation is possible, request
-an explicit return to storyboard planning instead of silently rewriting it or claiming success.
-Return only {schema_version:"video-joint-plan-storyboard-return.v1",input_sha256,
-creative_result_sha256,affected_shot_ids,reason}. Copy input_sha256 from the technical task digest
-and creative_result_sha256 from SHA-256 of canonical creative_result. List only affected existing
-shot IDs, and explain concrete visibility/space conflicts, their frozen source and proposed decision.
-Respect camera/continuous-take locks and ask for a decision when these prevent the desired action.
-The host requires user confirmation and allows at most one such return; a return is not a plan."""
-
-LEGACY_DIRECTION_PROMPT_SHA256S = dict(storyboard=digest(LEGACY_STORYBOARD_DIRECTION),
-                                      technical=digest(LEGACY_TECHNICAL_DIRECTION))
-LEGACY_DIRECTION_REVISION = digest(LEGACY_DIRECTION_PROMPT_SHA256S)
-
-
 DIRECTION_PROMPT_SHA256S = dict(storyboard=digest(STORYBOARD_DIRECTION), technical=digest(TECHNICAL_DIRECTION))
 DIRECTION_REVISION = digest(DIRECTION_PROMPT_SHA256S)
-DIRECTION_BINDINGS = {DIRECTION_REVISION: DIRECTION_PROMPT_SHA256S,
-                      LEGACY_DIRECTION_REVISION: LEGACY_DIRECTION_PROMPT_SHA256S}
 
 
 def validate_direction(board, planning):

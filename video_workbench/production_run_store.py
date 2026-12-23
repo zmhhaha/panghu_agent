@@ -108,8 +108,6 @@ class ProductionRunStore:
         if 'art_lock' in run:
             result['art_lock'] = deepcopy(run['art_lock'])
             result['art_lock_sha256'] = run['art_lock_sha256']
-            if run.get('project_cast'):
-                result['project_cast'] = True
             if run.get('character_candidate_id'):
                 result['character_candidate_id'] = run['character_candidate_id']
         if 'character_upgrade' in run:
@@ -1452,13 +1450,10 @@ class ProductionRunStore:
                     and not {'reuse_completed_prefix_from_run_id', 'reuse_staged_final_cut_from_run_id'} & request.keys(),
                     'direction_incompatible',409)
         if planned and planned['lead']:
-            require(not team_budget, 'direction_cast_required',409)
-            candidate = None
-            if art_lock is None or 'direction_id' in request:
-                require(type(request.get('direction_id')) is str
-                        and re.fullmatch('[0-9a-f]{32}', request['direction_id']), 'direction_cast_required',409)
-                rehearsed,candidate = self.directions.freeze(owner, project_id, request['direction_id'])
-                require(candidate and rehearsed == direction,'direction_changed',409)
+            require(type(request.get('direction_id')) is str and re.fullmatch('[0-9a-f]{32}',request['direction_id'])
+                    and not team_budget, 'direction_cast_required',409)
+            rehearsed,candidate = self.directions.freeze(owner, project_id, request['direction_id'])
+            require(candidate and rehearsed == direction,'direction_changed',409)
             if art_lock is None:
                 request = dict(request, character_candidate_id=candidate)
             else:

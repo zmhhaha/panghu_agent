@@ -22,8 +22,7 @@ from .video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA
 from .video_joint_plan_recording_contract import CONFIRMED_RECORDING, stamp_recording_cue_times
 from .video_joint_plan_direction import (
     ACTOR_STAGING_GUIDANCE, ACTOR_STAGING_PROMPT,
-    DIRECTION_BINDINGS, DIRECTION_PROMPT_SHA256S, DIRECTION_REVISION, STORYBOARD_DIRECTION, TECHNICAL_DIRECTION,
-    LEGACY_DIRECTION_REVISION, LEGACY_STORYBOARD_DIRECTION, LEGACY_TECHNICAL_DIRECTION,
+    DIRECTION_PROMPT_SHA256S, DIRECTION_REVISION, STORYBOARD_DIRECTION, TECHNICAL_DIRECTION,
 )
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_joint_plan_staged_contract import (
@@ -372,7 +371,7 @@ def _verify_instruction_binding(creative_input, task):
         and binding.get('prompt_sha256s') == expected, 'joint_plan_instruction_binding_mismatch')
     silent = 'silent_brief' in binding
     require(('direction_revision' in task) == ('direction_prompt_sha256s' in binding)
-            and ('direction_revision' not in task or binding['direction_prompt_sha256s'] == DIRECTION_BINDINGS.get(task['direction_revision'])),
+            and ('direction_revision' not in task or binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S),
             'joint_plan_instruction_binding_mismatch')
     require(silent == (task.get('audio_mode') == 'silent')
         and (not silent or binding.get('silent_prompt_sha256s') == SILENT_PROMPT_SHA256S),
@@ -393,7 +392,7 @@ def _validate_task_fields(task, checksums, *, optional=()):
         and task.get('instruction_revision', CREATIVE_EVIDENCE_INSTRUCTION_REVISION) in EVIDENCE_INSTRUCTION_REVISIONS,
         'joint_plan_staged_task_invalid')
     if 'direction_revision' in task:
-        require(task['direction_revision'] in DIRECTION_BINDINGS
+        require(task['direction_revision'] == DIRECTION_REVISION
                 and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
                 and ('timing_source' in task or task.get('audio_mode') == 'silent'),
                 'joint_plan_instruction_binding_mismatch')
@@ -412,9 +411,9 @@ def _validate_task(task):
 
 def _add_instruction_revision(task, binding):
     if 'direction_prompt_sha256s' in binding:
-        require(binding['direction_prompt_sha256s'] in DIRECTION_BINDINGS.values(),
+        require(binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S,
                 'joint_plan_instruction_binding_mismatch')
-        task['direction_revision'] = digest(binding['direction_prompt_sha256s'])
+        task['direction_revision'] = DIRECTION_REVISION
     revision = binding.get('instruction_revision')
     if revision in EVIDENCE_INSTRUCTION_REVISIONS:
         task['instruction_revision'] = revision
@@ -440,7 +439,7 @@ def _creative_prompt(stage, task):
         if 'direction_revision' in task:
             prompt = prompt.replace('Return exactly visual_setting_sha256 and shots,',
                                     'Return exactly visual_setting_sha256, direction and shots,')
-            prompt += '\n' + (LEGACY_STORYBOARD_DIRECTION if task['direction_revision'] == LEGACY_DIRECTION_REVISION else STORYBOARD_DIRECTION)
+            prompt += '\n' + STORYBOARD_DIRECTION
     return prompt
 
 
@@ -466,19 +465,14 @@ def creative_step_task(document, input_sha256):
 
 
 def _validate_technical_task(task):
-    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode', 'creative_result_sha256'))
+    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode',))
     require('audio_mode' not in task or task['audio_mode'] == 'silent', 'joint_plan_staged_task_invalid')
-    if 'creative_result_sha256' in task:
-        require(type(task['creative_result_sha256']) is str and re.fullmatch('[0-9a-f]{64}', task['creative_result_sha256']),
-                'joint_plan_staged_task_invalid')
 
 
 def technical_task(document, input_sha256):
     validate_technical_input(document)
     task = dict(input_sha256=input_sha256,
                 planning_input_sha256=digest(document['creative_input']['planning_input']))
-    if document['creative_input']['binding'].get('direction_prompt_sha256s') == DIRECTION_PROMPT_SHA256S:
-        task['creative_result_sha256'] = digest(document['creative_result'])
     binding = document['creative_input']['binding']
     _add_instruction_revision(task, binding)
     if 'silent_brief' in binding:
@@ -782,8 +776,6 @@ class VideoJointPlanTechnicalProfile:
         document = _read_input(root, TECHNICAL_INPUT_NAME, TECHNICAL_INPUT_MAX_BYTES,
             task['input_sha256'], validate_technical_input)
         _verify_instruction_binding(document['creative_input'], task)
-        if 'creative_result_sha256' in task:
-            require(task['creative_result_sha256'] == digest(document['creative_result']), 'joint_plan_input_binding_mismatch')
         planning_input = document['creative_input']['planning_input']
         require(digest(planning_input) == task['planning_input_sha256'], 'joint_plan_input_binding_mismatch')
         snapshot, packages = load_skill_bundle(root)
@@ -864,10 +856,7 @@ class VideoJointPlanTechnicalProfile:
 
     def build_prompt(self, task):
         self.validate_task(task)
-        extra = ('\n' + TECHNICAL_DIRECTION + '\nFrozen creative result SHA-256: '
-                 + task.get('creative_result_sha256', 'read from frozen input')) if 'direction_revision' in task else ''
-        if task.get('direction_revision') == LEGACY_DIRECTION_REVISION:
-            extra = '\n' + LEGACY_TECHNICAL_DIRECTION
+        extra = '\n' + TECHNICAL_DIRECTION if 'direction_revision' in task else ''
         if task.get('audio_mode') == 'silent':
             prompt = _SILENT_TECHNICAL_PROMPT
             if extra:
@@ -909,13 +898,13 @@ class VideoJointPlanTechnicalProfile:
         result = decode_video_json(_read(output_workspace, 'output.json', OUTPUT_MAX_BYTES))
         require(type(result) is dict and 'skill_tool_evidence_sha256' not in result,
             'joint_plan_agent_evidence_forbidden')
-        if envelope.task.get('audio_mode') == 'silent' and result.get('schema_version') != 'video-joint-plan-storyboard-return.v1':
+        if envelope.task.get('audio_mode') == 'silent':
             canonicalize_silent_technical_layers(result)
         result['skill_tool_evidence_sha256'] = evidence['sha256']
         reads = {event['receipt']['package_sha256'] for event in evidence['events']
                  if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         validated = validate_technical_result(result, document, read_package_sha256s=reads,
             tool_evidence_sha256=evidence['sha256'])
-        artifact = validated.get('storyboard_return', validated.get('silent_technical_result', validated.get('technical_result', validated)))
+        artifact = validated.get('silent_technical_result', validated.get('technical_result', validated))
         return [InlineFile.from_bytes(TECHNICAL_RESULT_NAME, canonical_bytes(artifact)),
                 InlineFile.from_bytes(TECHNICAL_EVIDENCE_NAME, canonical_bytes(evidence))]

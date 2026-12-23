@@ -14,7 +14,6 @@ from .film_direction import require_character_work
 
 
 _KINDS = {'classic': 'classic', 'artwork': 'artwork', 'perform': 'performance'}
-STUDIO_ROUND_SECONDS = 7200
 
 
 def _artwork_digest(design):
@@ -334,10 +333,10 @@ class CharacterStudies:
             if not row:
                 return False
             sid,owner,pid,raw = row
-            body = json.loads(raw)
-            deadline = time.time() + (STUDIO_ROUND_SECONDS if body.get('mode') in {'artwork', 'perform'} else 2100)
+            deadline = time.time()+2100
             db.execute("UPDATE character_studies SET status='running', deadline=? WHERE id=?",
                        (deadline,sid))
+        body = json.loads(raw)
         previous = error = reference = None
         interrupted = False
         for index in range(body['count']):

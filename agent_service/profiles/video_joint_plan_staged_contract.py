@@ -21,7 +21,7 @@ from .video_joint_plan_silent_contract import (
 )
 from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256
 from .video_joint_plan_direction import (
-    DIRECTION_BINDINGS, DIRECTION_PROMPT_SHA256S, compile_direction, unchanged_direction_outside, validate_direction,
+    DIRECTION_PROMPT_SHA256S, compile_direction, unchanged_direction_outside, validate_direction,
 )
 from .video_references import preserve_project_references
 
@@ -110,7 +110,7 @@ def validate_creative_input(document):
         _require(type(binding.get('silent_manim_available')) is bool and not binding.get('sound_references'),
                  'joint_plan_silent_brief_required')
     if 'direction_prompt_sha256s' in binding:
-        _require(binding['direction_prompt_sha256s'] in DIRECTION_BINDINGS.values()
+        _require(binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S
                  and binding.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
                  and ('silent_brief' in binding or binding.get('timing_source') == CONFIRMED_RECORDING),
                  'joint_plan_instruction_binding_mismatch')
@@ -709,39 +709,8 @@ def _validate_multishot_result(result, document, *, read_package_sha256s=None, t
     return compiled
 
 
-STORYBOARD_RETURN_SCHEMA = 'video-joint-plan-storyboard-return.v1'
-
-
-def validate_storyboard_return(result, document):
-    code = 'joint_plan_storyboard_return_invalid'
-    _require(type(result) is dict
-             and document['creative_input']['binding'].get('direction_prompt_sha256s') == DIRECTION_PROMPT_SHA256S, code)
-    _require(set(result) - {'skill_tool_evidence_sha256'} == {
-        'schema_version', 'input_sha256', 'creative_result_sha256', 'affected_shot_ids', 'reason'}, code)
-    _require(result['schema_version'] == STORYBOARD_RETURN_SCHEMA
-             and result['input_sha256'] == digest(document)
-             and result['creative_result_sha256'] == digest(document['creative_result']), code)
-    board = next(s['result'] for s in document['creative_result']['stages'] if s['step'] == 'storyboard')
-    available = {s['shot_id'] for s in board.get('shots', ())}
-    ids = result['affected_shot_ids']
-    _require(type(ids) is list and 0 < len(ids) <= 48
-             and all(type(key) is str and key in available for key in ids)
-             and len(ids) == len(set(ids)), code)
-    _text(result['reason'], 1200, prose=True)
-    if 'skill_tool_evidence_sha256' in result:
-        _require(type(result['skill_tool_evidence_sha256']) is str
-                 and re.fullmatch('[0-9a-f]{64}', result['skill_tool_evidence_sha256']), code)
-    return deepcopy(result)
-
-
 def validate_technical_result(result, technical_input, **evidence_options):
     document = validate_technical_input(technical_input)
-    if type(result) is dict and result.get('schema_version') == STORYBOARD_RETURN_SCHEMA:
-        request = validate_storyboard_return(result, document)
-        if evidence_options.get('tool_evidence_sha256') is not None:
-            _require(request.get('skill_tool_evidence_sha256') == evidence_options['tool_evidence_sha256'],
-                     'joint_plan_storyboard_return_invalid')
-        return dict(storyboard_return=request)
     creative_input = document['creative_input']
     planning = creative_input['planning_input']
     revision = creative_input['binding'].get('instruction_revision')

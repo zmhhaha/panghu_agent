@@ -8,7 +8,6 @@ import { createGitPreviewsPanel } from './git-previews.mjs';
 import { createProductionSelectionPanel } from './production-selection.mjs';
 import { hasRecordingAdoption } from './recording-first.mjs';
 import { appendAesthetics } from './refinements.mjs';
-import { hasNoVisualCast } from './visual-cast.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'stale']);
 const STATUS = { queued: '等待制作', running: '制作中', completed: '草稿待审阅', failed: '制作未完成', cancelled: '已取消', stale: '项目内容已变化' };
@@ -238,46 +237,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const busy = new Set(), unresolvedStarts = new Map(), cancelPending = new Set(), loaded = new Map();
   const scopePending = new Set();
   const audioChoices = new Map();
-  let castContext = null;
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
   let historyItemsKey = null, archivedAudio = [];
   const context = () => getContext();
-  const projectCastRows = () => {
-    const project = context().project;
-    if (!project?.id || project.workflow_mode === 'automatic' || hasNoVisualCast(project)
-        || !project.joint_plan?.direction?.lead || !project.joint_plan.direction.plan?.scenes?.[0]?.actor) return [];
-    const seen = new Set();
-    return rowsFor(project.id).filter(run => {
-      const lock = run.art_lock, modules = Object.values(lock?.modules ?? {});
-      if (run.project_id !== project.id || run.project_cast !== true || !TERMINAL.has(run.status)
-          || !run.items?.[0]?.module_version_id || !run.items[0].module_sha256
-          || lock?.series_id !== 'project-cast-' + project.id || modules.length !== 1
-          || modules[0].source?.kind !== 'project-archive' || seen.has(lock.manifest_sha256)) return false;
-      seen.add(lock.manifest_sha256);
-      return true;
-    });
-  };
-  const selectedProjectCast = () => {
-    const project = context().project;
-    const key = JSON.stringify([project?.id, project?.joint_plan?.version_id, project?.joint_plan?.direction?.sha256]);
-    if (key !== castContext) return null;
-    return projectCastRows().find(run => run.art_lock.manifest_sha256 === $('production-project-cast').value)?.art_lock ?? null;
-  };
-  function renderProjectCast(locked) {
-    const project = context().project;
-    const key = JSON.stringify([project?.id, project?.joint_plan?.version_id, project?.joint_plan?.direction?.sha256]);
-    const select = $('production-project-cast'), previous = key === castContext ? select.value : '';
-    castContext = key;
-    const rows = projectCastRows();
-    const option = (value, label) => Object.assign(text('option', label), {value});
-    select.replaceChildren(option('', '不沿用归档角色'), ...rows.map(run => {
-      const actor = Object.values(run.art_lock.modules)[0];
-      return option(run.art_lock.manifest_sha256, `${actor.id} · ${actor.commit.slice(0, 8)}`);
-    }));
-    select.value = rows.some(run => run.art_lock.manifest_sha256 === previous) ? previous : '';
-    $('production-project-cast-choice').hidden = !rows.length || context().workflowView === 'history';
-    select.disabled = locked || context().unsaved || context().readOnly;
-  }
   const characters = createCharacterStudiesPanel({
     document, getContext, request, onChange:notify, makeKey:makeStudyKey, confirmPublish,
     onMediaPlay: () => { $('production-run-video').pause(); pauseArchivedAudio(); onMediaPlay(); },
@@ -505,11 +467,6 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     const value = context(), project = value.project, id = project?.id;
     characters.render(hasUnresolvedOperation(id) || value.projectBusy);
     directions.render(hasUnresolvedOperation(id) || value.projectBusy);
-    renderProjectCast(hasUnresolvedOperation(id) || value.projectBusy);
-    const projectCast = selectedProjectCast();
-    const hasArchivedCast = projectCastRows().length > 0;
-    const directionBlocked = !projectCast && directions.invalid();
-    if (projectCast) $('production-direction-choice').hidden = true;
     const history = value.workflowView === 'history';
     const staged = Boolean(value.workflowView && value.workflowView !== 'tools' && !history);
     const rows = ordered(rowsFor(id)), run = history ? historyRun(id) : staged ? workflowRun(project) : selectedRun(id);
@@ -548,14 +505,13 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
     const directed = !!project.joint_plan?.direction;
     const automatic = directed && project.workflow_mode === 'automatic';
-    $('start-production-run').disabled = history || automatic || directionBlocked || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
+    $('start-production-run').disabled = history || automatic || directions.invalid() || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering || value.grantBlocked === true || (Boolean(project.joint_plan?.silent_handoff) && !silent);
     $('start-production-run').textContent = waiting ? '正在确认原制作请求…'
       : rows.some(row => TERMINAL.has(row.status) && productionRunUnresolved(row)) ? '等待原任务状态确认'
       : automatic ? '由自动流程启动制作'
-      : directionBlocked ? hasArchivedCast ? '请先选择项目归档角色或完成试演并发布角色' : '请先完成试演并发布角色'
-      : projectCast ? '使用归档角色按当前导演方案试制第一段'
+      : directions.invalid() ? '请先完成试演并发布角色'
       : directed ? '按已采用的导演方案试制第一段'
       : characters.selected() ? '使用所选角色试制第一段'
       : staged && project?.workflow_mode ? '开始阶段制作' : silent ? '制作整片无旁白草稿' : '制作整片有声草稿';
@@ -573,9 +529,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       : value.projectBusy ? '项目中还有其他任务，请等待结束后再制作整片草稿。'
       : automatic ? project.workflow_automation?.error === 'direction_cast_required'
         ? '请打开主角试演记录确认发布。' : '已采用导演方案，自动流程将安排制作。'
-      : directionBlocked ? hasArchivedCast ? '请选择已授权的项目归档角色，或在上方完成原画、试演与角色发布。'
-        : '请在上方完成原画、试演与角色发布。'
-      : projectCast ? '本次沿用所选角色版本与当前导演方案，仅授权第一段试制。角色权限和源码锁将在启动时重新核对。'
+      : directions.invalid() ? '请在上方导演方案中查看原画和试演，确认角色已发布。'
       : directed ? '先按导演方案试制第一段。确认样片后可继续分批制作。'
       : staged ? '使用已采用的方案制作本片。' : '使用已采用的整片方案：先准备配音及所需资源，再编排画面并渲染整片草稿。无需逐镜确认。';
     if(!directed && silent && value.enabled && adopted && !running && !waiting && !value.unsaved && !value.projectBusy){
@@ -851,9 +805,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   async function start() {
     const value = context(), project = value.project, id = project?.id;
     const directed = !!project?.joint_plan?.direction;
-    const projectCast = selectedProjectCast();
     if (directed && project.workflow_mode === 'automatic') return;
-    if (value.workflowView === 'history' || (!projectCast && directions.invalid()) || value.grantBlocked || !value.enabled || !project || project.workflow_needs_plan
+    if (value.workflowView === 'history' || directions.invalid() || value.grantBlocked || !value.enabled || !project || project.workflow_needs_plan
         || loaded.get(id) !== project.revision || hasUnresolvedOperation(id)) return;
     if (value.renderingAdmission?.compatible === false || renderingAdmissionPending(value)) return;
     const modes=audioModes(value);
@@ -866,16 +819,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     }
     let intent;
     try {
-      const character = projectCast ? '' : characters.selected();
-      const direction = projectCast ? '' : directions.selected();
+      const character = characters.selected();
+      const direction = directions.selected();
       intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
         audioMode:silent?'silent':undefined, runs:character || directed ? [] : rowsFor(id) });
       const teamBudget = Number($('production-team-budget')?.value);
       if (directed) intent.body.production_scope = {mode:'trial'};
-      if (projectCast) {
-        if (teamBudget > 0) throw new Error('使用归档角色时请关闭分层协作。');
-        intent.body.art_lock = projectCast;
-      }
       if (direction) {
         if (character || teamBudget > 0) throw new Error('使用试演角色时请取消单独指定角色并关闭分层协作。');
         intent.body.direction_id = direction;
@@ -1005,7 +954,6 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-scope-resume').addEventListener('click', () => scopeAction('resume'));
   $('production-scope-style-action').addEventListener('click', () => scopeAction('change_style'));
   $('reload-production-runs').addEventListener('click', async () => { try { await refresh(); } catch (error) { onError(error); } });
-  $('production-project-cast').addEventListener('change', notify);
   $('production-run-select').addEventListener('change', event => {
     const value = context(), id = value.project?.id;
     if (id) {

@@ -79,10 +79,7 @@ const ERRORS = {
   model_job_budget_exhausted: '本次作业已用完模型请求额度，已保存通过校验的产物。',
   model_budget_exhausted: '已达到 Agent 请求上限，已保存通过校验的产物。',
   joint_plan_creative_review_expired: '本次策划已超过确认时限，已生成的步骤可以继续查看。',
-  joint_plan_creative_job_budget_exhausted: '本次策划的步骤作业额度已用完，无法继续退回。请重新发起创意分镜策划。',
-  joint_plan_storyboard_return_unchanged: '退回后的受影响分镜没有实际变化，无法作为新稿确认。请重新发起创意分镜策划。',
-  joint_plan_storyboard_return_invalid: '技术退回请求的来源或镜头范围无效，请重新核对策划输入。',
-  joint_plan_storyboard_return_exhausted: '本次策划无法再次退回分镜，请检查已保存的退回记录后重新发起策划。',
+  joint_plan_creative_job_budget_exhausted: '本次策划的步骤作业额度已用完。',
   joint_plan_creative_step_conflict: '步骤产物已变化，请重新读取后核对。',
   joint_plan_refinement_outside_target: '回改超出了所选段落或镜头，请核对修改范围。',
   creative_step_timed_out: '本步骤已达到处理时限，已保存通过校验的产物。',
@@ -467,18 +464,6 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
   }
 
   function creativeStepActions(panel, operation, step, titles, enabled) {
-    const returned = operation.staged.storyboard_return;
-    if (step.step === 'storyboard' && returned?.status === 'awaiting_confirmation') {
-      panel.append(text('p', '技术策划请求退回导演分镜：' + returned.request.reason),
-        text('p', '受影响镜头：' + returned.request.affected_shot_ids.join('、')),
-        text('p', '确认后仅重做受影响分镜，文稿、录音与时间轴保持冻结。此请求尚未生成可采用方案。'));
-      const authorize = text('button', '确认退回创意分镜', 'button primary');
-      authorize.type = 'button';
-      authorize.disabled = !enabled;
-      authorize.addEventListener('click', () => updateCreativeStep(operation, step, 'confirm', {}, ''));
-      panel.append(authorize);
-      return;
-    }
     const key = JSON.stringify([current().project.id, operation.id, step.step, step.output_sha256]);
     const draft = creativeStepDrafts.get(key) ?? { target: '', note: '', revising: false };
     const apply = (action, extra) => updateCreativeStep(operation, step, action, extra, key);

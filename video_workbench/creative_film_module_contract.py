@@ -116,8 +116,7 @@ def validate_module_input(document):
     return document
 
 
-def _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256,
-             instruction_revision=None):
+def _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256):
     """Rebuild the prompt from the exact operation or immutable package, never a live route."""
     role = mixed if document['schema'] == mixed.INPUT_SCHEMA else historical
     if bundle_manifest_sha256 is None:
@@ -134,11 +133,9 @@ def _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, r
         if revision_evidence_sha256 is not None:
             require(document.get('base_module') is not None, 'creative_film_module_profile_changed', 409)
             task['revision_evidence_sha256'] = revision_evidence_sha256
-        instruction_revision = instruction_revision or mixed.FILM_PREVIEW_INSTRUCTION_REVISION
-        require(instruction_revision in mixed.PREVIEW_PROCEDURES, 'creative_film_module_profile_unknown', 409)
+        instruction_revision = mixed.FILM_PREVIEW_INSTRUCTION_REVISION
         prompt = mixed.VideoAnimationFilmModuleMixedProfile(
-            revision, preview=True, profile_revision=profile_revision,
-            preview_instruction_revision=instruction_revision).build_prompt(task)
+            revision, preview=True, profile_revision=profile_revision).build_prompt(task)
     else:
         require(profile_revision == '1', 'creative_film_module_profile_unknown', 409)
         # Historical packages record the base prompt, even on attached-image revisions.
@@ -187,8 +184,7 @@ def collect_module_result(input_document, result, evidence, *, skill_delivery, f
         profile_revision = frozen_profile.get('revision')
         bundle_manifest_sha256 = frozen_profile.get('bundle_manifest_sha256')
         revision_evidence_sha256 = frozen_profile.get('revision_evidence_sha256')
-    profile = _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256,
-        instruction_revision=frozen_profile.get('instruction_revision') if type(frozen_profile) is dict else None)
+    profile = _profile(document, input_sha256, profile_revision, bundle_manifest_sha256, revision_evidence_sha256)
     require(frozen_profile is None or frozen_profile == profile, 'creative_film_module_profile_changed', 409)
     revision = profile['bundle_revision']
     require(not is_silent_task(document) or revision != 'animation-film-module-v1',

@@ -265,7 +265,7 @@ class JointPlanStore:
     @staticmethod
     def _public_staged(staged, *, operation=None):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
-            'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id', 'storyboard_return') if key in staged}
+            'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id') if key in staged}
         if 'recording_first' in staged:
             value['recording_first'] = candidate_recording.public(staged['recording_first'])
         independent = staged.get('independent')
@@ -281,9 +281,7 @@ class JointPlanStore:
                         if result is None:
                             result = staged['creative_result']['stages'][CREATIVE_STAGES.index(step)]['result']
                         entry = dict(step=step, status=record['status'], job_id=record['job_id'],
-                            result=result, output_sha256=(digest(staged['storyboard_return']['request'])
-                                if step == 'storyboard' and staged.get('storyboard_return', {}).get('status') == 'awaiting_confirmation'
-                                else record['stage']['output_sha256']))
+                            result=result, output_sha256=record['stage']['output_sha256'])
                         if 'reuse' in record:
                             entry['reuse'] = record['reuse']
                         steps.append(entry)
@@ -1435,7 +1433,7 @@ class JointPlanStore:
             revision_source=op['staged'].get('technical_revision_source'), animatic=op['staged'].get('animatic'))
         op['staged'].update(phase='technical', creative_job_id=op['job_id'], creative_result=deepcopy(result),
             creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
-        if op.get('returned_storyboards') or op['staged'].get('storyboard_return'):
+        if op.get('returned_storyboards'):
             # The first technical job used the candidate ID. Subsequent drafts
             # need separate idempotency keys, while the recording owner stays stable.
             dispatch = str(uuid4())
@@ -1519,11 +1517,6 @@ class JointPlanStore:
             _, parent = self._staged_revision_parent(db, op)
             previous = parent['staged']['creative_result']['stages'][2]['result']
             validate_narration_storyboard_scope(previous, output, revision_source['affected_segment_ids'])
-        returned = op['staged'].get('storyboard_return')
-        if step == 'storyboard' and returned and returned['status'] == 'authorized':
-            self._validate_returned_storyboard(feedback['previous_result'], output,
-                                               returned['request']['affected_shot_ids'])
-            returned['status'] = 'revised'
         independent['steps'][step] = dict(status='validated', job_id=op['job_id'], stage=checked['stage'])
         if 'script_editorial_skill' in op and step == reviews.writing_step(op['staged']):
             reviews.queue_writing(op)
@@ -1563,84 +1556,6 @@ class JointPlanStore:
             == [row for row in result.get('wikiskill_uses', ()) if row['segment_id'] != segment],
             'joint_plan_refinement_outside_target', 409)
 
-    @staticmethod
-    def _validate_returned_storyboard(previous, revised, affected):
-        from agent_service.profiles.video_joint_plan_direction import unchanged_direction_outside
-
-        code = 'joint_plan_refinement_outside_target'
-        before, after = previous['shots'], revised['shots']
-        affected = set(affected)
-        frozen = [s for s in before if s['shot_id'] not in affected]
-        frozen_ids = {s['shot_id'] for s in frozen}
-        _require([s for s in after if s['shot_id'] in frozen_ids] == frozen, code, 409)
-        start, end = ('start_frame', 'end_frame') if 'start_frame' in before[0] else ('start_seconds', 'end_seconds')
-        editable = [s for s in before if s['shot_id'] in affected]
-        replacements = [s for s in after if s['shot_id'] not in frozen_ids]
-        def affected_direction(board):
-            return [r for r in board.get('direction', {}).get('shots', []) if r['shot_id'] not in frozen_ids]
-        _require(editable != replacements or affected_direction(previous) != affected_direction(revised),
-                 'joint_plan_storyboard_return_unchanged', 409)
-        # Each replacement must remain entirely inside contiguous affected source time.
-        for shot in replacements:
-            spans = sorted((s[start], s[end]) for s in editable if s['segment_id'] == shot['segment_id'])
-            cursor = shot[start]
-            for low, high in spans:
-                if low <= cursor <= high:
-                    cursor = max(cursor, high)
-                if cursor >= shot[end]:
-                    break
-            _require(cursor >= shot[end], code, 409)
-        editable_ids = affected | {s['shot_id'] for s in replacements}
-        _require(unchanged_direction_outside(previous, revised, editable_ids), code, 409)
-        segments = {s['segment_id'] for s in editable}
-        for key in (set(previous) | set(revised)) - {'shots', 'direction', 'wikiskill_uses'}:
-            _require(previous.get(key) == revised.get(key), code, 409)
-        _require([r for r in previous.get('wikiskill_uses', []) if r['segment_id'] not in segments]
-                 == [r for r in revised.get('wikiskill_uses', []) if r['segment_id'] not in segments], code, 409)
-
-    def _request_storyboard_return(self, op, request):
-        staged = op['staged']
-        independent = staged.get('independent')
-        _require(independent is not None and not staged.get('storyboard_return')
-                 and not (op.get('staged_revision', {}).get('segment_id') or op.get('staged_revision', {}).get('shot_id')),
-                 'joint_plan_storyboard_return_exhausted', 409)
-        _require(independent['jobs'] < self._creative_limit(op),
-                 'joint_plan_creative_job_budget_exhausted', 409)
-        outputs = {s['step']: s for s in staged['creative_result']['stages']}
-        staged['storyboard_return'] = dict(request=deepcopy(request), status='awaiting_confirmation',
-            source_job_id=op['job_id'], source_dispatch_id=stage_dispatch_id(op))
-        # Restore immutable writing receipts; neither narration nor recording is rerun.
-        for step, stage in outputs.items():
-            independent['steps'][step]['stage'] = deepcopy(stage)
-        independent['steps']['storyboard']['status'] = 'validated'
-        independent.update(current_step='storyboard', awaiting_step='storyboard')
-        staged['phase'] = 'creative'
-        self._reset_staged_job(op)
-        op.update(status='running', error=None)
-
-    def _authorize_storyboard_return(self, op):
-        staged = op['staged']
-        pending = staged['storyboard_return']
-        independent = staged['independent']
-        _require(pending['status'] == 'awaiting_confirmation'
-                 and independent['jobs'] < self._creative_limit(op),
-                 'joint_plan_creative_job_budget_exhausted', 409)
-        previous = independent['steps']['storyboard']['stage']['result']
-        request = pending['request']
-        # Carry the exact request as data, not authority to change frozen writing.
-        notes = ['Replan only the affected source shot time ranges; splitting or reframing there is allowed. Preserve all other shots, global direction, script, narration and recording. Respect user camera locks.']
-        notes += [request['reason'][i:i + 600] for i in range(0, len(request['reason']), 600)]
-        source_note = 'Affected source shots: ' + ', '.join(request['affected_shot_ids'])
-        notes.extend(source_note[i:i + 600] for i in range(0, len(source_note), 600))
-        independent.update(feedback=dict(notes=notes, previous_result=previous),
-                           dispatch_id=str(uuid4()), jobs=independent['jobs'] + 1)
-        independent['steps'].pop('storyboard')
-        independent.pop('awaiting_step', None)
-        pending.update(status='authorized', authorized_at=time.time())
-        # Replenish the creative reserve consumed at the original 4.1 handoff.
-        op['output_reserve_bytes'] += STAGED_CREATIVE_RESERVE_BYTES
-        self._reset_staged_job(op)
-
     def review_creative_step(self, owner, operation_id, step, request):
         from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_STAGES
 
@@ -1649,32 +1564,23 @@ class JointPlanStore:
             project = self.store._project(db, owner, op['project_id'])
             independent = op.get('staged', {}).get('independent')
             _require(independent is not None, 'joint_plan_creative_step_not_available', 409)
-            returned = op['staged'].get('storyboard_return')
-            fingerprint = digest(dict(step=step, request=request,
-                storyboard_return=digest(returned['request']))) if returned else digest(dict(step=step, request=request))
+            fingerprint = digest(dict(step=step, request=request))
             if fingerprint in independent['reviews']:
                 return self._public(op)
             _require(op['status'] in ACTIVE and not op['cancel_requested'] and time.time() < op['deadline_at']
                 and independent.get('awaiting_step') == step, 'joint_plan_creative_step_not_available', 409)
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
             record = independent['steps'][step]['stage']
-            expected_output = (digest(op['staged']['storyboard_return']['request'])
-                if step == 'storyboard' and op['staged'].get('storyboard_return', {}).get('status') == 'awaiting_confirmation'
-                else record['output_sha256'])
-            _require(expected_output == request['expected_output_sha256'],
+            _require(record['output_sha256'] == request['expected_output_sha256'],
                      'joint_plan_creative_step_conflict', 409)
             previous_size = _size(op) + op['output_reserve_bytes']
             if request['action'] == 'confirm':
                 _require(set(request) == {'action', 'expected_output_sha256'},
                          'joint_plan_creative_step_feedback_invalid')
-                if op['staged'].get('storyboard_return', {}).get('status') == 'awaiting_confirmation':
-                    self._authorize_storyboard_return(op)
-                else:
-                    document, _ = self.staged_input(op)
-                    self._advance_independent_step(db, op, document['creative_input'])
+                document, _ = self.staged_input(op)
+                self._advance_independent_step(db, op, document['creative_input'])
             else:
-                _require(op['staged'].get('storyboard_return', {}).get('status') != 'awaiting_confirmation'
-                         and request['action'] == 'revise' and request.get('notes'),
+                _require(request['action'] == 'revise' and request.get('notes'),
                          'joint_plan_creative_step_feedback_invalid')
                 remaining = len(CREATIVE_STAGES) - CREATIVE_STAGES.index(step)
                 if step == 'script' and 'silent_brief' in op['staged']['binding']:
@@ -2045,15 +1951,7 @@ class JointPlanStore:
                         creative_wikiskill_uses, validate_technical_result,
                     )
                     technical_input, _ = self.staged_input(op)
-                    if type(result) is dict and set(result) == {'storyboard_return'}:
-                        result = result['storyboard_return']
                     checked = validate_technical_result(result, technical_input, **evidence_options)
-                    if 'storyboard_return' in checked:
-                        self._request_storyboard_return(op, checked['storyboard_return'])
-                        self._capacity(db, project['id'], extra_bytes=_size(op) - old_size,
-                            reserve_bytes=op['output_reserve_bytes'])
-                        self._write_op(db, op)
-                        return self._public(op)
                     if 'scene_adaptation' in checked:
                         adaptation = checked['scene_adaptation']
                         result = checked['result']
