@@ -5,12 +5,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
 from uuid import uuid4
 
 from .base import ProfileLimits
+from .native_output import LatestOutputWrite
 from .video import _read, decode_video_json
 from .video_explanation_contract import _fields, _text
 from .video_explanation_contract import _require as require
@@ -577,6 +579,43 @@ def _load_stage_outputs(archive, creative_input, steps):
     return outputs
 
 
+class _StoryboardCompletion(LatestOutputWrite):
+    """Drain trailing Pi events near the deadline, without stopping on a write."""
+
+    reserve_seconds = 10.0
+    deadline_stop = False
+
+    def validate_stopped_output(self, *, allow_pending=False):
+        # The staged collector owns the complete input and validates the archived
+        # file below. Only a deadline drain can finish without the tool end event.
+        self.deadline_stop = allow_pending
+        if allow_pending:
+            expected = self.expected_write(allow_pending=True)
+            require(expected is not None, 'joint_plan_output_not_written')
+            payload = _read(self.workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES)
+            require((hashlib.sha256(payload).hexdigest(), len(payload)) == expected,
+                'joint_plan_output_write_mismatch')
+            self.verified_write = expected
+
+
+def _stage_record(workspace, stage, task, creative_input, prior, *, expected_write=None):
+    payload = _read(workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES)
+    if expected_write is not None:
+        require((hashlib.sha256(payload).hexdigest(), len(payload)) == expected_write,
+            'joint_plan_output_write_mismatch')
+    raw = decode_video_json(payload)
+    if (stage == 'storyboard' and task.get('audio_mode') != 'silent'
+            and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION):
+        if task.get('timing_source') == CONFIRMED_RECORDING:
+            stamp_recording_cue_times(raw, creative_input['recording_timeline'])
+        else:
+            raw = pin_storyboard_cue_offsets(raw, prior['narration'])
+    output = validate_creative_stage(stage, raw, creative_input['planning_input'],
+        prior, binding=creative_input['binding'], recording_timeline=creative_input.get('recording_timeline'))
+    return dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
+        output_sha256=digest(output), result=output)
+
+
 class VideoJointPlanCreativeProfile:
     name = CREATIVE_PROFILE
     bundle_revision = BUNDLE_REVISION
@@ -618,6 +657,11 @@ class VideoJointPlanCreativeProfile:
     def build_prompt(self, task):
         self.validate_task(task)
         return _creative_prompt(creative_task_steps(task)[0], task)
+
+    def create_native_completion(self, workspace, task):
+        if task.get('step') == 'storyboard':
+            return _StoryboardCompletion(workspace, CREATIVE_STAGE_MAX_BYTES)
+        return None
 
     def execute_native_stages(self, runtime_profile, execute, wire, workspace):
         task = wire['task']
@@ -668,6 +712,7 @@ class VideoJointPlanCreativeProfile:
                 runtime_profile._stage_prompt += '\nFrozen visual_setting_sha256: ' + setting
             # Runtime exceptions belong to execution, not API-side task validation.
             from ..runtime.adapter import RuntimeExecutionError
+            interrupted = None
             try:
                 if not per_step:
                     raise RuntimeExecutionError('timed_out', 'Insufficient time for the staged creative job')
@@ -680,26 +725,47 @@ class VideoJointPlanCreativeProfile:
                 else:
                     execute(stage_wire, stage_workspace)
             except RuntimeExecutionError as error:
-                if error.code not in (*MODEL_REQUEST_BUDGET_CODES, 'timed_out'):
+                if error.code not in (*MODEL_REQUEST_BUDGET_CODES, 'timed_out', 'model_error'):
                     raise
-                reason = 'creative_step_timed_out' if error.code == 'timed_out' else error.code
-                _save_record(archive / 'blocked.json', dict(step=stage, reason=reason))
-                return reason
+                interrupted = error
+            completion = getattr(runtime_profile, 'native_completion', None)
+            if (selected_step != 'storyboard' or not isinstance(completion, _StoryboardCompletion)
+                    or completion.workspace.resolve() != stage_workspace.resolve()):
+                completion = None
+            if completion is not None and completion.deadline_stop and interrupted is None:
+                interrupted = RuntimeExecutionError('timed_out', 'Storyboard deadline stop')
             # PiRuntime has stopped the step's writers. Move the unmounted
             # workspace under the private attempt root before starting another.
-            stage_workspace = _archive_stage_workspace(runtime_profile, workspace, stage)
-            raw = decode_video_json(_read(stage_workspace, 'output.json', CREATIVE_STAGE_MAX_BYTES))
-            if (stage == 'storyboard' and task.get('audio_mode') != 'silent'
-                    and task.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION):
-                if task.get('timing_source') == CONFIRMED_RECORDING:
-                    stamp_recording_cue_times(raw, creative_input['recording_timeline'])
-                else:
-                    raw = pin_storyboard_cue_offsets(raw, prior['narration'])
-            output = validate_creative_stage(stage, raw, creative_input['planning_input'],
-                prior, binding=creative_input['binding'], recording_timeline=creative_input.get('recording_timeline'))
-            record = dict(input_sha256=creative_stage_input_sha256(creative_input, stage, prior),
-                output_sha256=digest(output), result=output)
+            if interrupted is None:
+                directory = _archive_stage_workspace(runtime_profile, workspace, stage)
+                record = _stage_record(directory, stage, task, creative_input, prior)
+            else:
+                record = None
+                expected = None
+                if completion is not None:
+                    expected = completion.verified_write if completion.deadline_stop else completion.expected_write()
+                if expected is not None:
+                    directory = _archive_stage_workspace(runtime_profile, workspace, stage)
+                    try:
+                        candidate = _stage_record(directory, stage, task, creative_input, prior,
+                                                  expected_write=expected)
+                        # Includes feedback scope and the size of the full delivery envelope.
+                        make_creative_step_result(document, candidate['result'])
+                        record = candidate
+                    except ServiceError as invalid:
+                        if invalid.status != 422:
+                            raise
+                if record is None:
+                    if interrupted.code == 'model_error':
+                        raise interrupted
+                    reason = 'creative_step_timed_out' if interrupted.code == 'timed_out' else interrupted.code
+                    _save_record(archive / 'blocked.json', dict(step=stage, reason=reason))
+                    return reason
             _save_record(archive / (stage + '.json'), record)
+            if interrupted is not None:
+                logging.getLogger(__name__).warning(
+                    'storyboard_output_recovered task_id=%s reason=%s output_sha256=%s',
+                    wire['task_id'], interrupted.code, record['output_sha256'])
 
     def collect_output(self, workspace, envelope, proof):
         _validate_envelope(envelope, proof, self.name,

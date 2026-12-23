@@ -16,6 +16,7 @@ import re
 import stat
 from urllib.parse import urlsplit
 
+from .execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 from .contracts import canonical_bytes, digest, safe_relative_path
 from .profiles import implementation
 from .profiles.video import (BUNDLE_ROOT as VIDEO_ROOT, BUNDLE_REVISION as VIDEO_REVISION,
@@ -407,7 +408,7 @@ def generate(*, pi_image=None, hermes_image=None, engine='pi', runtime_revision,
         api=dict(host='0.0.0.0', port=8080, max_request_bytes=1024 * 1024, max_input_bytes=25 * 1024 * 1024),
         dispatcher=dict(poll_seconds=1.0, lease_seconds=60), store=dict(max_events=1000, max_queue=1000),
         model_proxy=dict(upstream_base_url=upstream_base_url, upstream_token_ref='model-upstream',
-            signing_key_ref='model-signing', max_calls_per_attempt=128, max_output_tokens=32768))
+            signing_key_ref='model-signing', max_calls_per_attempt=128, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS))
     # Parse only public operator data. No load_configuration(), Secret, store,
     # model capability probe, subprocess or runtime assembly is involved.
     from .config import _Public

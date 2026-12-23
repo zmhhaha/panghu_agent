@@ -25,6 +25,7 @@ from sqlalchemy import (Column, Float, ForeignKey, Integer, LargeBinary, String,
 
 from .contracts import JobModelLimits, ServiceError, canonical_bytes, digest
 from .diagnostics import log_execution_failure
+from .execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS, FORMAL_VIDEO_PROFILES
 from .model_timeouts import MODEL_PROXY_IO_TIMEOUT_SECONDS
 from .profiles.video_joint_plan_staged_contract import CREATIVE_STAGES, creative_execution_steps, creative_task_steps
 from .store import metadata, jobs, attempts, worker_allocations
@@ -36,15 +37,6 @@ from .store import metadata, jobs, attempts, worker_allocations
 MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS = 3600.0
 CREATIVE_PLANNER_PROFILE = 'video.joint-plan-creative.v1'
 CREATIVE_STEP_REQUEST_LIMIT = 8
-VIDEO_PI_ULTRA_PROFILES = frozenset({
-    CREATIVE_PLANNER_PROFILE, 'video.joint-plan-technical.v1', 'video.joint-plan-editorial-review.v1',
-    'video.joint-plan.v1', 'video.joint-plan.v2', 'video.joint-plan.v3',
-    'video.storyboard.v1', 'video.scene.v1', 'video.motion-plan.v1', 'video.process-plan.v1',
-    'video.explanation-plan.v1', 'video.resource-plan.v1', 'video.resource-plan.v2',
-    'video.art-studio.v1', 'video.animation-film-module.v1', 'video.animation-film-module.v2',
-    'video.animation-production.v1', 'video.animation-production.v2', 'video.animation-production.v3',
-})
-
 # These services also run lab tasks. Only the workbench's production operations
 # qualify. Never infer the operation from model-supplied metadata or prompts.
 VIDEO_PI_SHARED_PREFIXES = {
@@ -58,7 +50,7 @@ VIDEO_PI_SHARED_PREFIXES = {
 def _production_video_job(store, job):
     request = job['request']
     profile = request.get('profile')
-    if profile in VIDEO_PI_ULTRA_PROFILES:
+    if profile in FORMAL_VIDEO_PROFILES:
         return True
     if profile in VIDEO_PI_SHARED_PREFIXES:
         return request.get('business_ref', '').startswith(VIDEO_PI_SHARED_PREFIXES[profile])
@@ -420,7 +412,7 @@ class ModelProxySettings:
     max_request_bytes: int = 8 * 1024 * 1024
     max_response_bytes: int = 32 * 1024 * 1024
     max_calls_per_attempt: int = 128
-    max_output_tokens: int = 32768
+    max_output_tokens: int = FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 
     def __post_init__(self):
         u = urlsplit(self.upstream_base_url)
@@ -430,6 +422,18 @@ class ModelProxySettings:
                 or u.username or u.password or u.query or u.fragment
                 or u.path.rstrip('/') != '/v1' or '\\' in self.upstream_base_url):
             raise ValueError('A dedicated fixed model upstream and signing key are required')
+
+
+def planning_output_budget(request):
+    """Pool the former per-turn allowance across all attempts of a planning job."""
+    if request['profile'] == CREATIVE_PLANNER_PROFILE:
+        step = request['task'].get('step')
+        if step is None:
+            return 196_608
+        return 98_304 if step == 'storyboard' else 65_536
+    if request['profile'] == 'video.joint-plan-technical.v1':
+        return 131_072
+    return None
 
 
 def profile_model_call_limit(profile, configured):
@@ -543,10 +547,14 @@ class ModelProxy:
         if staged_creative:
             grant = dict(grant, staged_creative=True)
         # Derive the override from the authenticated job and allocated worker.
-        if (self.video_pi_ultra and allocation['engine'] == 'pi'
+        if (allocation['engine'] == 'pi'
                 and grant['model'] in {'llm-trusted', 'custom-trusted'}
                 and _production_video_job(self.store, job)):
-            grant = dict(grant, video_pi_ultra=True)
+            grant = dict(grant, production_video=True, video_pi_ultra=self.video_pi_ultra)
+            if job['request']['profile'] not in FORMAL_VIDEO_PROFILES:
+                # Shared workers cannot distinguish a production from a lab job.
+                grant['shared_native_default'] = (32_768 if job['request']['profile']
+                    == 'video.picture-learning-author.v1' else 8_192)
         if job['request'].get('model_limits') is not None:
             try:
                 limits = JobModelLimits.model_validate(job['request']['model_limits'])
@@ -573,14 +581,23 @@ class ModelProxy:
                 or len(value.get('tools', [])) > 64
                 or any(not isinstance(t, dict) or t.get('type') != 'function' for t in value.get('tools', []))):
             raise ServiceError('model_request_scope_invalid', 422)
-        bound = value.get('max_output_tokens', self.settings.max_output_tokens)
-        if type(bound) is not int or not 1 <= bound <= self.settings.max_output_tokens:
+        production = grant.get('production_video')
+        ceiling = min(self.settings.max_output_tokens,
+                      FORMAL_VIDEO_MAX_OUTPUT_TOKENS if production else 32_768)
+        bound = value.get('max_output_tokens', ceiling)
+        if type(bound) is not int or bound < 1:
+            raise ServiceError('model_output_bound_invalid', 422)
+        # Only a trusted formal allocation may use the larger native value.
+        # During a rolling upgrade a lower operator ceiling always wins.
+        if production and bound in (FORMAL_VIDEO_MAX_OUTPUT_TOKENS, grant.get('shared_native_default')):
+            bound = ceiling
+        if bound > ceiling:
             raise ServiceError('model_output_bound_invalid', 422)
         # Older Pi workers send their fixed 8K default for technical planning.
         # Normalize before hashing, accounting and forwarding so both worker
         # versions replay the same request under the same explicit 16K grant.
         if grant.get('technical_pi_16k') and value.get('max_output_tokens') == 8_192:
-            bound = min(16_384, self.settings.max_output_tokens)
+            bound = min(16_384, ceiling)
         if grant.get('model_limits'):
             bound = min(bound, grant['model_limits']['max_output_tokens'])
         if (type(value.get('stream', False)) is not bool
@@ -863,6 +880,7 @@ class ModelProxy:
                 # Limited jobs run serial model turns. Missing/uncertain prior
                 # usage must stop new spending inside the worker too, rather
                 # than waiting for the application's final job settlement.
+                used_output = 0
                 with db.execute(previous.execution_options(stream_results=True, yield_per=1)) as rows:
                     for row in rows.mappings():
                         usage = (_response_usage(bytes(row['response'] or b''), row['media_type'] or '')
@@ -871,11 +889,21 @@ class ModelProxy:
                         if (usage is None or row['max_requests'] != grant['model_limits']['max_requests']
                                 or type(bound) is not int or not 1 <= bound <= grant['model_limits']['max_output_tokens']):
                             raise ServiceError('model_admission_uncertain', 409)
+                        used_output += usage['output_tokens']
                         if usage['output_tokens'] > bound:
                             # A provider may violate the forwarded bound. Keep
                             # its actual usage and free replay, but never fund a
                             # new body after this known per-request violation.
                             raise ServiceError('model_job_output_limit_exceeded', 429)
+                if grant.get('production_video'):
+                    budget = planning_output_budget(request)
+                    if budget is not None:
+                        remaining = budget - used_output
+                        if remaining <= 0:
+                            raise ServiceError('model_job_output_limit_exceeded', 429)
+                        # The replay key is the caller's normalized request.
+                        # Persist the actual bound after the job-wide allocation.
+                        body['max_output_tokens'] = min(body['max_output_tokens'], remaining)
             db.execute(insert(requests).values(attempt_id=grant['attempt'], body_sha256=identity,
                 state='admitted', created_at=time.time()))
             if step is not None:

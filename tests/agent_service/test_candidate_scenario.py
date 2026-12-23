@@ -268,7 +268,7 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
     from agent_service.profiles import video_joint_plan_staged as staged
     from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
     from agent_service.profiles.video_joint_plan_staged_contract import (
-        INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS, MULTI_SHOT_INSTRUCTION_REVISION,
+        MULTI_SHOT_INSTRUCTION_REVISION,
         make_creative_input, make_creative_result, make_creative_step_input, make_technical_input,
     )
     from test_animation_review_catalog import IMAGE, public_config
@@ -316,7 +316,7 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
         for step, token in tokens.items():
             assert run.proxy.authorize(token.get_secret_value())['step'] == step
         assert run.proxy.authorize(tokens['storyboard'].get_secret_value())['model_limits'] == {
-            'max_requests': 24, 'max_output_tokens': 8192,
+            'max_requests': 24, 'max_output_tokens': 65_536,
         }
         body = dict(model=creative_config.model.model, input='Offline probe.')
         with pytest.raises(ServiceError, match='model_grant_scope_mismatch'):
@@ -353,7 +353,7 @@ def test_staged_joint_plan_probe_binds_step_grants_and_stopped_creative_parent(t
         assert set(registration.model_proxy_step_tokens) == {'storyboard'}
         token = registration.model_proxy_step_tokens['storyboard'].get_secret_value()
         assert standalone_run.proxy.authorize(token)['model_limits'] == {
-            'max_requests': 8, 'max_output_tokens': INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS,
+            'max_requests': 8, 'max_output_tokens': 65_536,
         }
     finally:
         standalone_run.proxy.client.close()

@@ -232,7 +232,7 @@ def test_compiler_large_output_limit_is_bounded_and_legacy_defaults_are_unchange
     runtime = PiRuntime(settings, profile=run.driver.runtime.profile)
     runtime._check_settings()
     assert runtime._custom_model_definition()['maxTokens'] == 32768
-    for value in (0, True, 32769, '32768'):
+    for value in (0, True, 65_537, '32768'):
         with pytest.raises(RuntimeExecutionError):
             PiRuntime(replace(settings, model_max_tokens=value), profile=runtime.profile)._check_settings()
     assert factory('video.storyboard.v1').driver.runtime.settings.model_max_tokens == 8192

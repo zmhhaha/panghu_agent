@@ -52,6 +52,7 @@ class WorkerConfigError(RuntimeError):
         super().__init__(self.code)
 
 
+from .execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS, FORMAL_VIDEO_PROFILES
 from .execution_budget import MAX_LIFECYCLE_SECONDS, max_timeout_seconds, valid_model_grant_expiry
 
 
@@ -509,11 +510,8 @@ def build_pi_driver(config: HostConfig, secrets: HostSecrets, scope: CapsuleScop
         'video.animation-wikiskill-compile.v4', 'video.picture-learning-author.v1',
         'video.reference-learning-author.v1',
     } else 8192
-    if policy.name == 'video.joint-plan-technical.v1':
-        native_max_tokens = 16_384
-    elif staged_creative and granted_steps == {'storyboard'}:
-        from .profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
-        native_max_tokens = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+    if policy.name in FORMAL_VIDEO_PROFILES:
+        native_max_tokens = FORMAL_VIDEO_MAX_OUTPUT_TOKENS
     settings = build_pi_runtime_settings(policy, command=(NODE, PI_CLI), node_command=(NODE,),
         provider=config.model.provider, model=config.model.model,
         model_base_url=config.model.proxy_base_url, model_api=config.model.api,

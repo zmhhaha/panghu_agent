@@ -29,7 +29,7 @@ from agent_service.contracts import (ExecutionEnvelope, InlineFile, StagedInputF
     TERMINAL_STATES, WorkerResult, canonical_bytes, digest, verify_receipt)
 from agent_service.confinement import ensure_controller_confinement
 from agent_service.profiles.video_animation_film_module_mixed import FILM_PREVIEW_PROFILES
-from agent_service.profiles.video_joint_plan_staged_contract import INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+from agent_service.execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 from agent_service.runtime import RuntimeExecutionError
 from agent_service.worker_entry import (CapsuleScope, HostConfig, HostSecrets,
     _read_operator_json, build_pi_runtime_settings, host_policy, PI_ADAPTER_REVISION)
@@ -260,7 +260,8 @@ class ProbeAuthority:
         self.proxy = proxy_type(self.store, ModelProxySettings(secrets.token_bytes(48),
             'http://llm-service.llm.svc.cluster.local/v1', upstream_token,
             max_calls_per_attempt=self.bounded_calls if self.bounded_review_candidate else 40,
-            max_output_tokens=8192 if self.bounded_review_candidate else 32768))
+            max_output_tokens=8192 if self.bounded_review_candidate else (
+                FORMAL_VIDEO_MAX_OUTPUT_TOKENS if self.policy.name in STAGED_JOINT_PLAN_PROFILES else 32768)))
         self.request_table, self.receipt_key = requests, secrets.token_bytes(32)
         task, files = (fixture(config.profile.name) if scenario is None else
                        (scenario.document['task'], scenario.files))
@@ -270,8 +271,8 @@ class ProbeAuthority:
         if self.bounded_review_candidate or self.policy.name in STAGED_JOINT_PLAN_PROFILES:
             grouped_creative = self.policy.name == STAGED_CREATIVE_PROFILE and 'step' not in task
             output_limit = 8192
-            if self.policy.name == STAGED_CREATIVE_PROFILE and task.get('step') == 'storyboard':
-                output_limit = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+            if self.policy.name in STAGED_JOINT_PLAN_PROFILES:
+                output_limit = FORMAL_VIDEO_MAX_OUTPUT_TOKENS
             model_limits = dict(max_requests=24 if grouped_creative else self.bounded_calls, max_output_tokens=output_limit)
         refs = []
         for name, raw in sorted(files.items()):
@@ -841,8 +842,8 @@ def build_candidate_driver(config, credentials, scope, stopper, observations):
     require(staged_creative == (credentials.model_proxy_step_tokens is not None),
         'candidate_model_scope_mismatch')
     native_max_tokens = 8192
-    if staged_creative and set(credentials.model_proxy_step_tokens) == {'storyboard'}:
-        native_max_tokens = INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS
+    if policy.name in STAGED_JOINT_PLAN_PROFILES:
+        native_max_tokens = FORMAL_VIDEO_MAX_OUTPUT_TOKENS
     elif not large_staging and policy.name in {'video.animation-wikiskill-compile.v2',
             'video.animation-wikiskill-compile.v3', 'video.animation-wikiskill-compile.v4',
             'video.picture-learning-author.v1', 'video.reference-learning-author.v1'}:

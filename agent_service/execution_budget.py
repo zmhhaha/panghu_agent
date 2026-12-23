@@ -1,9 +1,21 @@
 """Fixed server-owned lifecycle budgets; no task-selected timeout policy."""
 import math
 
+# All dedicated production Pi profiles use the same native output window.
+# Shared profiles are classified by the proxy from the signed business input.
+FORMAL_VIDEO_MAX_OUTPUT_TOKENS = 65_536
+FORMAL_VIDEO_PROFILES = frozenset({
+    'video.joint-plan-creative.v1', 'video.joint-plan-technical.v1', 'video.joint-plan-editorial-review.v1',
+    'video.joint-plan.v1', 'video.joint-plan.v2', 'video.joint-plan.v3',
+    'video.storyboard.v1', 'video.scene.v1', 'video.motion-plan.v1', 'video.process-plan.v1',
+    'video.explanation-plan.v1', 'video.resource-plan.v1', 'video.resource-plan.v2',
+    'video.art-studio.v1', 'video.animation-film-module.v1', 'video.animation-film-module.v2',
+    'video.animation-production.v1', 'video.animation-production.v2', 'video.animation-production.v3',
+})
+
 DEFAULT_MAX_SECONDS = 3600
 MODEL_REQUEST_BUDGET_CODES = ('model_step_budget_exhausted', 'model_budget_exhausted',
-                              'model_job_budget_exhausted')
+                              'model_job_budget_exhausted', 'model_job_output_limit_exceeded')
 WIKISKILL_PROFILE = 'video.animation-wikiskill-compile.v4'
 WIKISKILL_BUDGET_REVISION = '5'
 WIKISKILL_PREPARATION_SECONDS = 3600

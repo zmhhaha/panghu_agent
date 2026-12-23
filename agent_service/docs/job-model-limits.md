@@ -26,6 +26,24 @@ smaller of the original maximum and the job maximum. This supports existing
 workers that request their usual 32768 output tokens. Invalid original requests
 remain rejected. The normalized request is the durable admission identity.
 
+For trusted formal video Pi jobs the per-turn ceiling is 65,536 output tokens.
+The proxy recognizes the native defaults of shared workers using stored production
+inputs. A smaller operator ceiling or explicit job grant still wins. The staged
+planners pool their previous maximum output across requests and attempts.
+
+| Planning job | Output tokens across the job | Requests |
+| --- | ---: | ---: |
+| Script or narration, each | 65,536 | 8 |
+| Storyboard | 98,304 | 8 |
+| Grouped creative | 196,608 | 24 |
+| Technical | 131,072 | 8 |
+
+With the job locked, the proxy deducts reported output including reasoning and
+limits the next new request to the balance. The replay identity is computed
+before this deduction so identical retries still retrieve the original result.
+The recorded bound is the one actually sent. If a provider exceeds it, further
+new requests stop. The provider can still charge for the excess already produced.
+
 Each limited admission atomically records its exact normalized output maximum
 and job request maximum in `agent_model_request_limits`, without prompt/image
 bytes. Stopped authoritative usage evidence includes these bounds and

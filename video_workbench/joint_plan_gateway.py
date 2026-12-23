@@ -10,6 +10,7 @@ import math
 import time
 
 from agent_service.contracts import JobModelLimits, ServiceError, canonical_bytes, digest
+from agent_service.execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 from agent_service.profiles.video_joint_plan import (INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     planner_task)
 from agent_service.profiles.video_joint_plan_mixed import (JOINT_PLAN_TIMEOUT_SECONDS,
@@ -20,7 +21,7 @@ from agent_service.profiles.video_joint_plan_staged import (
     TECHNICAL_INPUT_NAME, TECHNICAL_PROFILE, VideoJointPlanTechnicalProfile, creative_task, technical_task,
 )
 from agent_service.profiles.video_joint_plan_staged_contract import (
-    INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS, validate_creative_input, validate_creative_partial_result, validate_creative_result,
+    validate_creative_input, validate_creative_partial_result, validate_creative_result,
     validate_technical_input, validate_technical_result,
 )
 from .mixed_rendering import validate_joint_plan_input, validate_joint_plan_result
@@ -152,8 +153,8 @@ class JointPlanAgentGateway(VideoAgentGateway):
         request = dict(api_version='1', profile=self.profile, profile_revision=self.profile_revision,
             business_ref=self.business_prefix + operation_id, task=self._task(document, checksum),
             inputs=[dict(input_ref)], execution_deadline_at=deadline_at,
-            timeout_seconds=min(600, route['max_timeout_seconds'], math.ceil(remaining)),
-            **model_limit_fields(route, self._submission_model_limits(document)))
+            timeout_seconds=min(self._submission_timeout(document), route['max_timeout_seconds'], math.ceil(remaining)),
+            **model_limit_fields(route, self.model_limits))
 
         def admit():
             _require(deadline_at > time.time(), 'joint_plan_deadline_expired', 409)
@@ -166,8 +167,8 @@ class JointPlanAgentGateway(VideoAgentGateway):
                 raise ServiceError('service_protocol_invalid', 502) from None
         return admit
 
-    def _submission_model_limits(self, document):
-        return self.model_limits
+    def _submission_timeout(self, document):
+        return 600
 
     def lookup(self, operation_id):
         response = self._remote(self.client.lookup_job, self._key(operation_id))
@@ -305,7 +306,7 @@ class StagedJointPlanCreativeGateway(_StagedJointPlanBinding, JointPlanAgentGate
     input_limit, output_limit = CREATIVE_INPUT_MAX_BYTES, CREATIVE_RESULT_MAX_BYTES
     business_prefix, key_prefix = 'video-joint-plan-creative:', 'joint-plan-creative-'
     input_validator = staticmethod(validate_creative_input)
-    model_limits = JobModelLimits(max_requests=24, max_output_tokens=8192)
+    model_limits = JobModelLimits(max_requests=24, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS)
     _task = staticmethod(creative_task)
 
     def __init__(self, client):
@@ -329,13 +330,12 @@ class StagedJointPlanCreativeStepGateway(StagedJointPlanCreativeGateway):
     business_prefix, key_prefix = 'video-joint-plan-creative-step:', 'joint-plan-creative-step-'
     input_limit = 2 * 1024 * 1024
     result_name = 'joint-plan-creative-step-result.json'
-    model_limits = JobModelLimits(max_requests=8, max_output_tokens=8192)
-    storyboard_model_limits = JobModelLimits(max_requests=8, max_output_tokens=INDEPENDENT_STORYBOARD_MAX_OUTPUT_TOKENS)
+    model_limits = JobModelLimits(max_requests=8, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS)
 
-    def _submission_model_limits(self, document):
+    def _submission_timeout(self, document):
         if document['step'] == 'storyboard':
-            return self.storyboard_model_limits
-        return self.model_limits
+            return JOINT_PLAN_TIMEOUT_SECONDS
+        return super()._submission_timeout(document)
 
     @staticmethod
     def input_validator(document):
@@ -373,8 +373,7 @@ class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAge
     business_prefix, idempotency_prefix = 'video-joint-plan-technical:', 'joint-plan-technical-'
     validate_input = staticmethod(validate_technical_input)
     profile_implementation = VideoJointPlanTechnicalProfile
-    # One technical write covers all creative shots and their resource mappings.
-    model_limits = JobModelLimits(max_requests=8, max_output_tokens=16_384)
+    model_limits = JobModelLimits(max_requests=8, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS)
     _task = staticmethod(technical_task)
 
     def __init__(self, client, skill_adapter):

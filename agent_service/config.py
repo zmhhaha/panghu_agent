@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.engine import make_url
 
+from .execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 from .api import ApiSettings
 from .contracts import MAX_INPUT_METADATA_BYTES, Principal, ProfileRegistry, ServiceError
 from .transport import WorkerEndpoint
@@ -223,7 +224,7 @@ class _ModelProxy(_Model):
     upstream_token_ref: str = Field(pattern=r'^[a-z][a-z0-9_.-]{0,63}$')
     signing_key_ref: str = Field(pattern=r'^[a-z][a-z0-9_.-]{0,63}$')
     max_calls_per_attempt: int = Field(default=128, ge=1, le=1000)
-    max_output_tokens: int = Field(default=32768, ge=256, le=131072)
+    max_output_tokens: int = Field(default=FORMAL_VIDEO_MAX_OUTPUT_TOKENS, ge=256, le=131072)
 
 
 class _Public(_Model):

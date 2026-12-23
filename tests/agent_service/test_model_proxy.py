@@ -162,7 +162,9 @@ def test_video_pi_ultra_is_opt_in_and_scoped_to_authenticated_job(
     run = execution(profile=profile, engine=engine, model=model)
     body = dict(run.body, metadata={'profile': 'video.art-studio.v1'})
     run.proxy.respond(run.token, body)
-    assert json.loads(run.calls[0].content) == dict(body, store=False, max_output_tokens=32768)
+    production = profile in {'video.art-studio.v1', 'video.animation-film-module.v2', 'video.joint-plan-technical.v1'}
+    ceiling = 65_536 if production and engine == 'pi' and model in {'custom-trusted', 'llm-trusted'} else 32_768
+    assert json.loads(run.calls[0].content) == dict(body, store=False, max_output_tokens=ceiling)
 
 
 @pytest.mark.parametrize('step', ['script', 'narration', 'storyboard'])
@@ -191,7 +193,9 @@ def test_shared_video_profiles_use_server_operation(execution, monkeypatch, prof
     body = dict(run.body, reasoning={'effort': 'medium'},
                 metadata={'business_ref': 'animation-review-input:film-review-'+'a'*64})
     run.proxy.respond(run.token, body)
-    assert json.loads(run.calls[0].content)['reasoning'] == {'effort': expected}
+    sent = json.loads(run.calls[0].content)
+    assert sent['reasoning'] == {'effort': expected}
+    assert sent['max_output_tokens'] == (65_536 if expected == 'ultra' else 32_768)
 
 
 @pytest.mark.parametrize('prefix,expected', [('film-', 'ultra'), ('', 'medium'), ('film-lab-', 'medium')])
@@ -201,7 +205,9 @@ def test_manim_effort_uses_frozen_resource_owner(execution, monkeypatch, prefix,
                   effect_id=prefix+'157b73dc-b706-4096-ad20-fb506313e768')
     run = execution(profile='video.animation-manim-recipe.v1', model='llm-trusted', recipe=recipe)
     run.proxy.respond(run.token, dict(run.body, reasoning={'effort': 'medium'}))
-    assert json.loads(run.calls[0].content)['reasoning'] == {'effort': expected}
+    sent = json.loads(run.calls[0].content)
+    assert sent['reasoning'] == {'effort': expected}
+    assert sent['max_output_tokens'] == (65_536 if expected == 'ultra' else 32_768)
 
 
 @pytest.mark.parametrize('profile,engine,authorized,native,ceiling,expected', [
@@ -1472,3 +1478,48 @@ def test_authorized_get_and_lookup_supply_fresh_evidence_and_client_preserves_ex
             assert value['usage_evidence']['sha256']==digest({k:v for k,v in value['usage_evidence'].items() if k!='sha256'})
             assert 'private source' not in json.dumps(value)
     assert run.store.get_job('tenant','business',run.envelope.job_id)['outcome']['usage'] is None
+
+
+@pytest.mark.parametrize('step,allowance', [
+    ('storyboard', 98_304), ('script', 65_536), ('narration', 65_536),
+])
+def test_formal_creative_pool_counts_actual_outputs_and_does_not_charge_replay(execution, step, allowance):
+    run = execution(profile='video.joint-plan-creative.v1', model='llm-trusted',
+        task_document={'step': step}, model_limits=dict(max_requests=8, max_output_tokens=65_536))
+    token = run.proxy.issuer.issue(run.envelope, run.model_policy, step=step)
+    replies = iter((56, 32_231, min(65_536, allowance - 32_287), 481))
+    def upstream(request):
+        run.calls.append(json.loads(request.content))
+        return httpx.Response(200, json=_supplier_response(output_tokens=next(replies)))
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as source:
+        run.proxy.client = source
+        call = lambda i: run.proxy.respond(token, dict(run.body, input=str(i), max_output_tokens=65_536))
+        call(1)
+        call(2)
+        original = call(3)
+        assert [x['max_output_tokens'] for x in run.calls] == [
+            65_536, min(65_536, allowance - 56), min(65_536, allowance - 32_287)]
+        if step == 'storyboard':
+            call(4)
+            assert run.calls[-1]['max_output_tokens'] == 481
+        error('model_job_output_limit_exceeded', lambda: call(5), 429)
+        assert call(3) == original
+        assert len(run.calls) == (4 if step == 'storyboard' else 3)
+    with run.store.engine.connect() as db:
+        assert sorted(db.execute(select(request_limits.c.max_output_tokens)).scalars()) == sorted(
+            x['max_output_tokens'] for x in run.calls)
+
+
+@pytest.mark.parametrize('profile,ref,native,cap,expected', [
+    ('video.art-studio.v1', 'studio', 65_536, 65_536, 65_536),
+    ('video.animation-film-module.v2', 'scene', 65_536, 32_768, 32_768),
+    ('video.animation-review.v4', 'animation-review-input:clip-review-x', 8192, 65_536, 65_536),
+    ('video.animation-review.v4', 'animation-review-input:clip-review-x', 4096, 65_536, 4096),
+    ('video.animation-review.v4', 'animation-review-input:lab', 8192, 65_536, 8192),
+    ('video.picture-learning-author.v1', 'scene-space-world-author:x', 32_768, 65_536, 65_536),
+    ('video.picture-learning-author.v1', 'picture-learning-author:x', 32_768, 65_536, 32_768),
+])
+def test_formal_and_lab_native_outputs_are_scoped(execution, profile, ref, native, cap, expected):
+    run = execution(profile=profile, model='llm-trusted', business_ref=ref, max_output_tokens=cap)
+    run.proxy.respond(run.token, dict(run.body, max_output_tokens=native))
+    assert json.loads(run.calls[0].content)['max_output_tokens'] == expected

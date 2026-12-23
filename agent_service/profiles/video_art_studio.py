@@ -6,7 +6,6 @@ also verifies delivery of the actual image bytes against the stopped attempt.
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
-import os
 import re
 
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
@@ -14,6 +13,7 @@ from ..engines import StopEvidence
 from ..evaluation_skills import (ART_DESIGN_SKILL_ID, PERFORMANCE_SKILL_ID,
     check_review_contract, render_studio_review, validate_aesthetics, validate_binding)
 from .base import ProfileLimits
+from .native_output import LatestOutputWrite
 from .evaluation_skill_task import FIELD
 from .video import _read, decode_video_json
 from .video_animation_review import MAX_IMAGE_BYTES, _image_header
@@ -215,7 +215,7 @@ class VideoArtStudioProfile:
         return [InlineFile.from_bytes(RESULT_NAME, canonical_bytes(document))]
 
 
-class ArtStudioNativeCompletion:
+class ArtStudioNativeCompletion(LatestOutputWrite):
     """Keep only the latest native output receipt. A write never ends a turn."""
 
     reserve_seconds = 10.0
@@ -223,49 +223,12 @@ class ArtStudioNativeCompletion:
     def __init__(self, profile, workspace, task):
         profile.validate_task(task)
         self.profile = profile
-        self.workspace = Path(workspace).absolute()
+        super().__init__(workspace, OUTPUT_MAX_BYTES)
         self.task = deepcopy(task)
-        self._write_id = None
-        self._expected_write = None
-        self._successful = False
-        self.verified_write = None
-
-    def observe(self, event):
-        if event.get('toolName') != 'write':
-            return
-        self.verified_write = None
-        identity = event.get('toolCallId')
-        if event.get('type') == 'tool_execution_end':
-            if identity != self._write_id or event.get('isError') is not False:
-                self._expected_write = None
-            else:
-                self._successful = True
-            return
-        if event.get('type') != 'tool_execution_start':
-            return
-        # The only allowed output is output.json. Even a malformed replacement
-        # invalidates the earlier receipt before any of its fields are read.
-        self._write_id = self._expected_write = None
-        self._successful = False
-        args = event.get('args')
-        if type(args) is not dict or type(identity) is not str or not 0 < len(identity) <= 200:
-            return
-        name, content = args.get('path'), args.get('content')
-        if (type(name) is not str or '\x00' in name
-                or Path(os.path.abspath(self.workspace / name)) != self.workspace / 'output.json'
-                or type(content) is not str or not 0 < len(content) <= OUTPUT_MAX_BYTES):
-            return
-        # Match Node's UTF-8 encoding, including replacement of unpaired surrogates.
-        raw = content.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace').encode('utf-8')
-        if len(raw) <= OUTPUT_MAX_BYTES:
-            self._write_id = identity
-            self._expected_write = sha256(raw).hexdigest(), len(raw)
 
     def validate_stopped_output(self, *, allow_pending=False):
-        # Only a deadline stop may interrupt delivery of the last write's end
-        # event. The complete file must still match the observed start bytes.
-        require(self._expected_write is not None and (self._successful or allow_pending),
-                'art_studio_output_not_written')
-        document = self.profile._validated_output(self.workspace, self.task, expected_write=self._expected_write)
-        self.verified_write = self._expected_write
+        expected = self.expected_write(allow_pending=allow_pending)
+        require(expected is not None, 'art_studio_output_not_written')
+        document = self.profile._validated_output(self.workspace, self.task, expected_write=expected)
+        self.verified_write = expected
         return document

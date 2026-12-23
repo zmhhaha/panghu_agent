@@ -458,10 +458,13 @@ def test_director_preflight_requires_pi(gateway_class,tmp_path):
             gateway.binding(time.time()+60)
 
 
-@pytest.mark.parametrize('step, output_tokens', [
-    ('script', 8192), ('narration', 8192), ('storyboard', 12288),
+@pytest.mark.parametrize('step, route_limit, remaining, expected_timeout', [
+    ('script', 1800, 3600, 600), ('narration', 1800, 3600, 600),
+    ('storyboard', 3600, 3600, 1800), ('storyboard', 900, 3600, 900),
+    ('storyboard', 1800, 313, 313),
 ])
-def test_independent_storyboard_has_its_own_response_budget(step, output_tokens):
+def test_independent_planning_shares_output_ceiling_and_respects_deadlines(
+        step, route_limit, remaining, expected_timeout):
     planning = dict(planning_fixture(), schema_version='video-joint-plan-input.v2')
     creative_input = make_creative_input(planning, {'project_id': 'fixture'})
     creative = creative_result(creative_input)
@@ -469,10 +472,15 @@ def test_independent_storyboard_has_its_own_response_budget(step, output_tokens)
     document = make_creative_step_input(creative_input, step, prior)
     peer = Peer()
     staged_profile(peer, StagedJointPlanCreativeStepGateway)
+    peer.profile['max_timeout_seconds'] = route_limit
     with AgentClient('http://agent.invalid', TOKEN, transport=httpx.MockTransport(peer)) as agent:
         gateway = StagedJointPlanCreativeStepGateway(agent)
-        gateway.submit('operation-1', document, time.time() + 600, gateway.upload(document))
-    assert peer.request['model_limits'] == dict(max_requests=8, max_output_tokens=output_tokens)
+        uploaded = gateway.upload(document)
+        deadline = time.time() + remaining
+        gateway.submit('operation-1', document, deadline, uploaded)
+    assert peer.request['model_limits'] == dict(max_requests=8, max_output_tokens=65_536)
+    assert peer.request['timeout_seconds'] == expected_timeout
+    assert peer.request['execution_deadline_at'] == deadline
 
 
 @pytest.mark.parametrize('outcome', ['budget', 'timeout', 'unproven', 'wrong_reason', 'cancelled'])
@@ -496,7 +504,7 @@ def test_staged_workbench_commits_only_verified_partial_result(tmp_path, outcome
 
             workflow.tick()
             op = store.operation(operation_id)
-            assert peer.request['model_limits'] == dict(max_requests=24, max_output_tokens=8192)
+            assert peer.request['model_limits'] == dict(max_requests=24, max_output_tokens=65_536)
             creative_input = json.loads(peer.uploads[creative.input_name])
             stopped_code = 'creative_step_timed_out' if outcome == 'timeout' else 'model_step_budget_exhausted'
             blocked_step = 'script' if outcome == 'timeout' else 'narration'
@@ -566,5 +574,4 @@ def test_staged_admission_requires_job_model_limit_capability(tmp_path, stage, m
         assert peer.count('POST', '/v1/jobs') == 0
         peer.profile['model_request_limits'] = deepcopy(MODEL_LIMIT_CAPABILITY)
         gateway.submit('operation-1', document, deadline, uploaded)
-    tokens = 16_384 if stage == 'technical' else 8192
-    assert peer.request['model_limits'] == dict(max_requests=max_requests, max_output_tokens=tokens)
+    assert peer.request['model_limits'] == dict(max_requests=max_requests, max_output_tokens=65_536)

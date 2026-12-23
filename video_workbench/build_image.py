@@ -143,6 +143,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'agent_service/profiles/video_animation_wikiskill_v2.py',
     'agent_service/profiles/video_animation_wikiskill_v3.py',
     'agent_service/profiles/video_animation_wikiskill_v4.py',
+    'agent_service/profiles/native_output.py',
     'agent_service/profiles/video_art_studio.py',
     'agent_service/profiles/video_joint_plan.py',
     'agent_service/profiles/video_joint_plan_contract.py',

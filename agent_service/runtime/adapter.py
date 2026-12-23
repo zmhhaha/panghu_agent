@@ -27,7 +27,7 @@ import uuid
 from .contracts import ContractError, parse_timestamp, utc_now
 from .profiles import ExecutionProfile, ProfileError, bounded_provenance
 from ..diagnostics import log_execution_failure, log_pi_model_failure
-from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
+from ..execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS, MODEL_REQUEST_BUDGET_CODES
 from ..pi_cage import PI_PACKAGE, PI_VERSION, PI_CLI, verify_runtime
 
 COMPACTOR_PATH = Path(__file__).with_name("jsonl_compactor.mjs")
@@ -180,8 +180,8 @@ class PiRuntime:
                 raise RuntimeExecutionError("configuration_missing", "Unsupported model compatibility option or value")
         if s.model_compat and s.model_api != "openai-completions":
             raise RuntimeExecutionError("configuration_missing", "Completions compatibility requires openai-completions")
-        if s.model_max_tokens is not None and (type(s.model_max_tokens) is not int or not 1 <= s.model_max_tokens <= 32768):
-            raise RuntimeExecutionError("configuration_missing", "Model token limit must be an integer from 1 to 32768")
+        if s.model_max_tokens is not None and (type(s.model_max_tokens) is not int or not 1 <= s.model_max_tokens <= FORMAL_VIDEO_MAX_OUTPUT_TOKENS):
+            raise RuntimeExecutionError("configuration_missing", f"Model token limit must be an integer from 1 to {FORMAL_VIDEO_MAX_OUTPUT_TOKENS}")
         if s.model_input is not None and (type(s.model_input) is not tuple
                 or any(type(item) is not str for item in s.model_input)
                 or s.model_input not in (("text",), ("text", "image"))):

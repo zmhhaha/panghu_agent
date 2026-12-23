@@ -5,6 +5,8 @@ import json
 import logging
 import re
 
+from .execution_budget import MODEL_REQUEST_BUDGET_CODES
+
 
 _COMPONENTS = frozenset({'pi_runtime', 'pi_driver', 'model_proxy', 'worker_host'})
 _STAGES = frozenset({'check_settings', 'validate_request', 'prepare_workspace',
@@ -15,7 +17,7 @@ _STAGES = frozenset({'check_settings', 'validate_request', 'prepare_workspace',
     'open_upstream', 'validate_upstream', 'receive_upstream', 'persist_response',
     'stage_inputs', 'collect_output', 'release_context', 'freeze_artifacts',
     'freeze_manifest', 'sign_result'})
-_CODES = frozenset({'cancelled', 'timed_out', 'runtime_not_ready', 'runtime_busy',
+_CODES = frozenset({*MODEL_REQUEST_BUDGET_CODES, 'cancelled', 'timed_out', 'runtime_not_ready', 'runtime_busy',
     'runtime_exit', 'runtime_protocol_error', 'runtime_idle_timeout', 'runtime_output_limit',
     'runtime_raw_output_limit', 'runtime_raw_line_limit', 'runtime_output_line_limit', 'runtime_event_limit',
     'process_safety_unverified', 'model_error', 'model_http_transient', 'model_mismatch',

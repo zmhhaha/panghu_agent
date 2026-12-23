@@ -180,7 +180,7 @@ def test_bound_driver_uses_measured_builtin_bundle_and_dedicated_proxy(monkeypat
     assert profile.allowed_tools == ('read', 'write') and profile.load_skills is False
 
 
-def test_technical_planner_pi_worker_defaults_to_16k(monkeypatch, tmp_path):
+def test_technical_planner_pi_worker_uses_formal_ceiling(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from agent_service.deploy.mixed_rendering_catalog import (
         SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog,
@@ -201,16 +201,13 @@ def test_technical_planner_pi_worker_defaults_to_16k(monkeypatch, tmp_path):
                         lambda *args: (tmp_path, tmp_path / 'manifest.json', 'a' * 64, (), ()))
     build_pi_driver(c, secrets(), scope(c), SimpleNamespace(consumed=False), acceptance=True, now=lambda: 100)
     settings, _ = captured[0]
-    assert settings.model_max_tokens == 16_384
+    assert settings.model_max_tokens == 65_536
 
 
-@pytest.mark.parametrize('steps,expected', [
-    (('script', 'narration', 'storyboard'), 8_192),
-    (('script',), 8_192),
-    (('narration',), 8_192),
-    (('storyboard',), 12_288),
+@pytest.mark.parametrize('steps', [
+    ('script', 'narration', 'storyboard'), ('script',), ('narration',), ('storyboard',),
 ])
-def test_only_dedicated_storyboard_capsule_uses_the_higher_native_bound(monkeypatch, tmp_path, steps, expected):
+def test_creative_workers_use_formal_ceiling(monkeypatch, tmp_path, steps):
     from types import SimpleNamespace
     from agent_service.deploy.mixed_rendering_catalog import (
         SUITES, measure_mixed_rendering_bundle, prepare_mixed_rendering_catalog,
@@ -235,7 +232,7 @@ def test_only_dedicated_storyboard_capsule_uses_the_higher_native_bound(monkeypa
     driver = build_pi_driver(c, credentials, capsule, SimpleNamespace(consumed=False),
                              acceptance=True, now=lambda: 100)
     settings, _ = related[0]
-    assert settings.model_max_tokens == expected
+    assert settings.model_max_tokens == 65_536
     task = dict(input_sha256='c' * 64)
     if len(steps) == 1:
         task['step'] = steps[0]
