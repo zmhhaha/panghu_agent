@@ -36,7 +36,51 @@ from .store import metadata, jobs, attempts, worker_allocations
 MODEL_PROXY_BUFFERED_READ_TIMEOUT_SECONDS = 3600.0
 CREATIVE_PLANNER_PROFILE = 'video.joint-plan-creative.v1'
 CREATIVE_STEP_REQUEST_LIMIT = 8
-VIDEO_PI_ULTRA_PROFILES = frozenset({'video.art-studio.v1', 'video.animation-film-module.v2'})
+VIDEO_PI_ULTRA_PROFILES = frozenset({
+    CREATIVE_PLANNER_PROFILE, 'video.joint-plan-technical.v1', 'video.joint-plan-editorial-review.v1',
+    'video.joint-plan.v1', 'video.joint-plan.v2', 'video.joint-plan.v3',
+    'video.storyboard.v1', 'video.scene.v1', 'video.motion-plan.v1', 'video.process-plan.v1',
+    'video.explanation-plan.v1', 'video.resource-plan.v1', 'video.resource-plan.v2',
+    'video.art-studio.v1', 'video.animation-film-module.v1', 'video.animation-film-module.v2',
+    'video.animation-production.v1', 'video.animation-production.v2', 'video.animation-production.v3',
+})
+
+# These services also run lab tasks. Only the workbench's production operations
+# qualify. Never infer the operation from model-supplied metadata or prompts.
+VIDEO_PI_SHARED_PREFIXES = {
+    'video.animation-review.v4': ('animation-review-input:film-review-', 'animation-review-input:clip-review-'),
+    'video.picture-learning-author.v1': ('scene-space-world-author:',),
+    'video.picture-learning-review.v1': ('scene-space-world-review:',),
+    'video.picture-learning-review.v2': ('scene-space-classified-review:',),
+}
+
+
+def _production_video_job(store, job):
+    request = job['request']
+    profile = request.get('profile')
+    if profile in VIDEO_PI_ULTRA_PROFILES:
+        return True
+    if profile in VIDEO_PI_SHARED_PREFIXES:
+        return request.get('business_ref', '').startswith(VIDEO_PI_SHARED_PREFIXES[profile])
+    if profile != 'video.animation-manim-recipe.v1':
+        return False
+
+    # Manim's two coordinators share an opaque business_ref. Only formal
+    # resource operations freeze a film-UUID in the scoped recipe input.
+    refs = [r for r in request.get('inputs', ()) if r.get('role') == 'animation_manim_recipe_input'
+            and r.get('path') == 'animation-manim-recipe-input.json']
+    if len(refs) != 1 or refs[0]['sha256'] != request['task'].get('input_sha256'):
+        return False
+    raw = store.get_input(job['tenant'], job['caller'], refs[0]['input_id'])['content']
+    if hashlib.sha256(raw).hexdigest() != refs[0]['sha256']:
+        raise ServiceError('model_grant_scope_mismatch', 401)
+    try:
+        recipe = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(recipe, dict) and recipe.get('schema') == 'video.animation-manim-recipe-input.v1'
+            and isinstance(recipe.get('effect_id'), str)
+            and re.fullmatch(r'film-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', recipe['effect_id']) is not None)
 
 
 requests = Table('agent_model_requests', metadata,
@@ -500,8 +544,8 @@ class ModelProxy:
             grant = dict(grant, staged_creative=True)
         # Derive the override from the authenticated job and allocated worker.
         if (self.video_pi_ultra and allocation['engine'] == 'pi'
-                and job['request'].get('profile') in VIDEO_PI_ULTRA_PROFILES
-                and grant['model'] in {'llm-trusted', 'custom-trusted'}):
+                and grant['model'] in {'llm-trusted', 'custom-trusted'}
+                and _production_video_job(self.store, job)):
             grant = dict(grant, video_pi_ultra=True)
         if job['request'].get('model_limits') is not None:
             try:

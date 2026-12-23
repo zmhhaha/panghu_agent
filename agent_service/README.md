@@ -89,10 +89,11 @@ flowchart LR
 - 模型使用 attempt/request/binding/deadline 绑定的短期 Responses grant；固定上游
   key 只在代理侧。持久调用 admission 防止失联后重新付费；学术调用另有受保护观测。
 - `agent-model-proxy` 启动时读取 `AGENT_MODEL_PROXY_VIDEO_PI_ULTRA`（默认关闭）。
-  设为 `1` 后，仅对 `video.art-studio.v1` 和 `video.animation-film-module.v2` 的
-  Pi 任务使用 `llm-trusted` 或 `custom-trusted` 时，在计算请求哈希前将
-  `reasoning.effort` 设为 `ultra`。先确认 llm-service 可映射到供应商支持的 `max`，
-  并在目标任务结束后切换开关，避免同一次执行重放时哈希改变。
+  设为 `1` 后，正式视频的文稿、分镜、编审、技术策划、素材、原画、试演、镜头和审片
+  使用 Pi 且路由为 `llm-trusted` 或 `custom-trusted` 时，代理在计算请求哈希前将
+  `reasoning.effort` 设为 `ultra`，由 llm-service 转成供应商的 `max`。
+  共享审片和场景任务按服务端保存的业务引用区分，Manim 按冻结输入的影片标识区分。
+  效果库实验与学习任务保持原设置。待在途任务结束后再切换开关或调整范围，避免重放时哈希改变。
 
 ## 当前边界
 

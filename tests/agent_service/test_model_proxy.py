@@ -36,7 +36,8 @@ def execution(tmp_path):
     opened = []
 
     def make(*, engine='pi', profile='workspace-task.v1', allocation=True, task_document=None,
-             complete_usage=False, model_limits=None, model=None, **settings):
+             complete_usage=False, model_limits=None, model=None, business_ref='offline-task',
+             recipe=None, **settings):
         configured = make_catalog(engine, True)
         registry = DeploymentRegistry.from_config(**{
             key: value for key, value in configured.items() if key != 'schema_version'})
@@ -57,7 +58,12 @@ def execution(tmp_path):
         store.initialize()
         opened.append(store)
         request = dict(api_version='1', profile=profile, profile_revision='v1',
-            business_ref='offline-task', task=task_document or {'prompt': 'offline'}, inputs=[], timeout_seconds=600)
+            business_ref=business_ref, task=task_document or {'prompt': 'offline'}, inputs=[], timeout_seconds=600)
+        if recipe is not None:
+            path = 'animation-manim-recipe-input.json'
+            ref = store.put_input('tenant', 'business', path, canonical_bytes(recipe))
+            request.update(task=dict(input_sha256=ref['sha256']), inputs=[dict(path=path,
+                role='animation_manim_recipe_input', input_id=ref['input_id'], sha256=ref['sha256'])])
         if model_limits is not None:
             request['model_limits'] = model_limits
         store.submit('tenant', 'business', 'one', request, policy.pins())
@@ -116,7 +122,11 @@ def test_both_engines_use_scoped_responses_and_replay_without_spending_again(exe
     assert 'offline-provider-token' not in run.token
 
 
-@pytest.mark.parametrize('profile', ['video.art-studio.v1', 'video.animation-film-module.v2'])
+@pytest.mark.parametrize('profile', [
+    'video.art-studio.v1', 'video.animation-film-module.v1', 'video.animation-film-module.v2',
+    'video.joint-plan-technical.v1', 'video.joint-plan-editorial-review.v1', 'video.resource-plan.v2',
+    'video.joint-plan.v3', 'video.animation-production.v3',
+])
 @pytest.mark.parametrize('model', ['llm-trusted', 'custom-trusted'])
 def test_video_pi_ultra_normalizes_before_admission_and_replay(execution, monkeypatch, profile, model):
     monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', '1')
@@ -135,7 +145,11 @@ def test_video_pi_ultra_normalizes_before_admission_and_replay(execution, monkey
 @pytest.mark.parametrize('flag,profile,engine,model', [
     (None, 'video.art-studio.v1', 'pi', 'llm-trusted'),
     ('0', 'video.animation-film-module.v2', 'pi', 'custom-trusted'),
-    ('1', 'video.animation-film-module.v1', 'pi', 'llm-trusted'),
+    ('0', 'video.joint-plan-technical.v1', 'pi', 'llm-trusted'),
+    ('1', 'video.animation-create.v2', 'pi', 'llm-trusted'),
+    ('1', 'video.reference-learning-review.v1', 'pi', 'llm-trusted'),
+    ('1', 'video.animation-collaboration.v1', 'pi', 'llm-trusted'),
+    ('1', 'video.animation-method-author.v2', 'pi', 'llm-trusted'),
     ('1', 'video.art-studio.v1', 'hermes', 'llm-trusted'),
     ('1', 'video.art-studio.v1', 'pi', 'fixture-model'),
 ])
@@ -149,6 +163,45 @@ def test_video_pi_ultra_is_opt_in_and_scoped_to_authenticated_job(
     body = dict(run.body, metadata={'profile': 'video.art-studio.v1'})
     run.proxy.respond(run.token, body)
     assert json.loads(run.calls[0].content) == dict(body, store=False, max_output_tokens=32768)
+
+
+@pytest.mark.parametrize('step', ['script', 'narration', 'storyboard'])
+def test_production_writing_and_direction_use_ultra(execution, monkeypatch, step):
+    monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', '1')
+    run = execution(profile='video.joint-plan-creative.v1', model='llm-trusted',
+                    task_document={'step': step}, complete_usage=True)
+    token = run.proxy.issuer.issue(run.envelope, run.model_policy, step=step)
+    run.proxy.respond(token, dict(run.body, reasoning={'effort': 'medium'}))
+    assert json.loads(run.calls[0].content)['reasoning'] == {'effort': 'ultra'}
+
+
+@pytest.mark.parametrize('profile,ref,expected', [
+    ('video.animation-review.v4', 'animation-review-input:film-review-', 'ultra'),
+    ('video.animation-review.v4', 'animation-review-input:clip-review-', 'ultra'),
+    ('video.animation-review.v4', 'animation-review-input:', 'medium'),
+    ('video.picture-learning-author.v1', 'scene-space-world-author:', 'ultra'),
+    ('video.picture-learning-review.v1', 'scene-space-world-review:', 'ultra'),
+    ('video.picture-learning-review.v2', 'scene-space-classified-review:', 'ultra'),
+    ('video.picture-learning-author.v1', 'picture-learning-author:', 'medium'),
+    ('video.picture-learning-review.v2', 'picture-review-v2:lab-compare-', 'medium'),
+])
+def test_shared_video_profiles_use_server_operation(execution, monkeypatch, profile, ref, expected):
+    monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', '1')
+    run = execution(profile=profile, model='llm-trusted', business_ref=ref+'a'*64)
+    body = dict(run.body, reasoning={'effort': 'medium'},
+                metadata={'business_ref': 'animation-review-input:film-review-'+'a'*64})
+    run.proxy.respond(run.token, body)
+    assert json.loads(run.calls[0].content)['reasoning'] == {'effort': expected}
+
+
+@pytest.mark.parametrize('prefix,expected', [('film-', 'ultra'), ('', 'medium'), ('film-lab-', 'medium')])
+def test_manim_effort_uses_frozen_resource_owner(execution, monkeypatch, prefix, expected):
+    monkeypatch.setenv('AGENT_MODEL_PROXY_VIDEO_PI_ULTRA', '1')
+    recipe = dict(schema='video.animation-manim-recipe-input.v1',
+                  effect_id=prefix+'157b73dc-b706-4096-ad20-fb506313e768')
+    run = execution(profile='video.animation-manim-recipe.v1', model='llm-trusted', recipe=recipe)
+    run.proxy.respond(run.token, dict(run.body, reasoning={'effort': 'medium'}))
+    assert json.loads(run.calls[0].content)['reasoning'] == {'effort': expected}
 
 
 @pytest.mark.parametrize('profile,engine,authorized,native,ceiling,expected', [
