@@ -1001,6 +1001,32 @@ test('eligible staged candidates offer a restart step and stable scope for refin
   assert.deepEqual(request.staged_revision, { restart_step: 'technical', shot_id: 'leave-queue' });
 });
 
+test('segment restructuring submits only when explicitly enabled for storyboard segment', async () => {
+  for (const enabled of [false, true]) {
+    const h = harness(), candidate = h.state.data.versions[0];
+    candidate.staged_revision_available = true;
+    candidate.segment_restructure_available = true;
+    candidate.staged_adaptation = { mapping: { scenes: [
+      { segment_id: 'queue', scene_segment_id: 'task-enters', shot_ids: ['enter-queue'] },
+    ] } };
+    h.state.transport = (path, options) => options.method === 'POST'
+      ? { id: 'child', status: 'queued' } : structuredClone(h.state.data);
+    await h.load();
+    const restart = h.$('joint-plan-refinement-restart'), target = h.$('joint-plan-refinement-target');
+    restart.value = 'storyboard'; await restart.emit('change');
+    target.value = 'segment:queue'; await target.emit('change');
+    const toggle = h.$('joint-plan-restructure-segment');
+    assert.equal(toggle.disabled, false);
+    toggle.checked = enabled;
+    await h.$('joint-plan-refinement-add').emit('click');
+    const field = h.$('joint-plan-refinement-notes').children[0].children[0].children[0];
+    field.value = '调整本段'; await field.emit('input');
+    await h.$('joint-plan-refinement').emit('submit');
+    assert.deepEqual(posts(h)[0].options.body.staged_revision,
+      { restart_step: 'storyboard', segment_id: 'queue', ...(enabled ? { restructure_segment: true } : {}) });
+  }
+});
+
 test('independent creative review confirms the current digest and revises a selected shot', async () => {
   const h = harness();
   const script = { step: 'script', status: 'validated', output_sha256: 'a'.repeat(64),

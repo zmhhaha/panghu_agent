@@ -462,6 +462,7 @@ class JointPlanStagedRevision(Fields):
     restart_step: Literal['script', 'narration', 'storyboard', 'technical']
     segment_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     shot_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    restructure_segment: bool | None = Field(default=None, strict=True)
 
 
 class RecordingDurationPolicy(Fields):
@@ -618,6 +619,7 @@ class ProductionWordKeyword(BaseModel):
 
 
 class ProductionRunRequest(Revision):
+    creative_inheritance: bool | None = Field(default=None, strict=True)
     direction_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     character_candidate_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     layer_team_budget: int | None = Field(default=None, strict=True, ge=4, le=9)

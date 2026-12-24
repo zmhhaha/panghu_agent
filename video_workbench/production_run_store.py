@@ -130,6 +130,10 @@ class ProductionRunStore:
             result['animatic_handoffs'] = deepcopy(run['animatic_handoffs'])
         if run.get('cross_shot_references'):
             result['cross_shot_references'] = deepcopy(run['cross_shot_references'])
+        if run.get('creative_inheritance'):
+            result['creative_inheritance'] = True
+            result['creative_inheritance_contexts'] = {item['scene_id']: deepcopy(item['creative_inheritance_context'])
+                for item in run['items'] if item.get('creative_inheritance_context')}
         if run.get('prefab_cache_plan'):
             result['prefab_cache_plan'] = deepcopy(run['prefab_cache_plan'])
         if 'scene_source_recovery' in run:
@@ -891,7 +895,8 @@ class ProductionRunStore:
         checked = validate_creative_result(creative, creative_input)
         storyboard = next(step['result'] for step in checked['stages'] if step['step'] == 'storyboard')
         if 'shots' in storyboard:
-            self._apply_staged_preview_beats(run, freeze_preview_beats(adaptation, storyboard))
+            from .segment_storyboard_revision import add_required_event_beats
+            self._apply_staged_preview_beats(run, add_required_event_beats(run, freeze_preview_beats(adaptation, storyboard)))
 
     @staticmethod
     def _apply_staged_preview_beats(run, beats):
@@ -1333,11 +1338,12 @@ class ProductionRunStore:
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
             'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget',
-            'character_candidate_id', 'direction_id'}
+            'character_candidate_id', 'direction_id', 'creative_inheritance'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
                 and 1 <= len(request['reuse_audio_from_run_id']) <= 100))
+        require('creative_inheritance' not in request or type(request['creative_inheritance']) is bool)
         if 'reuse_completed_prefix_from_run_id' in request:
             source_id = request['reuse_completed_prefix_from_run_id']
             require(type(source_id) is str and 1 <= len(source_id) <= 100
@@ -1696,6 +1702,11 @@ class ProductionRunStore:
                 run['visual_cast'] = project.get('workflow_brief_visual_cast', 'auto')
                 run.update(direction_id=request.get('direction_id',planned['sha256']), direction=direction,
                            direction_sha256=digest(direction),direction_depth=planned['depth'])
+            if request.get('creative_inheritance'):
+                require(self.film_creation is not None, 'creative_inheritance_requires_film', 409)
+                from .creative_inheritance import selected_source
+                run['creative_inheritance'] = True
+                run['creative_inheritance_source'] = selected_source(db, owner, project_id)
             if art_lock is not None:
                 run['art_lock'] = deepcopy(art_lock)
                 run['art_lock_sha256'] = art_lock['manifest_sha256']
@@ -3428,6 +3439,10 @@ class ProductionRunStore:
         layer_instruction = ProductionRunStore._layer_instruction(run, index)
         if layer_instruction:
             result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], layer_instruction)))
+        from .segment_storyboard_revision import event_instruction
+        required_events = event_instruction(run, index)
+        if required_events:
+            result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], required_events)))
         if run.get('rendering_route', {}).get('schema') == 'video.per-shot-rendering-route.v1':
             route = run['rendering_route']['scenes'][index]
             require(route['scene_id'] == run['items'][index]['scene_id'], 'spatial_rendering_choices_changed', 409)
@@ -3470,6 +3485,11 @@ class ProductionRunStore:
         layer_manifests = (run.get('layer_manifests') or {}).get(run['items'][index]['scene_id'])
         if layer_manifests:
             result['layer_manifests'] = deepcopy(layer_manifests)
+        from .creative_inheritance import instruction as inheritance_instruction
+        # Leave room for the existing host-attached libraries and art guidance.
+        inheritance = inheritance_instruction(run, index, available_chars=max(0, 12000 - len(result['instruction'])))
+        if inheritance:
+            result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], inheritance)))
         return result
 
     @staticmethod
@@ -3661,6 +3681,10 @@ class ProductionRunStore:
                 getattr(self._film_service(), 'art_repository', None))
             self._save(run)
             return
+        if phase == 'module' and run.get('creative_inheritance'):
+            from .creative_inheritance import freeze as freeze_inheritance
+            with self.store.transaction() as db:
+                freeze_inheritance(db, run, index)
         request = self._film_child_request(run, phase, index, revision)
         if (phase == 'module' and intent is None
                 and 'reuse_staged_final_cut_from_run_id' in run):

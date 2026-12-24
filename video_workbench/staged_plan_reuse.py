@@ -27,7 +27,7 @@ def _compatibility(creative_input):
         planning['skill_catalog'] = {key: value for key, value in catalog.items()
                                      if key not in _CATALOG_OPERATION_FIELDS}
     binding = {key: value for key, value in creative_input['binding'].items()
-               if key not in {'project_revision', 'staged_revision'}}
+               if key not in {'project_revision', 'staged_revision', 'segment_revision'}}
     if binding.get('library_binding') is not None:
         library = binding['library_binding']
         _require(type(library) is dict, 'joint_plan_creative_reuse_dependencies_changed')
@@ -83,7 +83,8 @@ def rebuild_creative_prefix(parent_operation, parent_version, child_input, *, re
              and parent_result.get('input_sha256') == parent_planning_sha256
              and parent_operation.get('input_sha256') == parent_planning_sha256
              and parent_version.get('input_sha256') == parent_planning_sha256)
-    parent_input = make_creative_input(parent_planning, staged['binding'])
+    parent_input = make_creative_input(parent_planning, staged['binding'],
+        recording_timeline=staged.get('recording_timeline'))
     child_input = validate_creative_input(child_input)
     parent_binding, child_binding = parent_input['binding'], child_input['binding']
     _require(parent_binding.get('project_id') == project_id

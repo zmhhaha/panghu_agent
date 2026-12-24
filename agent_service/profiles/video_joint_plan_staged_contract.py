@@ -83,6 +83,14 @@ def validate_creative_input(document):
     binding = document['binding']
     _require(type(binding) is dict and bool(binding)
              and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    local_revision = binding.get('staged_revision', {})
+    if type(local_revision) is dict and local_revision.get('restructure_segment'):
+        from .video_joint_plan_segment_revision import PROMPT_SHA256S
+        scope = binding.get('segment_revision')
+        _require(type(scope) is dict and scope.get('segment_id') == local_revision.get('segment_id')
+                 and scope.get('prompt_sha256s') == PROMPT_SHA256S
+                 and type(scope.get('required_events')) is list and bool(scope['required_events']),
+                 'joint_plan_segment_revision_binding_invalid')
     if 'actor_staging_guidance' in binding:
         from .video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
         _require(binding['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
@@ -418,7 +426,12 @@ def _validate_step_feedback(step, feedback, prior, creative_input):
     fields = {'notes', 'previous_result'}
     code = 'joint_plan_creative_step_feedback_invalid'
     _require(type(feedback) is dict and fields <= set(feedback)
-             <= fields | {'segment_id', 'shot_id', 'previous_narration'}, code)
+             <= fields | {'segment_id', 'shot_id', 'previous_narration', 'restructure_segment'}, code)
+    if 'restructure_segment' in feedback:
+        _require(feedback['restructure_segment'] is True and step == 'storyboard'
+                 and creative_input['binding'].get('staged_revision', {}).get('restructure_segment') is True
+                 and feedback.get('segment_id') == creative_input['binding']['staged_revision'].get('segment_id')
+                 and 'shot_id' not in feedback, code)
     previous_prior = prior
     if 'previous_narration' in feedback:
         binding = creative_input['binding']
@@ -579,7 +592,7 @@ def validate_technical_input(document):
         source = document['technical_revision_source']
         revision = creative_input['binding'].get('staged_revision', {})
         code = 'joint_plan_technical_revision_source_invalid'
-        _require(type(revision) is dict, code)
+        _require(type(revision) is dict and type(source) is dict, code)
         if 'silent_brief' in creative_input['binding']:
             _fields(source, {'schema_version', 'shot_selections', 'scene_groups', 'resource_placements',
                 'resource_goals'})
@@ -588,11 +601,29 @@ def validate_technical_input(document):
                      and len(canonical_bytes(document)) <= MAX_TECHNICAL_INPUT_BYTES, code)
             return deepcopy(document)
         fields = {'schema_version', 'shot_selections', 'scene_groups'}
-        narration_revision = revision.get('restart_step') == 'narration'
-        _fields(source, fields | {'affected_segment_ids'} if narration_revision else fields)
+        from .video_joint_plan_segment_revision import PARTIAL_MODE
+        local_revision = source.get('mode') == PARTIAL_MODE
+        narration_revision = revision.get('restart_step') == 'narration' or local_revision
+        extra = {'mode', 'skill_decisions', 'parent_version_id', 'parent_result_sha256',
+                 'parent_draft_sha256', 'sha256'} if local_revision else set()
+        if local_revision and 'direction_work' in source:
+            extra.add('direction_work')
+        if local_revision and 'parent_skill_tool_evidence_sha256' in source:
+            extra.add('parent_skill_tool_evidence_sha256')
+        _fields(source, (fields | {'affected_segment_ids'} if narration_revision else fields) | extra)
+        if local_revision:
+            _require(revision.get('restructure_segment') is True and revision.get('restart_step') == 'storyboard'
+                     and source['affected_segment_ids'] == [revision.get('segment_id')]
+                     and source['sha256'] == digest({k: v for k, v in source.items() if k != 'sha256'}), code)
+            _require(type(source['skill_decisions']) is list
+                     and all(type(r) is dict and set(r) == {'package_sha256', 'action', 'reason', 'shot_ids'}
+                             and type(r['shot_ids']) is list and all(type(i) is str for i in r['shot_ids'])
+                             for r in source['skill_decisions'])
+                     and all(type(source[k]) is str for k in ('parent_version_id', 'parent_result_sha256', 'parent_draft_sha256')),
+                     code)
         _require(source['schema_version'] == TECHNICAL_REVISION_SOURCE_SCHEMA
                  and creative_input['binding'].get('instruction_revision') in MULTI_SHOT_INSTRUCTION_REVISIONS
-                 and revision.get('restart_step') in ('narration', 'technical')
+                 and (revision.get('restart_step') in ('narration', 'technical') or local_revision)
                  and len(canonical_bytes(source)) <= MAX_TECHNICAL_REVISION_SOURCE_BYTES, code)
         script, narration, storyboard = (row['result'] for row in result['stages'])
         _require(type(source['scene_groups']) is list, code)
@@ -668,6 +699,10 @@ def _staged_skill_decisions(raw, storyboard, adaptation):
 
 
 def _validate_multishot_result(result, document, *, read_package_sha256s=None, tool_evidence_sha256=None):
+    from .video_joint_plan_segment_revision import assemble_technical, frozen_case_packages
+    result = assemble_technical(result, document)
+    if document.get('technical_revision_source', {}).get('mode'):
+        read_package_sha256s = set(read_package_sha256s or ()) | frozen_case_packages(document)
     directed = 'direction_prompt_sha256s' in document['creative_input']['binding']
     _fields(result, {'schema_version', 'input_sha256', 'shot_selections', 'scene_groups',
         'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'} | ({'direction_work'} if directed else set()))
