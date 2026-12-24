@@ -405,6 +405,7 @@ class JointPlanStore:
         if (self.staged_independent_enabled and not version['stale'] and 'staged_adaptation' in version
                 and not version.get('source_operation_id')):
             version['staged_revision_available'] = True
+            version['segment_restructure_available'] = bool(version.get('staged', {}).get('recording_first', {}).get('status') == 'confirmed')
         admission = self._rendering_admission(version, capabilities)
         if admission is not None:
             version['rendering_admission'] = admission
@@ -590,13 +591,18 @@ class JointPlanStore:
         recording = request.get('recording_first', required)
         _require(type(recording) is bool and ('duration_policy' not in request or recording))
         _require(not required or recording, 'candidate_recording_required', 409)
-        if recording:
+        segment_restructure = request.get('staged_revision', {}).get('restructure_segment') is True
+        if recording and not segment_restructure:
             _require(self.recording_first_enabled and self.staged_independent_enabled
                      and self.recording_speech and self.recording_aligner and not refinement
                      and 'staged_revision' not in request and project.get('workflow_mode') == 'manual'
                      and project.get('workflow_brief_confirmed')
                      and project.get('workflow_brief_audio_mode') != 'silent',
                      'candidate_recording_unavailable', 409)
+        if segment_restructure:
+            _require(self.recording_first_enabled and recording and project.get('workflow_mode') == 'manual'
+                     and project.get('workflow_brief_confirmed') and 'duration_policy' not in request,
+                     'joint_plan_segment_recording_required', 409)
         editorial_skill = freeze_editorial_skill() if freeze_editorial_skill is not None else None
         if 'staged_revision' in request:
             return self._start_staged_revision(owner, project_id, request, idem, timeout, fingerprint,
@@ -815,12 +821,15 @@ class JointPlanStore:
         code = 'joint_plan_staged_revision_invalid'
         _require('refinement' in request and not {'library_release_id', 'rendering_engine'} & set(request)
                  and type(revision) is dict
-                 and {'restart_step'} <= set(revision) <= {'restart_step', 'segment_id', 'shot_id'}
+                 and {'restart_step'} <= set(revision) <= {'restart_step', 'segment_id', 'shot_id', 'restructure_segment'}
                  and revision['restart_step'] in ('script', 'narration', 'storyboard', 'technical'), code)
         for key in ('segment_id', 'shot_id'):
             if key in revision:
                 _require(type(revision[key]) is str and re.fullmatch('[a-z][a-z0-9_-]{0,39}', revision[key]), code)
         _require('shot_id' not in revision or revision['restart_step'] in ('storyboard', 'technical'), code)
+        if 'restructure_segment' in revision:
+            _require(revision['restructure_segment'] is True and revision['restart_step'] == 'storyboard'
+                     and 'segment_id' in revision and 'shot_id' not in revision, code)
 
     @staticmethod
     def _stage_revision_feedback(parent_staged, revision, notes):
@@ -833,7 +842,8 @@ class JointPlanStore:
             rows = previous['shots' if source_step == 'storyboard' else 'segments']
             _require(any(all(row.get(key) == value for key, value in fields.items()) for row in rows),
                      'joint_plan_staged_revision_target_unknown', 422)
-        return dict(notes=notes, previous_result=previous, **fields)
+        return dict(notes=notes, previous_result=previous, **fields,
+                    **({'restructure_segment': True} if revision.get('restructure_segment') else {}))
 
     def _start_staged_revision(self, owner, project_id, request, idem, timeout, fingerprint,
                                base_version, base_operation, editorial_skill):
@@ -898,6 +908,9 @@ class JointPlanStore:
                 if key in base_operation:
                     op[key] = deepcopy(base_operation[key])
             reviews.bind(op, editorial_skill)
+            if revision.get('restructure_segment'):
+                from .segment_storyboard_revision import prepare
+                prepare(db, self, op, current_parent, current_version)
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                            reserve_bytes=op['output_reserve_bytes'])
             db.execute('INSERT INTO joint_plan_operations VALUES (?, ?, ?, ?, ?, ?)',
@@ -1171,6 +1184,8 @@ class JointPlanStore:
             if 'recording_first' in staged or 'silent_brief' in staged['binding']:
                 from agent_service.profiles.video_joint_plan_direction import DIRECTION_PROMPT_SHA256S
                 staged['binding']['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
+                from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
+                staged['binding']['storyboard_narrative_revision'] = STORYBOARD_NARRATIVE_REVISION
             if 'staged_revision' in op:
                 self._freeze_staged_revision(db, op, route_bindings)
             elif 'visual_replan' in op:
@@ -1212,9 +1227,13 @@ class JointPlanStore:
         staged = op['staged']
         _require(staged['binding']['agent_routes'] == route_bindings, 'joint_plan_staged_route_changed', 409)
         version, parent = self._staged_revision_parent(db, op)
-        creative_input = make_creative_input(op['document'], staged['binding'])
+        creative_input = make_creative_input(op['document'], staged['binding'],
+            recording_timeline=staged.get('recording_timeline'))
         step = op['staged_revision']['restart_step']
         records = rebuild_creative_prefix(parent, version, creative_input, restart_step=step)
+        if op['staged_revision'].get('restructure_segment'):
+            from .segment_storyboard_revision import technical_source
+            staged['technical_revision_source'] = technical_source(self, version, op['staged_revision']['segment_id'])
         staged['independent']['steps'] = records
         staged['creative_input_sha256'] = digest(creative_input)
         if 'script_editorial_skill' in op and step in ('storyboard', 'technical'):
@@ -1241,6 +1260,8 @@ class JointPlanStore:
             groups.append(dict({key: group[key] for key in fields}, rendering_choices=scene['rendering_choices'],
                 options=[{key: value for key, value in option.items() if key != 'preview_status'}
                          for option in group['options']]))
+            if 'layer_program' in group:
+                groups[-1]['layer_program'] = deepcopy(group['layer_program'])
         source = dict(schema_version=TECHNICAL_REVISION_SOURCE_SCHEMA,
                       shot_selections=mapping['shot_selections'], scene_groups=groups)
         if affected_segments is not None:
@@ -1512,8 +1533,12 @@ class JointPlanStore:
                          and original['visual_style'] == output['visual_style'],
                          'joint_plan_staged_revision_brief_change_required', 409)
             self._validate_targeted_step_revision(step, output, feedback)
+            if feedback.get('restructure_segment'):
+                from agent_service.profiles.video_joint_plan_segment_revision import validate_segment_storyboard
+                validate_segment_storyboard(feedback['previous_result'], output, feedback['segment_id'],
+                    events=op['staged']['binding']['segment_revision']['required_events'])
         revision_source = op['staged'].get('technical_revision_source', {})
-        if step == 'storyboard' and 'affected_segment_ids' in revision_source:
+        if step == 'storyboard' and 'affected_segment_ids' in revision_source and not op.get('staged_revision', {}).get('restructure_segment'):
             _, parent = self._staged_revision_parent(db, op)
             previous = parent['staged']['creative_result']['stages'][2]['result']
             validate_narration_storyboard_scope(previous, output, revision_source['affected_segment_ids'])
@@ -1532,6 +1557,11 @@ class JointPlanStore:
         if target is None:
             return
         previous = feedback['previous_result']
+        if feedback.get('restructure_segment'):
+            from agent_service.profiles.video_joint_plan_segment_revision import validate_segment_storyboard
+            _require(step == 'storyboard' and feedback.get('segment_id') and not feedback.get('shot_id'))
+            validate_segment_storyboard(previous, result, feedback['segment_id'])
+            return
         rows_key = 'shots' if step == 'storyboard' else 'segments'
         id_key = 'shot_id' if feedback.get('shot_id') else 'segment_id'
         # Freeze rows outside the selected segment or shot and preserve ordered identities.
@@ -1888,6 +1918,17 @@ class JointPlanStore:
 
     def _validate_targeted_technical_revision(self, db, op, result, adaptation):
         revision = op['staged_revision']
+        if revision.get('restructure_segment'):
+            version, _ = self._staged_revision_parent(db, op)
+            segment = revision['segment_id']
+            original = version['staged_adaptation']['mapping']
+            frozen_ids = {s['shot_id'] for s in original['storyboard_shots'] if s['segment_id'] != segment}
+            _require([s for s in original['shot_selections'] if s['shot_id'] in frozen_ids]
+                     == [s for s in adaptation['shot_selections'] if s['shot_id'] in frozen_ids]
+                     and [s for s in version['result']['scenes'] if s['segment_id'] != segment]
+                     == [s for s in result['scenes'] if s['segment_id'] != segment],
+                     'joint_plan_refinement_outside_target', 409)
+            return
         if revision['restart_step'] != 'technical' or not {'segment_id', 'shot_id'} & set(revision):
             return
         parent_version, parent = self._staged_revision_parent(db, op)
@@ -2001,6 +2042,8 @@ class JointPlanStore:
                     version['holds'] = deepcopy(op['visual_replan']['holds'])
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    if staged['binding'].get('segment_revision'):
+                        version['segment_revision'] = deepcopy(staged['binding']['segment_revision'])
                     if 'direction' in checked:
                         version['direction'] = deepcopy(checked['direction'])
                     if staged.get('animatic'):
@@ -2498,6 +2541,8 @@ class JointPlanStore:
                     project['joint_plan']['scene_adaptation'] = dict(mapping, scenes=[
                         dict(row, project_scene_id=scene_ids[row['scene_segment_id']]) for row in mapping['scenes']
                     ])
+                if 'segment_revision' in version:
+                    project['joint_plan']['segment_revision'] = deepcopy(version['segment_revision'])
                 project.pop('workflow_needs_plan', None)
                 if 'rendering_intent' in result:
                     project['joint_plan']['rendering_intent'] = deepcopy(result['rendering_intent'])

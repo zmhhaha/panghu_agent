@@ -92,6 +92,13 @@ def shot_sampling(row, prior=None):
     count = window['end_frame'] - start
     limit = min(24, count)
     pinned, concerns, missing = _prior_frames(prior or {}, structural=structure_review(row))
+    from .production_creative_revision import POLICY_REVISION, positive_evidence
+    if row.get('creative_revision_policy') == POLICY_REVISION and prior:
+        report = (prior.get('review_progress') or {}).get('clip') or {}
+        strengths = {key for value in positive_evidence(report).values() for key in value['frame_ids']}
+        times = {f['frame_id']: round(f['time_seconds'] * 24) for f in report.get('frames', ())}
+        missing |= bool(strengths - times.keys())
+        pinned = sorted(set(pinned).union(times[key] for key in strengths if key in times))
     chosen = set()
 
     def add(n):

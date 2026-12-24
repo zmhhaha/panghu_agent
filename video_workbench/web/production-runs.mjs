@@ -239,6 +239,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const audioChoices = new Map();
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
   let historyItemsKey = null, archivedAudio = [];
+  let inheritanceProject = null;
   const context = () => getContext();
   const characters = createCharacterStudiesPanel({
     document, getContext, request, onChange:notify, makeKey:makeStudyKey, confirmPublish,
@@ -505,6 +506,12 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     audioSelect.disabled=running || busy.has(id) || (audioChoice && !modes.includes('narration'));
     const directed = !!project.joint_plan?.direction;
     const automatic = directed && project.workflow_mode === 'automatic';
+    const inheritanceChoice = $('production-creative-inheritance');
+    if (inheritanceProject !== id) {
+      inheritanceProject = id;
+      inheritanceChoice.checked = false;
+    }
+    inheritanceChoice.disabled = history || automatic || value.readOnly || running || busy.has(id);
     $('start-production-run').disabled = history || automatic || directions.invalid() || project.workflow_needs_plan || !value.enabled || loaded.get(id) !== project.revision || !adopted
       || value.unsaved || value.projectBusy || hasUnresolvedOperation(id) || narrationUnavailable
       || incompatible || checkingRendering || value.grantBlocked === true || (Boolean(project.joint_plan?.silent_handoff) && !silent);
@@ -664,6 +671,18 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       const motion = animationReady(run, item) ? run.renderer_mode==='scene-space' ? '共用场景已准备' : '动画候选已生成'
         : stopped ? '动画尚未完成' : operation ? '正在制作动画' : '动画待制作';
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
+      const inheritance = run.creative_inheritance_contexts?.[item.scene_id];
+      if (inheritance) {
+        const details = text('details');
+        details.append(text('summary', '本段可选跨段创意来源'));
+        for (const row of inheritance.verified_visible) {
+          details.append(text('p', `已有画面证据 · ${row.visual_relation} · 来源 ${row.source.module_version_id} / ${row.source.preview_id}`));
+        }
+        for (const row of inheritance.planned) {
+          details.append(text('p', `已采用策划，尚非画面事实 · ${row.visual_relation} · 来源 ${row.source.candidate_version_id} / ${row.source.shot_id}`));
+        }
+        node.append(details);
+      }
       const stagedReview = run.staged_preview_review;
       const outstanding = stagedReview && stagedReview.candidate_version_id === run.joint_plan_version_id
         ? stagedReview.outstanding?.filter(beat => beat.scene_id === item.scene_id) ?? [] : [];
@@ -824,6 +843,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       intent = createProductionRunRequest(project, { unsaved:value.unsaved, busy:value.projectBusy,
         audioMode:silent?'silent':undefined, runs:character || directed ? [] : rowsFor(id) });
       const teamBudget = Number($('production-team-budget')?.value);
+      if ($('production-creative-inheritance')?.checked) intent.body.creative_inheritance = true;
       if (directed) intent.body.production_scope = {mode:'trial'};
       if (direction) {
         if (character || teamBudget > 0) throw new Error('使用试演角色时请取消单独指定角色并关闭分层协作。');
@@ -850,6 +870,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       sequences.set(id, ++sequence);
       lists.set(id, [...rowsFor(id).filter(row => row.id !== run.id), run]);
       unresolvedStarts.delete(id); selected.set(id, run.id);
+      if (same(value)) $('production-creative-inheritance').checked = false;
       if (same(value)) onSuccess(directed
         ? '已按导演方案启动第一段试制，完成后请查看样片。'
         : intent.body.character_candidate_id

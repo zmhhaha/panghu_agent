@@ -462,6 +462,7 @@ class JointPlanStagedRevision(Fields):
     restart_step: Literal['script', 'narration', 'storyboard', 'technical']
     segment_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     shot_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    restructure_segment: bool | None = Field(default=None, strict=True)
 
 
 class RecordingDurationPolicy(Fields):
@@ -618,6 +619,7 @@ class ProductionWordKeyword(BaseModel):
 
 
 class ProductionRunRequest(Revision):
+    creative_inheritance: bool | None = Field(default=None, strict=True)
     direction_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     character_candidate_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     layer_team_budget: int | None = Field(default=None, strict=True, ge=4, le=9)
@@ -1491,6 +1493,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         result = production_review_store.start_viewing(owner, run_id, preview_id,
             body.get('reviewer_kind'), idempotency(idempotency_key))
         return dict(id=result['id'], duration_seconds=result['media']['duration_seconds'])
+
+    @app.get('/api/v1/production-runs/{run_id}/creative-evidence')
+    @app.get('/api/production-runs/{run_id}/creative-evidence')
+    def production_creative_evidence(run_id: str, owner=Depends(identity)):
+        if shot_previews is None:
+            raise ServiceError('production_shot_preview_not_found', 404)
+        return shot_previews.creative_evidence(owner, run_id)
 
     @app.get('/api/v1/production-runs/{run_id}/shot-previews/{preview_id}/video')
     @app.get('/api/production-runs/{run_id}/shot-previews/{preview_id}/video')

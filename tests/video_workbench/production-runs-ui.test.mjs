@@ -249,6 +249,20 @@ test('adopted direction is displayed without a new brief or opt-in, only a lead 
   }
 });
 
+test('cross-segment references require explicit production opt-in', async () => {
+  for (const enabled of [false, true]) {
+    const h = harness();
+    await openDirectionPanel(h, [], 'direct');
+    h.$('production-creative-inheritance').checked = enabled;
+    h.state.transport = () => run();
+    await h.panel.start();
+    assert.deepEqual(posts(h)[0].options.body, {
+      expected_revision: 4, joint_plan_version_id: 'approved-plan', production_scope: { mode: 'trial' },
+      ...(enabled ? { creative_inheritance: true } : {}),
+    });
+  }
+});
+
 test('a lead blocks trial until a rehearsal is published, with separate consent for automatic Git publication', async () => {
   for(const allowed of [false,true]) {
     const h=harness();

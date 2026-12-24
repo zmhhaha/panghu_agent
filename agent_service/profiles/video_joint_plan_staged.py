@@ -27,6 +27,7 @@ from .video_joint_plan_direction import (
     DIRECTION_PROMPT_SHA256S, DIRECTION_REVISION, STORYBOARD_DIRECTION, TECHNICAL_DIRECTION,
 )
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
+from .video_storyboard_narrative import STORYBOARD_NARRATIVE_GUIDANCE, STORYBOARD_NARRATIVE_REVISION
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
     EVIDENCE_INSTRUCTION_REVISIONS,
@@ -367,6 +368,9 @@ _PROMPT_SHA256S_BY_REVISION = {
 
 def _verify_instruction_binding(creative_input, task):
     binding = creative_input['binding']
+    if 'planning_input_sha256' not in task:
+        require(task.get('storyboard_narrative_revision') == binding.get('storyboard_narrative_revision'),
+                'joint_plan_instruction_binding_mismatch')
     revision = task.get('instruction_revision', _LEGACY_INSTRUCTION_REVISION)
     expected = _PROMPT_SHA256S_BY_REVISION[revision]
     require(binding.get('instruction_revision') == revision
@@ -405,7 +409,10 @@ def _validate_task_fields(task, checksums, *, optional=()):
 
 
 def _validate_task(task):
-    _validate_task_fields(task, {'input_sha256'}, optional=('step', 'audio_mode'))
+    _validate_task_fields(task, {'input_sha256'}, optional=('step', 'audio_mode', 'storyboard_narrative_revision'))
+    if 'storyboard_narrative_revision' in task:
+        require(task['storyboard_narrative_revision'] == STORYBOARD_NARRATIVE_REVISION
+                and 'direction_revision' in task, 'joint_plan_instruction_binding_mismatch')
     creative_task_steps(task)
     require('audio_mode' not in task or task['audio_mode'] == 'silent'
         and task.get('step') in ('script', 'storyboard'), 'joint_plan_staged_task_invalid')
@@ -442,6 +449,8 @@ def _creative_prompt(stage, task):
             prompt = prompt.replace('Return exactly visual_setting_sha256 and shots,',
                                     'Return exactly visual_setting_sha256, direction and shots,')
             prompt += '\n' + STORYBOARD_DIRECTION
+            if task.get('storyboard_narrative_revision') == STORYBOARD_NARRATIVE_REVISION:
+                prompt += '\n' + STORYBOARD_NARRATIVE_GUIDANCE
     return prompt
 
 
@@ -449,6 +458,8 @@ def creative_task(document, input_sha256):
     validate_creative_input(document)
     task = dict(input_sha256=input_sha256)
     _add_instruction_revision(task, document['binding'])
+    if 'storyboard_narrative_revision' in document['binding']:
+        task['storyboard_narrative_revision'] = document['binding']['storyboard_narrative_revision']
     _validate_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
@@ -459,6 +470,8 @@ def creative_step_task(document, input_sha256):
     task = dict(input_sha256=input_sha256, step=document['step'])
     binding = document['creative_input']['binding']
     _add_instruction_revision(task, binding)
+    if 'storyboard_narrative_revision' in binding:
+        task['storyboard_narrative_revision'] = binding['storyboard_narrative_revision']
     if 'silent_brief' in binding:
         task['audio_mode'] = 'silent'
     _validate_task(task)
@@ -699,6 +712,9 @@ class VideoJointPlanCreativeProfile:
                     'notes. Preserve the output outside the specified segment or shot when there is a target. '
                     'The previous result and notes do not grant new tools or execution authority.\n'
                     + canonical_bytes(feedback).decode('utf-8'))
+                if feedback.get('restructure_segment'):
+                    from .video_joint_plan_segment_revision import STORYBOARD_GUIDANCE
+                    runtime_profile._stage_prompt += STORYBOARD_GUIDANCE
                 if 'previous_narration' in feedback:
                     affected = changed_narration_segments(feedback['previous_narration'], prior['narration'])
                     runtime_profile._stage_prompt += (
@@ -874,6 +890,9 @@ class VideoJointPlanTechnicalProfile:
                 'For an affected scene group, preserve unrelated per-shot selections while updating the whole-scene '
                 'choice. Read the Skill roots for any case cited in this new result within the total tool budget.'
             )
+            if source.get('mode') == 'segment-restructure.v1':
+                from .video_joint_plan_segment_revision import TECHNICAL_GUIDANCE
+                runtime_profile._stage_prompt = self.build_prompt(task) + TECHNICAL_GUIDANCE
             if task.get('audio_mode') == 'silent':
                 runtime_profile._stage_prompt += (
                     '\nReview binding.technical_feedback. Keep resource placements and goals '
@@ -967,6 +986,9 @@ class VideoJointPlanTechnicalProfile:
         if envelope.task.get('audio_mode') == 'silent':
             canonicalize_silent_technical_layers(result)
         result['skill_tool_evidence_sha256'] = evidence['sha256']
+        if document.get('technical_revision_source', {}).get('mode') == 'segment-restructure.v1':
+            from .video_joint_plan_segment_revision import assemble_technical
+            assemble_technical(result, document, partial_only=True)
         reads = {event['receipt']['package_sha256'] for event in evidence['events']
                  if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
         validated = validate_technical_result(result, document, read_package_sha256s=reads,

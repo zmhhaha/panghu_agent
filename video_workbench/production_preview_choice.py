@@ -45,6 +45,9 @@ def compare(second, first=None, *, mandatory=False):
     for prior in (old, original):
         if not prior:
             continue
+        from .production_creative_revision import POLICY_REVISION, lost_strengths
+        if second.get('creative_revision_policy') == POLICY_REVISION and lost_strengths(prior, new):
+            return keep('同帧对照未保留首稿已观察到的亮点')
         if major(new) - major(prior):
             return keep('出现新的严重问题')
         if any(prior.get(k) and prior[k] != new.get(k)

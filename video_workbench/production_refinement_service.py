@@ -23,6 +23,7 @@ from .production_sequence_store import (require, text, prose, source_ref,
     requirement_items, requirement_budget)
 from .production_review_findings import selected_impact, verification_scope
 from .production_timeline_review import DEFAULT_REVIEW_TASK_ALLOWANCE
+from .production_creative_revision import POLICY_REVISION, partition_findings
 
 
 TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
@@ -106,6 +107,8 @@ class ProductionRefinementService:
         if 'findings' in value['request']:
             result.update(findings=deepcopy(value['request']['findings']),
                           impact=deepcopy(value['impact']))
+        if value.get('creative_revision_policy') == POLICY_REVISION:
+            result['advisory_issues'] = deepcopy(value.get('advisory_issues', []))
         return result
 
     def get(self, owner, operation_id):
@@ -262,6 +265,7 @@ class ProductionRefinementService:
         if context.get('staged_draft_beats') and default_selected_budget:
             budget['max_agent_tasks'] = min(64, budget['max_agent_tasks'] + DEFAULT_REVIEW_TASK_ALLOWANCE)
         value = dict(schema='video.production-refinement.v1', id=str(uuid4()), owner=owner, project_id=project_id,
+            creative_revision_policy=POLICY_REVISION,
             request=request, request_sha256=fingerprint, source=source, sequence_id=known['sequence']['id'],
             sequence_revision=known['sequence']['revision'], context=deepcopy(context), context_sha256=digest(context),
             kind=kind, status='admitting', phase='allowance', revision=1, created_at=now, updated_at=now,
@@ -366,6 +370,9 @@ class ProductionRefinementService:
                 and math.isfinite(item[key]) for key in ('start_seconds', 'end_seconds'))
                 and 0 <= item['start_seconds'] <= item['end_seconds'] <= scenes[-1]['end_seconds'],
                 'production_refinement_review_range_invalid', 502)
+            if (value['kind'] == 'automatic' and value.get('creative_revision_policy') == POLICY_REVISION
+                    and not partition_findings([item])[0]):
+                continue
             if value['kind'] != 'requirements':
                 ranges.append((item['start_seconds'], item['end_seconds']))
         touched = [index for index, scene in enumerate(scenes) if any(
@@ -522,6 +529,9 @@ class ProductionRefinementService:
                 and type(output.get('limitations')) is list and type(output.get('evidence_scope')) is str,
                 'production_refinement_review_invalid', 502)
             value['review'] = deepcopy(output)
+            if value['kind'] == 'automatic' and value.get('creative_revision_policy') == POLICY_REVISION:
+                _, advisory = partition_findings(value['review']['issues'])
+                value['advisory_issues'] = deepcopy(advisory)
             value['first_changed_index'] = self._first_changed(value)
             if any(row['beat']['beat_status'] == 'technique_infeasible'
                    for row in (output.get('staged_draft_review') or {}).get('evidence', [])):

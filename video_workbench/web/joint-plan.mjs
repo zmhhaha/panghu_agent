@@ -239,9 +239,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     const restart = $('joint-plan-refinement-restart'), target = $('joint-plan-refinement-target');
     const scope = refinementScopes.get(key) ?? { restart_step: 'script', target: '' };
-    const selectionKey = JSON.stringify([key, scope.restart_step]);
+    const selectionKey = JSON.stringify([key, scope.restart_step, scope.target]);
     if (refinementScopeKey !== selectionKey) {
       refinementScopeKey = selectionKey;
+      $('joint-plan-restructure-segment').checked = false;
       const options = (select, entries) => select.replaceChildren(...entries.map(([value, title]) => {
         const option = text('option', title);
         option.value = value;
@@ -264,6 +265,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       target.value = scope.target;
     }
     restart.disabled = target.disabled = !enabled;
+    const restructure = $('joint-plan-restructure-segment');
+    restructure.disabled = !enabled || version.segment_restructure_available !== true
+      || scope.restart_step !== 'storyboard' || !scope.target.startsWith('segment:');
+    if (restructure.disabled) restructure.checked = false;
   }
 
   function renderRefinement(context, version, enabled) {
@@ -693,6 +698,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       notes.append(...version.refinement.notes.map(note => text('li', note, 'preserve-whitespace')));
       receipt.append(notes);
       target.append(receipt);
+    }
+    if (version.segment_revision) {
+      const events = text('details');
+      events.append(text('summary', '本段保留的必要事件与录音词点'));
+      for (const event of version.segment_revision.required_events) {
+        events.append(text('p', `${event.cue.at_seconds} 秒 · ${event.cue.excerpt} · ${event.visual_relation}`));
+      }
+      target.append(events);
     }
     const scriptCases = wholeScriptDetails(version.whole_script_references, '本方案');
     if (scriptCases) target.append(scriptCases);
@@ -1322,6 +1335,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         stagedRevision = { restart_step: scope.restart_step };
         if (scope.target.startsWith('segment:')) stagedRevision.segment_id = scope.target.slice('segment:'.length);
         if (scope.target.startsWith('shot:')) stagedRevision.shot_id = scope.target.slice('shot:'.length);
+        if ($('joint-plan-restructure-segment').checked) stagedRevision.restructure_segment = true;
       }
       intent = createJointPlanRequest(project, draft, { version_id: version.id, notes }, stagedRevision);
     } catch (error) {
