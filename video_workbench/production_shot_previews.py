@@ -11,6 +11,8 @@ from agent_service.contracts import ServiceError, digest
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
 from .production_preview_choice import compare
+from .production_creative_revision import (
+    POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, partition_findings, positive_evidence, append_optional_text)
 from .production_layer_revision import prepare, target
 from .production_layer_producers import planned_layers
 from .production_revision_evidence import revision_instruction, revision_issues, revision_selection
@@ -167,6 +169,7 @@ class ProductionShotPreviews:
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
             # Only new reservations opt in. Retained review intents keep their frozen wording.
             row['character_motion_review_version'] = 'visual-2'
+            row['creative_revision_policy'] = POLICY_REVISION
             calls = item.get('character_calls') or {}
             if (verified_performance_calls(calls, version_id) and run.get('visual_cast') != 'none'
                     and ('direction' not in run or run['direction']['scenes'][index]['actor'])):
@@ -287,6 +290,8 @@ class ProductionShotPreviews:
         if state['selected_version_id'] is not None:
             return False
         first = self.get(run['owner'], run['id'], state['preview_id'])
+        if first.get('creative_revision_policy') == POLICY_REVISION:
+            state['creative_revision_policy'] = POLICY_REVISION
         if run.get('staged_review') and 'staged_review_binding' not in first:
             first = self.reserve(run, index, item['module_version_id'])
             state['preview_id'] = first['id']
@@ -306,6 +311,10 @@ class ProductionShotPreviews:
         if first.get('prepared_overlay') and 'clip' in first and not item.get('overlay'):
             item['overlay'] = first['prepared_overlay']
         observations = _issues(first.get('review_progress', {}))
+        if first.get('creative_revision_policy') == POLICY_REVISION:
+            observations, advisory = partition_findings(observations)
+            state['advisory_issues'] = advisory
+            state['protected_strengths'] = positive_evidence((first.get('review_progress') or {}).get('clip') or {})
         staged = state.get('staged_review') or {}
         if staged.get('action') == 'retry_preview' and not first.get('environment_retry'):
             retry = self.reserve(run, index, item['module_version_id'], retry=True)
@@ -339,6 +348,8 @@ class ProductionShotPreviews:
         if staged_failures and any(row.get('module_version_id') for row in run['items'][index + 1:]):
             return False
         observations = revision_issues(observations, spatial, staged_failures)
+        mandatory_quality = (first.get('creative_revision_policy') == POLICY_REVISION
+            and bool(observations))
         state['revision_issues'] = observations
         if structure_review(first) and any(map(structure_finding, observations)):
             # One overlay cannot establish the continuity of a whole performance.
@@ -353,7 +364,7 @@ class ProductionShotPreviews:
             state.update(status='comparing', revised_preview_id=second['id'], repaired_layer=repair['layer_id'])
             if second['status'] not in TERMINAL:
                 return True
-            mandatory = bool(staged_failures or (required and decision['status'] != 'passed'))
+            mandatory = bool(mandatory_quality or staged_failures or (required and decision['status'] != 'passed'))
             choice = compare(second, first)
             if (mandatory and choice.get('before') is not None
                     and choice['before'] == choice['after']):
@@ -384,6 +395,8 @@ class ProductionShotPreviews:
                 for field in ('diagnostics', 'independent_report'):
                     if field in second:
                         state[field] = second[field]
+            elif mandatory_quality:
+                state.update(status='needs_input', error='creative_revision_required_unresolved')
             self._settle_revision(run, state, first['version_id'] if choice['improved'] else None,
                                   _issues(second.get('review_progress', {})))
             return False
@@ -419,6 +432,12 @@ class ProductionShotPreviews:
                 '(zero-based 24fps). Preserve previously working poses. Review data follows.\n')
             request['instruction'] += revision_instruction(observations,
                 first['review_progress']['clip'].get('frames', ()), limit=min(6000, 16000 - len(request['instruction'])))
+            if first.get('creative_revision_policy') == POLICY_REVISION:
+                request['instruction'] = append_optional_text(request['instruction'], LOCAL_REPAIR_GUIDANCE)
+                for dimension, strength in state.get('protected_strengths', {}).items():
+                    addition = json.dumps(dict(preserve_observed_strengths={dimension: strength}),
+                        ensure_ascii=False, separators=(',', ':'))
+                    request['instruction'] = append_optional_text(request['instruction'], addition)
             self._start_correction(run, item, first, request, key)
             return True
         state['correction_operation_id'] = child['id']
@@ -429,8 +448,10 @@ class ProductionShotPreviews:
         if child['status'] != 'completed' or not new_version:
             self._settle_revision(run, state, None, [])
             state.update(status='failed' if required else 'completed', error=child.get('error'))
-            if not (required or staged_failures):
+            if not (required or staged_failures or mandatory_quality):
                 state['selected_version_id'] = state['original_version_id']
+            elif mandatory_quality:
+                state.update(status='needs_input', error='creative_revision_required_unresolved')
             return False
         package = None
         baseline = first['id']
@@ -474,7 +495,7 @@ class ProductionShotPreviews:
                 and revised_assessment['action'] in {'continue', 'observe_remaining_beats'}
                 and revised_assessment['selected_option_sha256'] == staged['selected_option_sha256']
                 and all(beat['beat_id'] in repaired for beat in staged_failures))
-        choice = compare(second, first, mandatory=bool(required or staged_failures))
+        choice = compare(second, first, mandatory=bool(required or staged_failures or mandatory_quality))
         state['quality_comparison'] = choice
         if use_revision:
             old_major, _ = _quality(_issues(first.get('review_progress', {})))
@@ -511,7 +532,10 @@ class ProductionShotPreviews:
                 bind_calls(run, item, package, receipt)
             self._update_staged_assessment(run, index, state, second)
             remaining = state.get('revision_remaining') or {}
-            if (state.get('revision_attempt_id') and _issues(second.get('review_progress', {}))
+            remaining_issues = _issues(second.get('review_progress', {}))
+            if second.get('creative_revision_policy') == POLICY_REVISION:
+                remaining_issues, _ = partition_findings(remaining_issues)
+            if (state.get('revision_attempt_id') and remaining_issues
                     and remaining.get('rounds', 0) > 0 and remaining.get('cost_micros', 0) > 0
                     and 'cut_placement' not in item
                     and not any(i.get('module_version_id') for i in run['items'][index+1:])):
@@ -524,9 +548,11 @@ class ProductionShotPreviews:
                     preview_id=second['id'], selected_version_id=None, revision_history=history,
                     revision_remaining=remaining)
                 return True
-        if use_revision or not (required or staged_failures):
+        if use_revision or not (required or staged_failures or mandatory_quality):
             state['selected_version_id'] = item['module_version_id']
         state.update(status=second['status'] if required else 'completed', error=second.get('error'))
+        if mandatory_quality and not use_revision:
+            state.update(status='needs_input', error='creative_revision_required_unresolved')
         return False
 
     def _reserve_revision(self, run, item, first, observations, key):
@@ -552,6 +578,11 @@ class ProductionShotPreviews:
         decision = budgets.begin(run['owner'], run['project_id'], scene,
             dict(finding=finding, cost_micros=cost), key)
         if decision['status'] == 'blocked':
+            if (state.get('creative_revision_policy') == POLICY_REVISION
+                    and observations):
+                state.update(status='needs_input', selected_version_id=None,
+                    error='creative_revision_required_unresolved', revision_stop='budget_exhausted')
+                return False
             if state.get('revision_history'):
                 state.update(status='completed', selected_version_id=item['module_version_id'],
                              revision_stop='budget_exhausted')

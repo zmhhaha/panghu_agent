@@ -3587,6 +3587,17 @@ class ProductionRunStore:
                 self._save(run)
                 return
             if admit:
+                from .production_creative_revision import POLICY_REVISION
+                blocked = next((item.get('shot_preview') for item in run['items']
+                    if item.get('shot_preview', {}).get('creative_revision_policy') == POLICY_REVISION
+                    and item['shot_preview'].get('status') == 'needs_input'
+                    and item['shot_preview'].get('selected_version_id') is None), None)
+                if blocked:
+                    self._finish(run, 'failed', blocked.get('error') or 'creative_revision_required_unresolved')
+                    run['phase'] = 'shot_preview'
+                    self._save(run)
+                    return
+            if admit:
                 from .production_layer_producers import planned_layers
                 for idx in authorized:
                     item = run['items'][idx]

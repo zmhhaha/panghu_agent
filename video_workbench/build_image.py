@@ -350,6 +350,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_refinement_driver.py',
     'video_workbench/production_refinement_http.py',
     'video_workbench/production_refinement_service.py',
+    'video_workbench/production_creative_revision.py',
     'video_workbench/production_refinement_workflow.py',
     'video_workbench/production_resource_stage.py',
     'video_workbench/production_review_findings.py',

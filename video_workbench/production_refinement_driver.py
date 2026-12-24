@@ -624,6 +624,11 @@ class ProductionRefinementDriver:
             row['start_seconds'], row['end_seconds'], scene['start_seconds'], scene['end_seconds'],
             include_end=final_scene)]
         request = state['request']
+        from .production_creative_revision import (
+            POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, partition_findings, scene_strengths, add_optional_field)
+        protect = state.get('creative_revision_policy') == POLICY_REVISION
+        if protect and state['kind'] == 'automatic':
+            issues, _ = partition_findings(issues)
         items = [row for row in request.get('items') or [] if row['scope']['kind'] == 'whole_film'
             or row['scope']['start_seconds'] < scene['end_seconds']
             and row['scope']['end_seconds'] > scene['start_seconds']]
@@ -642,10 +647,18 @@ class ProductionRefinementDriver:
             task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
         elif any(row['scene_id'] == scene['scene_id'] for row in context.get('shot_objectives', ())):
             task += '按 scene.communication_objective 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
-        instruction = json.dumps(dict(task=task,
+        payload = dict(task=task,
             user_instruction=request.get('instruction'), requirements=items, observed_issues=issues,
-            observation_limitations=state['review']['limitations']), ensure_ascii=False, separators=(',', ':'))
+            observation_limitations=state['review']['limitations'])
+        instruction = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
         require(len(instruction) <= 16000, 'production_refinement_instruction_too_large', 413)
+        if protect:
+            add_optional_field(payload, 'local_repair_guidance', LOCAL_REPAIR_GUIDANCE)
+            retained = []
+            for strength in scene_strengths(state['review'], scene['start_seconds'], scene['end_seconds']):
+                if add_optional_field(payload, 'preserve_observed_strengths', retained + [strength]):
+                    retained.append(strength)
+            instruction = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
         return instruction
 
     def _refresh_components(self, context, state, index, direction):
@@ -806,6 +819,10 @@ class ProductionRefinementDriver:
                 if 'aesthetics' in result:
                     aesthetic_result.update(aesthetics=deepcopy(result['aesthetics']),
                         aesthetics_skill_sha256=context['evaluation_skill_binding']['aesthetics']['sha256'])
+                    from .production_creative_revision import POLICY_REVISION
+                    if state.get('creative_revision_policy') == POLICY_REVISION:
+                        aesthetic_result['aesthetic_times'] = {
+                            f['frame_id']: f['time_seconds'] for f in document['observation']['frames']}
                 if stage == 'verification':
                     receipt['output'] = dict(verification=verification_results(state['review']['issues'],
                         result['issues'], document, context['source'], state['id'],
