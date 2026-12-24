@@ -83,6 +83,8 @@ def validate_creative_input(document):
     binding = document['binding']
     _require(type(binding) is dict and bool(binding)
              and len(canonical_bytes(binding)) <= 64 * 1024, 'joint_plan_creative_binding_invalid')
+    _require(not {'technical_binding', 'technical_visibility_revision'} & set(binding),
+             'joint_plan_creative_binding_invalid')
     local_revision = binding.get('staged_revision', {})
     if type(local_revision) is dict and local_revision.get('restructure_segment'):
         from .video_joint_plan_segment_revision import PROMPT_SHA256S
@@ -551,9 +553,11 @@ def validate_creative_partial_result(result, creative_input):
     return checked
 
 
-def make_technical_input(creative_input, creative_result, *, revision_source=None, animatic=None):
+def make_technical_input(creative_input, creative_result, *, revision_source=None, animatic=None, technical_binding=None):
     document = dict(schema_version=TECHNICAL_INPUT_SCHEMA,
         creative_input=creative_input, creative_result=creative_result)
+    if technical_binding is not None:
+        document['technical_binding'] = deepcopy(technical_binding)
     if animatic:
         document['animatic'] = animatic
     if revision_source is not None:
@@ -563,11 +567,18 @@ def make_technical_input(creative_input, creative_result, *, revision_source=Non
 
 def validate_technical_input(document):
     fields = {'schema_version', 'creative_input', 'creative_result'}
-    _require(type(document) is dict and fields <= set(document) <= fields | {'technical_revision_source', 'animatic'},
+    _require(type(document) is dict and fields <= set(document) <= fields | {'technical_revision_source', 'animatic', 'technical_binding'},
              'joint_plan_technical_input_invalid')
     _require(document['schema_version'] == TECHNICAL_INPUT_SCHEMA, 'joint_plan_technical_input_invalid')
     creative_input = document['creative_input']
     result = validate_creative_result(document['creative_result'], creative_input)
+    if 'technical_binding' in document:
+        from .video_technical_visibility import TECHNICAL_VISIBILITY_REVISION
+        binding = document['technical_binding']
+        _require(type(binding) is dict and set(binding) == {'technical_visibility_revision'}
+                 and binding['technical_visibility_revision'] == TECHNICAL_VISIBILITY_REVISION
+                 and 'direction_prompt_sha256s' in creative_input['binding'],
+                 'joint_plan_instruction_binding_mismatch')
     if 'animatic' in document:
         code = 'joint_plan_animatic_invalid'
         rows = document['animatic']

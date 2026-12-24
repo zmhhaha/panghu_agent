@@ -157,6 +157,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'agent_service/profiles/video_joint_plan_skills.py',
     'agent_service/profiles/video_joint_plan_staged.py',
     'agent_service/profiles/video_joint_plan_staged_contract.py',
+    'agent_service/profiles/video_technical_visibility.py',
     'agent_service/profiles/video_joint_plan_segment_revision.py',
     'agent_service/profiles/video_joint_plan_staged_scenes.py',
     'agent_service/profiles/video_learning_source_handoff.py',
