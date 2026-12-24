@@ -260,6 +260,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'agent_service/film_pose.py',
     'video_workbench/motion_renderer/film_pose.mjs',
     'video_workbench/film_creation_store.py',
+    'video_workbench/film_author_autonomy.py',
     'video_workbench/film_creation_workflow.py',
     'video_workbench/film_cut_placement.py',
     'video_workbench/film_direction.py',

@@ -1041,6 +1041,9 @@ class FilmCreationStore:
                     'is unavailable. Recreate the current shot with admitted assets and your chosen '
                     'drawing or algorithms; preserve required appearance, states and clock. '
                     'Preview the final draft.')
+            from .film_author_autonomy import authorize_first_author
+            core = authorize_first_author(core, revision_evidence=revision_evidence,
+                frozen_retry=frozen_retry, character_drawing=drawing)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)
