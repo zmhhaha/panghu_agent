@@ -6,7 +6,7 @@ import pytest
 
 from agent_service.contracts import ServiceError, digest
 from test_character_art_handoff import canvas_creation
-from test_film_direction import ready_cast
+from test_film_direction import prepare, ready_cast
 from test_production_film_runs import env
 from test_production_runs import OWNER, children
 from video_workbench.app import ProductionRunRequest
@@ -42,9 +42,10 @@ def test_archived_actor_is_the_only_character_in_the_first_module(env, monkeypat
     creation = canvas_creation(env, repo, revision='4')
     lock = archive(repo, pid)
     request = trial(project, job, lock)
+    request.pop('direction_id')
     run = env.runs.start(OWNER, pid, request, 'archive-first')
     assert env.runs.start(OWNER, pid, request, 'archive-first')['id'] == run['id']
-    assert run['direction_id'] == job['id'] and run['direction_sha256'] == digest(job['plan'])
+    assert run['direction_sha256'] == digest(job['plan'])
     assert run['art_lock'] == lock and run['art_lock_sha256'] == lock['manifest_sha256']
     assert not run.get('character_candidate_id')
     assert run['production_scope']['authorized_indices'] == [0]
@@ -91,10 +92,43 @@ def test_archive_cannot_override_direction_scope_or_git_identity(env, monkeypatc
     ]:
         with pytest.raises(ServiceError, match=error):
             env.runs.start(OWNER, pid, dict(request, **changes), 'archive-' + label)
-    for missing in ('direction_id', 'production_scope'):
+    for missing in ('production_scope',):
         with pytest.raises(ServiceError, match='direction_cast_required'):
             env.runs.start(OWNER, pid, {k: v for k, v in request.items() if k != missing}, 'missing-' + missing)
     assert not children(env, 'production_runs') and not children(env, 'film_module_operations')
+
+
+def test_no_direction_id_requires_authorized_lock(env, monkeypatch, tmp_path):
+    project, job, repo = ready_cast(env, monkeypatch, tmp_path, publish=False)
+    pid = project['id']
+    canvas_creation(env, repo, revision='4')
+    request = trial(project, job, archive(repo, pid))
+    request.pop('direction_id')
+    for label, changes in [
+        ('missing-lock', {'art_lock': None}),
+        ('no-permission', {'art_lock': archive(repo, pid, allowed=['other'])}),
+        ('cross-project', {'art_lock': archive(repo, 'other', allowed=[pid])}),
+        ('chapter', {'production_scope': {'mode': 'chapter'}}),
+        ('batch', {'production_scope': {'mode': 'batch', 'count': 1}}),
+    ]:
+        with pytest.raises(ServiceError):
+            env.runs.start(OWNER, pid, dict(request, **changes), 'no-direction-' + label)
+    assert not children(env, 'production_runs') and not children(env, 'film_module_operations')
+
+
+def test_archive_trial_uses_adopted_plan_without_a_ready_direction_job(env, monkeypatch, tmp_path):
+    studio, project, job = prepare(env, lead='artist')
+    from test_art_library import repository
+    repo = repository(tmp_path)
+    canvas_creation(env, repo, revision='4')
+    request = trial(project, job, archive(repo, project['id']))
+    request.pop('direction_id')
+    run = env.runs.start(OWNER, project['id'], request, 'archive-pending-direction')
+    assert run['direction_sha256'] == digest(job['plan'])
+    env.runs.tick()
+    child, = children(env, 'film_module_operations')
+    assert child['request']['current_scene_index'] == 0
+    assert child['request']['art_lock'] == request['art_lock']
 
 
 def test_archive_requires_this_project_on_the_allowlist(env, monkeypatch, tmp_path):
