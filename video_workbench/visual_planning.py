@@ -86,6 +86,12 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     bound = dict(deepcopy(original['binding']), project_revision=project['revision'],
                  project_input_sha256=binding, workflow_brief_generation=project.get('workflow_brief_generation'))
     # Only the new task changes; the source binding remains frozen.
+    # bind_storyboard validates this copy before the worker freezes its routes.
+    # A previous release's director must never sign the new visual request.
+    from agent_service.profiles.video_joint_plan_direction import DIRECTION_PROMPT_SHA256S
+    from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
+    bound['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
+    bound['storyboard_narrative_revision'] = STORYBOARD_NARRATIVE_REVISION
     bound.pop('actor_staging_guidance', None)
     if document.get('visual_cast') != 'none':
         from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE

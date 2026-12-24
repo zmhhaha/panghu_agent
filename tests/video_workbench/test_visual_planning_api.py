@@ -249,7 +249,29 @@ def _adopt(run, version, head, **fields):
     return response.json()
 
 
-def test_existing_adopted_recording_can_get_new_art_direction_without_editing_the_brief(tmp_path):
+@pytest.mark.parametrize('previous_director', [False, True])
+def test_existing_adopted_recording_can_get_new_art_direction_without_editing_the_brief(tmp_path, monkeypatch, previous_director):
+    from copy import deepcopy
+    from video_workbench import visual_planning
+    from agent_service.profiles.video_joint_plan_direction import DIRECTION_PROMPT_SHA256S
+    from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
+
+    if previous_director:
+        revise = visual_planning.revise
+
+        def from_older_release(db, source, *args, **kwargs):
+            source = deepcopy(source)
+            binding = source['staged']['binding']
+            binding['direction_prompt_sha256s'] = dict(storyboard='b' * 64, technical='d' * 64)
+            binding.pop('storyboard_narrative_revision', None)
+            frozen = deepcopy(binding)
+            result = revise(db, source, *args, **kwargs)
+            assert binding == frozen
+            assert result['staged']['binding']['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S
+            assert result['staged']['binding']['storyboard_narrative_revision'] == STORYBOARD_NARRATIVE_REVISION
+            return result
+
+        monkeypatch.setattr(visual_planning, 'revise', from_older_release)
     with recording_run(tmp_path) as run:
         timeline = _record(run, await_visuals=False)
         run.workflow.tick()
