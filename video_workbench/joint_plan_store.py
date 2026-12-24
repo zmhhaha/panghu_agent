@@ -1171,6 +1171,8 @@ class JointPlanStore:
             if 'recording_first' in staged or 'silent_brief' in staged['binding']:
                 from agent_service.profiles.video_joint_plan_direction import DIRECTION_PROMPT_SHA256S
                 staged['binding']['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
+                from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
+                staged['binding']['storyboard_narrative_revision'] = STORYBOARD_NARRATIVE_REVISION
             if 'staged_revision' in op:
                 self._freeze_staged_revision(db, op, route_bindings)
             elif 'visual_replan' in op:

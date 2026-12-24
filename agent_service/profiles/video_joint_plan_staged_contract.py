@@ -113,6 +113,10 @@ def validate_creative_input(document):
                  and binding.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
                  and ('silent_brief' in binding or binding.get('timing_source') == CONFIRMED_RECORDING),
                  'joint_plan_instruction_binding_mismatch')
+    if 'storyboard_narrative_revision' in binding:
+        from .video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
+        _require(binding['storyboard_narrative_revision'] == STORYBOARD_NARRATIVE_REVISION
+                 and 'direction_prompt_sha256s' in binding, 'joint_plan_instruction_binding_mismatch')
     maximum = CREATIVE_STEP_INPUT_MAX_BYTES if 'recording_timeline' in document else MAX_CREATIVE_INPUT_BYTES
     _require(len(canonical_bytes(document)) <= maximum, 'joint_plan_input_too_large')
     return deepcopy(document)
