@@ -1186,6 +1186,9 @@ class JointPlanStore:
                 staged['binding']['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
                 from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
                 staged['binding']['storyboard_narrative_revision'] = STORYBOARD_NARRATIVE_REVISION
+                if 'staged_revision' not in op and 'visual_replan' not in op:
+                    from agent_service.profiles.video_director_framing import freeze_director_framing
+                    freeze_director_framing(staged['binding'])
             if 'staged_revision' in op:
                 self._freeze_staged_revision(db, op, route_bindings)
             elif 'visual_replan' in op:

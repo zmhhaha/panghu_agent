@@ -92,6 +92,8 @@ def revise(db, source, project, binding, style, *, fork, confirmed_holds=None):
     from agent_service.profiles.video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
     bound['direction_prompt_sha256s'] = deepcopy(DIRECTION_PROMPT_SHA256S)
     bound['storyboard_narrative_revision'] = STORYBOARD_NARRATIVE_REVISION
+    from agent_service.profiles.video_director_framing import freeze_director_framing
+    freeze_director_framing(bound)
     bound.pop('actor_staging_guidance', None)
     if document.get('visual_cast') != 'none':
         from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
