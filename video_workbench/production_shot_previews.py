@@ -228,6 +228,10 @@ class ProductionShotPreviews:
                 raise
             return None
 
+    def creative_evidence(self, owner, run_id):
+        from .production_creative_evidence import query_evidence
+        return query_evidence(self.store.path, owner, run_id)
+
     def advance(self, runs, run, project):
         if 'staged_review' not in run:
             beats = staged_beats(run)

@@ -362,6 +362,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_selection_http.py',
     'video_workbench/production_sequence_store.py',
     'video_workbench/production_shot_previews.py',
+    'video_workbench/production_creative_evidence.py',
     'video_workbench/production_shot_sampling.py',
     'video_workbench/production_shot_scope.py',
     'video_workbench/production_status_http.py',
