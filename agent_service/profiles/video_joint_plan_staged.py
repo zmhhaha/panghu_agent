@@ -28,6 +28,7 @@ from .video_joint_plan_direction import (
 )
 from .video_joint_plan_staged_scenes import pin_storyboard_cue_offsets
 from .video_storyboard_narrative import STORYBOARD_NARRATIVE_GUIDANCE, STORYBOARD_NARRATIVE_REVISION
+from .video_director_framing import DIRECTOR_FRAMING_GUIDANCE, DIRECTOR_FRAMING_REVISION
 from .video_joint_plan_staged_contract import (
     CREATIVE_EVIDENCE_INSTRUCTION_REVISION, CREATIVE_STAGES, CREATIVE_STEP_INPUT_MAX_BYTES,
     EVIDENCE_INSTRUCTION_REVISIONS,
@@ -371,6 +372,8 @@ def _verify_instruction_binding(creative_input, task):
     if 'planning_input_sha256' not in task:
         require(task.get('storyboard_narrative_revision') == binding.get('storyboard_narrative_revision'),
                 'joint_plan_instruction_binding_mismatch')
+        require(task.get('director_framing_revision') == binding.get('director_framing_revision'),
+                'joint_plan_instruction_binding_mismatch')
     revision = task.get('instruction_revision', _LEGACY_INSTRUCTION_REVISION)
     expected = _PROMPT_SHA256S_BY_REVISION[revision]
     require(binding.get('instruction_revision') == revision
@@ -409,7 +412,12 @@ def _validate_task_fields(task, checksums, *, optional=()):
 
 
 def _validate_task(task):
-    _validate_task_fields(task, {'input_sha256'}, optional=('step', 'audio_mode', 'storyboard_narrative_revision'))
+    _validate_task_fields(task, {'input_sha256'}, optional=('step', 'audio_mode', 'storyboard_narrative_revision',
+                                                        'director_framing_revision'))
+    if 'director_framing_revision' in task:
+        require(task['director_framing_revision'] == DIRECTOR_FRAMING_REVISION
+                and 'direction_revision' in task and task.get('step', 'storyboard') == 'storyboard',
+                'joint_plan_instruction_binding_mismatch')
     if 'storyboard_narrative_revision' in task:
         require(task['storyboard_narrative_revision'] == STORYBOARD_NARRATIVE_REVISION
                 and 'direction_revision' in task, 'joint_plan_instruction_binding_mismatch')
@@ -451,6 +459,8 @@ def _creative_prompt(stage, task):
             prompt += '\n' + STORYBOARD_DIRECTION
             if task.get('storyboard_narrative_revision') == STORYBOARD_NARRATIVE_REVISION:
                 prompt += '\n' + STORYBOARD_NARRATIVE_GUIDANCE
+            if task.get('director_framing_revision') == DIRECTOR_FRAMING_REVISION:
+                prompt += '\n' + DIRECTOR_FRAMING_GUIDANCE
     return prompt
 
 
@@ -460,6 +470,8 @@ def creative_task(document, input_sha256):
     _add_instruction_revision(task, document['binding'])
     if 'storyboard_narrative_revision' in document['binding']:
         task['storyboard_narrative_revision'] = document['binding']['storyboard_narrative_revision']
+    if 'director_framing_revision' in document['binding']:
+        task['director_framing_revision'] = document['binding']['director_framing_revision']
     _validate_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
@@ -472,6 +484,8 @@ def creative_step_task(document, input_sha256):
     _add_instruction_revision(task, binding)
     if 'storyboard_narrative_revision' in binding:
         task['storyboard_narrative_revision'] = binding['storyboard_narrative_revision']
+    if 'director_framing_revision' in binding:
+        task['director_framing_revision'] = binding['director_framing_revision']
     if 'silent_brief' in binding:
         task['audio_mode'] = 'silent'
     _validate_task(task)

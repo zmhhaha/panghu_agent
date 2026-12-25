@@ -125,6 +125,10 @@ def validate_creative_input(document):
         from .video_storyboard_narrative import STORYBOARD_NARRATIVE_REVISION
         _require(binding['storyboard_narrative_revision'] == STORYBOARD_NARRATIVE_REVISION
                  and 'direction_prompt_sha256s' in binding, 'joint_plan_instruction_binding_mismatch')
+    if 'director_framing_revision' in binding:
+        from .video_director_framing import DIRECTOR_FRAMING_REVISION
+        _require(binding['director_framing_revision'] == DIRECTOR_FRAMING_REVISION
+                 and 'direction_prompt_sha256s' in binding, 'joint_plan_instruction_binding_mismatch')
     maximum = CREATIVE_STEP_INPUT_MAX_BYTES if 'recording_timeline' in document else MAX_CREATIVE_INPUT_BYTES
     _require(len(canonical_bytes(document)) <= maximum, 'joint_plan_input_too_large')
     return deepcopy(document)
@@ -259,6 +263,10 @@ def _wikiskill_sources(planning_input, binding):
 
 
 def _stage_source(creative_input, step):
+    if step in ('script', 'narration') and 'director_framing_revision' in creative_input['binding']:
+        creative_input = {**creative_input, 'binding': {
+            key: value for key, value in creative_input['binding'].items()
+            if key != 'director_framing_revision'}}
     # Confirming a recording must not change the evidence of the two completed jobs.
     if step in ('script', 'narration') and 'recording_timeline' in creative_input:
         return {key: value for key, value in creative_input.items() if key != 'recording_timeline'}
@@ -279,6 +287,8 @@ def creative_step_input(creative_input, step):
         binding.pop('whole_script_guidance', None)
     if step not in ('storyboard', 'technical'):
         binding.pop('actor_staging_guidance', None)
+    if step != 'storyboard':
+        binding.pop('director_framing_revision', None)
     if step != 'technical':
         planning.pop('skill_catalog', None)
     return {**_stage_source(creative_input, step), 'planning_input': planning, 'binding': binding}
