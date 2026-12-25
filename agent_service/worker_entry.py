@@ -413,6 +413,15 @@ def build_pi_runtime_settings(policy: ProfilePolicy, **values) -> RuntimeSetting
     Preserve the shared service's timeout policy for research as well as PPT.
     """
     values['idle_timeout_seconds'] = buffered_model_idle_timeout(policy.max_timeout_seconds)
+    # Pi's implicit 128k custom model compresses long technical plans before
+    # write and can shrink maxTokens below the size of the complete JSON.
+    # Pin capacity for this verified route in both admission and production.
+    # The per-call and cumulative output budgets remain independently enforced.
+    if (policy.name == 'video.joint-plan-technical.v1'
+            and values.get('provider') == 'task-model' and values.get('model') == 'llm-trusted'
+            and values.get('model_api') == 'openai-responses'
+            and values.get('model_max_tokens') == FORMAL_VIDEO_MAX_OUTPUT_TOKENS):
+        values['model_context_window'] = 272_000
     # Linux RLIMIT_NPROC counts threads. Pi plus Playwright/Chromium rendering
     # exceeds 64; production and candidate drivers share this bounded allowance.
     if policy.name in {'ppt.generate.v1', 'ppt.revise.v1'}:

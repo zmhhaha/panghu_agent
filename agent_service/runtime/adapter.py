@@ -55,6 +55,7 @@ class RuntimeSettings:
     model_api: str | None = None
     model_compat: Mapping[str, bool | str] = field(default_factory=dict)
     model_max_tokens: int | None = None
+    model_context_window: int | None = None
     model_input: tuple[str, ...] | None = None
     expected_pi_version: str = PI_VERSION
     skill_paths: tuple[Path, ...] = ()
@@ -182,6 +183,11 @@ class PiRuntime:
             raise RuntimeExecutionError("configuration_missing", "Completions compatibility requires openai-completions")
         if s.model_max_tokens is not None and (type(s.model_max_tokens) is not int or not 1 <= s.model_max_tokens <= FORMAL_VIDEO_MAX_OUTPUT_TOKENS):
             raise RuntimeExecutionError("configuration_missing", f"Model token limit must be an integer from 1 to {FORMAL_VIDEO_MAX_OUTPUT_TOKENS}")
+        if s.model_context_window is not None and (
+                type(s.model_context_window) is not int or not s.model_base_url
+                or s.model_max_tokens is None
+                or not s.model_max_tokens + 4096 <= s.model_context_window <= 272_000):
+            raise RuntimeExecutionError("configuration_missing", "Invalid custom model context window or output reserve")
         if s.model_input is not None and (type(s.model_input) is not tuple
                 or any(type(item) is not str for item in s.model_input)
                 or s.model_input not in (("text",), ("text", "image"))):
@@ -231,6 +237,8 @@ class PiRuntime:
         model = {"id": self.settings.model}
         if self.settings.model_max_tokens is not None:
             model["maxTokens"] = self.settings.model_max_tokens
+        if self.settings.model_context_window is not None:
+            model["contextWindow"] = self.settings.model_context_window
         if self.settings.model_compat:
             model["compat"] = dict(self.settings.model_compat)
         if self.settings.model_input is not None:
