@@ -1,6 +1,7 @@
 """Select representative revision frames without starving blocking issues."""
 from copy import deepcopy
 import json
+import re
 
 from agent_service.contracts import ServiceError
 
@@ -45,19 +46,78 @@ def revision_instruction(issues, frames, *, limit):
     raise ServiceError('production_revision_instruction_too_large', 413)
 
 
-def revision_selection(issues, frames, *, context_frames=()):
+_MARKER = re.compile(r'(异常帧|对照帧)\s*[:：]?\s*[\[［【]([^\]］】\[［【]*)[\]］】]')
+
+
+def _frame_roles(row, ids):
+    """Return labelled references, or None when the report has no role labels."""
+    problem = row.get('problem') or ''
+    if row.get('source', 'ordinary') != 'ordinary' or not re.search(r'(?:异常帧|对照帧)\s*[:：\[［【]', problem):
+        return None
+    groups = {'异常帧': [], '对照帧': []}
+    for role, body in _MARKER.findall(problem):
+        for key in re.split(r'[,，、\s]+', body):
+            if key in ids and key not in groups[role]:
+                groups[role].append(key)
+    # A comparison (or an ambiguous label) cannot establish symptom coverage.
+    ambiguous = set(groups['异常帧']).intersection(groups['对照帧'])
+    return ([k for k in groups['异常帧'] if k not in ambiguous],
+            [k for k in groups['对照帧'] if k not in ambiguous])
+
+
+def recheck_symptom(finding, frames, problem):
+    """Recheck the primary symptom on the clip clock, never a previous round's IDs."""
+    ids = [key for key in finding.get('frame_ids', ()) if key in frames]
+    roles = _frame_roles(finding, ids)
+    if roles is None:
+        return None, problem
+    if not roles[0]:
+        return False, problem
+    prose = _MARKER.sub('', problem)
+    prose = re.sub(r'frame-[0-9]+',
+                   lambda match: f"{frames[match[0]] / 24:.6f}秒" if match[0] in ids else '此前样本',
+                   prose)
+    return frames[roles[0][0]], prose.strip()
+
+
+def revision_selection(issues, frames, *, context_frames=(), prefer_symptoms=False, advisory=()):
     """Prioritize representative poses, then add real neighboring observations."""
-    if not frames:
+    if not frames and not prefer_symptoms:
         return select_revision_frames(issues)
     times = {f['frame_id']: round(f['time_seconds'] * 24) for f in frames}
-    ordered = []
-    for row in issues:
+    # A non-mandatory finding may help choose a mandatory check's image.
+    # It never adds references or becomes a new revision target.
+    hints = {}
+    if prefer_symptoms:
+        for hint in advisory:
+            roles = _frame_roles(hint, [k for k in hint.get('frame_ids', ()) if k in times])
+            if roles:
+                for key in roles[0]:
+                    hints.setdefault(key, len(hints))
+    ordered, controls = [], {}
+    for i, row in enumerate(issues):
         ids = sorted((k for k in row['frame_ids'] if k in times), key=times.get)
-        middle = (len(ids) - 1) // 2
-        ordered.append(dict(row, frame_ids=ids[middle:middle+1] + ids[:middle] + ids[middle+1:]))
+        roles = _frame_roles(row, ids) if prefer_symptoms else None
+        if roles is None:
+            middle = (len(ids) - 1) // 2
+            ids = ids[middle:middle+1] + ids[:middle] + ids[middle+1:]
+            if hints and row.get('source') in ('beat', 'spatial') and row.get('severity') != 'minor':
+                ids.sort(key=lambda key: hints.get(key, len(hints)))
+        else:
+            ids, contrast = roles
+            # Only these symptom IDs may establish coverage for this issue.
+            controls[i] = contrast if ids else []
+        ordered.append(dict(row, frame_ids=ids))
     # A minor clothing or contact fault still needs a representative image
     # before a long beat gets a second one.
     ranked = sorted(range(len(ordered)), key=lambda i: _SEVERITY.get(ordered[i].get('severity'), 1))
+    if controls:
+        # A broad beat or spatial finding can share an ordinary issue's
+        # symptom frame. Spend the slot once if both cite the same picture.
+        symptoms = [ordered[i]['frame_ids'][0] for i in ranked if i in controls and ordered[i]['frame_ids']]
+        for i in ranked:
+            if i not in controls:
+                ordered[i]['frame_ids'].sort(key=lambda key: key not in symptoms)
     selected = []
     for i in ranked:
         ids = ordered[i]['frame_ids']
@@ -65,6 +125,19 @@ def revision_selection(issues, frames, *, context_frames=()):
             selected.append(ids[0])
     anchors = list(selected)
     by_time = {n: k for k, n in times.items()}
+    if prefer_symptoms:
+        if not selected:
+            return _selection_result(ordered, selected, times, block_missing=True)
+        # Pair findings with normal samples and remaining verified symptoms
+        # before filling spare slots from unrelated gestures.
+        for i in ranked:
+            if controls.get(i) and not set(controls[i]).intersection(selected) and len(selected) < 4:
+                selected.append(controls[i][0])
+        for i in ranked:
+            if i in controls:
+                for key in ordered[i]['frame_ids'] + controls[i]:
+                    if key not in selected and len(selected) < 4:
+                        selected.append(key)
     # Show the author a second gesture before filling spare slots with neighbors.
     # No cited issue loses its representative, and no new frame is synthesized.
     for n in context_frames:
@@ -84,13 +157,18 @@ def revision_selection(issues, frames, *, context_frames=()):
             for frame in ordered[i]['frame_ids']:
                 if frame not in selected and len(selected) < 4:
                     selected.append(frame)
+    return _selection_result(ordered, selected, times, block_missing=prefer_symptoms)
+
+
+def _selection_result(ordered, selected, times, *, block_missing):
     result = dict(schema=SCHEMA, max_frames=4)
     result['frame_ids'] = sorted(selected, key=times.get)
     result['covered_issue_indices'] = [i for i, row in enumerate(ordered) if set(row['frame_ids']).intersection(selected)]
     result['insufficient_evidence_issue_indices'] = [i for i, row in enumerate(ordered) if not row['frame_ids']]
     missed = [i for i, row in enumerate(ordered) if row['frame_ids'] and i not in result['covered_issue_indices']]
     result['unassessed_issue_indices'] = missed
-    result['blocking_unassessed_issue_indices'] = [i for i in missed if ordered[i].get('severity') != 'minor']
+    blocked = sorted(missed + result['insufficient_evidence_issue_indices']) if block_missing else missed
+    result['blocking_unassessed_issue_indices'] = [i for i in blocked if ordered[i].get('severity') != 'minor']
     return result
 
 

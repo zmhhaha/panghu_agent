@@ -173,6 +173,7 @@ class ProductionShotPreviews:
             row['creative_revision_policy'] = POLICY_REVISION
             options = {
                 'review_motion_coverage': 'VIDEO_WORKBENCH_REVIEW_MOTION_COVERAGE',
+                'review_symptoms': 'VIDEO_WORKBENCH_REVIEW_SYMPTOMS',
             }
             parent = None
             if baseline:
@@ -374,6 +375,15 @@ class ProductionShotPreviews:
             repair = None
             state['structure_anchors'] = structure_anchors(first.get('review_sampling') or {},
                 observations, first['review_progress']['clip'].get('frames', ()))
+        if first.get('review_symptoms') == 'v1' and not repair:
+            # Missing symptom evidence cannot become a uniform sample or consume a repair.
+            selection = revision_selection(observations, first['review_progress']['clip']['frames'],
+                context_frames=state.get('structure_anchors', ()), prefer_symptoms=True,
+                advisory=state.get('advisory_issues', ()))
+            if not selection['frame_ids'] or selection['blocking_unassessed_issue_indices']:
+                state.update(status='needs_input', error='revision_symptom_evidence_missing',
+                             revision_evidence=selection)
+                return False
         key = 'shot-preview:' + first['id'] + ':correction'
         if repair and first['status'] == 'completed' and not any(i.get('module_version_id') for i in run['items'][index+1:]):
             if not state.get('revision_attempt_id') and not self._reserve_revision(run, item, first, observations, key):
@@ -632,8 +642,12 @@ class ProductionShotPreviews:
                        if first.get('required_visual_checks') else ())
             issues = revision_issues(_issues(output), spatial, (state.get('staged_review') or {}).get('beats', ()))
         selection = revision_selection(issues, output['clip'].get('frames', ()),
-                                       context_frames=state.get('structure_anchors', ()))
+                                       context_frames=state.get('structure_anchors', ()),
+                                       prefer_symptoms=first.get('review_symptoms') == 'v1',
+                                       advisory=state.get('advisory_issues', ()))
         frame_ids = selection['frame_ids']
+        if first.get('review_symptoms') == 'v1' and not frame_ids:
+            raise ServiceError('revision_symptom_evidence_missing', 409)
         state['revision_evidence'] = dict(frame_ids=list(frame_ids),
             covered_issue_indices=selection['covered_issue_indices'],
             unassessed_issue_indices=selection['unassessed_issue_indices'],
@@ -866,6 +880,14 @@ class ProductionShotPreviews:
                         '镜头首帧为0，24fps，引用实际问题帧，无法定位时用文字。图层 ' + names[:600])
             if row.get('can_redraw'):
                 relation += ' 若必须重画单一对象，change_target 用 {"layer_id":"图层名","redraw":true}，problem 说明问题及改法。'
+        if row.get('review_symptoms') == 'v1':
+            relation = relation[:3050] + (
+                '\n同一动作沿可见轮廓比较接触前、作用中、离开后。正常遮挡不算穿插。'
+                '仅据所供样本报告最后可辨正常、最早确认异常及后续变化，未覆盖处写入 limitations。'
+                '每个普通问题在 problem 开头写 异常帧[异常图的ID] 对照帧[正常参照图的ID]，'
+                '人物结构问题仍把【人物结构】放最前。括号内使用实际 frame_id，多项用英文逗号分隔，'
+                '最能说明异常的排第一，所有标记中的 ID 都要列入该问题的 frame_ids。'
+                '无对照时省略对照标记。仅有疑点写入 limitations。change_target 说明局部修订目标和应保留的表现。')
         return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)

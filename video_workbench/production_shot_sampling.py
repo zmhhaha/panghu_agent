@@ -56,7 +56,16 @@ def _prior_frames(prior, *, structural=False):
         if structural and not problem:
             problem = finding.get('reason')
         if problem:
-            concern = dict(frame=cited[(len(cited) - 1) // 2], problem=problem[:180])
+            reference = cited[(len(cited) - 1) // 2]
+            if prior.get('review_symptoms') == 'v1':
+                from .production_revision_evidence import recheck_symptom
+                target, problem = recheck_symptom(finding, frames, problem)
+                if target is False:
+                    missing = True
+                    continue
+                if target is not None:
+                    reference = target
+            concern = dict(frame=reference, problem=problem[:180])
             if structural and structure_finding(finding):
                 # A single issue can already cite several separate actions.
                 # Keep those references, even when the reviewer used one issue ID.
