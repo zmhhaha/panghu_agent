@@ -41,6 +41,7 @@ from .video_joint_plan_staged_contract import (
 from .video_joint_plan_staged_scenes import visual_setting_sha256
 from .video_animation_skill_production_contract import MAX_TOOL_EVIDENCE_BYTES
 from ..animation_skills_contract import MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, bundle_files
+from .video_technical_visibility import TECHNICAL_VISIBILITY_GUIDANCE, TECHNICAL_VISIBILITY_REVISION
 from ..contracts import InlineFile, ServiceError, canonical_bytes, digest
 from ..engines import StopEvidence
 from ..execution_budget import MODEL_REQUEST_BUDGET_CODES
@@ -494,7 +495,11 @@ def creative_step_task(document, input_sha256):
 
 
 def _validate_technical_task(task):
-    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode',))
+    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode', 'technical_visibility_revision'))
+    if 'technical_visibility_revision' in task:
+        require(task['technical_visibility_revision'] == TECHNICAL_VISIBILITY_REVISION
+                and 'direction_revision' in task,
+                'joint_plan_instruction_binding_mismatch')
     require('audio_mode' not in task or task['audio_mode'] == 'silent', 'joint_plan_staged_task_invalid')
 
 
@@ -506,6 +511,8 @@ def technical_task(document, input_sha256):
     _add_instruction_revision(task, binding)
     if 'silent_brief' in binding:
         task['audio_mode'] = 'silent'
+    if 'technical_binding' in document:
+        task.update(document['technical_binding'])
     _validate_technical_task(task)
     require(digest(document) == input_sha256, 'joint_plan_input_binding_mismatch')
     return task
@@ -872,6 +879,8 @@ class VideoJointPlanTechnicalProfile:
         document = _read_input(root, TECHNICAL_INPUT_NAME, TECHNICAL_INPUT_MAX_BYTES,
             task['input_sha256'], validate_technical_input)
         _verify_instruction_binding(document['creative_input'], task)
+        require(task.get('technical_visibility_revision') == document.get('technical_binding', {}).get(
+            'technical_visibility_revision'), 'joint_plan_instruction_binding_mismatch')
         planning_input = document['creative_input']['planning_input']
         require(digest(planning_input) == task['planning_input_sha256'], 'joint_plan_input_binding_mismatch')
         snapshot, packages = load_skill_bundle(root)
@@ -956,12 +965,14 @@ class VideoJointPlanTechnicalProfile:
     def build_prompt(self, task):
         self.validate_task(task)
         extra = '\n' + TECHNICAL_DIRECTION if 'direction_revision' in task else ''
+        visibility = ('\n' + TECHNICAL_VISIBILITY_GUIDANCE
+                      if 'technical_visibility_revision' in task else '')
         if task.get('audio_mode') == 'silent':
             prompt = _SILENT_TECHNICAL_PROMPT
             if extra:
                 prompt = prompt.replace('input_sha256, shot_selections,', 'input_sha256, direction_work, shot_selections,')
             return (prompt + '\n' + _TECHNICAL_CONTINUITY_GUIDANCE + extra
-                + '\nTechnical task SHA-256: ' + task['input_sha256'] + '\n\nFrozen rendering capabilities:\n'
+                + visibility + '\nTechnical task SHA-256: ' + task['input_sha256'] + '\n\nFrozen rendering capabilities:\n'
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         revision = task.get('instruction_revision')
         if revision in MULTI_SHOT_INSTRUCTION_REVISIONS:
@@ -972,7 +983,7 @@ class VideoJointPlanTechnicalProfile:
                 if extra:
                     prompt = prompt.replace('input_sha256, shot_selections,',
                                             'input_sha256, direction_work, shot_selections,') + extra
-            return (prompt + '\nTechnical task SHA-256: ' + task['input_sha256']
+            return (prompt + visibility + '\nTechnical task SHA-256: ' + task['input_sha256']
                 + '\n\nFrozen rendering capabilities:\n'
                 + canonical_bytes(mixed_foundation_guidance()).decode('utf-8'))
         bundle = verified_bundle(self.bundle_revision)

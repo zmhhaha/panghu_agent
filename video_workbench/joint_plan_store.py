@@ -6,6 +6,7 @@ and speech settings, rather than project revision counters or unrelated jobs.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections import OrderedDict
@@ -265,7 +266,8 @@ class JointPlanStore:
     @staticmethod
     def _public_staged(staged, *, operation=None):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
-            'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id') if key in staged}
+            'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id',
+            'technical_binding') if key in staged}
         if 'recording_first' in staged:
             value['recording_first'] = candidate_recording.public(staged['recording_first'])
         independent = staged.get('independent')
@@ -1296,7 +1298,8 @@ class JointPlanStore:
         creative_result = staged['creative_result']
         _require(digest(creative_result) == staged['creative_result_sha256'], 'joint_plan_staged_result_changed', 409)
         technical_input = make_technical_input(creative_input, creative_result,
-            revision_source=staged.get('technical_revision_source'), animatic=staged.get('animatic'))
+            revision_source=staged.get('technical_revision_source'), animatic=staged.get('animatic'),
+            technical_binding=staged.get('technical_binding'))
         technical_sha = staged['technical_input_sha256']
         _require(digest(technical_input) == technical_sha, 'joint_plan_staged_input_changed', 409)
         return technical_input, technical_sha
@@ -1453,8 +1456,16 @@ class JointPlanStore:
                     recording_sha256=r['audio']['audio_sha256'], selection_id=r['selection_id'],
                     beats=r['selected_beat_details'], acceptance_conditions=r['acceptance_conditions'])
                     for r in selected]
+        # Reopened storyboards already have a frozen technical choice. For older
+        # jobs this is the absence of a binding, even after a configuration change.
+        if (not op.get('returned_storyboards') and 'technical_input_sha256' not in op['staged']
+                and 'direction_prompt_sha256s' in creative_input['binding']
+                and os.environ.get('VIDEO_WORKBENCH_TECHNICAL_VISIBILITY') == '1'):
+            from agent_service.profiles.video_technical_visibility import TECHNICAL_VISIBILITY_REVISION
+            op['staged']['technical_binding'] = dict(technical_visibility_revision=TECHNICAL_VISIBILITY_REVISION)
         technical_input = make_technical_input(creative_input, result,
-            revision_source=op['staged'].get('technical_revision_source'), animatic=op['staged'].get('animatic'))
+            revision_source=op['staged'].get('technical_revision_source'), animatic=op['staged'].get('animatic'),
+            technical_binding=op['staged'].get('technical_binding'))
         op['staged'].update(phase='technical', creative_job_id=op['job_id'], creative_result=deepcopy(result),
             creative_result_sha256=digest(result), technical_input_sha256=digest(technical_input))
         if op.get('returned_storyboards'):
