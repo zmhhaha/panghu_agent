@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 import logging
+import os
 import threading
 import time
 from uuid import NAMESPACE_URL, uuid5
@@ -170,6 +171,19 @@ class ProductionShotPreviews:
             # Only new reservations opt in. Retained review intents keep their frozen wording.
             row['character_motion_review_version'] = 'visual-2'
             row['creative_revision_policy'] = POLICY_REVISION
+            options = {
+                'review_motion_coverage': 'VIDEO_WORKBENCH_REVIEW_MOTION_COVERAGE',
+            }
+            parent = None
+            if baseline:
+                saved = db.execute('SELECT document FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
+                                   (baseline, run['owner'], run['id'])).fetchone()
+                if saved:
+                    parent = json.loads(saved[0])
+            for field, env in options.items():
+                enabled = parent.get(field) == 'v1' if parent is not None else os.environ.get(env) == '1'
+                if enabled:
+                    row[field] = 'v1'
             calls = item.get('character_calls') or {}
             if (verified_performance_calls(calls, version_id) and run.get('visual_cast') != 'none'
                     and ('direction' not in run or run['direction']['scenes'][index]['actor'])):
@@ -770,7 +784,8 @@ class ProductionShotPreviews:
             row['overlay_sha256'] = overlay['sha256']
             result = dict(result, sha256=sha256(raw).hexdigest(), bytes=len(raw))
         from .production_media_diagnostics import analyze
-        row['diagnostics'] = analyze(raw)
+        row['diagnostics'] = (analyze(raw, include_motion=True)
+            if row.get('review_motion_coverage') == 'v1' else analyze(raw))
         window = evidence['frame_window']
         clip = dict(run_id=row['run_id'], version_id=row['id'], sha256=result['sha256'],
             source_sha256=snapshot['sha256'], duration_seconds=(window['end_frame']-window['start_frame'])/24,

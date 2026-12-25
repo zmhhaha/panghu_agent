@@ -3,7 +3,7 @@ import re
 import subprocess
 
 
-def analyze(raw):
+def analyze(raw, *, include_motion=False):
     # Only inspect the final rendered clip. No media leaves the process host.
     try:
         p = subprocess.run(['ffmpeg','-nostdin','-hide_banner','-protocol_whitelist','pipe',
@@ -39,6 +39,10 @@ def analyze(raw):
     peak = values('max_volume:')
     flags = [label for label, condition in [('长时间静止',still),('连续画面突变',flashes),
              ('长静音',silent),('音频接近满幅',peak and peak[0]>=-.1)] if condition]
-    return dict(status='measured', inspected_limit_seconds=60, flags=flags,
+    result = dict(status='measured', inspected_limit_seconds=60, flags=flags,
         transitions=cuts[:16], motion_peak_frames=peaks, possible_flashes=flashes[:16], freezes=still[:16],
         silence=silent[:16],peak_db=peak[0] if peak else None)
+    if include_motion:
+        # Reuse the existing decode. The shot sampler checks the 24 fps frame count.
+        result['motion_deltas'] = changes[:60 * 24]
+    return result

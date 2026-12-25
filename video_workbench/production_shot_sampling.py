@@ -1,6 +1,7 @@
 """Bounded shot review on the frozen 24 fps clip clock."""
 from math import ceil
 from itertools import zip_longest
+from statistics import median
 
 from .character_motion_review import structure_finding, structure_review
 
@@ -85,12 +86,38 @@ def _pose_windows(row):
     return points
 
 
+def _spread_motion(chosen, limit, count, cuts, diagnostics):
+    """Split unobserved spans by capped cumulative motion on the clip clock."""
+    if len(chosen) >= limit:
+        return
+    # No inferred timestamps for absent or partial measurements.
+    signal = diagnostics.get('motion_deltas', ())
+    if len(signal) != count:
+        metric = range(count)
+    else:
+        # YDIF[n] measures n-1 to n. A hard cut is not a gesture.
+        changes = [0 if n in cuts else signal[n] for n in range(1, count)]
+        base = max(.2, median(changes))
+        metric = [0.]
+        for delta in changes:
+            metric.append(metric[-1] + .35 + min(delta / base, 4) ** .65)
+    while len(chosen) < limit:
+        ordered = sorted(chosen)
+        gaps = ((a, b) for a, b in zip(ordered, ordered[1:]) if b > a + 1)
+        # Give long gaps a turn even where the subject is almost still.
+        left, right = max(gaps, key=lambda ab: (ab[1] - ab[0] > 32, metric[ab[1]] - metric[ab[0]]))
+        margin = max(1, (right - left) // 4)
+        middle = (metric[left] + metric[right]) / 2
+        chosen.add(min(range(left + margin, right - margin + 1), key=lambda n: abs(metric[n] - middle)))
+
+
 def shot_sampling(row, prior=None):
     """Pin every cited position across rounds, then spend remaining slots on action and coverage."""
     window = row['snapshot_manifest']['frame_window']
     start = window['start_frame']
     count = window['end_frame'] - start
     limit = min(24, count)
+    spread = row.get('review_motion_coverage') == 'v1'
     pinned, concerns, missing = _prior_frames(prior or {}, structural=structure_review(row))
     from .production_creative_revision import POLICY_REVISION, positive_evidence
     if row.get('creative_revision_policy') == POLICY_REVISION and prior:
@@ -186,27 +213,38 @@ def shot_sampling(row, prior=None):
                 if first <= n < end and len(chosen) < min(14, limit):
                     add(n)
         # A later professional pass spends the same budget on unobserved action windows.
-        ordered_windows = sorted(visual_windows, key=lambda w: set(w['frames']) <= old_frames)
-        for cue in ordered_windows:
-            if len(chosen | set(cue['frames'])) <= min(limit, 18):
-                for n in cue['frames']:
-                    add(n)
+        if not spread:
+            ordered_windows = sorted(visual_windows, key=lambda w: set(w['frames']) <= old_frames)
+            for cue in ordered_windows:
+                if len(chosen | set(cue['frames'])) <= min(limit, 18):
+                    for n in cue['frames']:
+                        add(n)
     for n in [0, count - 1, *cues]:
         add(n)
-    for delta in (-1, 1):
-        for n in [*(c['frame'] for c in concerns), *cues, *pinned]:
-            add(n + delta)
-    # A change is measured between frames n-1 and n. Include the approach
-    # pose before that pair as well as the recovery, across separate windows.
-    for delta in (0, -1, -2, 1):
+    if spread:
+        diagnostics = row.get('diagnostics') or {}
+        boundaries = set(cuts).union(round(t * 24) for t in diagnostics.get('transitions', ()))
+        for n in sorted(boundaries):
+            add(n)
+            add(n - 1)
         for n in motion:
-            add(n + delta)
-    for n in (row.get('diagnostics') or {}).get('transitions', ()):
-        add(round(n * 24))
-    while len(chosen) < limit:
-        ordered = sorted(chosen)
-        left, right = max(zip(ordered, ordered[1:]), key=lambda pair: pair[1] - pair[0])
-        add((left + right) // 2)
+            add(n)
+        _spread_motion(chosen, limit, count, boundaries, diagnostics)
+    else:
+        for delta in (-1, 1):
+            for n in [*(c['frame'] for c in concerns), *cues, *pinned]:
+                add(n + delta)
+        # A change is measured between frames n-1 and n. Include the approach
+        # pose before that pair as well as the recovery, across separate windows.
+        for delta in (0, -1, -2, 1):
+            for n in motion:
+                add(n + delta)
+        for n in (row.get('diagnostics') or {}).get('transitions', ()):
+            add(round(n * 24))
+        while len(chosen) < limit:
+            ordered = sorted(chosen)
+            left, right = max(zip(ordered, ordered[1:]), key=lambda pair: pair[1] - pair[0])
+            add((left + right) // 2)
     uncovered = [w for w in pose_windows if not set(w['frames']).issubset(chosen)]
     result = dict(frame_indices=sorted(chosen), pinned=pinned, concerns=concerns,
         incomplete=missing or not set(pinned).issubset(chosen) or bool(prior_sampling.get('incomplete')))
