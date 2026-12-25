@@ -27,6 +27,38 @@ from .staged_preview_evidence import (
 )
 
 
+SCOPE_GUIDANCE = (
+    '以原稿为对照，修改范围限于问题及其共同根因。逐个核对动作前、中、后的变化。'
+    '保留无关镜头的构图、表演、动作轨迹与道具，避免重绘未受影响的部位。'
+    '需要调整共享绘制逻辑时，重看其他动作并检查是否引入新问题。')
+
+
+def _measure_revision(row, prior, original, candidate):
+    from .production_revision_diff import revision_diff
+    window = row['snapshot_manifest']['frame_window']
+    if (window != prior['snapshot_manifest']['frame_window']
+            or sha256(original).hexdigest() != prior['clip']['sha256']):
+        return dict(status='unavailable', reason='baseline_mismatch')
+    count = window['end_frame'] - window['start_frame']
+    start = row['snapshot_manifest']['shot_start_frame']
+    length = row['snapshot_manifest']['shot_end_frame'] - start
+    cuts = [start - window['start_frame'] + round(t * length) for t in prior.get('directed_cuts', ())]
+    report = (prior.get('review_progress') or {}).get('clip') or {}
+    times = {f['frame_id']: round(f['time_seconds'] * 24) for f in report.get('frames', ())}
+    ordinary = report.get('issues', ())
+    if prior.get('creative_revision_policy') == POLICY_REVISION:
+        ordinary, _ = partition_findings(ordinary)
+    issues = revision_issues(ordinary, report.get('visual_checks', ()))
+    from .production_revision_evidence import _frame_roles
+    targets = set()
+    for issue in issues:
+        refs = [key for key in issue['frame_ids'] if key in times]
+        roles = _frame_roles(issue, refs) if prior.get('review_symptoms') == 'v1' else None
+        targets.update(times[k] for k in (roles[0] if roles is not None else refs))
+    return revision_diff(original, candidate, frame_count=count,
+                         action_cuts=sorted({n for n in cuts if 0 < n < count}), issue_frames=sorted(targets))
+
+
 LOG = logging.getLogger(__name__)
 TERMINAL = frozenset({'completed', 'failed', 'timed_out', 'cancelled', 'needs_input'})
 
@@ -174,6 +206,7 @@ class ProductionShotPreviews:
             options = {
                 'review_motion_coverage': 'VIDEO_WORKBENCH_REVIEW_MOTION_COVERAGE',
                 'review_symptoms': 'VIDEO_WORKBENCH_REVIEW_SYMPTOMS',
+                'revision_protection': 'VIDEO_WORKBENCH_REVISION_PROTECTION',
             }
             parent = None
             if baseline:
@@ -466,6 +499,8 @@ class ProductionShotPreviews:
                     addition = json.dumps(dict(preserve_observed_strengths={dimension: strength}),
                         ensure_ascii=False, separators=(',', ':'))
                     request['instruction'] = append_optional_text(request['instruction'], addition)
+            if first.get('revision_protection') == 'v1':
+                request['instruction'] = append_optional_text(request['instruction'], SCOPE_GUIDANCE)
             self._start_correction(run, item, first, request, key)
             return True
         state['correction_operation_id'] = child['id']
@@ -804,7 +839,11 @@ class ProductionShotPreviews:
         clip = dict(run_id=row['run_id'], version_id=row['id'], sha256=result['sha256'],
             source_sha256=snapshot['sha256'], duration_seconds=(window['end_frame']-window['start_frame'])/24,
             offset_seconds=window['start_frame']/24)
-        prior = self.get(row['owner'], row['run_id'], row['baseline_id']) if row['baseline_id'] else None
+        if row['baseline_id'] and row.get('revision_protection') == 'v1':
+            prior, original = self.get(row['owner'], row['run_id'], row['baseline_id'], media=True)
+            row['revision_diff'] = _measure_revision(row, prior, original, raw)
+        else:
+            prior = self.get(row['owner'], row['run_id'], row['baseline_id']) if row['baseline_id'] else None
         row['review_sampling'] = shot_sampling(row, prior)
         if row.get('review_stage') == 'independent':
             intent = self.review.freeze(row['owner'], row['project_id'], row['id'] + '-first',
@@ -888,6 +927,12 @@ class ProductionShotPreviews:
                 '人物结构问题仍把【人物结构】放最前。括号内使用实际 frame_id，多项用英文逗号分隔，'
                 '最能说明异常的排第一，所有标记中的 ID 都要列入该问题的 frame_ids。'
                 '无对照时省略对照标记。仅有疑点写入 limitations。change_target 说明局部修订目标和应保留的表现。')
+        diff = row.get('revision_diff') or {}
+        if diff.get('status') == 'risk':
+            risks = ', '.join(str(n) for n in diff['risk_frames'])
+            relation = relation[:3320] + (
+                f'\n同时间点比对提示非目标镜头在片段 F{risks} 有明显变化。'
+                '仅以实际提供的图片核对有无回退。缺图时注明证据不足，像素变化不等于画面缺陷。')
         return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)

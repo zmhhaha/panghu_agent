@@ -362,6 +362,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_review_geometry.py',
     'video_workbench/production_review_passes.py',
     'video_workbench/production_revision_budgets.py',
+    'video_workbench/production_revision_diff.py',
     'video_workbench/production_revision_evidence.py',
     'video_workbench/production_run_store.py',
     'video_workbench/production_run_workflow.py',

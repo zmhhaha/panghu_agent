@@ -72,6 +72,7 @@ def _preview(row):
     return dict(preview_id=row['id'], version_id=row['version_id'], baseline_id=row.get('baseline_id'),
         status=row['status'], clip=deepcopy(row.get('clip')), snapshot_sha256=digest(row.get('snapshot_manifest')),
         sampling=deepcopy(row.get('review_sampling')), cut_coverage=cut_coverage(row),
+        **({'revision_diff': deepcopy(row['revision_diff'])} if 'revision_diff' in row else {}),
         review=dict(source=deepcopy(report.get('source')), frames=deepcopy(report.get('frames', [])),
             issues=deepcopy(report.get('issues', [])), visual_checks=deepcopy(report.get('visual_checks', [])),
             aesthetics=deepcopy(report.get('aesthetics')), summary=report.get('summary')),
