@@ -43,6 +43,8 @@ PUBLIC_ITEM = ('scene_id', 'title', 'audio_operation_id', 'audio_version_id', 'a
 FILM_RENDERER = 'hyperframes-film'
 SILENT_FILM_CLOCK = 'video.hyperframes-film-clock.v1'
 RESOURCE_PLAN_SECONDS = 7200
+MAX_RUN_BYTES = 1024 * 1024
+RUN_GROWTH_RESERVE_BYTES = 64 * 1024
 
 
 def require(value, code='invalid_production_run_request', status=422):
@@ -52,6 +54,14 @@ def require(value, code='invalid_production_run_request', status=422):
 
 def packed(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _pack_run(run, *, reserve_growth=False):
+    """Measure the full UTF-8 journal, keeping room for later updates at admission."""
+    raw = packed(run)
+    limit = MAX_RUN_BYTES - (RUN_GROWTH_RESERVE_BYTES if reserve_growth else 0)
+    require(len(raw.encode('utf-8')) <= limit, 'production_run_storage_limit', 413)
+    return raw
 
 
 class ProductionRunStore:
@@ -569,8 +579,7 @@ class ProductionRunStore:
 
     @staticmethod
     def _write(db, run):
-        raw = packed(run)
-        require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
+        raw = _pack_run(run)
         db.execute('UPDATE production_runs SET document=? WHERE id=?', (raw, run['id']))
 
     def _save(self, run):
@@ -1855,8 +1864,7 @@ class ProductionRunStore:
                 run.update(workflow_mode='automatic', workflow_stages=self._workflow_stages(run), workflow_approved=[])
             if recording_first:
                 run['workflow_approved'].append('audio')
-            raw = packed(run)
-            require(len(raw.encode()) <= 512 * 1024, 'production_run_storage_limit', 413)
+            raw = _pack_run(run)
             # Reserve the full-film copy before paying for recordings. Child
             # intents retain only exact references/hashes, never nested sources.
             probe = deepcopy(run)
@@ -1865,7 +1873,7 @@ class ProductionRunStore:
                     item.update(audio_version_id='x' * 100, audio_sha256='a' * 64, audio_seconds=.1)
             self._freeze_film(probe)
             self._film_context(probe, 0, None)
-            require(len(packed(probe).encode()) <= 448 * 1024, 'production_run_storage_limit', 413)
+            _pack_run(probe, reserve_growth=True)
             db.execute('INSERT INTO production_runs VALUES (?, ?, ?, ?, ?, ?)',
                 (run['id'], owner, project_id, idem, fingerprint, raw))
             if self.workspace is not None:
@@ -2025,7 +2033,7 @@ class ProductionRunStore:
                     require(self.sequence_store is not None,'production_run_sequence_unavailable',503)
                     run.update(sequence_lineage=dict(origin_run_id=run['id'],parent=None),sequence_registration=self._registration())
                     run['sequence_lineage_sha256']=digest(run['sequence_lineage'])
-                raw=packed(run);require(len(raw.encode())<=512*1024,'production_run_storage_limit',413)
+                raw = _pack_run(run)
                 db.execute('INSERT INTO production_runs VALUES (?,?,?,?,?,?)',(run['id'],owner,run['project_id'],idem,fingerprint,raw))
                 return self.public(run,current=True)
 
@@ -2091,7 +2099,7 @@ class ProductionRunStore:
                     require(self.sequence_store is not None,'production_run_sequence_unavailable',503)
                     run.update(sequence_lineage=dict(origin_run_id=run['id'],parent=None),sequence_registration=self._registration())
                     run['sequence_lineage_sha256']=digest(run['sequence_lineage'])
-                raw=packed(run);require(len(raw.encode())<=512*1024,'production_run_storage_limit',413)
+                raw = _pack_run(run)
                 db.execute('INSERT INTO production_runs VALUES (?,?,?,?,?,?)',
                     (run['id'],owner,run['project_id'],idem,fingerprint,raw))
                 return self.public(run,current=True)
@@ -2169,8 +2177,7 @@ class ProductionRunStore:
                     run.update(sequence_lineage=dict(origin_run_id=run['id'],parent=None),
                         sequence_registration=self._registration())
                     run['sequence_lineage_sha256']=digest(run['sequence_lineage'])
-                raw=packed(run)
-                require(len(raw.encode())<=512*1024,'production_run_storage_limit',413)
+                raw = _pack_run(run)
                 # This durable intent is committed before any new task/scene DB
                 # row. A restart installs the same IDs idempotently, never authors.
                 db.execute('INSERT INTO production_runs VALUES (?,?,?,?,?,?)',
@@ -2299,8 +2306,7 @@ class ProductionRunStore:
                     run.update(sequence_lineage=dict(origin_run_id=run['id'],parent=None),
                         sequence_registration=self._registration())
                     run['sequence_lineage_sha256']=digest(run['sequence_lineage'])
-                raw=packed(run)
-                require(len(raw.encode())<=512*1024,'production_run_storage_limit',413)
+                raw = _pack_run(run)
                 db.execute('INSERT INTO production_runs VALUES (?,?,?,?,?,?)',
                     (run['id'],owner,run['project_id'],idem,fingerprint,raw))
                 return self.public(run,current=True)
