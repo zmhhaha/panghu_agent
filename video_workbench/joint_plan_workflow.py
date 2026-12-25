@@ -7,7 +7,7 @@ import time
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_PARTIAL_REASONS
-from .joint_plan_store import ACTIVE, stage_dispatch_id
+from .joint_plan_store import ACTIVE, stage_dispatch_id, stage_route
 from .joint_plan_editorial_review import JointPlanEditorialReview, EDITORIAL_TRANSPORT_ERRORS
 
 
@@ -189,7 +189,7 @@ class JointPlanWorkflow:
                     if op['staged']['phase'] != stage:
                         return
                     document, _ = self.store.staged_input(op)
-                    frozen = op['staged']['binding']['agent_routes'][stage]
+                    frozen = stage_route(op, stage)
                     prepare_submission = getattr(gateway, 'prepare_submission', None)
                     if callable(prepare_submission):
                         admit = prepare_submission(dispatch_id or op['id'], document, op['deadline_at'],
@@ -238,7 +238,7 @@ class JointPlanWorkflow:
             result = None
             if not op['cancel_requested'] and time.time() < op['deadline_at']:
                 if stage and callable(getattr(gateway, 'verify_binding', None)):
-                    gateway.verify_binding(job, op['staged']['binding']['agent_routes'][stage])
+                    gateway.verify_binding(job, stage_route(op, stage))
                 document, checksum = self.store.staged_input(op) if stage else (op['document'], op['input_sha256'])
                 result = gateway.collect(op['job_id'], checksum, document)
             if stage == 'creative':

@@ -857,6 +857,57 @@ def canonicalize_silent_technical_layers(result):
     return result
 
 
+class _TechnicalObserver(SkillToolObserver):
+    """Keep the host's skill receipts and a separate, attempt-local write receipt."""
+
+    def __init__(self, snapshot, packages, *, input_sha256, workspace):
+        super().__init__(snapshot, packages, input_sha256=input_sha256)
+        self.output = LatestOutputWrite(workspace, OUTPUT_MAX_BYTES)
+
+    def observe(self, event):
+        super().observe(event)
+        self.output.observe(event)
+
+
+def _technical_delivery(execute, wire, directory, observer):
+    """On a failed acknowledgement, only hand off an observed, completed write."""
+    from ..runtime.adapter import RuntimeExecutionError
+    try:
+        execute(wire, directory)
+    except RuntimeExecutionError as error:
+        if error.code != 'model_error':
+            raise
+        expected = observer.output.expected_write()
+        if not expected or observer.output.workspace != directory.absolute():
+            raise
+        # The runtime fences the writer before raising. The host still verifies
+        # stop evidence, skill receipts and the entire technical contract.
+        payload = _read(directory, 'output.json', OUTPUT_MAX_BYTES)
+        require((hashlib.sha256(payload).hexdigest(), len(payload)) == expected,
+                'joint_plan_output_write_mismatch')
+        logging.getLogger(__name__).warning(
+            'technical_output_pending_validation task_id=%s output_sha256=%s',
+            wire['task_id'], expected[0])
+        return expected
+    return None
+
+
+def _deduplicate_space_mode(result):
+    """Remove only a redundant copy of a mode already present on every option."""
+    groups = result.get('scene_groups')
+    if type(groups) is not list:
+        return
+    for group in groups:
+        choices = group.get('rendering_choices') if type(group) is dict else None
+        if type(choices) is not dict or type(choices.get('space_mode')) is not str:
+            continue
+        options = choices.get('options')
+        if type(options) is list and options and all(
+                type(option) is dict and option.get('space_mode') == choices['space_mode']
+                for option in options):
+            del choices['space_mode']
+
+
 class VideoJointPlanTechnicalProfile:
     name = TECHNICAL_PROFILE
     bundle_revision = BUNDLE_REVISION
@@ -902,7 +953,9 @@ class VideoJointPlanTechnicalProfile:
         _mount_collection_inputs(runtime_profile, workspace)
         document, snapshot, packages, _ = self._input(workspace, task)
         view = {**document, 'creative_input': creative_step_input(document['creative_input'], 'technical')}
-        self._native_observer = SkillToolObserver(snapshot, packages, input_sha256=task['input_sha256'])
+        directory = _stage_workspace(workspace, 'technical')
+        self._native_observer = _TechnicalObserver(snapshot, packages,
+            input_sha256=task['input_sha256'], workspace=directory)
         if 'technical_revision_source' in document:
             source = document['technical_revision_source']
             scope = ('Use technical_revision_source.affected_segment_ids as the only segments that may change. '
@@ -943,11 +996,15 @@ class VideoJointPlanTechnicalProfile:
         try:
             with _model_input_view(self, runtime_profile, TECHNICAL_INPUT_NAME, view,
                                   files=bundle_files(snapshot, packages)):
-                execute(wire, _stage_workspace(workspace, 'technical'))
+                recovered = _technical_delivery(execute, wire, directory, self._native_observer)
         finally:
             self._native_observer = None
             runtime_profile._stage_prompt = None
-        _archive_stage_workspace(runtime_profile, workspace, 'technical')
+        archived = _archive_stage_workspace(runtime_profile, workspace, 'technical')
+        if recovered is not None:
+            payload = _read(archived, 'output.json', OUTPUT_MAX_BYTES)
+            require((hashlib.sha256(payload).hexdigest(), len(payload)) == recovered,
+                    'joint_plan_output_write_mismatch')
 
     def validate_inputs(self, workspace, task, *, input_root=None):
         if self._model_input_sha256 is not None:
@@ -1010,6 +1067,8 @@ class VideoJointPlanTechnicalProfile:
             'joint_plan_agent_evidence_forbidden')
         if envelope.task.get('audio_mode') == 'silent':
             canonicalize_silent_technical_layers(result)
+        if _scoped_wikiskills(envelope.task):
+            _deduplicate_space_mode(result)
         result['skill_tool_evidence_sha256'] = evidence['sha256']
         if document.get('technical_revision_source', {}).get('mode') == 'segment-restructure.v1':
             from .video_joint_plan_segment_revision import assemble_technical

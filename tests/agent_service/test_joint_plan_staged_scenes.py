@@ -291,11 +291,12 @@ def test_recorded_segment_can_only_be_one_independent_scene(recording_plan, mode
             recording_timeline=creative['recording_timeline'])
 
 
-@pytest.mark.parametrize('mode,revision', [
-    (mode, revision) for mode in ['merged', 'independent', 'shared']
+@pytest.mark.parametrize('mode,revision,interrupted', [
+    (mode, revision, False) for mode in ['merged', 'independent', 'shared']
     for revision in profile.MULTI_SHOT_INSTRUCTION_REVISIONS
-] + [('recorded', profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION)])
-def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch, staged_shots, mode, revision):
+] + [('recorded', profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION, failed) for failed in (False, True)])
+def test_stopped_worker_artifact_reproduces_v2_projection(
+        tmp_path, monkeypatch, staged_shots, mode, revision, interrupted):
     script, narration, storyboard, selections, groups = staged_shots
     recording = narration['segments'][0]
     if mode in ('merged', 'recorded'):
@@ -374,6 +375,18 @@ def test_stopped_worker_artifact_reproduces_v2_projection(tmp_path, monkeypatch,
         if mode == 'recorded':
             view = profile.decode_video_json((directory / 'inputs' / main.name).read_bytes())
             assert view['creative_input']['recording_timeline'] == creative['recording_timeline']
+        if interrupted:
+            from agent_service.runtime.adapter import RuntimeExecutionError
+            duplicate = deepcopy(raw)
+            choices = duplicate['scene_groups'][0]['rendering_choices']
+            choices['space_mode'] = choices['options'][0]['space_mode']
+            payload = canonical_bytes(duplicate)
+            write = dict(toolName='write', toolCallId='technical-write')
+            domain.observe_native_tool_event(dict(write, type='tool_execution_start',
+                args=dict(path='output.json', content=payload.decode())))
+            (directory / 'output.json').write_bytes(payload)
+            domain.observe_native_tool_event(dict(write, type='tool_execution_end', isError=False))
+            raise RuntimeExecutionError('model_error', 'Failed final acknowledgement')
         (directory / 'output.json').write_bytes(canonical_bytes(raw))
 
     with domain.execution_context(ExecutionContext(inputs=original)):
@@ -530,3 +543,39 @@ def test_technical_animatic_cannot_change_audio_or_exceed_frozen_frames(recordin
                     dict(selected, beats=[dict(selected['beats'][0], end_frame=500)])]:
         with pytest.raises(ServiceError, match='joint_plan_animatic_invalid'):
             make_technical_input(creative, result, animatic=[invalid])
+
+
+@pytest.mark.parametrize('case', ['missing', 'pending', 'failed', 'superseded', 'tampered',
+                                  'other_workspace', 'cancelled', 'process_safety_unverified'])
+def test_technical_failed_acknowledgement_requires_a_completed_latest_write(tmp_path, case):
+    from agent_service.runtime.adapter import RuntimeExecutionError
+    observer = SimpleNamespace(output=profile.LatestOutputWrite(tmp_path, 1024))
+    call = dict(toolName='write', toolCallId='one')
+    start = dict(call, type='tool_execution_start', args=dict(path='output.json', content='{}'))
+    def execute(wire, directory):
+        (directory / 'output.json').write_text('[]' if case == 'tampered' else '{}')
+        if case != 'missing':
+            observer.output.observe(start)
+        if case not in ('pending', 'missing'):
+            observer.output.observe(dict(call, type='tool_execution_end', isError=case == 'failed'))
+        if case == 'superseded':
+            observer.output.observe(dict(start, toolCallId='two'))
+        code = case if case in ('cancelled', 'process_safety_unverified') else 'model_error'
+        raise RuntimeExecutionError(code, 'No handoff')
+    target = tmp_path
+    if case == 'other_workspace':
+        target = tmp_path / 'other'
+        target.mkdir()
+    if case == 'tampered':
+        with pytest.raises(ServiceError, match='joint_plan_output_write_mismatch'):
+            profile._technical_delivery(execute, {}, target, observer)
+    else:
+        with pytest.raises(RuntimeExecutionError):
+            profile._technical_delivery(execute, {}, target, observer)
+
+
+@pytest.mark.parametrize('overrides', [[], [{}], [{'space_mode':'planar'}, {'space_mode':'layered'}]])
+def test_technical_duplicate_mode_never_repairs_an_ambiguous_choice(overrides):
+    choices = dict(space_mode='planar', options=overrides)
+    profile._deduplicate_space_mode(dict(scene_groups=[dict(rendering_choices=choices)]))
+    assert choices['space_mode'] == 'planar'

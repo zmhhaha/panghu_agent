@@ -3,9 +3,13 @@ import time
 
 import pytest
 
-from agent_service.contracts import digest
+from agent_service.contracts import ExecutionBindingPins, ServiceError, digest
+from agent_service.profiles.video_joint_plan_staged import VideoJointPlanTechnicalProfile
+from agent_service.skill_tools import JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, skill_tools_environment_revision
 from test_joint_plan_api import start
 from test_recording_first_api import recording_run
+from test_staged_joint_plan_api import StagedGateway
+from video_workbench.joint_plan_gateway import StagedJointPlanTechnicalGateway, require_technical_retry_route
 
 
 def _current(run):
@@ -17,6 +21,87 @@ def _current(run):
 def _retry(run, token):
     return run.client.post(f'/api/joint-plan-operations/{run.operation_id}/retry-technical',
                            json={'technical_retry_token': token})
+
+
+def _technical_route(image, **changes):
+    base = dict(profile='video.joint-plan-technical.v1', profile_revision='1', engine='pi',
+                runtime_revision='runtime-v1', image_digest='sha256:' + image * 64)
+    env = dict(name=JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, tools=sorted(VideoJointPlanTechnicalProfile.required_tools),
+               capabilities=[VideoJointPlanTechnicalProfile.output_schema],
+               runtime_revision=base['runtime_revision'], image_digest=base['image_digest'])
+    env['revision'] = skill_tools_environment_revision(env)
+    pins = dict(**base, binding_id='technical', binding_revision='v1', contract_sha256='1'*64,
+                bundle_name='technical', bundle_revision='v1', bundle_sha256='2'*64,
+                tool_environment_name=env['name'], tool_environment_revision=env['revision'],
+                tool_environment_sha256=digest(env), adapter_revision='v1', model_policy_revision='v1',
+                model_policy_sha256='3'*64, acceptance_sha256='4'*64)
+    pins.update(changes)
+    pins['binding_revision'] = 'binding-' + ExecutionBindingPins.create(**pins).combination_sha256[:20]
+    return dict(base, execution_binding=ExecutionBindingPins.create(**pins).model_dump())
+
+
+@pytest.mark.parametrize('change', [
+    dict(tool_environment_sha256='a'*64), dict(tool_environment_revision='other'),
+    dict(model_policy_sha256='b'*64), dict(contract_sha256='c'*64), dict(adapter_revision='other'),
+    dict(bundle_sha256='d'*64), dict(runtime_revision='other'), dict(binding_id='other'),
+])
+def test_technical_worker_replacement_rejects_changed_capabilities(change):
+    with pytest.raises(ServiceError, match='joint_plan_staged_route_changed'):
+        require_technical_retry_route(_technical_route('1'), _technical_route('2', **change))
+
+
+@pytest.mark.parametrize('stale_result', [False, True])
+def test_only_explicit_technical_retry_can_pin_new_worker(tmp_path, monkeypatch, stale_result):
+    first, second = _technical_route('1'), _technical_route('2')
+    route = first
+    original = StagedGateway.binding
+    monkeypatch.setattr(StagedGateway, 'binding',
+        lambda self, deadline: route if self.step == 'technical' else original(self, deadline))
+    with recording_run(tmp_path) as run:
+        failed = _first_failure(run, monkeypatch)
+        token = _current(run)['technical_retry_token']
+        route = _technical_route('2', model_policy_sha256='e'*64)
+        assert _retry(run, token).status_code == 409
+        assert run.store.operation(run.operation_id) == failed
+        route = second
+        assert _retry(run, token).status_code == 202
+        queued = run.store.operation(run.operation_id)
+        dispatch = queued['staged']['technical_dispatch_id']
+        attempt = queued['technical_retry_history'][-1]
+        assert (attempt['route'], attempt['next_route'], attempt['next_dispatch_id']) == (first, second, dispatch)
+        assert queued['staged']['binding'] == failed['staged']['binding']
+        assert queued['staged']['recording_first'] == failed['staged']['recording_first']
+        monkeypatch.setattr(run.technical, 'poll',
+            lambda job_id: dict(job_id=job_id, state='completed', pins=first if stale_result else second))
+        monkeypatch.setattr(run.technical, 'verify_binding',
+            StagedJointPlanTechnicalGateway.verify_binding.__get__(run.technical), raising=False)
+        monkeypatch.setattr(run.technical, '_pin_fields', StagedJointPlanTechnicalGateway._pin_fields, raising=False)
+        run.workflow.tick()
+        done = run.store.operation(run.operation_id)
+        if stale_result:
+            assert done['status'] == 'failed' and done['error'] == 'joint_plan_staged_route_changed'
+            assert done['version_id'] is None
+        else:
+            assert done['status'] == 'completed'
+        assert run.technical.inputs[dispatch] == run.technical.inputs[run.operation_id]
+        assert run.independent.submits == 3 and run.technical.submits == 2 and len(run.speech.calls) == 1
+
+
+def test_no_automatic_rebinding_after_preflight(tmp_path, monkeypatch):
+    route = _technical_route('1')
+    original = StagedGateway.binding
+    monkeypatch.setattr(StagedGateway, 'binding',
+        lambda self, deadline: route if self.step == 'technical' else original(self, deadline))
+    with recording_run(tmp_path) as run:
+        _confirmed_storyboard(run)
+        route = _technical_route('2')
+        run.workflow.tick()
+        assert _current(run)['error'] == 'joint_plan_staged_route_changed'
+        assert _retry(run, _current(run)['technical_retry_token']).status_code == 202
+        route = _technical_route('3')
+        run.workflow.tick()
+        assert _current(run)['error'] == 'joint_plan_staged_route_changed'
+        assert run.technical.submits == 0
 
 
 def _fail_attempt(run, monkeypatch, status):

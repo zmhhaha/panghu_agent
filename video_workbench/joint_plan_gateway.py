@@ -9,7 +9,7 @@ import hashlib
 import math
 import time
 
-from agent_service.contracts import JobModelLimits, ServiceError, canonical_bytes, digest
+from agent_service.contracts import ExecutionBindingPins, JobModelLimits, ServiceError, canonical_bytes, digest
 from agent_service.execution_budget import FORMAL_VIDEO_MAX_OUTPUT_TOKENS
 from agent_service.profiles.video_joint_plan import (INPUT_MAX_BYTES, OUTPUT_MAX_BYTES,
     planner_task)
@@ -363,6 +363,38 @@ class StagedJointPlanCreativeStepGateway(StagedJointPlanCreativeGateway):
         _require(job.get('error_code') == checked['reason'] and checked['blocked_step'] == document['step']
             and checked['stages'] == document['prior'])
         return checked, receipt
+
+
+def require_technical_retry_route(previous, current):
+    """Only an explicitly retried technical job may move to a replacement Pi image."""
+    if previous == current:
+        return
+    from agent_service.skill_tools import JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME, skill_tools_environment_revision
+
+    error = 'joint_plan_staged_route_changed'
+    # The registry includes the image in the tool-environment identity. Rebuild
+    # it from the same technical tools and output schema for each worker.
+    identities = []
+    for route in (previous, current):
+        _require(type(route) is dict and set(route) == set(_StagedJointPlanBinding._pin_fields)
+                 and route['profile'] == TECHNICAL_PROFILE and route['profile_revision'] == STAGED_PROFILE_REVISION
+                 and route['engine'] == 'pi', error, 409)
+        try:
+            pins = ExecutionBindingPins.model_validate(route['execution_binding'])
+        except ValueError:
+            raise ServiceError(error, 409) from None
+        environment = dict(name=JOINT_PLAN_TECHNICAL_ENVIRONMENT_NAME,
+                           tools=sorted(VideoJointPlanTechnicalProfile.required_tools),
+                           capabilities=[VideoJointPlanTechnicalProfile.output_schema],
+                           image_digest=pins.image_digest, runtime_revision=pins.runtime_revision)
+        environment['revision'] = skill_tools_environment_revision(environment)
+        _require(pins.matches_base(route) and pins.tool_environment_name == environment['name']
+                 and pins.tool_environment_revision == environment['revision']
+                 and pins.tool_environment_sha256 == digest(environment)
+                 and pins.binding_revision == 'binding-' + pins.combination_sha256[:20], error, 409)
+        identities.append(pins.model_dump(exclude={'image_digest', 'tool_environment_revision',
+            'tool_environment_sha256', 'combination_sha256', 'binding_revision', 'acceptance_sha256', 'sha256'}))
+    _require(previous['image_digest'] != current['image_digest'] and identities[0] == identities[1], error, 409)
 
 
 class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAgentGateway):

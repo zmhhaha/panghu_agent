@@ -97,6 +97,18 @@ def stage_dispatch_id(op):
     return staged.get('independent', {}).get('dispatch_id')
 
 
+def stage_route(op, stage):
+    """Resolve only the current dispatch. The original routes are part of the signed input."""
+    staged = op['staged']
+    if stage == 'technical' and op.get('technical_retry_history') and staged.get('technical_dispatch_id'):
+        retry = op['technical_retry_history'][-1]
+        if retry.get('next_dispatch_id') == staged['technical_dispatch_id']:
+            _require(retry['technical_input_sha256'] == staged['technical_input_sha256'],
+                     'joint_plan_staged_input_changed', 409)
+            return retry['next_route']
+    return staged['binding']['agent_routes'][stage]
+
+
 def _read_package_sha256s(evidence):
     return {event['receipt']['package_sha256'] for event in evidence.get('events', ())
             if event['tool_name'] == 'skill_read' and event['receipt']['path'] == 'SKILL.md'}
@@ -1076,9 +1088,9 @@ class JointPlanStore:
                 planner_ref = 'video-joint-plan:' + operation_id
                 staged = source.get('staged')
                 if staged is not None:
-                    planner_route = staged['binding']['agent_routes']['technical']
+                    planner_route = stage_route(source, 'technical')
                     planner_profiles = [(planner_route['profile'], planner_route['profile_revision'])]
-                    planner_ref = 'video-joint-plan-technical:' + operation_id
+                    planner_ref = 'video-joint-plan-technical:' + stage_dispatch_id(source)
                     _require(source_job.get('pins', {}).get('execution_binding') == planner_route['execution_binding'],
                         'joint_plan_resource_recovery_stop_unproven', 409)
                 _require(source_job.get('job_id') == source['job_id']
@@ -1411,16 +1423,29 @@ class JointPlanStore:
                            technical_input_sha256=staged['technical_input_sha256'],
                            timeline_sha256=recording['timeline_sha256']))
 
-    def retry_technical(self, owner, operation_id, token):
+    def _technical_retry_source(self, db, owner, operation_id, token):
+        op = self._op(db, operation_id, owner)
+        project = self.store._project(db, owner, op['project_id'])
+        _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+        latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
+                            'ORDER BY rowid DESC LIMIT 1', (owner, op['project_id'])).fetchone()
+        _require(latest[0] == operation_id and token and token == self._technical_retry_token(db, project, op),
+                 'joint_plan_technical_retry_unavailable', 409)
+        return op
+
+    def retry_technical(self, owner, operation_id, token, *, technical_gateway):
+        from .joint_plan_gateway import require_technical_retry_route
+
+        # Never hold a database transaction over a network preflight. Recheck
+        # the single-use token and project after the gateway returns.
         with self.store.transaction() as db:
-            op = self._op(db, operation_id, owner)
+            self._technical_retry_source(db, owner, operation_id, token)
+        route = technical_gateway.binding(time.time() + JOINT_PLAN_BUDGET_SECONDS)
+        with self.store.transaction() as db:
+            op = self._technical_retry_source(db, owner, operation_id, token)
             project_id = op['project_id']
-            project = self.store._project(db, owner, project_id)
-            _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
-            latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                                'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
-            _require(latest[0] == operation_id and token and token == self._technical_retry_token(db, project, op),
-                     'joint_plan_technical_retry_unavailable', 409)
+            previous = stage_route(op, 'technical')
+            require_technical_retry_route(previous, route)
             self._check_operation_capacity(db, owner, project_id, new_operation=False)
             # Verify the actual audio, alignment, and exact frozen inputs before
             # allowing another paid submit. GET only checks the stored proof.
@@ -1428,9 +1453,10 @@ class JointPlanStore:
             self.staged_input(op)
             old_size = _size(op)
             attempt = {key: op.get(key) for key in ('job_id', 'status', 'deadline_at', 'error', 'input_sha256')}
-            attempt.update(dispatch_id=stage_dispatch_id(op), technical_input_sha256=op['staged']['technical_input_sha256'])
+            attempt.update(dispatch_id=stage_dispatch_id(op), technical_input_sha256=op['staged']['technical_input_sha256'],
+                           route=previous, next_dispatch_id=str(uuid4()), next_route=route)
             op.setdefault('technical_retry_history', []).append(attempt)
-            op['staged']['technical_dispatch_id'] = str(uuid4())
+            op['staged']['technical_dispatch_id'] = attempt['next_dispatch_id']
             self._reset_staged_job(op)
             op['retry_started_at'] = time.time()
             op['deadline_at'] = op['retry_started_at'] + JOINT_PLAN_BUDGET_SECONDS

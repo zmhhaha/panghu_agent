@@ -2717,7 +2717,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
     def retry_technical_plan(operation_id: str, body: JointPlanTechnicalRetry, owner=Depends(human_mutation)):
         joint_plan_workflow.require_gateway()
-        return joint_plan_store.retry_technical(owner, operation_id, body.technical_retry_token)
+        return joint_plan_store.retry_technical(owner, operation_id, body.technical_retry_token,
+                                                technical_gateway=staged_technical_gateway)
 
     @app.post('/api/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
     @app.post('/api/v1/joint-plan-operations/{operation_id}/visual-planning', status_code=202)
