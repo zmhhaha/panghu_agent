@@ -1041,9 +1041,12 @@ class FilmCreationStore:
                     'is unavailable. Recreate the current shot with admitted assets and your chosen '
                     'drawing or algorithms; preserve required appearance, states and clock. '
                     'Preview the final draft.')
-            from .film_author_autonomy import authorize_first_author
+            from .film_author_autonomy import authorize_first_author, attach_first_author_framing
+            framing_boundary = {}
             core = authorize_first_author(core, revision_evidence=revision_evidence,
-                frozen_retry=frozen_retry, character_drawing=drawing)
+                frozen_retry=frozen_retry, character_drawing=drawing,
+                profile_revision=character_revision or self.configuration['profile_revision'],
+                framing_boundary=framing_boundary)
             if film.get('schema') == FILM_CLOCK_SCHEMA:
                 from .film_appearance_context import attach_structured_predecessor_appearance
                 core = attach_structured_predecessor_appearance(core, predecessor_package, placed_module=placed_module)
@@ -1051,6 +1054,7 @@ class FilmCreationStore:
                 from .film_appearance_context import attach_structured_recording_predecessor_appearance
                 core = attach_structured_recording_predecessor_appearance(core, predecessor_package,
                                                                          placed_module=placed_module)
+            framing_evidence = attach_first_author_framing(core, framing_boundary)
             if base_reference is not None or 'art_direction' in core:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)
@@ -1068,6 +1072,8 @@ class FilmCreationStore:
                 film_sha256=request['film_sha256'], predecessor_version_id=request['predecessor_version_id'],
                 version_id=None, input_ref=None, job_id=None, submit_attempted=False, cancel_requested=False,
                 cancel_attempts=0, next_cancel_at=0, stop_proven=False)
+            if framing_evidence:
+                op['first_author_framing'] = framing_evidence
             if retry_pose_source is not None:
                 op['pose_asset_source'] = retry_pose_source
             if character_revision is not None:
