@@ -373,7 +373,7 @@ class StagedJointPlanTechnicalGateway(_StagedJointPlanBinding, JointPlanMixedAge
     business_prefix, idempotency_prefix = 'video-joint-plan-technical:', 'joint-plan-technical-'
     validate_input = staticmethod(validate_technical_input)
     profile_implementation = VideoJointPlanTechnicalProfile
-    model_limits = JobModelLimits(max_requests=8, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS)
+    model_limits = JobModelLimits(max_requests=16, max_output_tokens=FORMAL_VIDEO_MAX_OUTPUT_TOKENS)
     _task = staticmethod(technical_task)
 
     def __init__(self, client, skill_adapter):

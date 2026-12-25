@@ -851,6 +851,59 @@ def test_film_module_allows_sixteen_calls_then_rejects_without_changing_history(
         assert before_replay[table.name] == control_before[table.name]
 
 
+@pytest.mark.parametrize('job_limit, operator_limit, allowed, rejection', [
+    (16, 40, 16, 'model_budget_exhausted'),
+    (8, 40, 8, 'model_job_budget_exhausted'),
+    (16, 5, 5, 'model_budget_exhausted'),
+])
+def test_technical_planning_turns_respect_frozen_job_and_operator_limits(
+        execution, job_limit, operator_limit, allowed, rejection):
+    run = execution(profile='video.joint-plan-technical.v1', model='llm-trusted',
+        max_calls_per_attempt=operator_limit, complete_usage=True,
+        model_limits=dict(max_requests=job_limit, max_output_tokens=65_536))
+
+    def turn(number):
+        return run.proxy.respond(run.token, dict(run.body, input=f'Technical turn {number}'))
+
+    for number in range(1, allowed + 1):
+        assert turn(number)[0] == 200
+    error(rejection, lambda: turn(allowed + 1), 429)
+    # At the new limit both the first extra turn and the final turn remain replayable.
+    for number in ((9, 16) if allowed == 16 else (allowed,)):
+        assert turn(number)[0] == 200
+    assert len(run.calls) == allowed
+    with run.store.engine.connect() as db:
+        assert db.execute(select(requests.c.state)).scalars().all() == ['complete'] * allowed
+        limits = db.execute(select(request_limits.c.max_requests, request_limits.c.max_output_tokens)).all()
+        assert limits == [(job_limit, 65_536)] * allowed
+
+
+@pytest.mark.parametrize('profile, allowed', [
+    ('video.art-studio.v1', 8),
+    ('video.joint-plan-editorial-review.v1', 6),
+    ('video.resource-plan.v2', 8),
+])
+def test_technical_planning_limit_does_not_expand_other_production_roles(execution, profile, allowed):
+    run = execution(profile=profile, max_calls_per_attempt=40)
+    for number in range(allowed):
+        assert run.proxy.respond(run.token, dict(run.body, input=str(number)))[0] == 200
+    error('model_budget_exhausted', lambda: run.proxy.respond(
+        run.token, dict(run.body, input=str(allowed))), 429)
+    assert len(run.calls) == allowed
+
+
+def test_technical_planning_sixteen_turns_keep_existing_output_pool(execution):
+    run = execution(profile='video.joint-plan-technical.v1', model='llm-trusted',
+        model_limits=dict(max_requests=16, max_output_tokens=65_536))
+    with httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_supplier_response(output_tokens=65_536)))) as source:
+        run.proxy.client = source
+        for number in (1, 2):
+            assert run.proxy.respond(run.token, dict(run.body, input=str(number)))[0] == 200
+        error('model_job_output_limit_exceeded', lambda: run.proxy.respond(
+            run.token, dict(run.body, input='3')), 429)
+
+
 @pytest.mark.parametrize('configured', range(1, 9))
 def test_film_module_honors_stricter_operator_caps_and_free_replay(execution, configured):
     run = execution(profile='video.animation-film-module.v1', max_calls_per_attempt=configured)

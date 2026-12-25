@@ -550,7 +550,7 @@ def test_staged_workbench_commits_only_verified_partial_result(tmp_path, outcome
             assert peer.count('POST', '/v1/jobs') == 1 and technical.submits == 0
 
 
-@pytest.mark.parametrize('stage, max_requests', [('creative', 24), ('technical', 8)])
+@pytest.mark.parametrize('stage, max_requests', [('creative', 24), ('technical', 16)])
 def test_staged_admission_requires_job_model_limit_capability(tmp_path, stage, max_requests):
     planning = dict(planning_fixture(), schema_version='video-joint-plan-input.v2')
     adapter = SkillProductionAdapter(lambda owner: [], None, tmp_path / 'skill-freezes.db')
