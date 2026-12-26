@@ -2719,9 +2719,12 @@ class ProductionRunStore:
                                       new_shot_previews=0, selection=material['selection']['comparison'],
                                       previous_review_id=material['review']['strength_review']['result']['clip']['review_id'])
                     if material.get('strength_plan'):
+                        plan = material['strength_plan']
                         result.update(new_professional_reviews=0, new_strength_reviews=1,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
-                                      strength_checks=len(material['strength_plan']['checks']))
+                                      strength_checks=len(plan.get('disputed', plan)['checks']))
+                        if plan.get('disputed'):
+                            result.update(disputed_strength_only=True, new_shot_previews=0)
                         if previous := material['review'].get('strength_review'):
                             result.update(full_strength_only=True, new_shot_previews=0,
                                           previous_review_id=previous['result']['clip']['review_id'])

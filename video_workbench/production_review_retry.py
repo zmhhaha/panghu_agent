@@ -71,7 +71,7 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
         return row, None, choice
     if row.get('status') == 'completed':
         from .production_context_review import expanded_plan, plan as context_plan
-        from .production_strength_review import MISSING, plan
+        from .production_strength_review import MISSING, plan, disputed_plan
         from .production_preview_choice import compare
         if row.get('context_review'):
             if not row.get('expanded_context_review') and _uncertain_context(row):
@@ -96,11 +96,16 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
                     and progress.get('comparison', {}).get('aligned_frames')
                     and _verified_clip(intent, progress['clip']))
             return row, context, None
-        require(not any(r.get('strength_review') for r in previous)
+        require(not row.get('disputed_strength_review')
+                and not any(r.get('strength_review') or r.get('disputed_strength') for r in previous)
                 and progress.get('state') == 'completed'
                 and state.get('quality_comparison', {}).get('reason') == MISSING
                 and compare(row, base, mandatory=True)['reason'] == MISSING)
         proposal = plan(row, base)
+        if not proposal:
+            _check_assessments(run, index, state, base, row)
+            if disputed := disputed_plan(row, base):
+                return row, dict(disputed=disputed), None
         require(proposal)
         return row, proposal, None
     if progress.get('target') == 'baseline':
@@ -362,6 +367,23 @@ def verified_full_strength(row, base):
             and _verified_clip(intent, result.get('clip') or {}) and full_confirmed(row))
 
 
+def _freeze_disputed(row, proposal, deadline):
+    from .production_strength_review import freeze
+    extra = freeze(row, proposal, deadline)
+    extra['intent'] = _window(extra['intent'], deadline, row['id'] + '-disputed')
+    return extra
+
+
+def verified_dispute(row, base):
+    from .production_strength_review import disputed_confirmed
+    extra = row.get('disputed_strength_review') or {}
+    intent, result = extra.get('intent') or {}, extra.get('result') or {}
+    return (base and not row.get('strength_review') and not row.get('full_strength_review')
+            and extra.get('plan') and extra == dict(
+                _freeze_disputed(row, extra['plan'], row['deadline_at']), result=result)
+            and _verified_clip(intent, result.get('clip') or {}) and disputed_confirmed(row, base))
+
+
 def _check_assessments(run, index, state, first, second):
     from .production_shot_previews import _spatial_review
     from .staged_preview_evidence import assess_preview, preview_binding
@@ -436,6 +458,7 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     state = run['items'][index]['shot_preview']
     now = time.time()
     strength = material.get('strength_plan')
+    dispute = (strength or {}).get('disputed')
     full = bool(strength and row.get('strength_review'))
     context = material.get('context_plan')
     expanded = bool(context and row.get('context_review'))
@@ -444,7 +467,9 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     old['comparison'] = state.pop('quality_comparison', None)
     new_id = row['id'] + ('-strengths' if strength else '-resume')
     baseline_only = old['review_progress'].get('target') == 'baseline'
-    if full:
+    if dispute:
+        new_id = row['id'] + '-disputed'
+    elif full:
         new_id = row['id'] + '-full-strengths'
     elif expanded:
         new_id = row['id'] + '-other-shots'
@@ -465,7 +490,9 @@ def resume_review(runs, db, run, material, expected_revision, idem):
                    if strength or context else old['review_progress']['review_id'], previous_finished_at=run['finished_at'],
                    operation_id=new_id, resumed_at=now, recordings_sha256=digest(material['recordings']),
                    prefix_sha256=digest(material['prefix']), review_seconds=REVIEW_SECONDS)
-    if full:
+    if dispute:
+        receipt.update(disputed_strength=True, plan_sha256=digest(dispute))
+    elif full:
         receipt.update(full_strength_review=True, plan_sha256=digest(strength),
                        previous_review_id=row['strength_review']['result']['clip']['review_id'],
                        prior_strength_sha256=digest(row['strength_review']))
@@ -483,7 +510,10 @@ def resume_review(runs, db, run, material, expected_revision, idem):
             receipt['empty_baseline'] = True
     receipt['sha256'] = digest(receipt)
     run.setdefault(HISTORY, []).append(receipt)
-    if full:
+    if dispute:
+        row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
+                   disputed_strength_review=_freeze_disputed(row, dispute, now + REVIEW_SECONDS))
+    elif full:
         row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
                    full_strength_review=_freeze_full_strength(row, strength, now + REVIEW_SECONDS))
     elif expanded:

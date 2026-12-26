@@ -602,7 +602,8 @@ class ProductionShotPreviews:
             state['spatial_review'] = _spatial_review(second, required)
             use_revision = state['spatial_review']['status'] == 'passed'
         else:
-            use_revision = second['status'] == 'completed' and self._prefer_revision(second)
+            use_revision = (compare(second, first)['improved'] if second.get('disputed_strength_review')
+                            else second['status'] == 'completed' and self._prefer_revision(second))
         if staged_failures:
             repaired = {beat['beat_id'] for beat in revised_assessment['beats'] if beat['beat_status'] == 'passed'}
             use_revision = (second['status'] == 'completed' and (not required or use_revision)
@@ -1057,7 +1058,7 @@ class ProductionShotPreviews:
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
             active = (row.get('review_recovery') or {}).get('baseline_intent', row['review_intent'])
-            extra = (row.get('full_strength_review') or row.get('strength_review')
+            extra = (row.get('disputed_strength_review') or row.get('full_strength_review') or row.get('strength_review')
                      or row.get('expanded_context_review') or row.get('context_review') or {})
             cancellation = self.review.cancel(extra.get('intent', active))
             if cancellation['stop_proven']:
@@ -1104,7 +1105,7 @@ class ProductionShotPreviews:
             with self.store.transaction() as db:
                 self._save(db, row)
             return
-        if extra := (row.get('full_strength_review') or row.get('strength_review')
+        if extra := (row.get('disputed_strength_review') or row.get('full_strength_review') or row.get('strength_review')
                      or row.get('expanded_context_review') or row.get('context_review')):
             result = self.review.advance(extra['intent'], raw, submit=True)
             with self.store.transaction() as db:

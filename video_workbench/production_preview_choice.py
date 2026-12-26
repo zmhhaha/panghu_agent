@@ -54,6 +54,11 @@ def compare(second, first=None, *, mandatory=False):
         return {k:v['status'] for k,v in r.get('aesthetics', {}).items() if v['status'] != 'insufficient_evidence'}
 
     followup = {}
+    dispute = second.get('disputed_strength_review')
+    if dispute:
+        from .production_review_retry import verified_dispute
+        if not verified_dispute(second, first):
+            return keep('争议亮点完整核对未通过')
     complete = second.get('full_strength_review')
     if complete:
         from .production_review_retry import verified_full_strength
@@ -63,7 +68,7 @@ def compare(second, first=None, *, mandatory=False):
         if not prior:
             continue
         from .production_creative_revision import POLICY_REVISION, lost_strengths
-        if second.get('creative_revision_policy') == POLICY_REVISION and lost_strengths(prior, new):
+        if not dispute and second.get('creative_revision_policy') == POLICY_REVISION and lost_strengths(prior, new):
             from .production_strength_review import MISSING, confirmed
             if not complete and not confirmed(second, prior, new):
                 return keep(MISSING)
@@ -97,7 +102,7 @@ def compare(second, first=None, *, mandatory=False):
             return keep('补查发现原有美学亮点下降')
         after += 10 * len(findings) + sum(axes(new)[k] == 'positive' and axes(followup).get(k) == 'advisory'
                                           for k in common)
-    better = after < before or (mandatory and not findings and after == before)
+    better = after < before or (mandatory and not findings and not dispute and after == before)
     choice = dict(improved=better, reason=('必检项修复且综合评价未下降' if mandatory else '同时间点综合评价改善')
                 if better else '综合评价未改善', before=before, after=after, dimensions=common)
     if findings:
@@ -107,4 +112,7 @@ def compare(second, first=None, *, mandatory=False):
         choice['context_review_id'] = context['review_id']
     if complete:
         choice['full_strength_review_id'] = complete['result']['clip']['review_id']
+    if dispute:
+        choice['disputed_review_id'] = dispute['result']['clip']['review_id']
+        choice['advisory_dimensions'] = sorted(k for k in common if axes(new)[k] == 'advisory')
     return choice

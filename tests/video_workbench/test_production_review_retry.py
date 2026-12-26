@@ -796,6 +796,45 @@ def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation
         assert not compare(bad, f.original, mandatory=True)['improved']
 
 
+def test_disputed_axis_keeps_advisory_penalty_after_authenticated_recheck(different_citations):
+    f = different_citations
+    row = f.revised
+    first = f.original['review_progress']['clip']
+    first['aesthetics']['composition'].update(status='visible_harm', suggestion='Check the desk.')
+    current = row['review_progress']['clip']
+    current['aesthetics']['composition'].update(status='advisory', suggestion='Compare the desk edge.')
+    for report in (first, current, row['review_progress']['comparison']['baseline']):
+        for frame in report['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, f.original)
+        f.previews._save(db, row)
+    pending = f.preflight()
+    assert pending['eligible'] and pending['disputed_strength_only'] and pending['new_strength_reviews'] == 1
+    assert pending['new_shot_previews'] == pending['new_professional_reviews'] == pending['new_scene_modules'] == 0
+    def recheck(request, raw, *, submit):
+        f.calls.append(request)
+        clip = _positive_report(request, 'clip', 10, [])
+        for frame in clip['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+        clip['aesthetics']['composition']['frame_ids'] = ['clip-10', 'clip-23']
+        clip['visual_checks'] = [dict(id='retain_composition', frame_ids=['clip-10','clip-23'],
+                                     status='passed', reason='Both views verified.')]
+        return dict(state='completed', clip=clip, comparison=None)
+    f.previews.review.advance = recheck
+    result = f.runs.retry_module('owner', 'run', f.revision, 'disputed-only')
+    assert f.runs.retry_module('owner', 'run', f.revision, 'disputed-only') == result
+    f.previews.tick()
+    final = f.previews.get('owner', 'run', 'revised')
+    assert len(f.calls) == 1 and f.calls[0]['operation_id'] == 'revised-disputed'
+    assert final['review_progress'] == row['review_progress']
+    choice = compare(final, f.original, mandatory=True)
+    assert choice['improved'] and choice['after'] == 1 and choice['advisory_dimensions'] == ['composition']
+    assert not compare(final)['improved']
+    final['disputed_strength_review']['result']['clip']['visual_checks'][0]['status'] = 'insufficient_evidence'
+    assert not compare(final, f.original, mandatory=True)['improved']
+
+
 def test_selection_only_reuses_terminal_media_and_evidence(closed_strength_review, monkeypatch):
     f = closed_strength_review
     before = f.snapshot()

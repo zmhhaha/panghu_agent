@@ -133,7 +133,7 @@ def _complete_clock(report):
     return clock
 
 
-def _retention_results(new, extra):
+def _retention_results(new, extra, *, disputed_axis=None):
     """Both the check and the aesthetic opinion must cite every requested position."""
     result, proposal = extra['result'], extra['plan']
     report = result['clip']
@@ -144,11 +144,12 @@ def _retention_results(new, extra):
             or any(not new.get(k) or report.get(k) != new[k] for k in SKILLS)
             or set(report['aesthetics']) != set(new['aesthetics'])):
         return {}
-    for review in (new, report):
+    for review, advisory in ((new, disputed_axis), (report, None)):
         if (review['state'] != 'completed' or review['stop_proven'] is not True or review['issues'] != []
                 or not review.get('model_frame_receipt_sha256')
-                or any(a['status'] != 'positive' or not a['frame_ids'] or None in _times(clock, a)
-                       for a in review['aesthetics'].values())):
+                or any(a['status'] != ('advisory' if k == advisory else 'positive')
+                       or not a['frame_ids'] or None in _times(clock, a)
+                       for k, a in review['aesthetics'].items())):
             return {}
     required = validate_required_visual_checks(proposal['checks'])
     checks = {c['id']: c for c in validate_visual_checks(report['visual_checks'], clock, required)}
@@ -250,5 +251,99 @@ def full_confirmed(row):
                 return False
         statuses = _retention_results(new, extra)
         return statuses == {key: 'passed' for key in pending}
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
+        return False
+
+
+def _disputed_axis(original, old, new):
+    """Only one advisory can be rechecked, where the two original verdicts disagree."""
+    if any(set(r['aesthetics']) != set(new['aesthetics']) for r in (original, old)):
+        return None
+    keys = [k for k, a in new['aesthetics'].items() if a['status'] != 'positive']
+    if len(keys) != 1:
+        return None
+    key = keys[0]
+    pair = {r['aesthetics'][key]['status'] for r in (original, old)}
+    if (pair in ({'positive', 'visible_harm'}, {'positive', 'advisory'})
+            and new['aesthetics'][key]['status'] == 'advisory'):
+        return key
+    return None
+
+
+def _disputed_plan(row, base):
+    progress = row['review_progress']
+    old, new = progress['comparison']['baseline'], progress['clip']
+    original = base['review_progress']['clip']
+    axis = _disputed_axis(original, old, new)
+    if (not axis or row.get('strength_review') or row.get('full_strength_review')
+            or progress['state'] != 'completed' or base['review_progress']['state'] != 'completed'
+            or new['issues'] != [] or any(c['status'] == 'needs_revision' for c in new.get('visual_checks', ()))
+            or not original.get('source') or original['source'] != old['source']):
+        return {}
+    clock = _complete_clock(new)
+    before = _complete_clock(original)
+    aligned = _complete_clock(old)
+    if (list(clock.values()) != row['review_intent']['frame_indices']
+            or list(clock.values()) != list(aligned.values())
+            or len(progress['comparison']['aligned_frames']) != len(clock)
+            or ProductionClipReview._comparison(new, old)['aligned_frames'] != progress['comparison']['aligned_frames']):
+        return {}
+    for review in (original, old, new):
+        if (review['state'] != 'completed' or review['stop_proven'] is not True
+                or not review.get('model_frame_receipt_sha256')
+                or any(not new.get(k) or review[k] != new[k] for k in SKILLS)):
+            return {}
+    # The first assessment may use other sample IDs. Match original images by time.
+    hashes = {before[f['frame_id']]: f.get('sha256') for f in original['frames']}
+    if any(f.get('sha256') != hashes[n] for f in old['frames']
+           if (n := aligned[f['frame_id']]) in hashes):
+        return {}
+
+    ids = {n: k for k, n in clock.items()}
+    differences = {}
+    for key, current in new['aesthetics'].items():
+        if not current['frame_ids'] or None in _times(clock, current):
+            return {}
+        positions, observations = set(), []
+        for label, review, times in (('原片初评', original, before), ('原片同帧复评', old, aligned),
+                                     ('修订主评', new, clock)):
+            opinion = review['aesthetics'][key]
+            if key != axis and (review is new or opinion['status'] != 'positive'):
+                continue
+            cites = _times(times, opinion)
+            if not cites or not cites.issubset(ids) or not opinion['evidence'].strip():
+                return {}
+            positions.update(cites)
+            note = f"{label}（{opinion['status']}）{opinion['evidence']}"
+            if review is new:
+                if not opinion['suggestion'].strip():
+                    return {}
+                targets = '、'.join(ids[n] for n in sorted(cites))
+                note += f"\n原建议涉及 {targets}。{opinion['suggestion']} 请依据画面独立判断，保留异议。"
+            observations.append(note)
+        if positions:
+            differences[key] = dict(positions=sorted(positions), observations=observations)
+    return _full_checks(differences, clock)
+
+
+def disputed_plan(row, base):
+    """Keep the frozen clock and cite both sides of a single disputed aesthetic axis."""
+    try:
+        return _disputed_plan(row, base)
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
+        return {}
+
+
+def disputed_confirmed(row, base):
+    """Require positive double citations without changing the main review or its score."""
+    try:
+        proposal = disputed_plan(row, base)
+        extra = row['disputed_strength_review']
+        if not proposal or proposal != extra['plan']:
+            return False
+        new = row['review_progress']['clip']
+        axis = _disputed_axis(base['review_progress']['clip'], row['review_progress']['comparison']['baseline'], new)
+        statuses = _retention_results(new, extra, disputed_axis=axis)
+        return statuses == {k: 'passed' for k in proposal['differences']}
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
         return False
