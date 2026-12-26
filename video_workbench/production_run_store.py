@@ -256,6 +256,8 @@ class ProductionRunStore:
             result['module_retries'] = deepcopy(run['module_retries'])
         if 'recorded_preparation_retries' in run:
             result['recorded_preparation_retries'] = deepcopy(run['recorded_preparation_retries'])
+        if 'failed_correction_retries' in run:
+            result['failed_correction_retries'] = deepcopy(run['failed_correction_retries'])
         if 'module_completion_recoveries' in run:
             result['module_completion_recoveries'] = deepcopy(run['module_completion_recoveries'])
         if 'word_keywords' in run:
@@ -2511,12 +2513,15 @@ class ProductionRunStore:
         """Retry stopped deadline work or one narrowly verified module failure."""
         from .production_module_reuse import _child
         from . import recorded_preparation_retry as recorded
+        from . import production_correction_retry as correction
 
         require(type(expected_revision) is int and expected_revision >= 1)
         require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
         with self.store.lock, self.store.transaction() as db:
             candidate = self._read(db, run_id, owner)
             if existing := recorded.replay(self, db, candidate, expected_revision, idem):
+                return existing
+            if existing := correction.replay(self, db, candidate, expected_revision, idem):
                 return existing
             terminal = candidate.get('error') == 'agent_failed' and candidate.get('phase') == 'module'
             from .production_module_completion import is_late_collection
@@ -2534,6 +2539,8 @@ class ProductionRunStore:
             retries = run.get('module_retries', [])
             if existing := recorded.replay(self, db, run, expected_revision, idem):
                 return existing
+            if existing := correction.replay(self, db, run, expected_revision, idem):
+                return existing
             for receipt in retries:
                 if receipt['request_id'] == idem:
                     require(receipt['expected_revision'] == expected_revision, 'idempotency_conflict', 409)
@@ -2543,6 +2550,8 @@ class ProductionRunStore:
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
             if run.get('error') in recorded.ERRORS:
                 return recorded.resume(self, db, run, project, expected_revision, idem)
+            if run.get('error') == correction.ERROR:
+                return correction.resume(self, db, run, project, expected_revision, idem)
             from .production_recording_reuse import PREPARATION_ERRORS, SCHEMA, resume_preparation, verify_before_admission
             if run.get('error') in PREPARATION_ERRORS:
                 return resume_preparation(self, db, run, project, expected_revision, idem)
@@ -2609,6 +2618,7 @@ class ProductionRunStore:
     def module_retry_preflight(self, owner, run_id):
         """Read local recovery custody without initialization, migration or admission."""
         from . import recorded_preparation_retry as recorded
+        from . import production_correction_retry as correction
         from contextlib import closing
         from pathlib import Path
         from .production_recording_reuse import inspect_preparation
@@ -2633,7 +2643,10 @@ class ProductionRunStore:
                 project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
                 admission_readiness_checked=False,submissions=0,new_recordings=0,eligible=False)
             try:
-                inspect = recorded.inspect if run.get('error') in recorded.ERRORS else inspect_preparation
+                if run.get('error') == correction.ERROR:
+                    inspect = correction.inspect
+                else:
+                    inspect = recorded.inspect if run.get('error') in recorded.ERRORS else inspect_preparation
                 material=inspect(self,db,run,project)
             except ServiceError as error:
                 if error.status==404:raise
@@ -2645,6 +2658,10 @@ class ProductionRunStore:
                 modules=material['prefix'],source_configuration_sha256=material['source_configuration']['sha256'],
                 target_configuration_sha256=material['target_configuration']['sha256'],
                 new_scene_modules=len(run['items'])-material['index'],whole_film_renders=1)
+            if run.get('error') == correction.ERROR:
+                preview = run['items'][material['index']]['shot_preview']
+                result.update(new_scene_modules=0, new_correction_modules=1, whole_film_renders=0,
+                              previous_operation_id=preview['correction_operation_id'])
             if child := material['failed_child']:
                 result.update(previous_operation_id=child['id'], previous_operation_sha256=digest(child))
             return result

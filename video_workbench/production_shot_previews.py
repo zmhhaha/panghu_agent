@@ -12,6 +12,7 @@ from agent_service.contracts import ServiceError, digest
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
 from .production_preview_choice import compare
+from .production_correction_retry import correction_key
 from .production_creative_revision import (
     POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, partition_findings, positive_evidence, append_optional_text)
 from .production_layer_revision import prepare, target
@@ -342,6 +343,8 @@ class ProductionShotPreviews:
         if state['selected_version_id'] is not None:
             return False
         first = self.get(run['owner'], run['id'], state['preview_id'])
+        if state.get('correction_retry_key'):
+            return self._retry_correction(runs, run, index, item, first)
         if first.get('creative_revision_policy') == POLICY_REVISION:
             state['creative_revision_policy'] = POLICY_REVISION
         if run.get('staged_review') and 'staged_review_binding' not in first:
@@ -417,7 +420,7 @@ class ProductionShotPreviews:
                 state.update(status='needs_input', error='revision_symptom_evidence_missing',
                              revision_evidence=selection)
                 return False
-        key = 'shot-preview:' + first['id'] + ':correction'
+        key = correction_key(state, first['id'])
         if repair and first['status'] == 'completed' and not any(i.get('module_version_id') for i in run['items'][index+1:]):
             if not state.get('revision_attempt_id') and not self._reserve_revision(run, item, first, observations, key):
                 return False
@@ -507,6 +510,15 @@ class ProductionShotPreviews:
                 request['instruction'] = append_optional_text(request['instruction'], SCOPE_GUIDANCE, limit=limit)
             self._start_correction(run, item, first, request, key)
             return True
+        return self._follow_correction(runs, run, index, item, first, child)
+
+    def _follow_correction(self, runs, run, index, item, first, child):
+        state = item['shot_preview']
+        required = run['frozen']['scenes'][index].get('spatial_review', [])
+        staged = state.get('staged_review') or {}
+        staged_failures = [beat for beat in staged.get('beats', ()) if beat['beat_status'] == 'needs_revision']
+        observations = state['revision_issues']
+        mandatory_quality = first.get('creative_revision_policy') == POLICY_REVISION and bool(observations)
         state['correction_operation_id'] = child['id']
         if child['status'] not in TERMINAL or child.get('stop_proven') is not True:
             state['status'] = 'correcting'
@@ -622,18 +634,69 @@ class ProductionShotPreviews:
             state.update(status='needs_input', error='creative_revision_required_unresolved')
         return False
 
+    def _retry_correction(self, runs, run, index, item, first):
+        # The failed operation owns the exact author request and sampled bytes.
+        # A retry must never reselect frames or rebuild the instruction.
+        state = item['shot_preview']
+        owner = run['owner']
+        key = correction_key(state, first['id'])
+        if not (first['id'] == state['preview_id'] and first['status'] == 'completed'
+                and first.get('creative_revision_policy') == POLICY_REVISION and state.get('revision_issues')
+                and first['version_id'] == state['original_version_id'] == item['module_version_id']
+                and first['original_film_sha256'] == run['film_sha256']
+                and 'cut_placement' not in item and not item.get('overlay')):
+            raise ServiceError('production_correction_retry_source_changed', 409)
+        child = self._module(owner, key)
+        if child is not None:
+            if not (child['request_key'] == key and child['project_id'] == run['project_id']
+                    and child['scene_id'] == item['scene_id'] and child['id'] != state['correction_retry_source_id']
+                    and child['request_sha256'] == state['correction_retry_request_sha256']
+                    and (not state.get('correction_retry_requires_budget') or state.get('revision_attempt_id'))):
+                raise ServiceError('production_correction_retry_binding_mismatch', 409)
+            return self._follow_correction(runs, run, index, item, first, child)
+
+        failed = self.film.creation.operation('module', state['correction_retry_source_id'], owner)
+        request = failed.get('request')
+        if not (failed['id'] == state['correction_retry_source_id'] and failed['kind'] == 'module'
+                and failed['owner'] == owner and failed['project_id'] == run['project_id']
+                and failed['scene_id'] == item['scene_id'] and failed['request_key'] != key
+                and failed['status'] == 'failed' and failed.get('stop_proven') is True
+                and not failed.get('version_id') and not failed.get('cancel_requested')
+                and request and digest(request) == failed['request_sha256'] == state['correction_retry_request_sha256']
+                and request.get('base_module_version_id') == first['version_id']
+                and request.get('current_scene_index') == index and request.get('film_sha256') == run['film_sha256']
+                and request.get('expected_revision') == state['correction_revision']):
+            raise ServiceError('production_correction_retry_source_changed', 409)
+        evidence = self.film.creation.module_revision_evidence(owner, failed['id'])
+        manifest = evidence['manifest']
+        if not (manifest == failed.get('revision_evidence')
+                and digest(manifest) == state['correction_retry_evidence_sha256']
+                and manifest['source'] == self._correction_source(run, item, first)):
+            raise ServiceError('production_correction_retry_evidence_changed', 409)
+        if not self._reserve_revision(run, item, first, state['revision_issues'], key):
+            return False
+        if state.get('revision_attempt_id'):
+            state['correction_retry_requires_budget'] = True
+            runs._save(run)
+        self.film.start_module(owner, run['project_id'], item['scene_id'], request, key, revision_evidence=evidence)
+        return True
+
     def _reserve_revision(self, run, item, first, observations, key):
         budgets = getattr(self, 'budgets', None)
-        if budgets is None:
-            return True
         state = item['shot_preview']
         scene = item['scene_id']
+        budget = None
         try:
-            budget = budgets.get(run['owner'], run['project_id'], scene)
+            if budgets is not None:
+                budget = budgets.get(run['owner'], run['project_id'], scene)
         except ServiceError as exc:
-            if exc.code == 'production_revision_budget_not_found':
-                return True
-            raise
+            if exc.code != 'production_revision_budget_not_found':
+                raise
+        if budget is None:
+            if state.get('correction_retry_requires_budget'):
+                state.update(status='needs_input', error='production_revision_budget_not_found')
+                return False
+            return True
         # A configured monetary limit needs an explicit reservation per attempt.
         cost = budget['limits'].get('reservation_micros')
         if not cost:
@@ -671,6 +734,14 @@ class ProductionShotPreviews:
     def _prefer_revision(second):
         return compare(second)['improved']
 
+    @staticmethod
+    def _correction_source(run, item, first):
+        return dict(run_id=run['id'], scene_id=item['scene_id'], module_version_id=first['version_id'],
+            film_sha256=first['original_film_sha256'], preview_id=first['id'], preview_sha256=first['clip']['sha256'],
+            preview_snapshot_sha256=first['snapshot_sha256'],
+            sampling_manifest_sha256=first['review_progress']['clip']['sampling_manifest_sha256'],
+            frame_window=first['snapshot_manifest']['frame_window'])
+
     def _start_correction(self, run, item, first, request, key):
         from agent_service.film_revision_evidence import freeze_revision_evidence
         output = first['review_progress']
@@ -693,11 +764,7 @@ class ProductionShotPreviews:
             blocking_unassessed_issue_indices=selection['blocking_unassessed_issue_indices'],
             insufficient_evidence_issue_indices=selection['insufficient_evidence_issue_indices'])
         frames = self.review.author_frames(first['review_intent'], output, frame_ids=frame_ids or None)
-        source = dict(run_id=run['id'], scene_id=item['scene_id'], module_version_id=first['version_id'],
-            film_sha256=first['original_film_sha256'], preview_id=first['id'], preview_sha256=first['clip']['sha256'],
-            preview_snapshot_sha256=first['snapshot_sha256'],
-            sampling_manifest_sha256=output['clip']['sampling_manifest_sha256'],
-            frame_window=first['snapshot_manifest']['frame_window'])
+        source = self._correction_source(run, item, first)
         evidence = freeze_revision_evidence(source=source, frames=[
             {key: row[key] for key in ('frame_id', 'time_seconds', 'sha256', 'raw')} for row in frames])
         options = dict(revision_evidence=evidence)
@@ -730,7 +797,7 @@ class ProductionShotPreviews:
                         else:
                             pending = True
                         self._save(db, row)
-            child = self._module(run['owner'], 'shot-preview:' + first + ':correction')
+            child = self._module(run['owner'], correction_key(state, first))
             if child is not None and child.get('stop_proven') is not True:
                 self.film.cancel_module(run['owner'], child['id'])
                 pending = True
