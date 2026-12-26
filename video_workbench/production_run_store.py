@@ -44,6 +44,7 @@ FILM_RENDERER = 'hyperframes-film'
 SILENT_FILM_CLOCK = 'video.hyperframes-film-clock.v1'
 RESOURCE_PLAN_SECONDS = 7200
 MAX_RUN_BYTES = 1024 * 1024
+MAX_RECORDING_FIRST_UPDATE_BYTES = 2 * 1024 * 1024
 RUN_GROWTH_RESERVE_BYTES = 64 * 1024
 
 
@@ -56,11 +57,27 @@ def packed(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def _pack_run(run, *, reserve_growth=False):
+def _same_recording_adoption(db, run):
+    """Only extend a journal that was already admitted with the same frozen recordings."""
+    def receipt(doc):
+        return ((doc.get('frozen') or {}).get('joint_plan') or {}).get('recording_adoption')
+
+    adopted = receipt(run)
+    if not isinstance(adopted, dict) or not adopted:
+        return False
+    row = db.execute('SELECT document FROM production_runs WHERE id=?', (run['id'],)).fetchone()
+    return row is not None and receipt(json.loads(row[0])) == adopted
+
+
+def _pack_run(run, *, reserve_growth=False, update_db=None):
     """Measure the full UTF-8 journal, keeping room for later updates at admission."""
     raw = packed(run)
     limit = MAX_RUN_BYTES - (RUN_GROWTH_RESERVE_BYTES if reserve_growth else 0)
-    require(len(raw.encode('utf-8')) <= limit, 'production_run_storage_limit', 413)
+    size = len(raw.encode('utf-8'))
+    if (not reserve_growth and update_db is not None and MAX_RUN_BYTES < size <= MAX_RECORDING_FIRST_UPDATE_BYTES
+            and _same_recording_adoption(update_db, run)):
+        limit = MAX_RECORDING_FIRST_UPDATE_BYTES
+    require(size <= limit, 'production_run_storage_limit', 413)
     return raw
 
 
@@ -587,7 +604,7 @@ class ProductionRunStore:
 
     @staticmethod
     def _write(db, run):
-        raw = _pack_run(run)
+        raw = _pack_run(run, update_db=db)
         db.execute('UPDATE production_runs SET document=? WHERE id=?', (raw, run['id']))
 
     def _save(self, run):
