@@ -2570,7 +2570,12 @@ class ProductionRunStore:
                                   (owner, run['project_id'], run_id)):
                 require(not self._unfinished(json.loads(row[0])), 'production_run_in_progress', 409)
             self._require_idle_project_children(db, run['project_id'])
-            self._require_recovery_recordings(db, run)
+            adopted_recordings = (run['frozen'].get('joint_plan') or {}).get('recording_adoption')
+            if adopted_recordings:
+                from .production_recording_reuse import _recordings, _prefix
+                _recordings(self, db, run)
+            else:
+                self._require_recovery_recordings(db, run)
             verify_before_admission(self, db, run)
 
             index = next((i for i, item in enumerate(run['items']) if not item.get('module_version_id')), None)
@@ -2594,13 +2599,16 @@ class ProductionRunStore:
                     and child['created_at'] < child['deadline_at'] <= child['finished_at']
                     and child['next_cancel_at'] > child['deadline_at'],
                     'production_run_module_deadline_stop_unverified', 409)
-            for previous in range(index):
-                prior_item = run['items'][previous]
-                prior_child = _child(db, run, run['intents'].get('module:' + str(previous)))
-                require(prior_child['status'] == 'completed' and prior_child['id'] == prior_item['module_operation_id']
-                        and prior_child['version_id'] == prior_item['module_version_id']
-                        and prior_child['input_sha256'] == prior_item['module_input_sha256'],
-                        'production_run_module_binding_mismatch', 409)
+            if adopted_recordings:
+                _prefix(self, db, run, index)
+            else:
+                for previous in range(index):
+                    prior_item = run['items'][previous]
+                    prior_child = _child(db, run, run['intents'].get('module:' + str(previous)))
+                    require(prior_child['status'] == 'completed' and prior_child['id'] == prior_item['module_operation_id']
+                            and prior_child['version_id'] == prior_item['module_version_id']
+                            and prior_child['input_sha256'] == prior_item['module_input_sha256'],
+                            'production_run_module_binding_mismatch', 409)
 
             immutable_request = {key: value for key, value in child['request'].items() if key != 'expected_revision'}
             key = 'production-run:' + run_id + ':' + name + ':retry:' + uuid4().hex

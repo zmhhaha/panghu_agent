@@ -40,7 +40,7 @@ def replay(runs, db, run, expected_revision, idem):
     return None
 
 
-def _evidence(db, run, index, state, child):
+def _evidence(db, run, index, state, child, *, base_version_id=None):
     item = run['items'][index]
     row = db.execute('SELECT document,video FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
                      (state['preview_id'], run['owner'], run['id'])).fetchone()
@@ -51,7 +51,8 @@ def _evidence(db, run, index, state, child):
             and preview['index'] == index and preview['scene_id'] == item['scene_id']
             and preview['project_id'] == run['project_id'] and preview['run_id'] == run['id']
             and preview['original_film_sha256'] == run['film_sha256']
-            and preview['version_id'] == item['module_version_id'] == state['original_version_id']
+            and preview['version_id'] == state['original_version_id']
+            and preview['version_id'] == (item['module_version_id'] if base_version_id is None else base_version_id)
             and hashlib.sha256(row[1]).hexdigest() == preview['clip']['sha256'])
     manifest = child.get('revision_evidence')
     require(manifest and manifest.get('source') == dict(

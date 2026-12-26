@@ -1104,6 +1104,10 @@ class FilmCreationStore:
                 core = attach_structured_recording_predecessor_appearance(core, predecessor_package,
                                                                          placed_module=placed_module)
             framing_evidence = attach_first_author_framing(core, framing_boundary)
+            if (art_lock is None and resource_dependencies and 'art_direction' in core
+                    and self.configuration['profile_revision'] == '4' and not character_study(core)):
+                from .production_terminal_module_retry import inherited_preview_sources
+                core = inherited_preview_sources(core, project_id, available_assets)
             if base_reference is not None or 'art_direction' in core:
                 require(len(canonical_bytes(core)) <= MAX_TASK_BYTES,
                     'film_creation_base_module_input_too_large', 413)

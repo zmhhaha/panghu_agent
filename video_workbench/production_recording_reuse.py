@@ -93,6 +93,15 @@ def child_configuration(run,phase,index=None):
 def _recordings(runs,db,run):
     from .audio_store import narration_binding
     from .speech import inspect_wav
+    if (run['frozen'].get('joint_plan') or {}).get('recording_adoption'):
+        from .recorded_preparation_retry import _recordings as adopted_recordings
+        require(not any(key.startswith('audio:') or intent.get('phase') == 'audio'
+                        for key, intent in run['intents'].items()), 'production_run_audio_binding_mismatch')
+        project = runs.store._project(db, run['owner'], run['project_id'])
+        recordings = adopted_recordings(runs, db, run, project)
+        config = runs._film_service().configuration
+        _verify_same_configuration_recording_ledger(runs, run, _recording_plan(run), config, config)
+        return recordings
     runs._require_recovery_recordings(db,run)
     result=[]
     for index,(item,scene) in enumerate(zip(run['items'],run['frozen']['scenes'])):
@@ -125,13 +134,17 @@ def _recordings(runs,db,run):
     return result
 
 
-def _bound_module_child(db,run,intent,configuration_sha256):
+def _bound_module_child(db,run,intent,configuration_sha256, *, revision=False):
     row=db.execute('SELECT id,owner,project_id,scene_id,idem,request_hash,document FROM film_module_operations WHERE owner=? AND idem=?',
         (run['owner'],intent['key'])).fetchone()
     require(row is not None)
     child=json.loads(row[6]);index=intent['index'];configuration=child.get('configuration')
+    identity = dict(project_id=run['project_id'], scene_id=run['items'][index]['scene_id'], request=child['request'])
+    if revision:
+        require(child.get('revision_evidence'))
+        identity['revision_evidence_sha256'] = digest(child['revision_evidence'])
     require(tuple(row[:5])==(child.get('id'),run['owner'],run['project_id'],run['items'][index]['scene_id'],intent['key'])
-        and row[5]==digest(dict(project_id=run['project_id'],scene_id=run['items'][index]['scene_id'],request=child['request']))
+        and row[5]==digest(identity)
         and child.get('owner')==run['owner'] and child.get('project_id')==run['project_id']
         and child.get('scene_id')==run['items'][index]['scene_id'] and child.get('kind')=='module'
         and child.get('request_key')==intent['key']
@@ -184,16 +197,103 @@ def _prepared_child(runs, db, run, intent, configuration, request):
     return child
 
 
+def _selected_revision(db, run, index, original, service):
+    """Follow a selected correction without replacing the original dispatch intent."""
+    from .production_correction_retry import _evidence, _history
+    from .production_preview_choice import compare
+    from .staged_preview_evidence import assess_preview, preview_binding
+
+    item = run['items'][index]
+    state = item.get('shot_preview') or {}
+    require(state.get('status') == 'completed' and state.get('preview_id') and state.get('revised_preview_id')
+            and state.get('original_version_id') == original['version_id']
+            and state.get('selected_version_id') == item['module_version_id']
+            and state.get('correction_operation_id') == item['module_operation_id']
+            and not state.get('revision_history') and state.get('revision_evidence'))
+    adopted = (run.get('production_scope') or {}).get('adopted', {})
+    if item['scene_id'] in adopted:
+        require(all(adopted[item['scene_id']].get(k) == item[k]
+                    for k in ('module_version_id', 'module_sha256', 'module_package_sha256')))
+
+    def preview(identity, version, baseline):
+        row = db.execute('SELECT document,video FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
+                         (identity, run['owner'], run['id'])).fetchone()
+        require(row and row[1])
+        doc = json.loads(row[0])
+        require(doc.get('id') == identity and doc.get('index') == index and doc.get('owner') == run['owner']
+                and doc.get('scene_id') == item['scene_id'] and doc.get('version_id') == version
+                and doc.get('project_id') == run['project_id'] and doc.get('run_id') == run['id']
+                and doc.get('baseline_id') == baseline and doc.get('original_film_sha256') == run['film_sha256']
+                and doc.get('status') == 'completed' and doc.get('stop_proven') is True
+                and not doc.get('cancel_requested')
+                and (doc.get('clip') or {}).get('sha256') == hashlib.sha256(row[1]).hexdigest())
+        return doc
+
+    first = preview(state['preview_id'], original['version_id'], None)
+    second = preview(state['revised_preview_id'], item['module_version_id'], first['id'])
+    choice = compare(second, first, mandatory=True)
+    require(choice['improved'] and state.get('quality_comparison') == choice)
+    binding = preview_binding(run, index)
+    if binding:
+        require(second.get('staged_review_binding') == binding)
+        assessment, evidence = assess_preview(binding, second)
+        require(evidence and assessment == state.get('staged_review') == state.get('revised_staged_review')
+                and assessment.get('status') == 'passed')
+    key = 'shot-preview:' + first['id'] + ':correction'
+    failed_id = state.get('correction_retry_source_id')
+    if failed_id:
+        retry_key = key + ':retry:' + failed_id
+        receipts = [r for r in _history(run) if r['index'] == index and r['previous_operation_id'] == failed_id]
+        require(len(receipts) == 1 and receipts[0]['new_key'] == state.get('correction_retry_key') == retry_key
+                and receipts[0]['previous_key'] == key)
+        failed = _bound_module_child(db, run, dict(index=index, key=key,
+            request_sha256=state.get('correction_retry_request_sha256')), original['configuration_sha256'], revision=True)
+        require(failed['id'] == failed_id and digest(failed) == receipts[0]['previous_operation_sha256']
+                and failed['status'] == 'failed' and failed.get('error') == 'agent_failed'
+                and not failed.get('version_id') and digest(failed['revision_evidence']) ==
+                state.get('correction_retry_evidence_sha256'))
+        key = retry_key
+    else:
+        require(not state.get('correction_retry_key'))
+    row = db.execute('SELECT document FROM film_module_operations WHERE id=? AND owner=? AND idem=?',
+                     (item['module_operation_id'], run['owner'], key)).fetchone()
+    require(row)
+    child = _bound_module_child(db, run, dict(index=index, key=key,
+        request_sha256=json.loads(row[0])['request_sha256']), original['configuration_sha256'], revision=True)
+    require(child['status'] == 'completed' and child.get('error') is None
+            and child.get('version_id') == item['module_version_id']
+            and child['request'].get('base_module_version_id') == original['version_id']
+            and child['request']['expected_revision'] == state.get('correction_revision')
+            and child['request'].get('predecessor_version_id') == original['request'].get('predecessor_version_id')
+            and child['request'].get('film') == run['film'] and child['request'].get('current_scene_index') == index)
+    if failed_id:
+        require(failed['request'] == child['request'] and failed['revision_evidence'] == child['revision_evidence'])
+    base = service.module_reuse_material(db, run['owner'], original['version_id'])
+    version, package = base['version'], base['package']
+    require(version['operation_id'] == original['id'] and version['scene_id'] == item['scene_id']
+            and version['project_id'] == run['project_id'] and version['id'] == original['version_id']
+            and original['document'] == package['input_document'] and original['input_sha256'] == package['input_sha256']
+            and digest(package) == version['package_sha256']
+            and child['document'].get('base_module') == package['result']['module']
+            and child.get('base_module_reference') == dict(version_id=version['id'],
+                package_sha256=version['package_sha256'], input_sha256=package['input_sha256'],
+                result_sha256=package['result_sha256']))
+    _evidence(db, run, index, state, child, base_version_id=original['version_id'])
+    return child
+
+
 def _prefix(runs,db,run,count,source_configuration=None,*,creation=None):
     from .creative_film_module_contract import predecessor_from_package
     from .hyperframes_film_project import module_identity
-    entries=[];previous=None
+    entries=[];previous=None;previous_assets={}
     for index in range(count):
         item=run['items'][index];intent=run['intents']['module:'+str(index)]
         expected = source_configuration['sha256'] if source_configuration is not None else child_configuration(run,'module',index)
         child=_module_child(db,run,intent,expected)
         configuration = source_configuration if source_configuration is not None else child['configuration']
         service = creation if creation is not None else runs._film_service()
+        if child['id'] != item['module_operation_id']:
+            child = _selected_revision(db, run, index, child, service)
         material=service.module_reuse_material(db,run['owner'],item['module_version_id'])
         version,package,assets=(material[k] for k in ('version','package','assets'))
         document,module=package['input_document'],package['result']['module'];context=document['film_context']
@@ -214,8 +314,13 @@ def _prefix(runs,db,run,count,source_configuration=None,*,creation=None):
             and document['scene']['audio_sha256']==item['audio_sha256']
             and document['constraints']['runtime_identity']==configuration['runtime_capabilities']['runtime_identity']
             and module_identity(module)==item['module_sha256'] and module['engine']==item['module_engine'])
+        # A shot without a cast of its own can carry the previous shot's
+        # immutable art manifest. Only resolve bytes from its verified dependency.
+        if entries and entries[-1]['operation_id'] in child.get('resource_dependencies', ()):
+            assets = {**previous_assets, **assets}
         require(all(name in assets and hashlib.sha256(assets[name]).hexdigest()==checksum
             for name,checksum in document['assets'].items()))
+        previous_assets = {name: assets[name] for name in document['assets']}
         delivery=package['skill_delivery'];binding=run.get('library_binding')
         require(delivery['recipient_owner']==run['owner'] and delivery['consumer_id']=='video-film-module:'+child['id'])
         if binding is not None:

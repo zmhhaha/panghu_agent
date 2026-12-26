@@ -58,12 +58,14 @@ def _reviewed_in_batch(db, run, previous, current):
     item = run['items'][previous]
     state = item['shot_preview']
     binding = preview_binding(run, previous)
-    require(binding and state.get('preview_id') and (state.get('staged_review') or {}).get('status') == 'passed')
+    preview_id = (state.get('revised_preview_id') if state.get('original_version_id', item['module_version_id']) != item['module_version_id']
+                  else state.get('preview_id'))
+    require(binding and preview_id and (state.get('staged_review') or {}).get('status') == 'passed')
     row = db.execute('SELECT document,video FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
-                     (state['preview_id'], run['owner'], run['id'])).fetchone()
+                     (preview_id, run['owner'], run['id'])).fetchone()
     require(row and row[1])
     preview = json.loads(row[0])
-    require(preview.get('id') == state['preview_id'] and preview.get('status') == 'completed'
+    require(preview.get('id') == preview_id and preview.get('status') == 'completed'
             and preview.get('stop_proven') is True and preview.get('index') == previous
             and preview.get('scene_id') == item['scene_id'] and preview.get('version_id') == item['module_version_id']
             and preview.get('staged_review_binding') == binding

@@ -4,7 +4,9 @@ The failed child stays failed. Recordings, completed packages and creative
 inputs are retained; a new child receives its own truthful consumer identity.
 """
 from copy import deepcopy
+import hashlib
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -281,13 +283,47 @@ def frozen_child(db, owner, project_id, scene_id, request, key):
     return old, receipt
 
 
+def inherited_preview_sources(task, project_id, assets):
+    """Resolve only already-pinned project cast entries for incidental use, e.g. prop lettering."""
+    bounds = task['constraints']
+    if ('online_characters' in bounds or 'art_direction' not in task
+            or 'canvas' not in bounds.get('allowed_engines', ())):
+        return task
+    prefix = 'assets/art/project-cast-' + project_id + '/'
+    sources = {}
+    for name, sha in task['assets'].items():
+        if not (name.startswith(prefix) and re.fullmatch(r'[a-zA-Z0-9_-]+/character[.]mjs', name[len(prefix):])):
+            continue
+        data = assets.get(name)
+        require(type(data) is bytes and 0 < len(data) <= 128 * 1024 and hashlib.sha256(data).hexdigest() == sha)
+        sources[name] = data.decode('utf-8')
+    if not sources:
+        return task
+    require(len(sources) <= 8)
+    return dict(task, constraints=dict(bounds, online_characters=dict(required=False, sources=sources)))
+
+
+def _check_retry_core(candidate, project_id, previous_sha256):
+    if digest(candidate) == previous_sha256:
+        return
+    # Preserve the entire frozen commission. Only the byte representation of
+    # an existing asset digest may be added, without requiring an actor.
+    bounds = dict(candidate.get('constraints', {}))
+    extra = bounds.pop('online_characters', None)
+    prior = dict(candidate, constraints=bounds)
+    require(digest(prior) == previous_sha256 and type(extra) is dict and type(extra.get('sources')) is dict)
+    require(all(type(v) is str for v in extra['sources'].values()))
+    raw = {k: v.encode('utf-8') for k, v in extra['sources'].items()}
+    require(inherited_preview_sources(prior, project_id, raw) == candidate and extra.get('required') is False)
+
+
 def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, document=None, operation_id=None):
     """Check unchanged creative bytes before local child/consumer admission."""
     frozen = frozen_child(db, owner, project_id, scene_id, request, key)
     if frozen is None:
         return
     old, receipt = frozen
-    require(digest(task if task is not None else core(document)) == receipt['previous_core_task_sha256'])
+    _check_retry_core(task if task is not None else core(document), project_id, receipt['previous_core_task_sha256'])
     if document is not None:
         before, after = old['document']['skill_catalog'], document['skill_catalog']
         require(before['consumer_id'] == 'video-film-module:' + old['id']
