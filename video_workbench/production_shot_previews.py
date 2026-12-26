@@ -1034,7 +1034,8 @@ class ProductionShotPreviews:
 
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
-            cancellation = self.review.cancel((row.get('strength_review') or {}).get('intent', row['review_intent']))
+            active = (row.get('review_recovery') or {}).get('baseline_intent', row['review_intent'])
+            cancellation = self.review.cancel((row.get('strength_review') or {}).get('intent', active))
             if cancellation['stop_proven']:
                 with self.store.transaction() as db:
                     row.update(status='cancelled', stop_proven=True)

@@ -335,6 +335,72 @@ def _positive_report(intent, label, cited, issues):
             evidence='The pen stands out clearly against the desk.')))
 
 
+def _baseline_expiry(f):
+    row = f.previews.get('owner', 'run', 'revised')
+    intent = row['review_intent']
+    key = ProductionClipReview._identity(intent, 'baseline')
+    row['review_recovery'].update(clip=_positive_report(intent, 'clip', 10, []),
+                                  baseline_intent=deepcopy(intent))
+    row.update(status='timed_out', stop_proven=True, review_progress=dict(
+        state='timed_out', target='baseline', stop_proven=True, sampling_id='clip-sample-' + key,
+        review_id='clip-review-' + key))
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason='修订预演未完成'))
+        f.runs._write(db, run)
+        f.previews._save(db, row)
+    return row
+
+
+@pytest.mark.parametrize('second', [False, True])
+def test_restart_only_the_stopped_baseline(timed_out, second):
+    f = timed_out
+    f.resume()
+    if second:
+        _timeout_clip_again(f)
+        f.runs.retry_module('owner', 'run', f.revision, 'second-retry')
+    prior = _baseline_expiry(f)
+    plan = f.preflight()
+    assert plan['eligible'] and plan['baseline_only'] and plan['new_professional_reviews'] == 1
+    first = f.runs.retry_module('owner', 'run', f.revision, 'baseline-only')
+    after = f.snapshot()
+    assert f.runs.retry_module('owner', 'run', f.revision, 'baseline-only') == first and f.snapshot() == after
+    f.previews.tick()
+    assert len(f.calls) == 1 and f.calls[0][1:] == ('baseline', b'original', True)
+    assert f.calls[0][0]['operation_id'] == 'revised-baseline'
+    row = f.previews.get('owner', 'run', 'revised')
+    assert row['status'] == 'completed'
+    assert row['review_progress']['clip'] == prior['review_recovery']['clip']
+    assert row['review_recovery']['previous_baseline']['review_progress'] == prior['review_progress']
+
+
+@pytest.mark.parametrize('change', ['frames', 'receipt', 'source', 'skill', 'old_status', 'later_attempt'])
+def test_baseline_restart_requires_bound_completed_clip(timed_out, change):
+    f = timed_out
+    f.resume()
+    row = _baseline_expiry(f)
+    clip = row['review_recovery']['clip']
+    if change == 'frames':
+        clip['frames'].pop()
+    elif change == 'receipt':
+        del clip['model_frame_receipt_sha256']
+    elif change == 'source':
+        clip['source']['sha256'] = digest('another-video')
+    elif change == 'skill':
+        clip['evaluation_skill_sha256'] = digest('another-skill')
+    elif change == 'old_status':
+        row['review_progress']['stop_proven'] = False
+    elif change == 'later_attempt':
+        row['review_recovery']['previous_baseline'] = {}
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, row)
+    before = f.snapshot()
+    assert not f.preflight()['eligible']
+    assert f.snapshot() == before and not f.calls
+
+
 @pytest.fixture
 def different_citations(timed_out):
     f = timed_out
