@@ -341,24 +341,60 @@ class FilmCreationStore:
         return module_assets(validate_lock(lock), self.art_repository.locked_files(lock))
 
     def _art_assets_for_operations(self, db, owner, operation_ids):
-        assets = {}
-        seen = set()
-        for operation_id in operation_ids:
-            row = db.execute('SELECT document FROM film_module_operations WHERE id=? AND owner=?',
-                (operation_id, owner)).fetchone()
-            if row is None:
-                continue
-            request = json.loads(row[0]).get('request') or {}
+        """Resolve each frozen art manifest through its own predecessor/base chain."""
+        resolved, locks, visiting = {}, {}, set()
+        error = 'film_appearance_reference_assets_changed'
+
+        def resolve(operation_id):
+            if operation_id in resolved:
+                return resolved[operation_id]
+            require(operation_id not in visiting, error, 409)
+            visiting.add(operation_id)
+            op = self._read(db, 'module', operation_id, owner)
+            require(op['id'] == operation_id and op['owner'] == owner, error, 409)
+            request = op['request']
+            document = op['document']
+            core = document.get('core_task', document)
+            expected = {name: checksum for name, checksum in core['assets'].items()
+                        if name.startswith('assets/art/')}
+            available = {}
             lock = request.get('art_lock')
-            if lock is None:
-                continue
-            digest = lock.get('manifest_sha256')
-            if digest in seen:
-                continue
-            seen.add(digest)
-            for name, raw in self._art_assets_for_lock(lock).items():
-                if name in assets and assets[name] != raw:
-                    require(False, 'series_art_file_collision', 409)
+            if lock is not None:
+                identity = digest(lock)
+                if identity not in locks:
+                    locks[identity] = self._art_assets_for_lock(lock)
+                available.update(locks[identity])
+
+            # A shot without a cast can use a previous module's artwork.
+            # Resolve only the names frozen into this shot, never every asset
+            # belonging to an ancestor or another project.
+            if expected.keys() - available.keys():
+                dependencies = []
+                for field in ('predecessor_version_id', 'base_module_version_id'):
+                    version_id = request.get(field)
+                    if not version_id:
+                        continue
+                    row = db.execute('SELECT operation_id FROM film_module_versions '
+                                     'WHERE id=? AND owner=? AND project_id=?',
+                                     (version_id, owner, op['project_id'])).fetchone()
+                    require(row is not None, error, 409)
+                    dependencies.append(row[0])
+                require(op.get('resource_dependencies') == dependencies, error, 409)
+                for parent in dependencies:
+                    for name, raw in resolve(parent).items():
+                        if name in expected:
+                            require(name not in available or available[name] == raw, 'series_art_file_collision', 409)
+                            available[name] = raw
+            require(all(name in available and hashlib.sha256(available[name]).hexdigest() == checksum
+                        for name, checksum in expected.items()), error, 409)
+            visiting.remove(operation_id)
+            resolved[operation_id] = {name: available[name] for name in expected}
+            return resolved[operation_id]
+
+        assets = {}
+        for operation_id in operation_ids:
+            for name, raw in resolve(operation_id).items():
+                require(name not in assets or assets[name] == raw, 'series_art_file_collision', 409)
                 assets[name] = raw
         return assets
 

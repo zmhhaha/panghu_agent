@@ -256,6 +256,8 @@ class ProductionRunStore:
             result['module_retries'] = deepcopy(run['module_retries'])
         if 'recorded_preparation_retries' in run:
             result['recorded_preparation_retries'] = deepcopy(run['recorded_preparation_retries'])
+        if 'cancelled_preview_retries' in run:
+            result['cancelled_preview_retries'] = deepcopy(run['cancelled_preview_retries'])
         if 'professional_review_retries' in run:
             result['professional_review_retries'] = deepcopy(run['professional_review_retries'])
         if 'failed_correction_retries' in run:
@@ -2690,6 +2692,9 @@ class ProductionRunStore:
                         result.update(new_professional_reviews=0, new_strength_reviews=1,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
                                       strength_checks=len(material['strength_plan']['checks']))
+            if preview := material.get('failed_preview'):
+                result.update(new_shot_previews=1, previous_preview_id=preview['id'],
+                              preview_version_id=preview['version_id'], preview_index=preview['index'])
             if run.get('error') == dispatch.ERROR:
                 result.update(recovery_schema=dispatch.SCHEMA, resumed_operation_id=material['failed_child']['id'],
                               new_scene_modules=0, whole_film_renders=0)
@@ -3767,6 +3772,10 @@ class ProductionRunStore:
             with self.store.transaction() as db:
                 freeze_inheritance(db, run, index)
         request = self._film_child_request(run, phase, index, revision)
+        if phase == 'module' and run.get('cancelled_preview_retries'):
+            from .recorded_preparation_retry import verify_replacement
+            with self.store.transaction() as db:
+                verify_replacement(db, run, index, request)
         if (phase == 'module' and intent is None
                 and 'reuse_staged_final_cut_from_run_id' in run):
             self._require_film_configuration(run)

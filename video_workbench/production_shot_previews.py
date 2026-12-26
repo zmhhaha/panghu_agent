@@ -358,6 +358,19 @@ class ProductionShotPreviews:
             if 'shot_start_frame' in manifest and 'shot_end_frame' in manifest:
                 state['shot_frames'] = manifest['shot_end_frame'] - manifest['shot_start_frame']
         state['preview_media_ready'] = 'clip' in first
+        if first.get('error') == 'media_render_cancelled' and not first.get('clip'):
+            state['creative_revision_policy'] = POLICY_REVISION
+            if (first['status'] == 'failed' and first.get('stop_proven') is True
+                    and not first.get('cancel_requested') and not run.get('cancel_requested')
+                    and not run.get('draining') and not first.get('environment_retry')
+                    and not state.get('environment_failure_preview_id')):
+                retry = self.reserve(run, index, item['module_version_id'], retry=True)
+                state.update(preview_id=retry['id'], environment_failure_preview_id=first['id'],
+                             status='reviewing', selected_version_id=None)
+                self._update_staged_assessment(run, index, state, retry)
+                return True
+            state.update(status='needs_input', error=first['error'], selected_version_id=None)
+            return False
         if first.get('diagnostics'):
             state['diagnostics'] = first['diagnostics']
         if first.get('independent_report'):
