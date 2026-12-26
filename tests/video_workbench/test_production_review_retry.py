@@ -198,6 +198,90 @@ def test_review_retry_keeps_media_and_resubmits_only_professional_comparison(tim
         f.runs.retry_module('owner', 'run', f.revision + 1, 'resume-review-1')
 
 
+def _timeout_clip_again(f):
+    def timeout(intent, label, clip, raw, *, submit):
+        assert label == 'clip' and raw == b'revised'
+        key = ProductionClipReview._identity(intent, 'clip')
+        return dict(state='timed_out', stop_proven=True,
+                    sampling_id='clip-sample-' + key, review_id='clip-review-' + key)
+
+    advance = f.previews.review._advance_clip
+    f.previews.review._advance_clip = timeout
+    f.previews.tick()
+    f.previews.review._advance_clip = advance
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason='修订预演未完成'))
+        f.runs._write(db, run)
+    row = f.previews.get('owner', 'run', 'revised')
+    assert row['status'] == 'timed_out'
+    return row
+
+
+@pytest.mark.parametrize('timeout_again', [False, True])
+def test_second_manual_review_after_proven_clip_timeout_is_bounded(timed_out, timeout_again):
+    f = timed_out
+    f.resume()
+    prior = _timeout_clip_again(f)
+    before = f.snapshot()
+    plan = f.preflight()
+    assert plan['eligible'] and plan['new_professional_reviews'] == 1
+    assert plan['previous_review_id'] == prior['review_progress']['review_id']
+    assert plan['new_scene_modules'] == plan['new_correction_modules'] == plan['new_recordings'] == 0
+    assert f.snapshot() == before and not f.calls
+    run = f.runs.retry_module('owner', 'run', f.revision, 'second-retry')
+    after = f.snapshot()
+    assert f.runs.retry_module('owner', 'run', f.revision, 'second-retry') == run
+    assert after == f.snapshot() and before[1:3] == after[1:3] and not f.calls
+    assert before[3][0] == after[3][0] and before[3][1][-1] == after[3][1][-1]
+    row = f.previews.get('owner', 'run', 'revised')
+    assert row['review_intent']['operation_id'] == 'revised-resume-2'
+    assert row['review_recovery']['previous']['review_recovery'] == prior['review_recovery']
+    assert row['independent_report'] == prior['independent_report']
+    if timeout_again:
+        _timeout_clip_again(f)
+        assert not f.preflight()['eligible']
+        with pytest.raises(ServiceError):
+            f.runs.retry_module('owner', 'run', f.revision, 'third-retry')
+    else:
+        f.previews.tick()
+        f.previews.tick()
+        assert [c[1] for c in f.calls] == ['clip', 'baseline']
+        assert f.previews.get('owner', 'run', 'revised')['status'] == 'completed'
+
+
+@pytest.mark.parametrize('change', ['receipt', 'original', 'deadline', 'result', 'unstopped', 'rebound'])
+def test_second_review_rejects_changed_or_already_delivered_evidence(timed_out, change):
+    f = timed_out
+    f.resume()
+    row = _timeout_clip_again(f)
+    with f.runs.store.transaction() as db:
+        if change == 'receipt':
+            run = f.runs._read(db, 'run', 'owner')
+            run['professional_review_retries'][0]['previous_sha256'] = digest('changed')
+            f.runs._write(db, run)
+        elif change == 'original':
+            row['review_recovery']['previous']['stop_proven'] = False
+        elif change == 'deadline':
+            row['deadline_at'] += 1
+        elif change == 'result':
+            row['review_recovery']['clip'] = dict(state='completed')
+        elif change == 'unstopped':
+            row['review_progress']['stop_proven'] = False
+        elif change == 'rebound':
+            intent = row['review_intent']
+            intent['narration'] = 'other'
+            intent['sha256'] = digest({k: v for k, v in intent.items() if k != 'sha256'})
+        f.previews._save(db, row)
+    before = f.snapshot()
+    assert not f.preflight()['eligible']
+    with pytest.raises(ServiceError):
+        f.runs.retry_module('owner', 'run', f.revision, 'second-retry')
+    assert not f.calls and f.snapshot() == before
+
+
 @pytest.mark.parametrize('change', (
     'unstopped', 'independent', 'other_version', 'bad_clip', 'wrong_baseline', 'stale_intent',
     'other_review', 'no_recall', 'budgeted', 'replaced_frames', 'other_side'))

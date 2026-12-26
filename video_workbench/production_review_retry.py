@@ -65,12 +65,39 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
         proposal = plan(row, base)
         require(proposal)
         return row, proposal, None
-    require(row.get('status') == 'timed_out' and not previous and not row.get('review_recovery')
-            and intent['operation_id'] in (preview_id, preview_id + '-retry')
+    require(row.get('status') == 'timed_out'
             and progress.get('state') == 'timed_out' and progress.get('stop_proven') is True
             and progress.get('target') == 'clip' and progress.get('sampling_id') == 'clip-sample-' + key
             and progress.get('review_id') == 'clip-review-' + key)
+    if previous:
+        # Only a stopped first-side timeout can be reopened once more. Do not
+        # discard a completed side or start a second overlapping comparison.
+        require(len(previous) == 1)
+        _check_first_timeout(row, previous[0], recordings, prefix)
+    else:
+        require(not row.get('review_recovery') and intent['operation_id'] in (preview_id, preview_id + '-retry'))
     return row, None, None
+
+
+def _check_first_timeout(row, receipt, recordings, prefix):
+    recovery = row.get('review_recovery') or {}
+    require(set(recovery) == {'previous'} and not receipt.get('strength_review')
+            and not receipt.get('selection_only') and receipt['index'] == row['index']
+            and receipt['version_id'] == row['version_id'] and receipt['expected_revision'] == row['project_revision']
+            and receipt['prefix_sha256'] == digest(prefix) and receipt['recordings_sha256'] == digest(recordings)
+            and receipt['operation_id'] == row['id'] + '-resume'
+            and receipt['previous_sha256'] == digest(recovery['previous']))
+    original = recovery['previous']['review_intent']
+    ProductionClipReview._check_intent(original)
+    old = recovery['previous']['review_progress']
+    previous_key = ProductionClipReview._identity(original, 'clip')
+    require(original['operation_id'] in (row['id'], row['id'] + '-retry')
+            and recovery['previous']['stop_proven'] is True and old.get('stop_proven') is True
+            and old.get('state') == 'timed_out' and old.get('target') == 'clip'
+            and old.get('review_id') == receipt['previous_review_id'] == 'clip-review-' + previous_key
+            and old.get('sampling_id') == 'clip-sample-' + previous_key
+            and row['deadline_at'] == receipt['resumed_at'] + 1220
+            and row['review_intent'] == _window(original, receipt['resumed_at'] + 599, receipt['operation_id']))
 
 
 def _selection(row, base, state, previous, child, recordings, prefix):
@@ -184,6 +211,10 @@ def resume_review(runs, db, run, material, expected_revision, idem):
         'staged_review_assessment', 'staged_review_evidence', 'error', 'review_retry_error') if key in row}
     old['comparison'] = state.pop('quality_comparison', None)
     new_id = row['id'] + ('-strengths' if strength else '-resume')
+    if not strength and row.get('review_recovery'):
+        # The previous receipt authenticates the nested, original timeout.
+        old['review_recovery'] = row['review_recovery']
+        new_id += '-2'
     receipt = dict(schema=SCHEMA, request_id=idem, expected_revision=expected_revision, run_id=run['id'],
                    index=index, preview_id=row['id'], version_id=row['version_id'], previous_sha256=digest(old),
                    previous_review_id=old['review_progress']['clip']['review_id']
