@@ -256,6 +256,8 @@ class ProductionRunStore:
             result['module_retries'] = deepcopy(run['module_retries'])
         if 'recorded_preparation_retries' in run:
             result['recorded_preparation_retries'] = deepcopy(run['recorded_preparation_retries'])
+        if 'professional_review_retries' in run:
+            result['professional_review_retries'] = deepcopy(run['professional_review_retries'])
         if 'failed_correction_retries' in run:
             result['failed_correction_retries'] = deepcopy(run['failed_correction_retries'])
         if 'module_completion_recoveries' in run:
@@ -2662,6 +2664,10 @@ class ProductionRunStore:
                 preview = run['items'][material['index']]['shot_preview']
                 result.update(new_scene_modules=0, new_correction_modules=1, whole_film_renders=0,
                               previous_operation_id=preview['correction_operation_id'])
+                if 'review' in material:
+                    result.update(new_correction_modules=0, new_professional_reviews=1,
+                                  revised_preview_id=material['review']['id'],
+                                  previous_review_id=material['review']['review_progress']['review_id'])
             if child := material['failed_child']:
                 result.update(previous_operation_id=child['id'], previous_operation_sha256=digest(child))
             return result

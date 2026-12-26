@@ -1051,11 +1051,15 @@ class ProductionShotPreviews:
             with self.store.transaction() as db:
                 self._save(db, row)
             return
-        progress = self.review.advance(row['review_intent'], raw, baseline_media=baseline, submit=True)
+        if row.get('review_recovery'):
+            from .production_review_retry import advance_comparison
+            progress = advance_comparison(self.review, row, raw, baseline)
+        else:
+            progress = self.review.advance(row['review_intent'], raw, baseline_media=baseline, submit=True)
         with self.store.transaction() as db:
             row['review_progress'] = progress
             if ((row.get('required_visual_checks') or row.get('staged_beat_check_ids'))
-                and not row.get('review_retry_error')
+                and not row.get('review_retry_error') and not row.get('review_recovery')
                 and progress['state'] in {'failed', 'timed_out'} and progress.get('stop_proven') is True
                 and row['deadline_at'] > time.time()):
                 intent = self._freeze_review(row, row['clip'], prior['clip'] if prior else None, retry=True)

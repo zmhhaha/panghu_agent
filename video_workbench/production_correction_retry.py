@@ -31,7 +31,8 @@ def _history(run):
 
 
 def replay(runs, db, run, expected_revision, idem):
-    for row in _history(run):
+    from .production_review_retry import history
+    for row in [*_history(run), *history(run)]:
         if row['request_id'] == idem:
             require(row['expected_revision'] == expected_revision, 'idempotency_conflict')
             project = runs.store._project(db, run['owner'], run['project_id'])
@@ -81,6 +82,7 @@ def inspect(runs, db, run, project):
     require(len(failed) == 1 and not scope.get('paused') and not scope.get('awaiting_decision'))
     index, item = failed[0]
     state = item['shot_preview']
+    review_only = bool(state.get('revised_preview_id'))
     require(index in allowed and item['scene_id'] not in scope.get('adopted', {})
             and index in run['shot_preview_indices'] and 'cut_placement' not in item
             and not item.get('overlay') and state.get('creative_revision_policy') == POLICY_REVISION
@@ -88,7 +90,7 @@ def inspect(runs, db, run, project):
             and state.get('selected_version_id') is None and state.get('correction_operation_id')
             and state.get('revision_issues') and state.get('revision_evidence')
             and state.get('correction_revision') == project['revision']
-            and not any(state.get(k) for k in ('revision_stop', 'revised_preview_id',
+            and not any(state.get(k) for k in ('revision_stop',
                 'revision_history', 'repair', 'overlay', 'revised_environment_failure_preview_id')))
     owner, pid = run['owner'], run['project_id']
     runs._require_idle_project_children(db, pid)
@@ -103,10 +105,12 @@ def inspect(runs, db, run, project):
     require(child['id'] == state['correction_operation_id'] and child['owner'] == owner
             and child['project_id'] == pid and child['scene_id'] == item['scene_id']
             and child['kind'] == 'module' and child['request_key'] == key
-            and child['status'] == 'failed' and child.get('error') == 'agent_failed'
+            and ((review_only and child.get('version_id') and child['status'] == 'completed')
+                 or (not review_only and not child.get('version_id') and child['status'] == 'failed'
+                     and child.get('error') == 'agent_failed'))
             and child.get('job_id') and child.get('submit_attempted') is True
             and child.get('stop_proven') is True and child.get('finished_at') is not None
-            and not child.get('cancel_requested') and not child.get('version_id')
+            and not child.get('cancel_requested')
             and child['input_sha256'] == digest(child['document'])
             and not any(r['previous_operation_id'] == child['id'] for r in _history(run)))
     request = child['request']
@@ -125,12 +129,21 @@ def inspect(runs, db, run, project):
     recordings = _recordings(runs, db, run, project)
     prefix = [dict(scene_id=t['scene_id'], module_version_id=t['module_version_id'],
                    module_package_sha256=t['module_package_sha256']) for t in run['items'][:index+1]]
-    return dict(index=index, prefix=prefix, recordings=recordings, source_configuration=config,
-                target_configuration=config, failed_child=child, intent=dict(key=key))
+    material = dict(index=index, prefix=prefix, recordings=recordings, source_configuration=config,
+                    target_configuration=config, intent=dict(key=key))
+    if review_only:
+        from .production_review_retry import inspect_timeout
+        material.update(review=inspect_timeout(db, run, index, child), failed_child=None)
+    else:
+        material['failed_child'] = child
+    return material
 
 
 def resume(runs, db, run, project, expected_revision, idem):
     material = inspect(runs, db, run, project)
+    if 'review' in material:
+        from .production_review_retry import resume_review
+        return resume_review(runs, db, run, material, expected_revision, idem)
     index, child = material['index'], material['failed_child']
     state = run['items'][index]['shot_preview']
     new_key = 'shot-preview:' + state['preview_id'] + ':correction:retry:' + child['id']
