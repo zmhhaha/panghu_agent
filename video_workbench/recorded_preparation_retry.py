@@ -4,6 +4,7 @@ The failed intent is already durable. Reopen it only after checking the original
 request, the adopted media and the selected predecessor against their owners.
 """
 from copy import deepcopy
+import hashlib
 import json
 import time
 
@@ -15,6 +16,8 @@ from .recording_adoption import attach_adopted_recordings, verify_adopted_items
 
 
 ERROR = 'animation_production_contract_invalid'
+GIT_ERROR = 'production_workspace_git_failed'
+ERRORS = frozenset({ERROR, GIT_ERROR})
 SCHEMA = 'video.recorded-preparation-retry.v1'
 HISTORY = 'recorded_preparation_retries'
 
@@ -24,15 +27,49 @@ def require(value, code='production_run_recorded_preparation_unavailable'):
         raise ServiceError(code, 409)
 
 
-def replay(runs, db, run, expected_revision, idem):
+def _history(run):
+    seen = set()
     for receipt in run.get(HISTORY, []):
+        require(receipt.get('schema') == SCHEMA and receipt.get('run_id') == run['id']
+                and receipt.get('previous_error') in ERRORS and receipt.get('failed_before_local_admission') is True
+                and receipt.get('request_id') not in seen
+                and receipt.get('sha256') == digest({k: v for k, v in receipt.items() if k != 'sha256'}))
+        seen.add(receipt['request_id'])
+    return run.get(HISTORY, [])
+
+
+def replay(runs, db, run, expected_revision, idem):
+    for receipt in _history(run):
         if receipt['request_id'] == idem:
-            require(receipt.get('schema') == SCHEMA and receipt['run_id'] == run['id']
-                    and receipt.get('sha256') == digest({k: v for k, v in receipt.items() if k != 'sha256'}))
             require(receipt['expected_revision'] == expected_revision, 'idempotency_conflict')
             project = runs.store._project(db, run['owner'], run['project_id'])
             return runs.public(run, current=runs._matches(run, project, db))
     return None
+
+
+def _reviewed_in_batch(db, run, previous, current):
+    """A reviewed predecessor in the current open batch is not an adoption."""
+    from .staged_preview_evidence import assess_preview, preview_binding
+    scope = run['production_scope']
+    batches = scope.get('batches') or []
+    require(batches and batches[-1].get('state') == 'serving'
+            and previous in batches[-1]['indices'] and current in batches[-1]['indices']
+            and [i for b in batches for i in b['indices']] == scope['authorized_indices'])
+    item = run['items'][previous]
+    state = item['shot_preview']
+    binding = preview_binding(run, previous)
+    require(binding and state.get('preview_id') and (state.get('staged_review') or {}).get('status') == 'passed')
+    row = db.execute('SELECT document,video FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
+                     (state['preview_id'], run['owner'], run['id'])).fetchone()
+    require(row and row[1])
+    preview = json.loads(row[0])
+    require(preview.get('id') == state['preview_id'] and preview.get('status') == 'completed'
+            and preview.get('stop_proven') is True and preview.get('index') == previous
+            and preview.get('scene_id') == item['scene_id'] and preview.get('version_id') == item['module_version_id']
+            and preview.get('staged_review_binding') == binding
+            and (preview.get('clip') or {}).get('sha256') == hashlib.sha256(row[1]).hexdigest())
+    assessment, evidence = assess_preview(binding, preview)
+    require(evidence and assessment == state['staged_review'] and assessment.get('action') == 'continue')
 
 
 def _recordings(runs, db, run, project):
@@ -53,7 +90,7 @@ def _recordings(runs, db, run, project):
 
 def inspect(runs, db, run, project):
     require(run.get('status') == 'failed' and run.get('phase') == 'module'
-            and run.get('error') == ERROR and run.get('finished_at') is not None
+            and run.get('error') in ERRORS and run.get('finished_at') is not None
             and runs._uses_film(run) and run.get('creative_inheritance') is True
             and (run['frozen'].get('joint_plan') or {}).get('recording_adoption')
             and not any(run.get(k) for k in ('draining', 'blocked_reason', 'cancel_requested',
@@ -68,8 +105,11 @@ def inspect(runs, db, run, project):
             and not scope.get('awaiting_decision') and not scope.get('blockers')
             and index < len(allowed) <= len(items) and allowed == list(range(len(allowed)))
             and run['module_targets'] == runs._module_targets(run['id'], len(items)))
-    require(not any(row['index'] == index for row in run.get(HISTORY, [])),
-            'production_run_module_retry_exhausted')
+    prior = [row for row in _history(run) if row['index'] == index]
+    if prior:
+        # Each recovery must follow a distinct failed dispatch of the same intent.
+        require(run['error'] == GIT_ERROR and run['finished_at'] >= prior[-1]['resumed_at'],
+                'production_run_module_retry_exhausted')
     require(set(run['intents']) == {f'module:{i}' for i in range(index + 1)}
             and all(i.get('active') is False for i in run['intents'].values()))
     intent = run['intents'][f'module:{index}']
@@ -91,12 +131,17 @@ def inspect(runs, db, run, project):
     _no_orphans(db, run)
     request = runs._film_module_request(run, index, project['revision'])
     require(digest(request) == intent.get('request_sha256'), 'production_run_film_request_changed')
+    adopted = scope.get('adopted') or {}
     require(not runs._scope_preview_blockers(run, range(index))
-            and set(scope.get('adopted', {})) == {item['scene_id'] for item in items[:index]})
-    for item in items[:index]:
-        chosen = scope['adopted'][item['scene_id']]
-        require(item.get('module_status') == 'completed' and all(chosen.get(key) == item[key] for key in
-                ('module_version_id', 'module_sha256', 'module_package_sha256')))
+            and set(adopted) <= {item['scene_id'] for item in items[:index]})
+    for previous, item in enumerate(items[:index]):
+        require(item.get('module_status') == 'completed')
+        if item['scene_id'] not in adopted:
+            _reviewed_in_batch(db, run, previous, index)
+        else:
+            chosen = adopted[item['scene_id']]
+            require(all(chosen.get(key) == item[key] for key in
+                    ('module_version_id', 'module_sha256', 'module_package_sha256')))
     config = runs._film_service().configuration
     require(config['sha256'] == run['film_creation_configuration']['configuration_sha256']
             == digest({k: v for k, v in config.items() if k != 'sha256'}),
@@ -104,6 +149,11 @@ def inspect(runs, db, run, project):
     recordings = _recordings(runs, db, run, project)
     _verify_same_configuration_recording_ledger(runs, run, _recording_plan(run), config, config)
     prefix = _prefix(runs, db, run, index, config)
+    for row in prior:
+        require(row['original_key'] == intent['key'] and row['request_sha256'] == intent['request_sha256']
+                and row['scene_id'] == items[index]['scene_id'] and row['expected_revision'] == project['revision']
+                and row['configuration_sha256'] == config['sha256'] and row['prefix_sha256'] == digest(prefix)
+                and row['recordings_sha256'] == digest(recordings))
     return dict(index=index, recordings=recordings, prefix=prefix, source_configuration=config,
                 target_configuration=config, failed_child=None, intent=intent)
 

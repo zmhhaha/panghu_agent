@@ -8,6 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest, safe_relative_path
 from .production_workspace_git import WorkspaceGit
@@ -501,6 +502,7 @@ class ArtRepository:
     def __init__(self, git):
         require(isinstance(git, WorkspaceGit), 'series_art_repository_unavailable', 503)
         self.git = git
+        self._locked_package = None
 
     def publish(self, manifest, files):
         checked = validate_package(manifest, files)
@@ -537,6 +539,26 @@ class ArtRepository:
         return upgrade_lock(old_lock, package['manifest'], package['files'], commit=commit,
             repository=self.git.remote, module_ids=module_ids)
 
+    def _read_locked(self, series_id, commit):
+        """Reuse one immutable package per repository instance. Never cache a branch."""
+        key = (self.git.remote, series_id, commit)
+        entry = self._locked_package
+        if entry and entry[0] == key:
+            return entry[1]
+        # Only repeat a read. Validation failures and missing commits need
+        # intervention, and publications have their own idempotency rules.
+        for attempt in range(3):
+            try:
+                package = self.read(series_id, commit)
+            except ServiceError as exc:
+                if attempt == 2 or exc.code not in {
+                        'production_workspace_git_failed', 'production_workspace_git_unavailable'}:
+                    raise
+                time.sleep(1 << attempt)
+            else:
+                self._locked_package = (key, package)
+                return package
+
     def locked_files(self, lock):
         """Read each module from its exact locked commit and verify every digest."""
         lock = validate_lock(lock)
@@ -545,7 +567,7 @@ class ArtRepository:
             by_commit.setdefault(module['commit'], []).append(name)
         result = {}
         for commit, names in by_commit.items():
-            package = self.read(lock['series_id'], commit)
+            package = self._read_locked(lock['series_id'], commit)
             approved = {item['id']: item for item in package['manifest']['modules']}
             for name in names:
                 module = lock['modules'][name]

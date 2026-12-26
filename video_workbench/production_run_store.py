@@ -2541,7 +2541,7 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
-            if run.get('error') == recorded.ERROR:
+            if run.get('error') in recorded.ERRORS:
                 return recorded.resume(self, db, run, project, expected_revision, idem)
             from .production_recording_reuse import PREPARATION_ERRORS, SCHEMA, resume_preparation, verify_before_admission
             if run.get('error') in PREPARATION_ERRORS:
@@ -2633,7 +2633,7 @@ class ProductionRunStore:
                 project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
                 admission_readiness_checked=False,submissions=0,new_recordings=0,eligible=False)
             try:
-                inspect = recorded.inspect if run.get('error') == recorded.ERROR else inspect_preparation
+                inspect = recorded.inspect if run.get('error') in recorded.ERRORS else inspect_preparation
                 material=inspect(self,db,run,project)
             except ServiceError as error:
                 if error.status==404:raise
