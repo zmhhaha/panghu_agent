@@ -165,7 +165,7 @@ def _retry_parent(db, run, index, child):
     return parent
 
 
-def inspect(runs, db, run, project, *, late_collection=False):
+def inspect(runs, db, run, project, *, late_collection=False, original_review=False):
     from .production_module_reuse import _child
     from .production_recording_reuse import _recordings, _prefix, _no_orphans, _recording_plan, verify_before_admission
     error = 'film_module_after_deadline' if late_collection else 'agent_failed'
@@ -188,7 +188,7 @@ def inspect(runs, db, run, project, *, late_collection=False):
     _no_orphans(db, run)
     index = next((i for i, item in enumerate(run['items']) if not item.get('module_version_id')), None)
     require(type(index) is int)
-    if index:
+    if index and not original_review:
         previous = run['items'][index - 1].get('shot_preview') or {}
         if previous.get('original_review_retry'):
             require(previous.get('status') == 'completed' and not previous.get('error')

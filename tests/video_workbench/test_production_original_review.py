@@ -8,7 +8,7 @@ import pytest
 from agent_service.contracts import ServiceError, digest
 from video_workbench.production_clip_review import ProductionClipReview, SCHEMA
 from video_workbench.production_creative_revision import POLICY_REVISION
-from video_workbench.production_original_review import BLOCKED, ERROR, resume
+from video_workbench.production_original_review import BLOCKED, ERROR, resume, recovery_preflight
 from video_workbench.production_shot_previews import ProductionShotPreviews
 from test_production_film_runs import env, OWNER, children
 from test_production_module_preparation_resume import journal
@@ -141,3 +141,76 @@ def test_rejects_changed_media_unproven_stop_adoption_and_sampling(env, original
             resume(*args)
         assert worker.get(OWNER, run['id'], 'preview')['status'] == 'timed_out'
     assert not worker.review.calls
+
+
+@pytest.fixture
+def expired(original, monkeypatch):
+    run, worker, row, args = original
+    receipt = resume(*args)
+    worker.review.timeout = True
+    worker.tick()
+    latest = worker.get(OWNER, run['id'], row['id'])
+    deadline = latest['review_intent']['deadline_at']
+    monkeypatch.setattr('video_workbench.production_original_review.time', SimpleNamespace(time=lambda: deadline + 2))
+    identity = 'clip-review-' + ProductionClipReview._identity(latest['review_intent'], 'clip')
+    proof = dict(job_id=identity, state='timed_out', stop_proven=True, cancel_requested=False,
+        stop_proof=dict(attempt_id='attempt-1', fence=1, stop_proven=True, observed_at=deadline + 1,
+            resource_ids=['worker-1'], request_sha256='1' * 64, result_sha256='2' * 64))
+    def status(job_id):
+        assert job_id == identity
+        return proof
+    worker.review._bound_review = lambda intent, clip: SimpleNamespace(status=status)
+    return receipt, latest, proof
+
+
+def test_second_recovery_retains_both_receipts_clips_and_stopped_attempt(env, original, expired):
+    run, worker, row, args = original
+    receipt, latest, proof = expired
+    before = journal(env, run['id'])
+    check = recovery_preflight(*args[:-1])
+    assert check['eligible'] and check['submissions'] == 0 and check['parent_sha256'] == receipt['sha256']
+    assert before == journal(env, run['id']) and worker.get(OWNER, run['id'], 'preview') == latest
+    second = resume(*args[:-1], 'final-retry')
+    assert second == resume(*args[:-1], 'final-retry') and receipt == resume(*args)
+    assert second['parent_sha256'] == receipt['sha256'] and second['stop_evidence_sha256'] == digest(proof)
+    saved = worker.get(OWNER, run['id'], 'preview')
+    assert saved['previous_original_review_retry'] == latest['original_review_retry']
+    assert saved['original_review_retry']['previous_intent'] == latest['review_intent']
+    assert saved['original_review_retry']['stop_evidence'] == proof
+    assert saved['review_intent']['operation_id'] == 'preview-first-retry-2'
+    assert saved['review_intent']['clip'] == row['clip']
+    assert saved['review_intent']['frame_indices'] == row['review_intent']['frame_indices']
+    assert saved['review_intent']['visual_relation'] == row['review_intent']['visual_relation']
+    assert env.runs.module_retry_preflight(OWNER, run['id'])['reason'] == BLOCKED
+    worker.review.timeout = False
+    for _ in range(3):
+        worker.tick()
+    result = journal(env, run['id'])
+    assert result['items'][1]['shot_preview']['status'] == 'completed'
+    assert result['items'][2:] == run['items'][2:] and result['film'] == run['film']
+    retry(env, run)
+
+
+def test_second_recovery_rejects_stale_proof_reports_and_third_retry(env, original, expired):
+    run, worker, row, args = original
+    receipt, latest, proof = expired
+    for change in [dict(stop_proven=False), dict(state='completed'), dict(stop_proof={}), dict(cancel_requested=True)]:
+        worker.review._bound_review = lambda *a: SimpleNamespace(status=lambda job: dict(proof, **change))
+        with pytest.raises(ServiceError, match=ERROR):
+            resume(*args[:-1], 'final-retry')
+    worker.review._bound_review = lambda *a: SimpleNamespace(status=lambda job: proof)
+    for change in [dict(independent_report={'summary': 'Saved'}), dict(review_progress={'state': 'completed'}),
+                    dict(review_stage='professional'), dict(stop_proven=False),
+                    dict(original_review_retry=dict(latest['original_review_retry'], receipt=dict(receipt, index=0)))]:
+        with env.store.transaction() as db:
+            db.execute('UPDATE production_shot_previews SET document=?', (json.dumps(dict(latest, **change)),))
+        with pytest.raises(ServiceError, match=ERROR):
+            resume(*args[:-1], 'final-retry')
+    with env.store.transaction() as db:
+        db.execute('UPDATE production_shot_previews SET document=?', (json.dumps(latest),))
+    resume(*args[:-1], 'final-retry')
+    worker.tick()
+    with pytest.raises(ServiceError, match=ERROR):
+        resume(*args[:-1], 'retry-3')
+    with pytest.raises(ServiceError, match=BLOCKED):
+        retry(env, run)
