@@ -56,8 +56,17 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
         _check_assessments(run, index, state, base, row)
         return row, None, choice
     if row.get('status') == 'completed':
+        from .production_context_review import plan as context_plan
         from .production_strength_review import MISSING, plan
         from .production_preview_choice import compare
+        if row.get('context_review'):
+            require(verified_context(row))
+        elif context := context_plan(row):
+            require(not any(r.get('context_review') for r in previous)
+                    and progress.get('state') == 'completed'
+                    and progress.get('comparison', {}).get('aligned_frames')
+                    and _verified_clip(intent, progress['clip']))
+            return row, context, None
         require(not any(r.get('strength_review') for r in previous)
                 and progress.get('state') == 'completed'
                 and state.get('quality_comparison', {}).get('reason') == MISSING
@@ -80,6 +89,32 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
     else:
         require(not row.get('review_recovery') and intent['operation_id'] in (preview_id, preview_id + '-retry'))
     return row, None, None
+
+
+def _freeze_context(row, proposal, deadline):
+    intent = dict(row['review_intent'], operation_id=row['id'] + '-context', baseline=None, deadline_at=deadline,
+                  frame_indices=proposal['frame_indices'], required_visual_checks=proposal['checks'],
+                  visual_check_scope='只核对补查项目。保留各镜头的可见边界，按本批实际画面取证。')
+    intent.pop('sha256')
+    intent['sha256'] = digest(intent)
+    return dict(intent=intent, plan=proposal, comparison_sha256=digest(row['review_progress']))
+
+
+def verified_context(row):
+    """Return separately cited evidence. The two main reviews remain unchanged."""
+    from .production_context_review import plan, passed
+    extra = row.get('context_review') or {}
+    result = extra.get('result') or {}
+    report = result.get('clip') or {}
+    intent = extra.get('intent') or {}
+    proposal = plan(row)
+    if (not proposal or result.get('state') != 'completed' or not intent
+            or row['review_intent'].get('clip') != row.get('clip')
+            or dict(_freeze_context(row, proposal, intent.get('deadline_at')), result=result) != extra
+            or not _verified_clip(row['review_intent'], row['review_progress']['clip'])
+            or not _verified_clip(intent, report) or not passed(row, proposal, report)):
+        return {}
+    return report
 
 
 def _verified_clip(intent, clip):
@@ -256,12 +291,15 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     state = run['items'][index]['shot_preview']
     now = time.time()
     strength = material.get('strength_plan')
+    context = material.get('context_plan')
     old = {key: row[key] for key in ('deadline_at', 'stop_proven', 'review_progress', 'review_intent',
         'staged_review_assessment', 'staged_review_evidence', 'error', 'review_retry_error') if key in row}
     old['comparison'] = state.pop('quality_comparison', None)
     new_id = row['id'] + ('-strengths' if strength else '-resume')
     baseline_only = old['review_progress'].get('target') == 'baseline'
-    if baseline_only:
+    if context:
+        new_id = row['id'] + '-context'
+    elif baseline_only:
         new_id = row['id'] + '-baseline'
         old['baseline_intent'] = row['review_recovery']['baseline_intent']
     elif not strength and row.get('review_recovery'):
@@ -271,16 +309,21 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     receipt = dict(schema=SCHEMA, request_id=idem, expected_revision=expected_revision, run_id=run['id'],
                    index=index, preview_id=row['id'], version_id=row['version_id'], previous_sha256=digest(old),
                    previous_review_id=old['review_progress']['clip']['review_id']
-                   if strength else old['review_progress']['review_id'], previous_finished_at=run['finished_at'],
+                   if strength or context else old['review_progress']['review_id'], previous_finished_at=run['finished_at'],
                    operation_id=new_id, resumed_at=now, recordings_sha256=digest(material['recordings']),
                    prefix_sha256=digest(material['prefix']))
     if strength:
         receipt.update(strength_review=True, plan_sha256=digest(strength))
+    if context:
+        receipt.update(context_review=True, plan_sha256=digest(context))
     if baseline_only:
         receipt.update(baseline_only=True, retained_clip_sha256=digest(row['review_recovery']['clip']))
     receipt['sha256'] = digest(receipt)
     run.setdefault(HISTORY, []).append(receipt)
-    if baseline_only:
+    if context:
+        row.update(status='reviewing', stop_proven=False, deadline_at=now + 599,
+                   context_review=_freeze_context(row, context, now + 599))
+    elif baseline_only:
         recovery = row['review_recovery']
         recovery.update(previous_baseline=old, retained_clip_sha256=receipt['retained_clip_sha256'],
                         baseline_intent=_window(row['review_intent'], now + 599, new_id))

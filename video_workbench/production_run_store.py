@@ -2707,6 +2707,10 @@ class ProductionRunStore:
                                   previous_review_id=material['review']['review_progress'].get('review_id'))
                     if material['review']['review_progress'].get('target') == 'baseline':
                         result.update(baseline_only=True, new_shot_previews=0)
+                    if material.get('context_plan'):
+                        result.update(new_professional_reviews=0, new_context_reviews=1, new_shot_previews=0,
+                                      previous_review_id=material['review']['review_progress']['clip']['review_id'],
+                                      context_frame_indices=material['context_plan']['frame_indices'])
                     if material.get('selection'):
                         result.update(selection_only=True, new_professional_reviews=0, new_strength_reviews=0,
                                       new_shot_previews=0, selection=material['selection']['comparison'],

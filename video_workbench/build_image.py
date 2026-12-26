@@ -353,6 +353,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/recorded_preparation_retry.py',
     'video_workbench/production_correction_retry.py',
     'video_workbench/production_review_retry.py',
+    'video_workbench/production_context_review.py',
     'video_workbench/production_strength_review.py',
     'video_workbench/production_recovery_http.py',
     'video_workbench/production_references.py',

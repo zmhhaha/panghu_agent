@@ -435,6 +435,66 @@ def different_citations(timed_out):
     return f
 
 
+def test_context_check_is_separate_preserves_reports_and_requires_all_references(different_citations):
+    from video_workbench.production_shot_previews import _spatial_review
+    f = different_citations
+    row = f.revised
+    row['snapshot_manifest'].update(shot_start_frame=72, shot_end_frame=96)
+    spatial = [dict(id='space', description='Confirm contact')]
+    pose = [dict(id='pose', description='Check the same arm')]
+    row.update(required_visual_checks=spatial, revision_check_frames=dict(pose=[10, 23]))
+    intent = row['review_intent']
+    intent['required_visual_checks'] = spatial + pose
+    intent['sha256'] = digest({k: v for k, v in intent.items() if k != 'sha256'})
+    progress = row['review_progress']
+    progress['clip']['aesthetics']['composition']['frame_ids'] = ['clip-10']
+    progress['clip']['visual_checks'] = [dict(id=c['id'], reason='No contact frame',
+        status='insufficient_evidence', frame_ids=['clip-10','clip-23']) for c in spatial + pose]
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, row)
+    assert _spatial_review(row, spatial)['status'] == 'insufficient_evidence'
+    assert not compare(row, f.original, mandatory=True)['improved']
+    before = f.snapshot()
+    plan = f.preflight()
+    assert plan['eligible'] and plan['new_context_reviews'] == 1
+    assert plan['new_professional_reviews'] == plan['new_shot_previews'] == plan['new_scene_modules'] == 0
+    assert set(plan['context_frame_indices']) > {10, 23}
+    assert f.snapshot() == before and not f.calls
+    f.runs.retry_module('owner', 'run', f.revision, 'context-1')
+    def supplement(request, raw, *, submit):
+        f.calls.append((request, raw, submit))
+        assert request['baseline'] is None and request['operation_id'] == 'revised-context'
+        report = _positive_report(request, 'clip', 10, [])
+        report['visual_checks'] = [dict(id=c['id'], status='passed', reason='Contact is visible',
+            frame_ids=[f'clip-{i}' for i in request['frame_indices']]) for c in spatial + pose]
+        return dict(state='completed', clip=report, comparison=None)
+    f.previews.review.advance = supplement
+    f.previews.tick()
+    f.previews.tick()
+    final = f.previews.get('owner', 'run', 'revised')
+    assert len(f.calls) == 1 and f.calls[0][1:] == (b'revised', True)
+    assert final['review_progress'] == progress
+    assert compare(final, f.original, mandatory=True)['improved']
+    assert _spatial_review(final, spatial)['status'] == 'passed'
+    for change in ('citation', 'dropped', 'media', 'receipt', 'skill', 'comparison'):
+        changed = deepcopy(final)
+        clip = changed['context_review']['result']['clip']
+        if change == 'citation':
+            clip['visual_checks'][1]['frame_ids'].remove('clip-10')
+        elif change == 'dropped':
+            clip['frames'].pop()
+        elif change == 'media':
+            clip['source']['sha256'] = digest('other')
+        elif change == 'receipt':
+            clip.pop('model_frame_receipt_sha256')
+        elif change == 'skill':
+            clip['aesthetics_skill_sha256'] = digest('other')
+        elif change == 'comparison':
+            changed['review_progress']['clip']['summary'] = 'changed'
+        assert not compare(changed, f.original, mandatory=True)['improved']
+        assert _spatial_review(changed, spatial)['status'] == 'insufficient_evidence'
+
+
 @pytest.mark.parametrize('evidence', ('confirmed', 'missing_check_frame', 'missing_positive_frame'))
 def test_positive_citation_recheck_keeps_original_professional_evidence(different_citations, evidence):
     f = different_citations

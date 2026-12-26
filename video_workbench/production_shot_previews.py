@@ -97,6 +97,13 @@ def _spatial_review(preview, required):
         status = 'insufficient_evidence'
     else:
         checks = _current_shot_checks(preview['snapshot_manifest'], dict(report, visual_checks=checks))
+        if preview.get('context_review'):
+            from .production_review_retry import verified_context
+            if extra := verified_context(preview):
+                supplemental = {c['id']: dict(c, context_review_id=extra['review_id'])
+                                for c in _current_shot_checks(preview['snapshot_manifest'], extra)}
+                checks = [supplemental.get(c['id'], c) if c['status'] == 'insufficient_evidence' else c
+                          for c in checks]
         if any(check['status'] == 'needs_revision' for check in checks):
             status = 'needs_revision'
         elif all(check['status'] == 'passed' for check in checks):
@@ -1035,7 +1042,8 @@ class ProductionShotPreviews:
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
             active = (row.get('review_recovery') or {}).get('baseline_intent', row['review_intent'])
-            cancellation = self.review.cancel((row.get('strength_review') or {}).get('intent', active))
+            extra = row.get('strength_review') or row.get('context_review') or {}
+            cancellation = self.review.cancel(extra.get('intent', active))
             if cancellation['stop_proven']:
                 with self.store.transaction() as db:
                     row.update(status='cancelled', stop_proven=True)
@@ -1076,7 +1084,7 @@ class ProductionShotPreviews:
             with self.store.transaction() as db:
                 self._save(db, row)
             return
-        if extra := row.get('strength_review'):
+        if extra := row.get('strength_review') or row.get('context_review'):
             result = self.review.advance(extra['intent'], raw, submit=True)
             with self.store.transaction() as db:
                 extra['result'] = result

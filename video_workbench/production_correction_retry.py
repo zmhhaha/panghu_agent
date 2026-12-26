@@ -135,7 +135,9 @@ def inspect(runs, db, run, project):
     if review_only:
         from .production_review_retry import inspect_review
         preview, plan, selection = inspect_review(db, run, index, child, recordings=recordings, prefix=prefix)
-        material.update(review=preview, strength_plan=plan, selection=selection, failed_child=None)
+        context = plan if plan and 'required_frames' in plan else None
+        material.update(review=preview, strength_plan=None if context else plan, context_plan=context,
+                        selection=selection, failed_child=None)
     else:
         material['failed_child'] = child
     return material

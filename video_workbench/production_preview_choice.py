@@ -13,6 +13,12 @@ def compare(second, first=None, *, mandatory=False):
 
     if second.get('status', 'completed') != 'completed':
         return keep('修订预演未完成')
+    context = {}
+    if second.get('context_review'):
+        from .production_review_retry import verified_context
+        context = verified_context(second)
+        if not context:
+            return keep('同镜补查证据未通过')
     sampling = second.get('review_sampling')
     if not pair.get('aligned_frames') or not old or not new:
         return keep('缺少同时间点对照')
@@ -32,6 +38,10 @@ def compare(second, first=None, *, mandatory=False):
         frames = {f['frame_id']: round(f['time_seconds'] * 24) for f in new['frames']}
         for key, positions in required.items():
             check = checks.get(key, {})
+            if context and check.get('status') == 'insufficient_evidence':
+                resolved = second['context_review']['plan']['required_frames'].get(key, ())
+                if resolved and not set(positions) - set(resolved):
+                    continue
             if (check.get('status') != 'passed'
                     or set(positions) - {frames.get(k) for k in check.get('frame_ids', ())}):
                 return keep('原问题未在指定帧复核通过')
@@ -87,4 +97,6 @@ def compare(second, first=None, *, mandatory=False):
     if findings:
         choice.update(followup_review_id=followup['review_id'],
                       followup_issue_ids=[i['issue_id'] for i in findings])
+    if context:
+        choice['context_review_id'] = context['review_id']
     return choice
