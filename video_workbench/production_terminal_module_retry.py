@@ -14,6 +14,7 @@ from agent_service.contracts import digest
 
 SCHEMA = 'video.production-terminal-module-retry.v1'
 ERROR = 'production_run_terminal_module_retry_unverified'
+RENDERER_FONT = 'assets/NotoSansCJK-Regular.ttc'
 
 
 def require(value, code=ERROR):
@@ -303,7 +304,27 @@ def inherited_preview_sources(task, project_id, assets):
     return dict(task, constraints=dict(bounds, online_characters=dict(required=False, sources=sources)))
 
 
-def _check_retry_core(candidate, project_id, previous_sha256):
+def preview_authoring_task(task):
+    """Hide the renderer's font collection from Pi's optional asset choices.
+
+    The isolated preview host cannot serve TTC files. Earlier modules may
+    already name this asset, in which case their references must remain valid.
+    """
+    assets = task['assets']
+    predecessor = (task.get('film_context') or {}).get('predecessor') or {}
+    if RENDERER_FONT not in assets or any(RENDERER_FONT in (module or {}).get('assets', ())
+            for module in (task.get('base_module'), predecessor.get('module'))):
+        return task
+    return dict(task, assets={name: value for name, value in assets.items() if name != RENDERER_FONT})
+
+
+def _check_retry_core(candidate, project_id, previous_sha256, *, original_assets=None):
+    if original_assets and RENDERER_FONT in original_assets and RENDERER_FONT not in candidate['assets']:
+        # Reconstruct only the omitted digest from the verified parent. The
+        # frozen core must still match, including every other asset and field.
+        restored = dict(candidate, assets={**candidate['assets'], RENDERER_FONT: original_assets[RENDERER_FONT]})
+        require(preview_authoring_task(restored) == candidate)
+        candidate = restored
     if digest(candidate) == previous_sha256:
         return
     # Preserve the entire frozen commission. Only the byte representation of
@@ -324,7 +345,8 @@ def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, doc
         return
     old, receipt = frozen
     candidate = task if task is not None else core(document)
-    _check_retry_core(candidate, project_id, receipt['previous_core_task_sha256'])
+    _check_retry_core(candidate, project_id, receipt['previous_core_task_sha256'],
+                      original_assets=old['document'].get('assets'))
     if document is not None:
         before, after = old['document']['skill_catalog'], document['skill_catalog']
         # Optional preview bytes change the task checksum. Validate both
