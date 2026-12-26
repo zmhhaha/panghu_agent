@@ -70,6 +70,24 @@ def freeze(row, plan, deadline):
     return dict(intent=intent, plan=plan, comparison_sha256=digest(row['review_progress']))
 
 
+def separate_findings(row, prior, report):
+    """Additional findings count against the edit. Never trade away a required repair."""
+    clock = _clock(report)
+    protected = set().union(*row.get('revision_check_frames', {}).values())
+    protected.update(i['frame'] for i in row.get('review_sampling', {}).get('concerns', ()) if 'frame' in i)
+    original = {i.get('issue_id') for i in prior.get('issues', ())}
+    for issue in report.get('issues', ()):
+        positions = _times(clock, issue)
+        if (issue.get('severity') != 'minor' or not issue.get('issue_id')
+                or issue['issue_id'] in original or issue.get('kind') not in ('composition', 'motion', 'continuity')
+                or issue.get('required') or issue.get('beat_id') or issue.get('source') in ('beat', 'spatial')
+                or issue.get('technique_priority') == 'key' or not positions or None in positions
+                or (issue['kind'] in ('motion', 'continuity') and len(positions) < 2)
+                or any(min(positions) <= frame <= max(positions) for frame in protected)):
+            return False
+    return True
+
+
 def confirmed(row, prior, new):
     """Do not edit either original review. Accept only explicit, same-frame positive evidence."""
     extra = row.get('strength_review') or {}
@@ -87,10 +105,13 @@ def confirmed(row, prior, new):
             or report.get('stop_proven') is not True or not report.get('model_frame_receipt_sha256')
             or report.get('review_id') != 'clip-review-' + ProductionClipReview._identity(intent, 'clip')
             or any(report.get(k) != new.get(k) for k in SKILLS)
-            or report.get('issues') or any(a['status'] == 'visible_harm' for a in report.get('aesthetics', {}).values())):
+            or report.get('state') != 'completed' or report.get('frames') != new.get('frames')
+            or any(a['status'] == 'visible_harm' for a in report.get('aesthetics', {}).values())):
         return False
     clock = _clock(report)
     checks = {c['id']: c for c in report.get('visual_checks', ())}
+    if any(c.get('status') != 'passed' for c in report.get('visual_checks', ())):
+        return False
     for key, item in missing.items():
         check = checks.get('retain_' + key, {})
         positive = positive_evidence(report).get(key)

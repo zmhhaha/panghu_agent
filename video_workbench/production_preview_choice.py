@@ -42,6 +42,7 @@ def compare(second, first=None, *, mandatory=False):
     def axes(r):
         return {k:v['status'] for k,v in r.get('aesthetics', {}).items() if v['status'] != 'insufficient_evidence'}
 
+    followup = {}
     for prior in (old, original):
         if not prior:
             continue
@@ -50,6 +51,7 @@ def compare(second, first=None, *, mandatory=False):
             from .production_strength_review import MISSING, confirmed
             if not confirmed(second, prior, new):
                 return keep(MISSING)
+            followup = second['strength_review']['result']['clip']
         if major(new) - major(prior):
             return keep('出现新的严重问题')
         if any(prior.get(k) and prior[k] != new.get(k)
@@ -67,6 +69,22 @@ def compare(second, first=None, *, mandatory=False):
                 sum({'positive':0, 'advisory':1, 'visible_harm':30}[axes(r)[k]] for k in common))
 
     before, after = penalty(old), penalty(new)
-    better = after < before or (mandatory and after == before)
-    return dict(improved=better, reason=('必检项修复且综合评价未下降' if mandatory else '同时间点综合评价改善')
+    # Score the additional report once, even when both baselines needed citations.
+    # Never lower a penalty because the targeted review did not repeat a finding.
+    findings = followup.get('issues', [])
+    if findings:
+        from .production_strength_review import separate_findings
+        if not all(separate_findings(second, prior, followup) for prior in (old, original) if prior):
+            return keep('补查发现严重问题或未排除必检项风险')
+        if any(v == 'positive' and axes(followup).get(k) == 'advisory'
+               for p in (old, original) for k, v in axes(p).items()):
+            return keep('补查发现原有美学亮点下降')
+        after += 10 * len(findings) + sum(axes(new)[k] == 'positive' and axes(followup).get(k) == 'advisory'
+                                          for k in common)
+    better = after < before or (mandatory and not findings and after == before)
+    choice = dict(improved=better, reason=('必检项修复且综合评价未下降' if mandatory else '同时间点综合评价改善')
                 if better else '综合评价未改善', before=before, after=after, dimensions=common)
+    if findings:
+        choice.update(followup_review_id=followup['review_id'],
+                      followup_issue_ids=[i['issue_id'] for i in findings])
+    return choice

@@ -197,11 +197,36 @@ def _prepared_child(runs, db, run, intent, configuration, request):
     return child
 
 
+def _verify_selected_beats(run, index, state, first, second):
+    """Retain the selected review's exact verdict, including outstanding beats."""
+    from .staged_preview_evidence import assess_preview, preview_binding
+    binding = preview_binding(run, index)
+    if not binding:
+        return
+    require(second.get('staged_review_binding') == binding)
+    assessment, evidence = assess_preview(binding, second)
+    require(evidence and assessment == state.get('staged_review') == state.get('revised_staged_review'))
+    if assessment['status'] == 'passed' and assessment['action'] == 'continue':
+        return
+    require(assessment['status'] == 'insufficient_evidence' and assessment['action'] == 'observe_remaining_beats'
+            and second.get('independent_report') and second.get('review_stage') == 'professional'
+            and (second.get('review_progress') or {}).get('state') == 'completed')
+    # A newly sampled gap cannot erase a beat previously flagged for repair.
+    prior_binding = first.get('staged_review_binding')
+    require(prior_binding and prior_binding.get('module_version_id') == first['version_id']
+            and prior_binding.get('beats') == binding['beats'])
+    prior, prior_evidence = assess_preview(prior_binding, first)
+    require(prior_evidence and prior['action'] in {'continue', 'observe_remaining_beats', 'revise_module'})
+    repairs = {b['beat_id'] for b in prior['beats'] if b['beat_status'] == 'needs_revision'}
+    if repairs:
+        passed = {b['beat_id'] for b in assessment['beats'] if b['beat_status'] == 'passed'}
+        require(repairs <= passed and prior['selected_option_sha256'] == assessment['selected_option_sha256'])
+
+
 def _selected_revision(db, run, index, original, service):
     """Follow a selected correction without replacing the original dispatch intent."""
     from .production_correction_retry import _evidence, _history
     from .production_preview_choice import compare
-    from .staged_preview_evidence import assess_preview, preview_binding
 
     item = run['items'][index]
     state = item.get('shot_preview') or {}
@@ -233,12 +258,7 @@ def _selected_revision(db, run, index, original, service):
     second = preview(state['revised_preview_id'], item['module_version_id'], first['id'])
     choice = compare(second, first, mandatory=True)
     require(choice['improved'] and state.get('quality_comparison') == choice)
-    binding = preview_binding(run, index)
-    if binding:
-        require(second.get('staged_review_binding') == binding)
-        assessment, evidence = assess_preview(binding, second)
-        require(evidence and assessment == state.get('staged_review') == state.get('revised_staged_review')
-                and assessment.get('status') == 'passed')
+    _verify_selected_beats(run, index, state, first, second)
     key = 'shot-preview:' + first['id'] + ':correction'
     failed_id = state.get('correction_retry_source_id')
     if failed_id:

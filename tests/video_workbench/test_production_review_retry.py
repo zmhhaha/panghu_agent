@@ -332,3 +332,114 @@ def test_positive_citation_recheck_keeps_original_professional_evidence(differen
     for key in ('clip', 'review_intent', 'review_progress', 'independent_report', 'review_recovery'):
         assert pending[key] == final[key] == f.revised[key]
     assert f.snapshot()[1:3] == before[1:3]
+
+
+@pytest.fixture
+def closed_strength_review(different_citations):
+    from video_workbench.production_strength_review import MISSING
+    f = different_citations
+    # Two findings in the original professional comparison, one separate minor
+    # finding in the targeted review. The former policy rejected every finding.
+    row = f.revised
+    row['review_progress']['comparison']['baseline']['issues'].append(
+        dict(kind='continuity', severity='minor', frame_ids=['baseline-10', 'baseline-23']))
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, row)
+    f.resume_strength()
+
+    def review(request, raw, *, submit):
+        assert raw == b'revised' and submit
+        issue = dict(issue_id='paper-drift', kind='motion', severity='minor', frame_ids=['clip-0', 'clip-10'])
+        clip = _positive_report(request, 'clip', 10, [issue])
+        clip['visual_checks'] = [dict(id='retain_composition', status='passed', frame_ids=['clip-10'])]
+        return dict(state='completed', clip=clip, comparison=None)
+
+    f.previews.review.advance = review
+    f.previews.tick()
+    f.previews.review.advance = f.previews.reserve = lambda *a, **kw: pytest.fail('new work requested')
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason=MISSING))
+        f.runs._write(db, run)
+    f.reselect = lambda: f.runs.retry_module('owner', 'run', f.revision, 'reselect-1')
+    return f
+
+
+def test_selection_only_reuses_terminal_media_and_evidence(closed_strength_review, monkeypatch):
+    f = closed_strength_review
+    before = f.snapshot()
+    plan = f.preflight()
+    assert plan['eligible'] and plan['selection_only'] and plan['selection']['improved']
+    assert plan['selection']['after'] == 10 and plan['selection']['before'] == 20
+    assert plan['selection']['followup_issue_ids'] == ['paper-drift']
+    assert all(plan[k] == 0 for k in ('new_strength_reviews', 'new_professional_reviews', 'new_correction_modules',
+        'new_scene_modules', 'new_shot_previews', 'whole_film_renders', 'new_recordings', 'submissions'))
+    assert f.snapshot() == before
+    queued = f.reselect()
+    after = f.snapshot()
+    assert f.reselect() == queued and f.snapshot() == after
+    assert after[1:] == before[1:] and after[0]['items'][:3] == before[0]['items'][:3]
+    run = after[0]
+    item = run['items'][3]
+    state = item['shot_preview']
+    receipt = run['professional_review_retries'][-1]
+    assert run['professional_review_retries'][:-1] == before[0]['professional_review_retries']
+    assert receipt['selection_only'] and receipt['selection']['comparison'] == plan['selection']
+    assert state['quality_comparison'] == receipt['previous_comparison'] == before[0]['items'][3]['shot_preview']['quality_comparison']
+    assert state['status'] == 'comparing' and state['selected_version_id'] is None
+
+    def follow(runs, current, index, target, original, child, *, retained):
+        assert current is run and target is item and index == 3 and child['id'] == 'correction'
+        assert original == f.previews.get('owner', 'run', 'original')
+        assert retained == f.previews.get('owner', 'run', 'revised')
+        assert compare(retained, original, mandatory=True) == plan['selection']
+        return False
+
+    monkeypatch.setattr(f.previews, '_follow_correction', follow)
+    assert not f.previews._advance(f.runs, run, {}, 3, item)
+    assert f.snapshot() == after and not f.calls
+
+
+@pytest.mark.parametrize('change', ('plan', 'frame', 'major', 'media', 'receipt', 'other_reason', 'spatial'))
+def test_selection_only_rejects_unverified_or_unrelated_failure(closed_strength_review, change):
+    f = closed_strength_review
+    row = f.previews.get('owner', 'run', 'revised')
+    extra = row['strength_review']
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        if change == 'plan':
+            extra['plan']['checks'][0]['description'] = 'changed'
+        if change == 'frame':
+            extra['result']['clip']['visual_checks'][0]['frame_ids'] = ['clip-23']
+        if change == 'major':
+            extra['result']['clip']['issues'][0]['severity'] = 'major'
+        if change == 'media':
+            db.execute('UPDATE production_shot_previews SET video=? WHERE id=?', (b'changed', row['id']))
+        if change == 'receipt':
+            run['professional_review_retries'].pop()
+        if change == 'other_reason':
+            run['items'][3]['shot_preview']['quality_comparison']['reason'] = 'other'
+        if change == 'spatial':
+            run['frozen']['scenes'][3]['spatial_review'] = [dict(id='required_missing')]
+            run['binding_sha256'] = digest(run['frozen'])
+        f.runs._write(db, run)
+        f.previews._save(db, row)
+    before = f.snapshot()
+    assert not f.preflight()['eligible']
+    with pytest.raises(ServiceError):
+        f.reselect()
+    assert f.snapshot() == before and not f.calls
+
+
+def test_selection_only_never_recreates_missing_preview_after_queue(closed_strength_review):
+    f = closed_strength_review
+    f.reselect()
+    with f.runs.store.transaction() as db:
+        db.execute('DELETE FROM production_shot_previews WHERE id=?', ('revised',))
+    before = f.snapshot()
+    run = before[0]
+    with pytest.raises(ServiceError, match='production_shot_preview_not_found'):
+        f.previews._advance(f.runs, run, {}, 3, run['items'][3])
+    assert f.snapshot() == before and not f.calls

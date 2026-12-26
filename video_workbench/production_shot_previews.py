@@ -342,6 +342,10 @@ class ProductionShotPreviews:
             return True
         if state['selected_version_id'] is not None:
             return False
+        if state.get('selection_receipt_sha256'):
+            from .production_review_retry import retained_selection
+            first, child, second = retained_selection(self, run, index, item)
+            return self._follow_correction(runs, run, index, item, first, child, retained=second)
         first = self.get(run['owner'], run['id'], state['preview_id'])
         if state.get('correction_retry_key'):
             return self._retry_correction(runs, run, index, item, first)
@@ -525,7 +529,7 @@ class ProductionShotPreviews:
             return True
         return self._follow_correction(runs, run, index, item, first, child)
 
-    def _follow_correction(self, runs, run, index, item, first, child):
+    def _follow_correction(self, runs, run, index, item, first, child, *, retained=None):
         state = item['shot_preview']
         required = run['frozen']['scenes'][index].get('spatial_review', [])
         staged = state.get('staged_review') or {}
@@ -553,13 +557,20 @@ class ProductionShotPreviews:
             from .hyperframes_film_project import module_identity
             package = validate_module_package(self.film.module_package(run['owner'], new_version))
             module = package['result']['module']
-            second = self.reserve(run, index, new_version, baseline=baseline,
-                retry=bool(state.get('revised_environment_failure_preview_id')),
-                module=dict(module_version_id=new_version, module_sha256=module_identity(module),
-                            module_package_sha256=digest(package), module_engine=module['engine']))
+            selected = dict(module_version_id=new_version, module_sha256=module_identity(module),
+                            module_package_sha256=digest(package), module_engine=module['engine'])
+            if retained is not None:
+                if retained.get('staged_review_binding') != preview_binding(run, index, module=selected):
+                    raise ServiceError('staged_preview_binding_invalid', 409)
+                second = retained
+            else:
+                second = self.reserve(run, index, new_version, baseline=baseline,
+                    retry=bool(state.get('revised_environment_failure_preview_id')), module=selected)
             revised_assessment, _ = assess_preview(second['staged_review_binding'], second)
+            if retained is not None and revised_assessment['action'] not in {'continue', 'observe_remaining_beats'}:
+                raise ServiceError('staged_preview_binding_invalid', 409)
         else:
-            second = self.reserve(run, index, new_version, baseline=baseline)
+            second = retained if retained is not None else self.reserve(run, index, new_version, baseline=baseline)
         state.update(status='comparing', revised_preview_id=second['id'])
         if revised_assessment is not None:
             state['revised_staged_review'] = revised_assessment

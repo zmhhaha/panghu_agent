@@ -19,7 +19,7 @@ def history(run):
     return rows
 
 
-def inspect_review(db, run, index, child):
+def inspect_review(db, run, index, child, *, recordings, prefix):
     """The common correction preflight already proves the base, frames and recordings."""
     item = run['items'][index]
     state = item['shot_preview']
@@ -38,7 +38,7 @@ def inspect_review(db, run, index, child):
             and row['index'] == index and row['scene_id'] == item['scene_id']
             and row['version_id'] == child['version_id'] != item['module_version_id']
             and row.get('stop_proven') is True
-            and not row.get('cancel_requested') and not row.get('strength_review')
+            and not row.get('cancel_requested')
             and row.get('review_stage') == 'professional' and row.get('independent_report')
             and row.get('review_intent') and row.get('review_progress'))
     intent, progress = row['review_intent'], row['review_progress']
@@ -51,6 +51,10 @@ def inspect_review(db, run, index, child):
             and row['clip']['sha256'] == hashlib.sha256(record[1]).hexdigest()
             and intent.get('frame_indices') == row.get('review_sampling', {}).get('frame_indices')
             and intent.get('frame_indices'))
+    if row.get('strength_review'):
+        choice = _selection(row, base, state, previous, child, recordings, prefix)
+        _check_assessments(run, index, state, base, row)
+        return row, None, choice
     if row.get('status') == 'completed':
         from .production_strength_review import MISSING, plan
         from .production_preview_choice import compare
@@ -60,13 +64,106 @@ def inspect_review(db, run, index, child):
                 and compare(row, base, mandatory=True)['reason'] == MISSING)
         proposal = plan(row, base)
         require(proposal)
-        return row, proposal
+        return row, proposal, None
     require(row.get('status') == 'timed_out' and not previous and not row.get('review_recovery')
             and intent['operation_id'] in (preview_id, preview_id + '-retry')
             and progress.get('state') == 'timed_out' and progress.get('stop_proven') is True
             and progress.get('target') == 'clip' and progress.get('sampling_id') == 'clip-sample-' + key
             and progress.get('review_id') == 'clip-review-' + key)
-    return row, None
+    return row, None, None
+
+
+def _selection(row, base, state, previous, child, recordings, prefix):
+    """Re-evaluate a closed, authenticated citation check once, without new work."""
+    from .production_preview_choice import compare
+    from .production_strength_review import MISSING, freeze, plan
+
+    require(not any(r.get('selection_only') for r in previous)
+            and state.get('quality_comparison') == dict(improved=False, reason=MISSING)
+            and all(p.get('status') == 'completed' and p.get('stop_proven') is True
+                    and not p.get('cancel_requested') and p['review_progress'].get('state') == 'completed'
+                    for p in (row, base)))
+    receipts = [r for r in previous if r.get('strength_review')]
+    require(len(receipts) == 1)
+    receipt = receipts[0]
+    extra = row['strength_review']
+    intent = extra.get('intent') or {}
+    result = extra.get('result') or {}
+    proposal = plan(row, base)
+    require(proposal and receipt['index'] == row['index'] and receipt['version_id'] == row['version_id']
+            and receipt['expected_revision'] == row['project_revision']
+            and receipt['prefix_sha256'] == digest(prefix) and receipt['recordings_sha256'] == digest(recordings)
+            and receipt['plan_sha256'] == digest(proposal)
+            and receipt['previous_review_id'] == row['review_progress']['clip']['review_id']
+            and receipt['operation_id'] == intent.get('operation_id') == row['id'] + '-strengths'
+            and intent.get('deadline_at') == row['deadline_at'] == receipt['resumed_at'] + 599
+            and extra == dict(freeze(row, proposal, intent['deadline_at']), result=result)
+            and result.get('state') == 'completed' and (result.get('clip') or {}).get('stop_proven') is True)
+    choice = compare(row, base, mandatory=True)
+    require(choice.get('improved') is True and choice.get('followup_issue_ids')
+            and choice.get('followup_review_id') == result['clip']['review_id'])
+    return dict(comparison=choice, prior_sha256=digest(base), revised_sha256=digest(row),
+                operation_sha256=digest(child), strength_sha256=receipt['sha256'])
+
+
+def _check_assessments(run, index, state, first, second):
+    from .production_shot_previews import _spatial_review
+    from .staged_preview_evidence import assess_preview, preview_binding
+    required = run['frozen']['scenes'][index].get('spatial_review', [])
+    if required:
+        spatial = _spatial_review(second, required)
+        require(spatial['status'] == 'passed' and spatial == state.get('spatial_review'))
+    if 'staged_review' in run:
+        require(first.get('staged_review_binding') == preview_binding(run, index))
+        before, _ = assess_preview(first['staged_review_binding'], first)
+        after, _ = assess_preview(second['staged_review_binding'], second)
+        needed = {b['beat_id'] for b in before['beats'] if b['beat_status'] == 'needs_revision'}
+        passed = {b['beat_id'] for b in after['beats'] if b['beat_status'] == 'passed'}
+        require(before == state.get('staged_review') and after == state.get('revised_staged_review')
+                and after['selected_option_sha256'] == before['selected_option_sha256']
+                and after['action'] in {'continue', 'observe_remaining_beats'} and needed <= passed)
+
+
+def retained_selection(previews, run, index, item):
+    """Read both already-rendered previews. A missing row must not reserve a new preview."""
+    from .production_correction_retry import correction_key
+    from .production_preview_choice import compare
+    state = item['shot_preview']
+    receipts = [r for r in history(run) if r['sha256'] == state['selection_receipt_sha256']]
+    require(len(receipts) == 1)
+    receipt = receipts[0]
+    require(receipt.get('selection_only') and receipt['index'] == index
+            and receipt['preview_id'] == state.get('revised_preview_id'))
+    first, _ = previews.get(run['owner'], run['id'], state['preview_id'], media=True)
+    second, _ = previews.get(run['owner'], run['id'], receipt['preview_id'], media=True)
+    with previews.store.transaction() as db:
+        record = db.execute('SELECT document FROM film_module_operations WHERE owner=? AND project_id=? AND idem=?',
+                            (run['owner'], run['project_id'], correction_key(state, first['id']))).fetchone()
+    require(record)
+    child = json.loads(record[0])
+    proof = receipt['selection']
+    require(child and child['id'] == state['correction_operation_id']
+            and digest(child) == proof['operation_sha256']
+            and digest(first) == proof['prior_sha256'] and digest(second) == proof['revised_sha256']
+            and compare(second, first, mandatory=True) == proof['comparison']
+            and proof['comparison']['improved'] is True)
+    _check_assessments(run, index, state, first, second)
+    return first, child, second
+
+
+def _resume_selection(runs, db, run, material, expected_revision, idem):
+    index, row = material['index'], material['review']
+    state = run['items'][index]['shot_preview']
+    receipt = dict(schema=SCHEMA, request_id=idem, expected_revision=expected_revision,
+                   run_id=run['id'], index=index, preview_id=row['id'], version_id=row['version_id'],
+                   selection_only=True, selection=material['selection'], previous_finished_at=run['finished_at'],
+                   previous_comparison=state['quality_comparison'], resumed_at=time.time())
+    receipt['sha256'] = digest(receipt)
+    run.setdefault(HISTORY, []).append(receipt)
+    state.update(status='comparing', error=None, selection_receipt_sha256=receipt['sha256'])
+    run.update(status='queued', error=None, finished_at=None)
+    runs._write(db, run)
+    return runs.public(run, current=True)
 
 
 def _window(intent, deadline, operation_id):
@@ -77,6 +174,8 @@ def _window(intent, deadline, operation_id):
 
 
 def resume_review(runs, db, run, material, expected_revision, idem):
+    if material.get('selection'):
+        return _resume_selection(runs, db, run, material, expected_revision, idem)
     row, index = material['review'], material['index']
     state = run['items'][index]['shot_preview']
     now = time.time()

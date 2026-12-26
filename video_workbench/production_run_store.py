@@ -2688,6 +2688,10 @@ class ProductionRunStore:
                     result.update(new_correction_modules=0, new_professional_reviews=1,
                                   revised_preview_id=material['review']['id'],
                                   previous_review_id=material['review']['review_progress'].get('review_id'))
+                    if material.get('selection'):
+                        result.update(selection_only=True, new_professional_reviews=0, new_strength_reviews=0,
+                                      new_shot_previews=0, selection=material['selection']['comparison'],
+                                      previous_review_id=material['review']['strength_review']['result']['clip']['review_id'])
                     if material.get('strength_plan'):
                         result.update(new_professional_reviews=0, new_strength_reviews=1,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
