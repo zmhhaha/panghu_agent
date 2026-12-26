@@ -491,16 +491,20 @@ class ProductionShotPreviews:
                 'Keep the shot clock and communication objective. Fix every listed issue. '
                 'Check contact, joints, occlusion and neighboring poses at each cited clip frame '
                 '(zero-based 24fps). Preserve previously working poses. Review data follows.\n')
+            # The host will attach library manifests, the cast and previous
+            # scene after this request. Preserve a note for every observation
+            # before optional examples consume the remaining instruction space.
+            limit = 9000 if run.get('creative_inheritance') and run.get('art_lock_sha256') else 16000
             request['instruction'] += revision_instruction(observations,
-                first['review_progress']['clip'].get('frames', ()), limit=min(6000, 16000 - len(request['instruction'])))
+                first['review_progress']['clip'].get('frames', ()), limit=min(6000, limit - len(request['instruction'])))
             if first.get('creative_revision_policy') == POLICY_REVISION:
-                request['instruction'] = append_optional_text(request['instruction'], LOCAL_REPAIR_GUIDANCE)
+                request['instruction'] = append_optional_text(request['instruction'], LOCAL_REPAIR_GUIDANCE, limit=limit)
                 for dimension, strength in state.get('protected_strengths', {}).items():
                     addition = json.dumps(dict(preserve_observed_strengths={dimension: strength}),
                         ensure_ascii=False, separators=(',', ':'))
-                    request['instruction'] = append_optional_text(request['instruction'], addition)
+                    request['instruction'] = append_optional_text(request['instruction'], addition, limit=limit)
             if first.get('revision_protection') == 'v1':
-                request['instruction'] = append_optional_text(request['instruction'], SCOPE_GUIDANCE)
+                request['instruction'] = append_optional_text(request['instruction'], SCOPE_GUIDANCE, limit=limit)
             self._start_correction(run, item, first, request, key)
             return True
         state['correction_operation_id'] = child['id']

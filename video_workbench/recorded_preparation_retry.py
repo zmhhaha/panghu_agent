@@ -1,0 +1,125 @@
+"""Retry an unadmitted inherited shot of a recording-first, selected film.
+
+The failed intent is already durable. Reopen it only after checking the original
+request, the adopted media and the selected predecessor against their owners.
+"""
+from copy import deepcopy
+import json
+import time
+
+from agent_service.contracts import ServiceError, digest
+from .production_recording_reuse import (
+    _no_orphans, _prefix, _recording_plan, _verify_same_configuration_recording_ledger,
+)
+from .recording_adoption import attach_adopted_recordings, verify_adopted_items
+
+
+ERROR = 'animation_production_contract_invalid'
+SCHEMA = 'video.recorded-preparation-retry.v1'
+HISTORY = 'recorded_preparation_retries'
+
+
+def require(value, code='production_run_recorded_preparation_unavailable'):
+    if not value:
+        raise ServiceError(code, 409)
+
+
+def replay(runs, db, run, expected_revision, idem):
+    for receipt in run.get(HISTORY, []):
+        if receipt['request_id'] == idem:
+            require(receipt.get('schema') == SCHEMA and receipt['run_id'] == run['id']
+                    and receipt.get('sha256') == digest({k: v for k, v in receipt.items() if k != 'sha256'}))
+            require(receipt['expected_revision'] == expected_revision, 'idempotency_conflict')
+            project = runs.store._project(db, run['owner'], run['project_id'])
+            return runs.public(run, current=runs._matches(run, project, db))
+    return None
+
+
+def _recordings(runs, db, run, project):
+    verify_adopted_items(run)
+    # Rebinding a copy verifies the original WAV, alignment, operation and active
+    # timeline without replacing any approved clock or recording in the journal.
+    check = deepcopy(run)
+    attach_adopted_recordings(db, project, check)
+    check.update(film=None, film_sha256=None)
+    runs._freeze_film(check)
+    require(all(check.get(name) == run.get(name) for name in (
+        'items', 'film', 'film_sha256', 'production_timeline', 'production_timeline_sha256',
+        'staged_narration')), 'production_run_recorded_clock_changed')
+    receipt = run['frozen']['joint_plan']['recording_adoption']
+    return [{k: row[k] for k in ('scene_id', 'audio_version_id', 'audio_sha256', 'audio_seconds',
+                                 'alignment_sha256', 'operation_sha256')} for row in receipt['recordings']]
+
+
+def inspect(runs, db, run, project):
+    require(run.get('status') == 'failed' and run.get('phase') == 'module'
+            and run.get('error') == ERROR and run.get('finished_at') is not None
+            and runs._uses_film(run) and run.get('creative_inheritance') is True
+            and (run['frozen'].get('joint_plan') or {}).get('recording_adoption')
+            and not any(run.get(k) for k in ('draining', 'blocked_reason', 'cancel_requested',
+                'draft_render_id', 'workflow_checkpoint', 'module_reuse', 'audio_reuse')))
+    require(runs._matches(run, project, db) and digest(run['frozen']) == run['binding_sha256']
+            and digest(run['film']) == run['film_sha256'], 'production_run_inputs_changed')
+    items = run['items']
+    index = next((i for i, item in enumerate(items) if not item.get('module_version_id')), None)
+    scope = run.get('production_scope') or {}
+    allowed = scope.get('authorized_indices') or []
+    require(index and scope.get('requires_selection') is True and not scope.get('paused')
+            and not scope.get('awaiting_decision') and not scope.get('blockers')
+            and index < len(allowed) <= len(items) and allowed == list(range(len(allowed)))
+            and run['module_targets'] == runs._module_targets(run['id'], len(items)))
+    require(not any(row['index'] == index for row in run.get(HISTORY, [])),
+            'production_run_module_retry_exhausted')
+    require(set(run['intents']) == {f'module:{i}' for i in range(index + 1)}
+            and all(i.get('active') is False for i in run['intents'].values()))
+    intent = run['intents'][f'module:{index}']
+    require(intent.get('phase') == 'module' and intent.get('index') == index
+            and intent.get('key') == f"production-run:{run['id']}:module:{index}"
+            and intent.get('request') == {'expected_revision': project['revision']}
+            and items[index].get('creative_inheritance_context')
+            and all(item.get('module_status') == 'queued' and not item.get('module_operation_id')
+                    and not item.get('module_version_id') and not item.get('shot_preview')
+                    for item in items[index:]))
+    owner, pid = run['owner'], run['project_id']
+    for (raw,) in db.execute('SELECT document FROM production_runs WHERE owner=? AND project_id=? AND id<>?',
+                             (owner, pid, run['id'])):
+        require(not runs._unfinished(json.loads(raw)), 'production_run_in_progress')
+    runs._require_idle_project_children(db, pid)
+    require(db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',
+                       (owner, intent['key'])).fetchone() is None,
+            'production_run_module_preparation_admission_exists')
+    _no_orphans(db, run)
+    request = runs._film_module_request(run, index, project['revision'])
+    require(digest(request) == intent.get('request_sha256'), 'production_run_film_request_changed')
+    require(not runs._scope_preview_blockers(run, range(index))
+            and set(scope.get('adopted', {})) == {item['scene_id'] for item in items[:index]})
+    for item in items[:index]:
+        chosen = scope['adopted'][item['scene_id']]
+        require(item.get('module_status') == 'completed' and all(chosen.get(key) == item[key] for key in
+                ('module_version_id', 'module_sha256', 'module_package_sha256')))
+    config = runs._film_service().configuration
+    require(config['sha256'] == run['film_creation_configuration']['configuration_sha256']
+            == digest({k: v for k, v in config.items() if k != 'sha256'}),
+            'production_run_module_preparation_configuration_changed')
+    recordings = _recordings(runs, db, run, project)
+    _verify_same_configuration_recording_ledger(runs, run, _recording_plan(run), config, config)
+    prefix = _prefix(runs, db, run, index, config)
+    return dict(index=index, recordings=recordings, prefix=prefix, source_configuration=config,
+                target_configuration=config, failed_child=None, intent=intent)
+
+
+def resume(runs, db, run, project, expected_revision, idem):
+    material = inspect(runs, db, run, project)
+    index, intent = material['index'], material['intent']
+    receipt = dict(schema=SCHEMA, request_id=idem, expected_revision=expected_revision,
+                   run_id=run['id'], index=index, scene_id=run['items'][index]['scene_id'],
+                   original_key=intent['key'], request_sha256=intent['request_sha256'],
+                   prefix_sha256=digest(material['prefix']), recordings_sha256=digest(material['recordings']),
+                   configuration_sha256=material['target_configuration']['sha256'],
+                   previous_error=run['error'], previous_finished_at=run['finished_at'],
+                   failed_before_local_admission=True, resumed_at=time.time())
+    receipt['sha256'] = digest(receipt)
+    run.setdefault(HISTORY, []).append(receipt)
+    run.update(status='queued', error=None, finished_at=None)
+    runs._write(db, run)
+    return runs.public(run, current=True)

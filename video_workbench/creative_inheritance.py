@@ -129,10 +129,23 @@ def freeze(db, run, index):
     segment_order = {r['segment_id']: scene_order[r['project_scene_id']] for r in mapping.get('scenes', [])}
     verified.sort(key=lambda r: (r['source']['run_id'] == run['id'],
         segment_order.get(r['source']['segment_id'], scene_order.get(r['source']['scene_id'], -1))), reverse=True)
+    # These optional snapshots live in the run journal alongside every shot's
+    # review. Share an 80 KiB envelope across long films. Previously frozen
+    # references and the original evidence in the preview store stay intact.
+    limit = min(20000, 80 * 1024 // len(run['items']))
     for key, candidates in [('verified_visible', verified), ('planned', reversed(planned))]:
         for row in candidates:
+            if limit < 20000:
+                # Do not duplicate the entire production scene for each shot.
+                # Keep the exact relation and its source, or the description
+                # when there is no standalone relation.
+                if key == 'planned' and row['visual_relation']:
+                    row = dict(row, visual_description='')
+                elif key == 'verified_visible' and len(row['frames']) > 3:
+                    frames = row['frames']
+                    row = dict(row, frames=[frames[0], frames[len(frames) // 2], frames[-1]])
             body[key].append(row)
-            if len(canonical_bytes(body)) > 20000:
+            if len(canonical_bytes(body)) > limit:
                 body[key].pop()
                 body['omitted'][key] += 1
     item['creative_inheritance_context'] = dict(body, sha256=digest(body))

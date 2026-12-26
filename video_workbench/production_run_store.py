@@ -254,6 +254,8 @@ class ProductionRunStore:
             result['resource_deadline_resumes'] = deepcopy(run['resource_deadline_resumes'])
         if 'module_retries' in run:
             result['module_retries'] = deepcopy(run['module_retries'])
+        if 'recorded_preparation_retries' in run:
+            result['recorded_preparation_retries'] = deepcopy(run['recorded_preparation_retries'])
         if 'module_completion_recoveries' in run:
             result['module_completion_recoveries'] = deepcopy(run['module_completion_recoveries'])
         if 'word_keywords' in run:
@@ -2508,11 +2510,14 @@ class ProductionRunStore:
     def retry_module(self, owner, run_id, expected_revision, idem):
         """Retry stopped deadline work or one narrowly verified module failure."""
         from .production_module_reuse import _child
+        from . import recorded_preparation_retry as recorded
 
         require(type(expected_revision) is int and expected_revision >= 1)
         require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
         with self.store.lock, self.store.transaction() as db:
             candidate = self._read(db, run_id, owner)
+            if existing := recorded.replay(self, db, candidate, expected_revision, idem):
+                return existing
             terminal = candidate.get('error') == 'agent_failed' and candidate.get('phase') == 'module'
             from .production_module_completion import is_late_collection
             recover = is_late_collection(candidate) or any(r['request_id'] == idem
@@ -2527,6 +2532,8 @@ class ProductionRunStore:
             run = self._read(db, run_id, owner)
             project = self.store._project(db, owner, run['project_id'])
             retries = run.get('module_retries', [])
+            if existing := recorded.replay(self, db, run, expected_revision, idem):
+                return existing
             for receipt in retries:
                 if receipt['request_id'] == idem:
                     require(receipt['expected_revision'] == expected_revision, 'idempotency_conflict', 409)
@@ -2534,6 +2541,8 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            if run.get('error') == recorded.ERROR:
+                return recorded.resume(self, db, run, project, expected_revision, idem)
             from .production_recording_reuse import PREPARATION_ERRORS, SCHEMA, resume_preparation, verify_before_admission
             if run.get('error') in PREPARATION_ERRORS:
                 return resume_preparation(self, db, run, project, expected_revision, idem)
@@ -2599,6 +2608,7 @@ class ProductionRunStore:
 
     def module_retry_preflight(self, owner, run_id):
         """Read local recovery custody without initialization, migration or admission."""
+        from . import recorded_preparation_retry as recorded
         from contextlib import closing
         from pathlib import Path
         from .production_recording_reuse import inspect_preparation
@@ -2623,7 +2633,8 @@ class ProductionRunStore:
                 project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
                 admission_readiness_checked=False,submissions=0,new_recordings=0,eligible=False)
             try:
-                material=inspect_preparation(self,db,run,project)
+                inspect = recorded.inspect if run.get('error') == recorded.ERROR else inspect_preparation
+                material=inspect(self,db,run,project)
             except ServiceError as error:
                 if error.status==404:raise
                 result['reason']=error.code
