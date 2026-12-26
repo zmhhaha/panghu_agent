@@ -7,6 +7,7 @@ from .production_clip_review import ProductionClipReview
 from .production_creative_revision import positive_evidence
 
 MISSING = '同帧对照未保留首稿已观察到的亮点'
+FULL_MISSING = '完整引用帧补查未通过'
 DISPUTE = '争议亮点完整核对未通过'
 SKILLS = ('evaluation_skill_sha256', 'aesthetics_skill_sha256')
 
@@ -134,7 +135,7 @@ def _complete_clock(report):
     return clock
 
 
-def _retention_results(new, extra, *, disputed_axis=None, retained_advisory=False):
+def _retention_results(new, extra, *, disputed_axis=None, retained_advisory=False, incidental_axis=None):
     """Both the check and the aesthetic opinion must cite every requested position."""
     result, proposal = extra['result'], extra['plan']
     report = result['clip']
@@ -145,7 +146,7 @@ def _retention_results(new, extra, *, disputed_axis=None, retained_advisory=Fals
             or any(not new.get(k) or report.get(k) != new[k] for k in SKILLS)
             or set(report['aesthetics']) != set(new['aesthetics'])):
         return {}
-    for review, advisory in ((new, disputed_axis), (report, disputed_axis if retained_advisory else None)):
+    for review, advisory in ((new, disputed_axis), (report, disputed_axis if retained_advisory else incidental_axis)):
         if (review['state'] != 'completed' or review['stop_proven'] is not True or review['issues'] != []
                 or not review.get('model_frame_receipt_sha256')
                 or any(a['status'] != ('advisory' if k == advisory else 'positive')
@@ -238,7 +239,7 @@ def full_plan(row, base):
         return {}
 
 
-def full_confirmed(row):
+def full_confirmed(row, base=None):
     """Keep the original verdicts intact and verify only the separate full-citation report."""
     try:
         extra = row['full_strength_review']
@@ -252,7 +253,21 @@ def full_confirmed(row):
             missing = row['strength_review']['plan']['differences'][key]['positions']
             if not set(missing) < set(item['positions']):
                 return False
-        statuses = _retention_results(new, extra)
+        report = extra['result']['clip']
+        advice = [k for k, a in report['aesthetics'].items() if a['status'] == 'advisory']
+        axis = None
+        if advice:
+            # An incidental observation must never demote an earlier strength
+            # or stand in for a requested positive citation on either pass.
+            axis, = advice
+            original = base['review_progress']['clip']
+            old = row['review_progress']['comparison']['baseline']
+            if (axis in row['strength_review']['plan']['differences'] or axis in differences
+                    or any(r['aesthetics'][axis]['status'] not in {'advisory', 'visible_harm'}
+                           for r in (original, old))
+                    or not report['aesthetics'][axis]['evidence'].strip()):
+                return False
+        statuses = _retention_results(new, extra, incidental_axis=axis)
         return statuses == {key: 'passed' for key in pending}
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
         return False

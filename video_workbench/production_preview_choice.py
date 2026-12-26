@@ -60,11 +60,14 @@ def compare(second, first=None, *, mandatory=False):
         from .production_strength_review import DISPUTE
         if not verified_dispute(second, first):
             return keep(DISPUTE)
+    incidental = []
     complete = second.get('full_strength_review')
     if complete:
         from .production_review_retry import verified_full_strength
+        from .production_strength_review import FULL_MISSING
         if not verified_full_strength(second, first):
-            return keep('完整引用帧补查未通过')
+            return keep(FULL_MISSING)
+        incidental = [k for k, v in axes(complete['result']['clip']).items() if v == 'advisory']
     for prior in (old, original):
         if not prior:
             continue
@@ -103,7 +106,10 @@ def compare(second, first=None, *, mandatory=False):
             return keep('补查发现原有美学亮点下降')
         after += 10 * len(findings) + sum(axes(new)[k] == 'positive' and axes(followup).get(k) == 'advisory'
                                           for k in common)
-    better = after < before or (mandatory and not findings and not dispute and after == before)
+    # Main and targeted reports were positive. Count each additional
+    # full-citation advisory once and insist on a strict net improvement.
+    after += len(incidental)
+    better = after < before or (mandatory and not findings and not dispute and not incidental and after == before)
     choice = dict(improved=better, reason=('必检项修复且综合评价未下降' if mandatory else '同时间点综合评价改善')
                 if better else '综合评价未改善', before=before, after=after, dimensions=common)
     if findings:
@@ -113,6 +119,8 @@ def compare(second, first=None, *, mandatory=False):
         choice['context_review_id'] = context['review_id']
     if complete:
         choice['full_strength_review_id'] = complete['result']['clip']['review_id']
+        if incidental:
+            choice.update(advisory_dimensions=incidental, followup_review_id=choice['full_strength_review_id'])
     if dispute:
         choice['disputed_review_id'] = dispute['result']['clip']['review_id']
         choice['advisory_dimensions'] = sorted(k for k in common if axes(new)[k] == 'advisory')

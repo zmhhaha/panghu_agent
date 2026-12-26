@@ -63,8 +63,12 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
         receipt = _strength_receipt(row, base, state, previous, recordings, prefix, disputed=True)
         _check_assessments(run, index, state, base, row)
         return row, None, _selection(row, base, receipt, child)
+    if row.get('full_strength_review'):
+        receipt = _strength_receipt(row, base, state, previous, recordings, prefix, full=True)
+        _check_assessments(run, index, state, base, row)
+        return row, None, _selection(row, base, receipt, child)
     if row.get('strength_review'):
-        require(not row.get('full_strength_review') and not any(t.get('full_strength_review') for t in previous))
+        require(not any(t.get('full_strength_review') for t in previous))
         receipt = _strength_receipt(row, base, state, previous, recordings, prefix)
         _check_assessments(run, index, state, base, row)
         from .production_strength_review import full_plan
@@ -315,11 +319,13 @@ def _check_first_timeout(row, receipt, recordings, prefix):
             and row['review_intent'] == _window(original, receipt['resumed_at'] + _seconds(receipt), receipt['operation_id']))
 
 
-def _strength_receipt(row, base, state, previous, recordings, prefix, *, disputed=False):
-    from .production_strength_review import DISPUTE, MISSING, disputed_plan, freeze, plan
+def _strength_receipt(row, base, state, previous, recordings, prefix, *, disputed=False, full=False):
+    from .production_strength_review import DISPUTE, FULL_MISSING, MISSING, disputed_plan, freeze, plan
+
+    reason = FULL_MISSING if full else DISPUTE if disputed else MISSING
 
     require(not any(r.get('selection_only') for r in previous)
-            and state.get('quality_comparison') == dict(improved=False, reason=DISPUTE if disputed else MISSING)
+            and state.get('quality_comparison') == dict(improved=False, reason=reason)
             and all(p.get('status') == 'completed' and p.get('stop_proven') is True
                     and not p.get('cancel_requested') and p['review_progress'].get('state') == 'completed'
                     for p in (row, base)))
@@ -338,9 +344,24 @@ def _strength_receipt(row, base, state, previous, recordings, prefix, *, dispute
             and receipt['plan_sha256'] == digest(proposal)
             and receipt['previous_review_id'] == row['review_progress']['clip']['review_id']
             and receipt['operation_id'] == intent.get('operation_id') == row['id'] + ('-disputed' if disputed else '-strengths')
-            and intent.get('deadline_at') == row['deadline_at'] == receipt['resumed_at'] + _seconds(receipt)
+            and intent.get('deadline_at') == receipt['resumed_at'] + _seconds(receipt)
+            and (full or row['deadline_at'] == intent['deadline_at'])
             and extra == dict(freeze_review(row, proposal, intent['deadline_at']), result=result)
             and result.get('state') == 'completed' and (result.get('clip') or {}).get('stop_proven') is True)
+    if full:
+        final = [r for r in previous if r.get('full_strength_review')]
+        require(len(final) == 1 and final[0] == previous[-1] and receipt != final[0])
+        final = final[0]
+        complete = row['full_strength_review']
+        require(all(final[k] == receipt[k] for k in ('index', 'version_id', 'expected_revision',
+                    'prefix_sha256', 'recordings_sha256'))
+                and final['prior_strength_sha256'] == digest(extra)
+                and final['previous_review_id'] == result['clip']['review_id']
+                and final['plan_sha256'] == digest(complete['plan'])
+                and final['operation_id'] == complete['intent']['operation_id'] == row['id'] + '-full-strengths'
+                and final['resumed_at'] + _seconds(final) == row['deadline_at'] == complete['intent']['deadline_at']
+                and _verified_clip(intent, result['clip']))
+        return final
     return receipt
 
 
@@ -349,7 +370,11 @@ def _selection(row, base, receipt, child):
     from .production_preview_choice import compare
     choice = compare(row, base, mandatory=True)
     require(choice.get('improved') is True)
-    if receipt.get('disputed_strength'):
+    if receipt.get('full_strength_review'):
+        report = row['full_strength_review']['result']['clip']
+        require(choice['after'] < choice['before'] and choice.get('advisory_dimensions')
+                and choice['full_strength_review_id'] == report['review_id'])
+    elif receipt.get('disputed_strength'):
         report = row['disputed_strength_review']['result']['clip']
         axis, = choice['advisory_dimensions']
         require(choice['after'] < choice['before'] and choice['disputed_review_id'] == report['review_id']
@@ -376,7 +401,7 @@ def verified_full_strength(row, base):
     proposal = extra.get('plan')
     return (proposal and (not base or full_plan(row, base) == proposal)
             and extra == dict(_freeze_full_strength(row, proposal, row['deadline_at']), result=result)
-            and _verified_clip(intent, result.get('clip') or {}) and full_confirmed(row))
+            and _verified_clip(intent, result.get('clip') or {}) and full_confirmed(row, base))
 
 
 def _freeze_disputed(row, proposal, deadline):

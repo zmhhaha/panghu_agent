@@ -729,7 +729,7 @@ def closed_strength_review(different_citations):
     return f
 
 
-def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation(different_citations):
+def _completed_full_check(different_citations, *, advisory=False):
     from video_workbench.production_strength_review import MISSING
     f = different_citations
     row = f.revised
@@ -742,6 +742,11 @@ def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation
                    f.original['review_progress']['clip']):
         for frame in report['frames']:
             frame['sha256'] = digest(frame['time_seconds'])
+    if advisory:
+        for report, status in ((f.original['review_progress']['clip'], 'advisory'),
+                               (row['review_progress']['comparison']['baseline'], 'visible_harm'),
+                               (new, 'positive')):
+            report['aesthetics']['depth'] = dict(report['aesthetics']['style'], status=status)
     with f.runs.store.transaction() as db:
         f.previews._save(db, row)
         f.previews._save(db, f.original)
@@ -757,6 +762,9 @@ def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation
         clip['visual_checks'] = [dict(id='retain_composition', frame_ids=ids, reason='Observed',
                                      status='passed' if second else 'insufficient_evidence')]
         clip['aesthetics']['style'] = dict(status='positive', frame_ids=['clip-10'], evidence='clear')
+        if advisory:
+            clip['aesthetics']['depth'] = dict(clip['aesthetics']['style'],
+                status='advisory' if second else 'positive', evidence='Desk line slightly faint.')
         if not second:
             clip['visual_checks'].append(dict(id='retain_style', frame_ids=['clip-10'],
                                               reason='Observed', status='passed'))
@@ -781,6 +789,12 @@ def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation
     assert len(f.calls) == 2 and f.calls[-1][0]['operation_id'] == 'revised-full-strengths'
     assert final['strength_review'] == before['strength_review']
     assert final['review_progress'] == before['review_progress']
+    return final
+
+
+def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation(different_citations):
+    f = different_citations
+    final = _completed_full_check(f)
     assert compare(final, f.original, mandatory=True)['improved']
     for damage in ('intent', 'comparison', 'receipt', 'old_verdict'):
         bad = deepcopy(final)
@@ -794,6 +808,83 @@ def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation
         elif damage == 'old_verdict':
             bad['strength_review']['result']['clip']['visual_checks'][0]['status'] = 'needs_revision'
         assert not compare(bad, f.original, mandatory=True)['improved']
+
+
+def test_complete_check_advisory_is_charged_and_reselected_without_any_new_work(different_citations, monkeypatch):
+    from video_workbench.production_strength_review import FULL_MISSING
+    f = different_citations
+    final = _completed_full_check(f, advisory=True)
+    saved = deepcopy(final)
+    choice = compare(final, f.original, mandatory=True)
+    assert final == saved and choice['improved'] and choice['before'] == 40 and choice['after'] == 1
+    assert choice['advisory_dimensions'] == ['depth']
+    assert choice['full_strength_review_id'] == final['full_strength_review']['result']['clip']['review_id']
+    assert not compare(final, mandatory=True)['improved']
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason=FULL_MISSING))
+        f.runs._write(db, run)
+    before = f.snapshot()
+    plan = f.preflight()
+    assert plan['eligible'] and plan['selection_only'] and plan['selection'] == choice
+    assert plan['previous_review_id'] == choice['full_strength_review_id']
+    assert all(plan[k] == 0 for k in ('new_strength_reviews', 'new_professional_reviews', 'new_correction_modules',
+        'new_scene_modules', 'new_shot_previews', 'whole_film_renders', 'new_recordings', 'submissions'))
+    assert before == f.snapshot()
+    queued = f.runs.retry_module('owner', 'run', f.revision, 'reselect-full')
+    assert f.runs.retry_module('owner', 'run', f.revision, 'reselect-full') == queued
+    after = f.snapshot()
+    run = deepcopy(after[0])
+    assert after[1:] == before[1:] and run['professional_review_retries'][:-1] == before[0]['professional_review_retries']
+    assert run['professional_review_retries'][-1]['selection']['comparison'] == choice
+    assert len(f.calls) == 2
+    # No spatial requirement in this fixture. Selection must still compare both prior reports.
+    def no_work(*a, **kw):
+        pytest.fail('unexpected review, preview or blind preference')
+    monkeypatch.setattr(f.previews, '_prefer_revision', no_work)
+    monkeypatch.setattr(f.previews, 'reserve', no_work)
+    monkeypatch.setattr(f.previews.review, 'advance', no_work)
+    monkeypatch.setattr(f.previews.film, 'module_package', lambda *args: {})
+    monkeypatch.setattr('video_workbench.creative_film_module_contract.validate_module_package', lambda package: package)
+    monkeypatch.setattr(f.runs, '_film_predecessor', lambda *args: None)
+    def bind(current, index, child, package, predecessor):
+        current['items'][index]['module_version_id'] = child['version_id']
+    monkeypatch.setattr(f.runs, '_bind_module_result', bind)
+    assert not f.previews._advance(f.runs, run, {}, 3, run['items'][3])
+    state = run['items'][3]['shot_preview']
+    assert state['selected_version_id'] == final['version_id'] and state['quality_comparison'] == choice
+    assert f.snapshot() == after
+
+
+def test_complete_check_advisory_cannot_trade_an_earlier_strength_or_tie(different_citations):
+    f = different_citations
+    final = _completed_full_check(f, advisory=True)
+    for damage in ('original', 'baseline', 'required', 'evidence', 'tie'):
+        row, base = deepcopy((final, f.original))
+        before = row['review_progress']['comparison']['baseline']
+        advice = row['full_strength_review']['result']['clip']['aesthetics']
+        if damage == 'original':
+            base['review_progress']['clip']['aesthetics']['depth']['status'] = 'positive'
+        if damage == 'baseline':
+            before['aesthetics']['depth']['status'] = 'positive'
+        if damage == 'required':
+            advice['composition']['status'] = 'advisory'
+            advice['depth']['status'] = 'positive'
+        if damage == 'evidence':
+            advice['depth']['evidence'] = ''
+        if damage == 'tie':
+            before['aesthetics']['depth']['status'] = 'advisory'
+            before['issues'] = []
+        if damage in ('tie', 'baseline'):
+            row['strength_review']['comparison_sha256'] = digest(row['review_progress'])
+            row['full_strength_review'].update(comparison_sha256=digest(row['review_progress']),
+                                               prior_strength_sha256=digest(row['strength_review']))
+        choice = compare(row, base, mandatory=True)
+        assert not choice['improved']
+        if damage == 'tie':
+            assert choice['before'] == choice['after'] == 1
 
 
 def test_disputed_axis_keeps_advisory_penalty_after_authenticated_recheck(different_citations):

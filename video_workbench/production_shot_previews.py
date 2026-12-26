@@ -602,8 +602,10 @@ class ProductionShotPreviews:
             state['spatial_review'] = _spatial_review(second, required)
             use_revision = state['spatial_review']['status'] == 'passed'
         else:
-            use_revision = (compare(second, first)['improved'] if second.get('disputed_strength_review')
-                            else second['status'] == 'completed' and self._prefer_revision(second))
+            if second.get('disputed_strength_review') or second.get('full_strength_review'):
+                use_revision = compare(second, first)['improved']
+            else:
+                use_revision = second['status'] == 'completed' and self._prefer_revision(second)
         if staged_failures:
             repaired = {beat['beat_id'] for beat in revised_assessment['beats'] if beat['beat_status'] == 'passed'}
             use_revision = (second['status'] == 'completed' and (not required or use_revision)
