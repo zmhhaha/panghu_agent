@@ -381,6 +381,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_task_split.py',
     'video_workbench/production_tasks.py',
     'video_workbench/production_terminal_module_retry.py',
+    'video_workbench/production_terminal_dispatch.py',
     'video_workbench/production_timeline.py',
     'video_workbench/production_timeline_review.py',
     'video_workbench/production_word_keywords.py',

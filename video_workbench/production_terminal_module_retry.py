@@ -323,10 +323,15 @@ def guard_child(db, owner, project_id, scene_id, request, key, *, task=None, doc
     if frozen is None:
         return
     old, receipt = frozen
-    _check_retry_core(task if task is not None else core(document), project_id, receipt['previous_core_task_sha256'])
+    candidate = task if task is not None else core(document)
+    _check_retry_core(candidate, project_id, receipt['previous_core_task_sha256'])
     if document is not None:
         before, after = old['document']['skill_catalog'], document['skill_catalog']
+        # Optional preview bytes change the task checksum. Validate both
+        # checksums against their own task before comparing catalog content.
         require(before['consumer_id'] == 'video-film-module:' + old['id']
             and after['consumer_id'] == 'video-film-module:' + operation_id
-            and {k: v for k, v in before.items() if k not in {'consumer_id', 'sha256'}}
-                == {k: v for k, v in after.items() if k not in {'consumer_id', 'sha256'}})
+            and before['task_sha256'] == receipt['previous_core_task_sha256']
+            and after['task_sha256'] == digest(candidate)
+            and {k: v for k, v in before.items() if k not in {'consumer_id', 'sha256', 'task_sha256'}}
+                == {k: v for k, v in after.items() if k not in {'consumer_id', 'sha256', 'task_sha256'}})

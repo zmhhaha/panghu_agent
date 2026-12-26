@@ -2516,12 +2516,15 @@ class ProductionRunStore:
         from .production_module_reuse import _child
         from . import recorded_preparation_retry as recorded
         from . import production_correction_retry as correction
+        from . import production_terminal_dispatch as dispatch
 
         require(type(expected_revision) is int and expected_revision >= 1)
         require(type(idem) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', idem), 'idempotency_key_required')
         with self.store.lock, self.store.transaction() as db:
             candidate = self._read(db, run_id, owner)
             if existing := recorded.replay(self, db, candidate, expected_revision, idem):
+                return existing
+            if existing := dispatch.replay(self, db, candidate, expected_revision, idem):
                 return existing
             if existing := correction.replay(self, db, candidate, expected_revision, idem):
                 return existing
@@ -2541,6 +2544,8 @@ class ProductionRunStore:
             retries = run.get('module_retries', [])
             if existing := recorded.replay(self, db, run, expected_revision, idem):
                 return existing
+            if existing := dispatch.replay(self, db, run, expected_revision, idem):
+                return existing
             if existing := correction.replay(self, db, run, expected_revision, idem):
                 return existing
             for receipt in retries:
@@ -2550,6 +2555,8 @@ class ProductionRunStore:
 
             self.store._revision(project, expected_revision)
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            if run.get('error') == dispatch.ERROR:
+                return dispatch.resume(self, db, run, project, expected_revision, idem)
             if run.get('error') in recorded.ERRORS:
                 return recorded.resume(self, db, run, project, expected_revision, idem)
             if run.get('error') == correction.ERROR:
@@ -2629,6 +2636,7 @@ class ProductionRunStore:
         """Read local recovery custody without initialization, migration or admission."""
         from . import recorded_preparation_retry as recorded
         from . import production_correction_retry as correction
+        from . import production_terminal_dispatch as dispatch
         from contextlib import closing
         from pathlib import Path
         from .production_recording_reuse import inspect_preparation
@@ -2653,7 +2661,9 @@ class ProductionRunStore:
                 project_id=run['project_id'],expected_revision=project['revision'],run_sha256=digest(run),
                 admission_readiness_checked=False,submissions=0,new_recordings=0,eligible=False)
             try:
-                if run.get('error') == correction.ERROR:
+                if run.get('error') == dispatch.ERROR:
+                    inspect = dispatch.inspect
+                elif run.get('error') == correction.ERROR:
                     inspect = correction.inspect
                 else:
                     inspect = recorded.inspect if run.get('error') in recorded.ERRORS else inspect_preparation
@@ -2680,6 +2690,9 @@ class ProductionRunStore:
                         result.update(new_professional_reviews=0, new_strength_reviews=1,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
                                       strength_checks=len(material['strength_plan']['checks']))
+            if run.get('error') == dispatch.ERROR:
+                result.update(recovery_schema=dispatch.SCHEMA, resumed_operation_id=material['failed_child']['id'],
+                              new_scene_modules=0, whole_film_renders=0)
             if child := material['failed_child']:
                 result.update(previous_operation_id=child['id'], previous_operation_sha256=digest(child))
             return result
