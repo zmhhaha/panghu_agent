@@ -57,8 +57,9 @@ def compare(second, first=None, *, mandatory=False):
     dispute = second.get('disputed_strength_review')
     if dispute:
         from .production_review_retry import verified_dispute
+        from .production_strength_review import DISPUTE
         if not verified_dispute(second, first):
-            return keep('争议亮点完整核对未通过')
+            return keep(DISPUTE)
     complete = second.get('full_strength_review')
     if complete:
         from .production_review_retry import verified_full_strength

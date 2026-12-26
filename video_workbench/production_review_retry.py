@@ -59,6 +59,10 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
             and row['clip']['sha256'] == hashlib.sha256(record[1]).hexdigest()
             and intent.get('frame_indices') == row.get('review_sampling', {}).get('frame_indices')
             and intent.get('frame_indices'))
+    if row.get('disputed_strength_review'):
+        receipt = _strength_receipt(row, base, state, previous, recordings, prefix, disputed=True)
+        _check_assessments(run, index, state, base, row)
+        return row, None, _selection(row, base, receipt, child)
     if row.get('strength_review'):
         require(not row.get('full_strength_review') and not any(t.get('full_strength_review') for t in previous))
         receipt = _strength_receipt(row, base, state, previous, recordings, prefix)
@@ -311,29 +315,31 @@ def _check_first_timeout(row, receipt, recordings, prefix):
             and row['review_intent'] == _window(original, receipt['resumed_at'] + _seconds(receipt), receipt['operation_id']))
 
 
-def _strength_receipt(row, base, state, previous, recordings, prefix):
-    from .production_strength_review import MISSING, freeze, plan
+def _strength_receipt(row, base, state, previous, recordings, prefix, *, disputed=False):
+    from .production_strength_review import DISPUTE, MISSING, disputed_plan, freeze, plan
 
     require(not any(r.get('selection_only') for r in previous)
-            and state.get('quality_comparison') == dict(improved=False, reason=MISSING)
+            and state.get('quality_comparison') == dict(improved=False, reason=DISPUTE if disputed else MISSING)
             and all(p.get('status') == 'completed' and p.get('stop_proven') is True
                     and not p.get('cancel_requested') and p['review_progress'].get('state') == 'completed'
                     for p in (row, base)))
-    receipts = [r for r in previous if r.get('strength_review')]
+    receipts = [r for r in previous if r.get('strength_review') or r.get('disputed_strength')]
     require(len(receipts) == 1)
     receipt = receipts[0]
-    extra = row['strength_review']
+    require(receipt.get('disputed_strength' if disputed else 'strength_review') is True)
+    extra = row['disputed_strength_review' if disputed else 'strength_review']
     intent = extra.get('intent') or {}
     result = extra.get('result') or {}
-    proposal = plan(row, base)
+    proposal = disputed_plan(row, base) if disputed else plan(row, base)
+    freeze_review = _freeze_disputed if disputed else freeze
     require(proposal and receipt['index'] == row['index'] and receipt['version_id'] == row['version_id']
             and receipt['expected_revision'] == row['project_revision']
             and receipt['prefix_sha256'] == digest(prefix) and receipt['recordings_sha256'] == digest(recordings)
             and receipt['plan_sha256'] == digest(proposal)
             and receipt['previous_review_id'] == row['review_progress']['clip']['review_id']
-            and receipt['operation_id'] == intent.get('operation_id') == row['id'] + '-strengths'
+            and receipt['operation_id'] == intent.get('operation_id') == row['id'] + ('-disputed' if disputed else '-strengths')
             and intent.get('deadline_at') == row['deadline_at'] == receipt['resumed_at'] + _seconds(receipt)
-            and extra == dict(freeze(row, proposal, intent['deadline_at']), result=result)
+            and extra == dict(freeze_review(row, proposal, intent['deadline_at']), result=result)
             and result.get('state') == 'completed' and (result.get('clip') or {}).get('stop_proven') is True)
     return receipt
 
@@ -341,10 +347,16 @@ def _strength_receipt(row, base, state, previous, recordings, prefix):
 def _selection(row, base, receipt, child):
     """Re-evaluate a closed, authenticated citation check once, without new work."""
     from .production_preview_choice import compare
-    result = row['strength_review']['result']
     choice = compare(row, base, mandatory=True)
-    require(choice.get('improved') is True and choice.get('followup_issue_ids')
-            and choice.get('followup_review_id') == result['clip']['review_id'])
+    require(choice.get('improved') is True)
+    if receipt.get('disputed_strength'):
+        report = row['disputed_strength_review']['result']['clip']
+        axis, = choice['advisory_dimensions']
+        require(choice['after'] < choice['before'] and choice['disputed_review_id'] == report['review_id']
+                and report['aesthetics'][axis]['status'] == 'advisory')
+    else:
+        require(choice.get('followup_issue_ids')
+                and choice.get('followup_review_id') == row['strength_review']['result']['clip']['review_id'])
     return dict(comparison=choice, prior_sha256=digest(base), revised_sha256=digest(row),
                 operation_sha256=digest(child), strength_sha256=receipt['sha256'])
 

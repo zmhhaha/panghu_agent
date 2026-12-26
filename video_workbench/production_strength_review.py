@@ -7,6 +7,7 @@ from .production_clip_review import ProductionClipReview
 from .production_creative_revision import positive_evidence
 
 MISSING = '同帧对照未保留首稿已观察到的亮点'
+DISPUTE = '争议亮点完整核对未通过'
 SKILLS = ('evaluation_skill_sha256', 'aesthetics_skill_sha256')
 
 
@@ -133,7 +134,7 @@ def _complete_clock(report):
     return clock
 
 
-def _retention_results(new, extra, *, disputed_axis=None):
+def _retention_results(new, extra, *, disputed_axis=None, retained_advisory=False):
     """Both the check and the aesthetic opinion must cite every requested position."""
     result, proposal = extra['result'], extra['plan']
     report = result['clip']
@@ -144,7 +145,7 @@ def _retention_results(new, extra, *, disputed_axis=None):
             or any(not new.get(k) or report.get(k) != new[k] for k in SKILLS)
             or set(report['aesthetics']) != set(new['aesthetics'])):
         return {}
-    for review, advisory in ((new, disputed_axis), (report, None)):
+    for review, advisory in ((new, disputed_axis), (report, disputed_axis if retained_advisory else None)):
         if (review['state'] != 'completed' or review['stop_proven'] is not True or review['issues'] != []
                 or not review.get('model_frame_receipt_sha256')
                 or any(a['status'] != ('advisory' if k == advisory else 'positive')
@@ -159,6 +160,10 @@ def _retention_results(new, extra, *, disputed_axis=None):
     for key, item in proposal['differences'].items():
         check = checks['retain_' + key]
         positions = item['positions']
+        opinion = report['aesthetics'][key]
+        if retained_advisory and (not check['reason'].strip() or not opinion['evidence'].strip()
+                or set(positions) != _times(clock, check) or set(positions) != _times(clock, opinion)):
+            return {}
         if (check['status'] not in {'passed', 'insufficient_evidence'}
                 or not 1 <= len(positions) <= MAX_FRAMES or positions != sorted(set(positions))
                 or any(type(n) is not int for n in positions)
@@ -334,8 +339,45 @@ def disputed_plan(row, base):
         return {}
 
 
+def _repaired_continuity(row, base, axis):
+    """An advisory can coexist with retaining an explicitly rechecked strength.
+
+    Only allow the original minor continuity defect at its exact cited times,
+    with the same failed check and a documented repair on the revision.
+    """
+    old = row['review_progress']['comparison']['baseline']
+    original = base['review_progress']['clip']
+    new = row['review_progress']['clip']
+    report = row['disputed_strength_review']['result']['clip']
+    damage = original['aesthetics'][axis]
+    before, paired, clock = map(_complete_clock, (original, old, new))
+    positions = _times(before, damage)
+    if (damage['status'] != 'visible_harm' or old['aesthetics'][axis]['status'] != 'positive'
+            or not report['aesthetics'][axis]['suggestion'].strip()
+            or len(positions) < 2 or positions != _times(clock, new['aesthetics'][axis])
+            or not positions <= _times(paired, old['aesthetics'][axis])):
+        return False
+    for source, times in ((original, before), (old, paired)):
+        issue, = source['issues']
+        if (not issue['issue_id'] or issue['issue_id'] != original['issues'][0]['issue_id']
+                or issue['severity'] != 'minor' or issue['kind'] != 'continuity'
+                or issue.get('required') or issue.get('beat_id') or issue.get('technique_priority') == 'key'
+                or None in _times(times, issue) or not positions <= _times(times, issue)
+                or (source is original and positions != _times(times, issue))):
+            return False
+    prior = {c['id']: c for c in old['visual_checks']}
+    revised = {c['id']: c for c in new['visual_checks']}
+    for key, targets in row['revision_check_frames'].items():
+        failed, fixed = prior[key], revised[key]
+        if (targets and set(targets) <= positions and failed['status'] == 'needs_revision'
+                and positions <= _times(paired, failed) and None not in _times(paired, failed)
+                and fixed['status'] == 'passed' and fixed['reason'].strip() and _times(clock, fixed) == positions):
+            return True
+    return False
+
+
 def disputed_confirmed(row, base):
-    """Require positive double citations without changing the main review or its score."""
+    """Require explicit double citations without changing either advisory or its score."""
     try:
         proposal = disputed_plan(row, base)
         extra = row['disputed_strength_review']
@@ -343,7 +385,10 @@ def disputed_confirmed(row, base):
             return False
         new = row['review_progress']['clip']
         axis = _disputed_axis(base['review_progress']['clip'], row['review_progress']['comparison']['baseline'], new)
-        statuses = _retention_results(new, extra, disputed_axis=axis)
+        retained = extra['result']['clip']['aesthetics'][axis]['status'] == 'advisory'
+        if retained and not _repaired_continuity(row, base, axis):
+            return False
+        statuses = _retention_results(new, extra, disputed_axis=axis, retained_advisory=retained)
         return statuses == {k: 'passed' for k in proposal['differences']}
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
         return False

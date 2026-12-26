@@ -135,3 +135,63 @@ def test_supplement_must_cover_all_positions_in_both_citations(change):
     if change == 'skill':
         report['aesthetics_skill_sha256'] = digest('other')
     assert not disputed_confirmed(row, base)
+
+
+@pytest.mark.parametrize('change', [
+    None, 'original_advice', 'missing_issue', 'not_continuity', 'different_identity', 'new_advice',
+    'severity', 'new_issue', 'missing_repair', 'missed_frame', 'different_repair', 'not_failed', 'failed',
+    'incomplete', 'harm', 'second_advice', 'extra_frame', 'empty_reason', 'missing_suggestion',
+])
+def test_existing_advice_needs_a_single_matching_repaired_minor_defect(change):
+    row, base = _sample()
+    original = base['review_progress']['clip']
+    old, new = row['review_progress']['comparison']['baseline'], row['review_progress']['clip']
+    times = [2, 4]
+    prior_ids, new_ids = [[f'{media}-{n}' for n in times] for media in ('original', 'clip')]
+    for report in (original, old):
+        report['issues'] = [dict(issue_id='cart', kind='continuity', severity='minor', frame_ids=prior_ids)]
+    original['aesthetics']['style']['frame_ids'] = prior_ids
+    old['aesthetics']['style']['frame_ids'] = prior_ids + ['original-6', 'original-10']
+    new['aesthetics']['style']['frame_ids'] = new_ids
+    old['visual_checks'] = [dict(id='repair', frame_ids=prior_ids, status='needs_revision')]
+    new['visual_checks'] = [dict(id='repair', frame_ids=new_ids, status='passed', reason='Restored.')]
+    row['revision_check_frames'] = dict(repair=[4])
+    if change == 'original_advice':
+        original['aesthetics']['style']['status'] = 'advisory'
+    if change == 'new_advice':
+        new['aesthetics']['style']['frame_ids'] = ['clip-6', 'clip-10']
+    if change == 'missing_issue':
+        old['issues'].clear()
+    if change == 'not_continuity':
+        original['issues'][0]['kind'] = 'motion'
+    if change == 'different_identity':
+        old['issues'][0]['issue_id'] = 'other'
+    if change == 'severity':
+        original['issues'][0]['severity'] = 'major'
+    if change == 'missing_repair':
+        row['revision_check_frames'].clear()
+    if change == 'missed_frame':
+        old['visual_checks'][0]['frame_ids'] = ['original-4']
+    if change == 'different_repair':
+        row['revision_check_frames']['repair'] = [10]
+    if change == 'not_failed':
+        old['visual_checks'][0]['status'] = 'passed'
+    if change == 'failed':
+        new['visual_checks'][0]['status'] = 'insufficient_evidence'
+    report = _complete(row, base)
+    report['aesthetics']['style']['status'] = 'advisory'
+    if change == 'new_issue':
+        report['issues'].append(dict(severity='minor'))
+    if change == 'incomplete':
+        report['visual_checks'][0]['status'] = 'insufficient_evidence'
+    if change == 'harm':
+        report['aesthetics']['style']['status'] = 'visible_harm'
+    if change == 'second_advice':
+        report['aesthetics']['material_detail']['status'] = 'advisory'
+    if change == 'extra_frame':
+        report['aesthetics']['style']['frame_ids'].append('clip-22')
+    if change == 'empty_reason':
+        report['visual_checks'][0]['reason'] = ''
+    if change == 'missing_suggestion':
+        report['aesthetics']['style']['suggestion'] = ''
+    assert disputed_confirmed(row, base) is (change is None)

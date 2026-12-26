@@ -2715,9 +2715,10 @@ class ProductionRunStore:
                             result.update(expanded_context_only=True,
                                           previous_review_id=prior_context['result']['clip']['review_id'])
                     if material.get('selection'):
+                        comparison = material['selection']['comparison']
                         result.update(selection_only=True, new_professional_reviews=0, new_strength_reviews=0,
-                                      new_shot_previews=0, selection=material['selection']['comparison'],
-                                      previous_review_id=material['review']['strength_review']['result']['clip']['review_id'])
+                                      new_shot_previews=0, selection=comparison,
+                                      previous_review_id=comparison.get('disputed_review_id') or comparison['followup_review_id'])
                     if material.get('strength_plan'):
                         plan = material['strength_plan']
                         result.update(new_professional_reviews=0, new_strength_reviews=1,

@@ -835,6 +835,113 @@ def test_disputed_axis_keeps_advisory_penalty_after_authenticated_recheck(differ
     assert not compare(final, f.original, mandatory=True)['improved']
 
 
+@pytest.fixture
+def closed_disputed_advisory(different_citations):
+    """A completed comparison rejected solely because the supplement retained the advisory."""
+    f = different_citations
+    row = f.revised
+    first = f.original['review_progress']['clip']
+    progress = row['review_progress']
+    baseline, current = progress['comparison']['baseline'], progress['clip']
+    for report, label in ((first, 'baseline'), (baseline, 'baseline'), (current, 'clip')):
+        for frame in report['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+        cites = [label + '-10', label + '-23']
+        report['aesthetics']['composition']['frame_ids'] = cites.copy()
+        if report is not current:
+            report['issues'] = [dict(issue_id='cart', kind='continuity', severity='minor',
+                                     problem='The cart loses its display.', frame_ids=cites.copy())]
+        if report is not first:
+            report['visual_checks'] = [dict(id='revision_pose_1', frame_ids=cites.copy(),
+                status='passed' if report is current else 'needs_revision',
+                reason='The display is restored.' if report is current else 'The display disappears.')]
+    first['aesthetics']['composition'].update(status='visible_harm', suggestion='Restore the cart display.')
+    current['aesthetics']['composition'].update(status='advisory', suggestion='Compare the panel height.')
+    row['revision_check_frames'] = dict(revision_pose_1=[23])
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, f.original)
+        f.previews._save(db, row)
+    assert f.preflight()['disputed_strength_only']
+
+    def recheck(request, raw, *, submit):
+        assert raw == b'revised' and submit
+        f.calls.append(request)
+        clip = _positive_report(request, 'clip', 10, [])
+        for frame in clip['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+        clip['aesthetics']['composition'].update(status='advisory', suggestion='Align the panel heights.',
+            evidence='The same cart and display remain identifiable despite a taller front panel.',
+            frame_ids=['clip-10', 'clip-23'])
+        clip['visual_checks'] = [dict(id='retain_composition', status='passed', frame_ids=['clip-10', 'clip-23'],
+                                     reason='Display continuity is restored. The panel is slightly taller.')]
+        return dict(state='completed', clip=clip, comparison=None)
+
+    f.previews.review.advance = recheck
+    f.runs.retry_module('owner', 'run', f.revision, 'review-dispute')
+    f.previews.tick()
+    assert len(f.calls) == 1
+    f.calls.clear()
+    f.previews.review.advance = f.previews.reserve = lambda *a, **kw: pytest.fail('new work requested')
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason='争议亮点完整核对未通过'))
+        f.runs._write(db, run)
+    f.reselect = lambda: f.runs.retry_module('owner', 'run', f.revision, 'select-dispute')
+    return f
+
+
+def test_closed_disputed_advisory_reselects_without_rerender_or_review(closed_disputed_advisory, monkeypatch):
+    f = closed_disputed_advisory
+    before = f.snapshot()
+    proposal = f.preflight()
+    assert proposal['eligible'] and proposal['selection_only'] and proposal['selection']['improved']
+    assert proposal['selection']['after'] == 1 and proposal['selection']['advisory_dimensions'] == ['composition']
+    assert all(proposal[k] == 0 for k in ('new_strength_reviews', 'new_professional_reviews', 'new_correction_modules',
+        'new_scene_modules', 'new_shot_previews', 'whole_film_renders', 'new_recordings', 'submissions'))
+    assert f.snapshot() == before
+    queued = f.reselect()
+    after = f.snapshot()
+    assert f.reselect() == queued and after == f.snapshot() and before[1:] == after[1:]
+    run = after[0]
+    assert run['professional_review_retries'][:-1] == before[0]['professional_review_retries']
+    receipt = run['professional_review_retries'][-1]
+    assert receipt['selection_only'] and receipt['selection']['comparison'] == proposal['selection']
+    assert receipt['previous_comparison']['reason'] == '争议亮点完整核对未通过'
+    assert run['items'][3]['shot_preview']['status'] == 'comparing'
+
+    def follow(runs, current, index, item, original, child, *, retained):
+        assert retained == f.previews.get('owner', 'run', 'revised')
+        assert compare(retained, original, mandatory=True) == proposal['selection']
+        return False
+
+    monkeypatch.setattr(f.previews, '_follow_correction', follow)
+    assert not f.previews._advance(f.runs, run, {}, 3, run['items'][3])
+    assert f.snapshot() == after and not f.calls
+
+
+@pytest.mark.parametrize('change', ('evidence', 'receipt', 'reason'))
+def test_closed_disputed_advisory_rejects_changed_history(closed_disputed_advisory, change):
+    f = closed_disputed_advisory
+    row = f.previews.get('owner', 'run', 'revised')
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        if change == 'evidence':
+            row['disputed_strength_review']['result']['clip']['visual_checks'][0]['frame_ids'].pop()
+        if change == 'receipt':
+            run['professional_review_retries'].pop()
+        if change == 'reason':
+            run['items'][3]['shot_preview']['quality_comparison']['reason'] = '必检项未通过'
+        f.runs._write(db, run)
+        f.previews._save(db, row)
+    before = f.snapshot()
+    assert not f.preflight()['eligible']
+    with pytest.raises(ServiceError):
+        f.reselect()
+    assert f.snapshot() == before and not f.calls
+
+
 def test_selection_only_reuses_terminal_media_and_evidence(closed_strength_review, monkeypatch):
     f = closed_strength_review
     before = f.snapshot()
