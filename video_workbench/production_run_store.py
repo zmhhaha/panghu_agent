@@ -2667,7 +2667,11 @@ class ProductionRunStore:
                 if 'review' in material:
                     result.update(new_correction_modules=0, new_professional_reviews=1,
                                   revised_preview_id=material['review']['id'],
-                                  previous_review_id=material['review']['review_progress']['review_id'])
+                                  previous_review_id=material['review']['review_progress'].get('review_id'))
+                    if material.get('strength_plan'):
+                        result.update(new_professional_reviews=0, new_strength_reviews=1,
+                                      previous_review_id=material['review']['review_progress']['clip']['review_id'],
+                                      strength_checks=len(material['strength_plan']['checks']))
             if child := material['failed_child']:
                 result.update(previous_operation_id=child['id'], previous_operation_sha256=digest(child))
             return result

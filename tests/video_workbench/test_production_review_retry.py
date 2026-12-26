@@ -14,6 +14,7 @@ from video_workbench import production_shot_scope
 from video_workbench.film_creation_store import FilmCreationStore
 from video_workbench.production_clip_review import ProductionClipReview, SCHEMA
 from video_workbench.production_creative_revision import POLICY_REVISION
+from video_workbench.production_preview_choice import compare
 from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.production_shot_previews import ProductionShotPreviews
 from video_workbench.store import Store
@@ -37,7 +38,9 @@ def _report(run, preview_id, version, raw, baseline=None):
         return preview
     intent = dict(schema=SCHEMA, owner=run['owner'], project_id=run['project_id'], operation_id=preview_id + '-retry',
         clip=clip, baseline=baseline['clip'], narration=preview['narration'], visual_relation=preview['visual_relation'],
-        evaluation_skill_binding=dict(skill_id='production-review'), frame_indices=[0, 10, 23], deadline_at=90)
+        evaluation_skill_binding=dict(skill_id='production-review', sha256=digest('review-skill'),
+                                      aesthetics=dict(sha256=digest('aesthetics-skill'))),
+        frame_indices=[0, 10, 23], deadline_at=90)
     intent['sha256'] = digest(intent)
     key = ProductionClipReview._identity(intent, 'clip')
     preview.update(status='timed_out', error=None, review_intent=intent, review_retry_error='timed_out',
@@ -231,3 +234,101 @@ def test_review_retry_rejects_unverified_timeout(timed_out, change):
     with pytest.raises(ServiceError):
         f.resume()
     assert f.snapshot() == before and not f.calls
+
+
+def _positive_report(intent, label, cited, issues):
+    source = intent[label]
+    key = ProductionClipReview._identity(intent, label)
+    binding = intent['evaluation_skill_binding']
+    frames = [dict(frame_id=f'{label}-{i}', time_seconds=i/24, absolute_seconds=3 + i/24)
+              for i in intent['frame_indices']]
+    return dict(state='completed', stop_proven=True, review_id='clip-review-' + key,
+        sampling_id='clip-sample-' + key, sampling_manifest_sha256=digest('sampling'),
+        source={k: source[k] for k in ('run_id', 'version_id', 'sha256')}, frames=frames, issues=issues,
+        model_frame_receipt_sha256=digest(frames),
+        evaluation_skill_sha256=binding['sha256'], aesthetics_skill_sha256=binding['aesthetics']['sha256'],
+        aesthetics=dict(composition=dict(status='positive', frame_ids=[f'{label}-{cited}'],
+            evidence='The pen stands out clearly against the desk.')))
+
+
+@pytest.fixture
+def different_citations(timed_out):
+    f = timed_out
+    # Complete both sides of the prior recovery before requesting any further evidence.
+    f.resume()
+    f.previews.tick()
+    f.previews.tick()
+    f.calls.clear()
+    row = f.previews.get('owner', 'run', 'revised')
+    intent = row['review_intent']
+    issues = f.original['review_progress']['clip']['issues']
+    original = _positive_report(intent, 'baseline', 10, issues)
+    baseline = _positive_report(intent, 'baseline', 10, issues)
+    candidate = _positive_report(intent, 'clip', 23, [])
+    f.original['review_progress']['clip'] = original
+    row['review_sampling'].update(incomplete=False, pinned=[10], concerns=[])
+    row['review_progress'] = dict(state='completed', clip=candidate,
+        comparison=ProductionClipReview._comparison(candidate, baseline))
+    row['review_recovery']['clip'] = candidate
+    comparison = compare(row, f.original, mandatory=True)
+    assert comparison == dict(improved=False, reason='同帧对照未保留首稿已观察到的亮点')
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=comparison, protected_strengths=original['aesthetics'])
+        f.runs._write(db, run)
+        for preview in (f.original, row):
+            f.previews._save(db, preview)
+    f.revised = row
+    f.resume_strength = lambda: f.runs.retry_module('owner', 'run', f.revision, 'check-strength-1')
+    return f
+
+
+@pytest.mark.parametrize('evidence', ('confirmed', 'missing_check_frame', 'missing_positive_frame'))
+def test_positive_citation_recheck_keeps_original_professional_evidence(different_citations, evidence):
+    f = different_citations
+    before = f.snapshot()
+    plan = f.preflight()
+    assert plan['eligible'], plan
+    assert plan['new_strength_reviews'] == 1 and plan.get('new_professional_reviews', 0) == 0
+    assert plan['new_correction_modules'] == plan['new_scene_modules'] == plan['whole_film_renders'] == 0
+    assert f.snapshot() == before and not f.calls
+    first = f.resume_strength()
+    after = f.snapshot()
+    assert f.resume_strength() == first and f.snapshot() == after and not f.calls
+    assert after[0]['items'][:3] == before[0]['items'][:3] and after[1:3] == before[1:3]
+    assert after[3][0] == before[3][0] and len(after[3]) == 2
+    assert after[0]['items'][3]['shot_preview']['selected_version_id'] is None
+    pending = f.previews.get('owner', 'run', 'revised')
+    intent = pending['strength_review']['intent']
+    ProductionClipReview._check_intent(intent)
+    assert intent['operation_id'] != f.revised['review_intent']['operation_id']
+    assert intent['clip'] == f.revised['clip'] and intent['baseline'] is None
+    assert intent['deadline_at'] > time.time()
+    check, = intent['required_visual_checks']
+    assert check['id'] == 'retain_composition' and 'clip-10' in check['description']
+    for key in ('frame_indices', 'evaluation_skill_binding'):
+        assert intent[key] == f.revised['review_intent'][key]
+
+    def review(request, raw, *, submit):
+        f.calls.append((deepcopy(request), raw, submit))
+        result = _positive_report(request, 'clip', 23 if evidence == 'missing_positive_frame' else 10, [])
+        cited = 'clip-23' if evidence == 'missing_check_frame' else 'clip-10'
+        result['visual_checks'] = [dict(id=check['id'], status='passed', frame_ids=[cited])]
+        return dict(state='completed', clip=result, comparison=None)
+
+    f.previews.review.advance = review
+    f.previews.tick()
+    f.previews.tick()
+    assert f.calls == [(intent, b'revised', True)]
+    final = f.previews.get('owner', 'run', 'revised')
+    assert final['status'] == 'completed'
+    choice = compare(final, f.original, mandatory=True)
+    if evidence == 'confirmed':
+        assert choice['improved']
+    else:
+        assert choice == dict(improved=False, reason='同帧对照未保留首稿已观察到的亮点')
+    for key in ('clip', 'review_intent', 'review_progress', 'independent_report', 'review_recovery'):
+        assert pending[key] == final[key] == f.revised[key]
+    assert f.snapshot()[1:3] == before[1:3]

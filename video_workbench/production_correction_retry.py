@@ -132,8 +132,9 @@ def inspect(runs, db, run, project):
     material = dict(index=index, prefix=prefix, recordings=recordings, source_configuration=config,
                     target_configuration=config, intent=dict(key=key))
     if review_only:
-        from .production_review_retry import inspect_timeout
-        material.update(review=inspect_timeout(db, run, index, child), failed_child=None)
+        from .production_review_retry import inspect_review
+        preview, plan = inspect_review(db, run, index, child)
+        material.update(review=preview, strength_plan=plan, failed_child=None)
     else:
         material['failed_child'] = child
     return material

@@ -1010,7 +1010,7 @@ class ProductionShotPreviews:
 
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
-            cancellation = self.review.cancel(row['review_intent'])
+            cancellation = self.review.cancel((row.get('strength_review') or {}).get('intent', row['review_intent']))
             if cancellation['stop_proven']:
                 with self.store.transaction() as db:
                     row.update(status='cancelled', stop_proven=True)
@@ -1049,6 +1049,14 @@ class ProductionShotPreviews:
             row.update(review_stage='professional', review_intent=self._freeze_review(
                 row, row['clip'], prior['clip'] if prior else None))
             with self.store.transaction() as db:
+                self._save(db, row)
+            return
+        if extra := row.get('strength_review'):
+            result = self.review.advance(extra['intent'], raw, submit=True)
+            with self.store.transaction() as db:
+                extra['result'] = result
+                if result['state'] == 'completed' or (result['state'] in TERMINAL and result.get('stop_proven') is True):
+                    row.update(status=result['state'], error=result.get('error'), stop_proven=True)
                 self._save(db, row)
             return
         if row.get('review_recovery'):
