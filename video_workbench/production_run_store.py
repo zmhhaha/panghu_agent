@@ -2719,6 +2719,9 @@ class ProductionRunStore:
                         result.update(new_professional_reviews=0, new_strength_reviews=1,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
                                       strength_checks=len(material['strength_plan']['checks']))
+                        if previous := material['review'].get('strength_review'):
+                            result.update(full_strength_only=True, new_shot_previews=0,
+                                          previous_review_id=previous['result']['clip']['review_id'])
             if preview := material.get('failed_preview'):
                 result.update(new_shot_previews=1, previous_preview_id=preview['id'],
                               preview_version_id=preview['version_id'], preview_index=preview['index'])

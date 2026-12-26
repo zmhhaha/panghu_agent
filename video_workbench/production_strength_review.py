@@ -1,6 +1,8 @@
 """Verify missing positive citations against the same rendered frames and skills."""
-from agent_service.contracts import digest
-from agent_service.profiles.video_animation_review import validate_required_visual_checks
+from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_animation_review import (
+    MAX_FRAMES, validate_required_visual_checks, validate_visual_checks,
+)
 from .production_clip_review import ProductionClipReview
 from .production_creative_revision import positive_evidence
 
@@ -120,3 +122,133 @@ def confirmed(row, prior, new):
                 or not set(item['positions']).issubset(_times(clock, positive))):
             return False
     return True
+
+
+def _complete_clock(report):
+    clock = _clock(report)
+    if (not 1 <= len(clock) <= MAX_FRAMES or len(clock) != len(report['frames'])
+            or list(clock.values()) != sorted(set(clock.values()))
+            or any(abs(f['time_seconds'] * 24 - clock[f['frame_id']]) > .0001 for f in report['frames'])):
+        raise ValueError('invalid comparison clock')
+    return clock
+
+
+def _retention_results(new, extra):
+    """Both the check and the aesthetic opinion must cite every requested position."""
+    result, proposal = extra['result'], extra['plan']
+    report = result['clip']
+    clock = _complete_clock(new)
+    if (result['state'] != 'completed' or result.get('comparison') is not None
+            or any(c.get('status') == 'needs_revision' for c in new.get('visual_checks', ()))
+            or report['frames'] != new['frames'] or report['source'] != new['source'] or not new['source']
+            or any(not new.get(k) or report.get(k) != new[k] for k in SKILLS)
+            or set(report['aesthetics']) != set(new['aesthetics'])):
+        return {}
+    for review in (new, report):
+        if (review['state'] != 'completed' or review['stop_proven'] is not True or review['issues'] != []
+                or not review.get('model_frame_receipt_sha256')
+                or any(a['status'] != 'positive' or not a['frame_ids'] or None in _times(clock, a)
+                       for a in review['aesthetics'].values())):
+            return {}
+    required = validate_required_visual_checks(proposal['checks'])
+    checks = {c['id']: c for c in validate_visual_checks(report['visual_checks'], clock, required)}
+    if checks.keys() != {'retain_' + k for k in proposal['differences']}:
+        return {}
+    statuses = {}
+    for key, item in proposal['differences'].items():
+        check = checks['retain_' + key]
+        positions = item['positions']
+        if (check['status'] not in {'passed', 'insufficient_evidence'}
+                or not 1 <= len(positions) <= MAX_FRAMES or positions != sorted(set(positions))
+                or any(type(n) is not int for n in positions)
+                or not set(positions) <= _times(clock, check) & _times(clock, report['aesthetics'][key])):
+            return {}
+        statuses[key] = check['status']
+    return statuses
+
+
+def _unresolved_strengths(row):
+    """Only partial uncertainty on an authenticated, otherwise positive check is recoverable."""
+    extra = row['strength_review']
+    intent = extra['intent']
+    progress = row['review_progress']
+    report = extra['result']['clip']
+    if (progress['state'] != 'completed' or intent['clip'] != row['clip']
+            or intent['frame_indices'] != list(_complete_clock(progress['clip']).values())
+            or dict(freeze(row, extra['plan'], intent['deadline_at']), result=extra['result']) != extra
+            or report['review_id'] != 'clip-review-' + ProductionClipReview._identity(intent, 'clip')):
+        return set()
+    statuses = _retention_results(progress['clip'], extra)
+    if 'passed' not in statuses.values():
+        return set()
+    return {key for key, status in statuses.items() if status == 'insufficient_evidence'}
+
+
+def _full_checks(differences, clock):
+    ids = {n: k for k, n in clock.items()}
+    checks = []
+    for key, item in sorted(differences.items()):
+        targets = '、'.join(ids[n] for n in item['positions'])
+        description = (
+            f'请结合 {targets} 逐帧核实 {key} 的原有优点是否保留。不同镜次分别观察可见内容，'
+            '按完整动作和构图关系核对，不要求所有细节同时出现在一帧。'
+            '在本检查项逐一引用指定帧。若该维度确为正向，在对应美学维度也须引用这些帧。'
+            '缺失、损害或证据不足时据实标明。以下原评价仅供定位，按当前图片独立判断。\n'
+            + '\n'.join(item['observations']))
+        checks.append(dict(id='retain_' + key, description=description))
+    return dict(differences=differences, checks=validate_required_visual_checks(checks))
+
+
+def full_plan(row, base):
+    """Include the full positive context from each prior, never just the citation gap."""
+    try:
+        pending = _unresolved_strengths(row)
+        if not pending or row['strength_review']['plan'] != plan(row, base):
+            return {}
+        progress = row['review_progress']
+        old, new = progress['comparison']['baseline'], progress['clip']
+        original = base['review_progress']['clip']
+        clock = _complete_clock(new)
+        if (list(_complete_clock(old).values()) != list(clock.values())
+                or ProductionClipReview._comparison(new, old)['aligned_frames'] != progress['comparison']['aligned_frames']
+                or len(progress['comparison']['aligned_frames']) != len(clock)):
+            return {}
+        differences = {}
+        for key in sorted(pending):
+            positions, observations = set(), []
+            for prior in (old, original):
+                if prior['state'] != 'completed' or prior['stop_proven'] is not True:
+                    return {}
+                strength = prior['aesthetics'][key]
+                if strength['status'] == 'positive':
+                    if not strength['frame_ids'] or not strength['evidence'].strip():
+                        return {}
+                    positions.update(_times(_complete_clock(prior), strength))
+                    observations.append(strength['evidence'])
+            missing = row['strength_review']['plan']['differences'][key]['positions']
+            if not set(missing) < positions or not positions.issubset(clock.values()):
+                return {}
+            differences[key] = dict(positions=sorted(positions), observations=observations)
+        return _full_checks(differences, clock)
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
+        return {}
+
+
+def full_confirmed(row):
+    """Keep the original verdicts intact and verify only the separate full-citation report."""
+    try:
+        extra = row['full_strength_review']
+        new = row['review_progress']['clip']
+        differences = extra['plan']['differences']
+        pending = _unresolved_strengths(row)
+        if (not pending or pending != differences.keys()
+                or extra['plan'] != _full_checks(differences, _complete_clock(new))):
+            return False
+        for key, item in differences.items():
+            missing = row['strength_review']['plan']['differences'][key]['positions']
+            if not set(missing) < set(item['positions']):
+                return False
+        statuses = _retention_results(new, extra)
+        return statuses == {key: 'passed' for key in pending}
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, ServiceError):
+        return False

@@ -668,6 +668,73 @@ def closed_strength_review(different_citations):
     return f
 
 
+def test_full_strength_retry_keeps_missing_result_and_requires_real_confirmation(different_citations):
+    from video_workbench.production_strength_review import MISSING
+    f = different_citations
+    row = f.revised
+    for report in (row['review_progress']['comparison']['baseline'], f.original['review_progress']['clip']):
+        report['aesthetics']['style'] = deepcopy(report['aesthetics']['composition'])
+        report['aesthetics']['composition']['frame_ids'].append('baseline-23')
+    new = row['review_progress']['clip']
+    new['aesthetics']['style'] = deepcopy(new['aesthetics']['composition'])
+    for report in (row['review_progress']['clip'], row['review_progress']['comparison']['baseline'],
+                   f.original['review_progress']['clip']):
+        for frame in report['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, row)
+        f.previews._save(db, f.original)
+    f.resume_strength()
+    def check(request, raw, *, submit):
+        f.calls.append((request, raw, submit))
+        clip = _positive_report(request, 'clip', 10, [])
+        for frame in clip['frames']:
+            frame['sha256'] = digest(frame['time_seconds'])
+        second = len(f.calls) > 1
+        ids = ['clip-10', 'clip-23'] if second else ['clip-10']
+        clip['aesthetics']['composition']['frame_ids'] = ids
+        clip['visual_checks'] = [dict(id='retain_composition', frame_ids=ids, reason='Observed',
+                                     status='passed' if second else 'insufficient_evidence')]
+        clip['aesthetics']['style'] = dict(status='positive', frame_ids=['clip-10'], evidence='clear')
+        if not second:
+            clip['visual_checks'].append(dict(id='retain_style', frame_ids=['clip-10'],
+                                              reason='Observed', status='passed'))
+        return dict(state='completed', clip=clip, comparison=None)
+    f.previews.review.advance = check
+    f.previews.tick()
+    before = f.previews.get('owner', 'run', 'revised')
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason=MISSING))
+        f.runs._write(db, run)
+    assert not compare(before, f.original, mandatory=True)['improved']
+    plan = f.preflight()
+    assert plan['eligible'] and plan['full_strength_only'] and plan['new_strength_reviews'] == 1
+    assert plan['new_professional_reviews'] == plan['new_shot_previews'] == plan['new_scene_modules'] == 0
+    run = f.runs.retry_module('owner', 'run', f.revision, 'all-references')
+    assert f.runs.retry_module('owner', 'run', f.revision, 'all-references') == run
+    f.previews.tick()
+    final = f.previews.get('owner', 'run', 'revised')
+    assert len(f.calls) == 2 and f.calls[-1][0]['operation_id'] == 'revised-full-strengths'
+    assert final['strength_review'] == before['strength_review']
+    assert final['review_progress'] == before['review_progress']
+    assert compare(final, f.original, mandatory=True)['improved']
+    for damage in ('intent', 'comparison', 'receipt', 'old_verdict'):
+        bad = deepcopy(final)
+        full = bad['full_strength_review']
+        if damage == 'intent':
+            full['intent']['operation_id'] = 'another'
+        elif damage == 'comparison':
+            full['comparison_sha256'] = digest('other')
+        elif damage == 'receipt':
+            full['result']['clip']['model_frame_receipt_sha256'] = None
+        elif damage == 'old_verdict':
+            bad['strength_review']['result']['clip']['visual_checks'][0]['status'] = 'needs_revision'
+        assert not compare(bad, f.original, mandatory=True)['improved']
+
+
 def test_selection_only_reuses_terminal_media_and_evidence(closed_strength_review, monkeypatch):
     f = closed_strength_review
     before = f.snapshot()

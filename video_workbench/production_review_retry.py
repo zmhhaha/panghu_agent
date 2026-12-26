@@ -60,8 +60,14 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
             and intent.get('frame_indices') == row.get('review_sampling', {}).get('frame_indices')
             and intent.get('frame_indices'))
     if row.get('strength_review'):
-        choice = _selection(row, base, state, previous, child, recordings, prefix)
+        require(not row.get('full_strength_review') and not any(t.get('full_strength_review') for t in previous))
+        receipt = _strength_receipt(row, base, state, previous, recordings, prefix)
         _check_assessments(run, index, state, base, row)
+        from .production_strength_review import full_plan
+        proposal = full_plan(row, base)
+        if proposal:
+            return row, proposal, None
+        choice = _selection(row, base, receipt, child)
         return row, None, choice
     if row.get('status') == 'completed':
         from .production_context_review import plan as context_plan
@@ -244,9 +250,7 @@ def _check_first_timeout(row, receipt, recordings, prefix):
             and row['review_intent'] == _window(original, receipt['resumed_at'] + _seconds(receipt), receipt['operation_id']))
 
 
-def _selection(row, base, state, previous, child, recordings, prefix):
-    """Re-evaluate a closed, authenticated citation check once, without new work."""
-    from .production_preview_choice import compare
+def _strength_receipt(row, base, state, previous, recordings, prefix):
     from .production_strength_review import MISSING, freeze, plan
 
     require(not any(r.get('selection_only') for r in previous)
@@ -270,11 +274,36 @@ def _selection(row, base, state, previous, child, recordings, prefix):
             and intent.get('deadline_at') == row['deadline_at'] == receipt['resumed_at'] + _seconds(receipt)
             and extra == dict(freeze(row, proposal, intent['deadline_at']), result=result)
             and result.get('state') == 'completed' and (result.get('clip') or {}).get('stop_proven') is True)
+    return receipt
+
+
+def _selection(row, base, receipt, child):
+    """Re-evaluate a closed, authenticated citation check once, without new work."""
+    from .production_preview_choice import compare
+    result = row['strength_review']['result']
     choice = compare(row, base, mandatory=True)
     require(choice.get('improved') is True and choice.get('followup_issue_ids')
             and choice.get('followup_review_id') == result['clip']['review_id'])
     return dict(comparison=choice, prior_sha256=digest(base), revised_sha256=digest(row),
                 operation_sha256=digest(child), strength_sha256=receipt['sha256'])
+
+
+def _freeze_full_strength(row, proposal, deadline):
+    from .production_strength_review import freeze
+    extra = freeze(row, proposal, deadline)
+    extra['intent'] = _window(extra['intent'], deadline, row['id'] + '-full-strengths')
+    extra['prior_strength_sha256'] = digest(row['strength_review'])
+    return extra
+
+
+def verified_full_strength(row, base):
+    from .production_strength_review import full_confirmed, full_plan
+    extra = row.get('full_strength_review') or {}
+    intent, result = extra.get('intent') or {}, extra.get('result') or {}
+    proposal = extra.get('plan')
+    return (proposal and (not base or full_plan(row, base) == proposal)
+            and extra == dict(_freeze_full_strength(row, proposal, row['deadline_at']), result=result)
+            and _verified_clip(intent, result.get('clip') or {}) and full_confirmed(row))
 
 
 def _check_assessments(run, index, state, first, second):
@@ -351,13 +380,16 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     state = run['items'][index]['shot_preview']
     now = time.time()
     strength = material.get('strength_plan')
+    full = bool(strength and row.get('strength_review'))
     context = material.get('context_plan')
     old = {key: row[key] for key in ('deadline_at', 'stop_proven', 'review_progress', 'review_intent',
         'staged_review_assessment', 'staged_review_evidence', 'error', 'review_retry_error') if key in row}
     old['comparison'] = state.pop('quality_comparison', None)
     new_id = row['id'] + ('-strengths' if strength else '-resume')
     baseline_only = old['review_progress'].get('target') == 'baseline'
-    if context:
+    if full:
+        new_id = row['id'] + '-full-strengths'
+    elif context:
         new_id = row['id'] + '-context'
     elif baseline_only:
         old['baseline_intent'] = row['review_recovery']['baseline_intent']
@@ -374,7 +406,11 @@ def resume_review(runs, db, run, material, expected_revision, idem):
                    if strength or context else old['review_progress']['review_id'], previous_finished_at=run['finished_at'],
                    operation_id=new_id, resumed_at=now, recordings_sha256=digest(material['recordings']),
                    prefix_sha256=digest(material['prefix']), review_seconds=REVIEW_SECONDS)
-    if strength:
+    if full:
+        receipt.update(full_strength_review=True, plan_sha256=digest(strength),
+                       previous_review_id=row['strength_review']['result']['clip']['review_id'],
+                       prior_strength_sha256=digest(row['strength_review']))
+    elif strength:
         receipt.update(strength_review=True, plan_sha256=digest(strength))
     if context:
         receipt.update(context_review=True, plan_sha256=digest(context))
@@ -384,7 +420,10 @@ def resume_review(runs, db, run, material, expected_revision, idem):
             receipt['empty_baseline'] = True
     receipt['sha256'] = digest(receipt)
     run.setdefault(HISTORY, []).append(receipt)
-    if context:
+    if full:
+        row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
+                   full_strength_review=_freeze_full_strength(row, strength, now + REVIEW_SECONDS))
+    elif context:
         row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
                    context_review=_freeze_context(row, context, now + REVIEW_SECONDS))
     elif baseline_only:

@@ -53,13 +53,18 @@ def compare(second, first=None, *, mandatory=False):
         return {k:v['status'] for k,v in r.get('aesthetics', {}).items() if v['status'] != 'insufficient_evidence'}
 
     followup = {}
+    complete = second.get('full_strength_review')
+    if complete:
+        from .production_review_retry import verified_full_strength
+        if not verified_full_strength(second, first):
+            return keep('完整引用帧补查未通过')
     for prior in (old, original):
         if not prior:
             continue
         from .production_creative_revision import POLICY_REVISION, lost_strengths
         if second.get('creative_revision_policy') == POLICY_REVISION and lost_strengths(prior, new):
             from .production_strength_review import MISSING, confirmed
-            if not confirmed(second, prior, new):
+            if not complete and not confirmed(second, prior, new):
                 return keep(MISSING)
             followup = second['strength_review']['result']['clip']
         if major(new) - major(prior):
@@ -99,4 +104,6 @@ def compare(second, first=None, *, mandatory=False):
                       followup_issue_ids=[i['issue_id'] for i in findings])
     if context:
         choice['context_review_id'] = context['review_id']
+    if complete:
+        choice['full_strength_review_id'] = complete['result']['clip']['review_id']
     return choice
