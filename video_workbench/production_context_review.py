@@ -1,4 +1,5 @@
-"""One bounded evidence check for gaps inside a shot on the 24 fps review clock."""
+"""Bounded evidence checks for gaps inside a shot on the 24 fps review clock."""
+from bisect import bisect_right
 from math import isclose
 
 from agent_service.contracts import ServiceError
@@ -92,6 +93,10 @@ def _plan(row):
     if len(chosen) > MAX_FRAMES:
         return {}
     chosen.update(context[:MAX_FRAMES - len(chosen)])
+    return _proposal(original, required, chosen)
+
+
+def _proposal(original, required, chosen):
     checks = []
     for original_check in original:
         key = original_check['id']
@@ -117,7 +122,11 @@ def plan(row):
 
 def passed(row, proposal, report):
     """Only a verified supplement can close all the targeted evidence gaps."""
-    if not proposal or proposal != plan(row):
+    return _passed(plan(row), proposal, report)
+
+
+def _passed(expected, proposal, report):
+    if not proposal or proposal != expected:
         return False
     try:
         results = _evidence(report, proposal['frame_indices'], proposal['checks'])
@@ -125,3 +134,76 @@ def passed(row, proposal, report):
                    for k, required in proposal['required_frames'].items())
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, ServiceError):
         return False
+
+
+def _uncovered_views(row, prior):
+    """Find a cited action interval per missed view. Never bridge a camera cut."""
+    sampling = row['review_sampling']
+    indices = sampling['frame_indices']
+    cuts = sorted(set(sampling.get('action_cuts', ())).union(
+        round(t * 24) for t in (row.get('diagnostics') or {}).get('transitions', ())))
+    peaks = {w['frame'] for w in sampling.get('visual_motion_windows', ()) if w['kind'] == 'motion'}
+    intervals = {}
+    for a, b in zip(indices, indices[1:]):
+        view = bisect_right(cuts, a)
+        if b - a >= 4 and view == bisect_right(cuts, b):
+            intervals.setdefault(view, []).append((a, b))
+    targets = {}
+    for key, required in prior['required_frames'].items():
+        for gaps in intervals.values():
+            cited = [(a, b) for a, b in gaps if a in required and b in required]
+            if not cited or any(a < n < b for a, b in cited for n in prior['frame_indices']):
+                continue
+            # A measured change at the right endpoint makes the approach worth covering.
+            gap = max(cited, key=lambda ab: (ab[1] in peaks, ab[0] in peaks, ab[1] - ab[0]))
+            targets.setdefault(gap, set()).add(key)
+    return targets
+
+
+def _expanded(row, prior):
+    if 'context_review' in row:
+        extra = row['context_review']
+        result = extra['result']
+        if extra['plan'] != prior or result['state'] != 'completed' or result.get('comparison') is not None:
+            return {}
+        previous = _evidence(result['clip'], prior['frame_indices'], prior['checks'])
+        if not previous or any(status != 'insufficient_evidence' for status, _ in previous.values()):
+            return {}
+    targets = _uncovered_views(row, prior)
+    required = {k: set(v) for k, v in prior['required_frames'].items()}
+    chosen = set().union(*required.values())
+    if not targets or len(chosen) + len(targets) > MAX_FRAMES:
+        return {}
+    windows = []
+    for (a, b), keys in sorted(targets.items()):
+        mid = (a + b) // 2
+        step = min(3, max(1, (b - a) // 4))
+        positions = [mid, mid - step, mid + step, a + step, b - step, *_samples(a, b)]
+        windows.append((keys, list(dict.fromkeys(i for i in positions if a < i < b))))
+    # Each uncovered view gets a midpoint before any receives an adjacent pose.
+    for level in range(max(len(points) for _, points in windows)):
+        for keys, points in windows:
+            if level >= len(points) or len(chosen) == MAX_FRAMES:
+                continue
+            chosen.add(points[level])
+            for key in keys:
+                required[key].add(points[level])
+    # Retain optional old neighbours when the new views leave budget for them.
+    for n in prior['frame_indices']:
+        if len(chosen) < MAX_FRAMES:
+            chosen.add(n)
+    return _proposal(row['review_intent']['required_visual_checks'],
+                     {k: sorted(v) for k, v in required.items()}, chosen)
+
+
+def expanded_plan(row):
+    """Preserve the first plan's mandatory positions and distribute spare frames among views."""
+    try:
+        prior = _plan(row)
+        return _expanded(row, prior) if prior else {}
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, ServiceError):
+        return {}
+
+
+def expanded_passed(row, proposal, report):
+    return _passed(expanded_plan(row), proposal, report)

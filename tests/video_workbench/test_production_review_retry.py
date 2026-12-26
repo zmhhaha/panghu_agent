@@ -586,6 +586,67 @@ def test_context_check_is_separate_preserves_reports_and_requires_all_references
         assert _spatial_review(changed, spatial)['status'] == 'insufficient_evidence'
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_context_covers_both_sides_of_a_cut_and_can_expand_an_uncertain_legacy_review(
+        different_citations, monkeypatch, legacy):
+    from video_workbench import production_context_review as context
+    from video_workbench.production_shot_previews import _spatial_review
+    f = different_citations
+    row = f.revised
+    row['snapshot_manifest'].update(shot_start_frame=72, shot_end_frame=96)
+    spatial = [dict(id='space', description='Two short contacts on either side of a cut.')]
+    row.update(required_visual_checks=spatial)
+    indices = [0, 8, 10, 23]
+    row['review_sampling'].update(frame_indices=indices, action_cuts=[10])
+    intent = row['review_intent']
+    intent.update(required_visual_checks=spatial, frame_indices=indices)
+    intent['sha256'] = digest({k: v for k, v in intent.items() if k != 'sha256'})
+    revised = _positive_report(intent, 'clip', 10, [])
+    revised['visual_checks'] = [dict(id='space', reason='No contact frame', status='insufficient_evidence',
+        frame_ids=[f'clip-{i}' for i in indices])]
+    original = _positive_report(intent, 'baseline', 10, [dict(kind='clarity', severity='minor')])
+    row['review_progress'].update(clip=revised, comparison=ProductionClipReview._comparison(revised, original))
+    with f.runs.store.transaction() as db:
+        f.previews._save(db, row)
+    def supplement(request, raw, *, submit):
+        f.calls.append((request, raw, submit))
+        report = _positive_report(request, 'clip', 10, [])
+        both = any(0 < n < 8 for n in request['frame_indices'])
+        report['visual_checks'] = [dict(id='space', status='passed' if both else 'insufficient_evidence',
+            reason='Examined both windows' if both else 'First gap missing',
+            frame_ids=[f'clip-{i}' for i in request['frame_indices']])]
+        return dict(state='completed', clip=report, comparison=None)
+    f.previews.review.advance = supplement
+    with monkeypatch.context() as m:
+        if legacy:
+            m.setattr(context, 'expanded_plan', lambda row: {})
+        f.runs.retry_module('owner', 'run', f.revision, 'contact-recheck')
+        f.previews.tick()
+    if legacy:
+        prior = f.previews.get('owner', 'run', 'revised')
+        assert _spatial_review(prior, spatial)['status'] == 'insufficient_evidence'
+        with f.runs.store.transaction() as db:
+            run = f.runs._read(db, 'run', 'owner')
+            run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+            run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+                quality_comparison=dict(improved=False, reason='同镜补查证据未通过'))
+            f.runs._write(db, run)
+        plan = f.preflight()
+        assert plan['eligible'] and plan['expanded_context_only'] and plan['new_context_reviews'] == 1
+        assert any(0 < n < 8 for n in plan['context_frame_indices'])
+        first = f.runs.retry_module('owner', 'run', f.revision, 'other-shots')
+        assert f.runs.retry_module('owner', 'run', f.revision, 'other-shots') == first
+        f.previews.tick()
+    final = f.previews.get('owner', 'run', 'revised')
+    assert _spatial_review(final, spatial)['status'] == 'passed'
+    assert compare(final, f.original, mandatory=True)['improved']
+    assert final['review_progress'] == row['review_progress'] and len(f.calls) == (2 if legacy else 1)
+    if legacy:
+        assert final['context_review'] == prior['context_review']
+        final['context_review']['result']['clip']['visual_checks'][0]['status'] = 'needs_revision'
+        assert _spatial_review(final, spatial)['status'] == 'insufficient_evidence'
+
+
 @pytest.mark.parametrize('evidence', ('confirmed', 'missing_check_frame', 'missing_positive_frame'))
 def test_positive_citation_recheck_keeps_original_professional_evidence(different_citations, evidence):
     f = different_citations

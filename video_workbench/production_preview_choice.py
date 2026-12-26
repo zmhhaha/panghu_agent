@@ -39,7 +39,8 @@ def compare(second, first=None, *, mandatory=False):
         for key, positions in required.items():
             check = checks.get(key, {})
             if context and check.get('status') == 'insufficient_evidence':
-                resolved = second['context_review']['plan']['required_frames'].get(key, ())
+                evidence = second.get('expanded_context_review') or second['context_review']
+                resolved = evidence['plan']['required_frames'].get(key, ())
                 if resolved and not set(positions) - set(resolved):
                     continue
             if (check.get('status') != 'passed'

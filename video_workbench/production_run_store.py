@@ -2711,6 +2711,9 @@ class ProductionRunStore:
                         result.update(new_professional_reviews=0, new_context_reviews=1, new_shot_previews=0,
                                       previous_review_id=material['review']['review_progress']['clip']['review_id'],
                                       context_frame_indices=material['context_plan']['frame_indices'])
+                        if prior_context := material['review'].get('context_review'):
+                            result.update(expanded_context_only=True,
+                                          previous_review_id=prior_context['result']['clip']['review_id'])
                     if material.get('selection'):
                         result.update(selection_only=True, new_professional_reviews=0, new_strength_reviews=0,
                                       new_shot_previews=0, selection=material['selection']['comparison'],

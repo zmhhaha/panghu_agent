@@ -70,12 +70,27 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
         choice = _selection(row, base, receipt, child)
         return row, None, choice
     if row.get('status') == 'completed':
-        from .production_context_review import plan as context_plan
+        from .production_context_review import expanded_plan, plan as context_plan
         from .production_strength_review import MISSING, plan
         from .production_preview_choice import compare
         if row.get('context_review'):
+            if not row.get('expanded_context_review') and _uncertain_context(row):
+                prior = [r for r in previous if r.get('context_review')]
+                require(len(prior) == 1 and not any(r.get('expanded_context') for r in previous))
+                receipt = prior[0]
+                extra = row['context_review']
+                require(receipt['index'] == index and receipt['version_id'] == row['version_id']
+                        and receipt['expected_revision'] == row['project_revision']
+                        and receipt['prefix_sha256'] == digest(prefix) and receipt['recordings_sha256'] == digest(recordings)
+                        and receipt['operation_id'] == extra['intent']['operation_id']
+                        and receipt['previous_review_id'] == progress['clip']['review_id']
+                        and receipt['plan_sha256'] == digest(extra['plan'])
+                        and extra['intent']['deadline_at'] == row['deadline_at'] == receipt['resumed_at'] + _seconds(receipt))
+                proposal = expanded_plan(row)
+                require(proposal and set(proposal['frame_indices']) - set(extra['plan']['frame_indices']))
+                return row, proposal, None
             require(verified_context(row))
-        elif context := context_plan(row):
+        elif context := expanded_plan(row) or context_plan(row):
             require(not any(r.get('context_review') for r in previous)
                     and progress.get('state') == 'completed'
                     and progress.get('comparison', {}).get('aligned_frames')
@@ -114,21 +129,57 @@ def _freeze_context(row, proposal, deadline):
     return dict(intent=intent, plan=proposal, comparison_sha256=digest(row['review_progress']))
 
 
-def verified_context(row):
-    """Return separately cited evidence. The two main reviews remain unchanged."""
-    from .production_context_review import plan, passed
-    extra = row.get('context_review') or {}
+def _freeze_expanded(row, proposal, deadline):
+    extra = _freeze_context(row, proposal, deadline)
+    extra['intent'] = _window(extra['intent'], deadline, row['id'] + '-other-shots')
+    extra['previous_sha256'] = digest(row['context_review'])
+    return extra
+
+
+def _bound_context(row, proposal, *, expanded=False):
+    extra = row.get('expanded_context_review' if expanded else 'context_review') or {}
     result = extra.get('result') or {}
     report = result.get('clip') or {}
     intent = extra.get('intent') or {}
-    proposal = plan(row)
-    if (not proposal or result.get('state') != 'completed' or not intent
+    freeze = _freeze_expanded if expanded else _freeze_context
+    if (not proposal or result.get('state') != 'completed' or not intent or result.get('comparison') is not None
             or row['review_intent'].get('clip') != row.get('clip')
-            or dict(_freeze_context(row, proposal, intent.get('deadline_at')), result=result) != extra
+            or dict(freeze(row, proposal, intent.get('deadline_at')), result=result) != extra
             or not _verified_clip(row['review_intent'], row['review_progress']['clip'])
-            or not _verified_clip(intent, report) or not passed(row, proposal, report)):
+            or not _verified_clip(intent, report)):
         return {}
     return report
+
+
+def _uncertain_context(row):
+    """A second context request needs actual missing evidence, never a negative result."""
+    from .production_context_review import plan
+    proposal = plan(row)
+    report = _bound_context(row, proposal)
+    checks = report.get('visual_checks') or []
+    return (checks and report.get('issues') == []
+            and all(a['status'] != 'visible_harm' for a in report.get('aesthetics', {}).values())
+            and len(checks) == len(proposal['checks'])
+            and {c['id'] for c in checks} == set(proposal['required_frames'])
+            and all(c['status'] == 'insufficient_evidence' for c in checks))
+
+
+def verified_context(row):
+    """Keep historical single-gap and multi-shot evidence independently verifiable."""
+    from .production_context_review import plan, passed, expanded_plan, expanded_passed
+    if row.get('expanded_context_review'):
+        if not _uncertain_context(row):
+            return {}
+        proposal = expanded_plan(row)
+        report = _bound_context(row, proposal, expanded=True)
+        return report if report and expanded_passed(row, proposal, report) else {}
+    proposal = plan(row)
+    if report := _bound_context(row, proposal):
+        return report if passed(row, proposal, report) else {}
+    initial = {k:v for k,v in row.items() if k != 'context_review'}
+    proposal = expanded_plan(initial)
+    report = _bound_context(row, proposal)
+    return report if report and expanded_passed(initial, proposal, report) else {}
 
 
 def _verified_clip(intent, clip):
@@ -382,6 +433,7 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     strength = material.get('strength_plan')
     full = bool(strength and row.get('strength_review'))
     context = material.get('context_plan')
+    expanded = bool(context and row.get('context_review'))
     old = {key: row[key] for key in ('deadline_at', 'stop_proven', 'review_progress', 'review_intent',
         'staged_review_assessment', 'staged_review_evidence', 'error', 'review_retry_error') if key in row}
     old['comparison'] = state.pop('quality_comparison', None)
@@ -389,6 +441,8 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     baseline_only = old['review_progress'].get('target') == 'baseline'
     if full:
         new_id = row['id'] + '-full-strengths'
+    elif expanded:
+        new_id = row['id'] + '-other-shots'
     elif context:
         new_id = row['id'] + '-context'
     elif baseline_only:
@@ -412,7 +466,11 @@ def resume_review(runs, db, run, material, expected_revision, idem):
                        prior_strength_sha256=digest(row['strength_review']))
     elif strength:
         receipt.update(strength_review=True, plan_sha256=digest(strength))
-    if context:
+    if expanded:
+        receipt.update(expanded_context=True, plan_sha256=digest(context),
+                       previous_review_id=row['context_review']['result']['clip']['review_id'],
+                       prior_context_sha256=digest(row['context_review']))
+    elif context:
         receipt.update(context_review=True, plan_sha256=digest(context))
     if baseline_only:
         receipt.update(baseline_only=True, retained_clip_sha256=digest(row['review_recovery']['clip']))
@@ -423,6 +481,9 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     if full:
         row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
                    full_strength_review=_freeze_full_strength(row, strength, now + REVIEW_SECONDS))
+    elif expanded:
+        row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
+                   expanded_context_review=_freeze_expanded(row, context, now + REVIEW_SECONDS))
     elif context:
         row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
                    context_review=_freeze_context(row, context, now + REVIEW_SECONDS))

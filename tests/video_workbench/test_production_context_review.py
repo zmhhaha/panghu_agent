@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from video_workbench.production_context_review import passed, plan
+from video_workbench.production_context_review import expanded_passed, expanded_plan, passed, plan
 
 
 def _clip(indices, refs, status='passed'):
@@ -126,3 +126,89 @@ def test_all_supplemental_frames_and_passed_checks_required(change):
     if change == 'wrong_images':
         check['frames'] = row['review_progress']['clip']['frames']
     assert passed(row, p, check) is False
+
+
+def _multi_view(shift=0):
+    def at(*values):
+        return [n + shift for n in values]
+
+    indices = at(0, 19, 20, 41, 57, 82, 108, 113, 114, 142, 153, 182, 202, 213, 226,
+                 227, 246, 255, 268, 281, 290, 307, 308, 334)
+    refs = dict(space=at(0, 19, 20, 41, 57, 268, 281, 290, 307, 308, 334))
+    checks = [dict(id='space', description='Check the release, landing and recovery.')]
+    return dict(review_sampling=dict(incomplete=False, frame_indices=indices, action_cuts=at(114, 227),
+                    visual_motion_windows=[dict(frame=n, kind='motion') for n in at(19, 108, 142, 202, 255, 290)]),
+                snapshot_manifest=dict(frame_window=dict(start_frame=587, end_frame=922 + shift),
+                                       shot_start_frame=587, shot_end_frame=922 + shift),
+                diagnostics=dict(transitions=[(308 + shift)/24]), required_visual_checks=checks,
+                review_intent=dict(required_visual_checks=checks, frame_indices=indices.copy()),
+                review_progress=dict(clip=_clip(indices, refs, 'insufficient_evidence')))
+
+
+def _prior(row):
+    p = plan(row)
+    return dict(plan=p, result=dict(state='completed', clip=_clip(p['frame_indices'], p['required_frames'],
+                                                               'insufficient_evidence')))
+
+
+@pytest.mark.parametrize('shift', [0, 12])
+def test_multiple_views_keep_required_samples_and_share_the_remaining_slots(shift):
+    row = _multi_view(shift)
+    prior = plan(row)
+    initial = expanded_plan(row)
+    row['context_review'] = _prior(row)
+    before = deepcopy(row)
+    expanded = expanded_plan(row)
+    assert before == row and initial == expanded and plan(row) == prior
+    assert expanded['frame_indices'] == sorted(set(expanded['frame_indices']))
+    assert len(expanded['frame_indices']) == 24
+    required = set(expanded['required_frames']['space'])
+    old = set(prior['required_frames']['space'])
+    assert old <= required
+    extra = {n - shift for n in required - old}
+    assert {3, 6, 9, 12, 16} <= extra
+    assert len([n for n in extra if 268 < n < 307]) == 5
+    report = _clip(expanded['frame_indices'], expanded['required_frames'])
+    assert expanded_passed(row, expanded, report)
+    assert not passed(row, expanded, report)
+    assert not expanded_passed(row, prior, report)
+    report['visual_checks'][0]['frame_ids'].remove(report['frames'][2]['frame_id'])
+    assert not expanded_passed(row, expanded, report)
+
+
+@pytest.mark.parametrize('change', ['veto', 'already_passed', 'unstopped', 'issue', 'shifted', 'changed_plan',
+                                    'adverse', 'pending', 'primary_veto', 'altered_clock'])
+def test_expansion_rejects_adverse_or_unverified_previous_evidence(change):
+    row = _multi_view()
+    row['context_review'] = previous = _prior(row)
+    report = previous['result']['clip']
+    if change == 'veto':
+        report['visual_checks'][0]['status'] = 'needs_revision'
+    if change == 'already_passed':
+        report['visual_checks'][0]['status'] = 'passed'
+    if change == 'unstopped':
+        report['stop_proven'] = False
+    if change == 'issue':
+        report['issues'] = [dict(kind='motion', severity='minor')]
+    if change == 'shifted':
+        report['frames'][0]['time_seconds'] += 1/24
+    if change == 'changed_plan':
+        previous['plan']['required_frames']['space'].pop()
+    if change == 'adverse':
+        report['aesthetics']['style']['status'] = 'visible_harm'
+    if change == 'pending':
+        previous['result']['state'] = 'running'
+    if change == 'primary_veto':
+        row['review_progress']['clip']['visual_checks'][0]['status'] = 'needs_revision'
+    if change == 'altered_clock':
+        row['review_intent']['frame_indices'].pop()
+    assert expanded_plan(row) == {}
+
+
+def test_no_expansion_when_the_same_view_is_already_covered_or_both_sides_span_a_cut():
+    row = _multi_view()
+    row['review_sampling']['action_cuts'] = []
+    row['diagnostics']['transitions'] = []
+    assert plan(row) and not expanded_plan(row)
+    row['review_sampling']['action_cuts'] = [10, 30, 50, 110, 220, 270, 284, 300, 308]
+    assert plan(row) and not expanded_plan(row)
