@@ -139,39 +139,63 @@ def _verified_clip(intent, clip):
             and [round(f['time_seconds'] * 24) for f in clip.get('frames', ())] == intent['frame_indices'])
 
 
+def _baseline_id(identity, old):
+    """Stable, bounded IDs for the baseline, its legacy migration and empty responses."""
+    if old['review_progress']['state'] == 'failed':
+        count = 1
+        while 'previous_baseline' in old:
+            old = old['previous_baseline']
+            count += old['review_progress']['state'] == 'failed'
+            require(count <= 2)
+        return identity + '-baseline-failed-' + str(count)
+    return identity + ('-baseline-extended' if 'previous_baseline' in old else '-baseline')
+
+
 def _check_baseline_timeout(row, previous, recordings, prefix):
-    """Only one baseline-only restart, after a completed, saved revision report."""
+    """Prove the retained revision and the whole stopped baseline chain."""
     recovery = row.get('review_recovery') or {}
+    progress = row['review_progress']
+    failed = row['status'] == 'failed'
+    if failed:
+        require(not progress.get('error') and not row.get('error')
+                and set(progress) <= {'state', 'review_id', 'sampling_id', 'target', 'stop_proven', 'error'}
+                and sum(bool(r.get('empty_baseline')) for r in previous) < 2)
+    else:
+        require(row['status'] == 'timed_out')
     if 'previous_baseline' in recovery:
         # A pre-upgrade short-window baseline can migrate exactly once. Prove
         # the original timeout chain and retained report before any new call.
-        require(len(previous) in (2, 3) and set(recovery) == {
+        require(2 <= len(previous) <= 5 and set(recovery) == {
             'previous', 'clip', 'baseline_intent', 'previous_baseline', 'retained_clip_sha256'})
         receipt, old = previous[-1], recovery['previous_baseline']
-        require(receipt.get('baseline_only') and _seconds(receipt) == LEGACY_SECONDS
+        require(receipt.get('baseline_only') and (failed or _seconds(receipt) == LEGACY_SECONDS)
+                and bool(receipt.get('empty_baseline')) == (old['review_progress']['state'] == 'failed')
                 and receipt['index'] == row['index'] and receipt['version_id'] == row['version_id']
                 and receipt['expected_revision'] == row['project_revision']
                 and receipt['previous_sha256'] == digest(old)
                 and receipt['prefix_sha256'] == digest(prefix) and receipt['recordings_sha256'] == digest(recordings)
-                and receipt['operation_id'] == row['id'] + '-baseline'
+                and receipt['operation_id'] == _baseline_id(row['id'], old)
                 and receipt['previous_review_id'] == old['review_progress']['review_id']
                 and old['stop_proven'] is True and old['review_intent'] == row['review_intent']
                 and old['review_progress']['target'] == 'baseline'
                 and receipt['retained_clip_sha256'] == recovery['retained_clip_sha256'] == digest(recovery['clip']))
         prior = dict(previous=recovery['previous'], clip=recovery['clip'], baseline_intent=old['baseline_intent'])
-        _check_baseline_timeout(dict(row, review_progress=old['review_progress'], review_recovery=prior,
+        if 'previous_baseline' in old:
+            prior.update(previous_baseline=old['previous_baseline'], retained_clip_sha256=digest(recovery['clip']))
+        _check_baseline_timeout(dict(row, status=old['review_progress']['state'], error=old.get('error'),
+                                     review_progress=old['review_progress'], review_recovery=prior,
                                      deadline_at=old['deadline_at']), previous[:-1], recordings, prefix)
         progress = row['review_progress']
         other = recovery['baseline_intent']
         key = ProductionClipReview._identity(other, 'baseline')
-        require(row['deadline_at'] == receipt['resumed_at'] + LEGACY_SECONDS
+        require(row['deadline_at'] == receipt['resumed_at'] + _seconds(receipt)
                 and other == _window(row['review_intent'], row['deadline_at'], receipt['operation_id'])
-                and row['status'] == progress.get('state') == 'timed_out' and progress.get('stop_proven') is True
+                and row['status'] == progress.get('state') and progress.get('stop_proven') is True
                 and progress.get('sampling_id') == 'clip-sample-' + key
                 and progress.get('review_id') == 'clip-review-' + key)
         return
     require(set(recovery) == {'previous', 'clip', 'baseline_intent'}
-            and row['status'] == 'timed_out' and len(previous) in (1, 2)
+            and len(previous) in (1, 2)
             and not any(r.get('baseline_only') or r.get('strength_review') or r.get('selection_only')
                         for r in previous))
     receipt = previous[-1]
@@ -194,7 +218,7 @@ def _check_baseline_timeout(row, previous, recordings, prefix):
     key = ProductionClipReview._identity(other, 'baseline')
     require(other == _window(intent, other['deadline_at'], intent['operation_id'])
             and receipt['resumed_at'] < other['deadline_at'] <= row['deadline_at']
-            and progress.get('state') == 'timed_out' and progress.get('stop_proven') is True
+            and progress.get('state') == row['status'] and progress.get('stop_proven') is True
             and progress.get('sampling_id') == 'clip-sample-' + key
             and progress.get('review_id') == 'clip-review-' + key)
 
@@ -336,11 +360,10 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     if context:
         new_id = row['id'] + '-context'
     elif baseline_only:
-        new_id = row['id'] + '-baseline'
         old['baseline_intent'] = row['review_recovery']['baseline_intent']
         if 'previous_baseline' in row['review_recovery']:
             old['previous_baseline'] = row['review_recovery']['previous_baseline']
-            new_id += '-extended'
+        new_id = _baseline_id(row['id'], old)
     elif not strength and row.get('review_recovery'):
         # The previous receipt authenticates the nested, original timeout.
         old['review_recovery'] = row['review_recovery']
@@ -357,6 +380,8 @@ def resume_review(runs, db, run, material, expected_revision, idem):
         receipt.update(context_review=True, plan_sha256=digest(context))
     if baseline_only:
         receipt.update(baseline_only=True, retained_clip_sha256=digest(row['review_recovery']['clip']))
+        if row['status'] == 'failed':
+            receipt['empty_baseline'] = True
     receipt['sha256'] = digest(receipt)
     run.setdefault(HISTORY, []).append(receipt)
     if context:
@@ -406,9 +431,7 @@ def advance_comparison(review, row, raw, baseline):
     review._check_intent(other)
     operation_id = intent['operation_id']
     if 'previous_baseline' in recovery:
-        operation_id = row['id'] + '-baseline'
-        if 'previous_baseline' in recovery['previous_baseline']:
-            operation_id += '-extended'
+        operation_id = _baseline_id(row['id'], recovery['previous_baseline'])
         require(other['deadline_at'] == row['deadline_at'] and _verified_clip(intent, clip)
                 and digest(clip) == recovery['retained_clip_sha256'])
     require(other == _window(intent, other['deadline_at'], operation_id))

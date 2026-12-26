@@ -473,6 +473,59 @@ def different_citations(timed_out):
     return f
 
 
+def _record_empty_baseline(f, damage=None):
+    row = f.previews.get('owner', 'run', 'revised')
+    intent = row['review_recovery']['baseline_intent']
+    key = ProductionClipReview._identity(intent, 'baseline')
+    row.update(status='failed', stop_proven=True, review_progress=dict(
+        state='failed', target='baseline', stop_proven=True, error=None,
+        sampling_id='clip-sample-' + key, review_id='clip-review-' + key))
+    if damage:
+        row['review_progress'].update(damage)
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason='修订预演未完成'))
+        f.runs._write(db, run)
+        f.previews._save(db, row)
+
+
+@pytest.mark.parametrize('damage', [dict(error='validation_failed'), dict(stop_proven=False),
+                                  dict(issues=[]), dict(review_id='other'), dict(state='cancelled')])
+def test_failed_baseline_must_be_stopped_and_empty(timed_out, damage):
+    f = timed_out
+    f.resume()
+    _baseline_expiry(f)
+    _record_empty_baseline(f, damage)
+    assert not f.preflight()['eligible']
+
+
+@pytest.mark.parametrize('finish', [True,False])
+def test_empty_baseline_failure_does_not_redraw_or_use_unbounded_retries(timed_out, finish):
+    f = timed_out
+    f.resume()
+    prior = _baseline_expiry(f)
+    f.runs.retry_module('owner', 'run', f.revision, 'baseline-0')
+    for i in (1,2):
+        _record_empty_baseline(f)
+        assert f.preflight()['baseline_only']
+        key = f'baseline-retry-{i}'
+        before = f.runs.retry_module('owner', 'run', f.revision, key)
+        assert f.runs.retry_module('owner', 'run', f.revision, key) == before
+        row = f.previews.get('owner', 'run', 'revised')
+        assert row['review_recovery']['baseline_intent']['operation_id'] == f'revised-baseline-failed-{i}'
+    if finish:
+        f.previews.tick()
+        assert len(f.calls) == 1 and f.calls[0][1:] == ('baseline', b'original', True)
+        result = f.previews.get('owner', 'run', 'revised')
+        assert result['review_progress']['clip'] == prior['review_recovery']['clip']
+    else:
+        _record_empty_baseline(f)
+        assert not f.preflight()['eligible']
+        assert not f.calls
+
+
 def test_context_check_is_separate_preserves_reports_and_requires_all_references(different_citations):
     from video_workbench.production_shot_previews import _spatial_review
     f = different_citations
