@@ -188,6 +188,12 @@ def inspect(runs, db, run, project, *, late_collection=False):
     _no_orphans(db, run)
     index = next((i for i, item in enumerate(run['items']) if not item.get('module_version_id')), None)
     require(type(index) is int)
+    if index:
+        previous = run['items'][index - 1].get('shot_preview') or {}
+        if previous.get('original_review_retry'):
+            require(previous.get('status') == 'completed' and not previous.get('error')
+                and previous.get('selected_version_id') == run['items'][index - 1]['module_version_id'],
+                'production_original_review_required')
     item = run['items'][index]; intent = run['intents'].get('module:' + str(index))
     require(type(intent) is dict and intent.get('index') == index
         and all(not later.get('module_operation_id') and not later.get('module_version_id')

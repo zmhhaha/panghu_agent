@@ -12,6 +12,7 @@ from agent_service.contracts import ServiceError, digest
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
 from .production_preview_choice import compare
+from .production_review_retry import REVIEW_SECONDS
 from .production_correction_retry import correction_key
 from .production_creative_revision import (
     POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, partition_findings, positive_evidence, append_optional_text)
@@ -176,6 +177,9 @@ class ProductionShotPreviews:
         if row['status'] in TERMINAL and (binding := row.get('staged_review_binding')):
             assessment, evidence = assess_preview(binding, row)
             row.update(staged_review_assessment=assessment, staged_review_evidence=evidence)
+        if row['status'] in TERMINAL and row.get('original_review_retry'):
+            from .production_original_review import settle
+            settle(db, row)
         db.execute('UPDATE production_shot_previews SET document=? WHERE id=?',
                    (json.dumps(row, ensure_ascii=False), row['id']))
 
@@ -947,12 +951,18 @@ class ProductionShotPreviews:
         else:
             prior = self.get(row['owner'], row['run_id'], row['baseline_id']) if row['baseline_id'] else None
         row['review_sampling'] = shot_sampling(row, prior)
+        # Keep queue/render deadlines separate. Only a successfully rendered
+        # preview receives the independent and professional review windows.
+        if row['deadline_at'] <= time.time():
+            raise ServiceError('production_shot_preview_timed_out', 409)
+        windows = 2 if row.get('review_stage') == 'independent' else 1
+        row['deadline_at'] = time.time() + windows * REVIEW_SECONDS + 22
         if row.get('review_stage') == 'independent':
             intent = self.review.freeze(row['owner'], row['project_id'], row['id'] + '-first',
                 clip, narration='', visual_relation=(
                     '仅据所见画面，在摘要中依次写下最先注意的对象、发生的事、记得的文字与看不懂之处。'
                     '不推测旁白或创作意图。连续动作无法从抽帧确定时明确标为待补证。'),
-                deadline_at=min(row['deadline_at'], time.time() + 599),
+                deadline_at=min(row['deadline_at'], time.time() + REVIEW_SECONDS),
                 frame_indices=row['review_sampling']['frame_indices'])
         else:
             intent = self._freeze_review(row, clip, prior['clip'] if prior else None)
@@ -962,7 +972,7 @@ class ProductionShotPreviews:
             self._save(db, row)
 
     def _freeze_review(self, row, clip, baseline, *, retry=False):
-        review_deadline = min(row['deadline_at'], time.time() + 599)
+        review_deadline = min(row['deadline_at'], time.time() + REVIEW_SECONDS)
         if review_deadline <= time.time():
             raise ServiceError('production_shot_preview_timed_out', 409)
         operation_id = row['id'] + '-retry' if retry else row['id']
@@ -1035,9 +1045,14 @@ class ProductionShotPreviews:
             relation = relation[:3320] + (
                 f'\n同时间点比对提示非目标镜头在片段 F{risks} 有明显变化。'
                 '仅以实际提供的图片核对有无回退。缺图时注明证据不足，像素变化不等于画面缺陷。')
-        return self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
+        intent = self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)
+        if recovery := row.get('original_review_retry'):
+            previous = recovery['previous_intent']
+            if any(intent[k] != previous[k] for k in ('evaluation_skill_binding', 'clip', 'frame_indices')):
+                raise ServiceError('production_original_review_unverified', 409)
+        return intent
 
     def _review(self, row):
         if self._cancel_event(row['id']).is_set():
@@ -1060,6 +1075,10 @@ class ProductionShotPreviews:
             with self.store.transaction() as db:
                 if progress['state'] == 'completed':
                     report = progress['clip']
+                    if row.get('original_review_retry'):
+                        from .production_review_retry import _verified_clip
+                        if not _verified_clip(row['review_intent'], report):
+                            raise ServiceError('production_original_review_unverified', 409)
                     summary = report.get('summary')
                     if not isinstance(summary, str) or not summary.strip():
                         raise ServiceError('production_independent_review_missing', 422)
@@ -1076,7 +1095,7 @@ class ProductionShotPreviews:
             return
         if row.get('review_stage') == 'recall_saved':
             # The independent response is durable before any directing notes are released.
-            if row.get('pose_binding') or row.get('actor_motion_review'):
+            if not row.get('original_review_retry') and (row.get('pose_binding') or row.get('actor_motion_review')):
                 row['review_sampling'] = shot_sampling(row, dict(review_sampling=row['review_sampling'],
                     review_progress={}))
             row.update(review_stage='professional', review_intent=self._freeze_review(

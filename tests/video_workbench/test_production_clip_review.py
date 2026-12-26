@@ -66,6 +66,20 @@ class ReviewPeer:
             request_sha256='c' * 64, evidence_scope='completed_upstream_transport', images=rows)
 
 
+def test_formal_review_accepts_extended_window_only_within_gateway_limit(env, monkeypatch):
+    import time
+    monkeypatch.setattr(time, 'time', lambda: 5000)
+    adapter = ProductionClipReview(env.client, ReviewPeer())
+    def create(seconds):
+        return adapter.freeze(OWNER, 'project-1', 'bounded-window', metadata(b'preview'),
+                              narration='', visual_relation='检查画面。', deadline_at=5000 + seconds)
+    for seconds in (599, 1199, 1200):
+        assert create(seconds)['deadline_at'] == 5000 + seconds
+    for seconds in (-1, 0, 1201, float('inf')):
+        with pytest.raises(ServiceError, match='production_clip_review_deadline_invalid'):
+            create(seconds)
+
+
 def metadata(raw, version='render-first', offset=6):
     return dict(run_id='original-run', version_id=version, sha256=hashlib.sha256(raw).hexdigest(),
         source_sha256='a' * 64, duration_seconds=1, offset_seconds=offset)

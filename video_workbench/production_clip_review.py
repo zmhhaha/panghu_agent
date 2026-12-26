@@ -10,6 +10,7 @@ from agent_service.evaluation_skills import configured_repository, validate_bind
 from agent_service.profiles import video_animation_review as visual
 
 from .animation_observation import validate_model_frame_receipt
+from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
 from .production_sequence_store import prose, require, sha, source_ref, text
 from .visual_sampling_http import FORMAL_SHOT, MAX_MEDIA_BYTES, shot_sampling_layers
 
@@ -67,7 +68,7 @@ class ProductionClipReview:
     def freeze(self, owner, project_id, operation_id, clip, *, narration, visual_relation, deadline_at,
                baseline=None, required_visual_checks=None, visual_check_scope=None, frame_indices=None):
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
-            and time.time() < deadline_at <= time.time() + 600, 'production_clip_review_deadline_invalid')
+            and 0 < deadline_at - time.time() <= FILM_REVIEW_MAX_SECONDS, 'production_clip_review_deadline_invalid')
         repository = self.evaluation_skills or configured_repository()
         value = dict(schema=SCHEMA, owner=text(owner), project_id=text(project_id), operation_id=text(operation_id),
             clip=_clip(clip), baseline=_clip(baseline) if baseline is not None else None,
