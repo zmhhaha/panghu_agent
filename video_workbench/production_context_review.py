@@ -207,3 +207,56 @@ def expanded_plan(row):
 
 def expanded_passed(row, proposal, report):
     return _passed(expanded_plan(row), proposal, report)
+
+
+def original_plan(row):
+    """Distribute original-shot spatial checks over cited gaps, including multiple gaps per view."""
+    try:
+        sampling = row['review_sampling']
+        indices = sampling['frame_indices']
+        intent = row['review_intent']
+        if sampling['incomplete'] or indices != intent['frame_indices'] or row.get('baseline_id'):
+            return {}
+        original = validate_required_visual_checks(intent['required_visual_checks'])
+        results = _evidence(row['review_progress']['clip'], indices, original)
+        required = {c['id']: set(results[c['id']][1]) for c in row['required_visual_checks']
+                    if c in original and results[c['id']][0] == 'insufficient_evidence'}
+        if not required:
+            return {}
+        manifest = row['snapshot_manifest']
+        offset = manifest['frame_window']['start_frame']
+        start = manifest['shot_start_frame']
+        end = manifest['shot_end_frame']
+        visible = max(start, (manifest.get('incoming_transition') or {}).get('end_frame', 0))
+        chosen = set().union(*required.values())
+        if any(not visible <= i + offset < end for i in chosen):
+            return {}
+        cuts = set(sampling.get('action_cuts', ()))
+        cuts.update(round(t * 24) for t in (row.get('diagnostics') or {}).get('transitions', ()))
+        cuts.update(start - offset + round(t * (end - start)) for t in row.get('directed_cuts', ()))
+        windows = []
+        for a, b in zip(indices, indices[1:]):
+            keys = [key for key, refs in required.items() if {a, b} <= refs]
+            if not keys or b - a < 4 or any(a < c <= b for c in cuts):
+                continue
+            mid = (a + b) // 2
+            step = min(3, (b - a) // 4)
+            windows.append((b - a, keys, (mid, mid - step, mid + step)))
+        if (len(chosen) + len(windows) > MAX_FRAMES
+                or set(required) != {k for _, keys, _ in windows for k in keys}):
+            return {}
+        windows.sort(key=lambda w: -w[0])
+        for level in range(3):
+            for _, keys, positions in windows:
+                if len(chosen) < MAX_FRAMES:
+                    n = positions[level]
+                    chosen.add(n)
+                    for key in keys:
+                        required[key].add(n)
+        return _proposal(original, {k: sorted(v) for k, v in required.items()}, chosen)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, ServiceError):
+        return {}
+
+
+def original_passed(row, proposal, report):
+    return _passed(original_plan(row), proposal, report)

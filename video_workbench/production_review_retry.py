@@ -167,6 +167,11 @@ def _uncertain_context(row):
 def verified_context(row):
     """Keep historical single-gap and multi-shot evidence independently verifiable."""
     from .production_context_review import plan, passed, expanded_plan, expanded_passed
+    if row.get('original_spatial_followup'):
+        from .production_context_review import original_plan, original_passed
+        proposal = original_plan(row)
+        report = _bound_context(row, proposal)
+        return report if report and original_passed(row, proposal, report) else {}
     if row.get('expanded_context_review'):
         if not _uncertain_context(row):
             return {}
