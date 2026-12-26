@@ -1,4 +1,4 @@
-"""One explicit same-run retry for stopped invalid native module output.
+"""Bounded manual retries for stopped invalid output or native model failures.
 
 The failed child stays failed. Recordings, completed packages and creative
 inputs are retained; a new child receives its own truthful consumer identity.
@@ -14,6 +14,7 @@ from agent_service.contracts import digest
 
 SCHEMA = 'video.production-terminal-module-retry.v1'
 ERROR = 'production_run_terminal_module_retry_unverified'
+EXHAUSTED = 'production_run_module_retry_exhausted'
 RENDERER_FONT = 'assets/NotoSansCJK-Regular.ttc'
 
 
@@ -28,6 +29,32 @@ def core(document):
     return {k: v for k, v in document.items() if k not in {'schema', 'skill_catalog'}}
 
 
+def _check_usage(job, usage, requests):
+    counters = ('input_tokens', 'output_tokens', 'total_tokens')
+    if usage.get('completeness') == 'complete':
+        require(all(r.get('usage_complete') is True for r in requests)
+            and all(type(usage.get(k)) is int and usage[k] >= 0
+                and all(type(r.get(k)) is int and r[k] >= 0 for r in requests)
+                and usage[k] == sum(r[k] for r in requests) for k in counters)
+            and usage['total_tokens'] == usage['input_tokens'] + usage['output_tokens'])
+        return
+    # An upstream stream can end in error before the final usage event. Keep
+    # all supplied rows and null totals, never treat the missing call as free.
+    require(job['error_code'] == 'model_error' and usage.get('completeness') == 'partial'
+        and all(k in usage and usage[k] is None for k in counters)
+        and usage.get('reported_cost') is None and usage.get('cost_status') == 'unknown'
+        and len(usage['attempts']) == 1 and requests[-1].get('usage_complete') is False
+        and all(requests[-1].get(k) is None for k in counters)
+        and all(r.get('usage_complete') is True
+            and all(type(r.get(k)) is int and r[k] >= 0 for k in counters)
+            and r['total_tokens'] == r['input_tokens'] + r['output_tokens'] for r in requests[:-1])
+        and all(r.get('state') == 'complete' and r.get('status') == 200
+            and r.get('attempt_id') == job['attempt']['attempt_id'] and r.get('fence') == job['attempt']['fence']
+            and r.get('execution_request_sha256') == job['stop_proof']['request_sha256']
+            and all(type(r.get(k)) is str and re.fullmatch('[0-9a-f]{64}', r[k])
+                    for k in ('body_sha256', 'response_sha256')) for r in requests))
+
+
 def native_evidence(child, job, artifacts):
     from .film_creation_workflow import stopped_module_job
     from agent_service.profiles import video_animation_film_module as historical_role
@@ -37,7 +64,7 @@ def native_evidence(child, job, artifacts):
     require(type(job) is dict and stopped_module_job(job, role.PROFILE, child['configuration'].get('profile_revision'))
         and job.get('job_id') == child.get('job_id')
         and job.get('business_ref') == 'video-film-module:' + child['id']
-        and job.get('state') == 'failed' and job.get('error_code') == 'worker_output_invalid'
+        and job.get('state') == 'failed' and job.get('error_code') in ('worker_output_invalid', 'model_error')
         and job.get('publication_authorized') is False and job.get('not_started') is False
         and job.get('artifact_manifest_sha256') is None and job.get('checkpoint_ref') is None
         and type(artifacts) is dict and set(artifacts) == {'items'} and artifacts['items'] == [])
@@ -53,7 +80,6 @@ def native_evidence(child, job, artifacts):
     require(type(usage) is dict and usage.get('authoritative') is True
         and usage.get('all_attempts') is True and usage.get('job_id') == job['job_id']
         and usage.get('state') == 'failed' and usage.get('stop_proven') is True
-        and usage.get('completeness') == 'complete'
         and usage.get('attempt_id') == job['attempt']['attempt_id']
         and usage.get('fence') == job['attempt']['fence']
         and usage.get('execution_binding_sha256') == job['pins'].get('execution_binding', {}).get('sha256')
@@ -65,12 +91,8 @@ def native_evidence(child, job, artifacts):
     requests = usage.get('requests')
     require(usage.get('attempt_count') == len(attempts) and type(requests) is list and requests
         and type(usage.get('request_count')) is int and usage['request_count'] == len(requests)
-        and all(type(r) is dict and r.get('usage_complete') is True for r in requests)
-        and all(type(usage.get(k)) is int and usage[k] >= 0
-            and all(type(r.get(k)) is int and r[k] >= 0 for r in requests)
-            and usage[k] == sum(r[k] for r in requests)
-            for k in ('input_tokens', 'output_tokens', 'total_tokens'))
-        and usage['total_tokens'] == usage['input_tokens'] + usage['output_tokens'])
+        and all(type(r) is dict for r in requests))
+    _check_usage(job, usage, requests)
     current = [r for r in attempts if (r.get('attempt_id'), r.get('fence'))
         == (job['attempt']['attempt_id'], job['attempt']['fence'])]
     require(len(current) == 1 and current[0].get('execution_request_sha256') == job['stop_proof']['request_sha256']
@@ -105,8 +127,42 @@ def verify_failed_child(db, run, receipt, child):
         and child.get('request_sha256') == receipt['previous_request_sha256'] == digest(child['request'])
         and digest(core(child['document'])) == receipt['previous_core_task_sha256']
         and db.execute('SELECT 1 FROM film_module_versions WHERE operation_id=?', (child['id'],)).fetchone() is None)
+    history = [r for r in run.get('module_retries', ()) if r.get('schema') == SCHEMA
+               and r.get('scene_id') == receipt['scene_id']]
+    require(1 <= len(history) <= 2 and not history[0].get('parent_retry_sha256')
+        and ':terminal-retry:' not in history[0]['previous_intent_key'])
+    if len(history) == 2:
+        parent, latest = history
+        require(latest.get('parent_retry_sha256') == parent['sha256']
+            and latest['previous_intent_key'] == parent['replacement_intent_key']
+            and latest['native_failure']['native_job']['error_code'] == 'model_error'
+            and latest['previous_operation_id'] != parent['previous_operation_id']
+            and latest['previous_job_id'] != parent['previous_job_id']
+            and all(latest[k] == parent[k] for k in ('prefix_count', 'previous_request_sha256',
+                'recordings', 'prefix', 'resource_plan_sha256')))
     evidence = receipt['native_failure']
     require(evidence == native_evidence(child, evidence['native_job'], evidence['artifacts']))
+
+
+def _retry_parent(db, run, index, child):
+    """A second admission can only replace the exact first retry for this scene."""
+    from .production_recording_reuse import SCHEMA as PREPARATION
+    history = [r for r in run.get('module_retries', ()) if r.get('schema') != PREPARATION
+               and r.get('scene_id') == child['scene_id']]
+    if not history:
+        require(':terminal-retry:' not in child['request_key'])
+        return None
+    require(len(history) == 1 and history[0].get('schema') == SCHEMA, EXHAUSTED)
+    parent = history[0]
+    require(parent['prefix_count'] == index and not parent.get('parent_retry_sha256')
+        and parent['replacement_intent_key'] == child['request_key']
+        and parent['previous_operation_id'] != child['id'] and parent['previous_job_id'] != child['job_id']
+        and parent['previous_request_sha256'] == child['request_sha256'])
+    require(parent['replacement_intent_key'].startswith(
+        'production-run:' + run['id'] + ':module:' + str(index) + ':terminal-retry:'))
+    guard_child(db, run['owner'], run['project_id'], child['scene_id'], child['request'], child['request_key'],
+                document=child['document'], operation_id=child['id'])
+    return parent
 
 
 def inspect(runs, db, run, project, *, late_collection=False):
@@ -136,9 +192,6 @@ def inspect(runs, db, run, project, *, late_collection=False):
     require(type(intent) is dict and intent.get('index') == index
         and all(not later.get('module_operation_id') and not later.get('module_version_id')
             for later in run['items'][index + 1:]))
-    from .production_recording_reuse import SCHEMA as PREPARATION
-    require(late_collection or not any(r.get('schema') != PREPARATION and r.get('scene_id') == item['scene_id']
-        for r in run.get('module_retries', [])), 'production_run_module_retry_exhausted')
     child = _child(db, run, intent)
     require(child['id'] == item.get('module_operation_id') and child.get('status') == child_status
         and child.get('error') == error and child.get('submit_attempted') is True
@@ -154,8 +207,14 @@ def inspect(runs, db, run, project, *, late_collection=False):
         and task['film_context']['film_sha256'] == run['film_sha256']
         and task['film_context']['current_scene_index'] == index
         and task['scene']['scene_id'] == item['scene_id'] and task['target'] == run['module_targets'][index])
-    return dict(index=index, child=child, run_sha256=digest(run), recordings=_recordings(runs, db, run),
+    material = dict(index=index, child=child, run_sha256=digest(run), recordings=_recordings(runs, db, run),
         prefix=_prefix(runs, db, run, index), core_task_sha256=digest(task), resource_plan_sha256=_recording_plan(run))
+    if not late_collection:
+        parent = _retry_parent(db, run, index, child)
+        if parent:
+            require(all(parent[k] == material[k] for k in ('recordings', 'prefix', 'resource_plan_sha256')))
+            material['parent_retry_sha256'] = parent['sha256']
+    return material
 
 
 def collect(runs, material):
@@ -165,6 +224,8 @@ def collect(runs, material):
     result = method(material['child']['owner'], material['child']['id'])
     require(type(result) is dict and type(result.get('native_job')) is dict and type(result.get('artifacts')) is dict)
     require(result == native_evidence(material['child'], result['native_job'], result['artifacts']))
+    if material.get('parent_retry_sha256'):
+        require(result['native_job']['error_code'] == 'model_error', EXHAUSTED)
     return result
 
 
@@ -237,6 +298,8 @@ def resume(runs, owner, run_id, expected_revision, idem):
             previous_core_task_sha256=material['core_task_sha256'], recordings=material['recordings'], prefix=material['prefix'],
             resource_plan_sha256=material['resource_plan_sha256'],
             native_failure=evidence, replacement_intent_key=key, created_at=time.time(), stop_proven=True)
+        if material.get('parent_retry_sha256'):
+            receipt['parent_retry_sha256'] = material['parent_retry_sha256']
         receipt['sha256'] = digest(receipt)
         run.setdefault('module_retries', []).append(receipt)
         run['intents'][name] = dict(phase='module', index=index, key=key, request=None, active=False,

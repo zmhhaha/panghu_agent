@@ -277,15 +277,102 @@ def test_workflow_evidence_reads_only_original_native_identity_and_artifacts():
     assert len(calls) == 3
 
 
-def test_second_retry_for_same_scene_is_exhausted_across_terminal_schema(env, monkeypatch):
-    source, old, state = failed(env, monkeypatch)
-    retry(env, source); env.runs.tick()
+def _failed_replacement(env, monkeypatch):
+    env.runs.tick()
     replacement = children(env, 'film_module_operations')[-1]
     replacement = env.creation.prepare_module(replacement['id'], env.adapter)
     replacement.update(status='failed', error='agent_failed', stop_proven=True, submit_attempted=True,
         job_id=str(uuid4()), finished_at=time.time())
-    with env.store.transaction() as db: env.creation._write(db, replacement)
+    with env.store.transaction() as db:
+        env.creation._write(db, replacement)
     env.runs.tick()
+    job = job_for(replacement, profile=mixed.PROFILE, bundle_name=mixed.PROFILE.replace('.', '-'),
+                  bundle_revision=mixed.BUNDLE_REVISION)
+
+    def evidence(owner, identity):
+        assert owner == OWNER and identity == replacement['id']
+        return native_evidence(replacement, job, {'items': []})
+
+    monkeypatch.setattr(env.facade, 'module_retry_failure_evidence', evidence)
+    return replacement, job
+
+
+def test_second_retry_for_same_invalid_output_is_exhausted(env, monkeypatch):
+    source, old, state = failed(env, monkeypatch)
+    retry(env, source)
+    _failed_replacement(env, monkeypatch)
     before = snapshot(env)
-    with pytest.raises(ServiceError, match='module_retry_exhausted'): retry(env, source, 'another-terminal-retry')
+    with pytest.raises(ServiceError, match='module_retry_exhausted'):
+        retry(env, source, 'another-terminal-retry')
     assert snapshot(env) == before and state['calls'] == 1
+
+
+def _partial_model_error(job, *, previous=True):
+    job['error_code'] = 'model_error'
+    usage = job['usage_evidence']
+    row = dict(job['attempt'], execution_request_sha256=job['stop_proof']['request_sha256'],
+               state='complete', status=200, body_sha256='3' * 64, response_sha256='4' * 64, usage_complete=False)
+    prefix = [dict(row, **usage['requests'][0])] if previous else []
+    if prefix:
+        prefix[0].update(body_sha256='1' * 64, response_sha256='2' * 64)
+    usage.update(completeness='partial', requests=prefix + [row], request_count=len(prefix) + 1,
+                 input_tokens=None, output_tokens=None, total_tokens=None, reported_cost=None, cost_status='unknown')
+    usage['sha256'] = digest({k: v for k, v in usage.items() if k != 'sha256'})
+
+
+def test_first_model_error_without_usage_can_be_manually_retried(env, monkeypatch):
+    source, _, state = failed(env, monkeypatch)
+    _partial_model_error(state['job'], previous=False)
+    assert env.runs.module_retry_preflight(OWNER, source['id'])['eligible']
+    receipt, = retry(env, source)['module_retries']
+    assert receipt['native_failure']['native_job'] == state['job']
+    assert 'parent_retry_sha256' not in receipt
+
+
+def test_second_model_error_keeps_same_input_and_stops_at_two_retries(env, monkeypatch):
+    source, original, _ = failed(env, monkeypatch)
+    retry(env, source)
+    first, job = _failed_replacement(env, monkeypatch)
+    _partial_model_error(job)
+    before = snapshot(env)
+    result = env.runs.module_retry_preflight(OWNER, source['id'])
+    assert result['eligible'] and result['native_failure']['native_job'] == job
+    assert snapshot(env) == before
+    queued = retry(env, source, 'manual-model-retry')
+    assert retry(env, source, 'manual-model-retry') == queued
+    assert len(children(env, 'film_module_operations')) == 4
+    parent, receipt = queued['module_retries']
+    assert receipt['parent_retry_sha256'] == parent['sha256']
+    assert receipt['previous_job_id'] == first['job_id'] and receipt['native_failure']['native_job'] == job
+    assert receipt['previous_intent_key'] == parent['replacement_intent_key']
+    second, next_job = _failed_replacement(env, monkeypatch)
+    assert second['request'] == first['request'] == original['request']
+    assert len({second['id'], first['id'], original['id']}) == 3
+    _partial_model_error(next_job)
+    before = snapshot(env)
+    with pytest.raises(ServiceError, match='module_retry_exhausted'):
+        retry(env, source, 'no-third-retry')
+    assert before == snapshot(env)
+
+
+@pytest.mark.parametrize('change', ['not_model_error', 'counter', 'missing_response', 'earlier_gap',
+                                    'unknown_cost', 'wrong_attempt', 'wrong_binding', 'not_complete'])
+def test_partial_usage_cannot_hide_unverified_failures(change):
+    child = dict(id=str(uuid4()), job_id=str(uuid4()), document={'schema': mixed.INPUT_SCHEMA},
+        configuration={'bundle_manifest_sha256': mixed.BUNDLE_MANIFEST_SHA256, 'profile_revision': '1'})
+    job = job_for(child, profile=mixed.PROFILE, bundle_name=mixed.PROFILE.replace('.', '-'),
+                  bundle_revision=mixed.BUNDLE_REVISION)
+    _partial_model_error(job)
+    usage = job['usage_evidence']
+    row = usage['requests'][-1]
+    if change == 'not_model_error': job['error_code'] = 'worker_output_invalid'
+    if change == 'counter': usage['total_tokens'] = 0
+    if change == 'missing_response': row['response_sha256'] = None
+    if change == 'earlier_gap': usage['requests'][0]['usage_complete'] = False
+    if change == 'unknown_cost': usage['reported_cost'] = 0
+    if change == 'wrong_attempt': row['attempt_id'] = str(uuid4())
+    if change == 'wrong_binding': row['execution_request_sha256'] = '3' * 64
+    if change == 'not_complete': row['state'] = 'running'
+    usage['sha256'] = digest({k: v for k, v in usage.items() if k != 'sha256'})
+    with pytest.raises(ServiceError):
+        native_evidence(child, job, {'items': []})
