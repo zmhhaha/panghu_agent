@@ -168,21 +168,21 @@ def test_review_retry_keeps_media_and_resubmits_only_professional_comparison(tim
     assert previous['review_intent'] == f.revised['review_intent']
     intent = row['review_intent']
     ProductionClipReview._check_intent(intent)
-    assert intent['operation_id'] != previous['review_intent']['operation_id'] and intent['deadline_at'] == start + 599
+    assert intent['operation_id'] != previous['review_intent']['operation_id'] and intent['deadline_at'] == start + 1199
     assert intent['clip'] == f.revised['clip'] and intent['baseline'] == f.original['clip']
     for key in ('frame_indices', 'visual_relation', 'narration', 'evaluation_skill_binding'):
         assert intent[key] == previous['review_intent'][key]
-    clock.time = lambda: start + 575
+    clock.time = lambda: start + 1175
     f.previews.tick()
     assert f.calls == [(intent, 'clip', b'revised', True)]
     saved = f.previews.get('owner', 'run', 'revised')
     recovery = saved['review_recovery']
     assert recovery['clip']['state'] == 'completed' and saved['review_progress']['target'] == 'baseline'
     other = recovery['baseline_intent']
-    assert other['deadline_at'] == clock.time() + 599 <= saved['deadline_at']
+    assert other['deadline_at'] == clock.time() + 1199 <= saved['deadline_at']
     assert other['operation_id'] == intent['operation_id']
     # Restart after the first side's deadline. Only the original side may be submitted now.
-    clock.time = lambda: start + 620
+    clock.time = lambda: start + 1220
     restarted = ProductionShotPreviews(f.runs.store, f.previews.film, f.previews.review)
     restarted.tick()
     assert f.calls == [(intent, 'clip', b'revised', True), (other, 'baseline', b'original', True)]
@@ -399,6 +399,44 @@ def test_baseline_restart_requires_bound_completed_clip(timed_out, change):
     before = f.snapshot()
     assert not f.preflight()['eligible']
     assert f.snapshot() == before and not f.calls
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_migrate_only_proven_legacy_baseline_deadline(timed_out, legacy, monkeypatch):
+    from video_workbench import production_review_retry as retry
+    f = timed_out
+    if legacy:
+        monkeypatch.setattr(retry, 'REVIEW_SECONDS', 599)
+    f.resume()
+    prior = _baseline_expiry(f)
+    f.runs.retry_module('owner', 'run', f.revision, 'baseline-short')
+    monkeypatch.setattr(retry, 'REVIEW_SECONDS', 1199)
+    row = f.previews.get('owner', 'run', 'revised')
+    intent = row['review_recovery']['baseline_intent']
+    key = ProductionClipReview._identity(intent, 'baseline')
+    row.update(status='timed_out', stop_proven=True, review_progress=dict(
+        state='timed_out', target='baseline', stop_proven=True, sampling_id='clip-sample-' + key,
+        review_id='clip-review-' + key))
+    with f.runs.store.transaction() as db:
+        run = f.runs._read(db, 'run', 'owner')
+        if legacy:
+            for receipt in run['professional_review_retries']:
+                receipt.pop('review_seconds')
+                receipt['sha256'] = digest({k:v for k,v in receipt.items() if k != 'sha256'})
+        run.update(status='failed', phase='shot_preview', error=correction.ERROR, finished_at=time.time())
+        run['items'][3]['shot_preview'].update(status='needs_input', error=correction.ERROR,
+            quality_comparison=dict(improved=False, reason='修订预演未完成'))
+        f.runs._write(db, run)
+        f.previews._save(db, row)
+    assert f.preflight()['eligible'] is legacy
+    if legacy:
+        f.runs.retry_module('owner', 'run', f.revision, 'baseline-extended')
+        f.previews.tick()
+        assert len(f.calls) == 1 and f.calls[0][1:] == ('baseline', b'original', True)
+        assert f.calls[0][0]['operation_id'] == 'revised-baseline-extended'
+        result = f.previews.get('owner', 'run', 'revised')
+        assert result['status'] == 'completed' and result['deadline_at'] > time.time() + 1100
+        assert result['review_progress']['clip'] == prior['review_recovery']['clip']
 
 
 @pytest.fixture
