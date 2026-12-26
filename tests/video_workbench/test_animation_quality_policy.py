@@ -138,7 +138,7 @@ def test_motion_uncertainty_remains_incomplete_at_real_store_boundary(work):
     assert selection['insufficient_criterion_ids'] == ['causality']
     assert selection['unobserved_criterion_ids'] == ['causality']
     assert completed['validations'][0]['outcome'] == 'incomplete'
-    assert completed['stop_reason'] == 'budget_exhausted'
+    assert completed['stop_reason'] == 'needs_evidence'
 
 
 def test_saved_preference_only_affects_later_frozen_review_and_replay(work):

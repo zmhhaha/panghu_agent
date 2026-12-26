@@ -182,11 +182,11 @@ def test_http_creation_replay_strict_retry_and_exact_prompt_snapshots(
 @pytest.mark.parametrize('failed_stage', ['creator', 'render', 'review'])
 def test_retry_retained_baseline_get_catalogue_prompt_and_trash_projections(work, monkeypatch, failed_stage):
     service, author, reviewer, renderer = work
-    reviewer.incomplete = True
+    reviewer.defect = True
     initial = start(service, creation_mode='fresh', use_wikiskill=False,
         effect_id=finish(service, start(service, use_wikiskill=False)['id'])['effect_id'],
         budget=dict(max_rounds=2, max_seconds=300))
-    # The bootstrap review was deliberately incomplete as well, but its one
+    # The bootstrap review also reported a defect, but its one
     # round is terminal and supplies only effect membership for this fresh run.
     failed_operation = None
     for _ in range(80):
@@ -207,7 +207,7 @@ def test_retry_retained_baseline_get_catalogue_prompt_and_trash_projections(work
     assert failed_operation is not None and finish(service, initial['id'])['state'] == 'failed'
     original = service.commissions.get(OWNER, initial['id'])
     retained_id = original['best_candidate_id']
-    reviewer.incomplete = False
+    reviewer.defect = False
     with serving(CreationHTTPServer(SimpleNamespace(), TOKEN, pump=False, method_service=service)) as backend:
         client = MethodLabClient('http://127.0.0.1:' + str(backend.server_port), TOKEN)
         body = dict(request_id=str(uuid4()), retry_of_commission_id=initial['id'],

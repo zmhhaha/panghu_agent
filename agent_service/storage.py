@@ -242,7 +242,7 @@ class FileStoreMixin:
             return self._checkpoint_metadata(self._checkpoint(conn, tenant, caller, checkpoint_id))
 
     def lookup_job(self, tenant, caller, idempotency_key):
-        from .store import jobs, _job
+        from .store import jobs
         if (type(idempotency_key) is not str or not 1 <= len(idempotency_key) <= 128
                 or any(not 33 <= ord(c) <= 126 for c in idempotency_key)):
             raise ServiceError('invalid_idempotency_key', 422)
@@ -251,7 +251,7 @@ class FileStoreMixin:
                 jobs.c.caller == caller, jobs.c.idempotency_key == idempotency_key)).mappings().first()
             if row is None:
                 raise ServiceError('not_found', 404)
-            return _job(row)
+            return self._job_detail(conn, row)
 
     def _delete_resource(self, conn, kind, identifier):
         refs, tombstones = self.file_tables['references'], self.file_tables['tombstones']

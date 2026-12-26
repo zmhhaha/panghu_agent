@@ -200,6 +200,18 @@ def test_stopped_task_retry_cannot_change_tools_or_restore_automatic(selection):
     assert list(validator('CommissionRequest').iter_errors(body))
 
 
+def test_evidence_recheck_is_exclusive_with_creation_retry_and_additional_budget():
+    post = document()['paths']['/commissions']['post']
+    body = post['requestBody']['content']['application/json']['examples']['reviewEvidence']['value']
+    check = validator('CommissionRequest')
+    check.validate(body)
+    for extra in [dict(goal='new'), dict(retry_of_commission_id='failed'), dict(use_wikiskill=False),
+                  dict(budget=dict(max_rounds=2, max_seconds=1200)),
+                  dict(budget=dict(max_rounds=1, max_seconds=1201))]:
+        assert list(check.iter_errors(dict(body, **extra)))
+    validator('StopReason').validate('needs_evidence')
+
+
 def test_new_api_examples_remain_optional_and_manim_example_does_not_require_a_browser_motion_tool():
     examples = document()['paths']['/commissions']['post']['requestBody']['content']['application/json']['examples']
     for example in examples.values():

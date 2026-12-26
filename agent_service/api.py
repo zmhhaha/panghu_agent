@@ -134,6 +134,12 @@ def public_job(job: dict, *, usage_evidence=None) -> dict:
     if job['request'].get('model_limits') is not None:
         from .contracts import JobModelLimits
         value['model_limits'] = JobModelLimits.model_validate(job['request']['model_limits']).model_dump(mode='json')
+    if isinstance(job.get('effect_timing'), dict):
+        from .store import EFFECT_JOB_PROFILES
+        if job['request'].get('profile') in EFFECT_JOB_PROFILES:
+            value['effect_timing'] = {k: v for k, v in job['effect_timing'].items()
+                if k in ('starting_at', 'running_at', 'first_request_at', 'last_request_at',
+                         'manifest_at', 'terminal_at') and type(v) in (int, float) and 0 <= v < 1e12}
     return value
 
 

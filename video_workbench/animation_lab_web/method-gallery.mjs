@@ -13,6 +13,7 @@ const STATES = {queued: '等待制作', running: '正在探索', planning: '正�
   completed: '本次实验结束 · 待评价', stopped: '本次实验结束 · 待评价', cancelled: '已取消', failed: '本次执行失败',
   candidate: '待评价', review: '待评价', accepted: '已认可', published: '方法已发布'};
 const STOP_REASONS = {goal_met: '已达到本次目标', objective_met: '已达到本次目标', budget_exhausted: '本次预算已用完',
+  review_complete: '独立审阅已完成，等待人工判断', needs_evidence: '证据不足，待复核',
   no_progress: '多种尝试后暂无明显改进', stalled: '多种尝试后暂无明显改进', cancelled: '开发者已取消',
   failed: '本次执行未完成', deadline: '已到本次时间上限', deadline_exceeded: '已到本次时间上限'};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -42,6 +43,37 @@ function engineAvailability(value) {
 
 export function methodStateLabel(value) { return STATES[value] ?? '状态待核对'; }
 export function methodStopLabel(value) { return STOP_REASONS[typeof value === 'object' ? value?.code : value] ?? ''; }
+const EVIDENCE_REASONS = {
+  review_timeout: '自动审阅超时，原样片已保留，尚未得到审阅结论。',
+  review_error: '自动审阅未完成，原样片已保留，尚未得到审阅结论。',
+  input_unavailable: '无法核实原样片或审阅输入，请先恢复原始资源。',
+  no_new_frames: '没有可补充的有效画面，请播放样片核对未决项。',
+  budget_exhausted: '本次剩余预算不足以补审，原样片已保留。',
+  first_insufficient: '首审缺少有效证据，原样片已保留。',
+  still_insufficient: '补审后仍缺少有效证据，请播放样片核对未决项。',
+  recheck_used: '这版样片已有补审记录，请在版本与实验记录中查看。'
+};
+const REVIEW_REJECTIONS = {
+  effect_review_parent_changed: '原审阅记录或输入已变化，请刷新核对原实验及补审记录。',
+  effect_review_recheck_unavailable: '当前无法补审这份样片，请刷新核对补审资格和已有记录。',
+  effect_review_retry_blocked: '当前无法重试审阅，请核对已有重试、剩余额度和原始资源。',
+  animation_method_media_changed: '样片与原记录不符，请先恢复原始媒体。',
+  animation_method_frame_changed: '画面与原记录不符，请先恢复原始画面。'
+};
+function evidenceLabel(run) {
+  if (run.evidence_state === 'needs_evidence') return '证据不足，待复核';
+  if (run.evidence_state === 'supplementing') return '正在补审原样片';
+  if (run.evidence_state === 'waiting_for_review') {
+    if (run.error === 'animation_method_review_model_error') return '已出片，审阅模型调用失败';
+    if (run.evidence_reason === 'review_timeout' || run.error === 'animation_method_review_timeout') return '已出片，审阅超时';
+    return run.evidence_reason === 'review_error' ? '已出片，审阅未完成' : '已出片，待审阅';
+  }
+  return '';
+}
+function canRecheck(detail) {
+  return detail?.can_recheck_evidence === true && detail.evidence_state === 'needs_evidence'
+    && !ACTIVE.has(detail.state) && !detail.ui_preview;
+}
 export function methodAssetUrl(value, root) {
   if (typeof value !== 'string' || !value || /[\u0000-\u0020\\]/.test(value)) return null;
   try {
@@ -126,6 +158,11 @@ function number(value, minimum, maximum, label, integer = false) {
 export function buildCommissionRequest(fields, requestId) {
   if (!UUID.test(requestId ?? '')) throw Error('无法生成有效请求编号');
   const retryOf = text(fields.retry_of_commission_id).trim();
+  if (fields.review_of_commission_id !== undefined) {
+    const source = text(fields.review_of_commission_id).trim();
+    if (!source || retryOf || fields.transfer_commission_id) throw Error('补审需要单独指定原实验');
+    return {request_id: requestId, review_of_commission_id: source, budget: {max_rounds: 1, max_seconds: 1200}};
+  }
   if (retryOf) return {request_id: requestId, retry_of_commission_id: retryOf,
     budget: {max_rounds: fields.collaboration_inherited === true ? 1
       : number(fields.max_rounds ?? 1, 1, 8, '本次探索轮数应为 1 至 8', true),
@@ -191,6 +228,7 @@ export function buildCommissionRequest(fields, requestId) {
   return body;
 }
 export function buildTransferRequest(fields, requestId) {
+  if (fields.review_of_commission_id !== undefined) throw Error('补审不能同时进行迁移验证');
   if (fields.retry_of_commission_id) throw Error('技术重试不能同时进行迁移验证');
   const skills = fields.transfer_protocol === 'skills';
   const body = buildCommissionRequest({...fields, base_commission_id: null,
@@ -300,6 +338,8 @@ export class MethodGalleryController {
     if (this.closed || this.state.busy || this.state.loading || !this.state.catalog?.availability.enabled) return false;
     let body;
     try {
+      if (fields.review_of_commission_id !== undefined && (!canRecheck(this.state.detail)
+        || fields.review_of_commission_id !== this.state.detail.id)) throw Error('请刷新核对这版样片是否可以补审');
       if (this.readPending()) throw Error('上次提交尚未核对，先刷新查找原任务');
       body = fields.transfer_commission_id ? buildTransferRequest(fields, this.uuid()) : buildCommissionRequest(fields, this.uuid());
       if ((body.collaboration || fields.collaboration_inherited === true) && this.state.catalog?.availability.collaboration !== true) {
@@ -317,7 +357,8 @@ export class MethodGalleryController {
       this.clearPending(); this.state.pending = null; this.state.detail = detail;
       const catalog = this.state.catalog;
       catalog.commissions = [detail, ...catalog.commissions.filter(row => row.id !== detail.id)];
-      this.state.notice = '实验已提交。可以离开页面，稍后回来查看最佳结果。';
+      this.state.notice = body.review_of_commission_id ? '已提交原样片补审，可以稍后查看结论。'
+        : '实验已提交。可以离开页面，稍后回来查看最佳结果。';
       // Group membership belongs to the server. A failed read must never turn a
       // confirmed submission into an uncertain one or cause a second POST.
       try {
@@ -330,6 +371,11 @@ export class MethodGalleryController {
       }
       return true;
     } catch (error) {
+      if ((body.review_of_commission_id || body.retry_of_commission_id) && error.status === 409
+          && Object.hasOwn(REVIEW_REJECTIONS, error.code)) {
+        this.clearPending(); this.state.pending = null; this.state.notice = '';
+        this.state.error = REVIEW_REJECTIONS[error.code]; return false;
+      }
       this.state.error = '尚未确认提交结果：' + error.message + '。请刷新核对，不会自动重发。'; return false;
     } finally { this.state.busy = false; this.emit(); this.queueRead(); }
   }
@@ -478,6 +524,11 @@ function renderCardPreview(doc, candidate, root, observer) {
 function defaultCommission(effect) {
   return effect?.latest_commission_id ?? effect?.open_commission_id ?? effect?.commission_id ?? effect?.id;
 }
+function statusBadge(doc, run, state = run.state) {
+  const label = evidenceLabel(run);
+  const color = label ? (ACTIVE.has(run.state) ? 'reviewing' : 'review') : Object.hasOwn(STATES, state) ? state : '';
+  return element(doc, 'span', 'badge ' + color, label || methodStateLabel(state));
+}
 export function renderMethodCard(doc, effect, root, onOpen, posterObserver) {
   const card = element(doc, 'article', 'effect-card');
   card.dataset.effectId = text(effect.effect_id) || text(effect.id);
@@ -489,8 +540,8 @@ export function renderMethodCard(doc, effect, root, onOpen, posterObserver) {
   const engine = renderCapabilityLabels(doc, effect, !text(candidate?.media_url) && !text(candidate?.media?.url));
   body.append(heading, engine, element(doc, 'p', 'card-goal', text(effect.goal)));
   const meta = element(doc, 'div', 'card-meta');
-  const state = displayState(effect);
-  meta.append(element(doc, 'span', 'badge ' + (Object.hasOwn(STATES, state) ? state : ''), methodStateLabel(state)));
+  const latest = rows(effect.commissions).find(run => run.id === defaultCommission(effect));
+  meta.append(statusBadge(doc, latest ?? effect, displayState(effect)));
   if (rows(effect.methods).length) meta.append(element(doc, 'span', '', effect.methods.length + ' 项关联方法'));
   if (rows(effect.commissions).length > 1) meta.append(element(doc, 'span', '', effect.commissions.length + ' 次实验'));
   if (effect.relationship_status === 'needs_review') meta.append(element(doc, 'span', '', '关系待核对'));
@@ -503,6 +554,54 @@ function details(doc, title, value) {
   const section = element(doc, 'details', 'technical-details'); section.append(element(doc, 'summary', '', title));
   if (value) section.append(element(doc, 'pre', '', typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
   return section;
+}
+const STAGES = {creator: '创作', review: '审阅', render: '渲染'};
+const AGENT_STATES = {queued: 'Agent 排队中', starting: 'Agent 启动中', running: 'Agent 运行中',
+  quarantined: 'Agent 已隔离', needs_input: 'Agent 等待补充输入',
+  cancelling: 'Agent 取消中', cancelled: 'Agent 已取消', timed_out: 'Agent 已超时', failed: 'Agent 执行失败', completed: 'Agent 已完成'};
+const LOCAL_STATES = {reserved: '已预留', submitting: '正在投递', submitted: '已投递，Agent 状态未知',
+  submission_unknown: '投递结果待核对', running: '执行中', completed: '已完成', failed: '执行失败', cancelled: '已取消', released: '已释放'};
+function seconds(value) {
+  return Number.isFinite(value) && value >= 0 ? (Math.round(value * 10) / 10) + ' 秒' : '未知';
+}
+function stageStatus(row) {
+  const label = STAGES[row.stage] ?? '任务';
+  const state = AGENT_STATES[row.agent_state] ?? LOCAL_STATES[row.status] ?? '状态未知';
+  const reason = {model_error: '模型调用出错', animation_method_review_model_error: '模型调用出错',
+    animation_method_creator_timeout: '创作超时', animation_method_review_timeout: '审阅超时',
+    animation_method_creator_output_invalid: '创作结果校验失败', animation_method_review_output_invalid: '审阅结果校验失败',
+    worker_output_invalid: '输出校验失败'}[row.error_code];
+  return label + ' · ' + state + (reason ? ' · ' + reason : '');
+}
+function appendDispatch(doc, heading, dispatch, disclosure) {
+  const waiting = dispatch?.waiting, stages = rows(dispatch?.stages);
+  if (waiting) {
+    heading.append(element(doc, 'p', '', (STAGES[waiting.stage] ?? '任务') + ' · 在效果库等待投递，已等待 '
+      + seconds(waiting.wait_seconds)));
+  }
+  if (!stages.length) return;
+  const latest = stages.at(-1);
+  if (!waiting) heading.append(element(doc, 'p', '', stageStatus(latest)));
+  const timings = disclosure('stage-timing', '各阶段耗时与模型请求');
+  const items = element(doc, 'ol');
+  for (const row of stages) {
+    const item = element(doc, 'li', '', stageStatus(row));
+    const measures = ['阶段用时 ' + seconds(row.elapsed_seconds)];
+    if (row.stage !== 'render') {
+      const count = row.model_request_count;
+      measures.push('等待投递 ' + seconds(row.wait_seconds), 'Agent 排队 ' + seconds(row.queue_seconds),
+        '启动 ' + seconds(row.startup_seconds), '运行 ' + seconds(row.runtime_seconds),
+        '模型请求 ' + (Number.isInteger(count) && count >= 0 ? count + ' 次' : '未知'),
+        '取回结果 ' + seconds(row.retrieval_seconds));
+      if (Number.isInteger(row.last_request_status)) measures.push('末次请求 HTTP ' + row.last_request_status);
+      else if (row.last_request_state === 'admitted') measures.push('末次模型请求未记录完成状态');
+      if (Number.isFinite(row.max_poll_interval_seconds)) measures.push('最长轮询间隔 ' + seconds(row.max_poll_interval_seconds));
+    } else if (Number.isFinite(row.render_blocked_seconds)) {
+      measures.push('占用调度线程 ' + seconds(row.render_blocked_seconds));
+    }
+    item.append(element(doc, 'p', 'small muted', measures.join(' · '))); items.append(item);
+  }
+  timings.append(items); heading.append(timings);
 }
 export function renderCollaborationProgress(doc, detail) {
   const progress = detail?.collaboration;
@@ -546,6 +645,7 @@ export function renderCollaborationProgress(doc, detail) {
 }
 
 export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCancel, onFeedback, onPublish,
+  onRecheck = () => {},
   onTransfer = () => {}, onRetry = () => {}, onSelectCommission = () => {}, feedbackDraft = null, onDraftChange = () => {},
   onPreference = () => {}, onWithdraw = () => {}, comparisonSelection = null,
   onComparisonReady = () => {}, onComparisonChange = () => {}, disclosureState = null, publicationServices = {},
@@ -557,8 +657,9 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   };
   const fragment = doc.createDocumentFragment(), head = element(doc, 'header', 'detail-heading'), heading = element(doc, 'div');
   heading.append(button(doc, '← 返回效果库', onBack), element(doc, 'h1', '', text(detail.title) || '效果实验'),
-    element(doc, 'p', 'muted', text(detail.goal)), element(doc, 'span', 'badge', methodStateLabel(displayState(detail))));
+    element(doc, 'p', 'muted', text(detail.goal)), statusBadge(doc, detail, displayState(detail)));
   heading.children[1].id = 'detail-title';
+  appendDispatch(doc, heading, detail.agent_dispatch, disclosure);
   const effect = detail.effect, reviewId = effect?.review_commission_id;
   if (reviewId && reviewId !== detail.id && detail.id === effect.open_commission_id) {
     heading.append(button(doc, '查看代表样片最新审阅', () => onSelectCommission(reviewId), 'button secondary'));
@@ -566,9 +667,16 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   const fresh = button(doc, '在此效果下从零重做', () => onFresh(detail), 'button secondary');
   fresh.disabled = detail.ui_preview === true || ACTIVE.has(detail.state);
   heading.append(fresh);
+  const history = rows(detail.effect?.commissions);
+  const recheck = history.find(item => item.id === detail.id && item.kind === 'evidence_review');
   const mode = detail.creation_mode ?? detail.frozen?.creation_mode;
   const modeLabel = {new: '新建实验', continue: '继续优化', fresh: '从零重做'}[mode];
-  if (modeLabel) heading.append(element(doc, 'p', 'small muted', '本次创作：' + modeLabel));
+  if (recheck) {
+    heading.append(element(doc, 'p', 'small muted', '本次仅补审原样片，沿用原标准。'));
+    if (recheck.base_commission_id && history.some(item => item.id === recheck.base_commission_id)) {
+      heading.append(button(doc, '查看原审阅', () => onSelectCommission(recheck.base_commission_id)));
+    }
+  } else if (modeLabel) heading.append(element(doc, 'p', 'small muted', '本次创作：' + modeLabel));
   if (Object.hasOwn(DRAWING_LABELS, detail.drawing_library)
       && (detail.drawing_library !== 'auto' || detail.capability_selection?.creation?.includes('canvas'))) {
     heading.append(element(doc, 'p', 'small muted', 'Canvas 绘图库设置：' + DRAWING_LABELS[detail.drawing_library]));
@@ -615,14 +723,14 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
     }
     fragment.append(section);
   }
-  const history = rows(detail.effect?.commissions);
   if (history.length) {
     const section = disclosure('effect-history', '版本与实验记录（' + history.length + '）');
     section.classList.add('effect-history');
     if (detail.effect.title && detail.effect.title !== detail.title) section.append(element(doc, 'p', 'small muted', '所属效果：' + detail.effect.title));
     if (detail.effect.relationship_status === 'needs_review') section.append(element(doc, 'p', 'small muted', '关系待核对'));
     const items = element(doc, 'ol', 'effect-history-list');
-    const labels = {original: '原作', continuation: '继续优化', fresh: '从零重做', transfer: '迁移验证', retry: '技术重试', historical_attempt: '早期执行'};
+    const labels = {original: '原作', continuation: '继续优化', fresh: '从零重做', transfer: '迁移验证', retry: '技术重试',
+      evidence_review: '原样片补审', historical_attempt: '早期执行'};
     for (const run of history) {
       const item = element(doc, 'li', 'effect-history-item'), label = labels[run.kind] ?? '实验记录';
       const open = button(doc, text(run.title) || label, () => {
@@ -630,7 +738,7 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
       }, 'effect-history-title');
       if (run.id === detail.id) open.setAttribute('aria-current', 'true');
       const meta = element(doc, 'div', 'effect-history-meta');
-      meta.append(element(doc, 'span', '', label), renderEngineBadge(doc, run), element(doc, 'span', 'badge', methodStateLabel(run.state)));
+      meta.append(element(doc, 'span', '', label), renderEngineBadge(doc, run), statusBadge(doc, run));
       if (run.id === detail.id) meta.append(element(doc, 'span', '', '正在查看'));
       const roles = [];
       if (run.id === effect.latest_commission_id) roles.push('最新执行');
@@ -696,12 +804,23 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
       || !effectId || !Number.isInteger(representativeRevision) || !select.value || select.value === adopted; };
     select.addEventListener('change', syncAdopt); syncAdopt(); adoption.append(select, adopt); fragment.append(adoption);
   }
-  const retryable = ['failed', 'cancelled'].includes(detail.state) && detail.can_retry !== false;
-  if (detail.stop_reason || rows(detail.remaining_issues).length || detail.error || retryable) {
+  const evidence = evidenceLabel(detail);
+  const reviewOnly = detail.evidence_state === 'waiting_for_review';
+  const retryable = (!evidence || reviewOnly) && ['failed', 'cancelled'].includes(detail.state) && detail.can_retry !== false;
+  if (detail.stop_reason || rows(detail.remaining_issues).length || detail.error || retryable || evidence) {
     const result = panel(doc, ACTIVE.has(detail.state) ? '当前进度与问题' : '本次结果');
-    const reason = methodStopLabel(detail.stop_reason);
+    let reason = evidence ? EVIDENCE_REASONS[detail.evidence_reason] : methodStopLabel(detail.stop_reason);
+    if (detail.evidence_state === 'needs_evidence' && detail.evidence_reason === 'review_error') {
+      reason = '补审未完成，原审阅和样片已保留，仍有未决项。';
+    } else if (canRecheck(detail) && detail.evidence_reason === 'still_insufficient') {
+      reason = '原审阅仍有未决项，可按原标准补充检查。';
+    }
     if (reason) result.append(element(doc, 'p', '', reason));
-    if (detail.stop_explanation || detail.summary) result.append(element(doc, 'p', 'muted', detail.stop_explanation || detail.summary));
+    if (detail.evidence_state === 'supplementing') {
+      result.append(element(doc, 'p', '', '正在按原标准检查补充画面，原样片可继续播放。'));
+    } else if (!evidence && (detail.stop_explanation || detail.summary)) {
+      result.append(element(doc, 'p', 'muted', detail.stop_explanation || detail.summary));
+    }
     const selection = rows(detail.reviews).at(-1)?.evidence?.selection_policy;
     if (selection?.schema === 'video.animation-quality-selection.v1') {
       const codes = rows(selection.reason_codes), notices = [];
@@ -709,17 +828,25 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
         selection.selected_candidate_id === detail.baseline_candidate?.id
           ? '新版本有明确未达标项，保留比较基线。' : '当前样片有明确未达标项，尚未证明达到目标。');
       if (codes.includes('developer_prefers_compared_baseline')) notices.push('依据已记录的比较意见，保留基线。');
+      if (codes.includes('developer_and_reviewer_disagree')) notices.push('比较意见与自动审阅结论有分歧，请核对两版样片。');
+      if (codes.includes('developer_reports_neither')) notices.push('已记录两版都需改进的意见。');
+      if (codes.includes('developer_reports_equal')) notices.push('已记录两版效果相近的意见。');
       if (codes.includes('criteria_evidence_incomplete') || codes.includes('required_observation_unavailable')) {
-        notices.push('部分判断证据不足；抽帧无法证明连续动作、节奏或声音效果。');
+        notices.push('部分判断证据不足。抽帧无法证明连续动作、节奏或声音效果。');
       }
       for (const notice of notices) result.append(element(doc, 'p', 'small muted', notice));
     }
-    if (detail.error) result.append(element(doc, 'p', 'muted', '本次执行未完成，记录已保留。可在执行详情中核对原因。'));
+    if (detail.error && !evidence) result.append(element(doc, 'p', 'muted', '本次执行未完成，记录已保留。可在执行详情中核对原因。'));
     if (rows(detail.remaining_issues).length) result.append(list(doc, detail.remaining_issues));
-    if (retryable) {
-      const retry = button(doc, '技术重试', () => onRetry(detail), 'button primary');
+    if (canRecheck(detail)) {
+      const recheck = button(doc, '补审原样片', () => onRecheck(detail.id), 'button primary');
+      recheck.dataset.recheckSource = detail.id;
+      result.append(element(doc, 'p', 'small muted', '沿用原样片和原标准，另开 1 轮补审，时间上限 20 分钟。保留原审阅记录，不重新创作或渲染。'), recheck);
+    } else if (retryable) {
+      const retry = button(doc, reviewOnly ? '重试审阅' : '技术重试', () => onRetry(detail), 'button primary');
       retry.disabled = detail.ui_preview === true;
-      result.append(retry, element(doc, 'p', 'small muted', '保留原需求、标准、知识选择和已完成方案，只恢复或修复失败环节。想换创作方向，请继续优化或从零重做。'));
+      result.append(retry, element(doc, 'p', 'small muted', reviewOnly ? '校验原样片和原标准后，仅重试未完成的审阅。'
+        : '保留原需求、标准、知识选择和已完成方案，只恢复或修复失败环节。想换创作方向，请继续优化或从零重做。'));
     }
     fragment.append(result);
   }
@@ -858,7 +985,8 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   fragment.append(methods);
   if (promptInspection && !detail.ui_preview) fragment.append(promptInspection.render(doc, detail, disclosureState));
   fragment.append(disclosure('execution', '候选、技术检查与执行记录', {candidates, budget: detail.budget, operations: detail.operations ?? detail.execution,
-    events: detail.events, stop_reason: detail.stop_reason, error: detail.error}));
+    events: detail.events, stop_reason: detail.stop_reason, error: detail.error, agent_dispatch: detail.agent_dispatch,
+    evidence_state: detail.evidence_state, evidence_reason: detail.evidence_reason, review_of_commission_id: detail.review_of_commission_id}));
   if (ACTIVE.has(detail.state)) fragment.append(button(doc, '取消本次实验', onCancel, 'button secondary danger'));
   if (onRemove) fragment.append(renderRemovalActions(doc, detail, onRemove, removalLocked));
   return fragment;
@@ -957,6 +1085,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     recycle?.setScope('library');
     const isTransfer = Boolean(detail) && mode === 'transfer', isRetry = Boolean(detail) && mode === 'retry',
       isFresh = Boolean(detail) && mode === 'fresh';
+    const reviewOnly = isRetry && detail.evidence_state === 'waiting_for_review';
     const transferCandidate = commissionCandidates(detail).find(row => row.id === candidateId) ?? selectedCandidate(detail);
     const transferSkills = isTransfer && rows(transferCandidate?.method_version_ids).some(version =>
       rows(detail.methods).some(method => identity(method) === version && method.schema === 'video.animation-method.v2'));
@@ -989,6 +1118,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     }
     if (isRetry) {
       $('experiment-rounds').value = '1';
+      $('experiment-rounds').readOnly = reviewOnly;
       $('experiment-rounds').closest('details').open = true;
       const seconds = Number(detail.retry_budget?.max_seconds ?? detail.budget?.seconds);
       $('experiment-seconds').value = String(Number.isFinite(seconds) && seconds > 0 ? Math.min(60, Math.max(1, Math.ceil(seconds / 60))) : 15);
@@ -1015,6 +1145,11 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     $('experiment-transfer-fields').hidden = !isTransfer;
     $('experiment-transfer-before').required = isTransfer; $('experiment-transfer-after').required = isTransfer;
     $('experiment-submit').textContent = isRetry ? '开始技术重试' : isFresh ? '开始从零重做' : isTransfer ? '开始迁移验证' : detail ? '开始本次优化' : '开始本次实验';
+    if (reviewOnly) {
+      $('experiment-form-title').textContent = '重试原样片审阅';
+      $('experiment-base-note').textContent = '原样片和审阅标准保持不变。本次只重试审阅，提交前可设置新增时间上限。';
+      $('experiment-submit').textContent = '开始重试审阅';
+    }
     $('experiment-submit').disabled = detail?.ui_preview === true || controller.state.catalog?.availability.enabled !== true;
     $('experiment-unavailable').hidden = !($('experiment-submit').disabled);
     updateCollaborationControl();
@@ -1099,6 +1234,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
         detailHost.replaceChildren(renderMethodDetail(doc, detail, root, {
           onBack: () => { controller.deselect(); show('home'); }, onContinue: openForm,
           onRetry: current => openForm(current, null, '', 'retry'),
+          onRecheck: id => !recycle?.locked && controller.start({review_of_commission_id: id}),
           onFresh: current => openForm(current, null, '', 'fresh'),
           onAdopt: candidateId => controller.adoptCandidate(candidateId),
           onRemove: (current, scope) => recycle?.prepare(current, scope),
@@ -1135,6 +1271,10 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
           video.addEventListener('pause', () => { if (!replacing && comparison === mountedComparison) controller.emit(); });
           video.addEventListener('ended', () => { if (!replacing && comparison === mountedComparison) controller.emit(); });
         }
+      }
+      for (const button of detailHost.querySelectorAll('button')) {
+        if (button.dataset.recheckSource) button.disabled = !enabled || state.busy || state.loading || Boolean(state.pending)
+          || Boolean(recycle?.locked) || !canRecheck(state.detail) || state.detail.id !== button.dataset.recheckSource;
       }
       if (!formPanel.hidden && !state.busy) return;
       show('detail');

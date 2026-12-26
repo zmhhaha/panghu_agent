@@ -22,7 +22,7 @@ REQUEST_FIELDS = frozenset({
     'role', 'baseline_demonstration_id', 'structural_changes', 'retry_of_commission_id',
     'research_record_ids', 'content_changes', 'resource_authoring', 'collaboration', 'capability_selection', 'drawing_library',
     'creation_mode', 'effect_id', 'use_wikiskill', 'problem_summary', 'renderer_rebind',
-    'review_contract',
+    'review_contract', 'review_of_commission_id',
 })
 PROTOCOLS = {row.INPUT_SCHEMA: row for row in (
     method_protocol, skill_protocol, collaboration_protocol, classified_review_protocol)}
@@ -69,7 +69,7 @@ def _safe(value):
 def submission_snapshot(document, *, action='create'):
     require(action in {'create', 'transfer'} and type(document) is dict
             and {'request_id', 'budget'} <= set(document)
-            and ('goal' in document or 'retry_of_commission_id' in document)
+            and bool({'goal', 'retry_of_commission_id', 'review_of_commission_id'} & set(document))
             and set(document) <= REQUEST_FIELDS, 'animation_prompt_inspection_submission_invalid', 422)
     return dict(schema=SNAPSHOT_SCHEMA, action=action, document=deepcopy(document))
 

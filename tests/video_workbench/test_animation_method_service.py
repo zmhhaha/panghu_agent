@@ -27,6 +27,7 @@ class Gateway:
         self.visual_input = review
         self.jobs, self.submissions = {}, []
         self.lose_response = self.active = self.incomplete = self.choose_baseline = False
+        self.defect = False
 
     def preflight(self, deadline):
         return {}
@@ -76,6 +77,9 @@ class Gateway:
                                        evidence='UNIT TEST still image') for row in criteria],
                 remaining_issues=['Motion not observed'] if self.incomplete else [], next_guidance='Try a different staging.',
                 limitations=document['observation']['limitations'])
+            if self.defect and not baseline:
+                opinion.update(outcome='inconclusive', preferred_candidate_id=None)
+                opinion['criteria_results'][0]['status'] = 'failed'
         return dict(schema=protocol.RESULT_SCHEMA, input_sha256=checksum, mode=document['mode'],
             criteria=criteria, methods=[] if self.visual_input else [method(criteria)], source=source,
             sound_events=[], review=opinion)
@@ -613,7 +617,8 @@ def test_visual_only_review_remains_incomplete_until_explicit_human_verification
     row = finish(service, start(service, criteria=[dict(CRITERIA[0], requires_motion=True)])['id'])
     assert row['validations'][0]['outcome'] == 'incomplete'
     assert row['validations'][0]['acceptance'] is None
-    assert row['stop_reason'] == 'budget_exhausted'
+    assert row['stop_reason'] == 'needs_evidence'
+    assert row['evidence_reason'] == 'budget_exhausted'
 
 
 def test_outer_render_claim_recovers_missing_inner_ledger_once(work, monkeypatch):
