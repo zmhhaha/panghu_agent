@@ -83,6 +83,53 @@ def test_submission_uses_the_existing_v4_gateway_and_owns_remote_identity(work):
     assert 'inputs' not in job and 'pins' not in job
 
 
+@pytest.mark.parametrize('route,remaining,limit,submitted', [
+    (3600, 1200, 1200, 1200), (1200, 1199, 1200, 1199), (700, 1200, 700, 700),
+    (600, 1199, 600, 600), (1200, 233, 1200, 233),
+])
+def test_film_review_deadline_is_limited_by_profile_and_remaining_time(work, route, remaining, limit, submitted):
+    service, _, peer, request = work
+    peer.profiles[0]['max_timeout_seconds'] = route
+    request['deadline_at'] = 1000 + remaining
+    assert service.capabilities()['max_timeout_seconds'] == limit
+    service.start(OWNER, request)
+    service.advance(OWNER, request['operation_id'])
+    assert peer.request['timeout_seconds'] == submitted
+    assert peer.request['execution_deadline_at'] == request['deadline_at']
+    assert peer.count('POST', '/v1/jobs') == 1
+
+
+@pytest.mark.parametrize('operation', ['review-ordinary', 'film-review-title', 'film-review-' + 'x' * 64])
+def test_v4_ordinary_animation_review_keeps_ten_minute_limit(work, operation):
+    _, gateway, peer, request = work
+    peer.profiles[0]['max_timeout_seconds'] = 3600
+    _, files = validate_request(request)
+    refs = gateway.upload(request['document'], files)
+    gateway.prepare_submission(operation, request['document'], 2200, refs)()
+    assert peer.request['timeout_seconds'] == 600
+
+
+def test_workbench_film_client_only_admits_twenty_minutes(work):
+    from video_workbench.animation_creation_http import CreationAPIClient
+    from video_workbench.film_review_client import FilmReviewGateway
+
+    service, _, peer, request = work
+    peer.profiles[0]['max_timeout_seconds'] = 3600
+    with serving(CreationHTTPServer(object(), TOKEN, pump=False, film_review_service=service)) as server:
+        transport = CreationAPIClient('http://127.0.0.1:' + str(server.server_port), TOKEN)
+        bound = FilmReviewGateway(transport).for_context(OWNER, request['project_id'], request['source'],
+            source_sha256=request['source_sha256'])
+        for invalid in (1000, 2200.01):
+            with pytest.raises(ServiceError, match='film_review_deadline_invalid'):
+                bound.preflight(invalid)
+        assert peer.calls == []
+        assert bound.preflight(2200)['max_timeout_seconds'] == 1200
+        _, files = validate_request(request)
+        bound.prepare_submission(request['operation_id'], request['document'], 2200, files)()
+        assert bound.lookup(request['operation_id'])['state'] == 'queued'
+        assert peer.request['timeout_seconds'] == 1200
+
+
 def test_same_operation_text_under_different_owners_cannot_collide_in_agent_namespace(work):
     service, _, peer, request = work
     service.start(OWNER, request)
@@ -244,7 +291,7 @@ def test_frozen_document_and_each_original_frame_are_validated_before_any_networ
 def test_deadline_is_bounded_and_pre_admission_cancel_is_proven_without_paid_post(work):
     service, _, peer, request = work
     too_late = deepcopy(request)
-    too_late['deadline_at'] = 1601
+    too_late['deadline_at'] = 2201
     with pytest.raises(ServiceError, match='film_review_deadline_invalid'):
         service.start(OWNER, too_late)
     service.start(OWNER, request)

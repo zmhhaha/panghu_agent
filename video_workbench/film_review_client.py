@@ -16,6 +16,7 @@ from urllib.parse import quote
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from .animation_creation_http import CreationTransportError
+from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
 from .production_sequence_store import require, source_ref, sha, text
 
 
@@ -58,7 +59,7 @@ class _BoundFilmReviewGateway:
 
     def preflight(self, deadline_at):
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
-            and time.time() < deadline_at <= time.time() + 601, 'film_review_deadline_invalid', 409)
+            and 0 < deadline_at - time.time() <= FILM_REVIEW_MAX_SECONDS, 'film_review_deadline_invalid', 409)
         capabilities = self._request('GET', '/capabilities')
         require(type(capabilities) is dict and capabilities.get('enabled') is True
             and capabilities.get('profile') == self.profile, 'film_review_unavailable', 503)

@@ -22,6 +22,7 @@ import time
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from .animation_observation import validate_model_frame_receipt
+from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
 
 
 PROFILE = visual.REVIEW_PACKED_PROFILE
@@ -158,9 +159,10 @@ class FilmReviewProxy:
             return cursor.rowcount == 1
 
     def capabilities(self):
-        self.gateway.preflight(self.clock() + 60)
+        route = self.gateway.preflight(self.clock() + 60)
         return dict(schema='video.film-review-capabilities.v1', enabled=True, profile=PROFILE,
-            max_frames=visual.MAX_FRAMES, max_input_bytes=MAX_BYTES, max_timeout_seconds=600,
+            max_frames=visual.MAX_FRAMES, max_input_bytes=MAX_BYTES,
+            max_timeout_seconds=min(FILM_REVIEW_MAX_SECONDS, route['max_timeout_seconds']),
             evidence_scope='sampled_frames', audio_reviewed=False, continuous_playback_reviewed=False)
 
     def start(self, owner, request):
@@ -175,7 +177,8 @@ class FilmReviewProxy:
             if previous is not None:
                 require(previous['request_sha256'] == digest(request), 'film_review_operation_conflict', 409)
             else:
-                require(0 < request['deadline_at'] - self.clock() <= 600, 'film_review_deadline_invalid', 409)
+                require(0 < request['deadline_at'] - self.clock() <= FILM_REVIEW_MAX_SECONDS,
+                        'film_review_deadline_invalid', 409)
                 remote = 'film-review-' + digest(dict(owner=owner, operation=operation, binding=binding))
                 db.execute('INSERT INTO film_reviews(owner,id,request_sha256,request,binding_sha256,'
                     'remote_operation,state) VALUES(?,?,?,?,?,?,?)', (owner, operation, digest(request),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
 
 from agent_service.execution_budget import max_timeout_seconds
@@ -20,6 +21,9 @@ from .motion_gateway import MotionAgentGateway
 from .animation_observation import MAX_FRAME_TOTAL_BYTES
 
 
+FILM_REVIEW_MAX_SECONDS = 1200
+
+
 def _require(condition, code='animation_agent_protocol_invalid', status=502):
     if not condition:
         raise ServiceError(code, status)
@@ -29,6 +33,9 @@ class _AnimationGateway(MotionAgentGateway):
     """Keep shared stop/manifest verification while supporting all input refs."""
     visual_input = False
     task_timeout_seconds = 600
+
+    def _operation_timeout(self, operation_id):
+        return self.task_timeout_seconds
 
     def _frame_input_limits(self):
         """Legacy transports retain their original frame-only 3 MiB ceiling."""
@@ -140,7 +147,7 @@ class _AnimationGateway(MotionAgentGateway):
             business_ref=self.business_prefix + operation_id,
             task=task_for_input(document, expected[self.input_name]), inputs=[dict(ref) for ref in input_refs],
             execution_deadline_at=deadline_at,
-            timeout_seconds=min(self.task_timeout_seconds, route['max_timeout_seconds'], math.ceil(remaining)))
+            timeout_seconds=min(self._operation_timeout(operation_id), route['max_timeout_seconds'], math.ceil(remaining)))
         if evaluation_skill_binding is not None:
             from agent_service.evaluation_skills import validate_binding
             skill_id={
@@ -249,3 +256,9 @@ class AnimationInputReviewGateway(AnimationReviewGateway):
     """One bounded tool result supplies manifest and all original frames."""
     profile = visual.REVIEW_PACKED_PROFILE
     business_prefix, idempotency_prefix = 'animation-review-input:', 'animation-review-input-'
+
+    def _operation_timeout(self, operation_id):
+        # This v4 route is shared. Only the formal proxy uses an owner-bound digest.
+        if self.profile == visual.REVIEW_PACKED_PROFILE and re.fullmatch(r'film-review-[0-9a-f]{64}', operation_id):
+            return FILM_REVIEW_MAX_SECONDS
+        return super()._operation_timeout(operation_id)
