@@ -93,6 +93,16 @@ def test_reject_ineligible_or_unbound_first_supplement(change):
         checks['retain_composition']['status'] = 'passed'
     if change == 'no_pass':
         checks['retain_style']['status'] = 'insufficient_evidence'
+        # Even an all-uncertain result may only request the missing context.
+        # It cannot be selected until every complete check independently passes.
+        result = full_plan(row, base)
+        assert set(result['differences']) == {'composition', 'style'}
+        assert not full_confirmed(row)
+        row['full_strength_review'] = dict(plan=result, result=_result(row, result))
+        assert full_confirmed(row)
+        row['full_strength_review']['result']['clip']['visual_checks'][0]['status'] = 'insufficient_evidence'
+        assert not full_confirmed(row)
+        return
     if change == 'missing_check':
         checks['retain_composition']['frame_ids'].pop()
     if change == 'missing_aesthetic':

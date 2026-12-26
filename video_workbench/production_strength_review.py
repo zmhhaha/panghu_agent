@@ -174,7 +174,7 @@ def _retention_results(new, extra, *, disputed_axis=None, retained_advisory=Fals
 
 
 def _unresolved_strengths(row):
-    """Only partial uncertainty on an authenticated, otherwise positive check is recoverable."""
+    """Recover uncertainty only when a complete positive citation set adds evidence."""
     extra = row['strength_review']
     intent = extra['intent']
     progress = row['review_progress']
@@ -185,8 +185,6 @@ def _unresolved_strengths(row):
             or report['review_id'] != 'clip-review-' + ProductionClipReview._identity(intent, 'clip')):
         return set()
     statuses = _retention_results(progress['clip'], extra)
-    if 'passed' not in statuses.values():
-        return set()
     return {key for key, status in statuses.items() if status == 'insufficient_evidence'}
 
 
