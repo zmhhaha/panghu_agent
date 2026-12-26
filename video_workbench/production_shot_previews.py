@@ -1109,6 +1109,9 @@ class ProductionShotPreviews:
             return
         if extra := (row.get('disputed_strength_review') or row.get('full_strength_review') or row.get('strength_review')
                      or row.get('expanded_context_review') or row.get('context_review')):
+            if row.get('original_spatial_followup') and extra.get('plan', {}).get('reference'):
+                from .production_reference_review import media
+                raw = media(self, row, raw)
             result = self.review.advance(extra['intent'], raw, submit=True)
             with self.store.transaction() as db:
                 extra['result'] = result

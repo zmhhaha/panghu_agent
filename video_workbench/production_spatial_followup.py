@@ -20,13 +20,14 @@ ERROR = 'production_original_spatial_followup_unverified'
 HISTORY = 'original_spatial_followups'
 
 
-def _inspect(runs, db, owner, run_id, expected_revision, idem=None):
+def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_shot_id=None):
     run = runs._read(db, run_id, owner)
     for entry in run.get(HISTORY, []):
         require(entry['run_id'] == run_id and entry['sha256'] == digest(
             {k: v for k, v in entry.items() if k != 'sha256'}), ERROR, 409)
         if entry['request_id'] == idem:
-            require(entry['expected_revision'] == expected_revision, 'idempotency_conflict', 409)
+            require(entry['expected_revision'] == expected_revision and entry.get('reference_shot_id') == reference_shot_id,
+                    'idempotency_conflict', 409)
             return dict(replay=entry)
     project = runs.store._project(db, owner, run['project_id'])
     runs.store._revision(project, expected_revision)
@@ -84,7 +85,11 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None):
         assessment, _ = assess_preview(binding, row)
         require(binding == row.get('staged_review_binding') and assessment == state.get('staged_review')
             and assessment['action'] in ('continue', 'observe_remaining_beats'), ERROR, 409)
-    plan = original_plan(row)
+    if reference_shot_id is not None:
+        from .production_reference_review import prepare
+        plan = prepare(db, run, row, saved[1], reference_shot_id)
+    else:
+        plan = original_plan(row)
     missing = {c['id'] for c in state['spatial_review']['checks'] if c['status'] == 'insufficient_evidence'}
     require(plan and set(plan['required_frames']) == missing, ERROR, 409)
     _no_orphans(db, run)
@@ -93,29 +98,36 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None):
         previous_review_id=progress['clip']['review_id'], evaluation_skill_sha256=intent['evaluation_skill_binding']['sha256'],
         frame_indices=plan['frame_indices'], checks=sorted(missing), plan_sha256=digest(plan),
         prefix_sha256=digest(_prefix(runs, db, run, index + 1)), recordings_sha256=digest(_recordings(runs, db, run)))
+    if reference_shot_id is not None:
+        summary.update(reference_shot_id=reference_shot_id, reference_clip=plan['reference']['clip'],
+                       comparison_media_sha256=plan['media_sha256'])
     return dict(run=run, row=row, state=state, plan=plan, summary=summary)
 
 
-def preflight(runs, owner, run_id, expected_revision):
+def preflight(runs, owner, run_id, expected_revision, *, reference_shot_id=None):
     path = Path(runs.store.path).resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        result = _inspect(runs, db, owner, run_id, expected_revision)
+        result = _inspect(runs, db, owner, run_id, expected_revision, reference_shot_id=reference_shot_id)
     return dict(result['summary'], eligible=True, submissions=0, new_context_reviews=1,
                 new_recordings=0, new_shot_previews=0, new_correction_modules=0)
 
 
-def resume(runs, owner, run_id, expected_revision, idem):
+def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=None):
     require(type(idem) is str and 1 <= len(idem) <= 128, ERROR, 409)
     with runs.store.lock, runs.store.transaction() as db:
-        result = _inspect(runs, db, owner, run_id, expected_revision, idem)
+        result = _inspect(runs, db, owner, run_id, expected_revision, idem, reference_shot_id)
         if 'replay' in result:
             return result['replay']
         row, state, run = result['row'], result['state'], result['run']
         now = time.time()
-        extra = _freeze_context(row, result['plan'], now + REVIEW_SECONDS)
+        if reference_shot_id is not None:
+            from .production_reference_review import freeze
+        else:
+            freeze = _freeze_context
+        extra = freeze(row, result['plan'], now + REVIEW_SECONDS)
         receipt = dict(result['summary'], schema='video.original-spatial-followup.v1', request_id=idem,
             created_at=now, intent_sha256=extra['intent']['sha256'], previous_spatial_review=state['spatial_review'])
         receipt['sha256'] = digest(receipt)
