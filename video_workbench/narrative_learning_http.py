@@ -23,11 +23,18 @@ class SubmitWholeScript(LibraryRequest):
     rerun: bool = Field(default=False, strict=True)
 
 
+class ResumeInterrupted(LibraryRequest):
+    request_id: str = Field(min_length=1, max_length=96)
+    kind: Literal['sources', 'whole_scripts', 'validations']
+    job: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+
 class BeginValidation(LibraryRequest):
     request_id: str = Field(min_length=1, max_length=96)
     source_id: str = Field(pattern=r'^[0-9a-f]{32}$')
     candidate_id: str = Field(pattern=r'^[0-9a-f]{32}$')
     target_source_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
+    replace_pinned_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     group_skill_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     new_use_goal: str | None = Field(default=None, min_length=1, max_length=1200)
 
@@ -90,6 +97,10 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
                 'learning_available': current.engine is not None,
                 'publication_mode': current.publication_mode}
 
+    @router.post('/resume', status_code=202)
+    def resume(library: str, body: ResumeInterrupted, owner=Depends(mutation)):
+        return service().resume_interrupted(owner, library, body.request_id, body.kind, body.job)
+
     @router.post('/sources', status_code=202)
     def submit_source(library: str, body: SubmitSource, owner=Depends(mutation)):
         return service().submit_source(owner, library, body.request_id, body.url, reanalyze=body.reanalyze)
@@ -120,7 +131,7 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
     def begin_validation(library: str, body: BeginValidation, owner=Depends(mutation)):
         return service().begin_validation(owner, library, body.request_id, body.source_id, body.candidate_id,
                                           target_source_id=body.target_source_id, group_skill_id=body.group_skill_id,
-                                          new_use_goal=body.new_use_goal)
+                                          new_use_goal=body.new_use_goal, replace_pinned_id=body.replace_pinned_id)
 
     @router.get('/validations/{validation_id}')
     def get_validation(library: str, validation_id: str, owner=Depends(identity)):

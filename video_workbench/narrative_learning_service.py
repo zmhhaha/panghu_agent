@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
+from . import narrative_checkpoints as checkpoints
 from .remote_reference_media import SOURCE_ACQUISITION_ERRORS, normalize_source_url
 from .wikiskill_targets import narrative_production_guidance, target_catalogue, target_ids
 
@@ -26,6 +27,10 @@ _SOURCE_ACQUISITION_ERRORS = SOURCE_ACQUISITION_ERRORS | {
 }
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}\Z')
 TASK_SECONDS = 60 * 60
+MAX_TARGET_ATTEMPTS = 3
+_UNSUITABLE = frozenset({'narrative_validation_technique_not_visible',
+                         'narrative_validation_needs_distinct_frames',
+                         'narrative_validation_source_evidence_required'})
 LOGGER = logging.getLogger(__name__)
 
 _STORYBOARD_ANALYSIS_VERSION = 2
@@ -189,8 +194,8 @@ class NarrativeLearningService:
     """Only the injected engine creates studies and comparisons.
 
     Requests atomically bind idempotency keys to owner-scoped records. Workers
-    claim jobs in SQLite before calling an adapter. An expired claim fails with
-    an explicit timeout instead of being silently started again.
+    claim jobs in SQLite and resume checkpoints under fenced leases. The
+    original deadline still bounds automatic recovery.
     """
 
     def __init__(self, path, engine=None, *, clock=time.time, publication_mode='reviewed'):
@@ -207,6 +212,7 @@ class NarrativeLearningService:
         self.engine_closed = False
         with self._db() as db:
             db.execute('PRAGMA journal_mode=WAL')
+            checkpoints.install(db)
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS narrative_sources (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL,
@@ -225,6 +231,12 @@ class NarrativeLearningService:
                 CREATE UNIQUE INDEX IF NOT EXISTS narrative_active_validation
                     ON narrative_validations(owner, domain, source_id, candidate_id)
                     WHERE state IN ('queued', 'waiting', 'running', 'ready', 'published');
+                CREATE TABLE IF NOT EXISTS narrative_target_attempts (
+                    validation_id TEXT NOT NULL REFERENCES narrative_validations(id),
+                    target_id TEXT NOT NULL REFERENCES narrative_sources(id),
+                    cycle INTEGER NOT NULL, error TEXT NOT NULL, reason TEXT NOT NULL,
+                    PRIMARY KEY(validation_id,target_id)
+                );
                 CREATE TABLE IF NOT EXISTS narrative_requests (
                     owner TEXT NOT NULL, domain TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL,
                     request_sha256 TEXT NOT NULL, entity_id TEXT NOT NULL,
@@ -707,6 +719,10 @@ class NarrativeLearningService:
             feedback = db.execute('SELECT document FROM narrative_feedback WHERE validation_id=? ORDER BY rowid',
                                   (validation_id,))
             result = self._validation_public(row) | {'feedback': [json.loads(item['document']) for item in feedback]}
+            result['target_pinned'] = bool(row['requested_target_id'])
+            result['skipped_targets'] = [dict(item) for item in db.execute(
+                'SELECT target_id,error,reason FROM narrative_target_attempts WHERE validation_id=? ORDER BY rowid',
+                (validation_id,))]
             source = self._row(db, 'sources', owner, domain, row['source_id'])
             result['candidate_title'] = self._candidate(json.loads(source['study']), row['candidate_id'])['title']
             if row['target_source_id']:
@@ -752,9 +768,12 @@ class NarrativeLearningService:
         return candidate
 
     def begin_validation(self, owner, domain, request_id, source_id, candidate_id, *, target_source_id=None,
-                         group_skill_id=None, new_use_goal=None):
+                         group_skill_id=None, new_use_goal=None, replace_pinned_id=None):
         self._scope(owner, domain)
         payload = dict(source_id=source_id, candidate_id=candidate_id, target_source_id=target_source_id)
+        if replace_pinned_id is not None:
+            _require(target_source_id is None, 'narrative_learning_target_selection_invalid')
+            payload['replace_pinned_id'] = replace_pinned_id
         _require((group_skill_id is None) == (new_use_goal is None), 'narrative_learning_usage_request_invalid')
         if group_skill_id is not None:
             _require(domain == 'script', 'narrative_learning_usage_request_invalid')
@@ -782,6 +801,12 @@ class NarrativeLearningService:
                     if group_skill_id is not None or usage is not None:
                         _require(usage and (usage['group_skill_id'], usage['goal']) == (group_skill_id, new_use_goal),
                                  'narrative_learning_usage_validation_conflict', 409)
+                if replace_pinned_id is not None:
+                    _require(found and found['id'] == replace_pinned_id and found['requested_target_id']
+                             and found['state'] == 'waiting', 'narrative_learning_validation_active', 409)
+                    db.execute("UPDATE narrative_validations SET state='rejected',stage='superseded',updated_at=? "
+                               "WHERE id=?", (now, found['id']))
+                    found = None
                 if target_source_id is not None:
                     target = next((row for row in self._targets(db, source, study, only_id=target_source_id)), None)
                     _require(target is not None, 'narrative_learning_target_not_found', 404)
@@ -1388,6 +1413,31 @@ class NarrativeLearningService:
             _require(not review or review['status'] == 'active', 'narrative_learning_skill_paused', 409)
             return skill_markdown(json.loads(skill['document']))
 
+    def resume_interrupted(self, owner, domain, request_id, kind, job):
+        """Retry an unacknowledged model call only after a user explicitly asks."""
+        self._scope(owner, domain)
+        _require(kind in ('sources', 'validations', 'whole_scripts'), 'narrative_learning_record_not_found', 404)
+        _require(self.engine is not None, 'narrative_learning_unavailable', 503)
+        payload = dict(kind=kind, job=job)
+        with self._db(write=True) as db:
+            row = self._row(db, kind, owner, domain, job)
+            if not self._request(db, owner, domain, 'resume', request_id, payload):
+                now = self.clock()
+                lease = db.execute("SELECT expires FROM narrative_leases WHERE kind=? AND job=? AND token=''",
+                                   (kind, job)).fetchone()
+                _require(row['state'] == 'failed' and row['error'] == checkpoints.UNKNOWN and lease
+                         and now < lease['expires'], 'narrative_learning_resume_unavailable', 409)
+                # Return to the regular queue. Its uniqueness constraints also fence newer attempts.
+                state = 'waiting' if kind == 'validations' else 'queued'
+                try:
+                    db.execute(f"UPDATE narrative_{kind} SET state=?,stage='resuming',error=NULL,updated_at=? WHERE id=?",
+                               (state, now, job))
+                except sqlite3.IntegrityError:
+                    raise ServiceError('narrative_learning_resume_unavailable', 409) from None
+                self._bind(db, owner, domain, 'resume', request_id, payload, job)
+        self.wake.set()
+        return dict(id=job, kind=kind)
+
     def _claim(self):
         now = self.clock()
         deadline = now + TASK_SECONDS
@@ -1395,6 +1445,9 @@ class NarrativeLearningService:
             for table in ('sources', 'validations', 'whole_scripts'):
                 db.execute(f"UPDATE narrative_{table} SET state='failed',stage='failed',error='narrative_learning_timed_out',"
                            "updated_at=? WHERE state='running' AND deadline_at<=?", (now, now))
+            takeover = checkpoints.recover(db, now)
+            if takeover:
+                return takeover
             source = db.execute("SELECT * FROM narrative_sources WHERE state='queued' ORDER BY created_at LIMIT 1").fetchone()
             validation = db.execute('''SELECT v.* FROM narrative_validations v WHERE v.state='waiting' AND EXISTS (
                     SELECT 1 FROM narrative_sources s WHERE s.owner=v.owner AND s.state='completed'
@@ -1413,9 +1466,11 @@ class NarrativeLearningService:
             table, row, stage = selected
             db.execute(f"UPDATE narrative_{table} SET state='running',stage=?,updated_at=?,deadline_at=? WHERE id=?",
                        (stage, now, deadline, row['id']))
-            return table, dict(row, deadline_at=deadline)
+            return checkpoints.claim(db, table, row, now, deadline)
 
     def _finish(self, db, table, row, *, state, stage, error=None, selection_reason=None):
+        if not checkpoints.owns(db, table, row):
+            return False
         if state != 'failed' and self.clock() >= row['deadline_at']:
             state, stage, error = 'failed', 'failed', 'narrative_learning_timed_out'
         finished = db.execute(f'UPDATE narrative_{table} SET state=?,stage=?,error=?,updated_at=?,deadline_at=NULL '
@@ -1423,12 +1478,14 @@ class NarrativeLearningService:
                               (state, stage, error, self.clock(), row['id'], row['deadline_at']))
         if finished.rowcount == 1 and selection_reason is not None:
             db.execute('UPDATE narrative_validations SET selection_reason=? WHERE id=?', (selection_reason, row['id']))
+        db.execute('DELETE FROM narrative_leases WHERE token=?', (row['token'],))
         return finished.rowcount == 1 and state != 'failed'
 
     def _progress(self, table, row, stage):
         if stage not in {'source', 'analysis', 'selection', 'validation'}:
             return
         with self._db(write=True) as db:
+            checkpoints._guard(db, self, table, row)
             db.execute(f"UPDATE narrative_{table} SET stage=?,updated_at=? WHERE id=? AND state='running' AND deadline_at=?",
                        (stage, self.clock(), row['id'], row['deadline_at']))
 
@@ -1485,32 +1542,62 @@ class NarrativeLearningService:
                                   'WHERE owner=? AND domain IN (?,?)', (owner, *self._target_domains(domain))).fetchone()[0]
             targets = list(self._targets(db, source, study, only_id=row['requested_target_id'],
                                          after_sequence=row['checked_sequence']))
+            skipped = {entry[0] for entry in db.execute(
+                'SELECT target_id FROM narrative_target_attempts WHERE validation_id=? AND cycle=?',
+                (row['id'], row['checked_sequence']))}
         candidate = self._candidate(study, row['candidate_id'])
         with self._db() as db:
             usage = db.execute('SELECT goal FROM narrative_usage_proposals WHERE validation_id=?',
                                (row['id'],)).fetchone()
         if usage:
             candidate = dict(candidate, goal=usage['goal'])
-        selection = self.engine.select_target(owner, domain, study, candidate, targets,
-                    deadline_at=row['deadline_at'], progress=lambda stage: self._progress('validations', row, stage)
-                    ) if targets else None
-        if selection is None:
+        options = dict(deadline_at=row['deadline_at'], progress=lambda stage: self._progress('validations', row, stage))
+        while len(skipped) < MAX_TARGET_ATTEMPTS:
+            available = [t for t in targets if t['id'] not in skipped]
+            if not available:
+                break
+            # A saved selection remains bound to the same studies even if the library grows during a restart.
+            selection = checkpoints.checkpoint('selection', sorted(skipped),
+                lambda: self.engine.select_target(owner, domain, study, candidate, available, **options))
+            excerpts = getattr(self.engine, 'select_from_excerpts', None)
+            if selection is None and not row['requested_target_id'] and callable(excerpts):
+                selection = checkpoints.checkpoint('excerpts', sorted(skipped), lambda:
+                    excerpts(domain, study, candidate, available, deadline_at=row['deadline_at']))
+            if selection is None:
+                break
+            target = next((t for t in available if t['id'] == selection.get('target_id')), None)
+            _require(target is not None, 'narrative_learning_target_selection_invalid')
+            reason = _text(selection.get('reason'), 4000)
+            binding = digest([study, target['study'], candidate])
+            _require(checkpoints.checkpoint('binding', target['id'], lambda: binding) == binding,
+                     'narrative_learning_transcript_changed', 409)
             with self._db(write=True) as db:
-                if self._finish(db, 'validations', row, state='waiting', stage='waiting'):
-                    db.execute('UPDATE narrative_validations SET checked_sequence=? WHERE id=?', (sequence, row['id']))
-            return
-        target = next((option for option in targets if option['id'] == selection.get('target_id')), None)
-        _require(target is not None, 'narrative_learning_target_selection_invalid')
-        reason = _text(selection.get('reason'), 4000)
-        _require(self.clock() < row['deadline_at'], 'narrative_learning_timed_out', 408)
+                checkpoints._guard(db, self, 'validations', row)
+                db.execute("UPDATE narrative_validations SET target_source_id=?,selection_reason=?,stage='validating',"
+                           "updated_at=? WHERE id=?", (target['id'], reason, self.clock(), row['id']))
+            try:
+                result = checkpoints.checkpoint('comparison', binding, lambda: self.engine.validate_case(
+                    owner, domain, study, candidate, target['study'], **options))
+            except ServiceError as exc:
+                if row['requested_target_id'] or exc.code not in _UNSUITABLE:
+                    raise
+                skipped.add(target['id'])
+                reason = getattr(exc, 'selection_reason', None) or '现有片段缺少必要的对照证据。'
+                with self._db(write=True) as db:
+                    checkpoints._guard(db, self, 'validations', row)
+                    db.execute('INSERT INTO narrative_target_attempts VALUES(?,?,?,?,?)',
+                               (row['id'], target['id'], row['checked_sequence'], exc.code, _text(reason, 4000)))
+                    db.execute("UPDATE narrative_validations SET target_source_id=NULL,selection_reason=NULL,"
+                               "stage='matching',updated_at=? WHERE id=?", (self.clock(), row['id']))
+                continue
+            return self._save_comparison(row, study, target, result, reason, usage)
+
         with self._db(write=True) as db:
-            saved = db.execute("UPDATE narrative_validations SET target_source_id=?,selection_reason=?,stage='validating',"
-                               "updated_at=? WHERE id=? AND state='running' AND deadline_at=?",
-                               (target['id'], reason, self.clock(), row['id'], row['deadline_at']))
-            if saved.rowcount != 1:
-                return
-        result = self.engine.validate_case(owner, domain, study, candidate, target['study'],
-                    deadline_at=row['deadline_at'], progress=lambda stage: self._progress('validations', row, stage))
+            if self._finish(db, 'validations', row, state='waiting', stage='waiting'):
+                db.execute('UPDATE narrative_validations SET checked_sequence=? WHERE id=?', (sequence, row['id']))
+
+    def _save_comparison(self, row, study, target, result, reason, usage):
+        domain, owner = row['domain'], row['owner']
         if usage:
             _require(result.get('goal') == usage['goal'], 'narrative_learning_usage_goal_unverified', 409)
         comparison = self._comparison(domain, result, calibrated=getattr(self.engine, 'review_calibrated', False))
@@ -1573,8 +1660,13 @@ class NarrativeLearningService:
         try:
             handlers = {'sources': self._learn, 'validations': self._validate,
                         'whole_scripts': self._analyze_whole_script}
-            handlers[table](row)
+            with checkpoints.worker(self, table, row):
+                handlers[table](row)
+        except checkpoints.Suspended:
+            return True
         except Exception as exc:
+            if self.stopping.is_set() and isinstance(exc, ServiceError) and exc.code == 'narrative_learning_cancelled':
+                return True
             if not isinstance(exc, ServiceError):
                 LOGGER.error('Narrative learning job failed: %s', type(exc).__name__)
             error = exc.code if isinstance(exc, ServiceError) else 'narrative_learning_worker_failed'

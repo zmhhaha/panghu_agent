@@ -182,6 +182,46 @@ class BilibiliNarrativeSource:
             shot.update(preview_image='data:image/jpeg;base64,' + base64.b64encode(frame['content']).decode('ascii'),
                         evidence_time=frame['actual_pts'], frame_sha256=frame['sha256'])
 
+    def motion_window(self, source, start, end, *, deadline_at=None):
+        """Decode a bounded, silent, source-clock window from the original video track."""
+        url = normalize_source_url(source['url'])
+        source_check(urlsplit(url).hostname == 'www.bilibili.com', 'narrative_source_bilibili_required')
+        source_check(0 <= start < end <= source['duration_seconds'] and end - start <= 6.001,
+                     'narrative_validation_excerpt_invalid')
+        budget = _Budget(deadline_at, max_bytes=self.media.max_fetch_bytes)
+        descriptor, video, headers, _, _ = self.media._bilibili(url, budget, include_tracks=True)
+        source_check(descriptor['source_snapshot_sha256'] == source.get('source_snapshot_sha256'),
+                     'remote_reference_source_changed', 409)
+        with tempfile.TemporaryDirectory(prefix='storyboard-motion-', dir=self.media.root) as directory:
+            folder = Path(directory)
+            with _RangeProxy(self.media.transport, video, budget, headers) as proxy:
+                metadata = self.media._probe(proxy, budget)
+                source_check(abs(metadata['duration'] - source['duration_seconds']) <= 2,
+                             'narrative_video_incomplete', 409)
+                source_check(all(metadata['selected'][k] == descriptor[k] for k in ('width', 'height')),
+                             'remote_reference_quality_changed', 409)
+                filters = (f'trim=start={start:.6f}:end={end:.6f},'
+                           'scale=288:180:force_original_aspect_ratio=decrease:force_divisible_by=2,showinfo')
+                output = self.media._run([self.media.ffmpeg, '-nostdin', '-v', 'info', '-threads', '1',
+                    '-filter_threads', '1', '-protocol_whitelist', 'http,tcp',
+                    '-format_whitelist', 'mov,matroska,webm', '-rw_timeout', '20000000',
+                    '-ss', str(start), '-t', str(end-start+.25), '-copyts',
+                    *self.media._demuxer_options(proxy), '-i', proxy.url, '-map', '0:v:0',
+                    '-vf', filters, '-an', '-sn', '-dn', '-fps_mode', 'passthrough', '-q:v', '5',
+                    '-threads:v', '1', '-frames:v', '361', str(folder/'frame-%04d.jpg')], budget, proxy)
+            log = output.stderr.decode(errors='replace')
+            clocks = re.findall(r'config in time_base:\s*(\d+)/(\d+)', log)
+            ticks = re.findall(r'\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:', log)
+            paths = sorted(folder.glob('frame-*.jpg'))
+            source_check(len(clocks) == 1 and int(clocks[0][1]) > 0 and len(paths) == len(ticks)
+                         and 1 <= len(paths) <= 360, 'narrative_motion_capture_invalid', 409)
+            num, den = map(int, clocks[0])
+            times = [int(tick) * num / den for tick in ticks]
+            source_check(start-.000001 <= times[0] <= times[-1] < end+.000001
+                         and all(a < b for a, b in zip(times, times[1:])),
+                         'narrative_motion_capture_invalid', 409)
+            return [(t, path.read_bytes()) for t, path in zip(times, paths, strict=True)]
+
     def observe_tutorial(self, source, cues, *, deadline_at=None):
         times = sorted({round(cue['start_seconds'] + fraction * (cue['end_seconds'] - cue['start_seconds']), 6)
                         for cue in cues for fraction in (1 / 3, 2 / 3)})
