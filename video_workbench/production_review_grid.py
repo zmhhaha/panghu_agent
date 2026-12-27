@@ -33,7 +33,7 @@ def _require(ok):
         raise ServiceError(ERROR, 409)
 
 
-def _layout(count, offset, coverage, columns=2):
+def _layout(count, offset, coverage, columns=2, compact=False):
     _require(type(columns) is int and columns in (2,4))
     _require(type(count) is int and 0 < count <= _MAX_FRAMES
              and type(offset) is int and 0 <= offset <= 99_999_999 - count
@@ -44,23 +44,27 @@ def _layout(count, offset, coverage, columns=2):
              and all(type(n) is int and 0 <= n <= 4096 for n in crop))
     x, y, w, h = crop
     _require(w >= 2 and h >= 2 and x + w <= 4096 and y + h <= 4096)
+    _require(type(compact) is bool)
+    if compact:
+        _require(columns == 4 and offset == 0 and crop == [0, 0, 1280, 720])
+        return 192, 108, 192
     scale = min(480 / w, 180 / h)
     width, height = round(w * scale / 2) * 2, round(h * scale / 2) * 2
     _require(width >= 2 and height >= 2)
     return max(224, width), height, width
 
 
-def _header(source, count, offset, coverage, columns=2):
-    w, h, _ = _layout(count, offset, coverage, columns)
+def _header(source, count, offset, coverage, columns=2, compact=False):
+    w, h, _ = _layout(count, offset, coverage, columns, compact)
     return dict(schema='video.review-grid.v1', source_sha256=source, frame_count=count,
                 shot_offset=offset, coverage=deepcopy(coverage), fps=24, columns=columns, rows=4,
                 tile_width=w, tile_height=h, label_height=_LABEL, pixel_format='yuv420p')
 
 
-def validate(manifest, source_sha256, frame_count, shot_offset, coverage, *, columns=2):
+def validate(manifest, source_sha256, frame_count, shot_offset, coverage, *, columns=2, compact=False):
     """Check the full inventory and source binding, including the partial last page."""
     try:
-        header = _header(source_sha256, frame_count, shot_offset, coverage, columns=columns)
+        header = _header(source_sha256, frame_count, shot_offset, coverage, columns, compact)
         pages = manifest['pages']
         _require(_HASH.fullmatch(source_sha256) and _HASH.fullmatch(manifest['media_sha256'])
                  and type(pages) is list and len(pages) == (coverage['last'] - coverage['first']) // (columns * 4) + 1)
@@ -82,8 +86,8 @@ def validate(manifest, source_sha256, frame_count, shot_offset, coverage, *, col
         raise ServiceError(ERROR, 409) from error
 
 
-def _stamp(page, pos, stride, text):
-    scale = min(3, (stride // 2 - 12) // (len(text) * 6))
+def _stamp(page, pos, stride, text, cell_width):
+    scale = min(3, (cell_width - 12) // (len(text) * 6))
     for i, char in enumerate(text):
         for j, bits in enumerate(_FONT[char]):
             line = bytes(235 if bits & (16 >> k) else 16 for k in range(5) for _ in range(scale))
@@ -101,7 +105,7 @@ def _page(w, h, offset, first, frames, packets, columns=2):
     for i, frame in enumerate(frames):
         x, y = i % columns * w, i // columns * (h + _LABEL)
         n = first + i
-        _stamp(page, y * width + x, width, f'F{n}  G{offset+n}')
+        _stamp(page, y * width + x, width, f'F{n}  G{offset+n}', w)
         # Copy each plane without converting or re-sampling any more pixels.
         for src, dst, divisor in ((0, 0, 1), (area, pixels, 2), (area * 5 // 4, pixels * 5 // 4, 2)):
             length = w // divisor
@@ -125,11 +129,11 @@ def _decode(root, deadline, name, count, filters):
         '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1'])
 
 
-def build(raw, frame_count, shot_offset, coverage, *, columns=2):
+def build(raw, frame_count, shot_offset, coverage, *, columns=2, compact=False):
     """Shuttle one page per silent frame. Hash the YUV420p tiles and complete pages."""
-    w, h, scaled = _layout(frame_count, shot_offset, coverage, columns)
+    w, h, scaled = _layout(frame_count, shot_offset, coverage, columns, compact)
     _require(type(raw) is bytes and raw[4:8] == b'ftyp' and len(raw) <= MAX_MEDIA_BYTES)
-    manifest = _header(sha256(raw).hexdigest(), frame_count, shot_offset, coverage, columns=columns)
+    manifest = _header(sha256(raw).hexdigest(), frame_count, shot_offset, coverage, columns, compact)
     first, last = coverage['first'], coverage['last']
     count = last - first + 1
     x, y, cw, ch = coverage['crop']
@@ -169,7 +173,8 @@ def build(raw, frame_count, shot_offset, coverage, *, columns=2):
             media = output.read_bytes()
             manifest.update(pages=pages, media_sha256=sha256(media).hexdigest())
             manifest['sha256'] = digest(manifest)
-            validate(manifest, manifest['source_sha256'], frame_count, shot_offset, coverage, columns=columns)
+            validate(manifest, manifest['source_sha256'], frame_count, shot_offset, coverage,
+                     columns=columns, compact=compact)
             return media, manifest
     except subprocess.TimeoutExpired as error:
         raise ServiceError('production_review_grid_timeout', 504) from error

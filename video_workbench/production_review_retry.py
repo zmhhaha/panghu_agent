@@ -77,6 +77,11 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
             return row, proposal, None
         choice = _selection(row, base, receipt, child)
         return row, None, choice
+    if (row['status']=='failed' and row.get('error')=='animation_observation_image_budget'
+            and state.get('directed_redraw_sha256')
+            and (row.get('context_review') or {}).get('plan',{}).get('paired_grid')):
+        from .production_revision_grid import recover
+        return recover(db, run, row, record[1], previous, prefix, recordings)
     if row.get('status') == 'completed':
         from .production_context_review import expanded_plan, plan as context_plan
         from .production_strength_review import MISSING, plan, disputed_plan
@@ -527,7 +532,7 @@ def resume_review(runs, db, run, material, expected_revision, idem):
     elif expanded:
         new_id = row['id'] + '-other-shots'
     elif context:
-        new_id = row['id'] + '-context'
+        new_id = row['id'] + ('-compact' if context.get('paired_grid',{}).get('tile_width')==192 else '-context')
     elif baseline_only:
         old['baseline_intent'] = row['review_recovery']['baseline_intent']
         if 'previous_baseline' in row['review_recovery']:
@@ -557,6 +562,9 @@ def resume_review(runs, db, run, material, expected_revision, idem):
                        prior_context_sha256=digest(row['context_review']))
     elif context:
         receipt.update(context_review=True, plan_sha256=digest(context))
+        if oversize := row.get('oversize_context_review'):
+            receipt.update(prior_context_sha256=digest(oversize),
+                           previous_review_id=oversize['result']['review_id'])
     if baseline_only:
         receipt.update(baseline_only=True, retained_clip_sha256=digest(row['review_recovery']['clip']))
         if row['status'] == 'failed':
@@ -573,7 +581,7 @@ def resume_review(runs, db, run, material, expected_revision, idem):
         row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
                    expanded_context_review=_freeze_expanded(row, context, now + REVIEW_SECONDS))
     elif context:
-        row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,
+        row.update(status='reviewing', stop_proven=False, deadline_at=now + REVIEW_SECONDS,error=None,
                    context_review=_freeze_context(row, context, now + REVIEW_SECONDS))
     elif baseline_only:
         recovery = row['review_recovery']

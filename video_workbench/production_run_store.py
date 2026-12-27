@@ -2714,6 +2714,8 @@ class ProductionRunStore:
                         if prior_context := material['review'].get('context_review'):
                             result.update(expanded_context_only=True,
                                           previous_review_id=prior_context['result']['clip']['review_id'])
+                        elif oversize := material['review'].get('oversize_context_review'):
+                            result.update(compact_context_only=True, previous_review_id=oversize['result']['review_id'])
                     if material.get('selection'):
                         comparison = material['selection']['comparison']
                         result.update(selection_only=True, new_professional_reviews=0, new_strength_reviews=0,
