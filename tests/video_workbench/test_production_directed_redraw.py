@@ -95,6 +95,35 @@ def test_minor_recheck_needs_bounded_residual_on_the_same_repaired_movement(faul
         assert [f['frame_id'] for f in plan['evidence']]==ids[:4]
 
 
+@pytest.mark.parametrize('fault',[None,'same','unbound','other_shot','risk'])
+def test_repair_binds_both_reports_only_if_exactly_the_other_check_regressed(fault):
+    def sample(start,swapped):
+        row=fixture()
+        row['revision_diff']['shots'][1].update(start_frame=4,changed_frames=3,targeted=True)
+        row['revision_diff']['shots'][0]['end_frame']=4
+        row['revision_check_frames']={'opening':[5],'close':[5]}
+        clip=row['review_progress']['clip']
+        ids=[f['frame_id'] for f in clip['frames'][start:]]
+        for i,c in enumerate(clip['visual_checks']):
+            c.update(frame_ids=ids,status='passed' if i==int(swapped) else 'needs_revision')
+        issue=clip['issues'][0]
+        issue.update(severity='minor',kind='clarity',frame_ids=ids,
+            problem='异常帧['+','.join(ids[1:-1])+'] 对照帧['+ids[0]+','+ids[-1]+'] hidden')
+        return row
+    before,after=sample(5,False),sample(4,True)
+    if fault=='same':after=sample(4,False)
+    if fault=='unbound':after['revision_check_frames']['opening']=[7]
+    if fault=='other_shot':before['revision_diff']['shots'][1]['start_frame']=5
+    if fault=='risk':after['revision_diff']['risk_frames']=[7]
+    with pytest.raises(ServiceError):redraw._target(after)
+    if fault:
+        with pytest.raises(ServiceError):redraw._target(after,previous=before)
+    else:
+        plan=redraw._target(after,previous=before)
+        assert plan['target']['paired_assessments']==[digest(before),digest(after)]
+        assert [f['frame_id'] for f in plan['evidence']]==['frame-005','frame-006','frame-007','frame-008']
+
+
 @pytest.mark.parametrize('fault',['parent','request','baseline','third','checks',None])
 def test_redraw_followup_is_bounded_to_the_previous_receipt(monkeypatch,fault):
     _,_,runs,run,proof,_=pending(monkeypatch)

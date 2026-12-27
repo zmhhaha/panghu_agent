@@ -62,7 +62,7 @@ def _preview(db, run, index, identity, version, baseline):
     return row
 
 
-def _target(row):
+def _target(row,*,previous=None):
     """Target a missed shot or a residual obstruction on the repaired movement."""
     clip = row['review_progress']['clip']
     checks = {c['id']:c for c in clip['visual_checks']}
@@ -76,9 +76,10 @@ def _target(row):
     frames = {f['frame_id']:round(f['time_seconds']*24) for f in clip['frames']}
     times = {frames[f] for f in frame_ids}
     residual = issue['severity']=='minor' and issue['kind']=='clarity'
-    require((residual or issue['severity']=='major' and issue['kind'] in ('composition','clarity'))
+    swapped=previous is not None
+    require((residual or not swapped and issue['severity']=='major' and issue['kind'] in ('composition','clarity'))
             and issue.get('issue_id') and issue['change_target'].strip()
-            and 2 <= len(times) <= (5 if residual else 4) and set(anchors[rejected[0]]) <= times
+            and 2 <= len(times) <= (6 if swapped else 5 if residual else 4) and set(anchors[rejected[0]]) <= times
             and frame_ids <= set(checks[rejected[0]]['frame_ids']))
     diff = row['revision_diff']
     shots = [s for s in diff['shots'] if s['start_frame'] <= min(times) and max(times) < s['end_frame']]
@@ -87,11 +88,14 @@ def _target(row):
     if residual:
         from .production_revision_evidence import _frame_roles
         symptoms,controls=_frame_roles(issue,frame_ids) or ([],[])
+        if swapped and len(symptoms)==4:
+            issue['frame_ids']=symptoms
+            selection=revision_selection([issue],clip['frames'],prefer_symptoms=True)
         selected=set(selection['frame_ids'])
         require(shots[0]['targeted'] and shots[0]['changed_frames']>0
                 and all(c['status']=='passed' for k,c in checks.items() if k!=rejected[0])
-                and 2<=len(symptoms)<=3 and len(controls)==2 and set(symptoms+controls)==frame_ids
-                and set(symptoms)<=selected<=frame_ids and selected.intersection(controls)
+                and 2<=len(symptoms)<=(4 if swapped else 3) and len(controls)==2 and set(symptoms+controls)==frame_ids
+                and set(symptoms)<=selected<=frame_ids and (len(symptoms)==4 or selected.intersection(controls))
                 and set(anchors[rejected[0]])<={frames[f] for f in selected}
                 and min(times)==min(frames[f] for f in controls)
                 and max(times)==max(frames[f] for f in controls))
@@ -100,7 +104,18 @@ def _target(row):
         require(shots[0]['changed_frames']==0 and not shots[0]['targeted'])
     require(set(selection['frame_ids']) == frame_ids and not selection['blocking_unassessed_issue_indices'])
     evidence = [{k:f[k] for k in ('frame_id','time_seconds','sha256')} for f in clip['frames'] if f['frame_id'] in frame_ids]
-    return dict(issue=issue, checks=anchors, target=shots[0], evidence=evidence)
+    plan=dict(issue=issue,checks=anchors,target=shots[0],evidence=evidence)
+    if swapped:
+        old=_target(previous)
+        before={c['id']:c['status'] for c in previous['review_progress']['clip']['visual_checks']}
+        require(old['issue']['severity']=='minor' and old['checks']==anchors and len(anchors)==2
+                and old['target']['start_frame']==shots[0]['start_frame']
+                and old['target']['end_frame']==shots[0]['end_frame']
+                and all({before[k],checks[k]['status']}=={'passed','needs_revision'} for k in anchors)
+                and {e['time_seconds'] for e in old['evidence']}&{e['time_seconds'] for e in evidence})
+        plan['keep']=old['issue']['change_target']
+        plan['target']=dict(shots[0],paired_assessments=[digest(previous),digest(row)])
+    return plan
 
 
 def _paired_target(row):
@@ -176,6 +191,13 @@ def _request(runs, run, index, row, plan):
               "逐帧检查整个运动物体与目标的完整轮廓。涉及文字遮挡时，核对握持端、连接件、尖端和影子"
               "与整行字的间隔，沿文字旁边的空白安排完整的来回路径，往返和停下时都保持文字清楚。"
               "保留原节奏和末态。\n")
+    if 'keep' in plan:
+        text+=("上两次修订解决了不同的问题。必须同时保留上次达成的目标和本次要求，不能只把遮挡转移到另一行。"
+               "上次达成的目标为「"+plan['keep'][:520]+"」。涉及笔尖与字行时，先在末行下方留足连续空白，"
+               "笔尖的往返始终悬于旧句下方的待写空行上，整行字保持可读。"
+               "请把两项作为同一构图问题，从整镜重新考虑纸面、手势与笔的相对位置。"
+               "例如让手从侧边空白进入，避开整个文字区。不要只把笔上下平移。"
+               "保留原表演节奏、影子与末态。逐帧检查两项结果再提交。\n")
     req['instruction'] += text + revision_instruction([plan['issue']], row['review_progress']['clip']['frames'], limit=2400)
     require(len(req['instruction']) <= 9000)
     return req
@@ -189,19 +211,19 @@ def _inspect(runs, db, run, expected_revision):
     state = item['shot_preview']
     paired=state.get('directed_redraw_sha256')
     history=[r for r in _history(run) if r['index']==index]
-    require((not paired and not history or paired and len(history)==1 and resolved(run,index,state,
-                _preview(db,run,index,state['revised_preview_id'],prior['version_id'],state['preview_id'])))
+    require((not paired and not history or paired and len(history)==1)
             and not any(state.get(k) for k in ('revision_attempt_id','revision_remaining','structure_anchors',
                                                'selection_receipt_sha256'))
             and not any(t.get('module_operation_id') or t.get('module_version_id') for t in run['items'][index+1:]))
     first = _preview(db, run, index, state['preview_id'], item['module_version_id'], None)
     row = _preview(db, run, index, state['revised_preview_id'], prior['version_id'], first['id'])
     choice = compare(row, first, mandatory=True)
-    require(choice == state['quality_comparison'] == dict(improved=False, reason='同镜补查证据未通过' if paired else '原问题未在指定帧复核通过')
+    paired_grid=bool(paired and row.get('context_review'))
+    require(choice == state['quality_comparison'] == dict(improved=False, reason='同镜补查证据未通过' if paired_grid else '原问题未在指定帧复核通过')
             and row['review_intent']['baseline'] == first['clip'] and row['project_revision'] == expected_revision
             and row['staged_review_assessment'] == state.get('revised_staged_review')
             and row['staged_review_assessment']['action'] in ('continue','observe_remaining_beats')
-            and bool(row.get('context_review'))==bool(paired)
+            and (not row.get('context_review') or paired_grid and resolved(run,index,state,row))
             and not any(row.get(k) for k in ('expanded_context_review','review_recovery','strength_review')))
     service = runs._film_service()
     source = service.module_reuse_material(db,run['owner'],prior['version_id'])
@@ -215,7 +237,12 @@ def _inspect(runs, db, run, expected_revision):
         require(parent['original_sha256']==digest(first) and parent['request_sha256']==prior['request_sha256']
                 and item['module_version_id']==state['original_version_id'] and parent['checks']==row['revision_check_frames'])
         require(first['version_id']==item['module_version_id'])
-    plan = _paired_target(row) if paired else _target(row)
+    if paired and not paired_grid:
+        earlier=_preview(db,run,index,parent['prior_preview_id'],parent['prior_version_id'],first['id'])
+        require(digest(earlier)==parent['prior_preview_sha256'])
+        plan=_target(row,previous=earlier)
+    else:
+        plan = _paired_target(row) if paired_grid else _target(row)
     request = _request(runs, run, index, row, plan)
     key = 'shot-preview:' + first['id'] + ':correction:redraw:' + prior['id']
     require(not db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',(run['owner'],key)).fetchone())
@@ -292,7 +319,13 @@ def advance(previews, runs, run, index, item, original):
                 and child['scene_id'] == item['scene_id'] and child['request_key'] == key
                 and child['id'] != receipt['prior_operation_id'])
         return previews._follow_correction(runs,run,index,item,original,child)
-    plan = _paired_target(prior) if 'paired_parent' in receipt else _target(prior)
+    if 'paired_assessments' in receipt['target']:
+        parent,=[r for r in _history(run) if r['sha256']==receipt['paired_parent']]
+        earlier=previews.get(run['owner'],run['id'],parent['prior_preview_id'])
+        require(digest(earlier)==parent['prior_preview_sha256'])
+        plan=_target(prior,previous=earlier)
+    else:
+        plan = _paired_target(prior) if 'paired_parent' in receipt else _target(prior)
     require(state['revision_issues'] == [plan['issue']] and plan['target'] == receipt['target'])
     request = _request(runs,run,index,prior,plan)
     require(digest(request) == receipt['request_sha256'])

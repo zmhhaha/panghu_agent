@@ -264,7 +264,7 @@ class ProductionShotPreviews:
             if baseline and state.get('directed_redraw_sha256'):
                 from .production_directed_redraw import receipt_for
                 receipt=receipt_for(run,index,state)
-                if receipt.get('paired_parent'):
+                if receipt.get('paired_parent') and 'reference' in receipt['target']:
                     row['paired_recheck']=receipt['target']
             if binding:
                 row.update(staged_review_binding=binding, staged_review_binding_sha256=binding['sha256'])
