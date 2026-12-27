@@ -358,6 +358,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_spatial_followup.py',
     'video_workbench/production_directed_redraw.py',
     'video_workbench/production_review_grid.py',
+    'video_workbench/production_revision_grid.py',
     'video_workbench/production_coverage_review.py',
     'video_workbench/production_review_pair.py',
     'video_workbench/production_reference_review.py',

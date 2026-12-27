@@ -45,12 +45,22 @@ def _paired(first, second, left, right):
     return pair_media(first, second, left, right)
 
 
-def _reference(run, row, preview, shot):
+def _reference(run, row, preview, shot, *, storyboard=False):
     segment = run['items'][row['index']]
     planned = segment['creative_inheritance_context']['planned']
-    source = _one(p['source'] for p in planned if p['source'].get('shot_id') == shot)
-    _require(source['scope'] == 'adopted_production_scene'
-             and source['candidate_version_id'] == run['joint_plan_version_id'])
+    if storyboard:
+        adopted = run['frozen']['joint_plan']
+        adaptation = adopted['scene_adaptation']
+        source = _one(s for s in adaptation['storyboard_shots'] if s['shot_id'] == shot)
+        scene = adaptation['scenes'][preview['index']]
+        _require(scene['project_scene_id'] == preview['scene_id'] and shot in scene['shot_ids']
+                 and scene['segment_id'] == source['segment_id']
+                 and adopted['version_id'] == run['joint_plan_version_id']
+                 and row['required_visual_checks'] == run['frozen']['scenes'][row['index']]['spatial_review'])
+    else:
+        source = _one(p['source'] for p in planned if p['source'].get('shot_id') == shot)
+        _require(source['scope'] == 'adopted_production_scene'
+                 and source['candidate_version_id'] == run['joint_plan_version_id'])
     index = preview['index']
     item = run['items'][index]
     state = item['shot_preview']

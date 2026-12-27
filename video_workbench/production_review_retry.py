@@ -103,6 +103,9 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
                     and progress.get('state') == 'completed'
                     and progress.get('comparison', {}).get('aligned_frames')
                     and _verified_clip(intent, progress['clip']))
+            if state.get('directed_redraw_sha256'):
+                from .production_revision_grid import prepare
+                context = prepare(db, run, row, record[1], context)
             return row, context, None
         require(not row.get('disputed_strength_review')
                 and not any(r.get('strength_review') or r.get('disputed_strength') for r in previous)
@@ -134,6 +137,9 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
 
 
 def _freeze_context(row, proposal, deadline):
+    if proposal.get('paired_grid'):
+        from .production_revision_grid import freeze
+        return freeze(row, proposal, deadline)
     intent = dict(row['review_intent'], operation_id=row['id'] + '-context', baseline=None, deadline_at=deadline,
                   frame_indices=proposal['frame_indices'], required_visual_checks=proposal['checks'],
                   visual_check_scope='只核对补查项目。保留各镜头的可见边界，按本批实际画面取证。')
@@ -178,6 +184,9 @@ def _uncertain_context(row):
 
 
 def verified_context(row):
+    if (row.get('context_review') or {}).get('plan', {}).get('paired_grid'):
+        from .production_revision_grid import verified
+        return verified(row)
     """Keep historical single-gap and multi-shot evidence independently verifiable."""
     from .production_context_review import plan, passed, expanded_plan, expanded_passed
     if row.get('original_spatial_followup'):

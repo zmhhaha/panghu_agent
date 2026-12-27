@@ -1119,6 +1119,9 @@ class ProductionShotPreviews:
             if row.get('coverage_review'):
                 from .production_coverage_review import media
                 raw = media(row, raw)
+            elif extra.get('plan', {}).get('paired_grid'):
+                from .production_revision_grid import media
+                raw = media(self, row, raw)
             elif row.get('original_spatial_followup') and extra.get('plan', {}).get('reference'):
                 from .production_reference_review import media
                 raw = media(self, row, raw)
