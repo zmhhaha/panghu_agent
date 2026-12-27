@@ -292,7 +292,8 @@ class TimelineReview:
             if beat['beat_status'] != 'needs_revision':
                 continue
             seconds = [frames[identity]['time_seconds'] for identity in beat['evidence_frame_ids']]
-            observed_issues.append(dict(issue_id='beat-' + digest(check)[:24],
+            # A missing visible beat may be evidenced by a single sampled frame.
+            observed_issues.append(dict(issue_id='beat-' + digest(check)[:24], kind='clarity',
                 start_seconds=min(seconds), end_seconds=max(seconds), severity='major',
                 problem=beat['reason'], change_target='按当前选型补齐镜头 ' + beat['shot_id'] + ' 的可见变化。',
                 frame_ids=beat['evidence_frame_ids']))

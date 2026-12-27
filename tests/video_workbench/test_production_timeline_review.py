@@ -156,8 +156,16 @@ def test_timeline_batch_inputs_bind_source_objectives_and_shared_cut_evidence(se
     assert facade.posted == []
 
 
-def test_timeline_review_supplements_pending_beats_from_current_draft_samples(setup_review):
+@pytest.mark.parametrize('verdict', ['passed', 'needs_revision'])
+def test_timeline_review_supplements_pending_beats_from_current_draft_samples(setup_review, verdict, monkeypatch):
     review, facade, _ = setup_review
+    original_collect = facade.collect
+    def collect(identity, checksum, document):
+        output = original_collect(identity, checksum, document)
+        for check in output.get('visual_checks', ()):
+            check.update(status=verdict, reason='Check the visible marker.')
+        return output
+    monkeypatch.setattr(facade, 'collect', collect)
     binding = _sealed(dict(candidate_version_id='plan-version', run_id='run', scene_id='shot-2',
         selected_engine='svg', selected_option_sha256='d' * 64, module_version_id='module-two',
         start_frame=22 * 24, end_frame=45 * 24, beats=[
@@ -177,6 +185,15 @@ def test_timeline_review_supplements_pending_beats_from_current_draft_samples(se
     assert result['state'] == 'completed' and result['stop_proven']
     evidence = result['output']['staged_draft_review']
     assert evidence['candidate_version_id'] == 'plan-version' and evidence['source']['version_id'] == 'render'
+    if verdict == 'needs_revision':
+        issue, = [row for row in result['output']['issues'] if row['issue_id'].startswith('beat-')]
+        assert issue['kind'] == 'clarity' and issue['severity'] == 'major'
+        assert issue['evidence']['source'] == review.context['source']
+        assert issue['frame_ids'] == ['timeline-000023']
+        assert dict(scene_id='shot-2', beat_id='observed') in evidence['outstanding']
+        posted = list(facade.posted)
+        assert restart(review).lookup() == result and facade.posted == posted
+        return
     assert evidence['outstanding'] == [dict(scene_id='shot-2', beat_id='unsampled')]
     observed, = evidence['evidence']
     assert observed['module_version_id'] == 'module-two' and observed['selected_option_sha256'] == 'd' * 64
