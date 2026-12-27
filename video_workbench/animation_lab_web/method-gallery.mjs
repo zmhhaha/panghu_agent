@@ -1,4 +1,5 @@
 import {renderAestheticReview} from './aesthetic-review.mjs';
+import {extendCraft, mountCraft} from './visual-craft.mjs';
 import {createMethodComparison} from './method-comparison.mjs';
 import {mountAuthoringControls, renderCapabilityLabels, matchesAuthoringTool, matchesVisualCreation,
   toolSearchText, resourceAuthoringRequest, DRAWING_LABELS, usesInkLandscape} from './authoring-tools.mjs';
@@ -225,7 +226,8 @@ export function buildCommissionRequest(fields, requestId) {
     const original = creationMode === 'fresh' ? null : rows(fields.criteria_metadata)[index];
     return original ? {...original, description} : {id: 'criterion-' + (index + 1), description, requires_motion: true};
   });
-  return body;
+  return (creationMode === 'new' || creationMode === 'fresh') && !fields.transfer_commission_id
+    ? extendCraft(body, fields, true) : body;
 }
 export function buildTransferRequest(fields, requestId) {
   if (fields.review_of_commission_id !== undefined) throw Error('补审不能同时进行迁移验证');
@@ -1011,11 +1013,14 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
   return fragment;
 }
 
+import {mountLearningTrials} from './learning-trials.mjs';
+
 export function mountMethodGallery({document: doc = document, root = new URL('./', location.href), fetch: fetcher = fetch,
   storage = sessionStorage, uuid, schedule, unschedule,
   initialCommissionId = globalThis.location?.href ? new URL(globalThis.location.href).searchParams.get('commission') : null} = {}) {
   const $ = id => doc.getElementById(id), home = $('gallery-home'), detailHost = $('gallery-detail'), formPanel = $('gallery-form-panel');
   const authoringControls = mountAuthoringControls(doc, () => renderCards());
+  const craft = mountCraft(doc, true);
   const Observer = doc.defaultView?.IntersectionObserver;
   const posterObserver = Observer && new Observer(entries => {
     for (const {target, isIntersecting} of entries) {
@@ -1091,6 +1096,8 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
     return response.json();
   };
   promptInspection = createPromptInspection({request, root});
+  mountLearningTrials(doc, request, () => controller?.state.catalog?.commissions || [],
+    value => methodAssetUrl(value, root));
   const show = mode => {
     if (mode !== 'detail') promptInspection.releaseView();
     if (mode !== 'detail' && comparison) {
@@ -1117,6 +1124,7 @@ export function mountMethodGallery({document: doc = document, root = new URL('./
         // demonstration goal is not exposed by this commission's detail.
         transfer_original_goal: transferCandidate.id === detail.baseline_candidate?.id ? '' : text(detail.goal)} : {})} : null;
     $('experiment-form').reset();
+    craft?.(!detail || isFresh);
     if ($('experiment-collaboration')) $('experiment-collaboration').checked = false;
     collaborationBudget = null; $('experiment-rounds').readOnly = false;
     $('experiment-use-wikiskill').checked = isRetry ? detail.use_wikiskill !== false : true;

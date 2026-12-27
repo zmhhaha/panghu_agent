@@ -69,6 +69,18 @@ def _wikiskill(service):
 
 
 class MethodLabClient(PictureLabClient, VideoLabClient):
+    def learning_trials(self, owner):
+        return self._request(owner, 'GET', PREFIX + '/learning/trials')
+
+    def learning_vote(self, owner, body):
+        return self._request(owner, 'POST', PREFIX + '/learning/vote', body)
+
+    def learning_verify_models(self, owner, body):
+        return self._request(owner, 'POST', PREFIX + '/learning/verify-models', body)
+
+    def learning_candidate(self, owner, body):
+        return self._request(owner, 'POST', PREFIX + '/learning/candidate', body)
+
     def _prompt_inspection_read(self, owner, path):
         raw, mime = self._request(owner, 'GET', path, artifact=True,
                                   response_limit=MAX_PROMPT_INSPECTION_JSON)
@@ -203,6 +215,22 @@ def route_private(handler, owner, method, path, body=None):
         return True
     _require(service is not None, 'animation_method_service_unavailable', 503)
     pieces = path[len(PREFIX):].strip('/').split('/')
+    if method == 'GET' and pieces == ['learning', 'trials']:
+        from .learning_trials import dashboard
+        _send_bounded(handler, dashboard(service, owner))
+        return True
+    if method == 'POST' and pieces == ['learning', 'vote']:
+        from .learning_trials import vote
+        _send_bounded(handler, vote(service, owner, body))
+        return True
+    if method == 'POST' and pieces == ['learning', 'verify-models']:
+        from .learning_trials import verify_models
+        _send_bounded(handler, verify_models(service, owner, body))
+        return True
+    if method == 'POST' and pieces == ['learning', 'candidate']:
+        from .learning_candidate import candidate_preview
+        _send_bounded(handler, candidate_preview(service, owner, body))
+        return True
     if method == 'GET':
         if pieces == ['knowledge', 'library']:
             _send_wikiskill(handler, _wikiskill(service).catalogue(owner))

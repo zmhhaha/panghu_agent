@@ -122,3 +122,12 @@ label{display:block;color:#c8d3e4;font-size:13px;font-weight:600}input,textarea,
 .aesthetic-status.positive { color: var(--green); }
 .aesthetic-status.advisory { color: var(--warn); }
 .aesthetic-status.visible_harm { color: var(--red); }
+.learning-trials {border:1px solid var(--line);border-radius:12px;margin:14px 0;padding:12px 18px;overflow-wrap:anywhere}
+.learning-trials summary {cursor:pointer;font-weight:600;padding:5px 0}
+.learning-trials details,.learning-trials .trial-row {border-top:1px solid var(--line);padding:10px 0;margin-top:10px}
+.learning-trials .button {margin:6px}
+.learning-trials .trial-pair,.learning-trials .trial-players {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:center}
+.learning-trials .trial-pair {grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
+.learning-trials video,.learning-trials textarea,.learning-trials select {width:100%;min-width:0}
+.learning-trials textarea {margin-top:10px}
+@media(max-width:650px){.learning-trials .trial-pair,.learning-trials .trial-players{grid-template-columns:1fr}}

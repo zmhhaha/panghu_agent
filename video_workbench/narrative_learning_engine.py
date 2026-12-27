@@ -90,6 +90,53 @@ def _ids(value, keys, maximum, *, minimum=1):
     return items
 
 
+_METAPHORS = (
+    ' Add a "visual_routes" array of exactly two alternatives for the SAME claim in the selected text. '
+    'Each object must contain "source_id" (same exact speech ID), "claim" (same verbatim excerpt), '
+    '"structure" (choose two different values from cause, contrast, reveal, loop), "metaphor", '
+    '"opening", "turn", "payoff", "limitation". Use two different visual metaphors. Describe '
+    'specific screen action and narration for all three beats. Explain where each analogy breaks. '
+    'Keep the analogy distinct from the real evidence.')
+_CAMERA = (
+    ' For a suitable result also return "camera" with "technique" (one of push, pull, pan, tilt, '
+    'track, focus, parallax, occlusion), "evidence_ids" (at least two distinct slice IDs in time order), '
+    '"near", "far", "alternative" and "test". Identify concrete foreground and background changes, '
+    'an alternative explanation such as independent object motion, and a pacing or order test. '
+    'Treat camera mechanics as a hypothesis. If unsupported by these images, return suitable=false.')
+
+
+def _routes(result, excerpt):
+    source = {row['id']: row['text'] for row in excerpt}
+    pairs = []
+    for entry in _list(result.get('visual_routes'), 2, minimum=2):
+        row = _object(entry)
+        route = {key: _text(row.get(key), 700) for key in (
+            'source_id', 'claim', 'structure', 'metaphor', 'opening', 'turn', 'payoff', 'limitation')}
+        source_check(route['claim'] in source.get(route['source_id'], '')
+                     and route['structure'] in ('cause', 'contrast', 'reveal', 'loop'),
+                     'narrative_model_evidence_invalid', 502)
+        pairs.append(route)
+    a, b = pairs
+    source_check((a['source_id'], a['claim']) == (b['source_id'], b['claim'])
+                 and a['structure'] != b['structure'] and a['metaphor'].casefold() != b['metaphor'].casefold()
+                 and (a['opening'], a['turn'], a['payoff']) != (b['opening'], b['turn'], b['payoff']),
+                 'narrative_model_evidence_invalid', 502)
+    return pairs
+
+
+def _camera(value, shots):
+    row = _object(value)
+    by_id = {shot['id']: shot for shot in shots}
+    keys = _ids(row.get('evidence_ids'), by_id, len(shots), minimum=2)
+    technique = _text(row.get('technique'), 32)
+    source_check(technique in ('push', 'pull', 'pan', 'tilt', 'track', 'focus', 'parallax', 'occlusion')
+                 and [key for key in by_id if key in keys] == keys
+                 and len({by_id[key]['frame_sha256'] for key in keys}) >= 2
+                 and all('motion' in by_id[key] for key in keys), 'narrative_model_evidence_invalid', 502)
+    return dict(technique=technique, evidence_ids=keys, times=[by_id[key]['evidence_time'] for key in keys],
+                **{key: _text(row.get(key), 800) for key in ('near', 'far', 'alternative', 'test')})
+
+
 def _stage(progress, stage):
     if progress is not None:
         progress(stage)
@@ -678,6 +725,9 @@ class NarrativeLearningEngine:
             )
         if domain == 'storyboard':
             selection += ' ' + MOTION_PLANNING
+            if candidate.get('visual_experiment') == 'camera':
+                selection += (' For this camera exercise select a movement window with depth cues, stable '
+                              'landmarks or changing focus. Use evidence_mode=movement.')
         plan = self._ask(
             'Plan a test of this reusable technique on a genuinely different subject. Return '
             'a JSON object with "goal", "selection_reason", and the selected target evidence IDs. '
@@ -716,6 +766,8 @@ class NarrativeLearningEngine:
             baseline = excerpt
             try:
                 request = motion_request(plan, excerpt)
+                if candidate.get('visual_experiment') == 'camera' and not request:
+                    raise InsufficientMotion('镜头语言练习需要有近远景变化的连续帧，单张采样无法验证。')
                 if request:
                     capture = getattr(self.source, 'motion_window', None)
                     if not capture or not target_study['source'].get('source_snapshot_sha256'):
@@ -736,6 +788,8 @@ class NarrativeLearningEngine:
             goal, selection_reason = ground['goal'], ground['selection_reason']
             original, revised, changes = self._revise_shots(
                 candidate, ground['shots'], goal, ground['factor'], deadline_at)
+            if 'camera' in ground:
+                original['camera'] = ground['camera']
             if motion:
                 original.update(title='原片连续画面', evidence_scope='source_motion_window',
                                 start_seconds=motion['start_seconds'], end_seconds=motion['end_seconds'])
@@ -767,7 +821,8 @@ class NarrativeLearningEngine:
             'return one revised text for each group in the given order. Return {' + shape
             + ',"changes":[{"location":"original evidence ID",'
             ' "summary":"what changed and why"}]}. The revised text should be independently readable and '
-            'retain source facts, caveats and uncertainty. Avoid inserting unsupported new factual claims.',
+            'retain source facts, caveats and uncertainty. Avoid inserting unsupported new factual claims.'
+            + (_METAPHORS if candidate.get('visual_experiment') == 'metaphor' else ''),
             dict(candidate=candidate, passages=groups, goal=goal), deadline_at=deadline_at)
         if multi:
             passages = _list(result.get('passages'), len(groups), minimum=len(groups))
@@ -779,6 +834,8 @@ class NarrativeLearningEngine:
         original_text = [row['text'] for row in excerpt]
         revised = dict(title='应用写法', text='\n\n'.join(paragraphs), paragraphs=paragraphs,
                        paragraph_ids=[f'revised-paragraph-{index}' for index in range(1, len(paragraphs) + 1)])
+        if candidate.get('visual_experiment') == 'metaphor':
+            revised['visual_routes'] = _routes(result, excerpt)
         original = dict(title='原稿', text='\n\n'.join(original_text), paragraphs=original_text,
                         paragraph_ids=[row['id'] for row in excerpt],
                         start_seconds=excerpt[0]['start_seconds'], end_seconds=excerpt[-1]['end_seconds'])
@@ -818,6 +875,7 @@ class NarrativeLearningEngine:
                 row['motion'] = shot['motion']
         supplied_goal = candidate.get('goal')
         result = self._ask(
+            (_CAMERA if candidate.get('visual_experiment') == 'camera' else '') +
             (MOTION_SCOPE + ' ' if motion else '') +
             'First inspect the actual ordered target images. Draft labels and off-screen narration are not evidence. '
             'The reference candidate describes another subject. Transfer its visual operation and viewing task: '
@@ -857,7 +915,9 @@ class NarrativeLearningEngine:
             observed.append(dict(shot, description=_text(value.get('description'), 1500)))
         expected_factor = result.get('factor')
         source_check(expected_factor in ('order', 'pacing'), 'narrative_validation_factor_invalid', 502)
-        return dict(goal=_text(supplied_goal or result.get('goal'), 1400),
+        camera = ({'camera': _camera(result.get('camera'), shots)}
+                  if candidate.get('visual_experiment') == 'camera' else {})
+        return dict(goal=_text(supplied_goal or result.get('goal'), 1400), **camera,
                     selection_reason=_text(result.get('selection_reason'), 1200),
                     shots=observed, factor=expected_factor)
 
@@ -911,6 +971,10 @@ class NarrativeLearningEngine:
                 'shots': [{key: value for key, value in shot.items() if key != 'preview_image'}
                           for shot in draft.get('shots', [])]}
         answer = self._ask(
+            ('Compare both visual_routes, fidelity to the cited exact claim and limits of each analogy. '
+             if revised.get('visual_routes') else '') +
+            ('Check the camera hypothesis against alternative object motion and the proposed timing test. '
+             if original.get('camera') else '') +
             ('Compare measured handoffs and activity for the two arrangements, using locations from the '
              'respective cut lists. Motion centroids estimate visible change, not actual gaze. '
              if original.get('handoffs') else '') +

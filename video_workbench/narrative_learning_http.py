@@ -37,6 +37,7 @@ class BeginValidation(LibraryRequest):
     replace_pinned_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     group_skill_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     new_use_goal: str | None = Field(default=None, min_length=1, max_length=1200)
+    visual_experiment: Literal['metaphor', 'camera'] | None = None
 
 
 class LinkSkillCase(LibraryRequest):
@@ -131,7 +132,8 @@ def register_narrative_learning_routes(app, *, learning, identity, mutation):
     def begin_validation(library: str, body: BeginValidation, owner=Depends(mutation)):
         return service().begin_validation(owner, library, body.request_id, body.source_id, body.candidate_id,
                                           target_source_id=body.target_source_id, group_skill_id=body.group_skill_id,
-                                          new_use_goal=body.new_use_goal, replace_pinned_id=body.replace_pinned_id)
+                                          new_use_goal=body.new_use_goal, replace_pinned_id=body.replace_pinned_id,
+                                          **({'visual_experiment': body.visual_experiment} if body.visual_experiment else {}))
 
     @router.get('/validations/{validation_id}')
     def get_validation(library: str, validation_id: str, owner=Depends(identity)):

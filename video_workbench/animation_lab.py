@@ -47,6 +47,7 @@ _PUBLIC_URL_FIELDS = frozenset({'preview_url', 'report_url', 'task_url', 'image_
                               'assessment_url', 'source_url', 'picture_url', 'poster_url', 'reference_url', 'receipt_url'})
 _METHOD_UI_PATHS = frozenset({'/', '/index.html', '/method-gallery.html',
                               '/method-gallery.mjs', '/method-comparison.mjs', '/authoring-tools.mjs',
+                              '/learning-trials.mjs', '/visual-craft.mjs', '/picture-series.mjs',
                               '/prompt-inspection.mjs', '/aesthetic-review.mjs',
                               '/method-gallery.css', '/skill-publication.mjs', '/effect-recycle-bin.mjs',
                               '/knowledge.html', '/knowledge.mjs', '/knowledge.css',
@@ -834,6 +835,8 @@ class LabHandler(BaseHTTPRequestHandler):
                         availability=dict(enabled=False, reason='制作执行器尚未配置')))
                     return self._json(dict(value, csrf_token=lab.csrf_token))
                 _require(client is not None, 'animation_method_service_unavailable', 503)
+                if method_pieces == ['api', 'method-lab', 'learning', 'trials']:
+                    return self._json(client.learning_trials(owner))
                 if method_pieces == ['api', 'method-lab', 'knowledge', 'library']:
                     return self._wikiskill_json(dict(client.wikiskill_catalogue(owner), csrf_token=lab.csrf_token,
                         owner_key=sha256(canonical(dict(namespace='wikiskill-library', owner=owner)))))
@@ -1089,6 +1092,12 @@ class LabHandler(BaseHTTPRequestHandler):
                 client = getattr(lab, 'method_client', None)
                 _require(client is not None, 'animation_method_service_unavailable', 503)
                 owner = self.forwarded_user or 'local-developer'
+                if method_pieces == ['api', 'method-lab', 'learning', 'vote']:
+                    return self._json(client.learning_vote(owner, body))
+                if method_pieces == ['api', 'method-lab', 'learning', 'verify-models']:
+                    return self._json(client.learning_verify_models(owner, body))
+                if method_pieces == ['api', 'method-lab', 'learning', 'candidate']:
+                    return self._json(client.learning_candidate(owner, body))
                 if method_pieces == ['api', 'method-lab', 'knowledge', 'library', 'jobs']:
                     return self._wikiskill_json(client.wikiskill_publish(owner, body), 202)
                 if method_pieces == ['api', 'method-lab', 'knowledge', 'library', 'active']:
