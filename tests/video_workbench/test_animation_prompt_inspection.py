@@ -123,7 +123,8 @@ def test_input_is_exact_frozen_document_not_rebuilt_from_current_settings_and_ge
 
 def test_rounds_and_review_candidates_are_linked_by_actual_frozen_operations(work):
     service, _, reviewer, _ = work
-    reviewer.incomplete = True
+    # A second authoring round needs a real defect in the first candidate.
+    reviewer.defect = True
     row = finish(service, start(service, budget=dict(max_rounds=2, max_seconds=300))['id'])
     view = service.prompt_inspection('developer', row['id'])
     assert [op['round'] for op in view['operations'] if op['mode'] == 'create'] == [1, 2]

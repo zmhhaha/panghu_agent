@@ -214,6 +214,9 @@ def test_real_decode_records_presentation_timestamps_aliases_and_original_bytes(
     project, body = start(service, real_mp4)
     frozen = service.inspect('developer', project['id'], project['latest_experiment_id'])['frozen']
     observed = frozen['reference_observation']
+    motion = frozen['reference_motion']
+    assert motion['status'] == 'measured' and motion['sample_count'] == 48
+    assert motion['start_seconds'] == 0 and motion['duration_seconds'] == 2
     assert len(observed['frames']) == 8
     assert observed['coverage']['requested_samples'] == 8
     assert observed['coverage']['unique_presentation_frames'] == 8
@@ -251,7 +254,11 @@ def test_reproduction_and_transfer_preserve_mp4_source_and_actual_visual_inputs(
     transfer = next(doc for doc in author_docs if doc['work_kind'] == 'transfer')
     assert transfer['base_source'] is None and transfer['observation']['frames'] == []
     assert transfer['knowledge_snapshot'] is None and transfer['learned_method'] is not None
+    assert 'motion_guidance' not in transfer['constraints']
     review = reviewer.uploads[0][0]
+    guidance = review['constraints']['motion_guidance']
+    assert guidance['reference']['sample_count'] == guidance['output']['sample_count'] == 48
+    assert guidance['output'] == result['candidates'][0]['motion_evidence']
     assert {row['purpose'] for row in review['observation']['frames']} == {'reference', 'output'}
     submissions = (len(author.submissions), len(reviewer.submissions), len(renderer.calls))
     row = service.catalogue('developer', view='projects')['projects'][0]
@@ -539,6 +546,20 @@ def test_wikiskill_capture_excludes_subthreshold_works_without_changing_learning
     assert service.capture_wikiskill_records('developer') == []
 
 
+def test_cached_video_pairs_use_actual_timestamps_and_do_not_assume_audio(system, real_mp4):
+    from video_workbench.video_learning_analysis import sampled_motion
+    service, _, _, _ = system
+    project, _ = start(service, real_mp4, learn_audio=False)
+    frozen = service.inspect('developer', project['id'], project['latest_experiment_id'])['frozen']
+    assert frozen['reference_motion']['audio_sync']['status'] == 'not_requested'
+    frames = frozen['reference_observation']['frames']
+    evidence = sampled_motion(service.store, list(reversed(frames)))
+    assert evidence['status'] == 'sampled' and len(evidence['pairs']) == len(frames)-1
+    assert evidence['pairs'][0]['start_seconds'] == frames[0]['actual_pts']
+    assert evidence['audio_sync'] == {'status': 'unverified'}
+    assert 'events' not in evidence
+
+
 def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(system, real_mp4):
     service, author, reviewer, renderer = system
     ref, _ = upload(service, real_mp4)
@@ -557,6 +578,9 @@ def test_analysis_is_durable_budgeted_idempotent_and_never_starts_creation(syste
     result = service.advance('developer', analysis['id'])
     assert result['state'] == 'completed', result
     assert result['candidates'][0]['title'] == 'Trajectory changes'
+    assert result['motion_evidence']['status'] == 'measured'
+    assert result['motion_evidence']['audio_sync']['status'] == 'not_requested'
+    assert reviewer.uploads[0][0]['constraints']['motion_guidance']['reference'] == result['motion_evidence']
     assert result['observation']['coverage']['unique_presentation_frames'] <= 24
     assert 'reference_analysis_sampling' not in reviewer.uploads[0][0]['constraints']
     assert result['continuous_motion_verified'] is result['audio_verified'] is False

@@ -12,7 +12,7 @@ const instructionNames={result_requirements:'本轮结果要求',creative_direct
   capability_selection:'能力选择',allowed_engines:'允许使用的画面能力',method_application:'方法应用要求',
   skill_contract:'技能使用要求',duration_seconds:'时长（秒）',width:'宽度',height:'高度',fps:'帧率',
   max_rounds:'最多探索轮数',max_seconds:'时间上限（秒）',creation:'画面创作',motion:'动作编排',
-  base_commission_id:'基于实验',base_candidate_id:'基于样片',retry_of_commission_id:'技术重试原实验',
+  base_commission_id:'基于实验',base_candidate_id:'基于样片',retry_of_commission_id:'技术重试原实验',review_of_commission_id:'补审原实验',
   baseline_demonstration_id:'基准样片',role:'任务角色',content_changes:'内容变化',structural_changes:'结构变化'};
 function readable(value,depth=0) {
   if(typeof value==='string')return value;
@@ -170,7 +170,7 @@ export function createPromptInspection({request,root,clipboard,download,maxInput
     }
     field(doc,host,'允许使用的能力',document.capability_selection);field(doc,host,'实际采用的能力',snapshot.adopted_capabilities);
     field(doc,host,'参考视频与片段',document.reference);
-    const relations=Object.fromEntries(['base_commission_id','base_candidate_id','retry_of_commission_id',
+    const relations=Object.fromEntries(['base_commission_id','base_candidate_id','retry_of_commission_id','review_of_commission_id',
       'baseline_demonstration_id','role','content_changes','structural_changes'].filter(key=>document[key]!==undefined).map(key=>[key,document[key]]));
     if(Object.keys(relations).length)field(doc,host,'继承与迁移关系',relations);
     if(submission.sha256)field(doc,host,'需求快照 SHA-256',submission.sha256);

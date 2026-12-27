@@ -173,6 +173,19 @@ class Element {
 const all = node => [node,...node.children.flatMap(all)];
 const doc = {createElement:tag=>new Element(tag),createDocumentFragment:()=>new Element('fragment')};
 
+test('video analysis distinguishes measured timing, sparse differences and unavailable audio', () => {
+  const analysis = {id:'sample', state:'completed', goal:'观察变化', candidate_segments:[]};
+  const render = report => renderVideoAnalysisDetail(doc, {...analysis, motion_evidence:report}, {root}).textContent;
+  const measured = render({status:'measured', start_seconds:0, duration_seconds:4,
+    coordination:{simultaneous_seconds:1, converging_frames:4, separating_frames:5},
+    events:[{kind:'focus_shift',t:1}], curve:[{t:.25,phase:'build'}],
+    audio_sync:{status:'measured', onsets:1, aligned:1, matches:[{audio:1.1,visual:1,audio_minus_visual_ms:100}]}});
+  assert.match(measured,/多区域同时变化.*增强.*重心转移.*100 毫秒/);
+  const sparse = render({status:'sampled',pairs:[{start_seconds:2,end_seconds:6,focus:[.2,.3],energy:.1,regions:1}]});
+  assert.match(sparse,/区间内的运动和声音未验证.*变化中心.*20%/);
+  assert.doesNotMatch(sparse,/声音起点/);
+});
+
 function videoFormDocument() {
   // Load the shipping form's controls and reset values, so changing the HTML
   // without the actual mounted submission flow cannot satisfy this regression.

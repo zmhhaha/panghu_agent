@@ -148,6 +148,11 @@ TERMINAL = frozenset({"completed", "needs_input", "failed", "cancelled", "timed_
 EVENT_TYPES = frozenset({"job.queued", "job.starting", "job.running", "job.cancelling",
                          "job.completed", "job.needs_input", "job.failed", "job.cancelled",
                          "job.timed_out", "job.quarantined", "engine.progress"})
+EFFECT_JOB_PROFILES = frozenset({
+    "video.animation-method-author.v1", "video.animation-method-author.v2",
+    "video.animation-method-review.v1", "video.animation-method-review.v2",
+    "video.animation-collaboration.v1",
+})
 _CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _RESOURCE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -539,9 +544,38 @@ class Store(FileStoreMixin):
             self._event(conn, row, "job.queued")
             return _job(row), True
 
+    def _job_detail(self, conn, row):
+        """Project existing timestamps only for an authorized effect-lab job."""
+        job = _job(row)
+        if row["request"].get("profile") not in EFFECT_JOB_PROFILES or not row["attempt_id"]:
+            return job
+        names = {"job.starting": "starting_at", "job.running": "running_at"}
+        if row["state"] in TERMINAL and row["state"] != "quarantined":
+            names["job." + row["state"]] = "terminal_at"
+        timing = {}
+        for event, stamp in conn.execute(select(events.c.type, events.c.created_at).where(
+                events.c.job_id == row["id"], events.c.type.in_(names)).order_by(events.c.seq.desc()).limit(3)):
+            timing.setdefault(names[event], stamp)
+            if event == "job.starting":
+                break
+        if row["state"] in {"completed", "needs_input"}:
+            table = self.file_tables["manifests"]
+            timing["manifest_at"] = conn.execute(select(table.c.created_at).where(
+                table.c.job_id == row["id"])).scalar_one_or_none()
+        # The optional proxy registers this table. Never select request/response
+        # bytes, hashes, billing data, or claim a completion time it does not track.
+        table = metadata.tables.get("agent_model_requests")
+        if table is not None:
+            first, last = conn.execute(select(func.min(table.c.created_at), func.max(table.c.created_at))
+                .where(table.c.attempt_id == row["attempt_id"])).one()
+            if first is not None:
+                timing.update(first_request_at=first, last_request_at=last)
+        job["effect_timing"] = timing
+        return job
+
     def get_job(self, tenant, caller, job_id):
         with self._tx() as conn:
-            return _job(self._find(conn, job_id, tenant, caller))
+            return self._job_detail(conn, self._find(conn, job_id, tenant, caller))
 
     def events(self, tenant, caller, job_id, after=0, limit=100):
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:

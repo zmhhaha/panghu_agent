@@ -198,7 +198,8 @@ def test_retry_retains_original_trusted_runtime_and_replay_keeps_its_snapshot(wo
 @pytest.mark.parametrize('failed_stage', ['creator', 'render', 'review'])
 def test_retry_repairs_only_the_later_failed_round_without_repaying_a_completed_review(work, failed_stage):
     service, creator, reviewer, renderer = work
-    reviewer.incomplete = True
+    # Only a confirmed defect now calls for a second creation strategy.
+    reviewer.defect = True
     original = start(service, budget=dict(max_rounds=2, max_seconds=300))
     failed_operation = None
     for _ in range(80):
@@ -218,7 +219,7 @@ def test_retry_repairs_only_the_later_failed_round_without_repaying_a_completed_
     old = service.commissions.get('developer', original['id'])
     assert len([op for op in old['operations'] if op['stage'] == 'review' and op['status'] == 'completed']) == 1
     calls = len(creator.submissions), len(renderer.calls), len(reviewer.submissions)
-    reviewer.incomplete = False
+    reviewer.defect = False
     retried = retry(service, original['id'])
     completed = finish(service, retried['id'])
     assert completed['state'] == 'completed'

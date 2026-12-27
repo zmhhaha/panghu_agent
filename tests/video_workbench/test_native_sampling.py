@@ -143,13 +143,20 @@ def test_method_native_sampling_preserves_short_clip_policy_and_reads_retained_b
     stream=io.BytesIO();Image.new('RGB',(32,18),(20,30,40)).save(stream,format='JPEG')
     raw=stream.getvalue();rows=[]
     for index in range(3):
-        name=str(index)+'.jpg';(directory/name).write_bytes(raw);rows.append(dict(name=name))
+        name=str(index)+'.jpg';(directory/name).write_bytes(raw)
+        rows.append(dict(name=name,sha256=hashlib.sha256(raw).hexdigest()))
     (directory.parent/'render-receipt.json').write_bytes(canonical_bytes(dict(frame_count=3,frames=rows)))
     reference=renderer.prepare_sampling('owner','render',max_frames=12)
     manifest=renderer.sampling_service.get('owner',reference['operation_id'])
     assert manifest['policy']['strategy']=='method_uniform'
     assert len(manifest['frames'])==1 and manifest['frames'][0]['timestamp_seconds']==0
+    early = renderer.prepare_sampling('owner', 'render', max_frames=2, indices=[0, 1])
+    late = renderer.prepare_sampling('owner', 'render', max_frames=2, indices=[1, 2])
+    assert len({reference['operation_id'], early['operation_id'], late['operation_id']}) == 3
+    assert [row['timestamp_seconds'] for row in renderer.read_sampling('owner',late)] == [1/24, 2/24]
+    assert renderer.sampling_service.get('owner', early['operation_id'])['policy']['indices'] == [0, 1]
     (directory/'0.jpg').write_bytes(b'old renderer file changed after frozen sampling')
+    assert renderer.prepare_sampling('owner', 'render', max_frames=2, indices=[0, 1]) == early
     retry_deadline=manifest['deadline_at']+2200
     assert renderer.prepare_sampling('owner','render',max_frames=12,deadline_at=retry_deadline)==reference
     assert renderer.sampling_service.get('owner',reference['operation_id'])==manifest
@@ -239,7 +246,8 @@ def test_video_analysis_uses_shared_sampling_for_overview_and_stopped_role_detai
     assert len(remote.reads)==before
 
 
-def test_complete_effect_uses_original_opinion_with_native_and_model_input_sampling(tmp_path,monkeypatch):
+@pytest.mark.parametrize("timed", [False, True])
+def test_complete_effect_uses_original_opinion_with_native_and_model_input_sampling(tmp_path,monkeypatch,timed):
     import json
     from video_workbench import animation_method_renderer as module
     from video_workbench.animation_method_service import AnimationMethodService
@@ -281,7 +289,8 @@ def test_complete_effect_uses_original_opinion_with_native_and_model_input_sampl
             return receipt(document['observation']['frames'],files)
         monkeypatch.setattr(reviewer,'model_frame_receipt',actual_receipt)
         service=AnimationMethodService(directory/'effect',author_gateway=author,review_gateway=reviewer,renderer=renderer)
-        created=begin(service,duration_seconds=1,use_wikiskill=False)
+        options = dict(criteria=[dict(id='blink', description='0.25 秒和 0.375 秒，末帧保持完整')]) if timed else {}
+        created=begin(service,duration_seconds=1,use_wikiskill=False,**options)
         completed=end(service,created['id'])
         assert completed['state']=='completed',completed
         run=service.commissions.get('developer',created['id'])
@@ -289,6 +298,14 @@ def test_complete_effect_uses_original_opinion_with_native_and_model_input_sampl
         assert opinion['input']['schema']=='video.animation-method-input.v1'
         assert opinion['result']['schema']=='video.animation-method-result.v1'
         assert len(opinion['input']['observation']['frames'])==12
+        policy = opinion['input']['constraints'].get('review_sampling')
+        if timed:
+            assert opinion['input']['criteria'] == options['criteria']
+            frames = {row['frame_id']:row for row in opinion['input']['observation']['frames']}
+            targets = policy['criteria'][0]['targets']
+            assert [frames[t['candidate']]['timestamp_seconds'] for t in targets] == [6/24, 9/24, 23/24]
+        else:
+            assert policy is None
         result=deepcopy(opinion['result']['review']);result.pop('preferred_candidate_id')
         outcomes.append((run['stop_reason'],result))
         if enabled:

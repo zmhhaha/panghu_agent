@@ -1316,10 +1316,18 @@ class MethodAnimationRenderer:
                  'animation_method_render_media_unavailable', 404)
         return self._directory(operation_id) / 'work/output.mp4'
 
-    def frames(self, operation_id, max_frames=12):
+    def review_frame_sizes(self, operation_id, expected_media_sha256):
+        """Inventory for ordinary effect review. Spatial captures have no dense JPEG clock."""
+        _, receipt, spatial = self._gallery_receipt(operation_id, expected_media_sha256)
+        if spatial:
+            return None
+        return [row['bytes'] for row in receipt['frames'][:receipt['frame_count']]]
+
+    def frames(self, operation_id, max_frames=12, *, indices=None):
         from .scene_space_renderer import scene_renderer
         spatial=scene_renderer(self)
         if spatial.lookup(operation_id) is not None:
+            _require(indices is None, 'animation_method_sampling_frame_set_changed', 409)
             return spatial.frames(operation_id,max_frames=max_frames)
         _require(type(max_frames) is int and 1 <= max_frames <= 24,
                  'animation_method_render_frame_budget_invalid', 422)
@@ -1329,13 +1337,14 @@ class MethodAnimationRenderer:
         root = self._directory(operation_id) / 'work'
         receipt, _ = _json(root / 'render-receipt.json')
         count = receipt['frame_count']
-        from .visual_sampling import uniform_indices
-        indices = uniform_indices(count, max_frames)
+        from .visual_sampling import select_indices
+        indices = select_indices('explicit' if indices is not None else 'method_uniform',
+                                 count, max_frames, indices=indices)
         return [dict(timestamp_seconds=index / 24, mime='image/jpeg',
                      raw=_read(root / 'frames' / receipt['frames'][index]['name'], 4 * 1024 * 1024))
                 for index in indices]
 
-    def prepare_sampling(self, owner, operation_id, max_frames=12, *, deadline_at=None):
+    def prepare_sampling(self, owner, operation_id, max_frames=12, *, deadline_at=None, indices=None):
         """Explicit advance-only registration of verified native frame bytes."""
         service = self.sampling_service
         if service is None:
@@ -1343,6 +1352,7 @@ class MethodAnimationRenderer:
         from .scene_space_renderer import scene_renderer
         spatial = scene_renderer(self)
         if spatial.lookup(operation_id) is not None:
+            _require(indices is None, 'animation_method_sampling_frame_set_changed', 409)
             return spatial.prepare_sampling(owner, operation_id, max_frames=max_frames,
                                             deadline_at=deadline_at)
         result = self.lookup(operation_id)
@@ -1361,19 +1371,24 @@ class MethodAnimationRenderer:
         policy = dict(strategy='method_uniform', frame_count=receipt['frame_count'], max_frames=max_frames,
                       fps=24, origin='native_renderer_jpeg', quality='original_render_receipt',
                       selection_scope='legacy_round_grid_without_short_clip_coverage_expansion')
+        from .visual_sampling import select_indices
+        if indices is not None:
+            policy.update(strategy='explicit', indices=list(indices), selection_scope='effect_criteria_v1')
+        selected = select_indices(policy['strategy'], receipt['frame_count'], max_frames, indices=indices)
 
         def provider(actual_owner, selected_source, selected_policy, check):
             _require(actual_owner == owner and selected_source == source and selected_policy == policy,
                      'animation_method_sampling_binding_changed', 409)
-            frames = self.frames(operation_id, max_frames=max_frames)
-            from .visual_sampling import uniform_indices
-            indices = uniform_indices(receipt['frame_count'], max_frames)
+            frames = self.frames(operation_id, max_frames=max_frames, indices=selected)
             values = []
-            for index, row in zip(indices, frames):
+            for index, row in zip(selected, frames):
                 check()
+                if indices is not None:
+                    _require(hashlib.sha256(row['raw']).hexdigest() == receipt['frames'][index]['sha256'],
+                             'animation_method_render_frame_changed', 409)
                 values.append(dict(row, frame_id='native-' + str(index), absolute_frame=index,
                     evidence_kind='native_renderer_jpeg', clock_basis='absolute_renderer_frame'))
-            _require(len(values) == len(indices), 'animation_method_sampling_frame_set_changed', 409)
+            _require(len(values) == len(selected), 'animation_method_sampling_frame_set_changed', 409)
             return dict(source=source, frames=values)
 
         sampling_id = 'native-' + digest(dict(owner=owner, source=source, policy=policy))

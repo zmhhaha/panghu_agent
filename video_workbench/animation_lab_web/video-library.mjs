@@ -771,6 +771,46 @@ export function renderVideoAnalysisCard(doc, analysis, {reference = null, histor
     button(doc, '查看分析与候选', () => onOpen(analysis.id)));
   article.append(body); return article;
 }
+function motionDetails(doc, parent, label, report) {
+  if (!report) return;
+  const panel = el(doc, 'details', 'technical-details');
+  panel.append(el(doc, 'summary', '', label + ' · 运动与节奏'));
+  const line = value => panel.append(el(doc, 'p', 'small muted', value));
+  const seconds = value => Number(value).toFixed(2) + ' 秒';
+  if (report.status === 'sampled') {
+    line('仅比较已抽取的画面。时间为原片时间，区间内的运动和声音未验证。');
+    for (const pair of rows(report.pairs)) {
+      const [x, y] = rows(pair.focus);
+      const focus = Number.isFinite(x) && Number.isFinite(y)
+        ? '，变化中心位于画面宽 ' + Math.round(x*100) + '%、高 ' + Math.round(y*100) + '% 处' : '';
+      line(seconds(pair.start_seconds) + ' 至 ' + seconds(pair.end_seconds)
+        + ' · 差异强度 ' + Number(pair.energy).toFixed(4) + focus + '，变化区域 ' + pair.regions + ' 个');
+    }
+  } else if (report.status === 'measured') {
+    const coord = report.coordination || {};
+    line('从 ' + seconds(report.start_seconds) + ' 起分析 ' + seconds(report.duration_seconds)
+      + '，下列时间相对片段起点。多区域同时变化 ' + seconds(coord.simultaneous_seconds)
+      + '，靠近 ' + coord.converging_frames + ' 帧，分离 ' + coord.separating_frames + ' 帧。');
+    const phases = {hold:'停顿', build:'增强', release:'减弱', sustain:'持续'};
+    line('节奏变化　' + rows(report.curve).map(p => seconds(p.t) + ' ' + (phases[p.phase] || '变化')).join(' · '));
+    const events = {onset:'启动', hold:'停顿', abrupt_change:'画面急变', multiple_regions:'多区域运动',
+      possible_overlap:'可能重叠', focus_shift:'重心转移', direction_reversal:'运动反向'};
+    if (rows(report.events).length) line('复核时点　' + report.events.map(e => seconds(e.t)
+      + ' ' + (events[e.kind] || '变化')).join(' · '));
+    const audio = report.audio_sync || {};
+    if (audio.status === 'measured') {
+      line('声音起点 ' + audio.onsets + ' 处，其中 ' + audio.aligned
+        + ' 处附近有画面变化峰值。正值表示声音较晚，负值表示声音较早。');
+      for (const match of rows(audio.matches)) line('声音 ' + seconds(match.audio)
+        + (Number.isFinite(match.visual) ? ' · 画面 ' + seconds(match.visual)
+          + ' · ' + match.audio_minus_visual_ms + ' 毫秒' : ' · 附近无可配对的画面变化'));
+    } else line(({silent:'未检测到明显声音。', no_audio:'没有音轨。', not_requested:'未分析音轨。'})[audio.status]
+      || '音频证据不足。');
+    for (const note of rows(report.limitations)) line(note);
+  } else line('没有足够的可测画面。');
+  parent.append(panel);
+}
+
 export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null, locked = false,
   history = [analysis], historyPage = null, onHistoryPage = () => {}, onSelectAnalysis = () => {},
   onBack = () => {}, onStop = () => {}, onConfigure = null, onChoose = () => {}, backLabel = '返回视频学习库'} = {}) {
@@ -779,6 +819,7 @@ export function renderVideoAnalysisDetail(doc, analysis, {root, reference = null
   intro.append(el(doc, 'p', 'eyebrow', '参考视频分析'), el(doc, 'h1', '', reference?.file_name || '参考视频分析'),
     el(doc, 'p', 'muted', analysis.goal)); header.append(intro);
   fragment.append(button(doc, backLabel, onBack), header);
+  motionDetails(doc, fragment, '参考分析', analysis.motion_evidence);
   const attempts = stateKey(el(doc, 'details', 'technical-details video-analysis-history'), analysisHistoryKey(analysis));
   attempts.append(el(doc, 'summary', '', '分析历史（' + (historyPage?.total ?? history.length) + ' 次）'));
   const historyList = el(doc, 'ol', 'video-history');
@@ -932,6 +973,8 @@ export function renderVideoDetail(doc, project, {root, selection = null, onSelec
     videoUrl ? '由 Agent 源码经 HyperFrames 渲染的完整片段。' : '源码与视频分别保存；尚未渲染的源码不能作为画面验收结果。', root,
     null, playbackKey('output'));
   work.append(referenceFigure, outputFigure); fragment.append(work);
+  motionDetails(doc, fragment, '参考片段', current?.frozen?.reference_motion);
+  motionDetails(doc, fragment, '当前作品', candidate?.motion_evidence);
   const comparison = comparisonControls(doc, referenceFigure, outputFigure, segment, playbackKey('comparison-time')); if (comparison) fragment.append(comparison);
   if (candidate) {
     const actions = el(doc, 'div', 'video-result-links');

@@ -39,6 +39,8 @@ from .animation_method_research import METHOD_SCHEMA, REMOVAL_SCHEMA, validate_c
 from .animation_method_renderer import PUBLIC_RENDER_FAILURE_CODES, public_render_failure_code
 from .animation_method_trash import AnimationMethodTrash, serialized_library_mutation
 from .effect_classified_review import EffectClassifiedReviewMixin
+from . import effect_review_recovery as recovery
+from . import effect_creator_recovery
 
 
 _RENDER_FAILURE_MESSAGE = '画面运行检查未通过；保留失败证据，不自动重试'
@@ -46,6 +48,11 @@ _EXECUTION_FAILURE_MESSAGE = '执行失败；保留已有结果与原任务，�
 _MANIM_FAILURE_MESSAGE = 'Manim资源创作已停止；保留原操作和证据，不自动重试'
 _SAMPLING_FAILURE_MESSAGE = '自动审阅的画面采样或证据校验失败，保留原样片，未提交审阅。'
 _STAGE_FAILURES = {
+    'animation_method_review_model_error': '审阅模型调用失败，保留已生成的样片，可仅重试审阅。',
+    'effect_review_retry_blocked': '原片或审阅输入校验失败，已停止重试。请先恢复原始资源。',
+    'animation_method_creator_checkpoint_changed': '创作输入与原有断点不一致，未提交新的模型任务。',
+    'animation_method_creator_model_error': '创作 Agent 报告模型执行错误，未交付完整结果。请核对恢复步骤后再提交技术重试。',
+    'animation_method_creator_budget_exhausted': '创作 Agent 已用完模型调用额度，未交付完整结果。可按已保存的输入重新执行失败步骤。',
     'animation_method_creator_timeout': '创作 Agent 已到执行时限，未交付可用的创作结果。',
     'animation_method_review_timeout': '自动审阅已超时，保留已生成的样片，未作质量判定。',
     'animation_method_creator_output_invalid': '创作 Agent 输出未通过格式或内容校验。',
@@ -63,11 +70,17 @@ _STAGE_FAILURES = {
 
 
 def _agent_failure(stage, job):
+    if stage == 'review' and job.get('error_code') == 'model_error':
+        return 'animation_method_review_model_error'
     if stage in ('creator', 'review'):
         if job['state'] == 'timed_out' or job.get('error_code') == 'deadline_exceeded':
             return 'animation_method_' + stage + '_timeout'
         if job.get('error_code') == 'worker_output_invalid':
             return 'animation_method_' + stage + '_output_invalid'
+        if stage == 'creator' and job.get('error_code') == 'model_error':
+            return 'animation_method_creator_model_error'
+        if stage == 'creator' and job.get('error_code') == 'model_budget_exhausted':
+            return 'animation_method_creator_budget_exhausted'
     return 'animation_method_agent_failed'
 
 
@@ -95,6 +108,8 @@ def _public_failure(run):
     code = summary.get('code') if type(summary) is dict else None
     if message == _SAMPLING_FAILURE_MESSAGE:
         return message, 'animation_method_review_sampling_failed'
+    if code in ('effect_review_retry_blocked','animation_method_creator_checkpoint_changed'):
+        return _STAGE_FAILURES[code], code
     if message == _MANIM_FAILURE_MESSAGE and type(code) is str:
         from .lab_resource_stage import PUBLIC_MANIM_FAILURE_CODES
         if code in PUBLIC_MANIM_FAILURE_CODES:
@@ -212,6 +227,8 @@ def _candidates(run):
     baseline = run['frozen'].get('base_candidate') or run.get('retry_base_candidate')
     if baseline and not any(row['id'] == baseline['id'] for row in rows):
         rows.insert(0, baseline)
+    if run['frozen'].get('review_baseline'):
+        rows.insert(0, run['frozen']['review_baseline'])
     return rows
 
 
@@ -239,7 +256,7 @@ def _gallery_review_commission(view, by_id):
         if run['state'] != 'completed' or not run.get('reviews'):
             continue
         reviewed = {review['candidate_id'] for review in run['reviews']}
-        for candidate in run['candidates']:
+        for candidate in (_candidates(run) if item['kind'] == 'evidence_review' else run['candidates']):
             if candidate['id'] not in reviewed:
                 continue
             if candidate['id'] == sample['id']:
@@ -429,6 +446,8 @@ def _effect_views(runs, demonstrations, memberships=(), deletions=(), separation
         parent, issue = None, None
         fresh = frozen.get('creation_mode') == 'fresh'
         kinds[identity] = 'retry' if retry else 'fresh' if fresh else 'continuation' if base else 'transfer' if transfer else 'original'
+        if frozen.get('review_origin'):
+            kinds[identity] = 'evidence_review'
         if fresh and not retry:
             parent = frozen.get('effect_id')
             if base or baseline or transfer or not parent:
@@ -592,6 +611,7 @@ def _effect_views(runs, demonstrations, memberships=(), deletions=(), separation
             base_commission_id=run['frozen'].get('base_commission_id'),
             retry_of_commission_id=run['frozen'].get('retry_of_commission_id'),
             stop_reason=run['stop_reason'], created_at=run['created_at'],
+            **recovery.view(run),
             **_sample_engine(next((item for item in _candidates(run)
                 if item['id'] == run['best_candidate_id']), None), samples)) for run in reversed(members)]
         issues = sorted({issue for run in members for issue in (
@@ -1094,6 +1114,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             row = dict(id=run['id'], title=run['title'], goal=run['frozen']['goal'],
                        request_id=run['request_id'], state=run['state'], best_candidate_id=run['best_candidate_id'],
                        best_candidate=best, stop_reason=run['stop_reason'], deletion=deletion[run['id']], **engine)
+            row.update(recovery.view(run))
             rows.append(row)
         return dict(schema='video.animation-method-lab.v1', effects=effects, commissions=rows,
                     availability=dict(enabled=self.author is not None and self.reviewer is not None
@@ -1229,6 +1250,36 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             execution=[{k: op.get(k) for k in ('id', 'stage', 'status', 'job_id', 'error',
                 'reused_from', 'artifact_operation_id')}
                        for op in run['operations']])
+        detail.update(self.commissions.dispatch_detail(run))
+        detail.update(recovery.view(run))
+        if run['frozen'].get('review_origin'):
+            detail['review_of_commission_id'] = run['frozen']['review_origin']['commission_id']
+        attempts = [item for item in all_runs
+                    if item['frozen'].get('review_origin', {}).get('commission_id') == commission_id]
+        # Gallery summaries omit operations. Only fetch the one possible
+        # interrupted attempt before offering another review.
+        used = bool(attempts)
+        if (len(attempts) == 1 and attempts[0].get('stop_reason') == 'needs_evidence'
+                and not attempts[0].get('reviews')):
+            used = not recovery.interrupted_delivery(self.commissions.get(owner, attempts[0]['id']))
+        detail['can_recheck_evidence'] = not used and recovery.can_recheck(run)
+        failed_review = recovery.failed_review(run)
+        if failed_review and not recovery.retry_available(recovery.root_review(run, failed_review), all_runs):
+            detail['can_retry'] = False
+        if used:
+            detail['evidence_reason'] = 'recheck_used'
+        if run['frozen'].get('review_origin') or detail.get('evidence_state') == 'needs_evidence':
+            detail['can_retry'] = False
+        creator_info = effect_creator_recovery.checkpoint_info(run)
+        temporal = [dict(operation_id=op['id'], **deepcopy(op['input']['constraints']['learning_motion']))
+                    for op in run['operations'] if op['stage'] == 'review' and
+                    op['input'].get('constraints', {}).get('learning_motion')]
+        if temporal:
+            detail['motion_reviews'] = temporal
+        if run['frozen'].get('review_only'):
+            detail['review_only'] = True
+        if creator_info:
+            detail['creator_recovery'] = creator_info
         if separated_anchor:
             detail['effect']['separation'] = deepcopy(effect['separation'])
             detail['execution_title'] = run['title']
@@ -1273,12 +1324,16 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
 
     @serialized_library_mutation
     def start(self, owner, body, *, _submission_snapshot=None, _picture_origin=None):
+        if type(body) is dict and 'review_of_commission_id' in body:
+            from .animation_prompt_inspection import submission_snapshot
+            _require(_picture_origin is None and _submission_snapshot is None)
+            return recovery.start_historical(self, owner, body, submission_snapshot(body))
         fields = {'request_id', 'title', 'goal', 'reference', 'duration_seconds', 'budget',
                   'base_commission_id', 'base_candidate_id', 'feedback', 'criteria', 'method_versions',
                   'role', 'baseline_demonstration_id', 'structural_changes', 'retry_of_commission_id',
                   'research_record_ids', 'content_changes', 'resource_authoring', 'collaboration', 'capability_selection',
                   'creation_mode', 'effect_id', 'use_wikiskill', 'problem_summary', 'renderer_rebind', 'review_contract',
-                  'drawing_library'}
+                  'drawing_library', 'review_only'}
         if type(body) is dict and body.get('baseline_demonstration_id'):
             self.trash.require_demonstrations_visible(owner, [body['baseline_demonstration_id']])
         _require(type(body) is dict and {'request_id', 'budget'} <= set(body)
@@ -1311,21 +1366,41 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if previous_request is not None:
             self._get_visible_commission(owner, previous_request['id'])
         retry_source = None
+        recheck = body.get('review_only') is True
+        _require('review_only' not in body or recheck and 'retry_of_commission_id' in body
+                 and 'renderer_rebind' not in body, 'animation_method_recheck_invalid')
         _require('renderer_rebind' not in body or (body.get('renderer_rebind') == 'current-admitted'
             and 'retry_of_commission_id' in data), 'animation_method_renderer_rebind_invalid')
         if 'retry_of_commission_id' in data:
             retry_fields = {'request_id', 'retry_of_commission_id', 'budget'}
+            if recheck:
+                retry_fields.add('review_only')
             if 'renderer_rebind' in body:
                 retry_fields.add('renderer_rebind')
             _require(set(body) == retry_fields,
                      'animation_method_retry_creative_contract_changed', 409)
             retry_source = (self.commissions.get(owner, data['retry_of_commission_id'])
                 if previous_request is not None else self._get_visible_commission(owner, data['retry_of_commission_id']))
-            _require(retry_source['state'] in {'failed', 'cancelled'} and all(
+            if recheck:
+                _require(retry_source['state'] == 'completed' and len(retry_source['candidates']) == 1
+                    and len(retry_source['reviews']) == 1 and not retry_source['frozen'].get('collaboration')
+                    and not retry_source['frozen'].get('resource_planning')
+                    and not retry_source['frozen'].get('render_context_binding')
+                    and not retry_source['frozen'].get('base_commission_id')
+                    and self._effect_review_binding(retry_source) is None
+                    and type(data['budget']) is dict and data['budget'].get('max_rounds') == 1
+                    and any(cr['status'] == 'insufficient_evidence' for cr in retry_source['reviews'][0]['criteria_results']),
+                    'animation_method_recheck_unavailable', 409)
+            _require((recheck or retry_source['state'] in {'failed', 'cancelled'}) and all(
                 op['status'] in OP_TERMINAL for op in retry_source['operations']),
                 'animation_method_retry_not_available', 409)
+            _require(not retry_source['frozen'].get('review_origin') and
+                     recovery.view(retry_source).get('evidence_state') != 'needs_evidence',
+                     'effect_review_retry_blocked', 409)
+            if previous_request is None:
+                effect_creator_recovery.validate_checkpoint(retry_source, self._protocol(retry_source))
             for key, value in data.items():
-                if key in {'budget', 'retry_of_commission_id', 'renderer_rebind'}:
+                if key in {'budget', 'retry_of_commission_id', 'renderer_rebind', 'review_only'}:
                     continue
                 _require(value == retry_source['frozen'].get(key),
                     'animation_method_commission_idempotency_conflict' if previous_request else
@@ -1335,6 +1410,17 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             data = {key: deepcopy(value) for key,value in retry_source['frozen'].items()
                     if key != 'base_candidate'}
             data.update(budget=budget, retry_of_commission_id=retry_id)
+            failed = recovery.failed_review(retry_source)
+            if failed and retry_source['candidates'] and 'renderer_rebind' not in body:
+                if previous_request is not None:
+                    if 'review_checkpoint' in previous_request['frozen']:
+                        data['review_checkpoint'] = previous_request['frozen']['review_checkpoint']
+                else:
+                    parent = recovery.verify_parent(self, owner, retry_source, failed['id'], completed=False)
+                    data['review_checkpoint'] = dict(recovery.binding(parent),
+                        root_id=recovery.root_review(retry_source, parent))
+            if recheck:
+                data['review_only'] = True
             if 'renderer_rebind' in body:
                 from .animation_renderer_rebind import freeze_binding
                 _require(type(budget) is dict and budget.get('max_rounds') == 1,
@@ -1901,7 +1987,26 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         self.commissions.reuse_render(owner, operation['id'], render['id'])
         return True
 
+    def _reserve_creator(self, owner, run, mode, key, **options):
+        _require(not run['frozen'].get('review_only'), 'animation_method_recheck_missing_checkpoint', 409)
+        document = self._document(owner, run, mode, **options)
+        previous_id = run['frozen'].get('retry_of_commission_id')
+        if previous_id is not None:
+            previous = self.commissions.get(owner, previous_id)
+            try:
+                document = effect_creator_recovery.restore_input(previous, document, key, self._protocol(run))
+            except ServiceError as error:
+                if error.status >= 500:
+                    raise
+                code = 'animation_method_creator_checkpoint_changed'
+                self.commissions.stop(owner, run['id'], 'failed', dict(
+                    message=_STAGE_FAILURES[code], code=code, reason=error.code))
+                return
+        self.commissions.reserve(owner, run['id'], 'creator', document, key)
+
     def _retry_creator_already_reviewed(self, owner, run, authored):
+        if run['frozen'].get('review_only'):
+            return False
         origin = authored.get('reused_from')
         if not origin or origin['commission_id'] != run['frozen'].get('retry_of_commission_id'):
             return False
@@ -2115,12 +2220,59 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         options = dict(drawing_libraries=libraries) if libraries else {}
         return self.library_adapter.laboratory_snapshot(owner, frozen['library_binding'], **options)
 
-    def _document(self, owner, run, mode, *, base=None, feedback='', frames=None, comparison=None):
-        active_protocol = self._protocol(run)
+    @staticmethod
+    def _review_plan(run):
         plan = next((op['result'] for op in run['operations'] if (op['input'].get('mode') == 'plan'
                      or op['input'].get('phase') == 'plan')
                      and op['status'] == 'completed'), None)
-        standards = run['frozen'].get('criteria') or (plan['criteria'] if plan else [])
+        return plan, run['frozen'].get('criteria') or (plan['criteria'] if plan else [])
+
+    def _review_frames(self, owner, run, best, candidate, standards):
+        from .effect_criterion_frames import FPS, OVERVIEW, criterion_times, review_coverage, review_indices
+        targets = [best, candidate] if best else [candidate]
+        renders = [self._artifact_operation_id(owner, t['operation_id']) for t in targets]
+        times = criterion_times(standards)
+        duration = run['frozen'].get('duration_seconds', 18)
+        counts = {t['id']: round(t['media'].get('duration_seconds', duration) * FPS) for t in targets}
+        selections = [None] * len(targets)
+        inventory = getattr(self.renderer, 'review_frame_sizes', None)
+        if times and inventory:
+            sizes = [inventory(op, t['media']['sha256']) for op, t in zip(renders, targets)]
+            for t, rows in zip(targets, sizes):
+                if rows is not None:
+                    counts[t['id']] = len(rows)
+            if all(rows is not None for rows in sizes):
+                if len(set(counts.values())) == 1:
+                    selections = [review_indices(times, sizes)] * len(targets)
+                else:
+                    # A changed duration has its own last frame. Split the budget,
+                    # never pass the candidate's final index off as the baseline's.
+                    selections = [review_indices(times, [rows], shares=2) for rows in sizes]
+
+        entries, files = [], {}
+        prepare = getattr(self.renderer, 'prepare_sampling', None)
+        for target, op, indices in zip(targets, renders, selections):
+            options = dict(max_frames=OVERVIEW) if indices is None else dict(max_frames=len(indices), indices=indices)
+            reference = prepare(owner, op, deadline_at=run['deadline_at'], **options) if prepare else None
+            frames = (self.renderer.read_sampling(owner, reference) if reference else
+                      self.renderer.frames(op, **options))
+            if 'indices' in options:
+                _require([f['timestamp_seconds'] for f in frames] == [i / FPS for i in options['indices']],
+                         'animation_method_sampling_frame_set_changed', 409)
+            role = 'baseline' if target is best else 'candidate'
+            for index, frame in enumerate(frames):
+                name = f'frame-{role}-{index}.jpg'
+                raw = frame['raw']
+                entries.append(dict(frame_id=role[0] + str(index), file_name=name,
+                    sha256=hashlib.sha256(raw).hexdigest(), timestamp_seconds=frame['timestamp_seconds'],
+                    candidate_id=target['id'], media_sha256=target['media']['sha256']))
+                files[name] = raw
+        comparison = dict(candidate_id=candidate['id'], baseline_candidate_id=best['id'] if best else None)
+        return entries, files, review_coverage(times, counts, entries, comparison)
+
+    def _document(self, owner, run, mode, *, base=None, feedback='', frames=None, comparison=None, coverage=None):
+        active_protocol = self._protocol(run)
+        plan, standards = self._review_plan(run)
         if run['frozen'].get('creation_mode') == 'fresh' and base and base.get('id') not in {
                 row['id'] for row in run.get('candidates', [])} | {
                 (run.get('retry_base_candidate') or {}).get('id')}:
@@ -2238,6 +2390,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 source=None, review=None, sound_events=[],
                 instruction=(
                     'Plan criteria and reusable methods only. Return source=null, review=null and sound_events=[]. '
+                    'For a specific visual instant, write its clip time explicitly in seconds (e.g. 1.25 s) '
+                    'in the criterion. Use at most 12 distinct instants for paired comparisons. '
                     'Every criterion id must match [a-z][a-z0-9_.-]{0,99}: use lowercase ids such as c1, '
                     'never uppercase C1. If input criteria are supplied, copy them exactly without changes. '
                     'Each method applicability must be one nonempty string, not a list or object. '
@@ -2245,6 +2399,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     'criterion objects with identical ids, descriptions and optional fields; do not invent '
                     'method-only standards or rewrite them. Respect any method_application requirements.'))
         if mode == 'review':
+            if coverage:
+                document['constraints']['review_sampling'] = coverage
             pair = {value for value in (comparison or {}).values() if type(value) is str}
             preferences = [row for row in self._feedback(owner, run['id'])
                 if row.get('kind') == 'preference' and not row.get('withdrawn')
@@ -2323,6 +2479,14 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                         'The snapshot is an immutable published release or empty knowledge policy. '
                         'Return knowledge_proposals=[]; preserve new reusable experience in your method draft. '
                         'Do not invent editable working-Wiki pages or evidence.')
+        if mode in ('plan', 'create'):
+            # The method author profile allows at most eight requests per attempt.
+            # A successful write still needs a final turn to close the tool loop.
+            document['constraints']['author_delivery'] = (
+                'After reading the inputs, write one complete output.json promptly. '
+                'Keep at least one model turn for the final answer after the last tool result. '
+                'Avoid progress reports and extra tool calls. If the checker reports errors, '
+                'address all of them together. After a successful write, finish immediately.')
         active_protocol.validate_input(document)
         return document
 
@@ -2417,6 +2581,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     self.commissions.mark_unknown(owner, operation['id'])
                     return
                 self.commissions.mark_submitted(owner, operation['id'], job['job_id'])
+                self.commissions.observe_agent(owner, operation['id'], job)
                 return
         if operation.get('job_id'):
             job = gateway.poll(operation['job_id'])
@@ -2430,6 +2595,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             if job is None:
                 return
             self.commissions.mark_submitted(owner, operation['id'], job['job_id'])
+        self.commissions.observe_agent(owner, operation['id'], job)
         if not self._effect_classified_job_limits(run, operation, job):
             return
         if job['state'] in {'queued', 'starting', 'running', 'cancelling'}:
@@ -2512,7 +2678,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             seen.add(authored['id'])
             previous = self.commissions.get(owner, origin['commission_id'])
             source = self.commissions.operation(owner, origin['operation_id'])
-            _require(previous['state'] in {'failed', 'cancelled'}
+            _require((previous['state'] in {'failed', 'cancelled'} or
+                      run['frozen'].get('review_only') and previous['state'] == 'completed')
                 and source['commission_id'] == previous['id']
                 and source['stage'] == 'creator' and source['status'] == 'completed'
                 and all(source.get(key) == authored.get(key) for key in
@@ -2605,6 +2772,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         return arguments
 
     def _execute_method_render(self,owner,run,operation,arguments):
+        started = time.monotonic()
         try:
             return self.renderer.render(operation['id'],operation['input']['source'],
                 operation['input']['document'],sound_events=operation['input']['sound_events'],
@@ -2615,6 +2783,8 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 self.commissions.fail(owner,operation['id'],error.code)
                 return None
             raise
+        finally:
+            self.commissions.observe_render(owner, operation['id'], time.monotonic() - started)
 
     def _record_review(self, owner, run, operation):
         if self._effect_review_binding(run) is not None:
@@ -2638,6 +2808,23 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
         if 'aesthetics' in opinion:
             review_body['evidence'].update(aesthetics=deepcopy(opinion['aesthetics']),
                 aesthetics_skill_sha256=operation['evaluation_skill_binding']['aesthetics']['sha256'])
+        if recovery.supplemental(operation):
+            parent_id = operation['idempotency_key'][len(recovery.EXTRA):]
+            first = self.commissions.operation(owner, parent_id)
+            review_body['evidence']['parent_review'] = recovery.binding(first)
+        if run.get('evidence_recheck') and recovery.pure_gap(selection):
+            if operation.get('gap_reason'):
+                reason = operation['gap_reason']
+            elif recovery.supplemental(operation):
+                reason = 'still_insufficient'
+            else:
+                reason = recovery.supplement(self, owner, run, operation)
+                if reason is None:
+                    return
+            review_body['evidence']['gap_reason'] = self.commissions.freeze_gap(owner, operation['id'], reason)
+        if run['frozen'].get('review_origin'):
+            # The historical example already owns its unique validation.
+            return self.commissions.record_review(owner, run['id'], review_body, operation['id'] + ':review')
         demo = self._demonstrations(owner, run['id'])[current_id]
         candidate = next(row for row in run['candidates'] if row['id'] == current_id)
         statuses = {row['criterion_id']: row['status'] for row in opinion['criteria_results']}
@@ -2688,6 +2875,11 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             run = self.commissions.get(owner, commission_id)
             if run['state'] in TERMINAL:
                 return
+            if (run.get('agent_wait') and not run['cancel_requested']
+                    and run['deadline_at'] - self.clock() >= 30
+                    and all(op['status'] in OP_TERMINAL for op in run['operations'])
+                    and not self.commissions.agent_turn(owner, commission_id)):
+                return
             if run['frozen'].get('retry_of_commission_id') and not run.get('retry_creator_checkpoint'):
                 # Recover the create/checkpoint crash gap before reserving any
                 # new work. The original stopped task remains immutable.
@@ -2704,7 +2896,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     self.commissions.freeze_capability_decision(owner, commission_id,
                         self._derive_capability_decision(run, plan))
                     return
-            if self._uses_manim(run):
+            if self._uses_manim(run) and not run['frozen'].get('review_checkpoint'):
                 _require(self.manim is not None, 'manim_method_resource_coordinator_required', 503)
                 projected = self._manim_projection(owner, run)
                 allocated = (self.resource_stage.allocated_round(owner, commission_id)
@@ -2787,7 +2979,13 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 if active['stage'] == 'render':
                     if self._reuse_retry_render(owner, run, active):
                         return
+                    if run['frozen'].get('review_checkpoint'):
+                        self.commissions.release_unsubmitted(owner, active['id'], dict(reason='media_changed'))
+                        self.commissions.stop(owner, commission_id, 'failed',
+                            dict(code='effect_review_retry_blocked', message='原样片校验失败'))
+                        return
                     if active['status'] == 'reserved':
+                        _require(not run['frozen'].get('review_only'), 'animation_method_recheck_media_missing', 409)
                         if run['deadline_at'] - self.clock() < 30:
                             return
                         try:scene_arguments=self._scene_render_arguments(run,active['input'],active['id'])
@@ -2830,6 +3028,17 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             if run['cancel_requested']:
                 self.commissions.stop(owner, commission_id, 'cancelled', '开发者取消了本次实验')
                 return
+            failed_extra = next((op for op in run['operations']
+                                 if recovery.supplemental(op) and op['status'] == 'failed'), None)
+            if failed_extra:
+                if not run['frozen'].get('review_origin'):
+                    parent_id = failed_extra['idempotency_key'][len(recovery.EXTRA):]
+                    if not any(r['operation_id'] == parent_id for r in run['reviews']):
+                        self.commissions.freeze_gap(owner, parent_id, 'review_error')
+                        self._record_review(owner, run, self.commissions.operation(owner, parent_id))
+                        return
+                recovery.hold(self, owner, run, 'review_error')
+                return
             if any(op['status'] in {'failed', 'cancelled'} for op in run['operations']):
                 self.commissions.stop(owner, commission_id, 'failed', '执行失败；保留已有结果与原任务，不自动重试')
                 return
@@ -2849,6 +3058,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                             dict(message='制作结果未通过入库验证；保留原操作，不自动重跑', code=error.code))
                     return
             for review in [op for op in run['operations'] if op['stage'] == 'review' and op['status'] == 'completed']:
+                if any(op['idempotency_key'] == recovery.EXTRA + review['id']
+                       and op['status'] != 'released' for op in run['operations']):
+                    continue
                 if not any(row['operation_id'] == review['id'] for row in run['reviews']):
                     try:
                         self._record_review(owner, run, review)
@@ -2859,6 +3071,19 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                             dict(message='评审证据未通过关联验证；保留原操作，不自动重跑', code=error.code))
                     return
             if self._effect_classified_stop(owner, run):
+                return
+            if run['reviews']:
+                gap = run['reviews'][-1].get('evidence', {}).get('gap_reason')
+                if gap:
+                    recovery.hold(self, owner, run, gap)
+                    return
+                if run['frozen'].get('review_origin') or run['frozen'].get('review_checkpoint'):
+                    if run['reviews'][-1]['outcome'] != 'goal_met':
+                        self.commissions.stop(owner, commission_id, 'review_complete',
+                            '已完成独立审阅，保留样片与审阅意见，等待人工判断。')
+                        return
+            elif run['frozen'].get('review_origin'):
+                recovery.advance_historical(self, owner, run)
                 return
             if run['reviews'] and run['reviews'][-1]['outcome'] == 'goal_met':
                 self.commissions.stop(owner, commission_id, 'goal_met', '本次可观察标准已达成，等待开发者验收')
@@ -2881,7 +3106,7 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     return
             plans = [op for op in run['operations'] if op['input'].get('mode') == 'plan']
             if not plans and not run['frozen'].get('collaboration'):
-                self.commissions.reserve(owner, commission_id, 'creator', self._document(owner, run, 'plan'), 'plan')
+                self._reserve_creator(owner, run, 'plan', 'plan')
                 return
             creates = [op for op in run['operations'] if op['stage'] == 'creator'
                        and (op['input'].get('mode') == 'create' or op['input'].get('phase') == 'integrate')]
@@ -2914,6 +3139,13 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
             for candidate in run['candidates']:
                 if any(row['candidate_id'] == candidate['id'] for row in run['reviews']):
                     continue
+                if run['frozen'].get('review_checkpoint'):
+                    try:
+                        recovery.resume_document(self, owner, run, candidate)
+                    except (ServiceError, OSError):
+                        self.commissions.stop(owner, commission_id, 'failed',
+                            dict(code='effect_review_retry_blocked', message='原始审阅输入校验失败'))
+                    return
                 if run['remaining']['review'] <= 0:
                     self.commissions.stop(owner, commission_id, 'budget_exhausted', '本次评审预算已用完')
                     return
@@ -2930,31 +3162,36 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     return
                 best = next((row for row in _candidates(run) if row['id'] == run['best_candidate_id']
                              and row['id'] != candidate['id']), None)
-                entries, frame_files = [], {}
-                for target in ([best, candidate] if best else [candidate]):
-                    rendered_id=self._artifact_operation_id(owner,target['operation_id'])
-                    try:
-                        prepare = getattr(self.renderer, 'prepare_sampling', None)
-                        reference = prepare(owner, rendered_id, max_frames=12,
-                                            deadline_at=run['deadline_at']) if prepare else None
-                        native_frames = (self.renderer.read_sampling(owner, reference) if reference else
-                                         self.renderer.frames(rendered_id, max_frames=12))
-                    except ServiceError as error:
-                        if error.status >= 500:
-                            raise
-                        self.commissions.stop(owner, commission_id, 'failed',
-                            dict(message=_SAMPLING_FAILURE_MESSAGE, code=error.code))
-                        return
-                    for index, frame in enumerate(native_frames):
-                        name = 'frame-' + ('baseline' if target is best else 'candidate') + '-' + str(index) + '.jpg'
-                        raw = frame['raw']
-                        entries.append(dict(frame_id=('b' if target is best else 'c') + str(index),
-                            file_name=name, sha256=hashlib.sha256(raw).hexdigest(),
-                            timestamp_seconds=frame['timestamp_seconds'], candidate_id=target['id'],
-                            media_sha256=target['media']['sha256']))
-                        frame_files[name] = raw
+                try:
+                    _, standards = self._review_plan(run)
+                    entries, frame_files, coverage = self._review_frames(owner, run, best, candidate, standards)
+                except ServiceError as error:
+                    if error.status >= 500:
+                        raise
+                    self.commissions.stop(owner, commission_id, 'failed',
+                        dict(message=_SAMPLING_FAILURE_MESSAGE, code=error.code))
+                    return
                 comparison = dict(candidate_id=candidate['id'], baseline_candidate_id=best['id'] if best else None)
-                document = self._document(owner, run, 'review', base=candidate, frames=entries, comparison=comparison)
+                document = self._document(owner, run, 'review', base=candidate, frames=entries,
+                                          comparison=comparison, coverage=coverage)
+                media = getattr(self.renderer, 'gallery_media_path', None)
+                if media is not None:
+                    from .learning_motion import motion_summary
+                    measurements = {}
+                    for role, item in (('candidate', candidate), ('baseline', best)):
+                        if not item:
+                            continue
+                        path = media(self._artifact_operation_id(owner, item['operation_id']), item['media']['sha256'])
+                        measurements[role] = dict(candidate_id=item['id'], media_sha256=item['media']['sha256'],
+                            **motion_summary(path, duration=item['media']['duration_seconds']))
+                    document['constraints']['learning_motion'] = dict(**measurements, instruction=(
+                        'Inspect holds, abrupt changes, direction reversals, focus shifts and concurrent activity '
+                        'against the sampled images. Quote measured times and distinguish observations from '
+                        'possible overlap or jerk. Frame differences are not object identities, gaze or proof '
+                        'of continuous motion or quality. Never pass unsupported criteria.'))
+                    self._protocol(run).validate_input(document)
+                from .effect_review_payload import fit_review_payload
+                document, frame_files = fit_review_payload(document, frame_files)
                 directory = self.root / 'frame-inputs'
                 directory.mkdir(parents=True, exist_ok=True)
                 for name, raw in frame_files.items():
@@ -2964,6 +3201,9 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                     else:
                         path.write_bytes(raw)
                 self._reserve_effect_review(owner,run,document,'review-'+candidate['id'])
+                return
+            if run['frozen'].get('review_only') and run['reviews']:
+                self.commissions.stop(owner, commission_id, 'budget_exhausted', '原片复审已结束，保留原有评价')
                 return
             if len(run['reviews']) >= 2 and all(row['outcome'] in {'equal', 'regressed', 'inconclusive'}
                     for row in run['reviews'][-2:]) and len({digest(row['strategy']) for row in run['candidates'][-2:]}) >= 2:
@@ -2981,6 +3221,4 @@ class AnimationMethodService(EffectClassifiedReviewMixin):
                 if op['stage'] == 'review' and op['status'] == 'completed'))
                 if last_review and self._effect_review_binding(run) is not None else
                 last_review['next_guidance'] if last_review else run['frozen'].get('feedback', ''))
-            self.commissions.reserve(owner, commission_id, 'creator',
-                self._document(owner, run, 'create', base=base, feedback=feedback),
-                'create-' + str(len(creates)))
+            self._reserve_creator(owner, run, 'create', 'create-' + str(len(creates)), base=base, feedback=feedback)

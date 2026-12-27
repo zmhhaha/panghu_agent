@@ -75,6 +75,16 @@ test('retry input keeps its origin without requiring feedback or changing it int
   assert.throws(() => buildTransferRequest({...fields, retry_of_commission_id: 'failed-run'}, firstId), /不能同时/);
 });
 
+test('supplemental review sends only a fixed review budget and original commission', () => {
+  const review = {...fields, review_of_commission_id: 'original', feedback: '变更需求', max_rounds: 7,
+    base_candidate_id: 'another', use_wikiskill: false, creation_mode: 'fresh', criteria_text: '新标准'};
+  assert.deepEqual(buildCommissionRequest(review, firstId), {request_id: firstId, review_of_commission_id: 'original',
+    budget: {max_rounds: 1, max_seconds: 1200}});
+  assert.throws(() => buildCommissionRequest({...review, retry_of_commission_id: 'failed'}, firstId), /单独/);
+  assert.throws(() => buildCommissionRequest({...review, review_of_commission_id: ' '}, firstId), /单独/);
+  assert.throws(() => buildTransferRequest(review, firstId), /不能同时/);
+});
+
 test('fresh creation keeps effect ownership and current constraints without inheriting a creative baseline', () => {
   const value = buildCommissionRequest({...fields, creation_mode: 'fresh', effect_id: 'ink-effect',
     base_commission_id: 'old-run', base_candidate_id: 'old-clip', feedback: '旧版的全部创作指令',
@@ -264,6 +274,44 @@ test('retry double submission and a lost response recover the same request witho
   assert.equal(reopened.controller.snapshot.detail.id, 'retry-run');
   assert.equal(reopened.controller.snapshot.pending, null);
   assert.ok(reopened.requests.every(row => !row.options.method)); reopened.controller.close();
+});
+
+test('a supplemental review cannot target another selection, spend twice or replay an uncertain POST', async () => {
+  const source = run({id: 'source', request_id: secondId, state: 'failed', evidence_state: 'needs_evidence',
+    can_recheck_evidence: true, candidates: [candidate()]});
+  const receipt = run({id: 'receipt', state: 'running', evidence_state: 'supplementing'});
+  const input = {review_of_commission_id: source.id}, response = deferred();
+  let commissions = [source];
+  const h = harness((path, options) => options.method === 'POST' ? response.promise :
+    path.endsWith('catalog') ? catalog(commissions) : path.endsWith('/source') ? source : receipt);
+  await h.controller.refresh(); await h.controller.select(source.id);
+  assert.equal(await h.controller.start({review_of_commission_id: 'other'}), false);
+  const pending = h.controller.start(input);
+  assert.equal(await h.controller.start(input), false);
+  response.reject(Error('回执中断'));
+  assert.equal(await pending, false);
+  assert.equal(await h.controller.start(input), false);
+  assert.equal(h.controller.snapshot.pending.review_of_commission_id, source.id);
+  commissions = [receipt, source]; await h.controller.refresh();
+  assert.equal(h.controller.snapshot.detail.id, receipt.id);
+  assert.equal(h.controller.snapshot.pending, null);
+  assert.equal(await h.controller.start(input), false);
+  assert.equal(h.requests.filter(row => row.options.method === 'POST').length, 1);
+});
+
+test('a definitive media conflict clears the rejected review but leaves the source commission untouched', async () => {
+  const source = run({id: 'source', state: 'completed', evidence_state: 'needs_evidence',
+    can_recheck_evidence: true, candidates: [candidate()]});
+  const h = harness((path, options) => {
+    if (options.method === 'POST') throw Object.assign(Error('HTTP 409'), {status: 409, code: 'animation_method_media_changed'});
+    return path.endsWith('catalog') ? catalog([source]) : source;
+  });
+  await h.controller.refresh(); await h.controller.select(source.id);
+  assert.equal(await h.controller.start({review_of_commission_id: source.id}), false);
+  assert.match(h.controller.snapshot.error, /恢复原始媒体/);
+  assert.equal(h.controller.snapshot.detail.id, source.id);
+  assert.equal(h.controller.snapshot.pending, null); assert.equal(h.store.data.size, 0);
+  assert.equal(h.requests.filter(row => row.options.method === 'POST').length, 1);
 });
 
 test('missing acknowledgement blocks a replacement request and does not poll forever', async () => {
@@ -1217,6 +1265,108 @@ test('a Skill transfer from an inherited baseline never guesses its demonstratio
   h.controller.close();
 });
 
+test('dispatch progress separates local waiting, submission, Agent queuing and measured stage time', () => {
+  const header = dispatch => renderMethodDetail(doc, run({state: 'running', agent_dispatch: dispatch}), root, callbacks).children[0];
+  const stage = {stage: 'review', status: 'submitted', wait_seconds: 3.45,
+    queue_seconds: null, runtime_seconds: null, startup_seconds: null, model_request_count: null};
+  const waiting = header({waiting: {stage: 'review', wait_seconds: 8}, stages: []}).textContent;
+  assert.match(waiting, /审阅 · 在效果库等待投递，已等待 8 秒/);
+  assert.doesNotMatch(waiting, /Agent 排队中|Agent 运行中/);
+  const submitted = header({stages: [stage]}).textContent;
+  assert.match(submitted, /审阅 · 已投递，Agent 状态未知/);
+  assert.match(submitted, /等待投递 3.5 秒 · Agent 排队 未知 · 启动 未知 · 运行 未知 · 模型请求 未知/);
+  assert.doesNotMatch(submitted, /Agent 排队中|Agent 运行中/);
+  assert.match(header({stages: [{...stage, agent_state: 'queued'}]}).textContent, /审阅 · Agent 排队中/);
+  const measured = header({stages: [{stage: 'render', status: 'completed', elapsed_seconds: 3.8},
+    {...stage, agent_state: 'running', queue_seconds: 0, startup_seconds: 1, runtime_seconds: 3.123, model_request_count: 1}]});
+  assert.match(measured.textContent, /审阅 · Agent 运行中/);
+  assert.match(measured.textContent, /Agent 排队 0 秒 · 启动 1 秒 · 运行 3.1 秒 · 模型请求 1 次/);
+  assert.equal(measured.descendants('li')[0].textContent, '渲染 · 已完成阶段用时 3.8 秒');
+  assert.match(header({stages: [{...stage, agent_state: 'failed', error_code: 'model_error',
+    last_request_status: 502}]}).textContent, /模型调用出错.*末次请求 HTTP 502/);
+  assert.match(header({stages: [{...stage, agent_state: 'timed_out', last_request_state: 'admitted'}]}).textContent,
+    /Agent 已超时.*末次模型请求未记录完成状态/);
+  assert.doesNotMatch(header(undefined).textContent, /各阶段耗时|等待投递|Agent 排队/);
+});
+
+test('review timeout keeps playback and exposes review retry while gallery and history use the latest outcome', async t => {
+  const failed = run({id: 'review-timeout', state: 'failed', evidence_state: 'waiting_for_review', evidence_reason: 'review_timeout',
+    candidates: [candidate()], stop_reason: 'failed', can_retry: true, error: 'animation_method_review_timeout'});
+  const effect = {id: 'effect', state: 'failed', open_commission_id: 'other', latest_commission_id: failed.id,
+    commissions: [run({id: 'other', state: 'completed'}), failed]};
+  const card = renderMethodCard(doc, effect, root, () => {});
+  assert.match(card.textContent, /已出片，审阅超时/);
+  const h = mountedGallery({...failed, effect}); await h.ready(); await h.controller.select(failed.id);
+  const view = h.get('gallery-detail');
+  assert.match(view.children[0].textContent, /已出片，审阅超时/);
+  assert.match(view.descendants('details').find(row => row.dataset.methodDisclosure === 'effect-history').textContent, /已出片，审阅超时/);
+  assert.doesNotMatch(view.textContent, /本次执行失败|本次执行未完成|补审原样片/);
+  assert.ok(view.descendants('video').length);
+  view.descendants('button').find(node => node.textContent === '重试审阅').handlers.click();
+  assert.equal(h.get('experiment-rounds').readOnly, true);
+  assert.equal(h.get('experiment-submit').textContent, '开始重试审阅');
+  assert.equal(h.requests.some(row => row.options.method === 'POST'), false);
+  t.mock.method(globalThis, 'FormData', function() { return [['max_rounds', '1'], ['max_minutes', '10']]; });
+  await h.get('experiment-form').handlers.submit({preventDefault() {}});
+  assert.deepEqual(JSON.parse(h.requests.find(row => row.options.method === 'POST').options.body),
+    {request_id: firstId, retry_of_commission_id: failed.id, budget: {max_rounds: 1, max_seconds: 600}});
+});
+
+test('the historical evidence-only action submits the original commission once, never another creation', async () => {
+  const source = run({id: 'source', request_id: secondId, state: 'failed', stop_reason: 'failed', error: 'animation_method_creator_timeout',
+    candidates: [candidate()], evidence_state: 'needs_evidence', evidence_reason: 'budget_exhausted', can_recheck_evidence: true});
+  const h = mountedGallery(source); await h.ready(); await h.controller.select(source.id);
+  const view = h.get('gallery-detail');
+  assert.match(view.textContent, /证据不足，待复核/); assert.match(view.textContent, /剩余预算不足/);
+  assert.match(view.textContent, /1 轮补审，时间上限 20 分钟/);
+  assert.doesNotMatch(view.textContent, /本次执行失败|技术重试|重试审阅/);
+  const button = view.descendants('button').find(node => node.textContent === '补审原样片');
+  assert.equal(button.disabled, false);
+  h.update(run({id: 'supplement', state: 'running', evidence_state: 'supplementing', candidates: [candidate()]}));
+  const pending = button.handlers.click();
+  assert.equal(button.disabled, true);
+  await button.handlers.click(); await pending;
+  const posts = h.requests.filter(row => row.options.method === 'POST');
+  assert.equal(posts.length, 1); assert.equal(posts[0].url.pathname, '/dev/animations/api/method-lab/commissions');
+  assert.deepEqual(JSON.parse(posts[0].options.body),
+    {request_id: firstId, review_of_commission_id: 'source', budget: {max_rounds: 1, max_seconds: 1200}});
+  assert.match(view.textContent, /正在补审原样片/);
+  assert.equal(view.descendants('button').some(node => node.textContent === '补审原样片'), false);
+});
+
+test('completed independent review links to the original assessment and missing inputs remain on hold', () => {
+  const effect = {commissions: [{id: 'source', kind: 'original', state: 'failed'},
+    {id: 'supplement', kind: 'evidence_review', state: 'completed', base_commission_id: 'source'}]};
+  const detail = run({id: 'supplement', state: 'completed', creation_mode: 'continue',
+    stop_reason: 'review_complete', candidates: [candidate()], effect});
+  const selected = [];
+  const view = renderMethodDetail(doc, detail, root, {...callbacks, onSelectCommission: id => selected.push(id)});
+  assert.match(view.textContent, /本次仅补审原样片/);
+  assert.match(view.textContent, /独立审阅已完成，等待人工判断/);
+  assert.doesNotMatch(view.textContent, /本次创作：继续优化/);
+  view.descendants('button').find(node => node.textContent === '查看原审阅').handlers.click();
+  assert.deepEqual(selected, ['source']);
+  const hold = renderMethodDetail(doc, {...detail, stop_reason: 'needs_evidence', evidence_state: 'needs_evidence',
+    evidence_reason: 'input_unavailable', can_recheck_evidence: false}, root, callbacks);
+  assert.match(hold.textContent, /请先恢复原始资源/);
+  assert.equal(hold.descendants('button').some(button => button.textContent === '补审原样片'), false);
+});
+
+test('incomplete evidence never overrides a preference or definite failure and requires explicit eligibility', () => {
+  const evidence = {evidence_state: 'needs_evidence', can_recheck_evidence: true};
+  for (const changes of [{...evidence, ui_preview: true}, {...evidence, state: 'running'}, {...evidence, can_recheck_evidence: false},
+    {reviews: [{outcome: 'inconclusive', evidence: {selection_policy: {schema: 'video.animation-quality-selection.v1',
+      reason_codes: ['frozen_criteria_failed', 'developer_prefers_compared_baseline', 'criteria_evidence_incomplete']}}}]}]) {
+    const detail = run({state: 'completed', stop_reason: 'budget_exhausted', candidates: [candidate()], ...changes});
+    const view = renderMethodDetail(doc, detail, root, callbacks);
+    assert.equal(view.descendants('button').some(node => node.textContent === '补审原样片'), false);
+    if (changes.reviews) {
+      assert.doesNotMatch(view.textContent, /证据不足，待复核/);
+      assert.match(view.textContent, /明确未达标项/); assert.match(view.textContent, /依据已记录的比较意见/);
+    }
+  }
+});
+
 test('failed and cancelled experiments offer retry with or without usable samples, but running or completed ones do not', () => {
   for (const state of ['failed', 'cancelled']) {
     for (const candidates of [[], [candidate()]]) {
@@ -1512,6 +1662,15 @@ test('switching the feedback version clears a time range from the previous versi
   select.value = 'b'; select.handlers.change();
   assert.equal(draft.candidate_id, 'b'); assert.equal(draft.start_seconds, ''); assert.equal(draft.end_seconds, '');
   player.destroy();
+});
+
+test('effect retries distinguish unfinished plans from verified input for creation', () => {
+  for (const [stage, message] of [['plan', /策划未交付完整结果/], ['create', /重试从本轮画面创作继续/]]) {
+    const rendered = renderMethodDetail(doc, run({state: 'failed', stop_reason: 'failed',
+      creator_recovery: {stage, automatic_retry: false}}), root, callbacks);
+    assert.match(rendered.textContent, message);
+    assert.match(rendered.textContent, /技术重试/);
+  }
 });
 
 test('host quality selection explains a failed promotion separately from uncertain motion', () => {

@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "动画效果库外部 Agent API",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "description": "现有 REST JSON API 的外部 Agent 支持子集：目录、异步制作、状态、反馈、取消、视频与源码下载，以及提交需求和逐轮冻结输入的只读查看。沿用 OAuth 登录 Cookie 和开发者权限；不支持 Bearer，独立长期机器凭据尚未实现。Cookie 文件由用户安全提供，调用方不读取或导出浏览器凭据。POST 还必须提供公网同源 Origin、catalog.csrf_token 和 application/json。GET 只读，不启动或推进执行。未列出的响应字段属于服务扩展，调用方应忽略。发布与人类验收不属于本合同。",
     "x-guide-url": "https://video-service.panghuer.top/dev/animations/agent-api.html",
     "x-client-url": "https://video-service.panghuer.top/dev/animations/agent-api-client.py"
@@ -113,6 +113,11 @@
                 "request_id": "b56cd82e-2164-4ba4-8ffd-caa48db437e7",
                 "retry_of_commission_id": "11111111-1111-4111-8111-111111111111",
                 "budget": {"max_rounds": 1, "max_seconds": 600}
+              }},
+              "reviewEvidence": {"summary": "仅在原委托详情允许时，按原标准补审同一份样片", "value": {
+                "request_id": "9cd2ae40-614d-4eca-91b5-bb01d22bb871",
+                "review_of_commission_id": "11111111-1111-4111-8111-111111111111",
+                "budget": {"max_rounds": 1, "max_seconds": 1200}
               }},
               "continueCandidate": {"summary": "候选和委托 ID 应替换为实际返回值", "value": {
                 "request_id": "bb8c0924-41c1-4da1-b2b5-c0e038ca7741",
@@ -343,7 +348,7 @@
       "Identifier": {"type": "string", "minLength": 1, "maxLength": 200, "description": "非空标识符，禁止控制字符；使用服务原样返回的 ID。"},
       "RequestId": {"type": "string", "minLength": 1, "maxLength": 200, "description": "调用方提供的幂等键，建议 UUID，Python 客户端要求 UUID。新意图使用新 ID；超时人工重放保留原 ID 和原 JSON。", "example": "17c8a3ea-52b4-42d0-b875-f55ab241e2db"},
       "CommissionState": {"type": "string", "enum": ["queued", "running", "cancelling", "completed", "failed", "cancelled"]},
-      "StopReason": {"type": ["string", "null"], "enum": [null, "goal_met", "budget_exhausted", "no_progress", "developer_stopped", "failed", "cancelled"]},
+      "StopReason": {"type": ["string", "null"], "enum": [null, "goal_met", "budget_exhausted", "no_progress", "developer_stopped", "needs_evidence", "review_complete", "failed", "cancelled"]},
       "BudgetRequest": {
         "type": "object", "required": ["max_rounds", "max_seconds"], "additionalProperties": false,
         "properties": {
@@ -457,6 +462,7 @@
           "criteria": {"$ref": "#/components/schemas/Criteria"},
           "reference": {"$ref": "#/components/schemas/Reference"},
           "base_commission_id": {"$ref": "#/components/schemas/Identifier"},
+          "review_of_commission_id": {"$ref": "#/components/schemas/Identifier", "description": "原委托已有审阅且仅缺证据，详情中的 can_recheck_evidence 为 true 时可补审一次。只提交本字段、request_id 和 budget，保留原样片与原标准。"},
           "base_candidate_id": {"$ref": "#/components/schemas/Identifier", "description": "须属于 base_commission_id；省略则采用基线 best_candidate_id。"},
           "retry_of_commission_id": {"$ref": "#/components/schemas/Identifier", "description": "技术重试已失败或取消且原执行已确认停止的委托。默认仅与 request_id、budget 一起提交，继承冻结的运行环境。首次普通画面渲染失败且创作完成时，可显式添加 renderer_rebind:current-admitted，在新冻结的已准入环境重渲染原源码；不重新创作。"},
           "renderer_rebind": {"type": "string", "const": "current-admitted", "description": "仅用于技术重试，且 max_rounds 必须为 1。仅支持普通、无协作、无 Manim、无已有候选的首次失败渲染。保留历史 Agent 输入、Job、源码与原账本，新实验单独冻结当前已准入渲染环境并记录来源；资源哈希和库版本必须兼容。相同 request_id 重放始终保留首次绑定。不能提交环境哈希、源码或绑定收据。通过 prompt-inspection 的 renderer_rebind、render_replays 核对。"},
@@ -464,7 +470,12 @@
         },
         "dependentRequired": {"base_candidate_id": ["base_commission_id"], "renderer_rebind": ["retry_of_commission_id"]},
         "allOf": [
-          {"if": {"required": ["retry_of_commission_id"]}, "then": {"propertyNames": {"enum": ["request_id", "retry_of_commission_id", "budget", "renderer_rebind"]}}, "else": {"required": ["goal"]}},
+          {"anyOf": [{"required": ["goal"]}, {"required": ["retry_of_commission_id"]}, {"required": ["review_of_commission_id"]}]},
+          {"if": {"required": ["retry_of_commission_id"]}, "then": {"propertyNames": {"enum": ["request_id", "retry_of_commission_id", "budget", "renderer_rebind"]}}},
+          {"if": {"required": ["review_of_commission_id"]}, "then": {
+            "propertyNames": {"enum": ["request_id", "review_of_commission_id", "budget"]},
+            "properties": {"budget": {"properties": {"max_rounds": {"const": 1}, "max_seconds": {"maximum": 1200}}}}
+          }},
           {"if": {"required": ["renderer_rebind"]}, "then": {"properties": {"budget": {"properties": {"max_rounds": {"const": 1}}}}}},
           {"if": {"required": ["creation_mode"], "properties": {"creation_mode": {"const": "fresh"}}}, "then": {"required": ["effect_id"], "not": {"anyOf": [{"required": ["base_commission_id"]}, {"required": ["base_candidate_id"]}]}}},
           {"if": {"required": ["creation_mode"], "properties": {"creation_mode": {"const": "continue"}}}, "then": {"required": ["base_commission_id"]}},
@@ -634,7 +645,9 @@
           "title": {"type": "string"}, "goal": {"type": "string"},
           "state": {"$ref": "#/components/schemas/CommissionState"},
           "best_candidate_id": {"type": ["string", "null"]},
-          "stop_reason": {"$ref": "#/components/schemas/StopReason"}
+          "stop_reason": {"$ref": "#/components/schemas/StopReason"},
+          "evidence_state": {"type": "string", "readOnly": true, "enum": ["waiting_for_review", "supplementing", "needs_evidence"]},
+          "evidence_reason": {"type": "string", "readOnly": true, "description": "审阅中断或待复核的原因。input_unavailable 表示原始输入无法核实。请同时核对 can_retry 与 can_recheck_evidence。"}
         }
       },
       "CommissionDetail": {
@@ -643,6 +656,16 @@
           {"type": "object", "required": ["candidates", "summary", "error"], "additionalProperties": true,
             "properties": {
               "schema": {"type": "string", "const": "video.animation-method-lab-detail.v1"},
+              "can_retry": {"type": "boolean", "readOnly": true},
+              "can_recheck_evidence": {"type": "boolean", "readOnly": true},
+              "agent_dispatch": {
+                "type": "object", "readOnly": true,
+                "properties": {
+                  "limit": {"type": ["integer", "null"], "minimum": 0, "maximum": 3},
+                  "waiting": {"type": ["object", "null"], "description": "效果库内等待投递的阶段与等待秒数，尚未提交 Agent。"},
+                  "stages": {"type": "array", "items": {"type": "object", "description": "按阶段列出本地 status、Agent 返回的 agent_state 及耗时。缺少可信事件时，耗时字段为 null。"}}
+                }
+              },
               "duration_seconds": {"type": "number"},
               "creation_mode": {"type": "string", "enum": ["new", "continue", "fresh"], "readOnly": true},
               "use_wikiskill": {"type": "boolean", "readOnly": true, "description": "实际冻结的加载选择；不是本次是否实际读取成功的证明。"},

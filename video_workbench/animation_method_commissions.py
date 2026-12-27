@@ -18,6 +18,7 @@ import time
 from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
+from . import effect_agent_dispatch as dispatch
 
 STAGES = frozenset({"creator", "review", "render"})
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
@@ -28,6 +29,7 @@ RETRY_RELATION_FIELDS = (
 )
 STOP_REASONS = frozenset({
     "goal_met", "budget_exhausted", "no_progress", "developer_stopped", "failed", "cancelled",
+    "needs_evidence", "review_complete",
 })
 OUTCOMES = frozenset({"improved", "regressed", "equal", "inconclusive", "goal_met"})
 MAX_RECORD_BYTES = 4 * 1024 * 1024
@@ -36,7 +38,7 @@ MAX_RECORD_BYTES = 4 * 1024 * 1024
 GALLERY_OPERATION_FIELDS = (
     "CASE WHEN json_valid(document) THEN "
     "json_extract(document,'$.id','$.owner','$.commission_id','$.status',"
-    "'$.job_id','$.input_sha256','$.result_sha256') END"
+    "'$.job_id','$.input_sha256','$.result_sha256','$.stage','$.error','$.idempotency_key') END"
 )
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _TABLES = frozenset({
@@ -85,11 +87,12 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _budget(value):
+def _budget(value, *, review_only=False):
     _require(type(value) is dict and set(value) == STAGES | {"seconds"},
              "animation_method_commission_budget_invalid")
     _require(all(type(value[k]) is int and 0 <= value[k] <= 32 for k in STAGES)
-             and value["creator"] > 0
+             and ((value["creator"], value["render"], value["review"]) == (0, 0, 1)
+                  if review_only else value["creator"] > 0)
              and _number(value["seconds"]) and 1 <= value["seconds"] <= 86400,
              "animation_method_commission_budget_invalid")
     return _copy(value)
@@ -106,7 +109,9 @@ def _media(value):
 class AnimationMethodCommissionStore:
     """Separate owner-scoped SQLite ledger; reads never drive execution."""
 
-    def __init__(self, path, *, clock=time.time):
+    def __init__(self, path, *, clock=time.time, agent_limit=None):
+        self.agent_limit = dispatch.configured_limit(agent_limit)
+        self._agent_polls = dispatch.PollIntervals()
         target = Path(path).absolute()
         _require(not any(p.is_symlink() for p in (target, *target.parents)),
                  "animation_method_commission_path_invalid", 409)
@@ -130,13 +135,14 @@ class AnimationMethodCommissionStore:
                     owner TEXT NOT NULL, stage TEXT NOT NULL, idem TEXT NOT NULL,
                     request_sha256 TEXT NOT NULL, status TEXT NOT NULL, document TEXT NOT NULL,
                     UNIQUE(commission_id,idem))""",
-                f"""CREATE INDEX IF NOT EXISTS method_gallery_operations_v1 ON
+                f"""CREATE INDEX IF NOT EXISTS method_gallery_operations_v2 ON
                     animation_method_commission_operations(
                         owner,commission_id,id,status,{GALLERY_OPERATION_FIELDS})""",
                 """CREATE TABLE IF NOT EXISTS animation_method_commission_events(
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     commission_id TEXT NOT NULL REFERENCES animation_method_commissions(id),
                     operation_id TEXT, event TEXT NOT NULL, document TEXT NOT NULL)""",
+                *dispatch.INDEXES,
             ):
                 db.execute(statement)
 
@@ -202,11 +208,13 @@ class AnimationMethodCommissionStore:
 
     def _event(self, db, commission_id, name, operation_id=None, **detail):
         document = dict(event=name, operation_id=operation_id, at=self.clock(), **detail)
-        db.execute("INSERT INTO animation_method_commission_events"
+        return db.execute("INSERT INTO animation_method_commission_events"
                    "(commission_id,operation_id,event,document) VALUES(?,?,?,?)",
-                   (commission_id, operation_id, name, _json(document)))
+                   (commission_id, operation_id, name, _json(document))).lastrowid
 
     def _save(self, db, commission):
+        if commission["state"] in TERMINAL or commission["cancel_requested"]:
+            commission.pop("agent_wait", None)
         commission["updated_at"] = self.clock()
         db.execute("UPDATE animation_method_commissions SET state=?,document=? WHERE id=?",
                    (commission["state"], _json(commission), commission["id"]))
@@ -251,6 +259,9 @@ class AnimationMethodCommissionStore:
         baseline = commission["frozen"].get("base_candidate") or commission.get('retry_base_candidate')
         if baseline is not None:
             result.setdefault(baseline["id"], baseline)
+        other = commission["frozen"].get("review_baseline")
+        if other is not None:
+            result.setdefault(other["id"], other)
         return result
 
     @staticmethod
@@ -281,12 +292,12 @@ class AnimationMethodCommissionStore:
                      "method_versions", "base_commission_id", "base_candidate_id", "feedback",
                      "duration_seconds", "constraints", "assets", "role",
                      "baseline_demonstration_id", "structural_changes",
-                     "retry_of_commission_id",
+                     "retry_of_commission_id", "review_only",
                      "protocol_schema", "knowledge_snapshot_id", "research_record_ids", "content_changes",
                       "resource_authoring", "collaboration", "capability_selection", "manim_iteration", "drawing_library",
                       "resource_planning", "creation_mode", "effect_id", "use_wikiskill",
                       "problem_summary", "library_binding", "renderer_rebind", "render_context_binding",
-                      "picture_origin",
+                      "picture_origin", "review_origin", "review_checkpoint",
                  })
         if 'picture_origin' in body:
             from .picture_animation_bridge import validate_origin
@@ -302,7 +313,7 @@ class AnimationMethodCommissionStore:
             _require(normalize_selection(body['capability_selection']) == body['capability_selection'],
                      'animation_creation_selection_not_normalized')
         _text(body["goal"], 16000)
-        limits = _budget(body["budget"])
+        limits = _budget(body["budget"], review_only="review_origin" in body)
         if 'collaboration' in body:
             from .animation_collaboration import validate_request, required_creator_budget
             config = validate_request(body['collaboration'])
@@ -351,7 +362,8 @@ class AnimationMethodCommissionStore:
             retry_id = body.get("retry_of_commission_id")
             if retry_id is not None:
                 previous = self._commission(db, owner, retry_id)
-                _require(previous["state"] in {"failed", "cancelled"}
+                _require((previous["state"] in {"failed", "cancelled"} or
+                          body.get('review_only') is True and previous['state'] == 'completed')
                          and not self._active(db, retry_id),
                          "animation_method_retry_not_available", 409)
                 _require(all(body.get(key) == previous["frozen"].get(key)
@@ -370,14 +382,43 @@ class AnimationMethodCommissionStore:
                 _require(candidate is not None, "animation_method_candidate_not_found", 404)
                 frozen["base_candidate_id"] = selected
                 frozen["base_candidate"] = _copy(candidate)
+            if "review_origin" in frozen:
+                origin = frozen["review_origin"]
+                _require(base_id and not retry_id and base["state"] in TERMINAL
+                         and base["reviews"] and base["reviews"][-1]["operation_id"] == origin["id"]
+                         and base["reviews"][-1]["candidate_id"] == selected,
+                         "effect_review_parent_changed", 409)
+                prior_id = base["reviews"][-1].get("compared_candidate_id")
+                if prior_id:
+                    prior = self._candidates(base).get(prior_id)
+                    _require(prior is not None, "effect_review_parent_changed", 409)
+                    frozen["review_baseline"] = _copy(prior)
+                # Only identical HTTP replays return the existing receipt.
+                existing = db.execute("SELECT id FROM animation_method_commissions WHERE owner=? "
+                    "AND json_extract(document,'$.frozen.review_origin.id')=?", (owner, origin["id"])).fetchall()
+                if existing:
+                    from .effect_review_recovery import interrupted_delivery
+                    # One explicit replacement for a pre-image engine failure only.
+                    _require(len(existing) == 1 and interrupted_delivery(
+                        self._present(db, self._commission(db, owner, existing[0]['id']))),
+                        'effect_review_recheck_unavailable', 409)
             now = self.clock()
+            from . import effect_review_recovery as recovery
+            if "review_checkpoint" in frozen:
+                root_id = frozen["review_checkpoint"]["root_id"]
+                rows = db.execute("SELECT state FROM animation_method_commissions WHERE owner=? "
+                    "AND json_extract(document,'$.frozen.review_checkpoint.root_id')=?", (owner, root_id)).fetchall()
+                _require(retry_id and len(rows) < recovery.MAX_REVIEW_RECOVERIES
+                         and all(r["state"] in TERMINAL for r in rows), "effect_review_retry_blocked", 409)
             commission = dict(schema="video.animation-method-commission.v1", id=str(uuid4()),
+                evidence_recheck=bool(frozen.get('review_origin') or
+                    (recovery.enabled() and recovery.in_scope(frozen))),
                 owner=owner, request_id=request_id, title=body.get("title", body["goal"][:120]),
-                frozen=frozen, frozen_sha256=digest(frozen), budget=limits,
+                frozen=frozen, frozen_sha256=digest(frozen), budget=limits, agent_limit=self.agent_limit,
                 state="queued", cancel_requested=False, deadline_at=now + limits["seconds"],
                 created_at=now, updated_at=now, candidates=[], reviews=[],
                 best_candidate_id=frozen.get("base_candidate_id"), stop_reason=None, summary=None)
-            if retry_id is not None and previous.get('best_candidate_id') and previous.get('reviews'):
+            if retry_id is not None and not body.get('review_only') and previous.get('best_candidate_id') and previous.get('reviews'):
                 retained = self._candidates(previous).get(previous['best_candidate_id'])
                 if retained is not None:
                     commission['retry_base_candidate'] = _copy(retained)
@@ -409,7 +450,8 @@ class AnimationMethodCommissionStore:
             _require(new_commission_id != previous_commission_id
                 and commission['frozen'].get('retry_of_commission_id') == previous_commission_id,
                 'animation_method_retry_checkpoint_relationship_invalid', 409)
-            _require(previous['state'] in {'failed', 'cancelled'}
+            _require((previous['state'] in {'failed', 'cancelled'} or
+                      commission['frozen'].get('review_only') is True and previous['state'] == 'completed')
                 and not self._active(db, previous_commission_id),
                 'animation_method_retry_not_available', 409)
             source_rows = list(db.execute('SELECT id FROM animation_method_commission_operations '
@@ -487,7 +529,8 @@ class AnimationMethodCommissionStore:
             _require(operation['id'] != previous_render_id and operation['stage'] == 'render'
                 and commission['frozen'].get('render_context_binding') is None
                 and previous['stage'] == 'render' and previous['status'] == 'completed'
-                and source_commission['state'] in {'failed', 'cancelled'}
+                and (source_commission['state'] in {'failed', 'cancelled'} or
+                     commission['frozen'].get('review_only') is True and source_commission['state'] == 'completed')
                 and not self._active(db, source_commission['id'])
                 and commission['frozen'].get('retry_of_commission_id') == source_commission['id'],
                 'animation_method_retry_render_relationship_invalid', 409)
@@ -594,9 +637,46 @@ class AnimationMethodCommissionStore:
     def pending(self, limit=100):
         _require(type(limit) is int and 1 <= limit <= 1000)
         with self._transaction() as db:
-            return [dict(id=row["id"], owner=row["owner"], state=row["state"]) for row in db.execute(
-                "SELECT id,owner,state FROM animation_method_commissions "
-                "WHERE state IN('queued','running','cancelling') ORDER BY rowid LIMIT ?", (limit,))]
+            return dispatch.pending(db, self.clock(), limit)
+
+    def agent_turn(self, owner, commission_id):
+        """Advisory only. Always recheck under the reservation write lock."""
+        with self._transaction() as db:
+            run = self._commission(db, owner, commission_id)
+            if not run.get("agent_wait"):
+                return True
+            return dispatch.next_turn(db, self.clock()) == commission_id
+
+    def dispatch_detail(self, run):
+        return dispatch.detail(run, self.clock())
+
+    def observe_agent(self, owner, operation_id, job):
+        if type(job) is not dict:
+            return
+        with self._transaction() as db:
+            op = self._operation(db, owner, operation_id)
+            if (op["stage"] not in dispatch.AGENT_STAGES or op["status"] != "submitted"
+                    or not op["job_id"] or job.get("job_id") != op["job_id"]):
+                return
+            previous = op.get("agent_observation", {})
+            observed = dispatch.observation(previous, job, self.clock())
+            if observed != previous:
+                gap = self._agent_polls.observe(operation_id, "retrieved_at" in observed)
+                if gap is not None:
+                    observed["max_poll_interval_seconds"] = max(previous.get("max_poll_interval_seconds", 0), gap)
+                op["agent_observation"] = observed
+                self._save_operation(db, op, "agent_observed", state=observed["state"])
+            elif previous and "retrieved_at" not in previous:
+                self._agent_polls.observe(operation_id, False)
+
+    def observe_render(self, owner, operation_id, seconds):
+        if not _number(seconds) or seconds < 0:
+            return
+        with self._transaction() as db:
+            op = self._operation(db, owner, operation_id)
+            if op["stage"] == "render" and op["status"] not in OP_TERMINAL:
+                op["render_blocked_seconds"] = round(op.get("render_blocked_seconds", 0) + seconds, 3)
+                self._save_operation(db, op, "render_returned", seconds=round(seconds, 3))
 
     def operations(self, owner, commission_id):
         return self.get(owner, commission_id)["operations"]
@@ -677,12 +757,27 @@ class AnimationMethodCommissionStore:
             _require(usage[stage] < commission["budget"][stage],
                      "animation_method_commission_budget_exhausted", 409)
             now = self.clock()
+            wait = commission.get("agent_wait")
+            if stage in dispatch.AGENT_STAGES and commission.get("agent_limit"):
+                # A run waits for a stage, not a specific input. Collaboration
+                # dependencies can change the next ready component while waiting.
+                if dispatch.next_turn(db, now, incoming=commission, stage=stage) != commission_id:
+                    if not wait:
+                        sequence = self._event(db, commission_id, "agent_waiting", stage=stage)
+                        commission["agent_wait"] = dict(stage=stage, since=now, sequence=sequence)
+                        if stage == "review":
+                            commission["agent_wait"]["idempotency_key"] = idempotency_key
+                        self._save(db, commission)
+                    return None
             operation = dict(schema="video.animation-method-operation.v1", id=str(uuid4()),
                 owner=owner, commission_id=commission_id, stage=stage,
                 idempotency_key=idempotency_key, request_sha256=request_sha256,
                 input_sha256=digest(request["input"]), input=request["input"],
                 status="reserved", job_id=None, result=None, error=None,
                 created_at=now, updated_at=now)
+            if stage in dispatch.AGENT_STAGES:
+                commission.pop("agent_wait", None)
+                operation["wait_seconds"] = max(0, now - wait["since"]) if wait else 0
             if evaluation_skill_binding is not None:
                 operation['evaluation_skill_binding']=_copy(evaluation_skill_binding)
             if evaluation_skill_policy_receipt is not None:
@@ -706,7 +801,7 @@ class AnimationMethodCommissionStore:
                      "animation_method_commission_stopped", 409)
             _require(self.clock() < commission["deadline_at"],
                      "animation_method_commission_deadline_exceeded", 409)
-            operation["status"] = "submitting"
+            operation.update(status="submitting", claimed_at=self.clock())
             self._save_operation(db, operation, "operation_claimed")
             return dict(operation, submission_claimed=True)
 
@@ -765,7 +860,7 @@ class AnimationMethodCommissionStore:
                 return operation
             _require(operation["status"] in {"submitting", "submission_unknown"},
                      "animation_method_operation_not_claimed", 409)
-            operation.update(status="submitted", job_id=job_id)
+            operation.update(status="submitted", job_id=job_id, submitted_at=self.clock())
             return self._save_operation(db, operation, "operation_submitted", job_id=job_id)
 
     def mark_unknown(self, owner, operation_id, reason="submission_acknowledgement_unknown"):
@@ -859,6 +954,17 @@ class AnimationMethodCommissionStore:
             self._event(db, commission_id, "candidate_added", operation["id"], candidate_id=candidate["id"])
             return candidate
 
+    def freeze_gap(self, owner, operation_id, reason):
+        """Keep the same decision across the validation/commission commit boundary."""
+        with self._transaction() as db:
+            op = self._operation(db, owner, operation_id)
+            _require(op["stage"] == "review" and op["status"] == "completed",
+                     "animation_method_candidate_review_required", 409)
+            if "gap_reason" not in op:
+                op["gap_reason"] = reason
+                self._save_operation(db, op, "evidence_gap_frozen", reason=reason)
+            return op["gap_reason"]
+
     def record_review(self, owner, commission_id, body, request_id):
         _require(type(body) is dict
                  and {"operation_id", "candidate_id", "outcome", "best_candidate_id", "remaining_issues"} <= set(body)
@@ -918,6 +1024,13 @@ class AnimationMethodCommissionStore:
                              and row["best_candidate_id"] == commission["best_candidate_id"]
                              for row in commission["reviews"]),
                          "animation_method_commission_goal_evidence_required", 409)
+            elif reason == "needs_evidence":
+                _require((commission["reviews"] and commission["reviews"][-1].get(
+                    "evidence", {}).get("gap_reason")) or commission["frozen"].get("review_origin"),
+                    "effect_review_gap_required", 409)
+            elif reason == "review_complete":
+                _require(commission["reviews"] and (commission["frozen"].get("review_origin")
+                    or commission["frozen"].get("review_checkpoint")), "effect_review_parent_required", 409)
             elif reason == "no_progress":
                 candidates = {row["id"]: row for row in commission["candidates"]}
                 strategies = set()
