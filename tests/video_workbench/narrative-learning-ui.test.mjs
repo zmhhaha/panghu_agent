@@ -3,9 +3,21 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {comparisonFields, fieldText, targetQuery} from '../../video_workbench/web/wikiskill-targets.mjs';
 
-import {learningLoginPath, learningNeedsRefresh, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
+import {learningLoginPath, learningNeedsRefresh, motionSequence, publishedCandidatePath, readLearningResponse, scriptEvidenceMode, shotSequence,
   skillPublicationLabel, sourceIssue, storyboardEvidence, timeLabel, timestampLink, visibleLearningRows, visualEvidenceTime}
   from '../../video_workbench/web/learning-libraries.mjs';
+
+test('dynamic AB keeps actual source frames while changing only order and cue duration', () => {
+  const shot = {id:'revised-1', source_shot_id:'beat-2', start_seconds:0, end_seconds:1,
+    motion:{source_start:9, source_end:11}};
+  const window = {previews:{'beat-2':[
+    {evidence_time:9, preview_image:'start'}, {evidence_time:9.5, preview_image:'middle'},
+    {evidence_time:10.75, preview_image:'last'}]}};
+  const sequence = shotSequence(motionSequence([shot], window));
+  assert.deepEqual(sequence.map(item => item.preview_image), ['start','middle','last']);
+  assert.deepEqual(sequence.map(item => item.duration), [.25,.625,.125]);
+  assert.deepEqual(motionSequence([shot]), [shot]);
+});
 
 test('only source acquisition failures are removed from the displayed source history', () => {
   const records = [

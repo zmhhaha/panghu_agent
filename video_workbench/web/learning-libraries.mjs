@@ -13,6 +13,7 @@ const badgeStyles = {
   paused: 'stopped', superseded: 'stopped',
 };
 const stages = {
+  resuming: '恢复已保存的步骤',
   source: '解析原片', resolving: '解析原片', transcript: '转写', transcribing: '转写',
   analyze: '整理学习结果', analyzing: '整理学习结果', analysis: '整理学习结果', learning: '学习原片',
   select: '选验证稿', selecting: '选验证稿', selection: '选验证稿', matching: '选验证稿',
@@ -129,6 +130,20 @@ export function shotSequence(shots) {
     const end = shot.end_seconds;
     return Number.isFinite(start) && Number.isFinite(end) && end > start
       ? [{...shot, duration: end - start}] : [];
+  });
+}
+
+export function motionSequence(shots, window) {
+  if (!window?.previews) return shots;
+  return rows(shots).flatMap(shot => {
+    const frames = rows(window.previews[shot.source_shot_id || shot.id]);
+    const cue = shot.motion;
+    if (!frames.length || !(cue?.source_end > cue.source_start)) return [shot];
+    const scale = (shot.end_seconds - shot.start_seconds) / (cue.source_end - cue.source_start);
+    const at = frame => shot.start_seconds + (frame.evidence_time - cue.source_start) * scale;
+    return frames.map((frame, i) => ({...shot, ...frame,
+      start_seconds: i === 0 ? shot.start_seconds : at(frame),
+      end_seconds: i + 1 === frames.length ? shot.end_seconds : at(frames[i + 1])}));
   });
 }
 
@@ -464,6 +479,14 @@ function mount(doc) {
     return panel;
   }
 
+  function interruptedCall(panel, kind, job, sourceId) {
+    panel.append(element('p', '工作台重启时模型请求尚未返回。已保存之前的结果，24 小时内可从中断处继续。重发本次请求可能再次计费。', 'learning-muted'));
+    panel.append(button('确认重试中断步骤', () => mutate(
+      () => request(root + '/resume', {kind, job}),
+      () => choose(kind === 'validations' ? 'validations' : 'sources', sourceId || job),
+    )));
+  }
+
   function renderWholeScript(source, sourceUrl) {
     const analysis = source.whole_script;
     const previous = source.previous_whole_script;
@@ -499,6 +522,8 @@ function mount(doc) {
         : '正在分析章节结构、段落衔接和可复用的写法。', 'learning-muted');
       status.setAttribute('role', 'status');
       panel.append(status);
+    } else if (analysis?.error === 'narrative_model_outcome_unknown') {
+      interruptedCall(panel, 'whole_scripts', analysis.id, source.id);
     } else if (analysis?.status === 'completed' && analysis.result) {
       panel.append(submitButton('重新解析', {rerun: true}));
       renderWholeScriptResult(panel, analysis.result, source, sourceUrl);
@@ -608,6 +633,10 @@ function mount(doc) {
     }
     if (storyboard?.sampled) {
       detail.append(element('p', '按抽样时间点回看构图、图层、渐变和画面节奏。', 'learning-muted'));
+    }
+    if (source.error === 'narrative_model_outcome_unknown') {
+      interruptedCall(detail, 'sources', source.id);
+      return;
     }
     if (issue) {
       const message = element('p', issue.message);
@@ -825,7 +854,7 @@ function mount(doc) {
     render();
   }
 
-  function renderVersion(comparison, record, title) {
+  function renderVersion(comparison, record, title, motion) {
     const section = element('section', null, 'comparison-card');
     const heading = element('header');
     heading.append(element('strong', title));
@@ -842,7 +871,26 @@ function mount(doc) {
       stage.append(video);
       section.append(stage);
     } else if (shotSequence(record?.shots).length) {
-      animatic(section, record.shots, title);
+      animatic(section, motionSequence(record.shots, motion), title);
+      if (motion) {
+        const evidence = element('details', null, 'technical-details');
+        evidence.append(element('summary', '画面变化与重心交接'));
+        const list = element('ol');
+        for (const shot of record.shots) {
+          const cue = shot.motion;
+          if (!cue) continue;
+          const center = cue.center
+            ? '中心位于画面宽 ' + Math.round(cue.center[0]*100) + '%、高 ' + Math.round(cue.center[1]*100) + '% 处'
+            : '未检出持续的变化中心';
+          const shift = rows(record.handoffs).find(item => item.left === shot.id)?.shift;
+          const jump = Number.isFinite(shift) ? '，到下一段的归一化距离 ' + shift.toFixed(2) : '';
+          list.append(element('li', shot.start_seconds.toFixed(2) + ' 秒 · 原片 ' +
+            cue.source_start.toFixed(2) + '–' + cue.source_end.toFixed(2) + ' 秒 · ' + cue.frame_count +
+            ' 帧 · 变化强度 ' + cue.energy.toFixed(4) + ' · ' + center + jump));
+        }
+        evidence.append(list);
+        section.append(evidence);
+      }
     } else {
       const text = record?.text || (typeof record === 'string' ? record : '');
       const paragraphs = rows(record?.paragraphs);
@@ -978,10 +1026,32 @@ function mount(doc) {
     const skillLink = candidateSkillLink({published_skill_id: row.skill_id || row.published_skill_id});
     if (skillLink) detail.append(skillLink);
     if (row.goal) detail.append(element('p', row.goal, 'learning-whitespace'));
-    if (row.state === 'waiting') detail.append(element('p', '新学的异题材稿符合条件后，会自动生成一次对照。', 'learning-muted'));
+    if (row.state === 'waiting') detail.append(element('p', row.target_pinned
+      ? '指定稿暂未匹配。保留你的选材，不自动替换。'
+      : '新学的异题材稿符合条件后，会自动生成一次对照。', 'learning-muted'));
+    if (rows(row.skipped_targets).length) {
+      const attempts = element('details', null, 'learning-muted');
+      attempts.append(element('summary', '已跳过 ' + row.skipped_targets.length + ' 个证据不足的样本'));
+      for (const item of row.skipped_targets) attempts.append(element('p', item.reason));
+      detail.append(attempts);
+    }
     const errorCode = row.error?.code || row.error;
+    if (row.target_pinned && (row.state === 'waiting' || [
+      'narrative_validation_technique_not_visible', 'narrative_validation_needs_distinct_frames',
+      'narrative_validation_source_evidence_required',
+    ].includes(errorCode))) {
+      detail.append(button('解除指定并自动选材', () => mutate(
+        () => request(root + '/validations', {
+          source_id: row.source_id, candidate_id: row.candidate_id,
+          ...(row.state === 'waiting' ? {replace_pinned_id: row.id} : {}),
+          ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
+        }), result => choose('validations', result.id),
+      )));
+    }
     const stale = errorCode === 'narrative_learning_transcript_changed';
-    if (stale) {
+    if (errorCode === 'narrative_model_outcome_unknown') {
+      interruptedCall(detail, 'validations', row.id);
+    } else if (stale) {
       detail.append(element('p', '原片或验证稿的转写依据有实质变化，请重新生成对照。'));
       detail.append(button('重新生成对照', () => mutate(
         () => request(root + '/validations', {
@@ -1005,8 +1075,17 @@ function mount(doc) {
         renderPassages(row, revised);
       } else {
         const comparison = element('div', null, 'comparison-grid learning-comparison');
-        renderVersion(comparison, row.original, library === 'script' ? '原稿' : 'A');
-        renderVersion(comparison, revised, library === 'script' ? '改稿' : 'B');
+        const motion = row.original?.motion_window;
+        if (motion) {
+          const mode = {movement:'镜头内部动作', contrast:'动静反差', attention:'画面重心转移'}[motion.mode];
+          detail.append(element('p', (mode || '片段运动') + ' · 原片 ' + motion.start_seconds.toFixed(2)
+            + '–' + motion.end_seconds.toFixed(2) + ' 秒，分析 ' + motion.analyzed_frames + ' 帧。'
+            + '下方按原片抽样画面静音预演，B 版调整'
+            + (revised?.factor === 'pacing' ? '片段时长。' : '片段顺序。')
+            + '变化重心只提示视线可能的落点，未测量眼动。', 'learning-muted'));
+        }
+        renderVersion(comparison, row.original, library === 'script' ? '原稿' : 'A', motion);
+        renderVersion(comparison, revised, library === 'script' ? '改稿' : 'B', motion);
         detail.append(comparison);
       }
       const explanation = element('details', null, 'technical-details learning-explanation');

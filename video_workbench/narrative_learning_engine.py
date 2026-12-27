@@ -11,7 +11,11 @@ import time
 
 from agent_service.contracts import ServiceError
 from .animation_lab_model import ModelError, VisualModel
+from .narrative_checkpoints import checkpoint
 from .narrative_learning_media import BilibiliNarrativeSource, ZipformerNarrativeASR, source_check
+from .narrative_storyboard_motion import (
+    InsufficientMotion, MOTION_OPTIONS, MOTION_PLANNING, MOTION_SCOPE, handoffs, motion_request, motion_slices,
+)
 
 _DOMAINS = {'script', 'storyboard'}
 SCRIPT_VISUAL_FRAME_SCOPE = 'script_visual_samples'
@@ -237,7 +241,8 @@ class NarrativeLearningEngine:
     def _ask(self, instruction, data, *, images=(), deadline_at=None):
         _check_time(deadline_at)
         try:
-            raw, _receipt = self.model.review(_messages(instruction, data, images))
+            messages = _messages(instruction, data, images)
+            raw = checkpoint('model', messages, lambda: self.model.review(messages)[0], billable=True)
             if raw.startswith('\uFEFF'):
                 raw = raw[1:]
             value = json.loads(raw)
@@ -286,7 +291,8 @@ class NarrativeLearningEngine:
     def analyze(self, owner, domain, url, *, deadline_at=None, progress=None):
         source_check(domain in _DOMAINS, 'narrative_domain_invalid')
         _stage(progress, 'source')
-        acquired = self.source.acquire(domain, url, deadline_at=deadline_at)
+        acquired = checkpoint('acquire', [domain, url],
+                              lambda: self.source.acquire(domain, url, deadline_at=deadline_at))
         _stage(progress, 'analysis')
         if domain == 'script':
             evidence = acquired['transcript']
@@ -594,6 +600,43 @@ class NarrativeLearningEngine:
                 return dict(target_id=key, reason=_text(result.get('reason'), 1200))
         return None
 
+    def select_from_excerpts(self, domain, source_study, candidate, targets, *, deadline_at):
+        """One bounded second look at actual passages when catalogue summaries did not match."""
+        excerpts = {}
+        original = source_study['source']
+        for row in targets:
+            study = row['study']
+            source = study['source']
+            if source['url'] == original['url'] or (original.get('source_id')
+                    and source.get('source_id') == original['source_id']):
+                continue
+            material = study.get('shots') if domain == 'storyboard' else None
+            material = material or study.get('transcript') or []
+            if not material:
+                continue
+            positions = sorted({round(i * (len(material)-1) / 5) for i in range(6)})
+            excerpts[row['id']] = dict(topic=study['topic'], evidence=[
+                dict(id=material[i]['id'], content=(material[i].get('text') or
+                    material[i].get('description', ''))[:200]) for i in positions])
+            if len(excerpts) == 8:
+                break
+        if not excerpts:
+            return None
+        answer = self._ask(
+            'The catalogue summaries did not establish a match. Check the actual excerpts for a concrete '
+            'opportunity to validate the technique on a different subject without changing its meaning. '
+            'Do not force a match. Return {"target_id":null} if unsuitable or '
+            '{"target_id":"exact target key","evidence_id":"exact ID from that excerpt","reason":"specific improvement"}.',
+            dict(domain=domain, topic=source_study['topic'], candidate=candidate, excerpts=excerpts),
+            deadline_at=deadline_at)
+        key = answer.get('target_id')
+        if key is None:
+            return None
+        source_check(isinstance(key, str) and key in excerpts and any(
+            record['id'] == answer.get('evidence_id') for record in excerpts[key]['evidence']),
+            'narrative_model_target_invalid', 502)
+        return dict(target_id=key, reason=_text(answer.get('reason'), 1200))
+
     def validate_case(self, owner, domain, source_study, candidate, target_study, *, deadline_at=None, progress=None):
         source_check(domain in _DOMAINS, 'narrative_domain_invalid')
         _stage(progress, 'validation')
@@ -606,7 +649,9 @@ class NarrativeLearningEngine:
         from_transcript = domain == 'script' or not (shots or from_samples)
         if from_samples:
             rows = target_study.get('visual_evidence', [])
-            source_check(_has_comparable_pair(rows), 'narrative_validation_needs_distinct_frames', 409)
+            source_check(_has_comparable_pair(rows) or (rows and target_study['source'].get('source_snapshot_sha256')
+                         and callable(getattr(self.source, 'motion_window', None))),
+                         'narrative_validation_needs_distinct_frames', 409)
             target['visual_evidence'] = [{key: value for key, value in row.items() if key != 'preview_image'}
                                          for row in rows]
         else:
@@ -631,6 +676,8 @@ class NarrativeLearningEngine:
                 'sampled states of the same subject. These are stills at measured times with draft intervals. '
                 'Base the comparison on the existing pictures and their relative timing or order.'
             )
+        if domain == 'storyboard':
+            selection += ' ' + MOTION_PLANNING
         plan = self._ask(
             'Plan a test of this reusable technique on a genuinely different subject. Return '
             'a JSON object with "goal", "selection_reason", and the selected target evidence IDs. '
@@ -654,10 +701,12 @@ class NarrativeLearningEngine:
             source_check(previous < start <= end and line_count <= (35 if from_transcript else 12),
                          'narrative_validation_excerpt_invalid', 502)
             if from_samples:
-                source_check(start < end and rows[end]['end_seconds'] - rows[start]['start_seconds'] <= 600,
+                source_check((start < end or plan.get('evidence_mode') in MOTION_OPTIONS)
+                             and rows[end]['end_seconds'] - rows[start]['start_seconds'] <= 600,
                              'narrative_validation_excerpt_invalid', 502)
             previous = end
             groups.append(rows[start:end + 1])
+        motion = None
         if domain == 'script':
             goal = _text(candidate.get('goal') or plan.get('goal'), 1400)
             selection_reason = _text(plan.get('selection_reason'), 1200)
@@ -665,14 +714,35 @@ class NarrativeLearningEngine:
         else:
             excerpt = groups[0]
             baseline = excerpt
-            if from_transcript:
+            try:
+                request = motion_request(plan, excerpt)
+                if request:
+                    capture = getattr(self.source, 'motion_window', None)
+                    if not capture or not target_study['source'].get('source_snapshot_sha256'):
+                        raise InsufficientMotion('缺少可核验的连续画面，请选择带原片快照的素材。')
+                    _, first, last = request
+                    source = target_study['source']
+                    def observe():
+                        frames = capture(source, first, last, deadline_at=deadline_at)
+                        return motion_slices(source, request, frames)
+                    baseline, motion = checkpoint('storyboard-motion-v1', dict(
+                        source_snapshot_sha256=source['source_snapshot_sha256'], request=request), observe)
+            except InsufficientMotion as exc:
+                raise StoryboardGroundingRejected(str(exc)) from exc
+            if from_transcript and not motion:
                 baseline = self._storyboard_from_script(excerpt)
                 self.source.illustrate_storyboard(target_study['source'], baseline, deadline_at=deadline_at)
             ground = self._ground_storyboard(candidate, baseline, deadline_at)
             goal, selection_reason = ground['goal'], ground['selection_reason']
             original, revised, changes = self._revise_shots(
                 candidate, ground['shots'], goal, ground['factor'], deadline_at)
-            if from_transcript:
+            if motion:
+                original.update(title='原片连续画面', evidence_scope='source_motion_window',
+                                start_seconds=motion['start_seconds'], end_seconds=motion['end_seconds'])
+                revised.update(title='片段编排草稿', evidence_scope='source_motion_window')
+                for draft in (original, revised):
+                    draft['handoffs'] = handoffs(draft['shots'])
+            elif from_transcript:
                 original.update(title='剧本的基础分镜草稿', evidence_scope='drafted_from_target_transcript',
                                 start_seconds=excerpt[0]['start_seconds'], end_seconds=excerpt[-1]['end_seconds'])
             elif from_samples:
@@ -681,6 +751,8 @@ class NarrativeLearningEngine:
                 revised.update(title='应用技法的采样草稿', evidence_scope='sampled_target_visual_sequence')
         review = (self._review(domain, goal, candidate, original, revised, deadline_at)
                   if self.review_calibrated else None)
+        if motion:
+            original['motion_window'] = motion
         return dict(goal=goal, selection_reason=selection_reason, original=original, revised=revised,
                     changes=changes, review=review)
 
@@ -740,8 +812,13 @@ class NarrativeLearningEngine:
         frame_hashes = {_verified_frame_hash(shot, 'narrative_validation_frame_unverified') for shot in shots}
         source_check(len(frame_hashes) >= 2, 'narrative_validation_needs_distinct_frames', 409)
         metadata = [dict(id=row['id'], source_time=row['evidence_time']) for row in shots]
+        motion = 'motion' in shots[0]
+        if motion:
+            for row, shot in zip(metadata, shots):
+                row['motion'] = shot['motion']
         supplied_goal = candidate.get('goal')
         result = self._ask(
+            (MOTION_SCOPE + ' ' if motion else '') +
             'First inspect the actual ordered target images. Draft labels and off-screen narration are not evidence. '
             'The reference candidate describes another subject. Transfer its visual operation and viewing task: '
             'identify the corresponding objects, relationships and comparison attributes visible in the target. '
@@ -788,6 +865,7 @@ class NarrativeLearningEngine:
         shots = [{key: value for key, value in row.items() if key != 'preview_image'} for row in excerpt]
         available = {row['id']: row for row in excerpt}
         result = self._ask(
+            (MOTION_SCOPE + ' ' if 'motion' in excerpt[0] else '') +
             'Compose one controlled A/B comparison for the grounded visual goal and required factor. '
             'Use exactly the same shots once each. Return {"factor":"order" or "pacing", '
             '"shots":[{"source_shot_id":"exact original ID","duration_seconds":1.5}],'
@@ -833,6 +911,9 @@ class NarrativeLearningEngine:
                 'shots': [{key: value for key, value in shot.items() if key != 'preview_image'}
                           for shot in draft.get('shots', [])]}
         answer = self._ask(
+            ('Compare measured handoffs and activity for the two arrangements, using locations from the '
+             'respective cut lists. Motion centroids estimate visible change, not actual gaze. '
+             if original.get('handoffs') else '') +
             'Independently compare the original and revised drafts against the declared communication goal. '
             'Return {"summary":"...", "items":[{"location":"exact paragraph or shot ID",'
             ' "kind":"improvement|tradeoff|fidelity", "comment":"what the local evidence shows"}]}. '

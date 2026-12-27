@@ -120,13 +120,14 @@ class AnimationMethodTrash:
         from .animation_method_commissions import GALLERY_OPERATION_FIELDS
         rows = db.execute(f"""SELECT id,owner,commission_id,status,{GALLERY_OPERATION_FIELDS}
             FROM commissions.animation_method_commission_operations
-            INDEXED BY method_gallery_operations_v1 WHERE owner=? ORDER BY rowid""", (owner,))
+            INDEXED BY method_gallery_operations_v2 WHERE owner=? ORDER BY rowid""", (owner,))
         for identity, user, commission, status, raw in rows:
             fields = json.loads(raw)
             require(fields[:4] == [identity, user, commission, status],
                     'animation_method_trash_record_changed', 409)
             yield dict(id=identity, commission_id=commission, status=status,
-                       job_id=fields[4], input_sha256=fields[5], result_sha256=fields[6])
+                       job_id=fields[4], input_sha256=fields[5], result_sha256=fields[6],
+                       stage=fields[7], error=fields[8], idempotency_key=fields[9])
 
     def state(self, db, owner, *, browse=False):
         # Match list_all(): effect grouping receives newest runs first and

@@ -1,5 +1,6 @@
 """Durable, separately budgeted reference analysis; never starts creation."""
 from copy import deepcopy
+import io
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .animation_creation_service import _run_lock
@@ -13,6 +14,44 @@ from .remote_reference_service import remote_reference, MAX_OBSERVATION_REQUESTS
 
 REMOTE_ANALYSIS_OVERVIEW_SAMPLES = 8
 UPLOADED_ANALYSIS_OVERVIEW_SAMPLES = 24
+
+
+def sampled_motion(store, frames):
+    """Use only already supplied, uncropped reference pixels and their actual clocks."""
+    from PIL import Image
+    from .learning_motion import frame_delta
+    available = sorted((f for f in frames if not f.get('crop') and
+                        type(f.get('actual_pts')) in (int, float)), key=lambda f: f['actual_pts'])
+    previous = None
+    pairs = []
+    for frame in available[:48]:
+        if previous and frame['actual_pts'] == previous['actual_pts']:
+            continue
+        try:
+            with Image.open(io.BytesIO(store.read_blob(frame['sha256']))) as image:
+                image.thumbnail((288, 180))
+                current = image.convert('RGB')
+        except (OSError, Image.DecompressionBombError, ValueError):
+            previous = None
+            continue
+        if previous:
+            delta = frame_delta(prior, current)
+            pairs.append(dict(start_seconds=previous['actual_pts'], end_seconds=frame['actual_pts'],
+                source_frames=[previous['frame_id'], frame['frame_id']], energy=delta['energy'],
+                focus=[delta['x'], delta['y']], regions=len(delta['regions'])))
+        previous, prior = frame, current
+    return dict(status='sampled' if pairs else 'unavailable', pairs=pairs,
+                audio_sync=dict(status='unverified'),
+                limitations=['仅比较已抽取画面，未验证两帧间的运动、主体轨迹和声音。'])
+
+
+def motion_guidance(**evidence):
+    return dict(schema='video.learning-motion-guidance.v1', **evidence, instruction=(
+        'Use the measurements to locate pacing changes, likely focus handoffs and coordinated activity. '
+        'Measured event and sound onset times are seconds relative to start_seconds. Sampled pair times '
+        'are absolute source seconds and show only differences, never a path or speed. '
+        'Check against supplied images. A change centroid is not eye tracking or an identified object. '
+        'Audio timing compares energy peaks only. Do not claim listening, intent, verified motion or approval.'))
 
 
 class VideoLearningAnalysis:
@@ -73,6 +112,8 @@ class VideoLearningAnalysis:
             verification_scope='sampled_frames_only', continuous_motion_verified=False,
             audio_verified=False, creation_started=False)
         result['candidates'] = deepcopy(result['candidate_segments'])
+        if value.get('motion_evidence'):
+            result['motion_evidence'] = deepcopy(value['motion_evidence'])
         if 'incremental' in value['frozen']:
             incremental_public(value, result)
         result['observation_request_history'] = deepcopy(value.get('remote_observations', []))
@@ -189,6 +230,22 @@ class VideoLearningAnalysis:
             document['constraints']['reference_analysis_sampling'] = dict(guidance,
                 strategy=self.protocol.INCREMENTAL_STRATEGY, initial_sample_count=len(value['incremental_plan']['times']),
                 supplied_frame_count=len(supplied))
+        supplied = document['observation']['frames']
+        if remote_reference(reference) or 'incremental' in value['frozen']:
+            value['motion_evidence'] = sampled_motion(self.store, supplied)
+        elif 'motion_evidence' not in value:
+            from .learning_motion import motion_summary
+            # Full analyses have no audio opt-in. On long sources, analyze a bounded
+            # window anchored at the largest observed visual difference.
+            start = 0
+            if duration > 60:
+                pairs = sampled_motion(self.store, supplied)['pairs']
+                if pairs:
+                    peak = max(pairs, key=lambda p: p['energy'])
+                    start = max(0, min(duration-60, peak['end_seconds']-30))
+            value['motion_evidence'] = motion_summary(self.store.blob_path(reference['sha256']),
+                start=start, duration=min(duration, 60), audio=False)
+        document['constraints']['motion_guidance'] = motion_guidance(reference=value['motion_evidence'])
         return self._remote_document(view, document)
 
     def _analysis_observation_handoff(self, value, result, receipt):

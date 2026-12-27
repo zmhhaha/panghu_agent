@@ -27,6 +27,7 @@ class Gateway:
         self.visual_input = review
         self.jobs, self.submissions = {}, []
         self.lose_response = self.active = self.incomplete = self.choose_baseline = False
+        self.defect = False
 
     def preflight(self, deadline):
         return {}
@@ -76,6 +77,9 @@ class Gateway:
                                        evidence='UNIT TEST still image') for row in criteria],
                 remaining_issues=['Motion not observed'] if self.incomplete else [], next_guidance='Try a different staging.',
                 limitations=document['observation']['limitations'])
+            if self.defect and not baseline:
+                opinion.update(outcome='inconclusive', preferred_candidate_id=None)
+                opinion['criteria_results'][0]['status'] = 'failed'
         return dict(schema=protocol.RESULT_SCHEMA, input_sha256=checksum, mode=document['mode'],
             criteria=criteria, methods=[] if self.visual_input else [method(criteria)], source=source,
             sound_events=[], review=opinion)
@@ -351,6 +355,10 @@ def test_reference_documents_keep_existing_constraints_and_method_records(work):
     for mode in ('plan', 'create'):
         document = service._document('developer', run, mode, base=base)
         expected = dict(width=1280, height=720, fps=24, duration_seconds=18, allowed_engines=['html-svg'],
+                        author_delivery=('After reading the inputs, write one complete output.json promptly. '
+                                         'Keep at least one model turn for the final answer after the last tool result. '
+                                         'Avoid progress reports and extra tool calls. If the checker reports errors, '
+                                         'address all of them together. After a successful write, finish immediately.'),
                         rendering_method_guidance=rendering_method_guidance())
         assert {key: value for key, value in document['constraints'].items()
                 if key not in {'result_requirements', 'authoring_policy', 'library_binding', 'animation_knowledge'}} == expected
@@ -613,7 +621,8 @@ def test_visual_only_review_remains_incomplete_until_explicit_human_verification
     row = finish(service, start(service, criteria=[dict(CRITERIA[0], requires_motion=True)])['id'])
     assert row['validations'][0]['outcome'] == 'incomplete'
     assert row['validations'][0]['acceptance'] is None
-    assert row['stop_reason'] == 'budget_exhausted'
+    assert row['stop_reason'] == 'needs_evidence'
+    assert row['evidence_reason'] == 'budget_exhausted'
 
 
 def test_outer_render_claim_recovers_missing_inner_ledger_once(work, monkeypatch):

@@ -38,6 +38,22 @@ def _bilibili(adapter, monkeypatch, *, audio):
     monkeypatch.setattr(adapter, '_json', lambda url, budget: {})
 
 
+def test_storyboard_motion_preserves_absolute_pts_and_checks_snapshot(tmp_path, monkeypatch, source_media):
+    adapter = RemoteReferenceMedia(tmp_path, transport=Transport(source_media))
+    _bilibili(adapter, monkeypatch, audio=[])
+    source = dict(url=URL, source_snapshot_sha256='a'*64, duration_seconds=10)
+    provider = BilibiliNarrativeSource(adapter)
+    frames = provider.motion_window(source, 2.25, 4.25)
+    assert [t for t, _ in frames] == pytest.approx([2.25 + n/24 for n in range(48)])
+    assert all(raw.startswith(b'\xff\xd8') for _, raw in frames)
+    assert not list(tmp_path.glob('storyboard-motion-*'))
+    source['source_snapshot_sha256'] = 'b'*64
+    with pytest.raises(ServiceError, match='remote_reference_source_changed'):
+        provider.motion_window(source, 2.25, 4.25)
+    with pytest.raises(ServiceError, match='excerpt_invalid'):
+        provider.motion_window(source, 1, 9)
+
+
 @pytest.mark.parametrize('audio', [[], [dict(baseUrl=AUDIO)]])
 def test_absent_or_unrecognized_audio_uses_observed_frames_throughout_original(tmp_path, monkeypatch, source_media, audio):
     transport = Transport(source_media)
