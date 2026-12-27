@@ -303,19 +303,22 @@ def _selected_revision(db, run, index, original, service):
         require(digest(first) == redraw['original_sha256']
                 and redraw['expected_revision'] == state['correction_revision']
                 and resolved(run, index, state, second))
-        prior = _bound_module_child(db, run, dict(index=index, key=key,
-            request_sha256=redraw['prior_request_sha256']), original['configuration_sha256'], revision=True)
-        require(prior['id'] == redraw['prior_operation_id'] and digest(prior) == redraw['prior_operation_sha256']
-                and prior.get('version_id') == redraw['prior_version_id']
-                and len({original['version_id'], prior['version_id'], item['module_version_id']}) == 3)
-        rejected = preview(redraw['prior_preview_id'], prior['version_id'], first['id'])
-        previous = compare(rejected, first, mandatory=True)
-        require(digest(rejected) == redraw['prior_preview_sha256']
-                and previous == redraw['previous_comparison'] and previous['improved'] is False)
-        _verify_correction_edge(db, run, index, service, original, prior,
-                                dict(state, revision_evidence=redraw['prior_evidence']))
-        key, parent = redraw['key'], prior
-        evidence_state = dict(state, preview_id=rejected['id'], original_version_id=prior['version_id'])
+        seen_versions={original['version_id'],item['module_version_id']}
+        require(len(seen_versions)==2)
+        for entry in (r for r in run['directed_redraws'] if r['index']==index):
+            prior = _bound_module_child(db, run, dict(index=index, key=key,
+                request_sha256=entry['prior_request_sha256']), original['configuration_sha256'], revision=True)
+            require(prior['id']==entry['prior_operation_id'] and digest(prior)==entry['prior_operation_sha256']
+                    and prior['version_id']==entry['prior_version_id'] and prior['version_id'] not in seen_versions)
+            seen_versions.add(prior['version_id'])
+            rejected = preview(entry['prior_preview_id'], prior['version_id'], first['id'])
+            previous = compare(rejected, first, mandatory=True)
+            require(digest(rejected)==entry['prior_preview_sha256']
+                    and previous==entry['previous_comparison'] and previous['improved'] is False)
+            _verify_correction_edge(db,run,index,service,parent,prior,
+                                    dict(evidence_state,revision_evidence=entry['prior_evidence']))
+            key,parent=entry['key'],prior
+            evidence_state=dict(state,preview_id=rejected['id'],original_version_id=prior['version_id'])
     elif failed_id:
         retry_key = key + ':retry:' + failed_id
         receipts = [r for r in _history(run) if r['index'] == index and r['previous_operation_id'] == failed_id]
@@ -417,7 +420,9 @@ def _no_orphans(db,run):
         if receipt:
             prior = 'shot-preview:' + receipt['preview_id'] + ':correction'
             require(prior not in redraws)
-            redraws[prior] = receipt['prior_operation_id']
+            for entry in (r for r in run['directed_redraws'] if r['index']==index):
+                redraws[prior]=entry['prior_operation_id']
+                prior=entry['key']
             redraws[receipt['key']] = state.get('correction_operation_id')
     seen = set()
     for retry in run.get('module_retries',[]):

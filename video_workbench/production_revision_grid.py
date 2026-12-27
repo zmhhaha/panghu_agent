@@ -32,6 +32,13 @@ def _scope(row, ref):
             and prior['run_id'] == current['run_id'] == row['run_id']
             and prior['offset_seconds'] + prior['duration_seconds'] <= current['offset_seconds'] + 1e-6)
     results = _evidence(report, intent['frame_indices'], intent['required_visual_checks'])
+    if target:=row.get('paired_recheck'):
+        checks=row['required_visual_checks']
+        require(len(checks)==2 and all(c in intent['required_visual_checks'] and c['id'] in results for c in checks)
+                and not row['review_sampling']['incomplete'] and ref['shot_id']==target['reference']
+                and left==target['offset'] and target['end_frame'] in row['review_sampling']['action_cuts']
+                and 0<=ref['start']<left and left+target['end_frame']-ref['start']<=MAX_FRAMES*16)
+        return checks,dict(first=ref['start'],last=left+target['end_frame']-1,crop=[0,0,1280,720])
     missing = [c for c in row['required_visual_checks'] if c in intent['required_visual_checks']
                and results[c['id']][0] == 'insufficient_evidence']
     require(missing and not row['review_sampling']['incomplete']
@@ -104,6 +111,7 @@ def prepare(db, run, row, raw, default, *, compact=False):
              if any(re.search(r'(?<![A-Za-z0-9_-])'+re.escape(beat['shot_id'])+r'(?![A-Za-z0-9_-])',
                               c['description']) for c in active)]
     if len(views) != 1:
+        require(not row.get('paired_recheck'))
         return default
     require(receipt_for(run,index,state) and resolved(run,index,state,row))
     i, beat = views[0]
@@ -180,6 +188,10 @@ def freeze(row, plan, deadline):
                 "每页四行四列，自左至右，自上而下，末页空格忽略。逐格根据图片判断，"
                 "标明看得见的接触、留空和遮挡范围；画面外没有观察证据。下文是当前段剧情和画面关系。\n"
                 + row['visual_relation'][:2800])
+    if target:=row.get('paired_recheck'):
+        relation=(f"复核先前受阻的构图与可读性。逐格检查 F{prefix+target['start_frame']}–"
+                  f"F{prefix+target['region_end']} 有无遮挡动作结果的情况；F{prefix+target['begin']}–"
+                  f"F{last} 能否全程看清要求的关系。仍有问题须如实指出。"+relation)
     suffix = '-compact' if plan['paired_grid']['tile_width']==192 else '-context'
     intent = dict(row['review_intent'],operation_id=row['id']+suffix,baseline=None,clip=clip,
         frame_indices=plan['frame_indices'],required_visual_checks=plan['checks'],deadline_at=deadline,

@@ -103,7 +103,8 @@ def inspect_review(db, run, index, child, *, recordings, prefix):
                 require(proposal and set(proposal['frame_indices']) - set(extra['plan']['frame_indices']))
                 return row, proposal, None
             require(verified_context(row))
-        elif context := expanded_plan(row) or context_plan(row):
+        elif context := (dict(required_frames={c['id']:[] for c in row['required_visual_checks']})
+                         if row.get('paired_recheck') else expanded_plan(row) or context_plan(row)):
             require(not any(r.get('context_review') for r in previous)
                     and progress.get('state') == 'completed'
                     and progress.get('comparison', {}).get('aligned_frames')

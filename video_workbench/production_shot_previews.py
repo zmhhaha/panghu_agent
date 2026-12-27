@@ -260,6 +260,12 @@ class ProductionShotPreviews:
                 row['cut_placements'] = placements
             if frozen_scene.get('spatial_review'):
                 row['required_visual_checks'] = frozen_scene['spatial_review']
+            state=run['items'][index].get('shot_preview') or {}
+            if baseline and state.get('directed_redraw_sha256'):
+                from .production_directed_redraw import receipt_for
+                receipt=receipt_for(run,index,state)
+                if receipt.get('paired_parent'):
+                    row['paired_recheck']=receipt['target']
             if binding:
                 row.update(staged_review_binding=binding, staged_review_binding_sha256=binding['sha256'])
             if retry:

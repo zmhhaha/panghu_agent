@@ -28,8 +28,13 @@ def _history(run):
 
 def receipt_for(run, index, state):
     rows = [r for r in _history(run) if r['index'] == index]
-    require(len(rows) == 1)
-    r = rows[0]
+    require(len(rows) in (1,2) and 'paired_parent' not in rows[0])
+    r = rows[-1]
+    if len(rows)==2:
+        require(r.get('paired_parent')==rows[0]['sha256'] and r['preview_id']==rows[0]['preview_id']
+                and r['original_sha256']==rows[0]['original_sha256'] and r['checks']==rows[0]['checks']
+                and r['prior_request_sha256']==rows[0]['request_sha256']
+                and r['prior_operation_id']!=rows[0]['prior_operation_id'])
     require(r['sha256'] == state['directed_redraw_sha256'] and r['preview_id'] == state['preview_id']
             and r['key'] == state['directed_redraw_key'] == 'shot-preview:' + r['preview_id'] + ':correction:redraw:' + r['prior_operation_id']
             and not state.get('correction_retry_key') and not state.get('correction_retry_source_id'))
@@ -84,10 +89,70 @@ def _target(row):
     return dict(issue=issue, checks=anchors, target=shots[0], evidence=evidence)
 
 
+def _paired_target(row):
+    """A newly observed obstruction and a separate, unobservable action in a full paired review."""
+    from .production_revision_grid import _plan, freeze, _frames
+    extra=row['context_review']
+    prior=extra['plan']
+    ref,grid=prior['reference'],prior['paired_grid']
+    required=prior['required_frames']
+    report=extra['result']['clip']
+    require(extra['result']['state']=='completed' and extra['result'].get('comparison') is None
+            and _verified_clip(extra['intent'],report) and prior==_plan(row,ref,grid)
+            and extra==dict(freeze(row,prior,row['deadline_at']),result=extra['result'])
+            and len(report['issues'])==1 and len(required)==len(report['visual_checks'])==2)
+    checks={c['id']:c for c in report['visual_checks']}
+    ids=[f['frame_id'] for f in report['frames']]
+    require(set(checks)==set(required) and all(set(c['frame_ids'])==set(ids) for c in checks.values())
+            and {c['status'] for c in checks.values()}=={'passed','insufficient_evidence'})
+    missing=next(c for c in checks.values() if c['status']=='insufficient_evidence')
+    note=report['issues'][0]
+    require(note['severity']=='minor' and note['kind'] in ('composition','clarity')
+            and note['change_target'].strip() and missing['reason'].strip())
+    offset=_frames(ref['clip'])
+    page_frames={k:[t['frame']-offset for t in page['tiles']] for k,page in zip(ids,grid['pages'],strict=True)}
+    region=sorted(n for k in note['frame_ids'] for n in page_frames[k])
+    require(region and region[0]>=0)
+    end=grid['coverage']['last']+1-offset
+    cuts=row['review_sampling']['action_cuts']
+    require(end in cuts and 0<cuts.index(end) and region[-1]<cuts[cuts.index(end)-1])
+    begin=cuts[cuts.index(end)-1]
+    full=row['review_progress']['clip']['frames']
+    frames={round(f['time_seconds']*24):f for f in full}
+    affected=[n for n in region if n in frames]
+    middle=[n for n in frames if begin<n<end-1]
+    require(affected and middle and begin in frames and end-1 in frames)
+    anchors=[affected[0],begin,min(middle,key=lambda n:abs(n-(begin+end)/2)),end-1]
+    issue=dict(issue_id=note['issue_id'],severity=note['severity'],source='ordinary',kind=note['kind'],
+               problem=note['problem'],change_target=note['change_target'],frame_ids=[frames[n]['frame_id'] for n in anchors])
+    issue['problem']=('异常帧['+','.join(issue['frame_ids'][1:])+'] 对照帧['+issue['frame_ids'][0]+'] '
+                      +missing['reason'][-180:]+' 另见跨段图版：'+note['problem'])
+    selection=revision_selection([issue],full,prefer_symptoms=True)
+    require(set(selection['frame_ids'])==set(issue['frame_ids']))
+    evidence=[{k:frames[n][k] for k in ('frame_id','time_seconds','sha256')} for n in anchors]
+    target=dict(start_frame=region[0],end_frame=end,offset=offset,region_end=region[-1],begin=begin,
+                review_id=report['review_id'],reference=ref['shot_id'],context_sha256=digest(extra))
+    return dict(issue=issue,checks=row['revision_check_frames'],target=target,evidence=evidence,
+                missing=missing['reason'],description=next(c['description'] for c in row['required_visual_checks']
+                                                          if c['id']==missing['id']))
+
+
 def _request(runs, run, index, row, plan):
     req = runs._film_module_request(run, index, row['project_revision'])
     req['base_module_version_id'] = row['version_id']
     target = plan['target']
+    if 'missing' in plan:
+        issue=plan['issue']
+        req['instruction'] += (
+            f"\n仅修订当前稿的两处取景与遮挡。其余帧保持原样，保留现有美术、表演、空间关系、镜头边界与时钟。"
+            f"审阅记录中的 F 是原对照图版编号，减去 {target['offset']} 才是本段帧号。附件为本段定位参考，"
+            f"请自己逐帧预览。第一处仅在本段 {target['start_frame']}–{target['region_end']} 帧处理。"
+            f"观察：{issue['problem'][:450]}。修改方向：{issue['change_target'][:350]}。"
+            f"第二处仅在本段 {target['begin']}–{target['end_frame']-1} 帧调整取景，保证观众从头到尾同时看清"
+            f"检查涉及的物体和留隙。条件为「{plan['description'][:500]}」。上一版的问题为「{plan['missing'][-550:]}」。"
+            "采用连贯的自然构图，适当拉宽并让主体在画幅内尽量大，保持关键细节清晰。不要叠加小窗、分屏或额外解说。")
+        require(len(req['instruction'])<=9000)
+        return req
     text = ('\n在这份修订稿上局部重绘。保留已通过的动作、镜头、构图与时钟。'
             f"只修改片段第 {target['start_frame']} 至 {target['end_frame']-1} 帧这一镜内的列明问题。"
             '上次并未改到此镜头。请实际预览和核对每个证据帧，验证问题已消除。\n')
@@ -102,30 +167,40 @@ def _inspect(runs, db, run, expected_revision):
     index, prior, recordings = inspect(runs, db, run, project, for_redraw=True)
     item = run['items'][index]
     state = item['shot_preview']
-    require(not any(r['index'] == index for r in _history(run))
+    paired=state.get('directed_redraw_sha256')
+    history=[r for r in _history(run) if r['index']==index]
+    require((not paired and not history or paired and len(history)==1 and resolved(run,index,state,
+                _preview(db,run,index,state['revised_preview_id'],prior['version_id'],state['preview_id'])))
             and not any(state.get(k) for k in ('revision_attempt_id','revision_remaining','structure_anchors',
-                                               'directed_redraw_sha256','selection_receipt_sha256'))
+                                               'selection_receipt_sha256'))
             and not any(t.get('module_operation_id') or t.get('module_version_id') for t in run['items'][index+1:]))
     first = _preview(db, run, index, state['preview_id'], item['module_version_id'], None)
     row = _preview(db, run, index, state['revised_preview_id'], prior['version_id'], first['id'])
     choice = compare(row, first, mandatory=True)
-    require(choice == state['quality_comparison'] == dict(improved=False, reason='原问题未在指定帧复核通过')
+    require(choice == state['quality_comparison'] == dict(improved=False, reason='同镜补查证据未通过' if paired else '原问题未在指定帧复核通过')
             and row['review_intent']['baseline'] == first['clip'] and row['project_revision'] == expected_revision
             and row['staged_review_assessment'] == state.get('revised_staged_review')
             and row['staged_review_assessment']['action'] in ('continue','observe_remaining_beats')
-            and not any(row.get(k) for k in ('context_review','review_recovery','strength_review')))
+            and bool(row.get('context_review'))==bool(paired)
+            and not any(row.get(k) for k in ('expanded_context_review','review_recovery','strength_review')))
     service = runs._film_service()
     source = service.module_reuse_material(db,run['owner'],prior['version_id'])
     package, version = source['package'], source['version']
     require(version['operation_id'] == prior['id'] and version['scene_id'] == item['scene_id']
             and version['project_id'] == run['project_id'] and version['id'] == prior['version_id']
             and package['input_document'] == prior['document'] and digest(package) == version['package_sha256'])
-    prefix = _prefix(runs,db,run,index+1)
-    plan = _target(row)
+    prefix = _prefix(runs,db,run,index if paired else index+1)
+    if paired:
+        parent=history[0]
+        require(parent['original_sha256']==digest(first) and parent['request_sha256']==prior['request_sha256']
+                and item['module_version_id']==state['original_version_id'] and parent['checks']==row['revision_check_frames'])
+        require(first['version_id']==item['module_version_id'])
+    plan = _paired_target(row) if paired else _target(row)
     request = _request(runs, run, index, row, plan)
     key = 'shot-preview:' + first['id'] + ':correction:redraw:' + prior['id']
     require(not db.execute('SELECT 1 FROM film_module_operations WHERE owner=? AND idem=?',(run['owner'],key)).fetchone())
-    return dict(schema=SCHEMA,run_id=run['id'],index=index,preview_id=first['id'],original_sha256=digest(first),
+    return dict(**(dict(paired_parent=paired) if paired else {}),
+        schema=SCHEMA,run_id=run['id'],index=index,preview_id=first['id'],original_sha256=digest(first),
         prior_operation_id=prior['id'],prior_operation_sha256=digest(prior),prior_preview_id=row['id'],
         prior_preview_sha256=digest(row),prior_version_id=row['version_id'],prior_package_sha256=version['package_sha256'],
         prior_request_sha256=prior['request_sha256'],prior_evidence=state['revision_evidence'],
@@ -197,7 +272,7 @@ def advance(previews, runs, run, index, item, original):
                 and child['scene_id'] == item['scene_id'] and child['request_key'] == key
                 and child['id'] != receipt['prior_operation_id'])
         return previews._follow_correction(runs,run,index,item,original,child)
-    plan = _target(prior)
+    plan = _paired_target(prior) if 'paired_parent' in receipt else _target(prior)
     require(state['revision_issues'] == [plan['issue']] and plan['target'] == receipt['target'])
     request = _request(runs,run,index,prior,plan)
     require(digest(request) == receipt['request_sha256'])

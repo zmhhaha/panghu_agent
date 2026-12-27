@@ -123,7 +123,8 @@ def inspect(runs, db, run, project, *, for_redraw=False):
     if state.get('directed_redraw_sha256'):
         from .production_directed_redraw import receipt_for
         receipt = receipt_for(run, index, state)
-        require(not for_redraw and review_only and child['request_sha256'] == receipt['request_sha256'])
+        require(review_only and child['request_sha256'] == receipt['request_sha256']
+                and (not for_redraw or 'paired_parent' not in receipt))
         base = receipt['prior_version_id']
         package = receipt['prior_package_sha256']
         source_state = dict(state, preview_id=receipt['prior_preview_id'], original_version_id=base)

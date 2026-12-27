@@ -71,6 +71,30 @@ def pending(monkeypatch):
     return row,baseline,runs,run,proof,request
 
 
+@pytest.mark.parametrize('fault',['parent','request','baseline','third','checks',None])
+def test_redraw_followup_is_bounded_to_the_previous_receipt(monkeypatch,fault):
+    _,_,runs,run,proof,_=pending(monkeypatch)
+    r=redraw.resume(runs,'owner','run',5,'same-key',digest(proof))
+    state=run['items'][0]['shot_preview']
+    entry=dict(proof,paired_parent=r['sha256'],prior_operation_id='C',
+               prior_request_sha256=r['request_sha256'],key='shot-preview:original:correction:redraw:C')
+    if fault=='parent':entry['paired_parent']=digest('other')
+    if fault=='request':entry['prior_request_sha256']=digest('other')
+    if fault=='baseline':entry['original_sha256']=digest('other')
+    if fault=='checks':entry['checks']={}
+    entry['sha256']=digest(entry)
+    state.update(directed_redraw_key=entry['key'],directed_redraw_sha256=entry['sha256'])
+    run[redraw.HISTORY].append(entry)
+    if fault=='third':run[redraw.HISTORY].append(entry)
+    if fault:
+        with pytest.raises(ServiceError):
+            redraw.receipt_for(run,0,state)
+    else:
+        assert redraw.receipt_for(run,0,state)==entry
+        from video_workbench.production_preview_choice import compare
+        assert not compare(dict(paired_recheck={'note':1}))['improved']
+
+
 def test_redraw_is_bound_once_and_keeps_original_unselected_until_comparison(monkeypatch):
     row,baseline,runs,run,proof,request = pending(monkeypatch)
     args = (runs,'owner','run',5,'same-key')

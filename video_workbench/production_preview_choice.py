@@ -14,6 +14,8 @@ def compare(second, first=None, *, mandatory=False):
     if second.get('status', 'completed') != 'completed':
         return keep('修订预演未完成')
     context = {}
+    if second.get('paired_recheck') and not second.get('context_review'):
+        return keep('等待复核跨段补查发现的新问题')
     if second.get('context_review'):
         from .production_review_retry import verified_context
         context = verified_context(second)
