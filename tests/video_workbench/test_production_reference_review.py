@@ -178,3 +178,46 @@ def test_contact_window_requires_contiguous_transition_and_all_new_samples(linke
     if change == 'wrong_hash':
         proof['frames'][-1]['sha256'] = digest('another')
     assert bool(reference.verified(row)) is (change is None)
+
+
+@pytest.mark.parametrize('change', [None, 'veto', 'citation', 'receipt', 'history', 'repeat', 'original'])
+def test_only_restore_missing_story_once_without_changing_visual_evidence(linked, change):
+    run, db, row, prior = linked
+    row.update(visual_relation='Each completed word triggers one change.')
+    row['review_intent']['narration'] = 'It grew again.'
+    row['review_intent']['sha256'] = digest({k: v for k,v in row['review_intent'].items() if k != 'sha256'})
+    p = reference.prepare(db, run, row, b'current', 'first_view')
+    old = reference.freeze(row, p, 100)
+    row.update(context_review=old, original_spatial_followup='receipt')
+    proof = _report(old['intent'], dict(space=p['frame_indices']))
+    for frame, sha in zip(proof['frames'], p['image_hashes']):
+        frame['sha256'] = sha
+    proof['visual_checks'][0]['status'] = 'insufficient_evidence'
+    old['result'] = dict(state='completed', clip=proof, comparison=None)
+    spatial = dict(status='insufficient_evidence')
+    summary = dict(contact_window=[0, 5], plan_sha256=digest(p))
+    receipt = dict(summary, sha256='receipt', intent_sha256=old['intent']['sha256'], previous_spatial_review=spatial)
+    if change == 'veto':
+        proof['visual_checks'][0]['status'] = 'needs_revision'
+    if change == 'citation':
+        proof['visual_checks'][0]['frame_ids'].pop()
+    if change == 'receipt':
+        receipt['sha256'] = 'forged'
+    if change == 'history':
+        row['previous_reference_review'] = deepcopy(old)
+    if change == 'repeat':
+        row['context_review'] = dict(reference.freeze(row, p, 100, story=True), result=old['result'])
+    if change == 'original':
+        row['review_progress']['clip']['issues'].append(dict(severity='minor'))
+    if change:
+        with pytest.raises(ServiceError):
+            reference.story_recovery(row, p, receipt, summary, spatial)
+        return
+    saved = deepcopy(old)
+    assert reference.story_recovery(row, p, receipt, summary, spatial)['previous_context_sha256'] == digest(old)
+    updated = reference.freeze(row, p, 200, story=True)
+    assert old == saved and updated['plan'] == old['plan']
+    assert updated['intent']['clip'] == old['intent']['clip']
+    assert updated['intent']['operation_id'] != old['intent']['operation_id']
+    assert row['visual_relation'] in updated['intent']['visual_relation']
+    assert row['review_intent']['narration'] == updated['intent']['narration']

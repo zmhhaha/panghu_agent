@@ -50,6 +50,8 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
     require(len(targets) == 1, ERROR, 409)
     index, item = targets[0]
     state = item['shot_preview']
+    prior = [r for r in run.get(HISTORY, []) if r.get('preview_id') == state['preview_id']]
+    require(not prior or len(prior) == 1 and contact_window is not None, ERROR, 409)
     scope = run.get('production_scope') or {}
     version = item.get('module_version_id')
     require(index in run['shot_preview_indices'] and not scope.get('paused') and not scope.get('awaiting_decision')
@@ -58,8 +60,8 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
         and state.get('status') == 'completed' and state.get('preview_media_ready')
         and not any(state.get(k) for k in ('error', 'selected_version_id', 'correction_operation_id',
             'revised_preview_id', 'revision_issues', 'original_review_retry'))
-        and all(not t.get('module_operation_id') and not t.get('module_version_id') for t in run['items'][index+1:])
-        and not any(r.get('preview_id') == state['preview_id'] for r in run.get(HISTORY, [])), ERROR, 409)
+        and all(not t.get('module_operation_id') and not t.get('module_version_id') for t in run['items'][index+1:]),
+        ERROR, 409)
     saved = db.execute('SELECT document,video FROM production_shot_previews WHERE owner=? AND run_id=? AND id=?',
                        (owner, run_id, state['preview_id'])).fetchone()
     require(saved and saved[1], ERROR, 409)
@@ -73,8 +75,9 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
         and row['versions'] == [t['module_version_id'] for t in run['items'][:index+1]]
         and row['original_film_sha256'] == run['film_sha256'] and row.get('stop_proven') is True
         and row['status'] == 'completed' and progress.get('state') == 'completed' and not progress.get('comparison')
-        and not any(row.get(k) for k in ('cancel_requested', 'error', 'baseline_id', 'context_review',
-            'expanded_context_review', 'original_spatial_followup', 'review_recovery', 'strength_review'))
+        and bool(row.get('context_review')) == bool(row.get('original_spatial_followup')) == bool(prior)
+        and not any(row.get(k) for k in ('cancel_requested', 'error', 'baseline_id', 'previous_reference_review',
+            'expanded_context_review', 'review_recovery', 'strength_review'))
         and intent['owner'] == owner and intent['project_id'] == run['project_id'] and not intent['baseline']
         and intent['operation_id'] in (row['id'], row['id'] + '-retry')
         and intent['clip'] == clip and clip['run_id'] == run_id and clip['version_id'] == row['id']
@@ -106,6 +109,9 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
                        comparison_media_sha256=plan['media_sha256'])
         if contact_window is not None:
             summary.update(contact_window=contact_window)
+    if prior:
+        from .production_reference_review import story_recovery
+        summary.update(story_recovery(row, plan, prior[0], summary, state['spatial_review']))
     return dict(run=run, row=row, state=state, plan=plan, summary=summary)
 
 
@@ -131,9 +137,11 @@ def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=No
         now = time.time()
         if reference_shot_id is not None:
             from .production_reference_review import freeze
+            extra = freeze(row, result['plan'], now + REVIEW_SECONDS, story=True)
+            if result['summary'].get('previous_context_sha256'):
+                row['previous_reference_review'] = row['context_review']
         else:
-            freeze = _freeze_context
-        extra = freeze(row, result['plan'], now + REVIEW_SECONDS)
+            extra = _freeze_context(row, result['plan'], now + REVIEW_SECONDS)
         receipt = dict(result['summary'], schema='video.original-spatial-followup.v1', request_id=idem,
             created_at=now, intent_sha256=extra['intent']['sha256'], previous_spatial_review=state['spatial_review'])
         receipt['sha256'] = digest(receipt)

@@ -168,7 +168,7 @@ def _plan(row, reference):
                 checks=validate_required_visual_checks([dict(id=key, description=note)]))
 
 
-def freeze(row, proposal, deadline):
+def freeze(row, proposal, deadline, *, story=False):
     previous, current = proposal['reference']['clip'], row['clip']
     fingerprint = digest([current, proposal])
     media = _clip(dict(run_id=row['run_id'], version_id='comparison-' + fingerprint[:40],
@@ -178,6 +178,13 @@ def freeze(row, proposal, deadline):
         frame_indices=proposal['frame_indices'], required_visual_checks=proposal['checks'], deadline_at=deadline,
         narration='', visual_relation='两段画面仅供跨段空间对照，不连续播放。请依据实际提供的抽帧独立判断。',
         visual_check_scope='比较参照段和当前段的可见空间关系。不得把中间略去的剧情当作跳切问题。')
+    if story:
+        relation = row['visual_relation']
+        _require(relation.strip() and len(relation) <= 3200)
+        intent.update(operation_id=row['id'] + '-reference-story', narration=row['review_intent']['narration'],
+            visual_relation=intent['visual_relation'] + (
+                '以下是当前段已冻结的剧情和画面关系。跨段序号按全片剧情理解，不要在单段中重复计数。'
+                '文字只用于定位，不证明画面已实现。按图片独立报告问题或证据不足。\n' + relation))
     intent.pop('sha256')
     intent['sha256'] = digest(intent)
     return dict(intent=intent, plan=proposal, comparison_sha256=digest(row['review_progress']))
@@ -192,13 +199,17 @@ def media(previews, row, raw):
     _require(digest(previous) == ref['preview_sha256'] and previous['clip'] == first
              and sha256(other).hexdigest() == first['sha256'] and sha256(raw).hexdigest() == row['clip']['sha256']
              and dict(_plan(row, ref), media_sha256=proposal['media_sha256']) == proposal
-             and freeze(row, proposal, row['deadline_at'])['intent'] == extra['intent'])
+             and freeze(row, proposal, row['deadline_at'], story=_has_story(row))['intent'] == extra['intent'])
     payload = _paired(other, raw, _frames(first), _frames(row['clip']))
     _require(sha256(payload).hexdigest() == proposal['media_sha256'])
     return payload
 
 
-def verified(row):
+def _has_story(row):
+    return row['context_review']['intent']['operation_id'] == row['id'] + '-reference-story'
+
+
+def verified(row, *, legacy_inconclusive=False):
     """The paired clock never becomes production time. Preserve the entire separate report."""
     try:
         extra = row['context_review']
@@ -207,9 +218,11 @@ def verified(row):
         ref = proposal['reference']
         prior = ref['clip']
         current = row['clip']
-        _require(row['review_intent']['clip'] == current and _verified_clip(row['review_intent'], row['review_progress']['clip'])
+        story = _has_story(row)
+        _require(not (legacy_inconclusive and story)
+                 and row['review_intent']['clip'] == current and _verified_clip(row['review_intent'], row['review_progress']['clip'])
                  and proposal == dict(_plan(row, ref), media_sha256=proposal['media_sha256'])
-                 and extra == dict(freeze(row, proposal, row['deadline_at']), result=result)
+                 and extra == dict(freeze(row, proposal, row['deadline_at'], story=story), result=result)
                  and result['state'] == 'completed' and result.get('comparison') is None
                  and _verified_clip(extra['intent'], report))
         # Newly requested positions have no old JPEG. Their authority is the
@@ -219,7 +232,8 @@ def verified(row):
             _require(re.fullmatch('[0-9a-f]{64}', actual)
                      and (expected == actual or (expected is None and 'contact_window' in ref)))
         observed = _evidence(report, proposal['frame_indices'], proposal['checks'])
-        _require(all(observed[k] == ('passed', set(ns)) for k, ns in proposal['required_frames'].items()))
+        required = 'insufficient_evidence' if legacy_inconclusive else 'passed'
+        _require(all(observed[k] == (required, set(ns)) for k, ns in proposal['required_frames'].items()))
         def mapped(frame):
             t = frame['time_seconds']
             start = prior['offset_seconds'] if t < prior['duration_seconds'] else current['offset_seconds'] - prior['duration_seconds']
@@ -227,3 +241,15 @@ def verified(row):
         return dict(report, frames=[mapped(f) for f in report['frames']])
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, ServiceError):
         return {}
+
+
+def story_recovery(row, plan, receipt, summary, spatial):
+    """One legacy report omitted the frozen story. Never repeat a failure or a veto."""
+    prior = row.get('context_review') or {}
+    _require(not row.get('previous_reference_review') and 'contact_window' in summary
+             and row.get('original_spatial_followup') == receipt.get('sha256')
+             and prior.get('plan') == plan and verified(row, legacy_inconclusive=True)
+             and receipt.get('intent_sha256') == prior['intent']['sha256']
+             and receipt.get('previous_spatial_review') == spatial
+             and all(receipt.get(k) == v for k, v in summary.items()))
+    return dict(previous_context_sha256=digest(prior), previous_context_id=prior['result']['clip']['review_id'])
