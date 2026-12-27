@@ -14,7 +14,7 @@ from agent_service.contracts import ServiceError, canonical_bytes
 from video_workbench.animation_creation_http import CreationHTTPServer
 from video_workbench.animation_review_gateway import AnimationInputReviewGateway
 from video_workbench.film_review_proxy import FilmReviewProxy, MAX_BODY, validate_request
-from test_animation_review_gateway import Peer, PNG, JOB, visual_document
+from test_animation_review_gateway import Peer, PNG, JOB, ATTEMPT, visual_document
 
 
 TOKEN = 'film-review-private-test-' + 'x' * 40
@@ -174,6 +174,87 @@ def test_uncertain_paid_admission_recovers_same_identity_after_restart_without_n
     assert reopened.get(OWNER, request['operation_id'], binding(request))['state'] == 'queued'
     assert peer.count('POST', '/v1/jobs') == 1
     assert len(peer.uploads) == 3
+
+
+def quarantined(work):
+    service, gateway, peer, request = work
+    operation = request['operation_id']
+    service.start(OWNER, request)
+    service.advance(OWNER, operation)
+    peer.job.update(state='quarantined', error_code='lease_expired', stop_proven=False,
+        stop_proof=dict(stop_proven=False), attempt=dict(attempt_id=ATTEMPT, fence=1),
+        pins=dict(profile=gateway.profile, profile_revision=gateway.profile_revision))
+    service.advance(OWNER, operation)
+    peer.job.update(state='failed', error_code='quarantine_stopped', stop_proven=True,
+        stop_proof=dict(stop_proven=True, attempt_id=ATTEMPT, fence=1, request_sha256='c' * 64,
+                        result_sha256='d' * 64, resource_ids=['worker-1'], observed_at=1201.0))
+    return service, gateway, peer, request, operation
+
+
+@pytest.mark.parametrize('terminal', ['failed', 'timed_out', 'cancelled'])
+def test_pump_reconciles_quarantine_after_restart_and_deadline_without_readmission(work, terminal):
+    service, gateway, peer, request, operation = quarantined(work)
+    peer.job['state'] = terminal
+    reopened = FilmReviewProxy(service.root, gateway, clock=lambda: 1300.0)
+    before, _ = reopened._row(OWNER, operation)
+    count = len(peer.calls)
+    assert reopened.pending() == [dict(owner=OWNER, id=operation)]
+    assert reopened.get(OWNER, operation, binding(request))['stop_proven'] is False
+    assert len(peer.calls) == count
+    reopened.advance(OWNER, operation)
+    assert reopened.pending() == []
+    assert len(peer.calls) == count + 1
+    assert peer.calls[-1].method == 'GET' and peer.calls[-1].url.path == '/v1/jobs/' + JOB
+    after, _ = reopened._row(OWNER, operation)
+    assert json.loads(after['job'])['quarantine_snapshot'] == json.loads(before['job'])
+    assert all(after[k] == before[k] for k in before.keys() if k not in {'job', 'state'})
+    result = reopened.lookup(OWNER, operation, binding(request))
+    assert result['state'] == terminal and result['stop_proven'] is True
+    assert result['stop_proof'] == peer.job['stop_proof']
+    with pytest.raises(ServiceError, match='film_review_result_not_ready'):
+        reopened.result(OWNER, operation, binding(request))
+    assert len(peer.calls) == count + 1 and peer.count('POST', '/v1/jobs') == 1
+
+
+@pytest.mark.parametrize('key,value', [
+    ('job_id', ATTEMPT), ('business_ref', 'wrong-operation'), ('pins', {}),
+    ('state', 'completed'), ('state', 'quarantined'), ('error_code', 'lease_expired'),
+    ('attempt', dict(attempt_id=JOB, fence=1)), ('stop_proven', False),
+    ('stop_proof.stop_proven', False), ('stop_proof.attempt_id', JOB), ('stop_proof.fence', 2),
+    ('stop_proof.fence', True), ('stop_proof.request_sha256', ''), ('stop_proof.result_sha256', ''),
+    ('stop_proof.resource_ids', []), ('stop_proof.observed_at', None), ('unavailable', None)])
+def test_quarantine_rejects_stale_or_unproven_stop_without_overwriting_original(work, key, value):
+    service, _, peer, request, operation = quarantined(work)
+    before, _ = service._row(OWNER, operation)
+    if key == 'unavailable':
+        peer.job = None
+    elif key.startswith('stop_proof.'):
+        peer.job['stop_proof'][key.split('.')[1]] = value
+    else:
+        peer.job[key] = value
+    service.advance(OWNER, operation)
+    after, _ = service._row(OWNER, operation)
+    assert dict(after) == dict(before)
+    assert service.get(OWNER, operation, binding(request))['stop_proven'] is False
+    assert service.pending() == [dict(owner=OWNER, id=operation)]
+    assert peer.count('POST', '/v1/jobs') == 1
+
+
+def test_quarantine_cannot_commit_over_replaced_request(work, monkeypatch):
+    service, gateway, peer, request, operation = quarantined(work)
+    poll = gateway.poll
+    def replace_request(job_id):
+        with service._connect() as db:
+            db.execute('UPDATE film_reviews SET request=? WHERE owner=? AND id=?',
+                       (canonical_bytes(dict(request, deadline_at=1300)), OWNER, operation))
+        return poll(job_id)
+    monkeypatch.setattr(gateway, 'poll', replace_request)
+    service.advance(OWNER, operation)
+    with service._connect() as db:
+        assert db.execute('SELECT state FROM film_reviews').fetchone()[0] == 'quarantined'
+    with pytest.raises(ServiceError, match='film_review_record_changed'):
+        service.advance(OWNER, operation)
+    assert peer.count('POST', '/v1/jobs') == 1
 
 
 def test_two_executor_instances_share_one_paid_admission_claim(tmp_path):

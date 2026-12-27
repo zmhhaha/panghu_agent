@@ -21,6 +21,7 @@ import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
+from .agent import _finite_number, _sha, _uuid
 from .animation_observation import validate_model_frame_receipt
 from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
 
@@ -191,18 +192,67 @@ class FilmReviewProxy:
         job = json.loads(row['job']) if row['job'] is not None else {}
         state = 'queued' if row['state'] in {'queued', 'preparing'} else 'starting' if row['state'] in {
             'admitting', 'unknown'} else 'queued' if row['state'] == 'queued_remote' else row['state']
-        return dict(job_id=operation, state=state, stop_proven=job.get('stop_proven') is True,
+        return dict(job_id=operation, state=state, stop_proven=state != 'quarantined' and job.get('stop_proven') is True,
             stop_proof=deepcopy(job.get('stop_proof')), error=row['error'], cancel_requested=bool(row['cancel_requested']))
 
     def pending(self, limit=100):
         with closing(self._connect()) as db:
             rows = db.execute('SELECT owner,id,state FROM film_reviews ORDER BY rowid').fetchall()
-        return [dict(owner=row['owner'], id=row['id']) for row in rows if row['state'] in _ACTIVE][:limit]
+        # Quarantine blocks settlement until Agent has observed the exact worker
+        # stop. Keep polling after the client deadline, behind active reviews.
+        return [dict(owner=row['owner'], id=row['id']) for states in (_ACTIVE, {'quarantined'})
+                for row in rows if row['state'] in states][:limit]
+
+    def _reconcile_quarantine(self, row, request):
+        """Observe only the original attempt. Never admit, cancel or collect here."""
+        owner, operation = row['owner'], row['id']
+        binding = {key: request[key] for key in ('project_id', 'source', 'source_sha256')}
+        remote = 'film-review-' + digest(dict(owner=owner, operation=operation, binding=binding))
+        saved = json.loads(row['job']) if row['job'] else {}
+        attempt, pins = saved.get('attempt'), saved.get('pins')
+        require(request['operation_id'] == operation and digest(binding) == row['binding_sha256']
+                and remote == row['remote_operation'] and saved.get('state') == 'quarantined'
+                and _uuid(saved.get('job_id')) and saved.get('business_ref') == self.gateway.business_prefix + remote
+                and type(pins) is dict and pins.get('profile') == PROFILE
+                and pins.get('profile_revision') == self.gateway.profile_revision
+                and type(attempt) is dict and _uuid(attempt.get('attempt_id'))
+                and type(attempt.get('fence')) is int and attempt['fence'] > 0,
+                'film_review_record_changed', 409)
+        try:
+            job = self.gateway.poll(saved['job_id'])
+        except ServiceError:
+            return
+        # Agent's quarantine recovery can only release an occupied slot as
+        # failed, timed out or cancelled. A new attempt or a success is invalid.
+        proof = job.get('stop_proof')
+        if not (job.get('state') in {'failed', 'timed_out', 'cancelled'}
+                and job.get('error_code') == 'quarantine_stopped'
+                and job.get('job_id') == saved['job_id'] and job.get('business_ref') == saved['business_ref']
+                and job.get('pins') == pins and job.get('attempt') == attempt
+                and type(job['attempt']['fence']) is int and job.get('stop_proven') is True
+                and type(proof) is dict and proof.get('stop_proven') is True
+                and proof.get('attempt_id') == attempt['attempt_id']
+                and type(proof.get('fence')) is int and proof['fence'] == attempt['fence']
+                and _sha(proof.get('request_sha256')) and _sha(proof.get('result_sha256'))
+                and type(proof.get('resource_ids')) is list and proof['resource_ids']
+                and all(type(item) is str and item for item in proof['resource_ids'])
+                and _finite_number(proof.get('observed_at')) and proof['observed_at'] > 0):
+            return
+        # Preserve the quarantine record and fence concurrent executor processes.
+        with closing(self._connect()) as db:
+            db.execute("""UPDATE film_reviews SET state=?, job=?
+                WHERE owner=? AND id=? AND state='quarantined' AND job=? AND remote_operation=?
+                AND binding_sha256=? AND request_sha256=? AND request=?""",
+                (job['state'], canonical_bytes(dict(job, quarantine_snapshot=saved)), owner, operation,
+                 row['job'], remote, row['binding_sha256'], row['request_sha256'], row['request']))
+            db.commit()
 
     def advance(self, owner, operation):
         with self._lock(owner, operation):
             row, request = self._row(owner, operation)
             state = row['state']
+            if state == 'quarantined':
+                return self._reconcile_quarantine(row, request)
             if state not in _ACTIVE:
                 return
             if state in {'queued', 'preparing'}:
@@ -250,8 +300,9 @@ class FilmReviewProxy:
             require(type(job) is dict and type(job.get('job_id')) is str
                 and job.get('state') in {'queued', 'starting', 'running', 'cancelling', 'completed',
                     'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}, 'film_review_job_invalid', 502)
-            self._update(owner, operation, state='queued_remote' if job['state'] == 'queued' else job['state'],
-                job=job, error=None)
+            if not self._transition(owner, operation, _ACTIVE, allow_cancel=True,
+                    state='queued_remote' if job['state'] == 'queued' else job['state'], job=job, error=None):
+                return
             if row['cancel_requested'] and job['state'] in {'queued', 'starting', 'running', 'cancelling'}:
                 # Only the job recovered from this ledger's exact operation can
                 # ever reach the executor's private Agent client.
