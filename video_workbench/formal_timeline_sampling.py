@@ -163,13 +163,20 @@ def timeline_selection(timeline, signal=None):
     return dict(reasons)
 
 
+def _frame_selector(frames):
+    # FFmpeg 7.1 rejects long left-associated sums on the ARM executor.
+    # With at most 240 targets, keep both levels at 16 terms or fewer.
+    terms = [r'eq(n\,%d)' % frame for frame in frames]
+    return '+'.join('(' + '+'.join(terms[i:i + 16]) + ')' for i in range(0, len(terms), 16))
+
+
 def sample_formal_timeline(path, timeline, check, *, ffmpeg='ffmpeg', ffprobe='ffprobe', scratch_root=None):
     validate_timeline(timeline)
     timeline_selection(timeline)  # Reject oversized declared scope before reading the MP4.
     pts, time_base = _presentation_clock(path, timeline, ffprobe, check)
     selection = timeline_selection(timeline, _visual_signal(path, timeline['frame_count'], ffmpeg, check))
     frames = sorted(selection)
-    selector = '+'.join(r'eq(n\,%d)' % frame for frame in frames)
+    selector = _frame_selector(frames)
     starts = [shot['start_frame'] for shot in timeline['shots']]
     with TemporaryDirectory(prefix='timeline-', dir=scratch_root) as temporary:
         _run([ffmpeg, '-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe',
