@@ -20,7 +20,8 @@ from .picture_learning_store import TERMINAL, identifier, new_id, owner_id, requ
 from .video_learning_store import VideoLearningStore
 from .video_learning_catalogue import video_catalogue_page
 from .video_learning_media import VideoLearningMedia, MAX_UPLOAD, MAX_DURATION, LIMITATIONS
-from .video_learning_analysis import VideoLearningAnalysis
+from .video_learning_analysis import VideoLearningAnalysis, motion_guidance, sampled_motion
+from .learning_motion import motion_summary
 from .video_learning_repair import VideoLearningRepairMixin
 from .video_learning_recovery import VideoSourceRecoveryMixin
 from .remote_reference_service import remote_reference, MAX_SOURCE_SECONDS
@@ -213,6 +214,7 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
         if remote_reference(ref):
             observed = self._remote_sample_reference(ref, clip['start_seconds'], clip['end_seconds'],
                 deadline_at=deadline_at,observation_scope='project-'+body['request_id'])
+            motion = sampled_motion(self.store, self._purpose_frames(observed, 'reference'))
             remote_fields = dict(reference_sources=[self._remote_source_input(ref,
                 clip['start_seconds'], clip['end_seconds'])])
         else:
@@ -222,8 +224,11 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
                 media_sha256=ref['sha256'], start_seconds=clip['start_seconds'],
                 end_seconds=clip['end_seconds'], store=self.store,deadline_at=deadline_at)
             remote_fields = {}
+            motion = motion_summary(self.store.blob_path(ref['sha256']), start=clip['start_seconds'],
+                duration=clip['duration_seconds'], audio=body.get('learn_audio', True) and ref['has_audio'])
         return dict(clip=clip, start_seconds=clip['start_seconds'], end_seconds=clip['end_seconds'],
             fps=24, duration_seconds=clip['duration_seconds'],
+            reference_motion=motion,
             reference_observation=observed, learn_audio=body.get('learn_audio', True),
             analysis_selection=selection,
             audio_observation=dict(has_audio=ref['has_audio'],
@@ -283,6 +288,16 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             document['constraints']['output_contract'] = review_output_contract(mode)
         elif mode=='create':
             document['constraints']['output_contract'] = author_output_contract()
+        if mode in {'create', 'review', 'analyze'} and run['work_kind'] == 'reproduction':
+            evidence = {}
+            if frozen.get('reference_motion'):
+                evidence['reference'] = deepcopy(frozen['reference_motion'])
+            if mode == 'review':
+                candidate = self._candidate(run)
+                if candidate.get('motion_evidence'):
+                    evidence['output'] = deepcopy(candidate['motion_evidence'])
+            if evidence:
+                document['constraints']['motion_guidance'] = motion_guidance(**evidence)
         return self._classified_document(run, self._remote_document(run, self._render_repair_document(run, document)))
 
     def _prepare_author_operation_input(self, document):
@@ -466,6 +481,9 @@ class VideoLearningService(VideoSourceRecoveryMixin, VideoLearningRepairMixin, V
             observation=observed, artifacts=artifacts, status='rendered',
             render_operation_id=operation['id'], verification_scope='sampled_frames_only',
             continuous_motion_verified=False, audio_verified=False)
+        if run['work_kind'] == 'reproduction':
+            candidate['motion_evidence'] = motion_summary(path, duration=run['frozen']['duration_seconds'],
+                audio=run['frozen'].get('learn_audio', False) and metadata['has_audio'])
         operation.update(status='completed', result={key: value for key, value in result.items()
                                                      if not key.endswith('_path')})
         run['stage'] = 'review'

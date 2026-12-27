@@ -845,10 +845,29 @@ export function renderMethodDetail(doc, detail, root, {onBack, onContinue, onCan
     } else if (retryable) {
       const retry = button(doc, reviewOnly ? '重试审阅' : '技术重试', () => onRetry(detail), 'button primary');
       retry.disabled = detail.ui_preview === true;
-      result.append(retry, element(doc, 'p', 'small muted', reviewOnly ? '校验原样片和原标准后，仅重试未完成的审阅。'
-        : '保留原需求、标准、知识选择和已完成方案，只恢复或修复失败环节。想换创作方向，请继续优化或从零重做。'));
+      const recovery = detail.creator_recovery;
+      const hint = reviewOnly ? '校验原样片和原标准后，仅重试未完成的审阅。' : recovery?.stage === 'plan'
+        ? '策划未交付完整结果。重试会沿用已保存的创作输入，重新完成策划，再制作样片。'
+        : recovery?.stage === 'create'
+          ? '已保留通过校验的策划和本轮创作输入。重试从本轮画面创作继续，未完成的代码不会进入渲染。'
+          : '保留原需求、标准、知识选择和已完成方案，只恢复或修复失败环节。想换创作方向，请继续优化或从零重做。';
+      result.append(retry, element(doc, 'p', 'small muted', hint));
     }
     fragment.append(result);
+  }
+  for (const item of rows(detail.motion_reviews)) {
+    const motion = item.candidate;
+    if (motion?.status !== 'measured') continue;
+    const section = panel(doc, '运动与节奏 · ' + motion.sample_count + ' 帧');
+    const label = {hold:'停顿', onset:'起动', multiple_regions:'多区域同时变化', possible_overlap:'可能重叠',
+      direction_reversal:'方向反转', abrupt_change:'变化突增', focus_shift:'重心转移'};
+    const phase = {hold:'停',build:'升',release:'降',sustain:'稳'};
+    section.append(element(doc, 'p', 'small', '变化强度　' + rows(motion.curve).map(x => phase[x.phase]).join(' ')));
+    section.append(element(doc, 'p', 'small', '多区域同时变化 ' + motion.coordination.simultaneous_seconds + ' 秒，靠近 '
+      + motion.coordination.converging_frames + ' 帧，分离 ' + motion.coordination.separating_frames + ' 帧。'));
+    section.append(element(doc, 'p', 'small', rows(motion.events).map(e => e.t + 's ' + (label[e.kind] || e.kind)).join(' · ')));
+    section.append(element(doc, 'p', 'small muted', '变化中心仅为视线线索，重叠、反向和急变需结合原片复核。'));
+    fragment.append(section);
   }
   rows(detail.reviews).forEach((review, index) => {
     const candidate = candidates.findIndex(item => item.id === review?.candidate_id);

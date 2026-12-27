@@ -70,6 +70,21 @@ def view(run):
     return {}
 
 
+def interrupted_delivery(run):
+    """No retry for a real verdict, an active job or an unknown delivery state."""
+    ops = run.get('operations', [])
+    if not (run['state'] == 'completed' and run.get('stop_reason') == 'needs_evidence'
+            and run['frozen'].get('review_origin') and not run.get('reviews') and len(ops) == 1):
+        return False
+    op = ops[0]
+    agent = op.get('agent_observation') or {}
+    return bool(op.get('stage') == 'review' and op.get('status') == 'failed'
+        and op.get('error') == 'animation_method_agent_failed' and not op.get('sampling_delivery')
+        and agent.get('state') == 'failed' and agent.get('error_code') == 'engine_error'
+        and agent.get('model_request_count') == 1 and agent.get('terminal_at')
+        and agent.get('retrieved_at') and op.get('sampling_ref'))
+
+
 def can_recheck(run):
     gap = last_gap(run)
     return bool(gap and enabled() and run['state'] in TERMINAL and not run['frozen'].get('review_origin')

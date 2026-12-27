@@ -292,7 +292,7 @@ class AnimationMethodCommissionStore:
                      "method_versions", "base_commission_id", "base_candidate_id", "feedback",
                      "duration_seconds", "constraints", "assets", "role",
                      "baseline_demonstration_id", "structural_changes",
-                     "retry_of_commission_id",
+                     "retry_of_commission_id", "review_only",
                      "protocol_schema", "knowledge_snapshot_id", "research_record_ids", "content_changes",
                       "resource_authoring", "collaboration", "capability_selection", "manim_iteration", "drawing_library",
                       "resource_planning", "creation_mode", "effect_id", "use_wikiskill",
@@ -362,7 +362,8 @@ class AnimationMethodCommissionStore:
             retry_id = body.get("retry_of_commission_id")
             if retry_id is not None:
                 previous = self._commission(db, owner, retry_id)
-                _require(previous["state"] in {"failed", "cancelled"}
+                _require((previous["state"] in {"failed", "cancelled"} or
+                          body.get('review_only') is True and previous['state'] == 'completed')
                          and not self._active(db, retry_id),
                          "animation_method_retry_not_available", 409)
                 _require(all(body.get(key) == previous["frozen"].get(key)
@@ -394,8 +395,13 @@ class AnimationMethodCommissionStore:
                     frozen["review_baseline"] = _copy(prior)
                 # Only identical HTTP replays return the existing receipt.
                 existing = db.execute("SELECT id FROM animation_method_commissions WHERE owner=? "
-                    "AND json_extract(document,'$.frozen.review_origin.id')=?", (owner, origin["id"])).fetchone()
-                _require(not existing, "effect_review_recheck_unavailable", 409)
+                    "AND json_extract(document,'$.frozen.review_origin.id')=?", (owner, origin["id"])).fetchall()
+                if existing:
+                    from .effect_review_recovery import interrupted_delivery
+                    # One explicit replacement for a pre-image engine failure only.
+                    _require(len(existing) == 1 and interrupted_delivery(
+                        self._present(db, self._commission(db, owner, existing[0]['id']))),
+                        'effect_review_recheck_unavailable', 409)
             now = self.clock()
             from . import effect_review_recovery as recovery
             if "review_checkpoint" in frozen:
@@ -412,7 +418,7 @@ class AnimationMethodCommissionStore:
                 state="queued", cancel_requested=False, deadline_at=now + limits["seconds"],
                 created_at=now, updated_at=now, candidates=[], reviews=[],
                 best_candidate_id=frozen.get("base_candidate_id"), stop_reason=None, summary=None)
-            if retry_id is not None and previous.get('best_candidate_id') and previous.get('reviews'):
+            if retry_id is not None and not body.get('review_only') and previous.get('best_candidate_id') and previous.get('reviews'):
                 retained = self._candidates(previous).get(previous['best_candidate_id'])
                 if retained is not None:
                     commission['retry_base_candidate'] = _copy(retained)
@@ -444,7 +450,8 @@ class AnimationMethodCommissionStore:
             _require(new_commission_id != previous_commission_id
                 and commission['frozen'].get('retry_of_commission_id') == previous_commission_id,
                 'animation_method_retry_checkpoint_relationship_invalid', 409)
-            _require(previous['state'] in {'failed', 'cancelled'}
+            _require((previous['state'] in {'failed', 'cancelled'} or
+                      commission['frozen'].get('review_only') is True and previous['state'] == 'completed')
                 and not self._active(db, previous_commission_id),
                 'animation_method_retry_not_available', 409)
             source_rows = list(db.execute('SELECT id FROM animation_method_commission_operations '
@@ -522,7 +529,8 @@ class AnimationMethodCommissionStore:
             _require(operation['id'] != previous_render_id and operation['stage'] == 'render'
                 and commission['frozen'].get('render_context_binding') is None
                 and previous['stage'] == 'render' and previous['status'] == 'completed'
-                and source_commission['state'] in {'failed', 'cancelled'}
+                and (source_commission['state'] in {'failed', 'cancelled'} or
+                     commission['frozen'].get('review_only') is True and source_commission['state'] == 'completed')
                 and not self._active(db, source_commission['id'])
                 and commission['frozen'].get('retry_of_commission_id') == source_commission['id'],
                 'animation_method_retry_render_relationship_invalid', 409)

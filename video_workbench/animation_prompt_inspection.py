@@ -19,7 +19,7 @@ SNAPSHOT_SCHEMA = 'video.animation-submission-snapshot.v1'
 REQUEST_FIELDS = frozenset({
     'request_id', 'title', 'goal', 'reference', 'duration_seconds', 'budget',
     'base_commission_id', 'base_candidate_id', 'feedback', 'criteria', 'method_versions',
-    'role', 'baseline_demonstration_id', 'structural_changes', 'retry_of_commission_id',
+    'role', 'baseline_demonstration_id', 'structural_changes', 'retry_of_commission_id', 'review_only',
     'research_record_ids', 'content_changes', 'resource_authoring', 'collaboration', 'capability_selection', 'drawing_library',
     'creation_mode', 'effect_id', 'use_wikiskill', 'problem_summary', 'renderer_rebind',
     'review_contract', 'review_of_commission_id',

@@ -195,23 +195,34 @@ def supplemental_review_document(service, owner, run, parent_operation):
     for retained in (base, run['frozen'].get('review_baseline')):
         if retained:
             candidates.setdefault(retained['id'], retained)
-    selected, generated = [], {}
-    for prefix, key in [('b', 'baseline_candidate_id'), ('c', 'candidate_id')]:
-        candidate_id = comparison[key]
-        if candidate_id is None:
-            continue
-        require(candidate_id in candidates, 'animation_method_candidate_not_found', 404)
-        original = [row for row in observation['frames'] if row['candidate_id'] == candidate_id]
-        frames, files = _side(service, owner, run, candidates[candidate_id], original, notes, prefix, check)
-        if prefix == 'c' and not files:
+    from .effect_criterion_frames import criterion_times
+    if (run['frozen'].get('review_origin') and criterion_times(document['criteria'])
+            and comparison['baseline_candidate_id'] is None):
+        candidate = candidates[comparison['candidate_id']]
+        selected, images, _ = service._review_frames(owner, run, None, candidate, document['criteria'])
+        old = {(f['timestamp_seconds'], f['sha256']) for f in observation['frames']}
+        if all((f['timestamp_seconds'], f['sha256']) in old for f in selected):
             return None
-        selected.extend(frames)
-        generated.update(files)
+        generated = {f['sha256']:images[f['file_name']] for f in selected}
+    else:
+        selected, generated = [], {}
+        for prefix, key in [('b', 'baseline_candidate_id'), ('c', 'candidate_id')]:
+            candidate_id = comparison[key]
+            if candidate_id is None:
+                continue
+            require(candidate_id in candidates, 'animation_method_candidate_not_found', 404)
+            original = [row for row in observation['frames'] if row['candidate_id'] == candidate_id]
+            frames, files = _side(service, owner, run, candidates[candidate_id], original, notes, prefix, check)
+            if prefix == 'c' and not files:
+                return None
+            selected.extend(frames)
+            generated.update(files)
     observation['frames'] = selected
     observation['limitations'].append(_LIMIT)
     service._protocol(run).validate_input(document)
     folder = service.root / 'frame-inputs'
     total = len(canonical_bytes(document))
+    inputs = {}
     for frame in selected:
         check()
         checksum = frame['sha256']
@@ -222,14 +233,26 @@ def supplemental_review_document(service, owner, run, parent_operation):
                     'animation_method_frame_changed', 409)
             image = path.read_bytes()
         require(image and hashlib.sha256(image).hexdigest() == checksum, 'animation_method_frame_changed', 409)
+        inputs[frame['file_name']] = image
         total += len(image)
         if total > _TOTAL_LIMIT:
             return None
+    # A supplement may mix retained and new stills. Bound the entire event
+    # after checking the originals, without rewriting the parent evidence.
+    from .effect_review_payload import fit_review_payload
+    document, packed = fit_review_payload(document, inputs)
+    check()
+    service._protocol(run).validate_input(document)
+    generated = {f['sha256']: packed[f['file_name']] for f in document['observation']['frames']}
     # Keep a concurrent retry from reading a half-written frame.
     with TemporaryDirectory(dir=folder) as staging:
         for checksum, raw in generated.items():
             target = folder / checksum
-            if not target.exists():
+            if target.exists() or target.is_symlink():
+                require(not target.is_symlink() and target.is_file()
+                        and target.stat().st_size == len(raw) and target.read_bytes() == raw,
+                        'animation_method_frame_changed', 409)
+            else:
                 temp = Path(staging) / checksum
                 temp.write_bytes(raw)
                 temp.replace(target)
