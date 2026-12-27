@@ -85,7 +85,7 @@ def _reference(run, row, preview, shot):
                 binding_sha256=binding['sha256'], preview_sha256=digest(preview))
 
 
-def prepare(db, run, row, raw, shot):
+def prepare(db, run, row, raw, shot, *, contact_window=None):
     """Only a previous selection in this run, explicitly named by both plan and check."""
     try:
         _require(isinstance(shot, str) and re.fullmatch('[A-Za-z0-9_-]{1,100}', shot))
@@ -100,6 +100,9 @@ def prepare(db, run, row, raw, shot):
         preview = json.loads(saved[0])
         _require(preview['id'] == state[key])
         reference = _reference(run, row, preview, shot)
+        if contact_window is not None:
+            _require(preview['index'] + 1 == row['index'])
+            reference.update(contact_window=contact_window)
         first = reference['clip']
         _require(sha256(saved[1]).hexdigest() == first['sha256'] and sha256(raw).hexdigest() == row['clip']['sha256'])
         proposal = _plan(row, reference)
@@ -107,6 +110,29 @@ def prepare(db, run, row, raw, shot):
         return dict(proposal, media_sha256=sha256(media).hexdigest())
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
         raise ServiceError(ERROR, 409) from exc
+
+
+def _contact_samples(row, ref, now):
+    """Keep all current citations. Compress only the earlier, already-passed reference."""
+    prior = ref['clip']
+    first, last = ref['contact_window']
+    incoming = row['snapshot_manifest'].get('incoming_transition') or {}
+    cuts = set(row['review_sampling'].get('action_cuts', ()))
+    cuts.update(round(t * 24) for t in row.get('diagnostics', {}).get('transitions', ()))
+    cuts.update(round(t * _frames(row['clip'])) for t in row.get('directed_cuts', ()))
+    _require(type(first) is int and type(last) is int and 2 <= last-first < 12
+             and first in now and last in now and now[0] == 0 and first >= 0
+             and last < _frames(row['clip'])
+             and not any(0 < n <= last for n in cuts) and not incoming
+             and abs(prior['offset_seconds'] + prior['duration_seconds'] - row['clip']['offset_seconds']) < .0001)
+    current = sorted(set(now).union(range(first, last+1)))
+    budget = MAX_FRAMES - len(current)
+    earlier = ref['frames']
+    _require(len(current) > len(now) and budget >= 2 and len(earlier) >= 2
+             and earlier[-1]['n'] == _frames(prior) - 1)
+    if budget < len(earlier):
+        earlier = [earlier[round(i * (len(earlier)-1) / (budget-1))] for i in range(budget)]
+    return earlier, current
 
 
 def _plan(row, reference):
@@ -121,20 +147,24 @@ def _plan(row, reference):
     _require(re.search(ref_name, check['description']) and prior['run_id'] == row['run_id']
              and prior['offset_seconds'] + prior['duration_seconds'] <= row['clip']['offset_seconds'] + .0001)
     left = _frames(prior)
-    before = [f['n'] for f in reference['frames']]
-    now = sorted(values[key][1])
+    earlier, now = reference['frames'], sorted(values[key][1])
+    if 'contact_window' in reference:
+        earlier, now = _contact_samples(row, reference, now)
+    before = [f['n'] for f in earlier]
     indices = before + [left + n for n in now]
     _require(not row.get('baseline_id') and not row['review_sampling']['incomplete']
              and before and now and before[0] >= 0 and before[-1] < left
              and indices == sorted(set(indices)) and len(indices) <= MAX_FRAMES)
     hashes = {round(f['time_seconds'] * 24): f['sha256'] for f in report['frames']}
+    _require(all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h)
+                 for h in list(hashes.values()) + [f['sha256'] for f in reference['frames']]))
     ids = ['frame-%03d' % n for n in range(len(indices))]
     note = ('前段 ' + shot + ' 的参照帧为 ' + '、'.join(ids[:len(before)])
             + '，当前段待查帧为 ' + '、'.join(ids[len(before):])
             + '。请对照两组图像，逐一引用两组全部帧。只判断原检查所述关系，原检查为 '
             + check['description'].rstrip('。') + '。如依据不完整或出现损害，请据实记录。')
     return dict(reference=reference, frame_indices=indices, required_frames={key: indices},
-                image_hashes=[f['sha256'] for f in reference['frames']] + [hashes[n] for n in now],
+                image_hashes=[f['sha256'] for f in earlier] + [hashes.get(n) for n in now],
                 checks=validate_required_visual_checks([dict(id=key, description=note)]))
 
 
@@ -181,8 +211,13 @@ def verified(row):
                  and proposal == dict(_plan(row, ref), media_sha256=proposal['media_sha256'])
                  and extra == dict(freeze(row, proposal, row['deadline_at']), result=result)
                  and result['state'] == 'completed' and result.get('comparison') is None
-                 and _verified_clip(extra['intent'], report)
-                 and [f['sha256'] for f in report['frames']] == proposal['image_hashes'])
+                 and _verified_clip(extra['intent'], report))
+        # Newly requested positions have no old JPEG. Their authority is the
+        # paired-media sampling manifest and the model image receipt.
+        for frame, expected in zip(report['frames'], proposal['image_hashes'], strict=True):
+            actual = frame['sha256']
+            _require(re.fullmatch('[0-9a-f]{64}', actual)
+                     and (expected == actual or (expected is None and 'contact_window' in ref)))
         observed = _evidence(report, proposal['frame_indices'], proposal['checks'])
         _require(all(observed[k] == ('passed', set(ns)) for k, ns in proposal['required_frames'].items()))
         def mapped(frame):

@@ -134,3 +134,47 @@ def test_pair_requires_complete_exact_frame_proof_and_preserves_original_timelin
         assert check['evidence_seconds'] == pytest.approx([15 + 2/24, 15 + 5/24])
         assert check['context_review_id'] == report['review_id']
     assert extra == before and all(frozen[k] == row[k] for k in frozen)
+
+
+@pytest.mark.parametrize('change', [None, 'gap', 'cut', 'boundary', 'lost_tail', 'range', 'incoming',
+                                    'drop_citation', 'reuse_photo', 'wrong_hash'])
+def test_contact_window_requires_contiguous_transition_and_all_new_samples(linked, change):
+    _, _, row, _ = linked
+    prior = dict(row['clip'], version_id='prior', offset_seconds=13.0)
+    earlier = [dict(n=n, sha256=digest(['prior',n])) for n in range(26,48)]
+    ref = dict(clip=prior, shot_id='first_view', frames=earlier, contact_window=[0,5])
+    row['review_intent']['frame_indices'] = [0, 5, 7]
+    report = row['review_progress']['clip']
+    report['frames'][0]['time_seconds'] = 0
+    if change == 'gap':
+        prior['offset_seconds'] -= 1.0
+    if change == 'cut':
+        row['review_sampling']['action_cuts'] = [4]
+    if change == 'boundary':
+        ref['contact_window'] = [0, 4]
+    if change == 'lost_tail':
+        earlier.pop()
+    if change == 'range':
+        ref['contact_window'] = [0, 120]
+    if change == 'incoming':
+        row['snapshot_manifest']['incoming_transition'] = dict(end_frame=364)
+    if change in ('gap', 'cut', 'boundary', 'lost_tail', 'range', 'incoming'):
+        with pytest.raises(ServiceError):
+            reference._plan(row, ref)
+        return
+    p = dict(reference._plan(row, ref), media_sha256=digest('media'))
+    assert p['frame_indices'][0] == 26 and p['frame_indices'][-7:] == list(range(47,54))
+    assert len(p['frame_indices']) == 24 and p['image_hashes'].count(None) == 4
+    extra = reference.freeze(row, p, 100)
+    row.update(original_spatial_followup='proof', context_review=extra)
+    proof = _report(extra['intent'], dict(space=p['frame_indices']))
+    for frame, sha in zip(proof['frames'], p['image_hashes']):
+        frame['sha256'] = sha or digest(frame['frame_id'])
+    extra['result'] = dict(state='completed', clip=proof, comparison=None)
+    if change == 'drop_citation':
+        proof['visual_checks'][0]['frame_ids'].pop(-2)
+    if change == 'reuse_photo':
+        proof['frames'][-2]['time_seconds'] = proof['frames'][-3]['time_seconds']
+    if change == 'wrong_hash':
+        proof['frames'][-1]['sha256'] = digest('another')
+    assert bool(reference.verified(row)) is (change is None)

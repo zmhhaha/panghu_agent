@@ -20,13 +20,16 @@ ERROR = 'production_original_spatial_followup_unverified'
 HISTORY = 'original_spatial_followups'
 
 
-def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_shot_id=None):
+def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_shot_id=None, contact_window=None):
+    require(contact_window is None or (reference_shot_id and type(contact_window) is list
+            and len(contact_window) == 2 and all(type(n) is int for n in contact_window)), ERROR, 409)
     run = runs._read(db, run_id, owner)
     for entry in run.get(HISTORY, []):
         require(entry['run_id'] == run_id and entry['sha256'] == digest(
             {k: v for k, v in entry.items() if k != 'sha256'}), ERROR, 409)
         if entry['request_id'] == idem:
-            require(entry['expected_revision'] == expected_revision and entry.get('reference_shot_id') == reference_shot_id,
+            require(entry['expected_revision'] == expected_revision and entry.get('reference_shot_id') == reference_shot_id
+                    and entry.get('contact_window') == contact_window,
                     'idempotency_conflict', 409)
             return dict(replay=entry)
     project = runs.store._project(db, owner, run['project_id'])
@@ -87,7 +90,7 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
             and assessment['action'] in ('continue', 'observe_remaining_beats'), ERROR, 409)
     if reference_shot_id is not None:
         from .production_reference_review import prepare
-        plan = prepare(db, run, row, saved[1], reference_shot_id)
+        plan = prepare(db, run, row, saved[1], reference_shot_id, contact_window=contact_window)
     else:
         plan = original_plan(row)
     missing = {c['id'] for c in state['spatial_review']['checks'] if c['status'] == 'insufficient_evidence'}
@@ -101,24 +104,27 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
     if reference_shot_id is not None:
         summary.update(reference_shot_id=reference_shot_id, reference_clip=plan['reference']['clip'],
                        comparison_media_sha256=plan['media_sha256'])
+        if contact_window is not None:
+            summary.update(contact_window=contact_window)
     return dict(run=run, row=row, state=state, plan=plan, summary=summary)
 
 
-def preflight(runs, owner, run_id, expected_revision, *, reference_shot_id=None):
+def preflight(runs, owner, run_id, expected_revision, *, reference_shot_id=None, contact_window=None):
     path = Path(runs.store.path).resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        result = _inspect(runs, db, owner, run_id, expected_revision, reference_shot_id=reference_shot_id)
+        result = _inspect(runs, db, owner, run_id, expected_revision, reference_shot_id=reference_shot_id,
+                          contact_window=contact_window)
     return dict(result['summary'], eligible=True, submissions=0, new_context_reviews=1,
                 new_recordings=0, new_shot_previews=0, new_correction_modules=0)
 
 
-def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=None):
+def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=None, contact_window=None):
     require(type(idem) is str and 1 <= len(idem) <= 128, ERROR, 409)
     with runs.store.lock, runs.store.transaction() as db:
-        result = _inspect(runs, db, owner, run_id, expected_revision, idem, reference_shot_id)
+        result = _inspect(runs, db, owner, run_id, expected_revision, idem, reference_shot_id, contact_window)
         if 'replay' in result:
             return result['replay']
         row, state, run = result['row'], result['state'], result['run']
