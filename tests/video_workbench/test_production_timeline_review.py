@@ -21,6 +21,7 @@ class ReviewFacade:
     def __init__(self):
         self.jobs = {}
         self.posted = []
+        self.deadlines = []
         self.cancelled = []
         self.observed = []
         self.mutating_reads = []
@@ -47,6 +48,7 @@ class ReviewFacade:
     def prepare_submission(self, identity, document, deadline, references, **options):
         def submit():
             self.posted.append(identity)
+            self.deadlines.append(deadline)
             self.payloads[identity] = (document, references, options)
             if self.interrupt == 'before_registration':
                 self.interrupt = None
@@ -340,3 +342,153 @@ def test_timeline_terminal_child_requires_stop_proof(setup_review):
     facade.jobs[facade.posted[0]].pop('stop_proof')
     with pytest.raises(ServiceError, match='production_timeline_review_stop_unverified'):
         restart(review).lookup()
+
+
+@pytest.fixture
+def serial_review(setup_review, monkeypatch):
+    review, facade, rows = setup_review
+    clock = SimpleNamespace(now=1234567.)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr('video_workbench.production_timeline_review.time', clock)
+    review.context.update(timeline_batch_seconds=1200, review_deadline_at=clock.now + 600)
+    checksum, authorize = review.prepare()
+    review.state['children'][0].update(status='submitting', input_sha256=checksum)
+    authorize()
+    return review, facade, clock
+
+
+def test_serial_admission_opens_one_window_at_a_time_and_preserves_evidence(serial_review):
+    review, facade, clock = serial_review
+    clock.now += 500
+    plan, batches = review.inputs()
+    assert review.batch_count() == len(batches) == 3
+    for number, (identity, _, _) in enumerate(batches, 1):
+        assert restart(review).lookup()['state'] == 'running'
+        assert len(facade.posted) == number and facade.posted[-1] == identity
+        assert facade.deadlines[-1] == clock.now + 1200
+        assert len(list(review.root.glob('*.window'))) == number
+        assert set(facade.observed + facade.mutating_reads) <= set(facade.posted[:-1])
+        clock.now += 1100
+        assert restart(review).lookup()['state'] == 'running'
+        assert len(facade.posted) == number
+        facade.stop(identity)
+    result = restart(review).lookup()
+    assert result['state'] == 'completed' and result['stop_proven']
+    assert result['stop_proof_sha256'] == digest(dict(plan=plan,
+        child_proofs=[digest(facade.jobs[identity]['stop_proof']) for identity in facade.posted]))
+    assert len(result['output']['observation']['batch_observations']) == 3
+    assert len(result['output']['observation']['observed_frame_ids']) == 50
+
+
+@pytest.mark.parametrize('interrupt', ['before_registration', 'after_registration'])
+def test_serial_restart_uses_the_same_window_and_identity(serial_review, interrupt):
+    review, facade, clock = serial_review
+    facade.interrupt = interrupt
+    with pytest.raises(ServiceError, match='upstream_interrupted'):
+        review.lookup()
+    identity, = facade.posted
+    deadline, = facade.deadlines
+    clock.now += 700
+    assert restart(review).lookup()['state'] == 'running'
+    assert set(facade.deadlines) == {deadline} and set(facade.posted) == {identity}
+    assert len(facade.posted) == (2 if interrupt == 'before_registration' else 1)
+
+
+@pytest.mark.parametrize('outcome', ['cancelled', 'expired', 'failed'])
+def test_serial_stop_halts_future_batches(serial_review, outcome):
+    review, facade, clock = serial_review
+    assert review.lookup()['state'] == 'running'
+    identity, = facade.posted
+    if outcome == 'cancelled':
+        review.cancel()
+    elif outcome == 'expired':
+        clock.now += 1200
+    if outcome != 'failed':
+        assert not restart(review).lookup()['stop_proven']
+        assert facade.cancelled == facade.observed == [identity] and not facade.mutating_reads
+    facade.stop(identity, 'failed')
+    result = restart(review).lookup()
+    assert result['state'] == ('cancelled' if outcome == 'cancelled' else 'failed')
+    assert result['stop_proven'] and facade.posted == [identity]
+    assert len(list(review.root.glob('*.window'))) == 1
+
+
+def test_serial_lost_registration_does_not_authorize_expired_replay(serial_review):
+    review, facade, clock = serial_review
+    facade.interrupt = 'before_registration'
+    with pytest.raises(ServiceError, match='upstream_interrupted'):
+        review.lookup()
+    clock.now += 1201
+    assert not restart(review).lookup()['stop_proven']
+    assert facade.observed == facade.posted and not facade.mutating_reads
+
+
+def test_serial_damaged_deadline_must_not_refresh(serial_review):
+    review, facade, clock = serial_review
+    review.lookup()
+    identity, = facade.posted
+    path = review.root / (identity + '.window')
+    window = json.loads(path.read_bytes())
+    window['deadline_at'] += 5
+    path.write_bytes(canonical_bytes(window))
+    with pytest.raises(ServiceError, match='identity_changed'):
+        restart(review).lookup()
+    assert facade.posted == [identity]
+
+
+def test_serial_cancel_before_first_claim_submits_nothing(serial_review):
+    review, facade, _ = serial_review
+    review.cancel()
+    assert restart(review).lookup()['state'] == 'cancelled'
+    assert not facade.observed and not facade.posted and not facade.mutating_reads
+
+
+def test_legacy_timeline_preserves_parallel_dispatch_and_original_deadline(setup_review):
+    review, facade, _ = setup_review
+    _, authorize = review.prepare()
+    authorize()
+    assert review.lookup()['state'] == 'running'
+    assert len(facade.posted) == 3 and set(facade.deadlines) == {review.context['review_deadline_at']}
+    assert not list(review.root.glob('*.window'))
+
+
+def test_eleven_serial_batches_collect_all_225_frames_after_sampling_deadline(setup_review, monkeypatch):
+    review, facade, rows = setup_review
+    clock = SimpleNamespace(now=10000.)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr('video_workbench.production_timeline_review.time', clock)
+    review.context.update(timeline_batch_seconds=1200, review_deadline_at=clock.now + 600)
+    review.context['film']['total_seconds'] = 225
+    review.context['shot_objectives'][-1]['end_seconds'] = 225
+    for index in range(len(rows), 225):
+        rows.append(dict(frame_id=f'timeline-{index:06d}', timestamp_seconds=float(index), mime='image/jpeg',
+                         raw=rows[0]['raw'] + bytes([index])))
+    checksum, authorize = review.prepare()
+    review.state['children'][0].update(status='submitting', input_sha256=checksum)
+    authorize()
+    assert review.batch_count() == 11
+    for index in range(11):
+        assert restart(review).lookup()['state'] == 'running'
+        assert len(facade.posted) == index + 1
+        assert facade.deadlines[-1] == clock.now + 1200
+        clock.now += 220
+        facade.stop(facade.posted[-1])
+    assert clock.now > facade.deadlines[0] > review.context['review_deadline_at']
+    receipt = restart(review).lookup()
+    assert receipt['state'] == 'completed' and receipt['stop_proven']
+    assert len(receipt['output']['observation']['observed_frame_ids']) == 225
+    assert len(receipt['output']['observation']['batch_observations']) == len(set(facade.posted)) == 11
+
+
+def test_serial_quarantined_batch_holds_custody_and_blocks_dispatch(serial_review):
+    review, facade, clock = serial_review
+    review.lookup()
+    identity, = facade.posted
+    facade.jobs[identity].update(state='quarantined', stop_proven=False)
+    clock.now += 1500
+    result = restart(review).lookup()
+    assert result['state'] == 'running' and not result['stop_proven']
+    assert facade.posted == [identity] and facade.observed == [identity]
+    facade.stop(identity, 'quarantined')
+    assert restart(review).lookup()['state'] == 'failed'
+    assert facade.posted == [identity]

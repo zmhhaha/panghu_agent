@@ -7,6 +7,7 @@ import time
 
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
+from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
 from .animation_observation import validate_model_frame_receipt
 from .production_film_context import frozen_shot_objectives
 from .production_review_findings import bind_findings
@@ -17,6 +18,7 @@ from .staged_draft_evidence import adjudicate_draft_batch, draft_beat_result, dr
 ACTIVE = {'queued', 'starting', 'running', 'cancelling'}
 IMAGE_BYTE_BUDGET = visual.INPUT_TOTAL_MAX_BYTES - 128 * 1024
 DEFAULT_REVIEW_TASK_ALLOWANCE = 20
+SERIAL_WINDOW_SECONDS = FILM_REVIEW_MAX_SECONDS
 LIMITATIONS = ['本批为原片有序静帧。声音、未抽到的运动及连续播放未评审。']
 
 
@@ -83,6 +85,10 @@ class TimelineReview:
         require(bool(batches), 'production_timeline_evidence_empty', 409)
         plan = dict(sampling_sha256=digest(manifest), batches=[dict(id=identity, input_sha256=digest(document))
                     for identity, document, _ in batches])
+        if 'timeline_batch_seconds' in context:
+            require(context['timeline_batch_seconds'] == SERIAL_WINDOW_SECONDS,
+                    'production_timeline_review_identity_changed', 409)
+            plan['timeline_batch_seconds'] = context['timeline_batch_seconds']
         self.root.mkdir(parents=True, exist_ok=True)
         self._retain('plan.json', canonical_bytes(plan))
         return plan, batches
@@ -111,12 +117,14 @@ class TimelineReview:
                 raise
             return None
 
-    def _start(self, identity, document, files):
+    def _start(self, identity, document, files, deadline=None):
         references = self.reviewer.upload(document, files)
         options = {}
         if 'evaluation_skill_binding' in self.context:
             options['evaluation_skill_binding'] = self.context['evaluation_skill_binding']
-        submit = self.reviewer.prepare_submission(identity, document, self.context['review_deadline_at'],
+        if deadline is None:
+            deadline = self.context['review_deadline_at']
+        submit = self.reviewer.prepare_submission(identity, document, deadline,
                                                    references, **options)
         self._retain(identity + '.intent', digest(document).encode())
         submit()
@@ -128,6 +136,8 @@ class TimelineReview:
                 return None
             self._retain('authorized', b'1')
         plan, batches = self.inputs()
+        if 'timeline_batch_seconds' in plan:
+            return self._serial_lookup(plan, batches)
         cancelled = (self.root / 'cancelled').is_file()
         expired = time.time() >= self.context['review_deadline_at']
         jobs = [self._status(identity, observe_only=cancelled or expired) for identity, _, _ in batches]
@@ -152,7 +162,10 @@ class TimelineReview:
                           (self.root / (identity + '.intent')).is_file() and
                           not (self.root / (identity + '.rejected')).is_file())
                       for (identity, _, _), job in zip(batches, jobs))
-        receipt = dict(id=self.key, state='cancelling' if waiting and cancelled else 'running',
+        return self._receipt(plan, batches, jobs, status, waiting, expired)
+
+    def _receipt(self, plan, batches, jobs, status, waiting, expired):
+        receipt = dict(id=self.key, state='cancelling' if waiting and status == 'cancelled' else 'running',
                        error=None, output=None, stop_proven=False, stop_proof_sha256=None)
         if waiting:
             return receipt
@@ -171,6 +184,72 @@ class TimelineReview:
                     raise
                 receipt.update(state='failed', error=error.code)
         return receipt
+
+    def _batch_deadline(self, plan, index):
+        """Bind a single absolute deadline before a batch can be submitted."""
+        batch = plan['batches'][index]
+        identity = batch['id']
+        path = self.root / (identity + '.window')
+        if not path.exists():
+            require(not (self.root / (identity + '.intent')).exists(),
+                    'production_timeline_review_identity_changed', 409)
+            opened = time.time()
+            window = dict(plan_sha256=digest(plan), batch=batch, opened_at=opened,
+                          deadline_at=opened + plan['timeline_batch_seconds'])
+            self._retain(path.name, canonical_bytes(dict(window, sha256=digest(window))))
+        stored = json.loads(path.read_bytes())
+        require(stored.get('plan_sha256') == digest(plan) and stored.get('batch') == batch
+                and stored.get('sha256') == digest({k: v for k, v in stored.items() if k != 'sha256'})
+                and type(stored.get('opened_at')) in (int, float)
+                and stored.get('deadline_at') == stored['opened_at'] + plan['timeline_batch_seconds'],
+                'production_timeline_review_identity_changed', 409)
+        return stored['deadline_at']
+
+    def _serial_lookup(self, plan, batches):
+        # Only the first unresolved batch may advance. Never look up or cancel
+        # unclaimed future identities. The coordinator already charged the plan.
+        jobs = [None] * len(batches)
+        status = None
+        expired = waiting = False
+        for index, (identity, document, files) in enumerate(batches):
+            cancelled = (self.root / 'cancelled').is_file()
+            intent = self.root / (identity + '.intent')
+            if cancelled:
+                status = 'cancelled'
+                if not intent.exists():
+                    break
+            if (self.root / (identity + '.rejected')).exists():
+                status = status or 'failed'
+                break
+            deadline = self._batch_deadline(plan, index)
+            expired = time.time() >= deadline
+            job = None
+            if intent.exists():
+                self._retain(intent.name, digest(document).encode())
+                job = jobs[index] = self._status(identity, observe_only=cancelled or expired)
+            if job and job['state'] == 'completed' and job.get('stop_proven') is True:
+                require(type(job.get('stop_proof')) is dict, 'production_timeline_review_stop_unverified', 409)
+                continue
+            if expired or job and job['state'] not in ACTIVE | {'completed'}:
+                status = status or 'failed'
+            if job:
+                if status and job['state'] in ACTIVE:
+                    self.reviewer.cancel_operation(identity)
+                waiting = job['state'] in ACTIVE or job.get('stop_proven') is not True
+            elif status:
+                # A lost acknowledgement is not proof of no work.
+                waiting = intent.exists()
+            else:
+                try:
+                    self._start(identity, document, files, deadline)
+                    waiting = True
+                except ServiceError as error:
+                    if error.status >= 500:
+                        raise
+                    self._retain(identity + '.rejected', b'1')
+                    status = 'failed'
+            break
+        return self._receipt(plan, batches, jobs, status, waiting, expired)
 
     def _collect(self, batches, sampling_sha256):
         from agent_service.evaluation_skills import check_review_contract
