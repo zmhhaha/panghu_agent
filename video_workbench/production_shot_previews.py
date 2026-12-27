@@ -358,6 +358,9 @@ class ProductionShotPreviews:
             first, child, second = retained_selection(self, run, index, item)
             return self._follow_correction(runs, run, index, item, first, child, retained=second)
         first = self.get(run['owner'], run['id'], state['preview_id'])
+        if state.get('directed_redraw_sha256'):
+            from .production_directed_redraw import advance
+            return advance(self, runs, run, index, item, first)
         if state.get('correction_retry_key'):
             return self._retry_correction(runs, run, index, item, first)
         if first.get('creative_revision_policy') == POLICY_REVISION:
@@ -613,6 +616,10 @@ class ProductionShotPreviews:
                 and revised_assessment['selected_option_sha256'] == staged['selected_option_sha256']
                 and all(beat['beat_id'] in repaired for beat in staged_failures))
         choice = compare(second, first, mandatory=bool(required or staged_failures or mandatory_quality))
+        if state.get('directed_redraw_sha256') and choice['improved']:
+            from .production_directed_redraw import resolved
+            if not resolved(run, index, state, second):
+                choice.update(improved=False, reason='定向修订未保留原有修复或未消除目标问题')
         state['quality_comparison'] = choice
         if use_revision:
             old_major, _ = _quality(_issues(first.get('review_progress', {})))

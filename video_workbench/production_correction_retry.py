@@ -19,6 +19,8 @@ def require(condition, code='production_run_correction_retry_unavailable'):
 
 
 def correction_key(state, preview_id):
+    if state.get('directed_redraw_sha256'):
+        return state['directed_redraw_key']
     return state.get('correction_retry_key') or 'shot-preview:' + preview_id + ':correction'
 
 
@@ -68,7 +70,7 @@ def _evidence(db, run, index, state, child, *, base_version_id=None):
     validate_revision_evidence(dict(manifest=manifest, files=files))
 
 
-def inspect(runs, db, run, project):
+def inspect(runs, db, run, project, *, for_redraw=False):
     require(run.get('status') == 'failed' and run.get('phase') == 'shot_preview'
             and run.get('error') == ERROR and run.get('finished_at') is not None
             and (run['frozen'].get('joint_plan') or {}).get('recording_adoption')
@@ -115,6 +117,16 @@ def inspect(runs, db, run, project):
             and child['input_sha256'] == digest(child['document'])
             and not any(r['previous_operation_id'] == child['id'] for r in _history(run)))
     request = child['request']
+    base = item['module_version_id']
+    package = item['module_package_sha256']
+    source_state = state
+    if state.get('directed_redraw_sha256'):
+        from .production_directed_redraw import receipt_for
+        receipt = receipt_for(run, index, state)
+        require(not for_redraw and review_only and child['request_sha256'] == receipt['request_sha256'])
+        base = receipt['prior_version_id']
+        package = receipt['prior_package_sha256']
+        source_state = dict(state, preview_id=receipt['prior_preview_id'], original_version_id=base)
     config = runs._film_service().configuration
     require(child['configuration'] == config and child['configuration_sha256'] ==
             request['configuration_sha256'] == run['film_creation_configuration']['configuration_sha256']
@@ -124,14 +136,20 @@ def inspect(runs, db, run, project):
             and request['expected_revision'] == project['revision']
             and request['film_sha256'] == run['film_sha256'] == child['film_sha256']
             and request.get('production_timeline_sha256') == run.get('production_timeline_sha256')
-            and request['base_module_version_id'] == child['base_module_reference']['version_id'] == item['module_version_id']
-            and child['base_module_reference']['package_sha256'] == item['module_package_sha256'])
-    _evidence(db, run, index, state, child)
+            and request['base_module_version_id'] == child['base_module_reference']['version_id'] == base
+            and child['base_module_reference']['package_sha256'] == package)
+    if source_state is state:
+        _evidence(db, run, index, state, child)
+    else:
+        _evidence(db, run, index, source_state, child, base_version_id=base)
     recordings = _recordings(runs, db, run, project)
     prefix = [dict(scene_id=t['scene_id'], module_version_id=t['module_version_id'],
                    module_package_sha256=t['module_package_sha256']) for t in run['items'][:index+1]]
     material = dict(index=index, prefix=prefix, recordings=recordings, source_configuration=config,
                     target_configuration=config, intent=dict(key=key))
+    if for_redraw:
+        require(review_only and not state.get('correction_retry_key'))
+        return index, child, recordings
     if review_only:
         from .production_review_retry import inspect_review
         preview, plan, selection = inspect_review(db, run, index, child, recordings=recordings, prefix=prefix)

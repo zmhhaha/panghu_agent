@@ -223,9 +223,42 @@ def _verify_selected_beats(run, index, state, first, second):
         require(repairs <= passed and prior['selected_option_sha256'] == assessment['selected_option_sha256'])
 
 
+def _redraw_receipt(run, index, state):
+    if ('directed_redraw_sha256' not in state and 'directed_redraw_key' not in state
+            and not any(r.get('index') == index for r in run.get('directed_redraws', ()))):
+        return None
+    from .production_directed_redraw import receipt_for
+    require(state.get('directed_redraw_sha256') and state.get('directed_redraw_key') and state.get('preview_id')
+            and not any(k.startswith('correction_retry_') for k in state))
+    return receipt_for(run, index, state)
+
+
+def _verify_correction_edge(db, run, index, service, parent, child, state):
+    """Verify one authoring edge against its own package and sampled media."""
+    from .production_correction_retry import _evidence
+    item = run['items'][index]
+    require(child['status'] == 'completed' and child.get('error') is None
+            and child.get('version_id') and child['version_id'] != parent['version_id']
+            and child['request'].get('base_module_version_id') == parent['version_id']
+            and child['request']['expected_revision'] == state.get('correction_revision')
+            and child['request'].get('predecessor_version_id') == parent['request'].get('predecessor_version_id')
+            and child['request'].get('film') == run['film'] and child['request'].get('current_scene_index') == index)
+    base = service.module_reuse_material(db, run['owner'], parent['version_id'])
+    version, package = base['version'], base['package']
+    require(version['operation_id'] == parent['id'] and version['scene_id'] == item['scene_id']
+            and version['project_id'] == run['project_id'] and version['id'] == parent['version_id']
+            and parent['document'] == package['input_document'] and parent['input_sha256'] == package['input_sha256']
+            and digest(package) == version['package_sha256']
+            and child['document'].get('base_module') == package['result']['module']
+            and child.get('base_module_reference') == dict(version_id=version['id'],
+                package_sha256=version['package_sha256'], input_sha256=package['input_sha256'],
+                result_sha256=package['result_sha256']))
+    _evidence(db, run, index, state, child, base_version_id=parent['version_id'])
+
+
 def _selected_revision(db, run, index, original, service):
     """Follow a selected correction without replacing the original dispatch intent."""
-    from .production_correction_retry import _evidence, _history
+    from .production_correction_retry import _history
     from .production_preview_choice import compare
 
     item = run['items'][index]
@@ -261,7 +294,29 @@ def _selected_revision(db, run, index, original, service):
     _verify_selected_beats(run, index, state, first, second)
     key = 'shot-preview:' + first['id'] + ':correction'
     failed_id = state.get('correction_retry_source_id')
-    if failed_id:
+    parent, evidence_state = original, state
+    redraw = _redraw_receipt(run, index, state)
+    if redraw:
+        from .production_directed_redraw import resolved
+        # The first correction was delivered but rejected. Its code and
+        # evidence can seed a redraw; both comparisons still use the original.
+        require(digest(first) == redraw['original_sha256']
+                and redraw['expected_revision'] == state['correction_revision']
+                and resolved(run, index, state, second))
+        prior = _bound_module_child(db, run, dict(index=index, key=key,
+            request_sha256=redraw['prior_request_sha256']), original['configuration_sha256'], revision=True)
+        require(prior['id'] == redraw['prior_operation_id'] and digest(prior) == redraw['prior_operation_sha256']
+                and prior.get('version_id') == redraw['prior_version_id']
+                and len({original['version_id'], prior['version_id'], item['module_version_id']}) == 3)
+        rejected = preview(redraw['prior_preview_id'], prior['version_id'], first['id'])
+        previous = compare(rejected, first, mandatory=True)
+        require(digest(rejected) == redraw['prior_preview_sha256']
+                and previous == redraw['previous_comparison'] and previous['improved'] is False)
+        _verify_correction_edge(db, run, index, service, original, prior,
+                                dict(state, revision_evidence=redraw['prior_evidence']))
+        key, parent = redraw['key'], prior
+        evidence_state = dict(state, preview_id=rejected['id'], original_version_id=prior['version_id'])
+    elif failed_id:
         retry_key = key + ':retry:' + failed_id
         receipts = [r for r in _history(run) if r['index'] == index and r['previous_operation_id'] == failed_id]
         require(len(receipts) == 1 and receipts[0]['new_key'] == state.get('correction_retry_key') == retry_key
@@ -280,25 +335,17 @@ def _selected_revision(db, run, index, original, service):
     require(row)
     child = _bound_module_child(db, run, dict(index=index, key=key,
         request_sha256=json.loads(row[0])['request_sha256']), original['configuration_sha256'], revision=True)
-    require(child['status'] == 'completed' and child.get('error') is None
-            and child.get('version_id') == item['module_version_id']
-            and child['request'].get('base_module_version_id') == original['version_id']
-            and child['request']['expected_revision'] == state.get('correction_revision')
-            and child['request'].get('predecessor_version_id') == original['request'].get('predecessor_version_id')
-            and child['request'].get('film') == run['film'] and child['request'].get('current_scene_index') == index)
+    require(child.get('version_id') == item['module_version_id'])
+    if redraw:
+        manifest = child['revision_evidence']
+        require(child['request_sha256'] == redraw['request_sha256']
+                and child['base_module_reference']['package_sha256'] == redraw['prior_package_sha256']
+                and manifest['source'] == redraw['source']
+                and [{k: f[k] for k in ('frame_id', 'time_seconds', 'sha256')} for f in manifest['frames']]
+                == redraw['evidence'])
     if failed_id:
         require(failed['request'] == child['request'] and failed['revision_evidence'] == child['revision_evidence'])
-    base = service.module_reuse_material(db, run['owner'], original['version_id'])
-    version, package = base['version'], base['package']
-    require(version['operation_id'] == original['id'] and version['scene_id'] == item['scene_id']
-            and version['project_id'] == run['project_id'] and version['id'] == original['version_id']
-            and original['document'] == package['input_document'] and original['input_sha256'] == package['input_sha256']
-            and digest(package) == version['package_sha256']
-            and child['document'].get('base_module') == package['result']['module']
-            and child.get('base_module_reference') == dict(version_id=version['id'],
-                package_sha256=version['package_sha256'], input_sha256=package['input_sha256'],
-                result_sha256=package['result_sha256']))
-    _evidence(db, run, index, state, child, base_version_id=original['version_id'])
+    _verify_correction_edge(db, run, index, service, parent, child, evidence_state)
     return child
 
 
@@ -314,6 +361,8 @@ def _prefix(runs,db,run,count,source_configuration=None,*,creation=None):
         service = creation if creation is not None else runs._film_service()
         if child['id'] != item['module_operation_id']:
             child = _selected_revision(db, run, index, child, service)
+        else:
+            require(_redraw_receipt(run, index, item.get('shot_preview') or {}) is None)
         material=service.module_reuse_material(db,run['owner'],item['module_version_id'])
         version,package,assets=(material[k] for k in ('version','package','assets'))
         document,module=package['input_document'],package['result']['module'];context=document['film_context']
@@ -359,6 +408,18 @@ def _no_orphans(db,run):
     from .production_corrective_registration import lineage as corrective_registration
     exported = export_receipt(run) or corrective_registration(run)
     known={intent['key']:None for intent in run['intents'].values() if intent['phase']=='module'}
+    # Corrections use a preview-scoped key outside the production-run namespace.
+    # Keep the rejected author and the one permitted redraw accountable too.
+    redraws = {}
+    for index, item in enumerate(run['items']):
+        state = item.get('shot_preview') or {}
+        receipt = _redraw_receipt(run, index, state)
+        if receipt:
+            prior = 'shot-preview:' + receipt['preview_id'] + ':correction'
+            require(prior not in redraws)
+            redraws[prior] = receipt['prior_operation_id']
+            redraws[receipt['key']] = state.get('correction_operation_id')
+    seen = set()
     for retry in run.get('module_retries',[]):
         if retry.get('schema')==SCHEMA:
             key = retry['previous_intent']['key']
@@ -404,9 +465,30 @@ def _no_orphans(db,run):
     for row in db.execute('SELECT id,owner,idem,document FROM film_module_operations WHERE project_id=?',
             (run['project_id'],)):
         child=json.loads(row[3])
+        for key in {row[2], child.get('request_key', '')}:
+            if not key.startswith('shot-preview:'):
+                continue
+            original, separator, suffix = key.partition(':correction')
+            if not separator:
+                continue
+            if original + separator not in redraws:
+                if not suffix.startswith(':redraw:'):
+                    continue
+                source = (child.get('revision_evidence') or {}).get('source', {})
+                if source.get('run_id') != run['id'] and not db.execute(
+                        'SELECT 1 FROM production_shot_previews WHERE id=? AND run_id=?',
+                        (original[len('shot-preview:'):], run['id'])).fetchone():
+                    continue
+            require(key in redraws and key not in seen and row[1] == run['owner']
+                    and key == row[2] == child.get('request_key') and row[0] == child.get('id')
+                    and (redraws[key] is None or redraws[key] == row[0]),
+                    'production_run_module_preparation_orphan_child')
+            seen.add(key)
         if row[2].startswith(prefix) or child.get('request_key','').startswith(prefix):
             require(row[1]==run['owner'] and row[2] in known and (known[row[2]] is None or known[row[2]]==row[0]),
                 'production_run_module_preparation_orphan_child')
+    require(all(key in seen for key, identity in redraws.items() if identity is not None),
+            'production_run_module_preparation_orphan_child')
     for row in db.execute('SELECT id,owner,project_id,idem,request_hash,document FROM film_render_operations WHERE project_id=?',
             (run['project_id'],)):
         child=json.loads(row[5]);request=child.get('request',{})

@@ -1193,10 +1193,13 @@ class FilmCreationStore:
                     (source['run_id'], owner, project_id)).fetchone()
                 source_run = json.loads(source_run[0]) if source_run is not None else {}
                 source_items = source_run.get('items', [])
+                same_base = index < len(source_items) and source_items[index].get('module_version_id') == source['module_version_id']
+                if not same_base and index < len(source_items):
+                    from .production_directed_redraw import authorize
+                    authorize(source_run, index, manifest, request, idem)
                 require(source['scene_id'] == scene_id and source['film_sha256'] == request['film_sha256']
                     and source['module_version_id'] == request.get('base_module_version_id')
-                    and source_run.get('film_sha256') == request['film_sha256'] and index < len(source_items)
-                    and source_items[index].get('module_version_id') == source['module_version_id'],
+                    and source_run.get('film_sha256') == request['film_sha256'] and index < len(source_items),
                     'film_revision_evidence_task_mismatch', 409)
                 op['revision_evidence'] = manifest
                 db.executemany('INSERT INTO film_module_revision_frames VALUES(?,?,?,?)',
