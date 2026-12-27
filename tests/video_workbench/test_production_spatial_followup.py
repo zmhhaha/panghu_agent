@@ -77,6 +77,65 @@ def test_same_view_covers_multiple_gaps_and_respects_cuts(stopped):
     assert not original_plan(row)
 
 
+def test_explicit_contact_positions_must_be_new_and_inside_same_view_citations(stopped):
+    args, worker, row = stopped
+    selected = [18, 19, 20, 22, 23, 34, 35]
+    manual = original_plan(row, contact_frames=selected)
+    assert manual['frame_indices'] == sorted([8, 21, 33, 45, *selected])
+    assert manual['required_frames'] == {'contact': manual['frame_indices']}
+    for invalid in ([1], [4], [45], [46], [True], [11.0], [19, 18], [18, 18], [],
+                    [n for n in range(9, 32) if n != 21]):
+        assert not original_plan(row, contact_frames=invalid)
+    for kwargs in (dict(reference_shot_id='other'), dict(contact_window=[18, 22])):
+        with pytest.raises(ServiceError, match=ERROR):
+            preflight(*args, contact_frames=selected, **kwargs)
+    for kind in ('directed', 'sampling', 'transition'):
+        changed = deepcopy(row)
+        if kind == 'directed':
+            changed['directed_cuts'] = [21/66]
+        elif kind == 'sampling':
+            changed['review_sampling']['action_cuts'] = [20]
+        else:
+            changed['diagnostics'] = dict(transitions=[12/24])
+        assert not original_plan(changed, contact_frames=selected)
+        assert original_plan(changed, contact_frames=[22, 23])
+
+
+def test_explicit_contact_receipt_and_full_citations_required(env, stopped):
+    from video_workbench.production_review_retry import verified_context
+    args, worker, row = stopped
+    contact = [18, 19, 20, 22, 23, 34, 35]
+    check = preflight(*args, contact_frames=contact)
+    receipt = resume(*args, 'manual', contact_frames=contact)
+    assert receipt['contact_frames'] == check['contact_frames'] == contact
+    assert receipt['plan_sha256'] == check['plan_sha256']
+    assert receipt == resume(*args, 'manual', contact_frames=contact)
+    for different in (None, [18, 19]):
+        with pytest.raises(ServiceError, match='idempotency_conflict'):
+            resume(*args, 'manual', contact_frames=different)
+    def advance(intent, raw, *, submit):
+        assert submit and raw == RAW and intent['evaluation_skill_binding'] == SKILLS
+        assert intent['frame_indices'] == sorted([8, 21, 33, 45, *contact])
+        return dict(state='completed', comparison=None, clip=_report(intent, dict(contact=intent['frame_indices'])))
+    worker.review.advance = advance
+    worker.tick()
+    saved = worker.get(OWNER, args[2], row['id'])
+    assert verified_context(saved)
+    for change in ('anchor', 'new', 'plan', 'negative'):
+        changed = deepcopy(saved)
+        extra = changed['context_review']
+        verdict = extra['result']['clip']['visual_checks'][0]
+        if change == 'plan':
+            extra['plan']['contact_frames'].pop()
+        elif change == 'negative':
+            verdict['status'] = 'needs_revision'
+        else:
+            verdict['frame_ids'].pop(0 if change == 'anchor' else 1)
+        assert not verified_context(changed)
+    env.runs.tick()
+    assert journal(env, args[2])['items'][-1]['shot_preview']['selected_version_id'] == row['version_id']
+
+
 @pytest.mark.parametrize('outcome', ['passed', 'insufficient_evidence', 'needs_revision', 'skill_changed', 'missing'])
 def test_only_verified_supplement_releases_normal_selection(env, stopped, outcome):
     args, worker, row = stopped

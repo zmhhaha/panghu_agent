@@ -209,7 +209,31 @@ def expanded_passed(row, proposal, report):
     return _passed(expanded_plan(row), proposal, report)
 
 
-def original_plan(row):
+def valid_contact_frames(frames):
+    return (type(frames) is list and 0 < len(frames) <= MAX_FRAMES
+            and all(type(n) is int and n >= 0 for n in frames) and frames == sorted(set(frames)))
+
+
+def _contact_plan(original, required, indices, cuts, frames):
+    """Bind each added position to a gap bracketed by two citations from the same view."""
+    if not valid_contact_frames(frames) or set(frames).intersection(indices):
+        return {}
+    covered, refs = set(), {}
+    for key, cited in required.items():
+        anchors = sorted(cited)
+        added = {n for a, b in zip(anchors, anchors[1:]) if not any(a < c <= b for c in cuts)
+                 for n in frames if a < n < b}
+        if not added:
+            return {}
+        covered.update(added)
+        refs[key] = sorted(cited | added)
+    chosen = set().union(*refs.values())
+    if covered != set(frames) or len(chosen) > MAX_FRAMES:
+        return {}
+    return dict(_proposal(original, refs, chosen), contact_frames=list(frames))
+
+
+def original_plan(row, *, contact_frames=None):
     """Distribute original-shot spatial checks over cited gaps, including multiple gaps per view."""
     try:
         sampling = row['review_sampling']
@@ -234,6 +258,8 @@ def original_plan(row):
         cuts = set(sampling.get('action_cuts', ()))
         cuts.update(round(t * 24) for t in (row.get('diagnostics') or {}).get('transitions', ()))
         cuts.update(start - offset + round(t * (end - start)) for t in row.get('directed_cuts', ()))
+        if contact_frames is not None:
+            return _contact_plan(original, required, indices, cuts, contact_frames)
         windows = []
         for a, b in zip(indices, indices[1:]):
             keys = [key for key, refs in required.items() if {a, b} <= refs]
@@ -259,4 +285,5 @@ def original_plan(row):
 
 
 def original_passed(row, proposal, report):
-    return _passed(original_plan(row), proposal, report)
+    frames = proposal.get('contact_frames') if isinstance(proposal, dict) else None
+    return _passed(original_plan(row, contact_frames=frames), proposal, report)

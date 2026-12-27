@@ -8,7 +8,7 @@ import time
 
 from agent_service.contracts import digest
 from .production_clip_review import ProductionClipReview
-from .production_context_review import original_plan
+from .production_context_review import original_plan, valid_contact_frames
 from .production_recording_reuse import _no_orphans, _prefix, _recordings
 from .production_review_retry import REVIEW_SECONDS, _freeze_context, _verified_clip
 from .production_run_store import require
@@ -20,7 +20,10 @@ ERROR = 'production_original_spatial_followup_unverified'
 HISTORY = 'original_spatial_followups'
 
 
-def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_shot_id=None, contact_window=None):
+def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_shot_id=None,
+             contact_window=None, contact_frames=None):
+    require(contact_frames is None or (reference_shot_id is None and contact_window is None
+            and valid_contact_frames(contact_frames)), ERROR, 409)
     require(contact_window is None or (reference_shot_id and type(contact_window) is list
             and len(contact_window) == 2 and all(type(n) is int for n in contact_window)), ERROR, 409)
     run = runs._read(db, run_id, owner)
@@ -29,7 +32,7 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
             {k: v for k, v in entry.items() if k != 'sha256'}), ERROR, 409)
         if entry['request_id'] == idem:
             require(entry['expected_revision'] == expected_revision and entry.get('reference_shot_id') == reference_shot_id
-                    and entry.get('contact_window') == contact_window,
+                    and entry.get('contact_window') == contact_window and entry.get('contact_frames') == contact_frames,
                     'idempotency_conflict', 409)
             return dict(replay=entry)
     project = runs.store._project(db, owner, run['project_id'])
@@ -95,7 +98,7 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
         from .production_reference_review import prepare
         plan = prepare(db, run, row, saved[1], reference_shot_id, contact_window=contact_window)
     else:
-        plan = original_plan(row)
+        plan = original_plan(row, contact_frames=contact_frames)
     missing = {c['id'] for c in state['spatial_review']['checks'] if c['status'] == 'insufficient_evidence'}
     require(plan and set(plan['required_frames']) == missing, ERROR, 409)
     _no_orphans(db, run)
@@ -104,6 +107,8 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
         previous_review_id=progress['clip']['review_id'], evaluation_skill_sha256=intent['evaluation_skill_binding']['sha256'],
         frame_indices=plan['frame_indices'], checks=sorted(missing), plan_sha256=digest(plan),
         prefix_sha256=digest(_prefix(runs, db, run, index + 1)), recordings_sha256=digest(_recordings(runs, db, run)))
+    if contact_frames is not None:
+        summary['contact_frames'] = plan['contact_frames']
     if reference_shot_id is not None:
         summary.update(reference_shot_id=reference_shot_id, reference_clip=plan['reference']['clip'],
                        comparison_media_sha256=plan['media_sha256'])
@@ -115,22 +120,25 @@ def _inspect(runs, db, owner, run_id, expected_revision, idem=None, reference_sh
     return dict(run=run, row=row, state=state, plan=plan, summary=summary)
 
 
-def preflight(runs, owner, run_id, expected_revision, *, reference_shot_id=None, contact_window=None):
+def preflight(runs, owner, run_id, expected_revision, *, reference_shot_id=None, contact_window=None,
+              contact_frames=None):
     path = Path(runs.store.path).resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         result = _inspect(runs, db, owner, run_id, expected_revision, reference_shot_id=reference_shot_id,
-                          contact_window=contact_window)
+                          contact_window=contact_window, contact_frames=contact_frames)
     return dict(result['summary'], eligible=True, submissions=0, new_context_reviews=1,
                 new_recordings=0, new_shot_previews=0, new_correction_modules=0)
 
 
-def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=None, contact_window=None):
+def resume(runs, owner, run_id, expected_revision, idem, *, reference_shot_id=None, contact_window=None,
+           contact_frames=None):
     require(type(idem) is str and 1 <= len(idem) <= 128, ERROR, 409)
     with runs.store.lock, runs.store.transaction() as db:
-        result = _inspect(runs, db, owner, run_id, expected_revision, idem, reference_shot_id, contact_window)
+        result = _inspect(runs, db, owner, run_id, expected_revision, idem, reference_shot_id,
+                          contact_window, contact_frames)
         if 'replay' in result:
             return result['replay']
         row, state, run = result['row'], result['state'], result['run']

@@ -185,7 +185,8 @@ def verified_context(row):
             from .production_reference_review import verified
             return verified(row)
         from .production_context_review import original_plan, original_passed
-        proposal = original_plan(row)
+        contact = (row.get('context_review') or {}).get('plan', {}).get('contact_frames')
+        proposal = original_plan(row, contact_frames=contact)
         report = _bound_context(row, proposal)
         return report if report and original_passed(row, proposal, report) else {}
     if row.get('expanded_context_review'):
