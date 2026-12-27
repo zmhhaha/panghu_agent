@@ -355,6 +355,10 @@ def test_reference_documents_keep_existing_constraints_and_method_records(work):
     for mode in ('plan', 'create'):
         document = service._document('developer', run, mode, base=base)
         expected = dict(width=1280, height=720, fps=24, duration_seconds=18, allowed_engines=['html-svg'],
+                        author_delivery=('After reading the inputs, write one complete output.json promptly. '
+                                         'Keep at least one model turn for the final answer after the last tool result. '
+                                         'Avoid progress reports and extra tool calls. If the checker reports errors, '
+                                         'address all of them together. After a successful write, finish immediately.'),
                         rendering_method_guidance=rendering_method_guidance())
         assert {key: value for key, value in document['constraints'].items()
                 if key not in {'result_requirements', 'authoring_policy', 'library_binding', 'animation_knowledge'}} == expected
