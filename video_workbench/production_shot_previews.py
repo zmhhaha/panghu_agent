@@ -1061,7 +1061,7 @@ class ProductionShotPreviews:
         if self._cancel_event(row['id']).is_set():
             active = (row.get('review_recovery') or {}).get('baseline_intent', row['review_intent'])
             extra = (row.get('disputed_strength_review') or row.get('full_strength_review') or row.get('strength_review')
-                     or row.get('expanded_context_review') or row.get('context_review') or {})
+                     or row.get('coverage_review') or row.get('expanded_context_review') or row.get('context_review') or {})
             cancellation = self.review.cancel(extra.get('intent', active))
             if cancellation['stop_proven']:
                 with self.store.transaction() as db:
@@ -1108,8 +1108,11 @@ class ProductionShotPreviews:
                 self._save(db, row)
             return
         if extra := (row.get('disputed_strength_review') or row.get('full_strength_review') or row.get('strength_review')
-                     or row.get('expanded_context_review') or row.get('context_review')):
-            if row.get('original_spatial_followup') and extra.get('plan', {}).get('reference'):
+                     or row.get('coverage_review') or row.get('expanded_context_review') or row.get('context_review')):
+            if row.get('coverage_review'):
+                from .production_coverage_review import media
+                raw = media(row, raw)
+            elif row.get('original_spatial_followup') and extra.get('plan', {}).get('reference'):
                 from .production_reference_review import media
                 raw = media(self, row, raw)
             result = self.review.advance(extra['intent'], raw, submit=True)

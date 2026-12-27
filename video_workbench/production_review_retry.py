@@ -181,6 +181,9 @@ def verified_context(row):
     """Keep historical single-gap and multi-shot evidence independently verifiable."""
     from .production_context_review import plan, passed, expanded_plan, expanded_passed
     if row.get('original_spatial_followup'):
+        if row.get('coverage_review'):
+            from .production_coverage_review import verified
+            return verified(row)
         if (row.get('context_review') or {}).get('plan', {}).get('reference'):
             from .production_reference_review import verified
             return verified(row)
