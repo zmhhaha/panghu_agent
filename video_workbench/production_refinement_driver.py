@@ -21,7 +21,7 @@ from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
 from .production_sequence_store import require
-from .production_timeline_review import TimelineReview
+from .production_timeline_review import TimelineReview, SERIAL_WINDOW_SECONDS
 from .production_refinement_service import time_range_intersects
 from .production_review_findings import bind_findings, verification_coverage, verification_results
 from .staged_draft_evidence import add_beat_sampling_windows, freeze_draft_beats
@@ -199,6 +199,7 @@ class ProductionRefinementDriver:
             staged_draft = freeze_draft_beats(db, result, snapshot)
         if self.timeline_review or staged_draft:
             result['review_timeline'] = self._freeze_timeline(result['film'], snapshot)
+            result['timeline_batch_seconds'] = SERIAL_WINDOW_SECONDS
             if staged_draft:
                 result['staged_draft_beats'] = staged_draft
                 result['review_timeline'] = add_beat_sampling_windows(result['review_timeline'], staged_draft)
@@ -540,6 +541,7 @@ class ProductionRefinementDriver:
         if scope:
             frozen['verification_scope'] = scope
         frozen.pop('review_timeline', None)
+        frozen.pop('timeline_batch_seconds', None)
         frozen.pop('staged_draft_beats', None)
         return frozen
 
@@ -548,6 +550,8 @@ class ProductionRefinementDriver:
         require(frozen.get('staged_draft_beats') and frozen['film_sha256'] == context['film_sha256']
                 and frozen['snapshot_sha256'] == output['snapshot_sha256'],
                 'staged_draft_binding_invalid', 409)
+        if 'timeline_batch_seconds' not in context:
+            frozen.pop('timeline_batch_seconds', None)
         return dict(frozen, staged_verification=True)
 
     def review_frame(self, state, frame_id, expected_sha256, *, verification=False):

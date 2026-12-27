@@ -22,7 +22,8 @@ def test_timeline_freeze_uses_actual_film_clock_and_preserves_legacy_context(env
     legacy = driver(env, tmp_path).freeze(OWNER, env.project['id'], source)
     real = driver(env, tmp_path, timeline_review=True)
     frozen = real.freeze(OWNER, env.project['id'], source)
-    assert 'review_timeline' not in legacy
+    assert 'review_timeline' not in legacy and 'timeline_batch_seconds' not in legacy
+    assert frozen['timeline_batch_seconds'] == 1200
     timeline = frozen['review_timeline']
     snapshot = env.workflow.render_snapshot(source['version_id'])
     assert timeline['fps'] == snapshot['clock']['fps']
@@ -37,7 +38,7 @@ def test_timeline_freeze_uses_actual_film_clock_and_preserves_legacy_context(env
     verification = real.verification_context(frozen, output, [dict(time_seconds=[0, 1 / timeline['fps']])])
     assert verification['source'] == output['source']
     assert verification['snapshot_sha256'] == output['snapshot_sha256']
-    assert 'review_timeline' not in verification
+    assert 'review_timeline' not in verification and 'timeline_batch_seconds' not in verification
     assert timeline['state_windows'] == output['review_timeline']['state_windows'] == []
 
 
