@@ -63,7 +63,7 @@ def _preview(db, run, index, identity, version, baseline):
 
 
 def _target(row):
-    """A failed recheck and a major defect must coincide on an untouched shot."""
+    """Target a missed shot or a residual obstruction on the repaired movement."""
     clip = row['review_progress']['clip']
     checks = {c['id']:c for c in clip['visual_checks']}
     anchors = row['revision_check_frames']
@@ -75,15 +75,29 @@ def _target(row):
     frame_ids = set(issue['frame_ids'])
     frames = {f['frame_id']:round(f['time_seconds']*24) for f in clip['frames']}
     times = {frames[f] for f in frame_ids}
-    require(issue['severity'] == 'major' and issue['kind'] in ('composition','clarity')
+    residual = issue['severity']=='minor' and issue['kind']=='clarity'
+    require((residual or issue['severity']=='major' and issue['kind'] in ('composition','clarity'))
             and issue.get('issue_id') and issue['change_target'].strip()
-            and 2 <= len(times) <= 4 and set(anchors[rejected[0]]) <= times
+            and 2 <= len(times) <= (5 if residual else 4) and set(anchors[rejected[0]]) <= times
             and frame_ids <= set(checks[rejected[0]]['frame_ids']))
     diff = row['revision_diff']
     shots = [s for s in diff['shots'] if s['start_frame'] <= min(times) and max(times) < s['end_frame']]
-    require(diff['status'] == 'measured' and len(shots) == 1 and shots[0]['changed_frames'] == 0
-            and not shots[0]['targeted'] and not diff.get('risk_frames'))
+    require(diff['status']=='measured' and len(shots)==1 and not diff.get('risk_frames'))
     selection = revision_selection([issue], clip['frames'], prefer_symptoms=True)
+    if residual:
+        from .production_revision_evidence import _frame_roles
+        symptoms,controls=_frame_roles(issue,frame_ids) or ([],[])
+        selected=set(selection['frame_ids'])
+        require(shots[0]['targeted'] and shots[0]['changed_frames']>0
+                and all(c['status']=='passed' for k,c in checks.items() if k!=rejected[0])
+                and 2<=len(symptoms)<=3 and len(controls)==2 and set(symptoms+controls)==frame_ids
+                and set(symptoms)<=selected<=frame_ids and selected.intersection(controls)
+                and set(anchors[rejected[0]])<={frames[f] for f in selected}
+                and min(times)==min(frames[f] for f in controls)
+                and max(times)==max(frames[f] for f in controls))
+        frame_ids=selected
+    else:
+        require(shots[0]['changed_frames']==0 and not shots[0]['targeted'])
     require(set(selection['frame_ids']) == frame_ids and not selection['blocking_unassessed_issue_indices'])
     evidence = [{k:f[k] for k in ('frame_id','time_seconds','sha256')} for f in clip['frames'] if f['frame_id'] in frame_ids]
     return dict(issue=issue, checks=anchors, target=shots[0], evidence=evidence)
@@ -156,6 +170,12 @@ def _request(runs, run, index, row, plan):
     text = ('\n在这份修订稿上局部重绘。保留已通过的动作、镜头、构图与时钟。'
             f"只修改片段第 {target['start_frame']} 至 {target['end_frame']-1} 帧这一镜内的列明问题。"
             '上次并未改到此镜头。请实际预览和核对每个证据帧，验证问题已消除。\n')
+    if target['targeted']:
+        text=('\n在这份修订稿上局部再修。保留已通过的动作、构图、手势、其他镜头和时钟。'
+              f"本段仅第 {target['start_frame']}–{target['end_frame']-1} 帧这一镜可调整。"
+              "逐帧检查整个运动物体与目标的完整轮廓。涉及文字遮挡时，核对握持端、连接件、尖端和影子"
+              "与整行字的间隔，沿文字旁边的空白安排完整的来回路径，往返和停下时都保持文字清楚。"
+              "保留原节奏和末态。\n")
     req['instruction'] += text + revision_instruction([plan['issue']], row['review_progress']['clip']['frames'], limit=2400)
     require(len(req['instruction']) <= 9000)
     return req

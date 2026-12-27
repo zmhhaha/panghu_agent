@@ -71,6 +71,30 @@ def pending(monkeypatch):
     return row,baseline,runs,run,proof,request
 
 
+@pytest.mark.parametrize('fault',[None,'unmodified','roles','evidence','other','risk'])
+def test_minor_recheck_needs_bounded_residual_on_the_same_repaired_movement(fault):
+    row=fixture()
+    row['revision_diff']['shots'][1].update(start_frame=5,changed_frames=3,targeted=True)
+    row['revision_diff']['shots'][0]['end_frame']=5
+    row['revision_check_frames']['close']=[5]
+    clip=row['review_progress']['clip']
+    ids=[f['frame_id'] for f in clip['frames'][5:]]
+    clip['visual_checks'][-1]['frame_ids']=ids
+    issue=clip['issues'][0]
+    issue.update(severity='minor',kind='clarity',frame_ids=ids,
+        problem='异常帧[frame-006,frame-007,frame-008] 对照帧[frame-005,frame-009] glyph hidden')
+    if fault=='roles':issue['problem']='unlocated'
+    if fault=='unmodified':row['revision_diff']['shots'][1]['changed_frames']=0
+    if fault=='evidence':row['revision_check_frames']['close']=[9]
+    if fault=='other':issue['kind']='composition'
+    if fault=='risk':row['revision_diff']['risk_frames']=[8]
+    if fault:
+        with pytest.raises(ServiceError):redraw._target(row)
+    else:
+        plan=redraw._target(row)
+        assert [f['frame_id'] for f in plan['evidence']]==ids[:4]
+
+
 @pytest.mark.parametrize('fault',['parent','request','baseline','third','checks',None])
 def test_redraw_followup_is_bounded_to_the_previous_receipt(monkeypatch,fault):
     _,_,runs,run,proof,_=pending(monkeypatch)
