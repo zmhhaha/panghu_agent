@@ -61,6 +61,8 @@ class Driver:
                     limitations=['Sampled frames only; no audio.'], evidence_scope='sampled_frames')
             elif stage == 'module':
                 output = dict(version_id='revised-' + str(index))
+            elif stage == 'staged_verification':
+                output = dict(staged_draft_review=dict(evidence=[]))
             elif stage == 'verification':
                 frames = [dict(frame_id=identity, time_seconds=seconds, sha256='d' * 64)
                           for identity, seconds in [('frame-adjacent', 2.5), ('frame-after', 3.5)]]
@@ -132,6 +134,26 @@ def test_actual_sequence_budget_drives_one_review_suffix_rewrite_and_render(work
     for _ in range(5):
         service.tick()
     assert len(driver.calls) == 4
+
+
+@pytest.mark.parametrize('index,protected', [(2, True), (1, True), (0, False)])
+def test_review_preserves_explicit_selection_in_regenerated_suffix(work, monkeypatch, index, protected):
+    service, _, driver, _ = work
+    freeze = driver.freeze
+    monkeypatch.setattr(driver, 'freeze', lambda *a: dict(freeze(*a), staged_draft_beats=dict(manual_selections=[index])))
+    monkeypatch.setattr(driver, 'staged_verification_context',
+                        lambda context, output: dict(context, source=output['source']), raising=False)
+    result = finish(service, start(service))
+    assert result['status'] == 'completed'
+    assert result['review']['issues'] == [ISSUE]
+    if protected:
+        assert [stage for stage, _, _ in driver.calls] == ['review']
+        assert result['result']['protected_selection_indices'] == [index]
+        assert result['result']['revision_performed'] is False
+        assert result['result']['source'] == SOURCE
+        assert result['aesthetic_status'] == 'not_accepted'
+    else:
+        assert result['result']['module_version_ids'] == ['m0', 'revised-1', 'revised-2']
 
 
 def test_no_issues_is_not_permission_to_invent_changes_or_acceptance(work):

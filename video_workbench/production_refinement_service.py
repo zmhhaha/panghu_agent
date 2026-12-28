@@ -533,6 +533,15 @@ class ProductionRefinementService:
                 _, advisory = partition_findings(value['review']['issues'])
                 value['advisory_issues'] = deepcopy(advisory)
             value['first_changed_index'] = self._first_changed(value)
+            # Authoring a changed module also regenerates every following module.
+            # Keep the review and findings, but leave changes that would replace an
+            # explicitly chosen performance for a separate user-directed round.
+            selected = (value['context'].get('staged_draft_beats') or {}).get('manual_selections', [])
+            if value['kind'] == 'automatic' and value['first_changed_index'] is not None:
+                protected = [i for i in selected if i >= value['first_changed_index']]
+                if protected:
+                    value['protected_selection_indices'] = protected
+                    value['first_changed_index'] = None
             if any(row['beat']['beat_status'] == 'technique_infeasible'
                    for row in (output.get('staged_draft_review') or {}).get('evidence', [])):
                 value['first_changed_index'] = None
@@ -541,6 +550,8 @@ class ProductionRefinementService:
         if first is None:
             value['result'] = dict(source=value['source'], revision_performed=False,
                 review=value['review'], selection='draft_only', aesthetic_status='not_accepted')
+            if value.get('protected_selection_indices'):
+                value['result']['protected_selection_indices'] = value['protected_selection_indices']
             self._finish(value, 'completed')
             return
         for index in range(first, len(value['module_version_ids'])):

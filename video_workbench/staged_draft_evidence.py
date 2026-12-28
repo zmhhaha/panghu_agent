@@ -90,7 +90,13 @@ def freeze_draft_beats(db, context, snapshot):
         scopes.append(dict(binding=binding, pending=pending, preview_beats=observed,
             first_frame=starts.get(scene, binding['start_frame']),
             end_frame=ends.get(scene, binding['end_frame'])))
-    return dict(candidate_version_id=run['joint_plan_version_id'], scopes=scopes)
+    frozen = dict(candidate_version_id=run['joint_plan_version_id'], scopes=scopes)
+    if original and (run.get('manual_revision_selections') or any(
+            (item.get('shot_preview') or {}).get('manual_selection_sha256') for item in run['items'])):
+        from .production_revision_selection import selected_indices
+        frozen['manual_selections'] = selected_indices(run)
+        require(bool(frozen['manual_selections']), 'staged_draft_binding_invalid', 409)
+    return frozen
 
 
 def _available_frames(scope, beat, frames):
