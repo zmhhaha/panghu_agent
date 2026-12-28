@@ -301,12 +301,26 @@ class JointPlanStore:
         return JointPlanStore._waiting_for_narration(op, check) and check['status'] == 'blocked'
 
     @staticmethod
+    def _reviewed_narration_pending(op, check):
+        return (JointPlanStore._waiting_for_narration(op, check) and check['status'] == 'ready'
+                and op.get('script_review', {}).get('status') == 'approved')
+
+    @staticmethod
     def _can_resume_narration(op, check):
         # A change to the worker limit can make an already-reviewed draft
         # recordable. Only an explicit decision may resume a timed-out review.
-        return (JointPlanStore._waiting_for_narration(op, check) and check['status'] == 'ready'
-                and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])
-                and op.get('script_review', {}).get('status') == 'approved')
+        return (JointPlanStore._reviewed_narration_pending(op, check)
+                and (op['status'] == 'timed_out' or time.time() >= op['deadline_at']))
+
+    @staticmethod
+    def _can_revise_reviewed_narration(op, check):
+        # Allow the first manual narration edit even when a script edit
+        # already consumed the shared revision slot. Keep one job for the board.
+        if not JointPlanStore._reviewed_narration_pending(op, check) or op.get('narration_revision'):
+            return False
+        jobs = op['staged']['independent']['jobs']
+        limit = JointPlanStore._creative_limit(op)
+        return jobs + 2 <= limit or (jobs + 1 == limit and not op.get('script_review_history'))
 
     @staticmethod
     def _public_staged(staged, *, operation=None):
@@ -345,6 +359,9 @@ class JointPlanStore:
                         value.update(narration_repair_available=True, awaiting_step='narration')
                     elif JointPlanStore._can_resume_narration(operation, check):
                         value.update(narration_resume_available=True, awaiting_step='narration')
+                    if JointPlanStore._reviewed_narration_pending(operation, check):
+                        value['narration_revision_available'] = JointPlanStore._can_revise_reviewed_narration(
+                            operation, check)
                 if (independent.get('awaiting_step') in (*CREATIVE_STAGES, 'visual_planning')
                         and operation['status'] in ACTIVE):
                     value['awaiting_step'] = independent['awaiting_step']
@@ -501,12 +518,14 @@ class JointPlanStore:
     def _public_for_project(self, db, owner, project, op, *, latest=None, binding=None):
         value = self._public(op)
         staged = value.get('staged', {})
-        if staged.get('narration_resume_available') or staged.get('narration_repair_available'):
+        if (staged.get('narration_resume_available') or staged.get('narration_repair_available')
+                or 'narration_revision_available' in staged):
             latest = latest or self._latest_operation(db, owner, op['project_id'])
             if (not self._narration_review_enabled(project) or latest['id'] != op['id']
                     or op.get('input_binding_sha256') != (binding or self._binding(project))):
                 # Keep the previous draft readable without offering an invalid review.
-                for key in ('narration_resume_available', 'narration_repair_available', 'awaiting_step'):
+                for key in ('narration_resume_available', 'narration_repair_available',
+                            'narration_revision_available', 'awaiting_step'):
                     staged.pop(key, None)
         return value
 
@@ -1856,7 +1875,8 @@ class JointPlanStore:
                 and any(row['error'] and request.get('segment_id', row['segment_id']) == row['segment_id']
                         for row in check['segments']))
             resume = request['action'] == 'confirm' and self._can_resume_narration(op, check)
-            _require((repair or resume or op['status'] in ACTIVE and time.time() < op['deadline_at'])
+            revise = request['action'] == 'revise' and self._can_revise_reviewed_narration(op, check)
+            _require((repair or resume or revise or op['status'] in ACTIVE and time.time() < op['deadline_at'])
                 and not op['cancel_requested']
                 and independent.get('awaiting_step') == step, 'joint_plan_creative_step_not_available', 409)
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
@@ -1864,9 +1884,8 @@ class JointPlanStore:
             _require(record['output_sha256'] == request['expected_output_sha256'],
                      'joint_plan_creative_step_conflict', 409)
             previous_size = _size(op) + (op['output_reserve_bytes'] if op['status'] in ACTIVE else 0)
-            if repair or resume:
-                # Both paths require the latest candidate and a matching draft.
-                # Only an actual correction can add a writing job.
+            if repair or resume or revise:
+                # Reopening a review always requires the latest matching candidate.
                 _require(self._narration_review_enabled(project)
                          and self._latest_operation(db, owner, op['project_id'])['id'] == operation_id,
                          'joint_plan_creative_step_not_available', 409)
@@ -1874,7 +1893,13 @@ class JointPlanStore:
                     self._check_operation_capacity(db, owner, op['project_id'], new_operation=False)
                 if repair:
                     self._reserve_narration_repair(op, check)
-                else:
+                if revise:
+                    reviews.require_writing(op)
+                    previous = independent['steps']['narration']
+                    op['narration_revision'] = dict(job_id=previous['job_id'], stage=record,
+                        deadline_at=op['deadline_at'], notes=request.get('notes'),
+                        extra_job=independent['jobs'] + 2 > self._creative_limit(op))
+                if resume or (revise and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])):
                     now = time.time()
                     op.update(status='running', error=None, retry_started_at=now,
                               deadline_at=now + JOINT_PLAN_BUDGET_SECONDS)
@@ -1918,7 +1943,7 @@ class JointPlanStore:
         # Each explicit return from a rejected assembly authorizes narration
         # and storyboard again. It never extends the deadline or speech budget.
         return (INDEPENDENT_CREATIVE_JOB_LIMIT + 2 * len(op.get('returned_storyboards', ()))
-                + len(op.get('narration_repairs', ())))
+                + len(op.get('narration_repairs', ())) + int(op.get('narration_revision', {}).get('extra_job', False)))
 
     def _reopen_narration(self, db, op):
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
@@ -2164,7 +2189,7 @@ class JointPlanStore:
                 claimed = None
             else:
                 if ('staged_revision' in op or 'visual_replan' in op or op.get('creative_retry_history')
-                        or op.get('narration_repairs')):
+                        or op.get('narration_repairs') or op.get('narration_revision')):
                     project = self.store._project(db, op['owner'], op['project_id'])
                     _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
                 op.update(submit_attempted=True, status='submitting', error=None)

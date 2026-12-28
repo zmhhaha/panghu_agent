@@ -189,6 +189,15 @@ function expiredNarrationAction(operation) {
   return null;
 }
 
+function canReviseNarration(operation) {
+  const staged = operation?.staged;
+  if (operation?.status === 'running') {
+    return staged?.narration_preflight?.status !== 'ready' || staged.narration_revision_available !== false;
+  }
+  const action = expiredNarrationAction(operation);
+  return action === 'revise' || (action === 'confirm' && staged.narration_revision_available === true);
+}
+
 function resumableCreativeStep(operation) {
   const staged = operation?.staged, step = staged?.creative_partial?.blocked_step;
   if (!operation?.id || operation.version_id || operation.status !== 'needs_input'
@@ -538,13 +547,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     confirm.type = 'button';
     confirm.disabled = !enabled || blocked || operation.script_review?.status === 'revision_required';
     confirm.addEventListener('click', () => apply('confirm'));
-    if (expiredNarrationAction(operation) === 'confirm') {
+    const readyNarration = step.step === 'narration' && operation.staged.narration_preflight?.status === 'ready';
+    if (readyNarration && !canReviseNarration(operation)) {
       panel.append(confirm);
       return;
     }
     const revise = text('details', undefined, 'joint-plan-method');
     revise.open = draft.revising;
-    revise.append(text('summary', '打回修改'));
+    revise.append(text('summary', readyNarration ? '修改旁白稿' : '打回修改'));
     revise.addEventListener('toggle', () => {
       draft.revising = revise.open;
       creativeStepDrafts.set(key, draft);
@@ -640,7 +650,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const showDesign = stage === 'visuals' && !context.readOnly && Boolean(visualPlanning(context.project));
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign, retryStep,
       operation?.script_review?.report_sha256, operation?.script_review?.status, operation?.editorial_review?.review_kind,
-      staged?.narration_preflight, expiredNarrationAction(operation), context.planningHistory,
+      staged?.narration_preflight, expiredNarrationAction(operation), canReviseNarration(operation), context.planningHistory,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
     creativeReviewKey = key;
@@ -1191,6 +1201,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         ? (operation?.script_review ? '画面策划合稿编审中' : '正在评审剧本与分镜') : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
     $('joint-plan-status-text').textContent = resume ? stageLabel + '。已保留文稿、配音时间轴和分镜。'
+      : narrationAction === 'confirm' && canReviseNarration(operation) ? stageLabel + '。配音预检已通过，可修改旁白稿或确认原稿进入配音。'
       : narrationAction === 'confirm' ? stageLabel + '。配音预检已通过，可确认原稿后进入配音。'
       : narrationAction === 'revise' ? stageLabel + '。确认已超时，仍可打回修改旁白。'
       : retryStep ? blockedStep + (operation.error === 'creative_step_timed_out' ? '生成超时' : '生成额度已用完')
@@ -1503,8 +1514,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         || (action === 'confirm' && (latest?.script_review?.status === 'revision_required'
           || (step.step === 'narration' && staged?.narration_preflight?.status === 'blocked')))
         || revisions.get(project.id) !== project.revision || latest?.id !== operation.id
-        || (latest.status !== 'running' && !(step.step === 'narration'
-          && recordingAvailable(context) && action === expiredNarrationAction(latest)))
+        || (step.step === 'narration' && action === 'revise' && !canReviseNarration(latest))
+        || (latest.status !== 'running' && !(step.step === 'narration' && recordingAvailable(context)
+          && (action === 'revise' || action === expiredNarrationAction(latest))))
         || staged?.mode !== 'independent' || staged.awaiting_step !== step.step
         || !staged.creative_steps?.some(row => row.step === step.step && row.status === 'validated'
           && row.output_sha256 === step.output_sha256)) return;

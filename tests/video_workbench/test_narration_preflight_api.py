@@ -197,5 +197,60 @@ def test_expired_review_actions_require_current_project(gpu, tmp_path, monkeypat
                         json('false')) WHERE id=?""", (run.project['id'],))
         for snapshot in (run.client.get(url).json()['operation']['staged'], run.staged()):
             assert 'awaiting_step' not in snapshot and flag not in snapshot
+            assert 'narration_revision_available' not in snapshot
             assert snapshot['creative_steps'] == original['creative_steps']
         assert run.recording()['units'] == [] and not run.speech.calls
+
+
+@pytest.mark.parametrize('jobs, expired', [(2, True), (3, True), (3, False)])
+def test_explicit_narration_revision_keeps_storyboard_and_requires_new_review(
+        gpu, tmp_path, monkeypatch, jobs, expired):
+    monkeypatch.setattr(Overlong, 'characters', 207)
+    reviewer = Reviewer(tmp_path)
+    with recording_run(tmp_path, editorial_gateway=reviewer, recording_model=gpu_speech.MODEL) as run:
+        run.workflow.tick()
+        with run.store.store.transaction() as db:
+            saved = run.store._op(db, run.operation_id)
+            saved['staged']['independent']['jobs'] = jobs
+            if expired:
+                saved['deadline_at'] = time.time()-10
+            run.store._write_op(db, saved)
+        if expired:
+            run.workflow.tick()
+        original = run.store.operation(run.operation_id)
+        assert run.staged()['narration_revision_available']
+        script, narration = run.staged()['creative_steps']
+        path = run.path+'/creative-step/narration'
+        request = dict(action='revise', expected_output_sha256=narration['output_sha256'],
+                       notes=['Keep all the jokes and shorten the dates.'])
+        assert run.client.post(path, json=dict(request, expected_output_sha256='0'*64)).status_code == 409
+        assert run.client.post(path, json=dict(request, segment_id='missing')).status_code >= 400
+        assert run.store.operation(run.operation_id) == original
+        for _ in range(2):
+            result = run.client.post(path, json=request)
+            assert result.status_code == 200, result.text
+        current = run.store.operation(run.operation_id)
+        assert current['status'] == 'queued' and current['error'] is None
+        assert current['deadline_at'] > time.time()
+        if not expired:
+            assert original['deadline_at'] == current['deadline_at']
+        assert current['narration_revision']['stage']['result'] == narration['result']
+        assert current['narration_revision']['extra_job'] == (jobs == 3)
+        assert current['script_review_history'][-1] == original['script_review']
+        assert 'script_review' not in current and 'narration_repairs' not in current
+        assert current['staged']['independent']['jobs'] == jobs+1
+        assert run.store._creative_limit(current) == jobs+2
+        step_input = run.store.staged_input(current)[0]
+        assert step_input['feedback']['previous_result'] == narration['result']
+        assert step_input['feedback']['notes'][0] == request['notes'][0]
+        run.workflow.tick()
+        assert 'awaiting_step' not in run.staged()
+        run.workflow.tick()
+        new = run.staged()
+        assert new['creative_steps'][0] == script and new['awaiting_step'] == 'narration'
+        assert len(reviewer.documents) == 2 and not new['narration_revision_available']
+        assert not run.recording()['units'] and not run.speech.calls
+        second = dict(request, expected_output_sha256=new['creative_steps'][1]['output_sha256'], notes=['Another.'])
+        assert run.client.post(path, json=second).status_code == 409
+        run.confirm('narration')
+        assert run.recording()['status'] == 'ready' and not run.speech.calls

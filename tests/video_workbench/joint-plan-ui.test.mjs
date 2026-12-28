@@ -828,6 +828,58 @@ test('expired narration can resume only after a fresh preflight and explicit ser
   assert.deepEqual(posts(h).map(call => call.options.body.action), ['confirm']);
 });
 
+test('expired approved narration can be revised as a whole or by segment without confirming first', async () => {
+  for (const target of ['', 'segment:s01']) {
+    const h = narrationCheckHarness([135,213]);
+    h.op.status = 'timed_out';
+    h.op.error = 'joint_plan_creative_review_expired';
+    Object.assign(h.op.staged, { narration_resume_available: true, narration_revision_available: true });
+    await h.load();
+    assert.match(h.$('joint-plan-status-text').textContent, /可修改旁白稿/);
+    assert.equal(h.button('确认文稿，进入配音').disabled, false);
+    assert.equal(h.button('提交修改意见').disabled, true);
+    const select = h.find('select');
+    assert.deepEqual(select.children.map(option => option.value), ['', 'segment:s01', 'segment:s02']);
+    select.value = target;
+    await select.emit('change');
+    const note = h.find('textarea');
+    note.value = '保留笑点，精简口播。';
+    await note.emit('input');
+    assert.equal(h.button('提交修改意见').disabled, false);
+    await h.find('form').emit('submit');
+    assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/creative-step/narration',
+      options: { method: 'POST', body: { expected_output_sha256: 'a'.repeat(64), action: 'revise',
+        notes: [note.value], ...(target ? { segment_id: 's01' } : {}) } } }]);
+  }
+});
+
+test('turning off approved narration edits removes the form and rejects stale submissions, preserving confirmation', async () => {
+  for (const status of ['running', 'timed_out']) {
+    const h = narrationCheckHarness([135,213]);
+    h.op.status = status;
+    if (status === 'timed_out') {
+      h.op.error = 'joint_plan_creative_review_expired';
+      h.op.staged.narration_resume_available = true;
+    }
+    await h.load();
+    assert.equal(Boolean(h.find('form')), status === 'running');
+    h.op.staged.narration_revision_available = true;
+    await h.load();
+    const note = h.find('textarea');
+    note.value = '精简口播';
+    await note.emit('input');
+    const stale = h.find('form');
+    h.op.staged.narration_revision_available = false;
+    await h.load();
+    assert.equal(h.find('form'), undefined);
+    await stale.emit('submit');
+    assert.deepEqual(posts(h), []);
+    assert.equal(h.button('确认文稿，进入配音').disabled, false);
+    await h.button('确认文稿，进入配音').emit('click');
+    assert.deepEqual(posts(h).map(call => call.options.body.action), ['confirm']);
+  }
+});
+
 test('approved content with excess spoken lengths blocks confirmation and offers a manual revision only', async () => {
   const h = narrationCheckHarness();
   await h.load();
