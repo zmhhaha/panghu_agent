@@ -104,6 +104,95 @@ function recordingHarness(status = 'ready', defaultView) {
   return { ...h, recording, op, controls, action };
 }
 
+function creativeRetryHarness(step = 'script', error = 'creative_step_timed_out') {
+  const h = recordingHarness(step === 'storyboard' ? 'confirmed' : 'writing');
+  const { project } = h.state.context;
+  Object.assign(project, { workflow_brief_confirmed: true, workflow_needs_plan: true });
+  h.state.context.planningStep = step === 'storyboard' ? 'visuals' : 'writing';
+  Object.assign(h.op, { status: 'needs_input', error, creative_retry_token: 'e'.repeat(64), job_id: 'failed-job' });
+  Object.assign(h.op.staged, { phase: 'creative', creative_partial: { blocked_step: step, reason: error },
+    creative_steps: [{ step, status: 'needs_input', job_id: 'failed-job' }] });
+  const stage = () => getProductionWorkflow(project, null, null, false, false, h.panel.recordingFirst(project), true).current;
+  return { ...h, stage, retry: h.$('retry-creative-step') };
+}
+
+for (const [step, name, stage] of [['script', '剧本', 'writing'], ['narration', '旁白稿', 'writing'],
+  ['storyboard', '创意分镜', 'visuals']]) {
+  test('retry ' + step + ' in place on the current manual step without regenerating the plan', async () => {
+    const h = creativeRetryHarness(step);
+    await h.load();
+    assert.equal(h.stage(), stage);
+    assert.equal(h.panel.creativeRetryStage(h.state.context.project), stage);
+    assert.ok(h.$('joint-plan-status-text').textContent.includes(name + '生成超时'));
+    assert.ok(h.$('joint-plan-creative-steps').textContent.includes(name + ' · 待重试'));
+    assert.match(h.$('joint-plan-status-text').textContent, /修改意见/);
+    assert.equal(h.$('joint-plan-form').hidden, true);
+    assert.equal(h.$('generate-joint-plan').disabled, true);
+    await h.panel.generate();
+    assert.equal(h.retry.hidden, false);
+    assert.equal(h.retry.textContent, '重试' + name);
+    assert.equal(h.retry.disabled, false);
+    h.state.transport = () => ({ ...h.op, status: 'queued', error: null, creative_retry_token: undefined, job_id: null,
+      staged: { ...h.op.staged, creative_partial: undefined, creative_steps: [{ step, status: 'queued' }] } });
+    await Promise.all([h.retry.emit('click'), h.retry.emit('click')]);
+    assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/retry-creative',
+      options: { method: 'POST', body: { creative_retry_token: h.op.creative_retry_token } } }]);
+    assert.equal(h.state.refreshes, 1);
+    assert.equal(h.stage(), stage);
+    assert.equal(h.panel.creativeRetryStage(h.state.context.project), null);
+    assert.ok(h.retry.hidden);
+    assert.ok(h.$('joint-plan-status-text').textContent.includes(name + ' · 排队中，等待派发'));
+    await h.retry.emit('click');
+    assert.equal(posts(h).length, 1);
+  });
+}
+
+test('creative retry requires the current failed step and a fresh, writable project', async () => {
+  const h = creativeRetryHarness();
+  for (const [target, key, value] of [[h.op, 'creative_retry_token', null], [h.op, 'version_id', 'v1'],
+    [h.op, 'status', 'cancelled'], [h.op.staged, 'phase', 'technical'], [h.op.staged, 'mode', 'grouped'],
+    [h.op.staged, 'awaiting_step', 'script'], [h.op.staged.creative_partial, 'blocked_step', 'narration'],
+    [h.op.staged.creative_steps[0], 'status', 'validated'], [h.state.data, 'project_revision', 0]]) {
+    const old = target[key];
+    target[key] = value;
+    await h.load();
+    assert.equal(h.panel.creativeRetryStage(h.state.context.project), null, key);
+    assert.ok(h.retry.hidden);
+    await h.retry.emit('click');
+    target[key] = old;
+  }
+  await h.load();
+  for (const [key, value] of [['projectBusy', true], ['unsaved', true], ['readOnly', true],
+    ['planningHistory', true], ['planningStep', 'recording'], ['configured', false]]) {
+    const old = h.state.context[key];
+    h.state.context[key] = value;
+    h.panel.render();
+    assert.ok(h.retry.disabled);
+    await h.retry.emit('click');
+    h.state.context[key] = old;
+  }
+  assert.deepEqual(posts(h), []);
+});
+
+test('creative retry conflict refreshes the same operation without posting a second time', async () => {
+  const h = creativeRetryHarness('script', 'model_step_budget_exhausted');
+  await h.load();
+  assert.match(h.$('joint-plan-status-text').textContent, /额度/);
+  h.state.transport = (_, options) => {
+    if (options.method === 'POST') {
+      delete h.op.creative_retry_token;
+      throw Object.assign(new Error('conflict'), { status: 409, code: 'joint_plan_creative_retry_unavailable' });
+    }
+    return structuredClone(h.state.data);
+  };
+  h.state.refreshAction = h.load;
+  await h.retry.emit('click');
+  assert.equal(h.state.refreshes, 1);
+  assert.match(h.$('joint-plan-read-error').textContent, /刷新/);
+  assert.equal(h.retry.hidden, true);
+  assert.equal(posts(h).length, 1);
+});
+
 function technicalHarness(status = 'timed_out') {
   const h = recordingHarness('confirmed');
   const { project } = h.state.context;
@@ -343,6 +432,43 @@ function gpuHarness(status) {
   }
   return { ...h, input, change };
 }
+
+test('a missing GPU preserves the selected provider until the user switches or the GPU returns', async () => {
+  for (const inherited of [true, false]) {
+    const h = gpuHarness();
+    const gpu = h.recording.providers[1];
+    if (inherited) Object.assign(h.recording, gpu);
+    await h.load();
+    if (!inherited) await h.change('配音引擎', qwen);
+    h.recording.providers.pop();
+    await h.load();
+    assert.equal(h.input('配音引擎').value, qwen);
+    assert.match(h.$('joint-plan-recording').textContent, /暂不可用/);
+    assert.equal(h.action('start'), undefined);
+    assert.equal(h.action('sample'), undefined);
+    assert.equal(posts(h).length, 0);
+    h.recording.providers.push(gpu);
+    await h.load();
+    assert.equal(h.input('配音引擎').value, qwen);
+    assert.equal(h.input('默认音色').value, 'Serena');
+    await h.action('start').emit('click');
+    assert.equal(posts(h)[0].options.body.model, qwen);
+  }
+});
+
+test('an unavailable inherited GPU voice requires explicit replacement before recording', async () => {
+  const h = gpuHarness();
+  Object.assign(h.recording, h.recording.providers[1], { voice: 'Retired' });
+  await h.load();
+  assert.equal(h.input('默认音色').value, 'Retired');
+  assert.match(h.$('joint-plan-recording').textContent, /音色暂不可用/);
+  assert.ok(h.action('start').disabled);
+  await h.action('start').emit('click');
+  assert.equal(posts(h).length, 0);
+  await h.change('默认音色', 'Dylan');
+  await h.action('start').emit('click');
+  assert.equal(posts(h)[0].options.body.voice, 'Dylan');
+});
 
 test('GPU samples retain per-segment voice and acting choices and never replace the default engine implicitly', async () => {
   const h = gpuHarness();

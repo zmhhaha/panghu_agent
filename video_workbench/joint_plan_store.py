@@ -445,6 +445,15 @@ class JointPlanStore:
         return review is None or (review['status'] == 'approved'
             and review.get('human_edited_result_sha256', review['draft_sha256']) == digest(version['result']))
 
+    @staticmethod
+    def _latest_operation(db, owner, project_id, *, offset=0):
+        # A resumed operation retains its identity and original creation time.
+        row = db.execute("""SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=?
+            ORDER BY coalesce(json_extract(document,'$.retry_started_at'),
+                              json_extract(document,'$.created_at')) DESC, rowid DESC LIMIT 1 OFFSET ?""",
+            (owner, project_id, offset)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def project(self, owner, project_id):
         capabilities = self._rendering_capabilities(owner, project_id, cached=True)
         with self.store.transaction() as db:
@@ -455,9 +464,7 @@ class JointPlanStore:
                 (owner, project_id))]
             for version in versions:
                 self._version_status(version, binding, head, capabilities)
-            latest = db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                                'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
-            latest_op = json.loads(latest['document']) if latest else None
+            latest_op = self._latest_operation(db, owner, project_id)
             adopted = next((v for v in versions if v['id'] == head['version_id']), None)
             result = dict(project_revision=project['revision'], planning_timeout_seconds=JOINT_PLAN_BUDGET_SECONDS,
                 operation=self._public(latest_op) if latest_op else None,
@@ -467,6 +474,9 @@ class JointPlanStore:
                 head_version_id=head['version_id'], head_stale=bool(head['version_id'] and
                     (adopted is None or adopted['stale'])), versions=versions)
             if latest_op and latest_op.get('input_binding_sha256') == binding:
+                token = self._creative_retry_token(project, latest_op)
+                if token:
+                    result['operation']['creative_retry_token'] = token
                 token = self._technical_retry_token(db, project, latest_op)
                 if token:
                     result['operation']['technical_retry_token'] = token
@@ -820,8 +830,10 @@ class JointPlanStore:
                 _require('independent' in op.get('staged', {}), 'candidate_recording_unavailable', 409)
                 op['staged']['binding'].update(timing_source=CONFIRMED_RECORDING,
                     recording_prompt_sha256s=deepcopy(RECORDING_PROMPT_SHA256S))
+                previous = self._latest_operation(db, owner, project_id)
                 op['staged']['recording_first'] = candidate_recording.initial(
-                    self.recording_speech, request.get('duration_policy'))
+                    self.recording_speech, request.get('duration_policy'),
+                    previous=(previous or {}).get('staged', {}).get('recording_first'))
             reviews.bind(op, editorial_skill)
             self._capacity(db, project_id, extra_bytes=_size(op), active_delta=1,
                 reserve_bytes=op.get('output_reserve_bytes', OUTPUT_RESERVE_BYTES))
@@ -1359,10 +1371,9 @@ class JointPlanStore:
             pid = source['project_id']
             project = self.store._project(db, owner, pid)
             binding = self._binding(project)
-            latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                                'ORDER BY rowid DESC LIMIT 1', (owner, pid)).fetchone()
+            latest = self._latest_operation(db, owner, pid)
             visual = self._visual_planning(db, project, source, binding, self._head(db, owner, pid))
-            _require(latest[0] == operation_id and visual and token and token == visual['token'],
+            _require(latest['id'] == operation_id and visual and token and token == visual['token'],
                      'joint_plan_visual_planning_unavailable', 409)
             fork = visual['requires_grant']
             if fork:
@@ -1393,6 +1404,114 @@ class JointPlanStore:
             else:
                 self._capacity(db, pid, extra_bytes=_size(op) - _size(source))
                 self._write_op(db, op)
+            return self._public(op)
+
+    def _creative_retry_token(self, project, op):
+        """Only retry an acknowledged stop. A missing submit response is ambiguous."""
+        from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_PARTIAL_REASONS
+
+        staged = op.get('staged', {})
+        independent = staged.get('independent', {})
+        partial = staged.get('creative_partial', {})
+        result = partial.get('result', {})
+        receipt = partial.get('receipt', {})
+        if (not self.staged_independent_enabled or not independent.get('manual')
+                or project.get('workflow_mode') != 'manual' or not project.get('workflow_brief_confirmed')
+                or op['status'] != 'needs_input' or op.get('cancel_requested') or op.get('version_id')
+                or op.get('editorial_review') or op.get('resource_planning')
+                or staged.get('phase') != 'creative' or independent.get('awaiting_step')
+                or not op.get('job_id') or receipt.get('job_id') != op['job_id']
+                or staged.get('creative_job_id') != op['job_id']
+                or result.get('blocked_step') != independent.get('current_step')
+                or result.get('reason') not in CREATIVE_PARTIAL_REASONS or result['reason'] != op['error']
+                or partial.get('result_sha256') != digest(result)):
+            return None
+        return digest(dict(operation_id=op['id'], dispatch=stage_dispatch_id(op), job_id=op['job_id'],
+            project_binding=op['input_binding_sha256'], step=independent['current_step'],
+            partial=partial['result_sha256'], feedback=independent.get('feedback'), receipt=receipt))
+
+    def _creative_retry_source(self, db, owner, operation_id):
+        op = self._op(db, operation_id, owner)
+        pid = op['project_id']
+        project = self.store._project(db, owner, pid)
+        _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
+        unavailable = 'joint_plan_creative_retry_unavailable'
+        token = self._creative_retry_token(project, op)
+        _require(token, unavailable, 409)
+        latest = self._latest_operation(db, owner, pid)
+        if latest['id'] == operation_id:
+            return op, None, dict(creative_retry_token=token)
+
+        # A replacement draft may have been requested before step retry existed.
+        # Require explicit consent for the exact, untouched, unconfirmed draft.
+        pending = latest.get('staged', {}).get('independent', {})
+        script = pending.get('steps', {}).get('script', {})
+        previous = self._latest_operation(db, owner, pid, offset=1)
+        _require(previous and previous['id'] == operation_id
+                 and op['staged']['independent']['current_step'] == 'script'
+                 and latest.get('input_binding_sha256') == op['input_binding_sha256']
+                 and latest['status'] in ('running', 'timed_out') and not latest.get('cancel_requested')
+                 and not latest.get('version_id') and not latest.get('editorial_review')
+                 and pending.get('manual') and pending.get('awaiting_step') == 'script'
+                 and pending.get('jobs') == 1 and script.get('status') == 'validated'
+                 and not latest['staged'].get('recording_first', {}).get('calls'), unavailable, 409)
+        checksum = script['stage']['output_sha256']
+        return op, latest, dict(creative_retry_token=digest([token, latest['id'], checksum]),
+                                shelve_script_sha256=checksum)
+
+    def creative_retry_options(self, owner, operation_id):
+        with self.store.transaction() as db:
+            return self._creative_retry_source(db, owner, operation_id)[2]
+
+    def retry_creative(self, owner, operation_id, request, *, gateway):
+        from agent_service.profiles.video_joint_plan_staged_contract import validate_creative_partial_result
+
+        def source(db):
+            op, pending, expected = self._creative_retry_source(db, owner, operation_id)
+            _require(request == expected, 'joint_plan_creative_retry_unavailable', 409)
+            return op, pending
+
+        # Route discovery can involve network I/O. Recheck both drafts after it.
+        with self.store.transaction() as db:
+            source(db)
+        route = gateway.binding(time.time() + JOINT_PLAN_BUDGET_SECONDS)
+        with self.store.transaction() as db:
+            op, pending = source(db)
+            _require(route == stage_route(op, 'creative'), 'joint_plan_staged_route_changed', 409)
+            staged = op['staged']
+            independent = staged['independent']
+            document, checksum = self.staged_input(op)
+            _require((op.get('input_ref') or {}).get('sha256') == checksum,
+                     'joint_plan_staged_input_changed', 409)
+            partial = staged['creative_partial']
+            checked = validate_creative_partial_result(partial['result'], document['creative_input'])
+            _require(checked['stages'] == document['prior'] and checked['blocked_step'] == document['step'],
+                     'joint_plan_creative_result_binding_mismatch', 409)
+            if staged.get('recording_timeline'):
+                candidate_recording.for_adoption(db, op, owner, op['project_id'])
+            if pending:
+                pending.update(status='cancelled', superseded_by=op['id'])
+                self._write_op(db, pending)
+            self._check_operation_capacity(db, owner, op['project_id'], new_operation=False)
+            old_size = _size(op)
+            # A transport attempt is not a new user revision. Keep jobs and the
+            # remaining narration/storyboard slots unchanged. Retain the receipt
+            # without duplicating the already stored prior stages.
+            attempt = dict(step=document['step'], dispatch_id=stage_dispatch_id(op), job_id=op['job_id'],
+                deadline_at=op['deadline_at'], error=op['error'], input_sha256=checksum,
+                result_sha256=partial['result_sha256'], receipt=partial['receipt'])
+            if pending:
+                attempt.update(shelved_operation_id=pending['id'], shelved_sha256=request['shelve_script_sha256'])
+            op.setdefault('creative_retry_history', []).append(attempt)
+            staged.pop('creative_job_id')
+            staged.pop('creative_partial')
+            independent['dispatch_id'] = str(uuid4())
+            self._reset_staged_job(op)
+            op['retry_started_at'] = time.time()
+            op['deadline_at'] = op['retry_started_at'] + JOINT_PLAN_BUDGET_SECONDS
+            self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size, active_delta=1,
+                           reserve_bytes=op['output_reserve_bytes'])
+            self._write_op(db, op)
             return self._public(op)
 
     def _technical_retry_token(self, db, project, op):
@@ -1428,9 +1547,8 @@ class JointPlanStore:
         op = self._op(db, operation_id, owner)
         project = self.store._project(db, owner, op['project_id'])
         _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
-        latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                            'ORDER BY rowid DESC LIMIT 1', (owner, op['project_id'])).fetchone()
-        _require(latest[0] == operation_id and token and token == self._technical_retry_token(db, project, op),
+        latest = self._latest_operation(db, owner, op['project_id'])
+        _require(latest['id'] == operation_id and token and token == self._technical_retry_token(db, project, op),
                  'joint_plan_technical_retry_unavailable', 409)
         return op
 
@@ -1697,8 +1815,7 @@ class JointPlanStore:
                  and state['status'] == 'confirmed' and 'resource_planning' not in op
                  and not op['cancel_requested'] and time.time() < op['deadline_at'],
                  'candidate_revision_unavailable', 409)
-        latest = db.execute('SELECT id FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                            'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
+        latest = self._latest_operation(db, owner, project_id)
         _require(latest['id'] == op['id'], 'joint_plan_stale', 409)
         self._check_operation_capacity(db, owner, project_id)
         version = self._version(db, owner, op['version_id'])
@@ -1917,7 +2034,7 @@ class JointPlanStore:
                 op.update(status='cancelled' if op['cancel_requested'] else 'timed_out', error=None)
                 claimed = None
             else:
-                if 'staged_revision' in op or 'visual_replan' in op:
+                if 'staged_revision' in op or 'visual_replan' in op or op.get('creative_retry_history'):
                     project = self.store._project(db, op['owner'], op['project_id'])
                     _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
                 op.update(submit_attempted=True, status='submitting', error=None)

@@ -77,12 +77,19 @@ def local_aligner(directory, bilingual=None):
     return align
 
 
-def initial(speech, policy):
+def initial(speech, policy, *, previous=None):
     voices = [v['id'] for v in speech.voice_catalog]
     require(speech.settings.voice in voices, 'candidate_voice_unavailable')
     state = dict(status='writing', units=[], samples=[], voices=voices, voice=speech.settings.voice,
                 model=speech.settings.model, speed=1.0, duration_policy=policy, calls=0, sample_calls=0,
                 alignment_calls=0, alignment_seconds=0, revision=1)
+    if previous:
+        # Keep the project's selection, even during a GPU outage. Resolve available
+        # providers anew and validate the selection at start, before queueing speech.
+        if previous['model'] != state['model']:
+            state['base_provider'] = {key: state[key] for key in ('model', 'voices', 'voice')}
+            state['voices'] = list(gpu_speech.VOICES) if previous['model'] == gpu_speech.MODEL else []
+        state.update({key: previous[key] for key in ('model', 'voice', 'speed')})
     narration_review.freeze(state)
     return state
 

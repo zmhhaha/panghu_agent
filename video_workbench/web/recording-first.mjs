@@ -417,16 +417,16 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       const source = JSON.stringify([projectId, operation.id, recording.model, recording.voice, recording.speed,
         units.map(u => [u.recording_unit_id, u.voice, u.instruction, u.grant_id])]);
       const providers = new Map(recording.providers?.map(item => [item.model, item]));
-      if (!providers.has(recording.model)) providers.set(recording.model, { voice: recording.voice, voices });
-      if (draft?.source !== source || !providers.has(draft.model)) {
-        draft = { source, model: recording.model, choices: new Map() };
-      }
+      if (!recording.providers) providers.set(recording.model, { voice: recording.voice, voices });
+      if (draft?.source !== source) draft = { source, model: recording.model, choices: new Map() };
+      // Keep unavailable selections visible. A refresh must never choose another engine for the user.
+      const engines = [...new Set([...providers.keys(), recording.model, draft.model])];
       const locked = !enabled || keepReused;
       const controls = node('div', null, 'recording-controls');
-      if (providers.size > 1) {
-        const engine = select(group, '配音引擎', [...providers.keys()], draft.model, providerLabel, locked);
+      if (engines.length > 1) {
+        const engine = select(group, '配音引擎', engines, draft.model, providerLabel, locked);
         engine.addEventListener('change', () => {
-          if (locked || signature !== key || !providers.has(engine.value)) return;
+          if (locked || signature !== key || !engines.includes(engine.value)) return;
           draft.model = engine.value;
           settings();
         });
@@ -437,15 +437,20 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
         const isGpu = model === qwen;
         const active = model === recording.model;
         const provider = providers.get(model);
-        const available = [...new Set([active && recording.voice, provider.voice, ...provider.voices].filter(Boolean))];
+        if (!provider) {
+          controls.append(node('p', providerLabel(model) + ' 暂不可用。已保留配音选择，请等待恢复或手动切换引擎。', 'explanation-read-error'));
+          return;
+        }
+        const available = [...new Set(provider.voices)];
+        const withSelection = value => value && !available.includes(value) ? [value, ...available] : available;
         if (!draft.choices.has(model)) {
-          draft.choices.set(model, { voice: available[0] ?? '', speed: active && !isGpu ? recording.speed ?? 1 : 1,
+          draft.choices.set(model, { voice: (active && recording.voice) || provider.voice || available[0] || '', speed: active && !isGpu ? recording.speed ?? 1 : 1,
             parts: units.map(u => ({ voice: active && isGpu && u.voice && u.voice !== recording.voice ? u.voice : '',
               instruction: active && isGpu ? u.instruction ?? '' : '' })) });
         }
         const choice = draft.choices.get(model);
         const grid = node('div', null, 'explanation-brief-grid');
-        const voice = select(grid, isGpu ? '默认音色' : '正式配音音色', available, choice.voice, voiceLabel, locked);
+        const voice = select(grid, isGpu ? '默认音色' : '正式配音音色', withSelection(choice.voice), choice.voice, voiceLabel, locked);
         const speed = field(grid, '语速（倍）', node('input'));
         Object.assign(speed, { type: 'number', min: '0.5', max: '2', step: '0.05', value: String(choice.speed),
           disabled: locked || isGpu });
@@ -462,7 +467,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
             if (unit.spoken_length > 160) long.push(i + 1);
             const row = node('div', null, 'recording-role');
             row.append(node('p', title + ' · ' + unit.narration, 'preserve-whitespace'));
-            const actor = select(row, title + '音色', ['', ...available], role.voice,
+            const actor = select(row, title + '音色', ['', ...withSelection(role.voice)], role.voice,
               name => name ? voiceLabel(name) : '使用默认音色', locked);
             const tone = field(row, title + '语气（选填）', node('input'));
             Object.assign(tone, { type: 'text', maxLength: 300, value: role.instruction, disabled: locked,
@@ -496,8 +501,8 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
           update();
           controls.append(picker);
         }
-        const usage = node('p', null, 'field-note');
-        controls.append(usage);
+        const usage = node('p', null, 'field-note'), voiceError = node('p', null, 'explanation-read-error');
+        controls.append(usage, voiceError);
         const overrides = name => Object.fromEntries(units.flatMap((unit, i) =>
           choice.parts[i][name] ? [[unit.segment_id, choice.parts[i][name]]] : []));
         const start = command(controls, rerun ? '重录有变化的段落' : keepReused ? '仅录制待录段落' : '开始配音',
@@ -508,11 +513,14 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
         function validate() {
           choice.voice = voice.value;
           choice.speed = Number(speed.value);
+          const invalidVoice = !available.includes(choice.voice)
+            || choice.parts.some(role => role.voice && !available.includes(role.voice));
+          voiceError.textContent = invalidVoice ? '所选音色暂不可用，请检查默认音色和各段音色。' : '';
           const pending = units.filter((u, i) => u.status === 'pending' || !keepReused && (!active
             || choice.speed !== recording.speed || (choice.parts[i].voice || choice.voice) !== (u.voice || recording.voice)
             || isGpu && choice.parts[i].instruction !== (u.instruction ?? ''))).length;
           usage.textContent = '预计录制 ' + pending + ' 段 · 剩余语音额度 ' + balance + ' 次';
-          start.disabled = !enabled || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
+          start.disabled = !enabled || invalidVoice || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
             || !(choice.speed >= .5 && choice.speed <= 2) || long.length > 0;
         }
         voice.addEventListener('change', validate);

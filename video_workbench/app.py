@@ -502,6 +502,11 @@ class JointPlanRequest(ExplanationRequest):
     staged_revision: JointPlanStagedRevision | None = None
 
 
+class JointPlanCreativeRetry(Fields):
+    creative_retry_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    shelve_script_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+
 class JointPlanTechnicalRetry(Fields):
     technical_retry_token: str = Field(pattern=r'^[0-9a-f]{64}$')
 
@@ -1797,9 +1802,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 and all(key == 'workflow_brief_visual_cast' or project.get(key, '') == value
                         for key, value in values.items()))
             if visual_only:
-                latest = db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                                    'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
-                source = json.loads(latest['document']) if latest else None
+                source = joint_plan_store._latest_operation(db, owner, project_id)
                 if source and source.get('staged', {}).get('recording_first', {}).get('status') == 'confirmed':
                     raise ServiceError('joint_plan_visual_cast_requires_visual_planning', 409)
             if changed:
@@ -2723,6 +2726,18 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def review_joint_plan_step(operation_id: str, step: Literal['script', 'narration', 'storyboard'],
                                body: JointPlanStepReview, owner=Depends(human_mutation)):
         return joint_plan_store.review_creative_step(owner, operation_id, step, body.model_dump(exclude_none=True))
+
+    @app.get('/api/joint-plan-operations/{operation_id}/creative-retry')
+    @app.get('/api/v1/joint-plan-operations/{operation_id}/creative-retry')
+    def creative_retry_options(operation_id: str, owner=Depends(identity)):
+        return joint_plan_store.creative_retry_options(owner, operation_id)
+
+    @app.post('/api/joint-plan-operations/{operation_id}/retry-creative', status_code=202)
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-creative', status_code=202)
+    def retry_creative_plan(operation_id: str, body: JointPlanCreativeRetry, owner=Depends(human_mutation)):
+        joint_plan_workflow.require_gateway()
+        return joint_plan_store.retry_creative(owner, operation_id, body.model_dump(exclude_none=True),
+                                              gateway=staged_independent_gateway)
 
     @app.post('/api/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
     @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-technical', status_code=202)

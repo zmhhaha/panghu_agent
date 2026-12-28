@@ -61,6 +61,7 @@ const ERRORS = {
   joint_plan_head_conflict: '已采用方案发生变化，请重新读取后再确认。',
   joint_plan_operation_in_progress: '项目已有方案任务，请等待结束或申请取消。',
   joint_plan_technical_retry_unavailable: '技术策划状态已变化，请刷新后核对当前进度。',
+  joint_plan_creative_retry_unavailable: '创作步骤已变化，请刷新后核对当前进度。',
   joint_plan_queue_limit: '方案服务正在处理其他任务，请稍后再提交。',
   joint_plan_operation_limit: '此项目的规划记录已达到保存上限。',
   joint_plan_candidate_limit: '此项目的候选方案已达到保存上限。',
@@ -175,6 +176,20 @@ function resumableTechnicalPlan(operation) {
     && staged?.phase === 'technical' && staged.recording_first?.status === 'confirmed'
     && !invalidRecordingGrant(staged.recording_first)
     && staged.creative_steps?.some(row => row.step === 'storyboard' && row.status === 'confirmed'));
+}
+function resumableCreativeStep(operation) {
+  const staged = operation?.staged, step = staged?.creative_partial?.blocked_step;
+  if (!operation?.id || operation.version_id || operation.status !== 'needs_input'
+      || typeof operation.creative_retry_token !== 'string' || !operation.creative_retry_token.length
+      || staged?.mode !== 'independent' || staged.phase !== 'creative' || staged.awaiting_step
+      || !Object.hasOwn(CREATIVE_STEP_LABELS, step) || invalidRecordingGrant(staged.recording_first)
+      || !staged.creative_steps?.some(row => row.step === step && row.status === 'needs_input' && !row.result)) return null;
+  return step;
+}
+const creativeStage = step => step === 'storyboard' ? 'visuals' : step ? 'writing' : null;
+function showCreativeRetry(context, step) {
+  return Boolean(step && context.configured && context.stagedPlanning && !context.readOnly && !context.planningHistory
+    && context.project.workflow_mode === 'manual' && context.planningStep === creativeStage(step));
 }
 export function jointPlanEstimate(version) {
   const scenes = version?.result?.scenes;
@@ -543,7 +558,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     panel.append(confirm, revise);
   }
 
-  function renderPlanningSteps(context, operation, enabled) {
+  function renderPlanningSteps(context, operation, enabled, retryStep) {
     const target = $('joint-plan-creative-steps');
     const staged = operation?.staged;
     const rows = [];
@@ -574,7 +589,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     const stage = context.planningStep;
     const showDesign = stage === 'visuals' && !context.readOnly && Boolean(visualPlanning(context.project));
-    const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign,
+    const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign, retryStep,
       operation?.script_review?.report_sha256, operation?.editorial_review?.review_kind,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
@@ -606,7 +621,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (stage === 'visuals' && ['script', 'narration'].includes(row.step)) continue;
       const label = (showDesign && VISUAL_STEP_LABELS[row.step]) || REFINEMENT_STEP_LABELS[row.step];
       const awaiting = row.step === staged?.awaiting_step && row.status === 'validated';
-      const headline = `${label} · ${planningStepStatus(row)}`;
+      const headline = `${label} · ${retryStep === row.step ? '待重试' : planningStepStatus(row)}`;
       if (row.status === 'skipped' || (!row.result && !row.error)) {
         target.append(text('p', headline, 'joint-plan-method'));
         continue;
@@ -980,6 +995,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const blocked = Boolean(context.unsaved || context.projectBusy);
     const available = recordingAvailable(context) && !context.readOnly;
     const resume = fresh && resumableTechnicalPlan(operation);
+    const retryStep = fresh ? resumableCreativeStep(operation) : null;
     const mode = $('joint-plan-duration-mode');
     const duration = $('joint-plan-duration-seconds');
     $('joint-plan-recording-options').hidden = !available;
@@ -992,7 +1008,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (recording || available) $('joint-plan-summary').textContent = '文稿策划 · 配音与对齐 · 画面策划';
     const design = visualPlanning(project);
     renderVisualPlanning(context);
-    $('joint-plan-form').hidden = Boolean(context.planningStep && unresolved || resume || design?.pending);
+    $('joint-plan-form').hidden = Boolean(context.planningStep && unresolved || resume || retryStep || design?.pending);
     const capabilities = data?.rendering_capabilities;
     const noEngines = Boolean(capabilities && !capabilities.available_engines?.length);
     for (const field of ['audience', 'goal', 'tone', 'instruction']) {
@@ -1042,7 +1058,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : libraryUnavailable
       ? '暂时无法读取动效 WikiSkill 的可选版本，可重新读取方案。'
       : '新任务按表达目标从剧本和分镜的当前发布版匹配。动效版本从统筹固定到画面制作和打磨。';
-    $('generate-joint-plan').disabled = !context.configured || !fresh || !project.script?.trim() || unresolved || submitting || resume
+    $('generate-joint-plan').disabled = !context.configured || !fresh || !project.script?.trim() || unresolved || submitting || resume || Boolean(retryStep)
       || blocked || retiredSelection || noEngines || Boolean(design?.pending);
     const dispatching = ['queued', 'submitting'].includes(operation?.status);
     $('generate-joint-plan').textContent = dispatching ? planningStepStatus(operation)
@@ -1083,20 +1099,26 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         ? (operation?.script_review ? '画面策划合稿编审中' : '正在评审剧本与分镜') : statusLabel(operation?.status);
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
     $('joint-plan-status-text').textContent = resume ? stageLabel + '。已保留文稿、配音时间轴和分镜。'
+      : retryStep ? blockedStep + (operation.error === 'creative_step_timed_out' ? '生成超时' : '生成额度已用完')
+        + '。可沿用原稿和已提交的修改意见，只重试这一步。'
       : operation ? `${operationLabel} · ${stageLabel}${elapsed ? ` · ${elapsed}` : ''}${operation.error ? ` · ${jointPlanErrorLabel(operation.error)}` : ''}` : '';
+    const retryCreative = $('retry-creative-step');
+    retryCreative.hidden = !showCreativeRetry(context, retryStep);
+    retryCreative.disabled = retryCreative.hidden || blocked || submitting || readErrors.has(project.id);
+    if (retryStep) retryCreative.textContent = '重试' + CREATIVE_STEP_LABELS[retryStep];
     const retry = $('retry-technical-plan');
     retry.hidden = !resume || !available || context.planningStep !== 'visuals' || Boolean(context.planningHistory);
     retry.disabled = retry.hidden || blocked || submitting || readErrors.has(project.id);
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
-    renderPlanningSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running');
+    renderPlanningSteps(context, operation, fresh && !blocked && !submitting && operation?.status === 'running', retryStep);
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
     const linked = recording && selected?.id && selected.id === operation.version_id;
     const selectedRecording = linked ? recording : selected?.staged?.recording_first;
     const activeRecording = !context.readOnly && active && recording;
     const visibleRecording = context.readOnly ? selectedRecording : context.planningStep === 'writing'
-      ? null : (resume || design?.pending || (design && context.planningStep === 'recording')
+      ? null : (resume || retryStep || design?.pending || (design && context.planningStep === 'recording')
         ? recording : activeRecording || selectedRecording || recording);
     const canRevoke = Boolean(recording && visibleRecording === recording && recordingAvailable(context)
       && (linked || !context.readOnly && active) && recording.status !== 'recording');
@@ -1281,22 +1303,23 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
   }
 
-  async function retryTechnicalPlan() {
+  async function retryPlan(kind) {
     const context = current(), project = context.project;
     const op = dataFor(project?.id)?.operation;
-    if (!project || !recordingAvailable(context) || context.readOnly || context.planningHistory
-        || context.planningStep !== 'visuals' || context.unsaved || context.projectBusy
-        || busy.has(project.id) || readErrors.has(project.id) || revisions.get(project.id) !== project.revision
-        || !resumableTechnicalPlan(op)) return;
-    const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(op.id) + '/retry-technical';
-    await mutate(context, () => request(path, { method: 'POST', body: { technical_retry_token: op.technical_retry_token } }),
+    if (!project || context.readOnly || context.planningHistory || context.unsaved || context.projectBusy
+        || busy.has(project.id) || readErrors.has(project.id) || revisions.get(project.id) !== project.revision) return;
+    if (kind === 'creative') {
+      if (!showCreativeRetry(context, resumableCreativeStep(op))) return;
+    } else if (!recordingAvailable(context) || context.planningStep !== 'visuals' || !resumableTechnicalPlan(op)) return;
+    const path = '/api/v1/joint-plan-operations/' + encodeURIComponent(op.id) + '/retry-' + kind;
+    const field = kind + '_retry_token', token = op[field];
+    await mutate(context, () => request(path, { method: 'POST', body: { [field]: token } }),
       updated => {
         const data = dataFor(project.id);
-        if (updated?.id === op.id && data?.operation?.id === op.id
-            && data.operation.technical_retry_token === op.technical_retry_token) {
+        if (updated?.id === op.id && data?.operation?.id === op.id && data.operation[field] === token) {
           cache.set(project.id, { ...data, operation: updated });
         }
-      }, error => error?.status === 409 ? jointPlanErrorLabel('joint_plan_technical_retry_unavailable') : mutationErrorLabel(error));
+      }, error => error?.status === 409 ? jointPlanErrorLabel('joint_plan_' + kind + '_retry_unavailable') : mutationErrorLabel(error));
   }
 
   async function generate() {
@@ -1304,6 +1327,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     if (!project || context.readOnly || !context.configured || context.unsaved || context.projectBusy || busy.has(project.id)
         || revisions.get(project.id) !== project.revision || isUnresolvedProductionOperation(dataFor(project.id)?.operation)
         || visualPlanning(project)?.pending || resumableTechnicalPlan(dataFor(project.id)?.operation)
+        || resumableCreativeStep(dataFor(project.id)?.operation)
         || !$('joint-plan-form').reportValidity()) return;
     const capabilities = dataFor(project.id)?.rendering_capabilities;
     if (capabilities && !capabilities.available_engines?.length) {
@@ -1540,7 +1564,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     render();
   });
   $('joint-plan-form').addEventListener('submit', event => { event.preventDefault(); generate(); });
-  $('retry-technical-plan').addEventListener('click', retryTechnicalPlan);
+  $('retry-creative-step').addEventListener('click', () => retryPlan('creative'));
+  $('retry-technical-plan').addEventListener('click', () => retryPlan('technical'));
   $('joint-plan-refinement-add').addEventListener('click', () => {
     if ($('joint-plan-refinement').hidden || $('joint-plan-refinement-add').disabled) return;
     const context = current(), { project } = context;
@@ -1584,6 +1609,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     pause: recordingReview.pause, visualPlanning,
     technicalRetryAvailable: project => Boolean(project && revisions.get(project.id) === project.revision
       && resumableTechnicalPlan(dataFor(project.id)?.operation)),
+    creativeRetryStage: project => project && revisions.get(project.id) === project.revision
+      ? creativeStage(resumableCreativeStep(dataFor(project.id)?.operation)) : null,
     recordingFirst: project => {
       if (!project || revisions.get(project.id) !== project.revision) return null;
       const data = dataFor(project.id);
@@ -1593,7 +1620,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         return steps.some(row => row.step === 'storyboard') || operation?.version_id
           ? { status: 'skipped' } : null;
       }
-      if (visualPlanning(project) || isActiveOperation(operation) || resumableTechnicalPlan(operation)) return operation.staged?.recording_first;
+      if (visualPlanning(project) || isActiveOperation(operation) || resumableTechnicalPlan(operation)
+          || resumableCreativeStep(operation)) return operation.staged?.recording_first;
       const candidate = jointPlanSelection(data, null, { preferCurrent: true });
       return !candidate?.stale && candidate?.staged?.recording_first;
     },
