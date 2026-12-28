@@ -70,7 +70,7 @@ def _evidence(db, run, index, state, child, *, base_version_id=None):
     validate_revision_evidence(dict(manifest=manifest, files=files))
 
 
-def inspect(runs, db, run, project, *, for_redraw=False):
+def inspect(runs, db, run, project, *, for_redraw=False, for_selection=False):
     require(run.get('status') == 'failed' and run.get('phase') == 'shot_preview'
             and run.get('error') == ERROR and run.get('finished_at') is not None
             and (run['frozen'].get('joint_plan') or {}).get('recording_adoption')
@@ -148,8 +148,10 @@ def inspect(runs, db, run, project, *, for_redraw=False):
                    module_package_sha256=t['module_package_sha256']) for t in run['items'][:index+1]]
     material = dict(index=index, prefix=prefix, recordings=recordings, source_configuration=config,
                     target_configuration=config, intent=dict(key=key))
-    if for_redraw:
+    if for_redraw or for_selection:
         require(review_only and not state.get('correction_retry_key'))
+        if for_selection:
+            require(state.get('directed_redraw_sha256'))
         return index, child, recordings
     if review_only:
         from .production_review_retry import inspect_review

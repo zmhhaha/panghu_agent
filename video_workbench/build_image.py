@@ -381,6 +381,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/production_revision_budgets.py',
     'video_workbench/production_revision_diff.py',
     'video_workbench/production_revision_evidence.py',
+    'video_workbench/production_revision_selection.py',
     'video_workbench/production_run_store.py',
     'video_workbench/production_run_workflow.py',
     'video_workbench/production_selection_http.py',

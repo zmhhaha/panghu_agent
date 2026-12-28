@@ -273,6 +273,10 @@ def _selected_revision(db, run, index, original, service):
         require(all(adopted[item['scene_id']].get(k) == item[k]
                     for k in ('module_version_id', 'module_sha256', 'module_package_sha256')))
 
+    if state.get('manual_selection_sha256'):
+        from .production_revision_selection import verify_selected
+        return verify_selected(db, run, index, original, service)
+
     def preview(identity, version, baseline):
         row = db.execute('SELECT document,video FROM production_shot_previews WHERE id=? AND owner=? AND run_id=?',
                          (identity, run['owner'], run['id'])).fetchone()
@@ -423,6 +427,9 @@ def _no_orphans(db,run):
             for entry in (r for r in run['directed_redraws'] if r['index']==index):
                 redraws[prior]=entry['prior_operation_id']
                 prior=entry['key']
+            if state.get('manual_selection_sha256'):
+                from .production_revision_selection import selection_for
+                state = selection_for(run, index)['previous_state']
             redraws[receipt['key']] = state.get('correction_operation_id')
     seen = set()
     for retry in run.get('module_retries',[]):
