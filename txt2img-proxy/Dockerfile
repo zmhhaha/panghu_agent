@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     -i https://mirrors.aliyun.com/pypi/simple/ \
     --trusted-host mirrors.aliyun.com
 
-COPY server.py local_images.py .
+COPY server.py local_images.py ./
 
 ENV PROVIDER=ark \
     ARK_API_KEY="" \
