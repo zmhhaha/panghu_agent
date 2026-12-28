@@ -119,6 +119,29 @@ function technicalHarness(status = 'timed_out') {
   return { ...h, stage, retry: h.$('retry-technical-plan') };
 }
 
+test('the current script row and banner distinguish queue, submission, execution and timeout during writing', async () => {
+  const h = recordingHarness('writing');
+  h.state.context.planningStep = 'writing';
+  h.op.staged.phase = 'creative';
+  for (const [status, job_id, label] of [
+    ['queued', null, '排队中，等待派发'],
+    ['submitting', null, '正在提交'],
+    ['queued', 'agent-1', '已提交，等待执行'],
+    ['running', 'agent-1', '正在生成'],
+    ['timed_out', 'agent-1', '执行超时'],
+    ['timed_out', null, '执行超时'],
+    ['cancelled', null, '已取消'],
+  ]) {
+    Object.assign(h.op, { status, job_id });
+    h.op.staged.creative_steps = [{ step: 'script', status, job_id }];
+    await h.load();
+    for (const id of ['joint-plan-status-text', 'joint-plan-creative-steps']) {
+      assert.ok(h.$(id).textContent.includes('剧本 · ' + label), h.$(id).textContent);
+    }
+    if (['queued', 'submitting'].includes(status)) assert.equal(h.$('generate-joint-plan').textContent, label);
+  }
+});
+
 for (const [status, title] of [['timed_out', '技术策划超时'], ['failed', '技术策划失败']]) {
   test(status + ' technical job retains the approved timeline and retries only this step', async () => {
     const h = technicalHarness(status);
@@ -142,7 +165,8 @@ for (const [status, title] of [['timed_out', '技术策划超时'], ['failed', '
     assert.equal(h.stage(), 'visuals');
     assert.equal(h.panel.technicalRetryAvailable(h.state.context.project), false);
     assert.ok(h.retry.hidden);
-    assert.match(h.$('joint-plan-status-text').textContent, /技术策划进行中.*已等待 0分/);
+    assert.match(h.$('joint-plan-status-text').textContent, /技术策划 · 排队中，等待派发.*已等待 0分/);
+    assert.match(h.$('joint-plan-creative-steps').textContent, /技术策划 · 排队中，等待派发/);
     await h.retry.emit('click');
     assert.equal(posts(h).length, 1);
   });

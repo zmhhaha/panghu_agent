@@ -1592,15 +1592,26 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     async def invalid_request(request, exc):
         return JSONResponse({'detail': {'code': 'invalid_request', 'message': '请检查输入字段和长度。'}}, status_code=422)
 
+    def dispatchers_healthy(*, readiness=False):
+        if not background:
+            return True
+        if workflow.gateway is not None and not workflow.healthy(readiness=readiness):
+            return False
+        if joint_plan_workflow.gateway is not None or any(joint_plan_workflow.staged_gateways.values()):
+            return joint_plan_workflow.healthy(readiness=readiness)
+        return True
+
     @app.get('/healthz')
     def health():
+        if not dispatchers_healthy():
+            return JSONResponse({'status': 'unhealthy'}, status_code=503)
         return {'status': 'ok'}
 
     @app.get('/readyz')
     def ready():
         # Readiness is local: never spend model calls or depend on an upstream
         # network round trip. mode=rw refuses to recreate a missing database.
-        if gateway is None:
+        if gateway is None or not dispatchers_healthy(readiness=True):
             return JSONResponse({'status': 'not_ready'}, status_code=503)
         try:
             with closing(sqlite3.connect(Path(store.path).as_uri() + '?mode=rw', uri=True, timeout=1)) as db:

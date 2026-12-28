@@ -13,6 +13,10 @@ const VISUAL_STEP_LABELS = { storyboard: '4.2 创意分镜', technical: '4.3 技
 const PLANNING_STEP_STATUS = { pending: '待开始', running: '正在生成', validated: '待确认', skipped: '按需求跳过',
   confirmed: '已确认', completed: '已完成', failed: '生成失败', stopped: '已停止',
   grouped: '随创作作业执行', unproduced: '结果未保存' };
+function planningStepStatus(row) {
+  if (row.status === 'queued') return row.job_id ? '已提交，等待执行' : '排队中，等待派发';
+  return PLANNING_STEP_STATUS[row.status] ?? statusLabel(row.status);
+}
 const ENGINES = { 'html-svg': 'HTML / SVG', canvas: 'Canvas', three: 'Three.js' };
 const FEATURES = { form: '立体形态', scale: '尺度关系', coverage: '画面覆盖', perspective_camera: '透视镜头',
   viewpoint_change: '视角变化', lighting: '光照', texture: '纹理', atmosphere: '氛围' };
@@ -558,9 +562,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (operation.version_id || staged.technical_result_sha256) {
         technicalStatus = 'completed';
       } else if (staged.phase === 'technical') {
-        technicalStatus = active ? 'running' : operation.status === 'failed' ? 'failed' : 'stopped';
+        technicalStatus = operation.status;
       }
-      rows.push({ step: 'technical', status: technicalStatus, job_id: staged.technical_job_id });
+      rows.push({ step: 'technical', status: technicalStatus, job_id: staged.technical_job_id
+        ?? (staged.phase === 'technical' ? operation.job_id : null) });
     } else if (!operation && context.configured && context.stagedPlanning && !context.readOnly) {
       const skipNarration = context.project.workflow_brief_audio_mode === 'silent';
       rows.push(...Object.keys(REFINEMENT_STEP_LABELS).map(step => ({
@@ -601,7 +606,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       if (stage === 'visuals' && ['script', 'narration'].includes(row.step)) continue;
       const label = (showDesign && VISUAL_STEP_LABELS[row.step]) || REFINEMENT_STEP_LABELS[row.step];
       const awaiting = row.step === staged?.awaiting_step && row.status === 'validated';
-      const headline = `${label} · ${PLANNING_STEP_STATUS[row.status] ?? statusLabel(row.status)}`;
+      const headline = `${label} · ${planningStepStatus(row)}`;
       if (row.status === 'skipped' || (!row.result && !row.error)) {
         target.append(text('p', headline, 'joint-plan-method'));
         continue;
@@ -1039,7 +1044,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : '新任务按表达目标从剧本和分镜的当前发布版匹配。动效版本从统筹固定到画面制作和打磨。';
     $('generate-joint-plan').disabled = !context.configured || !fresh || !project.script?.trim() || unresolved || submitting || resume
       || blocked || retiredSelection || noEngines || Boolean(design?.pending);
-    $('generate-joint-plan').textContent = active || submitting ? '正在规划整片…' : unresolved ? '正在确认任务状态…'
+    const dispatching = ['queued', 'submitting'].includes(operation?.status);
+    $('generate-joint-plan').textContent = dispatching ? planningStepStatus(operation)
+      : active || submitting ? '正在规划整片…' : unresolved ? '正在确认任务状态…'
       : available ? '生成文稿' : project.joint_plan?.version_id ? '重新统筹整片方案' : '生成整片方案';
     $('reload-joint-plan').disabled = submitting;
     const error = writeErrors.get(project.id) ?? readErrors.get(project.id);
@@ -1058,14 +1065,19 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       ? { ...operation, created_at: operation.retry_started_at } : operation);
     const blockedStep = CREATIVE_STEP_LABELS[operation?.staged?.creative_partial?.blocked_step];
     const awaitingStep = CREATIVE_STEP_LABELS[operation?.staged?.awaiting_step];
+    const unfinished = operation?.staged?.creative_steps?.find(row => !row.result && row.status === operation.status);
+    const taskName = operation?.staged?.phase === 'technical' ? '技术策划' : CREATIVE_STEP_LABELS[unfinished?.step];
     const stageLabel = resume ? (operation.status === 'timed_out' ? '技术策划超时' : '技术策划失败')
       : design?.pending && operation.status === 'cancelled' ? '画面策划已取消，文稿和录音已保留'
+      : dispatching || ['timed_out', 'failed', 'cancelled', 'cancelling'].includes(operation?.status)
+        ? [taskName, planningStepStatus(operation)].filter(Boolean).join(' · ')
       : design && operation.staged.awaiting_step === 'visual_planning' ? '请确认视觉表现方式'
       : active && operation.staged?.phase === 'technical' && !operation.version_id ? '技术策划进行中'
       : blockedStep ? blockedStep + '暂停'
       : operation?.editorial_review?.review_kind === 'script' ? '文稿编审进行中'
       : operation?.script_review?.status === 'revision_required' ? '文稿待修改'
       : awaitingStep ? awaitingStep + '待确认'
+      : unfinished?.status === 'running' ? taskName + ' · ' + planningStepStatus(unfinished)
       : recording && recording.status !== 'confirmed' ? recordingLabel(recording)
       : operation?.editorial_review && ['pending', 'submitting', 'running', 'submission_unknown'].includes(operation.editorial_review.status)
         ? (operation?.script_review ? '画面策划合稿编审中' : '正在评审剧本与分镜') : statusLabel(operation?.status);

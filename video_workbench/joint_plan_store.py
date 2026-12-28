@@ -301,8 +301,9 @@ class JointPlanStore:
                         steps.append(entry)
                     elif (step == independent['current_step'] and staged['phase'] == 'creative'
                           and independent.get('awaiting_step') != 'visual_planning'):
-                        status = ('failed' if operation['status'] in TERMINAL else 'running')
-                        steps.append(dict(step=step, status=status, job_id=operation['job_id']))
+                        # An unfinished step can still be in the local queue or waiting
+                        # for admission. Only the dispatcher knows its actual state.
+                        steps.append(dict(step=step, status=operation['status'], job_id=operation['job_id']))
                 value['creative_steps'] = steps
                 if (independent.get('awaiting_step') in (*CREATIVE_STAGES, 'visual_planning')
                         and operation['status'] in ACTIVE):
