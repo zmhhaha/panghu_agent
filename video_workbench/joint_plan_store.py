@@ -494,6 +494,22 @@ class JointPlanStore:
             (owner, project_id, offset)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def _narration_review_enabled(self, project):
+        return (self.recording_first_enabled and self.staged_independent_enabled
+                and project.get('workflow_mode') == 'manual' and project.get('workflow_brief_confirmed'))
+
+    def _public_for_project(self, db, owner, project, op, *, latest=None, binding=None):
+        value = self._public(op)
+        staged = value.get('staged', {})
+        if staged.get('narration_resume_available') or staged.get('narration_repair_available'):
+            latest = latest or self._latest_operation(db, owner, op['project_id'])
+            if (not self._narration_review_enabled(project) or latest['id'] != op['id']
+                    or op.get('input_binding_sha256') != (binding or self._binding(project))):
+                # Keep the previous draft readable without offering an invalid review.
+                for key in ('narration_resume_available', 'narration_repair_available', 'awaiting_step'):
+                    staged.pop(key, None)
+        return value
+
     def project(self, owner, project_id):
         capabilities = self._rendering_capabilities(owner, project_id, cached=True)
         with self.store.transaction() as db:
@@ -507,7 +523,8 @@ class JointPlanStore:
             latest_op = self._latest_operation(db, owner, project_id)
             adopted = next((v for v in versions if v['id'] == head['version_id']), None)
             result = dict(project_revision=project['revision'], planning_timeout_seconds=JOINT_PLAN_BUDGET_SECONDS,
-                operation=self._public(latest_op) if latest_op else None,
+                operation=self._public_for_project(db, owner, project, latest_op,
+                    latest=latest_op, binding=binding) if latest_op else None,
                 brief=latest_op.get('user_brief', latest_op['document']['brief']) if latest_op else None,
                 instruction=(latest_op.get('user_instruction', latest_op['document'].get('instruction', ''))
                              if latest_op else ''),
@@ -1850,8 +1867,7 @@ class JointPlanStore:
             if repair or resume:
                 # Both paths require the latest candidate and a matching draft.
                 # Only an actual correction can add a writing job.
-                _require(project.get('workflow_mode') == 'manual' and project.get('workflow_brief_confirmed')
-                         and self.recording_first_enabled and self.staged_independent_enabled
+                _require(self._narration_review_enabled(project)
                          and self._latest_operation(db, owner, op['project_id'])['id'] == operation_id,
                          'joint_plan_creative_step_not_available', 409)
                 if op['status'] not in ACTIVE:
@@ -2111,7 +2127,10 @@ class JointPlanStore:
             return op
 
     def public_operation(self, owner, operation_id):
-        return self._public(self.operation(operation_id, owner))
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            project = self.store._project(db, owner, op['project_id'])
+            return self._public_for_project(db, owner, project, op)
 
     def active_operations(self):
         with self.store.transaction() as db:

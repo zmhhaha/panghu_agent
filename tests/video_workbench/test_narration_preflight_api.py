@@ -168,3 +168,34 @@ def test_long_text_warns_and_can_be_confirmed_without_rewriting(gpu, tmp_path, m
         assert current['staged']['independent']['jobs'] == original['staged']['independent']['jobs']
         assert run.recording()['units'][0]['spoken_length'] == length
         assert run.recording()['status'] == 'ready' and run.recording()['calls'] == 0
+
+
+@pytest.mark.parametrize('length, flag', [(213, 'narration_resume_available'), (241, 'narration_repair_available')])
+@pytest.mark.parametrize('change', ['new_brief', 'unconfirmed', 'disabled'])
+def test_expired_review_actions_require_current_project(gpu, tmp_path, monkeypatch, length, flag, change):
+    monkeypatch.setattr(Overlong, 'characters', length-6)
+    with recording_run(tmp_path, editorial_gateway=Reviewer(tmp_path), recording_model=gpu_speech.MODEL) as run:
+        run.workflow.tick()
+        with run.store.store.transaction() as db:
+            saved = run.store._op(db, run.operation_id)
+            saved['deadline_at'] = time.time()-10
+            run.store._write_op(db, saved)
+        run.workflow.tick()
+        url = '/api/v1/projects/'+run.project['id']+'/joint-plan'
+        original = run.client.get(url).json()['operation']['staged']
+        assert original[flag] and run.staged()[flag]
+        if change == 'disabled':
+            monkeypatch.setattr(run.store, 'recording_first_enabled', False)
+        else:
+            with run.store.store.transaction() as db:
+                if change == 'new_brief':
+                    db.execute("""UPDATE projects SET document=json_set(document, '$.workflow_brief_generation',
+                        coalesce(json_extract(document, '$.workflow_brief_generation'), 0)+1) WHERE id=?""",
+                        (run.project['id'],))
+                else:
+                    db.execute("""UPDATE projects SET document=json_set(document, '$.workflow_brief_confirmed',
+                        json('false')) WHERE id=?""", (run.project['id'],))
+        for snapshot in (run.client.get(url).json()['operation']['staged'], run.staged()):
+            assert 'awaiting_step' not in snapshot and flag not in snapshot
+            assert snapshot['creative_steps'] == original['creative_steps']
+        assert run.recording()['units'] == [] and not run.speech.calls
