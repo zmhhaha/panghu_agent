@@ -650,7 +650,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const showDesign = stage === 'visuals' && !context.readOnly && Boolean(visualPlanning(context.project));
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign, retryStep,
       operation?.script_review?.report_sha256, operation?.script_review?.status, operation?.editorial_review?.review_kind,
-      staged?.narration_preflight, expiredNarrationAction(operation), canReviseNarration(operation), context.planningHistory,
+      staged?.narration_preflight, staged?.narration_duration_mentions, expiredNarrationAction(operation), canReviseNarration(operation), context.planningHistory,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
     creativeReviewKey = key;
@@ -659,6 +659,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const narration = rows.find(row => row.step === 'narration' && row.status === 'validated');
     const preflight = stage !== 'visuals' && narration?.result?.segments && staged?.narration_preflight;
     if (preflight) appendNarrationPreflight(target, preflight, narration.result.segments);
+    if (stage !== 'visuals' && narration && staged?.narration_duration_mentions?.length) {
+      target.append(text('p', '第 ' + staged.narration_duration_mentions.join('、') +
+        ' 段可能提到了本片时长。成片长度还会变化，建议删去相关表述或换个比喻。', 'field-note'));
+    }
     if (stage !== 'visuals' && operation?.editorial_review?.review_kind === 'script') {
       target.append(text('p', preflight?.status === 'blocked' ? '文稿编审进行中，完成后可修改旁白。'
         : '文稿编审进行中，完成后可确认或修改。', 'field-note'));

@@ -470,7 +470,7 @@ test('an unavailable inherited GPU voice requires explicit replacement before re
   assert.equal(posts(h)[0].options.body.voice, 'Dylan');
 });
 
-test('GPU samples retain per-segment voice and acting choices and never replace the default engine implicitly', async () => {
+test('GPU samples retain explicit role voices and the batch style without switching the engine implicitly', async () => {
   const h = gpuHarness();
   await h.load();
   assert.equal(h.input('配音引擎').value, 'kokoro-rk3588');
@@ -479,13 +479,15 @@ test('GPU samples retain per-segment voice and acting choices and never replace 
   assert.equal(h.input('语速').disabled, true);
   assert.equal(h.input('默认音色').value, 'Serena');
   await h.change('第 2 段音色', 'Dylan');
-  await h.change('第 2 段语气', ' 先惊讶再疑惑。 ');
+  assert.equal(h.input('第 2 段语气'), undefined);
+  assert.equal(h.input('全片讲述风格').value, 'conversational');
+  await h.change('全片讲述风格', 'lively');
   for (const box of h.controls().filter(e => e.type === 'checkbox').slice(0, 2)) {
     box.checked = true;
     await box.emit('change');
   }
   await h.action('sample').emit('click');
-  assert.deepEqual(posts(h)[0].options.body, { action: 'sample', model: qwen, voices: ['Serena', 'Dylan'],
+  assert.deepEqual(posts(h)[0].options.body, { action: 'sample', model: qwen, voices: ['Serena', 'Dylan'], narration_style: 'lively',
     expected_sha256: h.recording.sha256 });
   Object.assign(h.recording, { status: 'recording', sha256: 'e'.repeat(64), samples: [
     { model: qwen, voice: 'Serena', status: 'waiting_gpu', gpu_state: 'running' }] });
@@ -497,10 +499,50 @@ test('GPU samples retain per-segment voice and acting choices and never replace 
   await h.load();
   assert.equal(h.input('配音引擎').value, qwen);
   assert.equal(h.input('第 2 段音色').value, 'Dylan');
-  assert.equal(h.input('第 2 段语气').value, '先惊讶再疑惑。');
+  assert.equal(h.input('全片讲述风格').value, 'lively');
   await h.action('start').emit('click');
   assert.deepEqual(posts(h)[1].options.body, { action: 'start', model: qwen, voice: 'Serena', speed: 1,
-    segment_voices: { rain: 'Dylan' }, segment_instructions: { rain: '先惊讶再疑惑。' }, expected_sha256: h.recording.sha256 });
+    segment_voices: { rain: 'Dylan' }, narration_style: 'lively', expected_sha256: h.recording.sha256 });
+});
+
+test('new Qwen batches use a single style and preserve the selected voice', async () => {
+  const h = gpuHarness();
+  Object.assign(h.recording, h.recording.providers[1]);
+  await h.load();
+  assert.equal(h.input('全片讲述风格').value, 'conversational');
+  assert.equal(h.input('第 1 段语气'), undefined);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', model: qwen, voice: 'Serena', speed: 1,
+    segment_voices: {}, narration_style: 'conversational', expected_sha256: h.recording.sha256 });
+});
+
+test('existing role instructions remain intact until a new style is explicitly selected', async () => {
+  for (const legacy of [true, false]) {
+    const h = gpuHarness('awaiting_confirmation');
+    Object.assign(h.recording, h.recording.providers[1], legacy ? {} : { narration_style: 'lively' });
+    for (const unit of h.recording.units) Object.assign(unit, { status: 'aligned', voice: 'Serena', instruction: '旧版指令' });
+    await h.load();
+    assert.equal(h.input('全片讲述风格').value, legacy ? '' : 'lively');
+    assert.equal(h.action('start').disabled, true);
+    assert.match(h.$('joint-plan-recording').textContent, /预计录制 0 段/);
+    await h.change('全片讲述风格', 'neutral');
+    assert.match(h.$('joint-plan-recording').textContent, /预计录制 2 段/);
+    await h.action('start').emit('click');
+    assert.deepEqual(posts(h)[0].options.body, { action: 'start', model: qwen, voice: 'Serena', speed: 1,
+      segment_voices: {}, narration_style: 'neutral', expected_sha256: h.recording.sha256 });
+  }
+});
+
+test('editing one voice on a legacy take does not submit replacement instructions', async () => {
+  const h = gpuHarness('awaiting_confirmation');
+  Object.assign(h.recording, h.recording.providers[1]);
+  for (const unit of h.recording.units) Object.assign(unit, { status: 'aligned', voice: 'Serena', instruction: '原讲述语气' });
+  await h.load();
+  await h.change('第 2 段音色', 'Dylan');
+  assert.match(h.$('joint-plan-recording').textContent, /预计录制 1 段/);
+  await h.action('start').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, { action: 'start', model: qwen, voice: 'Serena', speed: 1,
+    segment_voices: { rain: 'Dylan' }, expected_sha256: h.recording.sha256 });
 });
 
 test('Qwen warns only above 160, permits exactly 240 and keeps long text out of the repair flow', async () => {
@@ -543,8 +585,8 @@ test('a first switch to Qwen carries its default voice into a manual length repa
   await h.change('配音引擎', qwen);
   await h.change('默认音色', 'Vivian');
   await h.change('第 2 段音色', 'Dylan');
-  await h.change('第 2 段语气', '读得轻松些');
-  assert.match(h.$('joint-plan-recording').textContent, /按 Qwen3-TTS 本地 GPU.*默认音色为 Vivian.*分段音色和语气不会保留/);
+  await h.change('全片讲述风格', 'lively');
+  assert.match(h.$('joint-plan-recording').textContent, /按 Qwen3-TTS 本地 GPU.*默认音色为 Vivian.*分段音色和讲述风格不会保留/);
   assert.equal(h.action('start').disabled, true);
   assert.equal(h.action('revise_narration').disabled, true);
   await h.change('修改意见', '只缩短超限段落');
@@ -595,7 +637,7 @@ test('changing just one role spends one call and switching away explicitly resto
   for (const unit of h.recording.units) Object.assign(unit, { voice: 'Serena', status: 'aligned' });
   await h.load();
   assert.ok(h.action('start').disabled);
-  await h.change('第 1 段语气', '紧张');
+  await h.change('第 1 段音色', 'Dylan');
   assert.match(h.$('joint-plan-recording').textContent, /预计录制 1 段 · 剩余语音额度 1 次/);
   assert.equal(h.action('start').disabled, false);
   await h.change('配音引擎', 'kokoro-rk3588');
@@ -664,15 +706,15 @@ test('enabled manual narration always starts recording-first with no legacy togg
   }
   h.$('joint-plan-duration-mode').value = 'maximum';
   await h.$('joint-plan-duration-mode').emit('change');
-  h.$('joint-plan-duration-seconds').value = '3601';
+  h.$('joint-plan-duration-seconds').value = '601';
   await h.$('joint-plan-duration-seconds').emit('input');
   await h.panel.generate();
   assert.equal(posts(h).length, 0);
-  h.$('joint-plan-duration-seconds').value = '45';
+  h.$('joint-plan-duration-seconds').value = '600';
   await h.$('joint-plan-duration-seconds').emit('input');
   await h.panel.generate();
   assert.equal(posts(h)[0].options.body.recording_first, true);
-  assert.deepEqual(posts(h)[0].options.body.duration_policy, { mode: 'maximum', seconds: 45 });
+  assert.deepEqual(posts(h)[0].options.body.duration_policy, { mode: 'maximum', seconds: 600 });
 });
 
 test('manual writing allows an explicit recording model and keeps inheritance as the default', async () => {
@@ -801,6 +843,17 @@ test('the nine original segments have five advisories and can be confirmed witho
   assert.deepEqual(posts(h), []);
   await h.button('确认文稿，进入配音').emit('click');
   assert.deepEqual(posts(h).map(call => call.options.body.action), ['confirm']);
+});
+
+test('narration mentioning its own runtime is flagged without blocking confirmation', async () => {
+  const h = narrationCheckHarness([120, 140, 100]);
+  await h.load();
+  assert.doesNotMatch(h.panelText.textContent, /本片时长/);
+  h.op.staged.narration_duration_mentions = [1, 3];
+  await h.load();
+  assert.match(h.panelText.textContent, /第 1、3 段可能提到了本片时长/);
+  assert.equal(h.button('确认文稿，进入配音').disabled, false);
+  assert.deepEqual(posts(h), []);
 });
 
 test('expired narration can resume only after a fresh preflight and explicit service permission', async () => {
@@ -1012,6 +1065,61 @@ test('narration confirmation, optional samples and main recording use separate e
   assert.deepEqual(posts(h)[2], { path: '/api/v1/joint-plan-operations/op%2Fone/recording-first',
     options: { method: 'POST', body: { action: 'start', voice: 'one', speed: 1.15,
       expected_sha256: h.recording.sha256 } } });
+});
+
+test('continuous preview uses the current digest, excludes revoked recordings, and shares playback with segments', async () => {
+  const h = recordingHarness('awaiting_confirmation');
+  const unit = h.recording.units[0];
+  Object.assign(unit, { status: 'aligned', duration_seconds: 8, audio_url: '/api/v1/candidates/u/audio',
+    pause_before_seconds: .25, pause_after_seconds: .46, mix_gain_db: 1.23, voice_warnings: ['pitch_shift', 'spectrum_shift'] });
+  const full = '/api/v1/joint-plan-operations/op%2Fone/recording-preview/' + h.recording.sha256;
+  Object.assign(h.recording, { total_seconds: 8.71, preview_url: full });
+  await h.load();
+  const panel = h.$('joint-plan-recording');
+  assert.match(panel.textContent, /全片 8.71 秒（含停顿）/);
+  assert.match(panel.textContent, /段前补停顿 0.25 秒.*段后补停顿 0.46 秒.*混音增益 \+1.23 dB/);
+  assert.match(panel.textContent, /音高变化较大、音色变化较大.*可重录此段/);
+  const audios = () => h.controls().filter(e => e.tagName === 'audio');
+  const [preview, original] = audios();
+  assert.equal(preview.src, full);
+  assert.equal(preview.preload, 'none');
+  assert.equal(preview['aria-label'], '全片连续试听');
+  assert.equal(original.src, unit.audio_url);
+  let paused = 0;
+  preview.pause = () => { paused++; };
+  await original.emit('play');
+  assert.equal(paused, 1);
+  assert.ok(h.action('confirm_timeline'));
+  for (const url of ['https://example.org/audio', full + 'x', '/api/v1/recordings/other']) {
+    h.recording.preview_url = url;
+    await h.load();
+    assert.equal(audios().length, 1);
+  }
+  h.recording.preview_url = full;
+  Object.assign(unit, { grant_id: 'revoked', grant_revoked: true });
+  await h.load();
+  assert.equal(audios().length, 1);
+  assert.equal(h.action('confirm_timeline'), undefined);
+  assert.deepEqual(posts(h), []);
+});
+
+test('target +30 only warns beyond the allowance; maximum and 600 seconds are hard limits', async () => {
+  for (const [mode, target, total, warning, allowed] of [
+    ['target', 270, 300, false, true], ['target', 270, 300.04, true, true],
+    ['target', 570, 600, false, true], ['target', 600, 600.04, false, false],
+    ['maximum', 300, 300, false, true], ['maximum', 300, 300.04, false, false],
+  ]) {
+    const h = recordingHarness('awaiting_confirmation');
+    Object.assign(h.recording, { duration_policy: { mode, seconds: target }, total_seconds: total,
+      duration_check: { target_warning: warning, target_seconds: target } });
+    h.recording.units[0].status = 'aligned';
+    await h.load();
+    const content = h.$('joint-plan-recording').textContent;
+    assert.equal(content.includes('30 秒以上'), warning);
+    assert.equal(content.includes('硬性上限'), !allowed);
+    assert.equal(Boolean(h.action('confirm_timeline')), allowed);
+    assert.deepEqual(posts(h), []);
+  }
 });
 
 test('only the active audio digest can retry, import, re-record or confirm the timeline', async () => {
