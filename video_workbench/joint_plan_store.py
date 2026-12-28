@@ -30,7 +30,7 @@ from agent_service.video_shot_objective import validate_communication_objective
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
-from .hyperframes_film_limits import FPS, MAX_SECONDS
+from .hyperframes_film_limits import FPS, MAX_SECONDS, SILENT_MAX_SECONDS
 from . import candidate_recording, joint_plan_editorial_stages as reviews, production_timeline, visual_planning
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
@@ -328,7 +328,8 @@ class JointPlanStore:
             'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id',
             'technical_binding') if key in staged}
         if 'recording_first' in staged:
-            value['recording_first'] = candidate_recording.public(staged['recording_first'])
+            value['recording_first'] = candidate_recording.public(staged['recording_first'],
+                operation_id=operation['id'] if operation else None)
         independent = staged.get('independent')
         if independent is not None:
             value['mode'] = 'independent'
@@ -352,6 +353,11 @@ class JointPlanStore:
                         # for admission. Only the dispatcher knows its actual state.
                         steps.append(dict(step=step, status=operation['status'], job_id=operation['job_id']))
                 value['creative_steps'] = steps
+                for entry in steps:
+                    if entry['step'] == 'narration' and entry.get('result'):
+                        mentions = candidate_recording.duration_mentions(entry['result'])
+                        if mentions:
+                            value['narration_duration_mentions'] = mentions
                 check = JointPlanStore._pending_narration_check(staged)
                 if check:
                     value['narration_preflight'] = check
@@ -916,7 +922,7 @@ class JointPlanStore:
                     op['staged']['binding']['duration_range_mode'] = project.get(
                         'workflow_brief_duration_mode', 'hard')
                 if silent:
-                    limits = duration_range or (1 / FPS, MAX_SECONDS)
+                    limits = duration_range or (1 / FPS, SILENT_MAX_SECONDS)
                     silent_brief = dict(audio_mode='silent',
                         duration_range_frames=[max(1, ceil(limits[0] * FPS)), floor(limits[1] * FPS)])
                     if locked_facts:
@@ -2069,6 +2075,12 @@ class JointPlanStore:
             self._write_op(db, op)
             return self._public(op)
 
+    def candidate_preview(self, owner, operation_id, checksum):
+        with self.store.transaction() as db:
+            op = self._op(db, operation_id, owner)
+            self.store._project(db, owner, op['project_id'])
+            return candidate_recording.preview(db, op, checksum)
+
     def candidate_audio(self, owner, operation_id, unit_id):
         with self.store.transaction() as db:
             op = self._op(db, operation_id, owner)
@@ -2648,7 +2660,7 @@ class JointPlanStore:
     def _plan_silent_candidate_resources(version):
         definitions = version['silent_resource_definitions']
         graph = plan_silent_resources(version['silent_candidate'], version['silent_input'],
-            definitions, deadline_at=time.time() + MAX_SECONDS,
+            definitions, deadline_at=time.time() + 300,
             read_package_sha256s=_read_package_sha256s(version.get('skill_tool_evidence') or {}))
         nodes = deepcopy(graph['nodes'])
         for node in nodes:

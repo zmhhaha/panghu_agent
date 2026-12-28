@@ -111,7 +111,9 @@ def _validate_production_clock(value, segments):
                 and hold['position'] in {'before', 'after'}
                 and type(hold['seconds']) in {int, float} and hold['seconds'] >= 0, code)
         total = recording['duration_seconds'] + sum(hold['seconds'] for hold in holds)
-        frames = int((Decimal(str(total)) * 24).to_integral_value(rounding=ROUND_CEILING))
+        # Match the workbench clock at repeating decimal frame boundaries.
+        exact = Decimal(str(total)) * 24
+        frames = max(1, int((exact - Decimal('1e-10')).to_integral_value(rounding=ROUND_CEILING)))
         _require(row.get('start_frame') == start and row.get('frame_count') == frames
             and row.get('end_frame') == start + frames, code)
         _require(row.get('leading_seconds') == sum(

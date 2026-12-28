@@ -35,7 +35,7 @@ from .store import Store
 from .speech import SpeechClient, SpeechSettings, MAX_AUDIO_BYTES
 from .audio_workflow import AudioWorkflow
 from .production import Production
-from .hyperframes_film_limits import MAX_SECONDS as MAX_FILM_SECONDS
+from .hyperframes_film_limits import MAX_SECONDS as MAX_FILM_SECONDS, SILENT_MAX_SECONDS
 from .explanation_gateway import ExplanationAgentGateway
 from .explanation_store import ExplanationStore
 from .explanation_workflow import ExplanationWorkflow
@@ -97,9 +97,9 @@ MESSAGES = {
     'production_run_film_unavailable': '整片制作依赖暂未就绪，尚未开始新的制作任务。',
     'production_run_silent_requires_film': '无旁白制作需要整片制作服务，尚未开始新的制作任务。',
     'production_run_silent_audio_reuse_conflict': '无旁白制作不能同时选择复用录音。',
-    'production_run_film_plan_too_long': '当前整片制作支持最长 5 分钟，请缩短制作方案。尚未开始配音。',
-    'production_run_film_too_long': '实际录音与留白超过当前 5 分钟制作上限，请缩短内容后再制作。',
-    'film_creation_duration_budget': '实际录音与留白超过当前 5 分钟制作上限，请缩短内容后再制作。',
+    'production_run_film_plan_too_long': '当前有声整片支持最长 10 分钟，请缩短制作方案。尚未开始配音。',
+    'production_run_film_too_long': '实际录音与留白超过有声整片 10 分钟上限，请缩短内容后再制作。',
+    'film_creation_duration_budget': '实际录音与留白超过有声整片 10 分钟上限，请缩短内容后再制作。',
     'creative_skills_unavailable': '暂时无法读取已发布的动画 Skill 目录，尚未提交制作任务。',
     'creative_film_context_required': '请从整片草稿制作入口生成动画，以绑定完整内容和真实配音时钟。',
     'skill_production_profile_unavailable': '通用 Agent 的动画 Skill 制作能力尚未完成独立准入或配置，暂不能开始新的制作任务。',
@@ -467,10 +467,11 @@ class JointPlanStagedRevision(Fields):
 
 class RecordingDurationPolicy(Fields):
     mode: Literal['maximum', 'target']
-    seconds: float = Field(strict=True, gt=0, le=3600)
+    seconds: float = Field(strict=True, gt=0, le=MAX_FILM_SECONDS)
 
 
 class RecordingAction(Fields):
+    narration_style: Literal['conversational', 'neutral', 'lively'] | None = None
     action: Literal['start', 'sample', 'retry_alignment', 'import_alignment', 'rerecord',
                     'revise_script', 'revise_narration', 'confirm_timeline', 'reuse', 'revoke']
     expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
@@ -1651,7 +1652,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     staged_silent_joint_plan_enabled=silent_planning_available(),
                     production_runs_enabled=production_run_workflow.enabled,
                     production_refinement_enabled=refinement_workflow.enabled,
-                    production_run_max_seconds=MAX_FILM_SECONDS if film_creation is not None or scene_space_adapter is not None else None,
+                    production_run_max_seconds=(MAX_FILM_SECONDS if film_creation is not None else
+                        SILENT_MAX_SECONDS if scene_space_adapter is not None else None),
                     scene_space_production=bool(scene_space_adapter is not None and scene_space_adapter.enabled),
                     motion_enabled=motion_gate, motion_configured=motion_gate and motion_gateway is not None,
                     process_enabled=process_gate, process_configured=process_gate and process_gateway is not None,
@@ -1780,9 +1782,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if locked_facts != existing_facts:
                 values['workflow_brief_locked_facts'] = locked_facts
             if 'duration_range_seconds' in body.model_fields_set:
-                from .hyperframes_film_limits import MAX_SECONDS
                 bounds = body.duration_range_seconds
-                if bounds is not None and not 0 < bounds[0] <= bounds[1] <= MAX_SECONDS:
+                mode = values.get('workflow_brief_audio_mode', project.get('workflow_brief_audio_mode'))
+                upper = SILENT_MAX_SECONDS if mode == 'silent' else MAX_FILM_SECONDS
+                if bounds is not None and not 0 < bounds[0] <= bounds[1] <= upper:
                     raise ServiceError('joint_plan_brief_duration_range_invalid', 422)
                 if bounds is not None or 'workflow_brief_duration_range_seconds' in project:
                     values['workflow_brief_duration_range_seconds'] = list(bounds) if bounds is not None else None
@@ -2758,6 +2761,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')
     def recording_action(operation_id: str, body: RecordingAction, owner=Depends(human_mutation)):
         return joint_plan_store.recording_action(owner, operation_id, body.model_dump(exclude_none=True))
+
+    @app.get('/api/joint-plan-operations/{operation_id}/recording-preview/{checksum}')
+    @app.get('/api/v1/joint-plan-operations/{operation_id}/recording-preview/{checksum}')
+    def candidate_preview(operation_id: str, checksum: str, owner=Depends(identity)):
+        return Response(content=joint_plan_store.candidate_preview(owner, operation_id, checksum),
+                        media_type='audio/wav', headers={'Cache-Control': 'private, no-store'})
 
     @app.get('/api/joint-plan-operations/{operation_id}/recordings/{unit_id}')
     @app.get('/api/v1/joint-plan-operations/{operation_id}/recordings/{unit_id}')

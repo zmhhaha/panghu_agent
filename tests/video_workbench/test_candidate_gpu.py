@@ -48,6 +48,7 @@ def test_queue_disconnect_recovers_with_same_key_and_restores_deadline(tmp_path,
             take, = run.recording()['units']
             assert take['gpu_state']==status
         assert len({c['request_id'] for c in calls}) == 1
+        assert {c['seed'] for c in calls} == {42}
         assert all(c['speaker']=='Dylan' and c['instruction']=='语气活泼' for c in calls)
         assert [c['job_id'] for c in calls] == [None,None,'a'*32,'a'*32]
         assert run.store.operation(run.operation_id)['deadline_at'] > time.time()
@@ -84,6 +85,8 @@ def test_sampling_is_separate_and_failure_requires_explicit_new_take(tmp_path, m
         run.workflow.tick()
         assert run.recording()['status']=='awaiting_confirmation'
         assert len({c['request_id'] for c in calls})==4 and calls[-1]['speaker']=='Dylan'
+        assert [c['seed'] for c in calls[-2:]] == [42, 43]
+        assert calls[-1]['instruction'] == calls[-2]['instruction']
         assert not run.speech.calls
 
 
