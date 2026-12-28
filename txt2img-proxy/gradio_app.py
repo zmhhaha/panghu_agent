@@ -6,6 +6,7 @@
 import os
 import base64
 import gradio as gr
+from local_ui import local_panel
 
 API_BASE = os.getenv("API_BASE", "http://txt2img-proxy.txt2img.svc.cluster.local:8000")
 THEME = gr.themes.Soft(primary_hue="blue", secondary_hue="gray")
@@ -88,7 +89,8 @@ def generate(prompt: str, size: str, output_format: str, num: int, request: gr.R
 #  UI
 # ============================================================
 
-with gr.Blocks(title="🎨 txt2img 文生图", theme=THEME) as demo:
+with gr.Blocks(title="🎨 txt2img 文生图", theme=THEME, delete_cache=(600, 3600)) as demo:
+    local_panel(gr)
     gr.Markdown(
         "# 🎨 txt2img 文生图\n\n"
         "通过 AI 生成图片，支持**火山引擎方舟 / Replicate / Together AI / Stability AI / OpenAI** 等多个平台。\n"
@@ -148,5 +150,6 @@ with gr.Blocks(title="🎨 txt2img 文生图", theme=THEME) as demo:
 if __name__ == "__main__":
     demo.queue(default_concurrency_limit=4).launch(
         server_name="0.0.0.0",
+        max_file_size=4 * 1024 * 1024,
         server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")),
     )

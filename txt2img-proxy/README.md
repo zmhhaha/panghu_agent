@@ -12,6 +12,64 @@
 - ✅ **统一接口** — `/generate` 传入 prompt，返回 base64
 - ✅ **低资源消耗** — 128MiB 起步
 
+## 可选的本地 GPU 生图与编辑
+
+启用后，页面顶部可把提示词和一张可选的参考 PNG 发往 Windows 显卡。点击「提交到本地显卡」即返回任务编号，保存编号就能在刷新页面后继续「查询进度并取图」。若提交超时，保留重试编号和原参数再次提交。修改提示词或参考图时清空重试编号。已有云端 `/generate`、`PROVIDER` 与云端表单独立运行，本地任务不会自动转发到云端。
+
+### 部署
+
+1. 先部署带图片接口的 `panghu-gpu-worker` 队列，并让可执行图片任务的 Windows 端接单。在队列的网络策略中允许 `txt2img` 命名空间中 `app=txt2img-proxy` 的 Pod 访问 TCP 8756。集群内部 HTTP 依赖受控网络，跨网络使用 HTTPS。
+2. 通过既有 Secret 管理流程在 `txt2img` 中分别创建下表中的两个 Secret。使用独立强随机值，每个至少 32 个随机字节再编码为 URL 安全文本。不要复用语音或设备凭据。
+3. 将 [configmap.yaml](k8s/configmap.yaml) 的 `GPU_IMAGE_QUEUE_URL` 设为 `http://panghu-gpu-worker.video-workbench.svc.cluster.local:8756`。重新构建 API 和 UI 镜像，更新 ConfigMap、[代理](k8s/deployment.yaml)及 [UI](k8s/ui-deployment.yaml) 并滚动重启。只验证构建可运行 `bash build.sh --no-push`。
+4. 使用下方示例验证 202 提交、状态变化和 PNG 下载。未配置队列 URL、任一令牌缺失或两者相同时，本地接口返回 503。UI 启动时缺少调用令牌会隐藏本地表单。回退时清空队列 URL，撤下 UI 的调用令牌挂载并重启，保留队列中已提交的任务。
+
+| Secret | 文件键 | 文件路径环境变量 | 持有者 |
+| --- | --- | --- | --- |
+| `txt2img-local-api` | `api.token` | `GPU_IMAGE_API_TOKEN_FILE` | 代理、Gradio 服务端和受信任的业务调用方 |
+| `txt2img-local-producer` | `producer.token` | `GPU_IMAGE_PRODUCER_TOKEN_FILE` | 仅代理，值与 `video-workbench` 中队列的图片生产者令牌一致 |
+
+每个部署仅供一个互信范围使用。所有持调用令牌的服务和能操作该 UI 的人员，知道任务编号后均可查询和下载对应成图。请限制 UI 登录、隔离内部 API，按需为不同团队部署独立队列和代理。令牌只由服务端读取。参考图会经过 Gradio 临时上传目录，UI 每 10 分钟清理超过一小时的缓存。提示词、参考图和成图在队列侧持久化，请安排存储配额和保留期限。上传前自行移除不希望共享的 PNG 元数据。
+
+### 供其他服务复用的接口
+
+三个接口均需 `Authorization: Bearer <调用令牌>`。指向 `txt2img-proxy` 集群内服务，提交 JSON 使用扁平字段。可在服务端使用以下示例。
+
+```python
+import base64
+import hashlib
+import os
+import uuid
+from pathlib import Path
+
+import httpx
+
+base = "http://txt2img-proxy.txt2img.svc.cluster.local:8000/v1/images/jobs"
+token = Path(os.environ["GPU_IMAGE_API_TOKEN_FILE"]).read_text().strip()
+request_id = "cover-" + uuid.uuid4().hex  # 业务系统先保存此编号，网络重试时复用
+payload = {"request_id": request_id, "prompt": "山间有一座红色小屋，晨雾和松林"}
+# 编辑模式可加入一张 PNG，并将提示词改为修改要求
+# payload["image_base64"] = base64.b64encode(Path("reference.png").read_bytes()).decode()
+with httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=30,
+                  trust_env=False, follow_redirects=False) as client:
+    job = client.post(base, json=payload).raise_for_status().json()
+    job_id = job["job_id"]  # 保存它，后续查询无需重新提交
+    print(job_id)
+    status = client.get(f"{base}/{job_id}").raise_for_status().json()
+    print(status["state"], status["error"])
+    if status["state"] == "completed":
+        png = client.get(f"{base}/{job_id}/image").raise_for_status().content
+        if hashlib.sha256(png).hexdigest() != status["image_sha256"]:
+            raise ValueError("图片摘要不匹配")
+        Path(f"{job_id}.png").write_bytes(png)
+```
+
+- `POST /v1/images/jobs` 返回 202，`request_id` 必填，1 到 128 个字符，以英文字母或数字开头，其余允许字母、数字和 `._:-`。重复提交相同请求返回原任务，内容冲突返回 409。建议用业务名前缀区分服务。
+- `prompt` 必填，1 到 1000 个字符。`width` 和 `height` 默认 512，各为 256 到 1344 之间的 32 的倍数，总像素不超过 1,048,576。`seed` 默认 42，范围 0 到 2147483647。`steps` 默认 25，范围 1 到 40。可选 `image_base64` 为纯 Base64，解码后仅允许单张静态 PNG，最大 4 MiB，每边最多 1536 像素。整个 JSON 最多 6 MiB。
+- `GET /v1/images/jobs/{job_id}` 返回 `state`、`attempts`、`error`、`image_sha256`、`request_id`、`job_id` 和创建、更新时间戳。状态为 `queued` 或 `running` 时，隔几秒再查。遇到 `failed` 时检查错误码，完成后再下载。
+- `GET /v1/images/jobs/{job_id}/image` 在 `completed` 时返回校验过 SHA-256 的 `image/png`，最大 6 MiB。尚未完成会返回 409。鉴权失败返回 401，未知任务返回 404，超限或输入无效返回 413 或 422，队列不可达或结果校验失败返回 502。
+
+已安装 `requirements.txt` 时运行 `python -m unittest -v test_local_images` 可离线验证路由、鉴权、输入输出限制及 UI 回调，无需显卡。
+
 ---
 
 ## 支持的提供商

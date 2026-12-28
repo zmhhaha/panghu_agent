@@ -44,6 +44,10 @@ spec:
             name: txt2img-config
         # ── 凭证（Secret） ──
         env:
+        - name: GPU_IMAGE_API_TOKEN_FILE
+          value: /run/txt2img-api/api.token
+        - name: GPU_IMAGE_PRODUCER_TOKEN_FILE
+          value: /run/txt2img-producer/producer.token
         # ark — AK/SK（SigV4 签名）
         - name: ARK_ACCESS_KEY
           valueFrom:
@@ -82,6 +86,13 @@ spec:
               name: txt2img-api-keys
               key: OPENAI_API_KEY
               optional: true
+        volumeMounts:
+        - name: image-api
+          mountPath: /run/txt2img-api
+          readOnly: true
+        - name: image-producer
+          mountPath: /run/txt2img-producer
+          readOnly: true
         resources:
           requests:
             cpu: 25m
@@ -95,6 +106,15 @@ spec:
             port: 8000
           initialDelaySeconds: 10
           periodSeconds: 30
+      volumes:
+      - name: image-api
+        secret:
+          secretName: txt2img-local-api
+          optional: true
+      - name: image-producer
+        secret:
+          secretName: txt2img-local-producer
+          optional: true
 ---
 apiVersion: v1
 kind: Service
