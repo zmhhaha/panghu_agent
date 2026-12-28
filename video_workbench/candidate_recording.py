@@ -24,6 +24,9 @@ from .staged_narration_cues import (build_narration_text_map, compare_recording_
 from .word_alignment import validate_word_alignment
 
 
+GPU_TEXT_LIMIT = 160
+
+
 def require(ok, code='candidate_recording_conflict', status=409):
     if not ok:
         raise ServiceError(code, status)
@@ -77,12 +80,25 @@ def local_aligner(directory, bilingual=None):
     return align
 
 
-def initial(speech, policy, *, previous=None):
+def planning_models(speech):
+    """Choices before writing. Do not synthesize, pin a voice or spend a sample."""
+    base = dict(model=speech.settings.model, voice=speech.settings.voice, voices=[])
+    return [dict(model=p['model'], voice=p['voice'],
+                 limit=GPU_TEXT_LIMIT if p['model'] == gpu_speech.MODEL else None)
+            for p in _providers(base)]
+
+
+def initial(speech, policy, *, previous=None, model=None):
     voices = [v['id'] for v in speech.voice_catalog]
     require(speech.settings.voice in voices, 'candidate_voice_unavailable')
     state = dict(status='writing', units=[], samples=[], voices=voices, voice=speech.settings.voice,
                 model=speech.settings.model, speed=1.0, duration_policy=policy, calls=0, sample_calls=0,
                 alignment_calls=0, alignment_seconds=0, revision=1)
+    if model is not None:
+        selected = next((p for p in _providers(state) if p['model'] == model), None)
+        require(selected is not None, 'candidate_speech_unavailable', 409)
+        if not previous or previous['model'] != model:
+            previous = dict(selected, speed=1.0)
     if previous:
         # Keep the project's selection, even during a GPU outage. Resolve available
         # providers anew and validate the selection at start, before queueing speech.
@@ -128,10 +144,82 @@ def _check_gpu_input(document):
     if document['settings']['model'] != gpu_speech.MODEL:
         return
     text, instruction = document['spoken_text'], document['settings']['instruction']
-    require(len(text) <= 160, 'candidate_gpu_text_too_long', 422)
+    require(len(text) <= GPU_TEXT_LIMIT, 'candidate_gpu_text_too_long', 422)
     require(text.strip() and text.isprintable() and '<|' not in text, 'candidate_gpu_text_invalid', 422)
     require(not instruction or (instruction.strip() and len(instruction) <= 300
             and instruction.isprintable() and '<|' not in instruction), 'candidate_gpu_instruction_invalid', 422)
+
+
+def narration_preflight(state, narration):
+    """Check all prospective takes without preparing units or contacting a worker."""
+    if not state or state.get('model') != gpu_speech.MODEL or not narration:
+        return None
+    previous = {u['segment_id']: u for u in state.get('units', ())}
+    segments = []
+    for row in narration['segments']:
+        key = row['segment_id']
+        # As in prepare(), carry over only the existing role and delivery.
+        old = previous.get(key, {})
+        unit = dict(narration=row.get('narration'), pronunciation=row.get('pronunciation', {}),
+                    voice=old.get('voice', state['voice']), instruction=old.get('instruction', ''))
+        length = error = None
+        try:
+            document = _input(state, unit)
+            length = len(document['spoken_text'])
+            _check_gpu_input(document)
+        except ServiceError as exc:
+            error = exc.code
+        segments.append(dict(segment_id=key, spoken_length=length, error=error))
+    return dict(model=state['model'], limit=GPU_TEXT_LIMIT, segments=segments,
+                status='blocked' if any(s['error'] for s in segments) else 'ready')
+
+
+def writing_guidance(state):
+    if not state or state.get('model') != gpu_speech.MODEL:
+        return ''
+    return (f'本地 Qwen3-TTS 硬限制：每段旁白应用 pronunciation 后的实际播读文本最多 {GPU_TEXT_LIMIT} 个字符，'
+            '标点、空格和展开的数字都计入。每段须单行可打印，逐段检查并留余量。'
+            '剧本提前在自然语义边界分段，每段独立录制。写旁白时保持剧本段 ID 和顺序，'
+            '精简口播，把非必要的日期、出处和编号留给画面，保留重要归因与事实限定。')
+
+
+def select_gpu_for_revision(state, request, narration):
+    """Move a never-recorded draft to GPU only on an explicit length repair."""
+    require(state['status'] == 'ready' and not state['calls'] and state['units']
+            and all(u['status'] == 'pending' and not u.get('grant_id') for u in state['units'])
+            and state['model'] != gpu_speech.MODEL and request.get('model') == gpu_speech.MODEL,
+            'candidate_revision_unavailable')
+    provider = next((p for p in _providers(state) if p['model'] == gpu_speech.MODEL), None)
+    require(provider, 'candidate_speech_unavailable', 409)
+    require(request.get('voice') in provider['voices'], 'candidate_voice_unavailable', 422)
+    selected = dict(provider, voice=request['voice'], speed=1.0, units=[])
+    check = narration_preflight(selected, narration)
+    require(check and check['status'] == 'blocked', 'candidate_revision_unavailable')
+    state.setdefault('base_provider', {k: state[k] for k in ('model', 'voice', 'voices')})
+    state.update(selected)
+    return check
+
+
+def revision_notes(notes, check, segment_id=None):
+    """Only enrich a newly requested edit. Frozen retries must keep their original bytes."""
+    if not check:
+        return notes
+    guidance = writing_guidance(check)
+    problems = []
+    for i, row in enumerate(check['segments'], 1):
+        if row['error'] and (segment_id is None or row['segment_id'] == segment_id):
+            label = (str(row['spoken_length']) + '字' if row['error'] == 'candidate_gpu_text_too_long'
+                     else '非法输入')
+            problems.append(f'第{i}段{label}')
+    if problems:
+        guidance += '原稿预检未通过（按原稿顺序）：' + '、'.join(problems) + '。请按本次修改范围修正，保持其余段落。'
+    if len(notes) < 12:
+        return [*notes, guidance]
+    # Keep every user note, even if all twelve note slots have been used.
+    for index, note in enumerate(notes):
+        if len(note) + len(guidance) + 1 <= 600:
+            return [*notes[:index], note + '\n' + guidance, *notes[index + 1:]]
+    require(False, 'joint_plan_creative_step_feedback_invalid', 422)
 
 
 def _fresh(unit):

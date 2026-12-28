@@ -494,6 +494,7 @@ class RecordingAction(Fields):
 
 class JointPlanRequest(ExplanationRequest):
     recording_first: bool | None = Field(default=None, strict=True)
+    recording_model: str | None = Field(default=None, min_length=1, max_length=200)
     duration_policy: RecordingDurationPolicy | None = None
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)

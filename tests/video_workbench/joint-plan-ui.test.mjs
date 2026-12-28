@@ -518,6 +518,42 @@ test('Qwen blocks overlong spoken text only on this engine, and falls back only 
   assert.deepEqual(posts(h)[0].options.body, { action: 'start', voice: 'one', speed: 1, expected_sha256: h.recording.sha256 });
 });
 
+test('a first switch to Qwen carries its default voice into a manual length repair without role overrides', async () => {
+  const h = gpuHarness();
+  h.recording.calls = 0;
+  h.recording.units[1].spoken_length = 213;
+  await h.load();
+  await h.change('配音引擎', qwen);
+  await h.change('默认音色', 'Vivian');
+  await h.change('第 2 段音色', 'Dylan');
+  await h.change('第 2 段语气', '读得轻松些');
+  assert.match(h.$('joint-plan-recording').textContent, /按 Qwen3-TTS 本地 GPU.*默认音色为 Vivian.*分段音色和语气不会保留/);
+  assert.equal(h.action('start').disabled, true);
+  assert.equal(h.action('revise_narration').disabled, true);
+  await h.change('修改意见', '只缩短超限段落');
+  assert.deepEqual(posts(h), []);
+  await h.action('revise_narration').emit('click');
+  assert.deepEqual(posts(h).map(call => call.options.body), [{ action: 'revise_narration',
+    expected_sha256: h.recording.sha256, notes: ['只缩短超限段落'], model: qwen, voice: 'Vivian' }]);
+});
+
+test('other revision actions do not persist a draft engine or replace saved audio settings', async () => {
+  for (const scenario of ['fits', 'switchedBack', 'recorded', 'existingTake', 'script']) {
+    const h = gpuHarness();
+    h.recording.units[1].spoken_length = scenario === 'fits' ? 160 : 161;
+    if (scenario === 'recorded') h.recording.calls = 1;
+    if (scenario === 'existingTake') h.recording.units[0].status = 'aligned';
+    await h.load();
+    await h.change('配音引擎', qwen);
+    if (scenario === 'switchedBack') await h.change('配音引擎', 'kokoro-rk3588');
+    if (scenario !== 'script') assert.doesNotMatch(h.$('joint-plan-recording').textContent, /默认音色为/);
+    const action = scenario === 'script' ? 'revise_script' : 'revise_narration';
+    await h.change('修改意见', '调整节奏');
+    await h.action(action).emit('click');
+    assert.deepEqual(posts(h)[0].options.body, { action, notes: ['调整节奏'], expected_sha256: h.recording.sha256 });
+  }
+});
+
 test('GPU progress refresh reads the existing recording and cannot enqueue another take', async () => {
   const h = gpuHarness('recording');
   h.recording.model = qwen;
@@ -622,6 +658,67 @@ test('enabled manual narration always starts recording-first with no legacy togg
   assert.deepEqual(posts(h)[0].options.body.duration_policy, { mode: 'maximum', seconds: 45 });
 });
 
+test('manual writing allows an explicit recording model and keeps inheritance as the default', async () => {
+  const h = recordingHarness();
+  h.state.data.operation = null;
+  h.state.context.planningStep = 'writing';
+  h.state.data.recording_models = [{ model: 'kokoro-rk3588', voice: 'one', limit: null },
+    { model: qwen, voice: 'Serena', limit: 160 }];
+  await h.load();
+  const select = h.$('joint-plan-recording-model');
+  assert.equal(h.$('joint-plan-recording-model-field').hidden, false);
+  assert.equal(select.value, '');
+  assert.match(select.textContent, /本地 GPU.*最多 160 个字符/);
+  select.value = qwen;
+  await select.emit('change');
+  await h.load();
+  assert.equal(select.value, qwen);
+  for (const [target, key, value] of [[h.state.context, 'recordingFirst', false],
+    [h.state.context.project, 'workflow_mode', 'automatic'], [h.state.context.project, 'workflow_brief_audio_mode', 'silent']]) {
+    const previous = target[key];
+    target[key] = value;
+    h.panel.render();
+    assert.equal(h.$('joint-plan-recording-model-field').hidden, true);
+    assert.equal(select.disabled, true);
+    target[key] = previous;
+    h.panel.render();
+  }
+  assert.equal(posts(h).length, 0);
+  await h.panel.generate();
+  const body = posts(h)[0].options.body;
+  assert.equal(body.recording_model, qwen);
+  assert.equal(body.recording_first, true);
+  assert.equal('voice' in body, false);
+  const draft = { ...jointPlanDraft(), recording_first: true, recording_model: qwen };
+  const refined = createJointPlanRequest(project(), draft, { version_id: 'v1', notes: ['只改画面'] });
+  assert.equal('recording_model' in refined.body, false);
+});
+
+test('the model cannot silently change if unavailable and the operator can explicitly restore inheritance', async () => {
+  const h = recordingHarness();
+  h.op.status = 'cancelled';
+  h.recording.model = qwen;
+  h.state.context.planningStep = 'writing';
+  h.state.data.recording_models = [{ model: 'kokoro-rk3588', voice: 'one', limit: null },
+    { model: qwen, voice: 'Serena', limit: 160 }];
+  await h.load();
+  const select = h.$('joint-plan-recording-model');
+  assert.match(select.textContent, /沿用上次选择.*本地 GPU/);
+  select.value = qwen;
+  await select.emit('change');
+  h.state.data.recording_models.pop();
+  await h.load();
+  assert.equal(select.value, qwen);
+  assert.match(select.textContent, /暂不可用/);
+  assert.equal(h.$('generate-joint-plan').disabled, true);
+  await h.panel.generate();
+  assert.equal(posts(h).length, 0);
+  select.value = '';
+  await select.emit('change');
+  await h.panel.generate();
+  assert.equal('recording_model' in posts(h)[0].options.body, false);
+});
+
 test('silent planning moves from the script to visuals without recording a narration', async () => {
   const h = recordingHarness();
   h.state.context.project.workflow_brief_audio_mode = 'silent';
@@ -654,6 +751,98 @@ test('script rejection shows evidence, withholds confirmation and keeps revision
   assert.equal(all(target).find(e => e.textContent === '确认文稿，进入配音').disabled, true);
   assert.match(target.textContent, /打回修改/);
   assert.equal(posts(h).length, 0);
+});
+
+function narrationCheckHarness() {
+  const h = recordingHarness('writing');
+  h.state.context.planningStep = 'writing';
+  const segments = [160,166,124,158,213,151,181,206,193].map((spoken_length, i) => ({
+    segment_id: 's0' + (i + 1), spoken_length, error: spoken_length > 160 ? 'candidate_gpu_text_too_long' : null,
+  }));
+  const check = { status: 'blocked', model: qwen, limit: 160, segments };
+  Object.assign(h.op.staged, { awaiting_step: 'narration', narration_preflight: check, creative_steps: [
+    { step: 'narration', status: 'validated', output_sha256: 'a'.repeat(64), result: {
+      segments: segments.map(({ segment_id }) => ({ segment_id, narration: '旁白。', duration_seconds: 25 })) } },
+  ] });
+  h.op.script_review = { status: 'approved', report: { summary: '内容通过' } };
+  const panel = h.$('joint-plan-creative-steps');
+  const all = root => [root, ...root.children.flatMap(all)];
+  const find = tag => all(panel).find(el => el.tagName === tag);
+  const button = label => all(panel).find(el => el.textContent === label);
+  return { ...h, panelText: panel, check, find, button };
+}
+
+test('approved content with excess spoken lengths blocks confirmation and offers a manual revision only', async () => {
+  const h = narrationCheckHarness();
+  await h.load();
+  const panel = h.panelText;
+  assert.match(panel.textContent, /文稿编审已通过/);
+  assert.match(panel.textContent, /配音预检未通过/);
+  assert.match(panel.textContent, /5 段需要修改/);
+  for (const [number, length] of [[2,166], [5,213], [7,181], [8,206], [9,193]]) {
+    assert.ok(panel.textContent.includes(`第 ${number} 段 · ${length} 个字符，超出 ${length - 160} 个`));
+  }
+  assert.match(panel.textContent, /播读 160 \/ 160 字符/);
+  assert.doesNotMatch(panel.textContent, /第 1 段 ·/);
+  assert.match(h.$('joint-plan-status-text').textContent, /旁白稿待修改/);
+  const confirm = h.button('确认文稿，进入配音');
+  assert.equal(confirm.disabled, true);
+  await confirm.emit('click');
+  assert.equal(posts(h).length, 0);
+  const note = h.find('textarea');
+  assert.match(note.value, /只修正未通过配音预检的段落/);
+  assert.equal(h.button('提交修改意见').disabled, false);
+  await Promise.all([h.find('form').emit('submit'), h.find('form').emit('submit')]);
+  assert.deepEqual(posts(h), [{ path: '/api/v1/joint-plan-operations/op%2Fone/creative-step/narration',
+    options: { method: 'POST', body: { expected_output_sha256: 'a'.repeat(64), action: 'revise', notes: [note.value] } } }]);
+});
+
+test('latest preflight wins across refreshes and distinguishes invalid text from overlong text', async () => {
+  const h = narrationCheckHarness();
+  h.check.status = 'ready';
+  h.check.segments.forEach(row => Object.assign(row, { error: null, spoken_length: 160 }));
+  await h.load();
+  assert.match(h.panelText.textContent, /配音预检通过/);
+  const old = h.button('确认文稿，进入配音');
+  assert.equal(old.disabled, false);
+  h.check.status = 'blocked';
+  Object.assign(h.check.segments[1], { error: 'speech_invalid_input', spoken_length: null });
+  h.check.segments[4].error = 'candidate_gpu_text_invalid';
+  await h.load();
+  assert.match(h.panelText.textContent, /第 2 段 · 请检查旁白内容和读音标注/);
+  assert.match(h.panelText.textContent, /第 5 段 · 播读文本含有不支持的字符/);
+  assert.equal(h.button('确认文稿，进入配音').disabled, true);
+  await old.emit('click');
+  assert.equal(posts(h).length, 0);
+  assert.match(jointPlanErrorLabel('candidate_gpu_text_too_long'), /160/);
+});
+
+test('expired drafts can only be repaired if the server explicitly allows it', async () => {
+  const h = narrationCheckHarness();
+  h.op.status = 'timed_out';
+  h.op.error = 'joint_plan_creative_review_expired';
+  await h.load();
+  assert.equal(h.button('提交修改意见').disabled, true);
+  h.op.staged.narration_repair_available = true;
+  await h.load();
+  assert.equal(h.$('joint-plan-form').hidden, true);
+  assert.equal(h.panel.recordingFirst(h.state.context.project).status, 'writing');
+  assert.match(h.$('joint-plan-status-text').textContent, /仍可打回修改旁白/);
+  assert.deepEqual(h.find('select').children.map(option => option.value),
+    ['', 'segment:s02', 'segment:s05', 'segment:s07', 'segment:s08', 'segment:s09']);
+  assert.equal(h.button('确认文稿，进入配音').disabled, true);
+  const form = h.find('form');
+  h.state.context.planningHistory = true;
+  h.panel.render();
+  assert.equal(h.find('form'), undefined);
+  await form.emit('submit');
+  h.state.context.planningHistory = false;
+  h.panel.render();
+  await h.panel.generate();
+  assert.equal(posts(h).length, 0);
+  assert.equal(h.button('提交修改意见').disabled, false);
+  await h.find('form').emit('submit');
+  assert.deepEqual(posts(h).map(call => call.options.body.action), ['revise']);
 });
 
 test('assembly return posts a single rewrite decision for the latest rejected candidate', async () => {
