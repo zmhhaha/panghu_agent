@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 import httpx
 from dotenv import load_dotenv
 from volcenginesdkcore.signv4 import SignerV4
+from local_images import router as image_router
 
 load_dotenv()
 
@@ -73,6 +74,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Text-to-Image Proxy", lifespan=lifespan)
+app.include_router(image_router)
 
 
 # ── 请求 / 响应模型 ─────────────────────────────────────

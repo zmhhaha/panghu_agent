@@ -31,8 +31,14 @@ spec:
         env:
         - name: API_BASE
           value: "http://txt2img-proxy.txt2img.svc.cluster.local:8000"
+        - name: GPU_IMAGE_API_TOKEN_FILE
+          value: /run/txt2img-api/api.token
         - name: GRADIO_SERVER_PORT
           value: "7860"
+        volumeMounts:
+        - name: image-api
+          mountPath: /run/txt2img-api
+          readOnly: true
         resources:
           requests:
             cpu: 25m
@@ -53,6 +59,11 @@ spec:
         #     port: 7860
         #   initialDelaySeconds: 10
         #   periodSeconds: 10
+      volumes:
+      - name: image-api
+        secret:
+          secretName: txt2img-local-api
+          optional: true
 ---
 apiVersion: v1
 kind: Service

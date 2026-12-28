@@ -12,3 +12,5 @@ metadata:
 data:
   PROVIDER: "ark"
   MODEL: ""
+  # 配好两个独立 Secret 后启用，例如 http://panghu-gpu-worker.video-workbench.svc.cluster.local:8756
+  GPU_IMAGE_QUEUE_URL: ""

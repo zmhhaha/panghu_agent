@@ -2,4 +2,6 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 httpx>=0.28.0
 python-dotenv>=1.0.0
-volcengine-python-sdk>=1.0.0
+volcenginesdk-core>=5.0,<6
+pydantic>=2.7
+Pillow>=11.3
