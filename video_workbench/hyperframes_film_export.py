@@ -23,7 +23,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from .hyperframes_film_audio import mix_film_audio
 from .hyperframes_film_browser import verify_film_browser_bundle
 from .hyperframes_film_limits import (
-    MAX_FRAMES, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
+    film_frame_limit, MAX_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
     MAX_STREAM_FRAME_BYTES, STREAM_MODE, frozen_capture_mode, capture_timeout_cap,
     film_frame_range, film_capture_order,
 )
@@ -252,6 +252,7 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
     project_files = {name[len('project/'):]: raw for name, raw in frozen.items() if name.startswith('project/')}
     project = json.loads(project_files['manifest.json'])
     source_count, config = project['clock']['frame_count'], bundle['root_config']
+    _require(0 < source_count <= film_frame_limit(project), 'hyperframes_film_export_duration_budget')
     count = len(film_frame_range(source_count, frame_window))
     mode = frozen_capture_mode(config, source_count)
     _require(mode is not None, 'hyperframes_film_export_capture_mode_invalid')
@@ -260,7 +261,6 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
     # historical short bundle never acquires that cap from its receipt alone.
     cap = capture_timeout_cap(config, source_count)
     _require(cap is not None and timeout_seconds <= cap)
-    _require(0 < count <= MAX_FRAMES, 'hyperframes_film_export_duration_budget')
     # yuv420p's even dimensions are a delivery requirement, not a silent crop.
     _require(config['width'] % 2 == 0 and config['height'] % 2 == 0,
         'hyperframes_film_export_even_dimensions_required')

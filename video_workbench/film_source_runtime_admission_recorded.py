@@ -107,7 +107,7 @@ def validate_policy(value):
                       {k:v for k,v in configuration.items() if k not in {'sha256','bundle_manifest_sha256'}}))
     film=source['film'];validate_author_film(film,source['film_sha256'],explicit=False)
     count=len(film['scenes'])
-    require(1<=count<=24 and 0<film['total_seconds']<=300
+    require(1<=count<=24 and 0<film['total_seconds']<=configuration['max_seconds']
         and film['project_id']==source['project_id'] and film['content_binding_sha256']==source['binding_sha256']
         and all(row.get('clock_source')!='silent' for row in film['scenes']))
     library=source['library_binding']

@@ -4,6 +4,7 @@ import json
 import re
 
 from agent_service.contracts import ServiceError
+from .hyperframes_film_limits import MAX_FRAMES as MAX_FILM_FRAMES
 
 
 SCHEMA = 'video.production-revision-evidence-selection.v1'
@@ -252,7 +253,7 @@ def _clip(clip, active):
         'production_revision_clip_invalid')
     start, end = clip['start_frame'], clip['end_frame']
     require(type(start) is int and type(end) is int
-        and 0 <= start < end <= 7200, 'production_revision_clip_invalid')
+        and 0 <= start < end <= MAX_FILM_FRAMES, 'production_revision_clip_invalid')
     _checksum(clip['sha256'])
     require(clip['mime_type'] in _CLIP_MEDIA, 'production_revision_clip_invalid')
     require(type(clip['bytes']) is int

@@ -5,7 +5,8 @@ from agent_service.contracts import ServiceError
 
 FPS = 24
 LEGACY_MAX_FRAMES = 60 * FPS
-MAX_SECONDS = 300
+SILENT_MAX_SECONDS = 300
+MAX_SECONDS = 600
 MAX_FRAMES = MAX_SECONDS * FPS
 MAX_TIMEOUT_SECONDS = 10800
 MAX_FRAME_BYTES = 12 * 1024 * 1024
@@ -14,6 +15,11 @@ STREAM_MODE = 'streaming-png-v2'
 FRAME_FILES_MODE = 'frame-files-png-v1'
 PERSISTENT_LIFECYCLE = 'persistent-active-modules-v1'
 EXPLICIT_SHORT_STREAM_MAX_TIMEOUT_SECONDS = 3600
+
+
+def film_frame_limit(project):
+    # Only a verified project with real narration can exceed the silent budget.
+    return MAX_FRAMES if project['narration_tracks'] else SILENT_MAX_SECONDS * FPS
 
 
 def film_frame_range(frame_count, frame_window=None):

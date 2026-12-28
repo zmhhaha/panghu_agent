@@ -12,6 +12,7 @@ from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles.video_animation_production_contract import validate_runtime_identity
 from .animation_runtime_capabilities import validate_runtime_capabilities
 from .hyperframes_film_browser import HOST_NAMES
+from .hyperframes_film_limits import MAX_SECONDS
 from .hyperframes_film_snapshot import _release
 
 SCHEMA = 'video.film-source-runtime-admission.v1'
@@ -56,7 +57,9 @@ def _configuration(value):
         and set(value) <= CONFIGURATION_FIELDS | {'resource_authoring'}
         and value['schema'] == 'video.film-creation-configuration.v1'
         and value['renderer_mode'] == 'hyperframes-film' and value['fps'] == 24
-        and type(value['fps']) is int and value['max_seconds'] == 300)
+        and type(value['fps']) is int
+        # A signed historical configuration retains its original ceiling.
+        and value['max_seconds'] in (300, MAX_SECONDS))
     require(value['sha256'] == digest({k: v for k, v in value.items() if k != 'sha256'}))
     caps = validate_runtime_capabilities(value['runtime_capabilities'])
     runtime, hosts = _release(value['runtime_fingerprint'], value['image'], value['trusted_host_sha256'])

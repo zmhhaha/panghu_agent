@@ -1,4 +1,5 @@
 """Revision evidence budgets frames per blocking issue without dropping the rest."""
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -176,3 +177,25 @@ def test_correction_uses_selected_frames_and_records_unassessed_issues(monkeypat
     assert state['covered_issue_indices'] == [0, 1, 3, 4]
     assert state['unassessed_issue_indices'] == [2, 5]
     assert state['blocking_unassessed_issue_indices'] == [5]
+
+
+@pytest.mark.parametrize('end', [301*24, 600*24, 600*24+1])
+def test_revision_clips_and_agent_manifest_share_recorded_film_boundary(end):
+    from agent_service.film_revision_evidence import freeze_revision_evidence
+
+    issues=[dict(severity='major', frame_ids=['a'])]
+    clip=dict(clip_id='late', start_frame=end-24, end_frame=end,
+              sha256='a'*64, mime_type='video/mp4', bytes=256, issue_indices=[0])
+    source=dict(run_id='r', scene_id='s', module_version_id='m', preview_id='preview',
+                film_sha256='b'*64, preview_sha256='c'*64, preview_snapshot_sha256='d'*64,
+                sampling_manifest_sha256='e'*64, frame_window=dict(start_frame=end-24, end_frame=end))
+    raw=bytes((137,80,78,71,13,10,26,10))+b'fixture'
+    frame=dict(frame_id='a', time_seconds=.5, raw=raw, sha256=hashlib.sha256(raw).hexdigest())
+    if end>600*24:
+        with pytest.raises(ServiceError, match='production_revision_clip_invalid'):
+            group_revision_frames(issues, clips=[clip])
+        with pytest.raises(ServiceError, match='film_revision_evidence_invalid'):
+            freeze_revision_evidence(source=source, frames=[frame])
+    else:
+        assert group_revision_frames(issues, clips=[clip])['groups'][0]['clip_ids']==['late']
+        assert freeze_revision_evidence(source=source, frames=[frame])['manifest']['source']==source

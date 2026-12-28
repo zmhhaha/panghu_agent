@@ -12,6 +12,7 @@ SCHEMA = 'video.film-shot-revision-evidence.v1'
 MANIFEST_NAME = 'film-shot-revision-evidence.json'
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_FRAMES = 4
+MAX_FILM_FRAMES = 600 * 24
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 4 * 1024 * 1024
 SOURCE_FIELDS = frozenset({'run_id', 'scene_id', 'module_version_id', 'film_sha256',
@@ -47,7 +48,7 @@ def _source(source):
     window = source['frame_window']
     require(type(window) is dict and set(window) == {'start_frame', 'end_frame'}
         and all(type(value) is int for value in window.values())
-        and 0 <= window['start_frame'] < window['end_frame'] <= 7200)
+        and 0 <= window['start_frame'] < window['end_frame'] <= MAX_FILM_FRAMES)
     return (window['end_frame'] - window['start_frame']) / 24
 
 
