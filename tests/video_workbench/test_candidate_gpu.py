@@ -91,7 +91,7 @@ def test_segment_preflight_and_changed_role_only(monkeypatch):
     state = rec.initial(RecordingSpeech(),None)
     line = dict(segment_id='one',narration='下雨了。',pronunciation={},duration_seconds=4,
                 recording_hint=dict(unit_plan='single'))
-    lines = [line,dict(line,segment_id='two',pronunciation={'雨':'水'*160})]
+    lines = [line,dict(line,segment_id='two',narration='下' * 237 + '雨。', pronunciation={'雨':'下雨天'})]
     op = dict(staged=dict(recording_first=state,independent=dict(steps=dict(
         narration=dict(stage=dict(result=dict(segments=lines)))))))
     rec.prepare(op)
@@ -99,7 +99,7 @@ def test_segment_preflight_and_changed_role_only(monkeypatch):
     with pytest.raises(ServiceError,match='candidate_gpu_text_too_long'):
         rec.request_action(None,op,request)
     assert state['calls']==0 and state['model']==RecordingSpeech.settings.model
-    lines[1]['pronunciation']={}
+    lines[1]['pronunciation']={'雨':'下雨'}
     rec.prepare(op)
     monkeypatch.setattr(gpu_speech,'configured',lambda:False)
     with pytest.raises(ServiceError,match='candidate_speech_unavailable'):

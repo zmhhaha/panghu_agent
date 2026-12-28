@@ -28,18 +28,22 @@ def test_preflight_uses_expanded_spoken_text_and_checks_every_segment(monkeypatc
         line('shortened', '字'*159 + '缩写', 缩='伸长', 缩写='词', 词='不应重复替换'),
         line('long', '字'*213),
         line('last', '好。'),
+        line('limit', '文'*240),
+        line('expanded_over', '文'*235+'638次', **{'638次': '六百三十八次'}),
     ])
     before = deepcopy((state, narration))
     result = rec.narration_preflight(state, narration)
-    assert result == dict(model=gpu_speech.MODEL, limit=160, status='blocked', segments=[
-        dict(segment_id='exact', spoken_length=160, error=None),
-        dict(segment_id='expanded', spoken_length=161, error='candidate_gpu_text_too_long'),
-        dict(segment_id='shortened', spoken_length=160, error=None),
-        dict(segment_id='long', spoken_length=213, error='candidate_gpu_text_too_long'),
-        dict(segment_id='last', spoken_length=2, error=None),
+    assert result == dict(model=gpu_speech.MODEL, limit=240, warning_threshold=160, status='blocked', segments=[
+        dict(segment_id='exact', spoken_length=160, error=None, warning=None),
+        dict(segment_id='expanded', spoken_length=161, error=None, warning='candidate_gpu_text_long'),
+        dict(segment_id='shortened', spoken_length=160, error=None, warning=None),
+        dict(segment_id='long', spoken_length=213, error=None, warning='candidate_gpu_text_long'),
+        dict(segment_id='last', spoken_length=2, error=None, warning=None),
+        dict(segment_id='limit', spoken_length=240, error=None, warning='candidate_gpu_text_long'),
+        dict(segment_id='expanded_over', spoken_length=241, error='candidate_gpu_text_too_long', warning=None),
     ])
     assert (state, narration) == before
-    assert rec.narration_preflight(state, dict(segments=narration['segments'][::2]))['status'] == 'ready'
+    assert rec.narration_preflight(state, dict(segments=narration['segments'][:-1]))['status'] == 'ready'
 
 
 def test_unusable_lines_and_retained_delivery_do_not_mask_later_results():

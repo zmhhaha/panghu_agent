@@ -286,15 +286,27 @@ class JointPlanStore:
         return candidate_recording.narration_preflight(staged.get('recording_first'), record['stage']['result'])
 
     @staticmethod
-    def _can_repair_narration(op, check):
+    def _waiting_for_narration(op, check):
         staged = op.get('staged', {})
         independent = staged.get('independent', {})
-        return bool(check and check['status'] == 'blocked'
+        return bool(check
             and independent.get('manual') and independent.get('awaiting_step') == 'narration'
             and staged['recording_first']['status'] == 'writing'
             and not op.get('cancel_requested') and not op.get('editorial_review') and not op.get('version_id')
             and (op['status'] == 'running' or op['status'] == 'timed_out'
                  and op.get('error') == 'joint_plan_creative_review_expired'))
+
+    @staticmethod
+    def _can_repair_narration(op, check):
+        return JointPlanStore._waiting_for_narration(op, check) and check['status'] == 'blocked'
+
+    @staticmethod
+    def _can_resume_narration(op, check):
+        # A change to the worker limit can make an already-reviewed draft
+        # recordable. Only an explicit decision may resume a timed-out review.
+        return (JointPlanStore._waiting_for_narration(op, check) and check['status'] == 'ready'
+                and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])
+                and op.get('script_review', {}).get('status') == 'approved')
 
     @staticmethod
     def _public_staged(staged, *, operation=None):
@@ -331,6 +343,8 @@ class JointPlanStore:
                     value['narration_preflight'] = check
                     if JointPlanStore._can_repair_narration(operation, check):
                         value.update(narration_repair_available=True, awaiting_step='narration')
+                    elif JointPlanStore._can_resume_narration(operation, check):
+                        value.update(narration_resume_available=True, awaiting_step='narration')
                 if (independent.get('awaiting_step') in (*CREATIVE_STAGES, 'visual_planning')
                         and operation['status'] in ACTIVE):
                     value['awaiting_step'] = independent['awaiting_step']
@@ -1824,7 +1838,8 @@ class JointPlanStore:
             repair = (request['action'] == 'revise' and self._can_repair_narration(op, check)
                 and any(row['error'] and request.get('segment_id', row['segment_id']) == row['segment_id']
                         for row in check['segments']))
-            _require((repair or op['status'] in ACTIVE and time.time() < op['deadline_at'])
+            resume = request['action'] == 'confirm' and self._can_resume_narration(op, check)
+            _require((repair or resume or op['status'] in ACTIVE and time.time() < op['deadline_at'])
                 and not op['cancel_requested']
                 and independent.get('awaiting_step') == step, 'joint_plan_creative_step_not_available', 409)
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
@@ -1832,17 +1847,21 @@ class JointPlanStore:
             _require(record['output_sha256'] == request['expected_output_sha256'],
                      'joint_plan_creative_step_conflict', 409)
             previous_size = _size(op) + (op['output_reserve_bytes'] if op['status'] in ACTIVE else 0)
-            if repair:
-                # Explicit repair of an unrecordable take must leave a slot for
-                # storyboard. Never dispatch automatically, change the accepted
-                # script, or re-open a superseded/cancelled project.
+            if repair or resume:
+                # Both paths require the latest candidate and a matching draft.
+                # Only an actual correction can add a writing job.
                 _require(project.get('workflow_mode') == 'manual' and project.get('workflow_brief_confirmed')
                          and self.recording_first_enabled and self.staged_independent_enabled
                          and self._latest_operation(db, owner, op['project_id'])['id'] == operation_id,
                          'joint_plan_creative_step_not_available', 409)
                 if op['status'] not in ACTIVE:
                     self._check_operation_capacity(db, owner, op['project_id'], new_operation=False)
-                self._reserve_narration_repair(op, check)
+                if repair:
+                    self._reserve_narration_repair(op, check)
+                else:
+                    now = time.time()
+                    op.update(status='running', error=None, retry_started_at=now,
+                              deadline_at=now + JOINT_PLAN_BUDGET_SECONDS)
             if request['action'] == 'confirm':
                 _require(set(request) == {'action', 'expected_output_sha256'},
                          'joint_plan_creative_step_feedback_invalid')

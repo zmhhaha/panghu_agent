@@ -24,7 +24,8 @@ from .staged_narration_cues import (build_narration_text_map, compare_recording_
 from .word_alignment import validate_word_alignment
 
 
-GPU_TEXT_LIMIT = 160
+GPU_TEXT_WARNING = 160
+GPU_TEXT_LIMIT = 240
 
 
 def require(ok, code='candidate_recording_conflict', status=409):
@@ -83,9 +84,14 @@ def local_aligner(directory, bilingual=None):
 def planning_models(speech):
     """Choices before writing. Do not synthesize, pin a voice or spend a sample."""
     base = dict(model=speech.settings.model, voice=speech.settings.voice, voices=[])
-    return [dict(model=p['model'], voice=p['voice'],
-                 limit=GPU_TEXT_LIMIT if p['model'] == gpu_speech.MODEL else None)
+    return [dict(model=p['model'], voice=p['voice'], **_text_limits(p['model']))
             for p in _providers(base)]
+
+
+def _text_limits(model):
+    if model == gpu_speech.MODEL:
+        return dict(limit=GPU_TEXT_LIMIT, warning_threshold=GPU_TEXT_WARNING)
+    return dict(limit=None)
 
 
 def initial(speech, policy, *, previous=None, model=None):
@@ -115,6 +121,9 @@ def public(state):
     result.pop('narration_skill_binding', None)
     result.pop('base_provider', None)
     result['providers'] = _providers(state)
+    for provider in result['providers']:
+        if provider['model'] == gpu_speech.MODEL:
+            provider.update(_text_limits(provider['model']))
     for unit in result['units']:
         unit.pop('prior_measurement', None)
         unit['spoken_length'] = len(_input(state, unit)['spoken_text'])
@@ -169,16 +178,19 @@ def narration_preflight(state, narration):
             _check_gpu_input(document)
         except ServiceError as exc:
             error = exc.code
-        segments.append(dict(segment_id=key, spoken_length=length, error=error))
-    return dict(model=state['model'], limit=GPU_TEXT_LIMIT, segments=segments,
+        warning = 'candidate_gpu_text_long' if not error and length > GPU_TEXT_WARNING else None
+        segments.append(dict(segment_id=key, spoken_length=length, error=error, warning=warning))
+    return dict(model=state['model'], **_text_limits(state['model']), segments=segments,
                 status='blocked' if any(s['error'] for s in segments) else 'ready')
 
 
 def writing_guidance(state):
     if not state or state.get('model') != gpu_speech.MODEL:
         return ''
-    return (f'本地 Qwen3-TTS 硬限制：每段旁白应用 pronunciation 后的实际播读文本最多 {GPU_TEXT_LIMIT} 个字符，'
-            '标点、空格和展开的数字都计入。每段须单行可打印，逐段检查并留余量。'
+    return (f'本地 Qwen3-TTS：每段旁白建议 80～{GPU_TEXT_WARNING} 个字符、15～45 秒，允许短句。'
+            f'超过 {GPU_TEXT_WARNING} 个字符仅提醒，内容需要时可保留。'
+            f'每段应用 pronunciation 后的实际播读文本最多 {GPU_TEXT_LIMIT} 个字符，录音不得超过 60 秒。'
+            '标点、空格和展开的数字都计入。每段须单行可打印，逐段检查。'
             '剧本提前在自然语义边界分段，每段独立录制。写旁白时保持剧本段 ID 和顺序，'
             '精简口播，把非必要的日期、出处和编号留给画面，保留重要归因与事实限定。')
 

@@ -8,6 +8,15 @@ export const recordingStatus = {
 const unitStatus = { pending: '待录制', recording: '录制中', waiting_alignment: '待对齐', aligning: '对齐中', aligned: '已对齐',
   manual_required: '待人工处理', failed: '未完成', confirmed: '已确认' };
 const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
+const gpuTextLimit = 240;
+const gpuWarningThreshold = 160;
+export function gpuTextGuide({ limit = gpuTextLimit, warning_threshold = gpuWarningThreshold }) {
+  return `每段建议 80～${warning_threshold} 个字符、15～45 秒，最多 ${limit} 个字符，单段音频最长 60 秒。`;
+}
+
+export function longTextNotice(positions, threshold = gpuWarningThreshold) {
+  return `第 ${positions.join('、')} 段超过 ${threshold} 个字符，仍可录制。建议试听时检查句尾和语速。`;
+}
 const speakers = new Map([
   ['Vivian', '明亮女声'], ['Serena', '温柔女声'], ['Uncle_Fu', '低沉男声'],
   ['Dylan', '北京男声'], ['Eric', '成都男声'], ['Ryan', '英语男声'],
@@ -22,7 +31,7 @@ export function recordingLabel(recording) {
   return recording.status === 'recording' && waiting ? pendingLabel(waiting) : recordingStatus[recording.status] ?? '配音与对齐';
 }
 const errors = {
-  candidate_gpu_text_too_long: '每段播读文本最多 160 个字符，请先精简超限段落。',
+  candidate_gpu_text_too_long: `每段播读文本最多 ${gpuTextLimit} 个字符，请先精简超限段落。`,
   candidate_gpu_text_invalid: '播读文本含有不支持的字符，请检查后重新提交。',
   speech_invalid_input: '请检查旁白内容和读音标注。',
   candidate_gpu_instruction_invalid: '请检查语气要求，每段最多 300 个字符。',
@@ -461,16 +470,20 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
         Object.assign(speed, { type: 'number', min: '0.5', max: '2', step: '0.05', value: String(choice.speed),
           disabled: locked || isGpu });
         controls.append(grid);
-        const long = [];
+        const overLimit = [];
         if (isGpu) {
-          controls.append(node('p', '每段用一种音色，播读文本最多 160 个字符。语速固定，可在语气中描述节奏。', 'field-note'));
+          const limit = provider.limit ?? gpuTextLimit;
+          const threshold = provider.warning_threshold ?? gpuWarningThreshold;
+          const warnings = [];
+          controls.append(node('p', gpuTextGuide(provider) + '每段用一种音色。语速固定，可在语气中描述节奏。', 'field-note'));
           const parts = node('details', null, 'joint-plan-method');
           parts.open = units.length <= 3 || choice.parts.some(p => p.voice || p.instruction);
           parts.append(node('summary', '分配角色音色与语气 · ' + units.length + ' 段'));
           units.forEach((unit, i) => {
             const role = choice.parts[i];
             const title = '第 ' + (i + 1) + ' 段';
-            if (unit.spoken_length > 160) long.push(i + 1);
+            if (unit.spoken_length > limit) overLimit.push(i + 1);
+            else if (unit.spoken_length > threshold) warnings.push(i + 1);
             const row = node('div', null, 'recording-role');
             row.append(node('p', title + ' · ' + unit.narration, 'preserve-whitespace'));
             const actor = select(row, title + '音色', ['', ...withSelection(role.voice)], role.voice,
@@ -483,8 +496,9 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
             parts.append(row);
           });
           controls.append(parts);
-          if (long.length) controls.append(node('p', '第 ' + long.join('、') +
-            ' 段播读文本超过 160 个字符，请退回文稿精简超限段落。', 'explanation-read-error'));
+          if (warnings.length) controls.append(node('p', longTextNotice(warnings, threshold), 'field-note'));
+          if (overLimit.length) controls.append(node('p', '第 ' + overLimit.join('、') +
+            ` 段播读文本超过 ${limit} 个字符，请退回文稿精简超限段落。`, 'explanation-read-error'));
         }
         const explicit = !active || isGpu ? { model } : {};
         if (available.length >= 2) {
@@ -520,7 +534,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
           if (draft.model !== model) return;
           choice.voice = voice.value;
           choice.speed = Number(speed.value);
-          if (isGpu && !active && long.length && !rerun && !keepReused
+          if (isGpu && !active && overLimit.length && !rerun && !keepReused
               && !recording.calls && units.every(unit => unit.status === 'pending')) {
             revisionEngine = { model, voice: available.includes(choice.voice) ? choice.voice : null };
           }
@@ -533,7 +547,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
             || isGpu && choice.parts[i].instruction !== (u.instruction ?? ''))).length;
           usage.textContent = '预计录制 ' + pending + ' 段 · 剩余语音额度 ' + balance + ' 次';
           start.disabled = !enabled || invalidVoice || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
-            || !(choice.speed >= .5 && choice.speed <= 2) || long.length > 0;
+            || !(choice.speed >= .5 && choice.speed <= 2) || overLimit.length > 0;
         }
         voice.addEventListener('change', validate);
         speed.addEventListener('input', validate);
