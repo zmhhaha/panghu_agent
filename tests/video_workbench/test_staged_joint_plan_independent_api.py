@@ -13,6 +13,18 @@ from test_animation_wikiskill_production import adapter, release
 from test_joint_plan_api import Gateway, start
 from test_staged_joint_plan_api import StagedGateway, creative_result
 from video_workbench.app import create_app
+from video_workbench.joint_plan_store import JointPlanStore
+
+
+@pytest.mark.parametrize('status,job_id', [
+    ('queued', None), ('submitting', None), ('queued', 'agent-id'), ('running', 'agent-id'),
+    ('timed_out', None), ('timed_out', 'agent-id'), ('cancelled', None), ('failed', 'agent-id'),
+])
+def test_unfinished_creative_step_preserves_dispatch_state(status, job_id):
+    staged = dict(phase='creative', independent=dict(current_step='script', steps={}))
+    op = dict(status=status, job_id=job_id, staged=staged)
+    row, = JointPlanStore._public(op)['staged']['creative_steps']
+    assert row == dict(step='script', status=status, job_id=job_id)
 
 
 class IndependentGateway(StagedGateway):
@@ -134,9 +146,10 @@ def test_independent_steps_wait_revise_and_resume_using_bound_outputs(tmp_path):
         def operation():
             return workflow.store.public_operation('local-developer', operation_id)['staged']
 
+        assert operation()['creative_steps'] == [dict(step='script', status='queued', job_id=None)]
         independent.lose_response = True
         workflow.tick()
-        assert operation()['creative_steps'][0]['step'] == 'script'
+        assert operation()['creative_steps'] == [dict(step='script', status='submitting', job_id=None)]
         independent.lose_response = False
         workflow.tick()
         assert independent.submits == 1

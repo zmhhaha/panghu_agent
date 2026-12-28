@@ -1,41 +1,23 @@
 """Durable task reconciliation; restart recovery never repeats an ambiguous POST."""
 from __future__ import annotations
 
-import logging
-import threading
 import time
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video import validate_video_result
 
-LOG = logging.getLogger(__name__)
+from .reconciliation import ReconciliationLoop, active_agent_status
 
 
-class Workflow:
+class Workflow(ReconciliationLoop):
     def __init__(self, store, gateway=None):
+        super().__init__('video-reconcile')
         self.store, self.gateway = store, gateway
-        self.lock = threading.Lock()
-        self.stopping = threading.Event()
-        self.thread = None
 
     def require_gateway(self):
         if self.gateway is None:
             raise ServiceError('agent_not_configured', 503)
         return self.gateway
-
-    def start(self):
-        self.thread = threading.Thread(target=self._run, name='video-reconcile', daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.stopping.set()
-        if self.thread:
-            self.thread.join(timeout=12)
-
-    def _run(self):
-        while not self.stopping.is_set():
-            self.tick()
-            self.stopping.wait(2)
 
     def tick(self):
         if self.gateway is None or not self.lock.acquire(blocking=False):
@@ -50,8 +32,8 @@ class Workflow:
                         self.store.update_operation(op['id'], error=exc.code)
                     else:
                         self.store.update_operation(op['id'], status='failed', error=exc.code)
-                except Exception:
-                    LOG.exception('Operation reconciliation failed: %s', op['id'])
+                except Exception as exc:
+                    self._log_error('operation', exc)
                     self.store.update_operation(op['id'], error='reconciliation_failed')
         finally:
             self.lock.release()
@@ -114,4 +96,4 @@ class Workflow:
             gateway.cancel(op['job_id'])
             self.store.update_operation(op['id'], status='cancelling', error=None)
         else:
-            self.store.update_operation(op['id'], status='running', error=None)
+            self.store.update_operation(op['id'], status=active_agent_status(state), error=None)

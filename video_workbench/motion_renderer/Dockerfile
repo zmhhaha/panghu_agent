@@ -41,7 +41,7 @@ RUN echo "a19015a1a92d52025a2fb6703b6d67eadd1cc2aeaf880770e96e04cf6aa07be1  /opt
     && echo "3f3e835a9952cfc2a6ca836fb95b3257c981f24fa3ef51249055acb09931897b  /opt/assets/animejs.LICENSE.txt" | sha256sum -c - \
     && echo "b8d594eca930e0758be51e49724ca6274c1c1d3e95d16f43e78d8196fd89cf67  /opt/assets/anime_timeline.mjs" | sha256sum -c -
 COPY runtime.mjs run.mjs observe.mjs creative.mjs contract.mjs engine_runtime.mjs hyperframes_project.mjs experiment.py ./
-COPY hyperframes_film.mjs hyperframes_film_browser.mjs hyperframes_film_capture.mjs \
+COPY hyperframes_film.mjs hyperframes_film_browser.mjs hyperframes_film_capture.mjs hyperframes_film_stream.mjs \
     hyperframes_film_root.mjs hyperframes_film_realm.mjs hyperframes_film_realm_guard.mjs \
     hyperframes_film_channel.mjs ./
 RUN node runtime.mjs > /opt/renderer/runtime.json

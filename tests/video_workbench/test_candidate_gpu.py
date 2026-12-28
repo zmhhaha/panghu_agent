@@ -48,6 +48,7 @@ def test_queue_disconnect_recovers_with_same_key_and_restores_deadline(tmp_path,
             take, = run.recording()['units']
             assert take['gpu_state']==status
         assert len({c['request_id'] for c in calls}) == 1
+        assert {c['seed'] for c in calls} == {42}
         assert all(c['speaker']=='Dylan' and c['instruction']=='语气活泼' for c in calls)
         assert [c['job_id'] for c in calls] == [None,None,'a'*32,'a'*32]
         assert run.store.operation(run.operation_id)['deadline_at'] > time.time()
@@ -84,6 +85,8 @@ def test_sampling_is_separate_and_failure_requires_explicit_new_take(tmp_path, m
         run.workflow.tick()
         assert run.recording()['status']=='awaiting_confirmation'
         assert len({c['request_id'] for c in calls})==4 and calls[-1]['speaker']=='Dylan'
+        assert [c['seed'] for c in calls[-2:]] == [42, 43]
+        assert calls[-1]['instruction'] == calls[-2]['instruction']
         assert not run.speech.calls
 
 
@@ -91,7 +94,7 @@ def test_segment_preflight_and_changed_role_only(monkeypatch):
     state = rec.initial(RecordingSpeech(),None)
     line = dict(segment_id='one',narration='下雨了。',pronunciation={},duration_seconds=4,
                 recording_hint=dict(unit_plan='single'))
-    lines = [line,dict(line,segment_id='two',pronunciation={'雨':'水'*160})]
+    lines = [line,dict(line,segment_id='two',narration='下' * 237 + '雨。', pronunciation={'雨':'下雨天'})]
     op = dict(staged=dict(recording_first=state,independent=dict(steps=dict(
         narration=dict(stage=dict(result=dict(segments=lines)))))))
     rec.prepare(op)
@@ -99,7 +102,7 @@ def test_segment_preflight_and_changed_role_only(monkeypatch):
     with pytest.raises(ServiceError,match='candidate_gpu_text_too_long'):
         rec.request_action(None,op,request)
     assert state['calls']==0 and state['model']==RecordingSpeech.settings.model
-    lines[1]['pronunciation']={}
+    lines[1]['pronunciation']={'雨':'下雨'}
     rec.prepare(op)
     monkeypatch.setattr(gpu_speech,'configured',lambda:False)
     with pytest.raises(ServiceError,match='candidate_speech_unavailable'):

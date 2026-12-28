@@ -459,17 +459,21 @@ def test_director_preflight_requires_pi(gateway_class,tmp_path):
 
 
 @pytest.mark.parametrize('step, route_limit, remaining, expected_timeout', [
-    ('script', 1800, 3600, 600), ('narration', 1800, 3600, 600),
+    ('script', 1800, 3600, 1200), ('narration', 1800, 3600, 1200),
+    ('script', 900, 3600, 900), ('narration', 1800, 313, 313),
     ('storyboard', 3600, 3600, 1800), ('storyboard', 900, 3600, 900),
     ('storyboard', 1800, 313, 313),
 ])
+@pytest.mark.parametrize('revision', [False, True], ids=['initial', 'revision'])
 def test_independent_planning_shares_output_ceiling_and_respects_deadlines(
-        step, route_limit, remaining, expected_timeout):
+        step, route_limit, remaining, expected_timeout, revision):
     planning = dict(planning_fixture(), schema_version='video-joint-plan-input.v2')
     creative_input = make_creative_input(planning, {'project_id': 'fixture'})
     creative = creative_result(creative_input)
     prior = {row['step']: row['result'] for row in creative['stages'][:CREATIVE_STAGES.index(step)]}
-    document = make_creative_step_input(creative_input, step, prior)
+    feedback = (dict(previous_result=creative['stages'][CREATIVE_STAGES.index(step)]['result'],
+                     notes=['Clarify the opening.']) if revision else None)
+    document = make_creative_step_input(creative_input, step, prior, feedback)
     peer = Peer()
     staged_profile(peer, StagedJointPlanCreativeStepGateway)
     peer.profile['max_timeout_seconds'] = route_limit

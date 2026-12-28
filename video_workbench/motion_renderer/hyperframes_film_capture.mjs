@@ -4,7 +4,7 @@ import {resolve,join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {readFilmBrowserBundle,probeFilmBrowser} from './hyperframes_film_browser.mjs';
-import {createFilmPngEncoder} from './hyperframes_film_stream.mjs';
+import {createFilmPngEncoder,maxFilmFrames} from './hyperframes_film_stream.mjs';
 
 const sha=raw=>createHash('sha256').update(raw).digest('hex');
 const check=(value,code)=>{if(!value)throw Error(code);};
@@ -13,7 +13,8 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
  const verified=readFilmBrowserBundle(bundleRoot,expectedBundleSha256);
  const sourceCount=verified.project.clock?.frame_count;
  const streaming=streamEncoding!==undefined;
- check(Number.isInteger(sourceCount)&&sourceCount>0&&sourceCount<=(streaming?7200:1440),'film_capture_duration_budget');
+ const streamingLimit=verified.project.narration_tracks?.length?maxFilmFrames:300*24;
+ check(Number.isInteger(sourceCount)&&sourceCount>0&&sourceCount<=(streaming?streamingLimit:1440),'film_capture_duration_budget');
  const explicitMode=Object.hasOwn(verified.config,'capture_mode');
  const mode=explicitMode?verified.config.capture_mode:(sourceCount>1440?'streaming-png-v2':'frame-files-png-v1');
  check((mode==='streaming-png-v2'&&verified.config.capture_lifecycle==='persistent-active-modules-v1'

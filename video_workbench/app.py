@@ -35,7 +35,7 @@ from .store import Store
 from .speech import SpeechClient, SpeechSettings, MAX_AUDIO_BYTES
 from .audio_workflow import AudioWorkflow
 from .production import Production
-from .hyperframes_film_limits import MAX_SECONDS as MAX_FILM_SECONDS
+from .hyperframes_film_limits import MAX_SECONDS as MAX_FILM_SECONDS, SILENT_MAX_SECONDS
 from .explanation_gateway import ExplanationAgentGateway
 from .explanation_store import ExplanationStore
 from .explanation_workflow import ExplanationWorkflow
@@ -97,9 +97,9 @@ MESSAGES = {
     'production_run_film_unavailable': '整片制作依赖暂未就绪，尚未开始新的制作任务。',
     'production_run_silent_requires_film': '无旁白制作需要整片制作服务，尚未开始新的制作任务。',
     'production_run_silent_audio_reuse_conflict': '无旁白制作不能同时选择复用录音。',
-    'production_run_film_plan_too_long': '当前整片制作支持最长 5 分钟，请缩短制作方案。尚未开始配音。',
-    'production_run_film_too_long': '实际录音与留白超过当前 5 分钟制作上限，请缩短内容后再制作。',
-    'film_creation_duration_budget': '实际录音与留白超过当前 5 分钟制作上限，请缩短内容后再制作。',
+    'production_run_film_plan_too_long': '当前有声整片支持最长 10 分钟，请缩短制作方案。尚未开始配音。',
+    'production_run_film_too_long': '实际录音与留白超过有声整片 10 分钟上限，请缩短内容后再制作。',
+    'film_creation_duration_budget': '实际录音与留白超过有声整片 10 分钟上限，请缩短内容后再制作。',
     'creative_skills_unavailable': '暂时无法读取已发布的动画 Skill 目录，尚未提交制作任务。',
     'creative_film_context_required': '请从整片草稿制作入口生成动画，以绑定完整内容和真实配音时钟。',
     'skill_production_profile_unavailable': '通用 Agent 的动画 Skill 制作能力尚未完成独立准入或配置，暂不能开始新的制作任务。',
@@ -467,10 +467,11 @@ class JointPlanStagedRevision(Fields):
 
 class RecordingDurationPolicy(Fields):
     mode: Literal['maximum', 'target']
-    seconds: float = Field(strict=True, gt=0, le=3600)
+    seconds: float = Field(strict=True, gt=0, le=MAX_FILM_SECONDS)
 
 
 class RecordingAction(Fields):
+    narration_style: Literal['conversational', 'neutral', 'lively'] | None = None
     action: Literal['start', 'sample', 'retry_alignment', 'import_alignment', 'rerecord',
                     'revise_script', 'revise_narration', 'confirm_timeline', 'reuse', 'revoke']
     expected_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
@@ -494,12 +495,18 @@ class RecordingAction(Fields):
 
 class JointPlanRequest(ExplanationRequest):
     recording_first: bool | None = Field(default=None, strict=True)
+    recording_model: str | None = Field(default=None, min_length=1, max_length=200)
     duration_policy: RecordingDurationPolicy | None = None
     library_release_id: str | None = Field(default=None, min_length=1, max_length=200)
     use_wikiskill: bool = Field(default=True, strict=True)
     rendering_engine: Literal['html-svg', 'canvas', 'three'] | None = None
     refinement: JointPlanRefinement | None = None
     staged_revision: JointPlanStagedRevision | None = None
+
+
+class JointPlanCreativeRetry(Fields):
+    creative_retry_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    shelve_script_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
 class JointPlanTechnicalRetry(Fields):
@@ -1592,15 +1599,26 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     async def invalid_request(request, exc):
         return JSONResponse({'detail': {'code': 'invalid_request', 'message': '请检查输入字段和长度。'}}, status_code=422)
 
+    def dispatchers_healthy(*, readiness=False):
+        if not background:
+            return True
+        if workflow.gateway is not None and not workflow.healthy(readiness=readiness):
+            return False
+        if joint_plan_workflow.gateway is not None or any(joint_plan_workflow.staged_gateways.values()):
+            return joint_plan_workflow.healthy(readiness=readiness)
+        return True
+
     @app.get('/healthz')
     def health():
+        if not dispatchers_healthy():
+            return JSONResponse({'status': 'unhealthy'}, status_code=503)
         return {'status': 'ok'}
 
     @app.get('/readyz')
     def ready():
         # Readiness is local: never spend model calls or depend on an upstream
         # network round trip. mode=rw refuses to recreate a missing database.
-        if gateway is None:
+        if gateway is None or not dispatchers_healthy(readiness=True):
             return JSONResponse({'status': 'not_ready'}, status_code=503)
         try:
             with closing(sqlite3.connect(Path(store.path).as_uri() + '?mode=rw', uri=True, timeout=1)) as db:
@@ -1634,7 +1652,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                     staged_silent_joint_plan_enabled=silent_planning_available(),
                     production_runs_enabled=production_run_workflow.enabled,
                     production_refinement_enabled=refinement_workflow.enabled,
-                    production_run_max_seconds=MAX_FILM_SECONDS if film_creation is not None or scene_space_adapter is not None else None,
+                    production_run_max_seconds=(MAX_FILM_SECONDS if film_creation is not None else
+                        SILENT_MAX_SECONDS if scene_space_adapter is not None else None),
                     scene_space_production=bool(scene_space_adapter is not None and scene_space_adapter.enabled),
                     motion_enabled=motion_gate, motion_configured=motion_gate and motion_gateway is not None,
                     process_enabled=process_gate, process_configured=process_gate and process_gateway is not None,
@@ -1763,9 +1782,10 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             if locked_facts != existing_facts:
                 values['workflow_brief_locked_facts'] = locked_facts
             if 'duration_range_seconds' in body.model_fields_set:
-                from .hyperframes_film_limits import MAX_SECONDS
                 bounds = body.duration_range_seconds
-                if bounds is not None and not 0 < bounds[0] <= bounds[1] <= MAX_SECONDS:
+                mode = values.get('workflow_brief_audio_mode', project.get('workflow_brief_audio_mode'))
+                upper = SILENT_MAX_SECONDS if mode == 'silent' else MAX_FILM_SECONDS
+                if bounds is not None and not 0 < bounds[0] <= bounds[1] <= upper:
                     raise ServiceError('joint_plan_brief_duration_range_invalid', 422)
                 if bounds is not None or 'workflow_brief_duration_range_seconds' in project:
                     values['workflow_brief_duration_range_seconds'] = list(bounds) if bounds is not None else None
@@ -1786,9 +1806,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 and all(key == 'workflow_brief_visual_cast' or project.get(key, '') == value
                         for key, value in values.items()))
             if visual_only:
-                latest = db.execute('SELECT document FROM joint_plan_operations WHERE owner=? AND project_id=? '
-                                    'ORDER BY rowid DESC LIMIT 1', (owner, project_id)).fetchone()
-                source = json.loads(latest['document']) if latest else None
+                source = joint_plan_store._latest_operation(db, owner, project_id)
                 if source and source.get('staged', {}).get('recording_first', {}).get('status') == 'confirmed':
                     raise ServiceError('joint_plan_visual_cast_requires_visual_planning', 409)
             if changed:
@@ -2713,6 +2731,18 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                                body: JointPlanStepReview, owner=Depends(human_mutation)):
         return joint_plan_store.review_creative_step(owner, operation_id, step, body.model_dump(exclude_none=True))
 
+    @app.get('/api/joint-plan-operations/{operation_id}/creative-retry')
+    @app.get('/api/v1/joint-plan-operations/{operation_id}/creative-retry')
+    def creative_retry_options(operation_id: str, owner=Depends(identity)):
+        return joint_plan_store.creative_retry_options(owner, operation_id)
+
+    @app.post('/api/joint-plan-operations/{operation_id}/retry-creative', status_code=202)
+    @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-creative', status_code=202)
+    def retry_creative_plan(operation_id: str, body: JointPlanCreativeRetry, owner=Depends(human_mutation)):
+        joint_plan_workflow.require_gateway()
+        return joint_plan_store.retry_creative(owner, operation_id, body.model_dump(exclude_none=True),
+                                              gateway=staged_independent_gateway)
+
     @app.post('/api/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
     @app.post('/api/v1/joint-plan-operations/{operation_id}/retry-technical', status_code=202)
     def retry_technical_plan(operation_id: str, body: JointPlanTechnicalRetry, owner=Depends(human_mutation)):
@@ -2731,6 +2761,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     @app.post('/api/v1/joint-plan-operations/{operation_id}/recording-first')
     def recording_action(operation_id: str, body: RecordingAction, owner=Depends(human_mutation)):
         return joint_plan_store.recording_action(owner, operation_id, body.model_dump(exclude_none=True))
+
+    @app.get('/api/joint-plan-operations/{operation_id}/recording-preview/{checksum}')
+    @app.get('/api/v1/joint-plan-operations/{operation_id}/recording-preview/{checksum}')
+    def candidate_preview(operation_id: str, checksum: str, owner=Depends(identity)):
+        return Response(content=joint_plan_store.candidate_preview(owner, operation_id, checksum),
+                        media_type='audio/wav', headers={'Cache-Control': 'private, no-store'})
 
     @app.get('/api/joint-plan-operations/{operation_id}/recordings/{unit_id}')
     @app.get('/api/v1/joint-plan-operations/{operation_id}/recordings/{unit_id}')

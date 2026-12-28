@@ -1,21 +1,19 @@
 """Durable joint_plan jobs, with one paid submit and bounded cancellation."""
 from __future__ import annotations
 
-import logging
-import threading
 import time
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video_joint_plan_staged_contract import CREATIVE_PARTIAL_REASONS
 from .joint_plan_store import ACTIVE, stage_dispatch_id, stage_route
 from .joint_plan_editorial_review import JointPlanEditorialReview, EDITORIAL_TRANSPORT_ERRORS
+from .reconciliation import ReconciliationLoop, active_agent_status
 
 
-LOG = logging.getLogger(__name__)
 CANCEL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
 
 
-class JointPlanWorkflow:
+class JointPlanWorkflow(ReconciliationLoop):
     def __init__(self, store, gateway=None, *, enabled=False, method_adapter=None, resource_planner=None,
                  editorial_gateway=None, staged_creative_gateway=None, staged_technical_gateway=None,
                  staged_independent_gateway=None):
@@ -28,9 +26,7 @@ class JointPlanWorkflow:
         self.staged_independent_gateway = staged_independent_gateway
         self.editorial_review = (JointPlanEditorialReview(store, editorial_gateway)
                                  if editorial_gateway is not None else None)
-        self.lock = threading.Lock()
-        self.stopping = threading.Event()
-        self.thread = None
+        super().__init__('video-joint-plan-reconcile')
 
     @property
     def configured(self):
@@ -55,19 +51,8 @@ class JointPlanWorkflow:
 
     def start(self):
         # Disabling new admission must still drain already admitted jobs.
-        if (self.gateway is not None or any(self.staged_gateways.values())) and self.thread is None:
-            self.thread = threading.Thread(target=self._run, name='video-joint-plan-reconcile', daemon=True)
-            self.thread.start()
-
-    def stop(self):
-        self.stopping.set()
-        if self.thread:
-            self.thread.join(timeout=12)
-
-    def _run(self):
-        while not self.stopping.is_set():
-            self.tick()
-            self.stopping.wait(2)
+        if self.gateway is not None or any(self.staged_gateways.values()):
+            super().start()
 
     def tick(self):
         if not self.lock.acquire(blocking=False):
@@ -103,8 +88,8 @@ class JointPlanWorkflow:
                     else:
                         self.store.update_operation(op['id'], expected_stage=expected_stage,
                                                     expected_dispatch_id=expected_dispatch, status='failed', error=exc.code)
-                except Exception:
-                    LOG.exception('JointPlan reconciliation failed: %s', op['id'])
+                except Exception as exc:
+                    self._log_error('operation', exc)
                     self.store.update_operation(op['id'], expected_stage=op.get('staged', {}).get('phase'),
                                                 expected_dispatch_id=stage_dispatch_id(op), error='reconciliation_failed')
         finally:
@@ -270,4 +255,4 @@ class JointPlanWorkflow:
                         return
                     raise
         else:
-            update(status='running', error=None)
+            update(status=active_agent_status(state), error=None)

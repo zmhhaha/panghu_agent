@@ -78,13 +78,13 @@ def test_policy_is_a_release_owned_new_default_and_old_release_is_unmodified(tmp
 
 
 @pytest.mark.parametrize('frames,old,new', [(1, 600, 3600), (840, 600, 3600),
-    (1440, 600, 3600), (1441, 10800, 10800), (7200, 10800, 10800)])
+    (1440, 600, 3600), (1441, 10800, 10800), (7200, 10800, 10800), (14400, 10800, 10800)])
 def test_new_policy_and_old_frozen_timeout_have_separate_boundaries(frames, old, new):
     assert render_timeout(frames) == ordinary_render_timeout(frames) == old
     assert ordinary_render_timeout(frames, policy()) == new
 
 
-@pytest.mark.parametrize('frames', [0, 7201, True, 840.0])
+@pytest.mark.parametrize('frames', [0, 14401, True, 840.0])
 def test_new_budget_cannot_be_obtained_from_an_invalid_film_clock(frames):
     with pytest.raises(ServiceError, match='film_capture_policy_invalid'):
         ordinary_render_timeout(frames, policy())

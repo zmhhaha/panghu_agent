@@ -4,6 +4,7 @@ import {existsSync,lstatSync} from 'node:fs';
 import {isAbsolute,dirname,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 
+export const maxFilmFrames=600*24;
 const check=(value,code)=>{if(!value)throw Error(code);};
 export async function createFilmPngEncoder({ffmpegPath,audioInput,outputPath,width,height,frameCount,
  maxMediaBytes=128*1024*1024}={}){
@@ -12,7 +13,7 @@ export async function createFilmPngEncoder({ffmpegPath,audioInput,outputPath,wid
  check(dirname(resolve(audioInput))===dirname(resolve(outputPath))&&!existsSync(outputPath),'film_stream_output_invalid');
  check(Number.isInteger(width)&&width>0&&width<=1920&&width%2===0
   &&Number.isInteger(height)&&height>0&&height<=1080&&height%2===0
-  &&Number.isInteger(frameCount)&&frameCount>0&&frameCount<=7200,'film_stream_dimensions_invalid');
+  &&Number.isInteger(frameCount)&&frameCount>0&&frameCount<=maxFilmFrames,'film_stream_dimensions_invalid');
  check(Number.isInteger(maxMediaBytes)&&maxMediaBytes>0&&maxMediaBytes<=128*1024*1024,'film_stream_media_budget');
  const child=spawn(ffmpegPath,['-hide_banner','-loglevel','error','-nostdin','-n','-threads','1','-filter_threads','1',
   '-f','image2pipe','-framerate','24','-vcodec','png','-i','pipe:0','-i',audioInput,

@@ -19,7 +19,7 @@ from agent_service.profiles.video_joint_plan_silent_contract import (
 from agent_service.profiles.video_references import reference_urls
 from agent_service.video_shot_objective import validate_spatial_review
 
-from .hyperframes_film_limits import FPS, MAX_FRAMES
+from .hyperframes_film_limits import FPS, SILENT_MAX_SECONDS
 from .production_resource_stage import production_plan
 from .spatial_rendering_route import planning_admission
 from .staged_plan_facts import build_staged_fact_review
@@ -44,7 +44,7 @@ def _input(value):
              and brief['audio_mode'] == 'silent', 'joint_plan_silent_brief_required')
     limits = brief['duration_range_frames']
     _require(type(limits) is list and len(limits) == 2 and all(type(bound) is int for bound in limits)
-             and 1 <= limits[0] <= limits[1] <= MAX_FRAMES, 'joint_plan_silent_duration_range_invalid')
+             and 1 <= limits[0] <= limits[1] <= SILENT_MAX_SECONDS * FPS, 'joint_plan_silent_duration_range_invalid')
     capabilities = value['rendering_capabilities']
     _require(type(capabilities) is dict and type(capabilities.get('available_engines')) is list
              and type(capabilities.get('routes')) is list and len(capabilities['routes']) <= 12,

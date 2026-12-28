@@ -20,7 +20,7 @@ from .audio_store import narration_binding, speech_options
 from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
-from .hyperframes_film_limits import MAX_SECONDS, ordinary_render_timeout
+from .hyperframes_film_limits import MAX_SECONDS, SILENT_MAX_SECONDS, ordinary_render_timeout
 from . import production_shot_scope as shot_scope
 from . import production_timeline
 from .staged_narration_cues import DEFAULT_DURATION_TOLERANCE, compare_recording_duration, resolve_recording_cues
@@ -1725,7 +1725,10 @@ class ProductionRunStore:
                         for scene in frozen['scenes']), 'invalid_production_run_timing')
                     planned_seconds = (silent_handoff['frame_count'] / 24 if silent_handoff is not None else
                         sum(math.ceil(scene['duration_seconds'] * 24) for scene in frozen['scenes']) / 24)
-                require(recording_first or max(planned_seconds, pause_seconds) <= configuration['max_seconds'],
+                production_limit = configuration['max_seconds']
+                if audio_mode == 'silent':
+                    production_limit = min(production_limit, SILENT_MAX_SECONDS)
+                require(recording_first or max(planned_seconds, pause_seconds) <= production_limit,
                     'production_run_film_plan_too_long', 422)
             run = dict(id=str(uuid4()), owner=owner, project_id=project_id, request_key=idem,
                 joint_plan_version_id=head['version_id'], voice=frozen['provider']['voice'],

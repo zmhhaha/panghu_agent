@@ -77,7 +77,9 @@ def normalize_holds(segment):
 def _frame_count(audio_seconds, holds):
     total = audio_seconds + sum(hold['seconds'] for hold in holds)
     require(total <= MAX_SEGMENT_SECONDS, 'production_timeline_segment_too_long')
-    return int((Decimal(str(total)) * FPS).to_integral_value(rounding=ROUND_CEILING))
+    # A whole-frame pause such as 11/24 can round a few ulps above its boundary.
+    frames = Decimal(str(total)) * FPS
+    return max(1, int((frames - Decimal('1e-10')).to_integral_value(rounding=ROUND_CEILING)))
 
 
 def _policy(value):

@@ -18,13 +18,14 @@ function png(color){const chunk=(name,data)=>{const n=Buffer.from(name),length=B
  const header=Buffer.alloc(13);header.writeUInt32BE(64,0);header.writeUInt32BE(36,4);header[8]=8;header[9]=2;
  const pixels=Buffer.concat(Array.from({length:36},()=>Buffer.concat([Buffer.from([0]),Buffer.from(Array.from({length:64},()=>color).flat())])));
  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);}
-function fixture(){const root=mkdtempSync(join(process.env.PANGHU_TEST_TEMP||tmpdir(),'film-stream-'));
+function fixture(seconds=1){const root=mkdtempSync(join(process.env.PANGHU_TEST_TEMP||tmpdir(),'film-stream-'));
  const audio=join(root,'delivery.wav'),output=join(root,'film.mp4'),head=Buffer.alloc(44),data=Buffer.alloc(48000*4);
- head.write('RIFF',0);head.writeUInt32LE(data.length+36,4);head.write('WAVEfmt ',8);head.writeUInt32LE(16,16);
+ head.write('RIFF',0);head.writeUInt32LE(data.length*seconds+36,4);head.write('WAVEfmt ',8);head.writeUInt32LE(16,16);
  head.writeUInt16LE(1,20);head.writeUInt16LE(2,22);head.writeUInt32LE(48000,24);head.writeUInt32LE(48000*4,28);
- head.writeUInt16LE(4,32);head.writeUInt16LE(16,34);head.write('data',36);head.writeUInt32LE(data.length,40);
- writeFileSync(audio,Buffer.concat([head,data]));
- return {root,audio,output,options:{ffmpegPath:ffmpeg,audioInput:audio,outputPath:output,width:64,height:36,frameCount:24}};}
+ head.writeUInt16LE(4,32);head.writeUInt16LE(16,34);head.write('data',36);head.writeUInt32LE(data.length*seconds,40);
+ writeFileSync(audio,head);
+ for(let i=0;i<seconds;i++)writeFileSync(audio,data,{flag:'a'});
+ return {root,audio,output,options:{ffmpegPath:ffmpeg,audioInput:audio,outputPath:output,width:64,height:36,frameCount:24*seconds}};}
 
 test('one backpressured stream produces one complete dynamic video with no frame files',{skip:!ffmpeg||!ffprobe},async()=>{
  const f=fixture();try{
@@ -67,9 +68,27 @@ test('invalid PNG geometry cannot be queued to the encoder',{skip:!ffmpeg},async
  }finally{rmSync(f.root,{recursive:true,force:true});}
 });
 
+for(const seconds of [301,600])test('stream encoder accepts '+seconds+' seconds on the 24 fps clock',
+ {skip:!ffmpeg||!ffprobe},async()=>{
+ const f=fixture(seconds);
+ try{
+  const encoder=await createFilmPngEncoder(f.options);
+  const raw=png([40,72,140]);
+  for(let i=0;i<seconds*24;i++)await encoder.write(raw);
+  const report=await encoder.finish();
+  assert.equal(report.frame_count,seconds*24);
+  assert.equal(report.peak_pending_frames,1);
+  const info=spawnSync(ffprobe,['-v','error','-show_streams','-of','json',f.output],{encoding:'utf8'});
+  assert.equal(info.status,0);
+  const streams=JSON.parse(info.stdout).streams;
+  assert.equal(Number(streams.find(s=>s.codec_type==='video').nb_frames),seconds*24);
+  assert.equal(Number(streams.find(s=>s.codec_type==='audio').duration),seconds);
+ }finally{rmSync(f.root,{recursive:true,force:true});}
+});
+
 test('unbounded frame counts and viewports are rejected before an output is created',{skip:!ffmpeg},async()=>{
  const f=fixture();try{
-  for(const change of [{frameCount:7201},{width:1922},{height:1082}]){
+  for(const change of [{frameCount:14401},{width:1922},{height:1082}]){
    await assert.rejects(createFilmPngEncoder({...f.options,...change}),/dimensions_invalid/);
    assert.equal(existsSync(f.output),false);
   }

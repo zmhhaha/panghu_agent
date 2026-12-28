@@ -21,7 +21,7 @@ from .hyperframes_film_browser import HOST_NAMES, MAX_BUNDLE_BYTES, verify_film_
 from .hyperframes_film_project import MAX_FILES as PROJECT_FILES, MAX_MODULES
 from .motion_snapshot import _runtime
 from .hyperframes_film_audio import _schedule, audio_window_has_narration
-from .hyperframes_film_limits import MAX_FRAMES, frozen_capture_mode, capture_timeout_cap, film_frame_range
+from .hyperframes_film_limits import film_frame_limit, frozen_capture_mode, capture_timeout_cap, film_frame_range
 
 SCHEMA = 'video.hyperframes-film-execution-snapshot.v1'
 TRANSPORT_SCHEMA = 'video.hyperframes-film-archive.v1'
@@ -98,7 +98,7 @@ def _bundle(files, checksum, runtime, hosts):
         'hyperframes_film_snapshot_host_mismatch', 409)
     # Capture mode is frozen by the trusted browser compiler, independently of
     # duration. Historical bundles retain their original compiled behavior.
-    require(0 < project['clock']['frame_count'] <= MAX_FRAMES,
+    require(0 < project['clock']['frame_count'] <= film_frame_limit(project),
             'hyperframes_film_snapshot_duration_budget')
     require(frozen_capture_mode(bundle['root_config'], project['clock']['frame_count']) is not None,
         'hyperframes_film_snapshot_capture_mode_invalid')

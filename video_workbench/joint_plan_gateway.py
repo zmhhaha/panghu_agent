@@ -32,6 +32,7 @@ from agent_service.profiles.video_joint_plan_skills import VideoJointPlanSkillsP
 
 PROFILE = 'video.joint-plan.v3'
 INPUT_NAME, INPUT_ROLE, RESULT_NAME = 'joint-plan-input.json', 'joint_plan_input', 'joint-plan-result.json'
+WRITING_STEP_TIMEOUT_SECONDS = 1200
 
 
 def _require(condition, code='joint_plan_agent_protocol_invalid', status=502):
@@ -335,6 +336,9 @@ class StagedJointPlanCreativeStepGateway(StagedJointPlanCreativeGateway):
     def _submission_timeout(self, document):
         if document['step'] == 'storyboard':
             return JOINT_PLAN_TIMEOUT_SECONDS
+        if document['step'] in ('script', 'narration'):
+            # Includes writer shutdown and publication of the validated result.
+            return WRITING_STEP_TIMEOUT_SECONDS
         return super()._submission_timeout(document)
 
     @staticmethod

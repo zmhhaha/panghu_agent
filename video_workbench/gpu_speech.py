@@ -70,7 +70,7 @@ def _fetch(client, path, *, payload=None, audio=False):
 
 
 def exchange(*, request_id: str, text: str, speaker: str, job_id: str | None,
-             instruction: str = '') -> dict:
+             instruction: str = '', seed: int = 42) -> dict:
     """Submit exactly the frozen inputs, or poll a previously bound job once."""
     if job_id is not None and not _JOB.fullmatch(job_id):
         raise ServiceError('gpu_queue_job_invalid', 409)
@@ -79,7 +79,7 @@ def exchange(*, request_id: str, text: str, speaker: str, job_id: str | None,
         with httpx.Client(base_url=url + '/v1/', timeout=6, follow_redirects=False, trust_env=False,
                           headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity'}) as client:
             if job_id is None:
-                task = dict(model=MODEL, speaker=speaker, text=text, instruction=instruction, seed=42)
+                task = dict(model=MODEL, speaker=speaker, text=text, instruction=instruction, seed=seed)
                 job = _fetch(client, 'jobs', payload=dict(request_id=request_id, task=task))
             else:
                 job = _fetch(client, 'jobs/' + job_id)

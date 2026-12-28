@@ -162,7 +162,9 @@ class ProjectCatalog:
                         FROM production_runs WHERE project_id=? AND owner=? ORDER BY rowid DESC LIMIT 1""",
                         (key, owner)).fetchone()
                     planning = db.execute("""SELECT json_extract(document,'$.staged.recording_first.status')
-                        FROM joint_plan_operations WHERE project_id=? AND owner=? ORDER BY rowid DESC LIMIT 1""",
+                        FROM joint_plan_operations WHERE project_id=? AND owner=?
+                        ORDER BY coalesce(json_extract(document,'$.retry_started_at'),
+                                          json_extract(document,'$.created_at')) DESC, rowid DESC LIMIT 1""",
                         (key, owner)).fetchone()
                     summary.update(stage=_stage(project, latest, planning))
                 else:

@@ -207,7 +207,21 @@ def test_execution_budget_upper_bound_keeps_legacy_short_snapshot_limit(duration
             S.freeze_film_execution_snapshot(files,**options)
 
 
-def test_long_duration_is_bounded_before_execution():
+@pytest.mark.parametrize('duration', [301, 600])
+def test_recorded_film_accepts_ten_minutes_on_the_streaming_clock(duration):
+    from video_workbench.hyperframes_film_limits import MAX_FRAMES, film_frame_range
+    durations = (60,) * (duration // 60) + ((duration % 60,) if duration % 60 else ())
+    files, checksum, release = long_bundle(durations, narrated=True)
+    snapshot = S.freeze_film_execution_snapshot(files, expected_bundle_sha256=checksum,
+        project_revision=1, production_run_id='recorded-long-film', timeout_seconds=10800, **release)
+    assert snapshot['clock']['frame_count'] == duration * 24
+    assert S.decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=snapshot['sha256'], **release) == files
+    assert MAX_FRAMES == 14400
+    with pytest.raises(ServiceError, match='frame_window_invalid'):
+        film_frame_range(MAX_FRAMES + 1)
+
+
+def test_silent_duration_remains_bounded_before_execution():
     files,checksum,release=long_bundle((60,60,60,60,60,1))
     with pytest.raises(ServiceError,match='duration_budget'):
         S.freeze_film_execution_snapshot(files,expected_bundle_sha256=checksum,

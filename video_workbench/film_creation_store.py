@@ -33,7 +33,7 @@ from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
 from .motion import estimated_alignment
 from .motion_snapshot import _audio
 from .production_film_context import freeze_production_inputs, shot_objective
-from .hyperframes_film_limits import MAX_SECONDS
+from .hyperframes_film_limits import MAX_SECONDS, SILENT_MAX_SECONDS
 
 ACTIVE = frozenset({'queued', 'submitting', 'running', 'cancelling'})
 TERMINAL = frozenset({'completed', 'failed', 'needs_input', 'cancelled', 'timed_out'})
@@ -560,7 +560,9 @@ class FilmCreationStore:
                 and row['leading_silence_seconds'] == (0 if silent else scene['leading_seconds'])
                 and abs(row['end_seconds'] - row['start_seconds'] - duration) < 1e-8,
                 'film_creation_project_binding_mismatch', 409)
-        require(film['total_seconds'] <= MAX_SECONDS, 'film_creation_duration_budget', 422)
+        maximum = SILENT_MAX_SECONDS if all(row.get('clock_source') == 'silent'
+                                             for row in film['scenes']) else MAX_SECONDS
+        require(film['total_seconds'] <= maximum, 'film_creation_duration_budget', 422)
         return project, film
 
     def _recordings(self, db, project, film):

@@ -8,12 +8,28 @@ export const recordingStatus = {
 const unitStatus = { pending: '待录制', recording: '录制中', waiting_alignment: '待对齐', aligning: '对齐中', aligned: '已对齐',
   manual_required: '待人工处理', failed: '未完成', confirmed: '已确认' };
 const qwen = 'Qwen3-TTS-12Hz-1.7B-CustomVoice';
+const maxFilmSeconds = 600;
+const styles = new Map([['conversational', '自然讲述'], ['neutral', '平稳解说'], ['lively', '活泼讲述']]);
+const warningLabels = new Map([
+  ['pitch_shift', '音高变化较大'], ['spectrum_shift', '音色变化较大'],
+  ['quiet_signal', '录音电平偏低'], ['peak_limited', '峰值限制了响度调整'],
+  ['unmeasured', '本段未完成声音测量'],
+]);
+const gpuTextLimit = 240;
+const gpuWarningThreshold = 160;
+export function gpuTextGuide({ limit = gpuTextLimit, warning_threshold = gpuWarningThreshold }) {
+  return `每段建议 80～${warning_threshold} 个字符、15～45 秒，最多 ${limit} 个字符，单段音频最长 60 秒。`;
+}
+
+export function longTextNotice(positions, threshold = gpuWarningThreshold) {
+  return `第 ${positions.join('、')} 段超过 ${threshold} 个字符，仍可录制。建议试听时检查句尾和语速。`;
+}
 const speakers = new Map([
   ['Vivian', '明亮女声'], ['Serena', '温柔女声'], ['Uncle_Fu', '低沉男声'],
   ['Dylan', '北京男声'], ['Eric', '成都男声'], ['Ryan', '英语男声'],
   ['Aiden', '美式男声'], ['Ono_Anna', '日语女声'], ['Sohee', '韩语女声'],
 ]);
-const providerLabel = model => model === qwen ? 'Qwen3-TTS · 本地 GPU' : model === 'kokoro-rk3588' ? 'Kokoro · 集群' : model;
+export const providerLabel = model => model === qwen ? 'Qwen3-TTS · 本地 GPU' : model === 'kokoro-rk3588' ? 'Kokoro · 集群' : model;
 const voiceLabel = name => speakers.has(name) ? name + ' · ' + speakers.get(name) : name;
 const pendingLabel = unit => unit.status !== 'waiting_gpu' ? unitStatus[unit.status] ?? '待处理'
   : ({ queued: '等待 GPU 接单', running: 'GPU 正在合成', offline: '等待 GPU 队列恢复' })[unit.gpu_state] ?? '等待 GPU 回传';
@@ -22,8 +38,9 @@ export function recordingLabel(recording) {
   return recording.status === 'recording' && waiting ? pendingLabel(waiting) : recordingStatus[recording.status] ?? '配音与对齐';
 }
 const errors = {
-  candidate_gpu_text_too_long: '每段播读文本最多 160 个字符，请退回文稿重新分段。',
+  candidate_gpu_text_too_long: `每段播读文本最多 ${gpuTextLimit} 个字符，请先精简超限段落。`,
   candidate_gpu_text_invalid: '播读文本含有不支持的字符，请检查后重新提交。',
+  speech_invalid_input: '请检查旁白内容和读音标注。',
   candidate_gpu_instruction_invalid: '请检查语气要求，每段最多 300 个字符。',
   candidate_gpu_settings_invalid: '请重新选择 Qwen3-TTS 音色，语速固定为 1 倍。',
   candidate_speech_unavailable: '配音服务暂时不可用，请稍后查看进度。',
@@ -44,13 +61,15 @@ export function recordingAvailable(context) {
 
 export function recordingOptions(draft) {
   if (!draft.recording_first) return {};
+  const options = { recording_first: true };
+  if (draft.recording_model) options.recording_model = draft.recording_model;
   const mode = draft.duration_mode;
-  if (!mode) return { recording_first: true };
+  if (!mode) return options;
   const value = Number(draft.duration_seconds);
-  if (!['target', 'maximum'].includes(mode) || !Number.isInteger(value) || value < 1 || value > 3600) {
-    throw new Error('请填写 1 至 3600 的整秒时长。');
+  if (!['target', 'maximum'].includes(mode) || !Number.isInteger(value) || value < 1 || value > maxFilmSeconds) {
+    throw new Error('请填写 1 至 600 的整秒时长。');
   }
-  return { recording_first: true, duration_policy: Object.freeze({ mode, seconds: value }) };
+  return { ...options, duration_policy: Object.freeze({ mode, seconds: value }) };
 }
 
 export function createRecordingReview({ document, submit, refresh, onError }) {
@@ -309,6 +328,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
   function render(projectId, operation, recording, editable, enabled, canRevoke = false, preview = null) {
     const invalidGrant = invalidRecordingGrant(recording);
     const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status, recording?.providers,
+      recording?.preview_url, recording?.narration_style, recording?.duration_check,
       editable, enabled, canRevoke, invalidGrant, preview?.source,
       preview?.shots.map(s => [s.shot_id, s.segment_id, s.start_seconds, s.end_seconds, s.cue])]);
     if (signature === key) return;
@@ -397,7 +417,12 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       panel.append(bar);
     }
     const stats = [];
-    if (Number.isFinite(total)) stats.push('全片 ' + seconds(total));
+    const check = recording.duration_check;
+    const rangeMax = check?.mode === 'hard' ? check.range_seconds?.[1] : null;
+    const maxSeconds = Math.min(maxFilmSeconds, Number.isFinite(rangeMax) ? rangeMax : maxFilmSeconds,
+      policy?.mode === 'maximum' ? policy.seconds : maxFilmSeconds);
+    const exceedsMaximum = Number.isFinite(total) && total > maxSeconds;
+    if (Number.isFinite(total)) stats.push('全片 ' + seconds(total) + '（含停顿）');
     if (Number.isFinite(policy?.seconds)) {
       stats.push((policy.mode === 'maximum' ? '上限 ' : '目标 ') + seconds(policy.seconds));
       const difference = total - policy.seconds;
@@ -405,77 +430,109 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     }
     if (recording.voice && status !== 'ready') stats.push(recording.model === qwen
       ? 'Qwen3-TTS · 默认音色 ' + recording.voice : recording.voice + ' · ' + (recording.speed ?? 1) + ' 倍速');
+    if (recording.model === qwen && styles.has(recording.narration_style)) stats.push(styles.get(recording.narration_style));
     if (stats.length) panel.append(node('p', stats.join(' · '), 'field-note'));
+    if (exceedsMaximum) {
+      panel.append(node('p', '全片含停顿超过 ' + seconds(maxSeconds) + ' 的硬性上限，请缩短文稿或重录。', 'explanation-read-error'));
+    } else if (status !== 'duration_exceeded' && check?.target_warning && policy?.mode !== 'maximum') {
+      const target = Number.isFinite(check.target_seconds) ? '（' + seconds(check.target_seconds) + '）' : '';
+      panel.append(node('p', '比目标时长' + target + '多出 30 秒以上，试听后仍可确认时间轴。', 'field-note'));
+    }
+    const previewPath = '/api/v1/joint-plan-operations/' + encodeURIComponent(operation?.id) +
+      '/recording-preview/' + recording.sha256;
+    if (!invalidGrant && recording.preview_url === previewPath && ['awaiting_confirmation', 'duration_exceeded', 'confirmed'].includes(status)) {
+      panel.append(node('h4', '全片连续试听'), node('p', '可听完整的段落衔接和音量变化，也可以在下方逐段试听。', 'field-note'));
+      player(panel, previewPath, '全片连续试听');
+    }
     const balance = Math.max(0, 54 - (recording.calls ?? 0));
     const sampleBalance = Math.min(balance, 6 - (recording.sample_calls ?? 0));
+    let revisionEngine = null, refreshRevision;
     if (editable && ['ready', 'failed', 'alignment_required', 'awaiting_confirmation', 'duration_exceeded'].includes(status)) {
       const rerun = status !== 'ready';
       const keepReused = !rerun && units.some(u => u.grant_id);
       const group = node(rerun ? 'details' : 'div', null, 'recording-settings');
       if (rerun) group.append(node('summary', '调整配音设置，重录有变化的段落'));
       // Samples change the recording digest but must not wipe unsent role choices.
-      const source = JSON.stringify([projectId, operation.id, recording.model, recording.voice, recording.speed,
+      const source = JSON.stringify([projectId, operation.id, recording.model, recording.voice, recording.speed, recording.narration_style,
         units.map(u => [u.recording_unit_id, u.voice, u.instruction, u.grant_id])]);
       const providers = new Map(recording.providers?.map(item => [item.model, item]));
-      if (!providers.has(recording.model)) providers.set(recording.model, { voice: recording.voice, voices });
-      if (draft?.source !== source || !providers.has(draft.model)) {
-        draft = { source, model: recording.model, choices: new Map() };
-      }
+      if (!recording.providers) providers.set(recording.model, { voice: recording.voice, voices });
+      if (draft?.source !== source) draft = { source, model: recording.model, choices: new Map() };
+      // Keep unavailable selections visible. A refresh must never choose another engine for the user.
+      const engines = [...new Set([...providers.keys(), recording.model, draft.model])];
       const locked = !enabled || keepReused;
       const controls = node('div', null, 'recording-controls');
-      if (providers.size > 1) {
-        const engine = select(group, '配音引擎', [...providers.keys()], draft.model, providerLabel, locked);
+      if (engines.length > 1) {
+        const engine = select(group, '配音引擎', engines, draft.model, providerLabel, locked);
         engine.addEventListener('change', () => {
-          if (locked || signature !== key || !providers.has(engine.value)) return;
+          if (locked || signature !== key || !engines.includes(engine.value)) return;
           draft.model = engine.value;
           settings();
         });
       }
       function settings() {
         controls.replaceChildren();
+        revisionEngine = null;
         const model = draft.model;
         const isGpu = model === qwen;
         const active = model === recording.model;
         const provider = providers.get(model);
-        const available = [...new Set([active && recording.voice, provider.voice, ...provider.voices].filter(Boolean))];
+        if (!provider) {
+          controls.append(node('p', providerLabel(model) + ' 暂不可用。已保留配音选择，请等待恢复或手动切换引擎。', 'explanation-read-error'));
+          refreshRevision?.();
+          return;
+        }
+        const available = [...new Set(provider.voices)];
+        const withSelection = value => value && !available.includes(value) ? [value, ...available] : available;
+        const existingStyle = active && isGpu && styles.has(recording.narration_style) ? recording.narration_style : '';
+        const legacy = active && isGpu && !existingStyle && units.some(unit =>
+          unit.status !== 'pending' || unit.instruction || unit.audio_url);
         if (!draft.choices.has(model)) {
-          draft.choices.set(model, { voice: available[0] ?? '', speed: active && !isGpu ? recording.speed ?? 1 : 1,
-            parts: units.map(u => ({ voice: active && isGpu && u.voice && u.voice !== recording.voice ? u.voice : '',
-              instruction: active && isGpu ? u.instruction ?? '' : '' })) });
+          draft.choices.set(model, { voice: (active && recording.voice) || provider.voice || available[0] || '', speed: active && !isGpu ? recording.speed ?? 1 : 1,
+            style: legacy ? '' : existingStyle || 'conversational',
+            parts: units.map(u => active && isGpu && u.voice && u.voice !== recording.voice ? u.voice : '') });
         }
         const choice = draft.choices.get(model);
         const grid = node('div', null, 'explanation-brief-grid');
-        const voice = select(grid, isGpu ? '默认音色' : '正式配音音色', available, choice.voice, voiceLabel, locked);
+        const voice = select(grid, isGpu ? '默认音色' : '正式配音音色', withSelection(choice.voice), choice.voice, voiceLabel, locked);
         const speed = field(grid, '语速（倍）', node('input'));
         Object.assign(speed, { type: 'number', min: '0.5', max: '2', step: '0.05', value: String(choice.speed),
           disabled: locked || isGpu });
         controls.append(grid);
-        const long = [];
+        const overLimit = [];
         if (isGpu) {
-          controls.append(node('p', '每段用一种音色，播读文本最多 160 个字符。语速固定，可在语气中描述节奏。', 'field-note'));
+          const limit = provider.limit ?? gpuTextLimit;
+          const threshold = provider.warning_threshold ?? gpuWarningThreshold;
+          const warnings = [];
+          const style = select(grid, '全片讲述风格', legacy ? ['', ...styles.keys()] : [...styles.keys()],
+            choice.style, value => styles.get(value) ?? '保留原有语气', locked);
+          style.addEventListener('change', () => { choice.style = style.value; validate(); });
+          controls.append(node('p', gpuTextGuide(provider) + '全片统一讲述风格与语速。只有不同角色需要单独选音色。', 'field-note'));
+          if (legacy) controls.append(node('p', '保留原有语气时沿用分段设置。切换到统一风格后，提交时会重录受影响的段落。', 'field-note'));
           const parts = node('details', null, 'joint-plan-method');
-          parts.open = units.length <= 3 || choice.parts.some(p => p.voice || p.instruction);
-          parts.append(node('summary', '分配角色音色与语气 · ' + units.length + ' 段'));
+          parts.open = choice.parts.some(Boolean);
+          parts.append(node('summary', '高级设置 · 分配角色音色（' + units.length + ' 段）'));
           units.forEach((unit, i) => {
             const role = choice.parts[i];
             const title = '第 ' + (i + 1) + ' 段';
-            if (unit.spoken_length > 160) long.push(i + 1);
+            if (unit.spoken_length > limit) overLimit.push(i + 1);
+            else if (unit.spoken_length > threshold) warnings.push(i + 1);
             const row = node('div', null, 'recording-role');
             row.append(node('p', title + ' · ' + unit.narration, 'preserve-whitespace'));
-            const actor = select(row, title + '音色', ['', ...available], role.voice,
+            const actor = select(row, title + '音色', ['', ...withSelection(role)], role,
               name => name ? voiceLabel(name) : '使用默认音色', locked);
-            const tone = field(row, title + '语气（选填）', node('input'));
-            Object.assign(tone, { type: 'text', maxLength: 300, value: role.instruction, disabled: locked,
-              placeholder: '如，先惊讶再疑惑，尾音上扬' });
-            actor.addEventListener('change', () => { role.voice = actor.value; validate(); });
-            tone.addEventListener('input', () => { role.instruction = tone.value.trim(); validate(); });
+            actor.addEventListener('change', () => { choice.parts[i] = actor.value; validate(); });
             parts.append(row);
           });
           controls.append(parts);
-          if (long.length) controls.append(node('p', '第 ' + long.join('、') +
-            ' 段播读文本超过 160 个字符，请退回文稿重新分段。', 'explanation-read-error'));
+          if (warnings.length) controls.append(node('p', longTextNotice(warnings, threshold), 'field-note'));
+          if (overLimit.length) controls.append(node('p', '第 ' + overLimit.join('、') +
+            ` 段播读文本超过 ${limit} 个字符，请退回文稿精简超限段落。`, 'explanation-read-error'));
         }
-        const explicit = !active || isGpu ? { model } : {};
+        const explicit = () => ({
+          ...(!active || isGpu ? { model } : {}),
+          ...(isGpu && choice.style ? { narration_style: choice.style } : {}),
+        });
         if (available.length >= 2) {
           const picker = node('details', null, 'joint-plan-method');
           picker.append(node('summary', '音色小样 · 选 2 至 3 种（剩余 ' + sampleBalance + ' 次，计入语音额度）'));
@@ -487,7 +544,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
           });
           picker.append(options);
           const chosen = () => inputs.filter(box => box.checked).map(box => box.value);
-          const sample = command(picker, '生成小样', 'sample', () => ({ ...explicit, voices: chosen() }));
+          const sample = command(picker, '生成小样', 'sample', () => ({ ...explicit(), voices: chosen() }));
           const update = () => {
             const count = chosen().length;
             sample.disabled = !enabled || count < 2 || count > Math.min(3, sampleBalance);
@@ -496,24 +553,33 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
           update();
           controls.append(picker);
         }
-        const usage = node('p', null, 'field-note');
-        controls.append(usage);
-        const overrides = name => Object.fromEntries(units.flatMap((unit, i) =>
-          choice.parts[i][name] ? [[unit.segment_id, choice.parts[i][name]]] : []));
+        const usage = node('p', null, 'field-note'), voiceError = node('p', null, 'explanation-read-error');
+        controls.append(usage, voiceError);
+        const overrides = () => Object.fromEntries(units.flatMap((unit, i) =>
+          choice.parts[i] ? [[unit.segment_id, choice.parts[i]]] : []));
         const start = command(controls, rerun ? '重录有变化的段落' : keepReused ? '仅录制待录段落' : '开始配音',
-          'start', () => keepReused ? {} : ({ ...explicit, ...(voice.value ? { voice: voice.value } : {}),
+          'start', () => keepReused ? {} : ({ ...explicit(), ...(voice.value ? { voice: voice.value } : {}),
             speed: isGpu ? 1 : Number(speed.value),
-            ...(isGpu ? { segment_voices: overrides('voice'), segment_instructions: overrides('instruction') } : {}),
+            ...(isGpu ? { segment_voices: overrides() } : {}),
           }), true);
         function validate() {
+          if (draft.model !== model) return;
           choice.voice = voice.value;
           choice.speed = Number(speed.value);
+          if (isGpu && !active && overLimit.length && !rerun && !keepReused
+              && !recording.calls && units.every(unit => unit.status === 'pending')) {
+            revisionEngine = { model, voice: available.includes(choice.voice) ? choice.voice : null };
+          }
+          refreshRevision?.();
+          const invalidVoice = !available.includes(choice.voice)
+            || choice.parts.some(role => role && !available.includes(role));
+          voiceError.textContent = invalidVoice ? '所选音色暂不可用，请检查默认音色和各段音色。' : '';
           const pending = units.filter((u, i) => u.status === 'pending' || !keepReused && (!active
-            || choice.speed !== recording.speed || (choice.parts[i].voice || choice.voice) !== (u.voice || recording.voice)
-            || isGpu && choice.parts[i].instruction !== (u.instruction ?? ''))).length;
+            || choice.speed !== recording.speed || (choice.parts[i] || choice.voice) !== (u.voice || recording.voice)
+            || isGpu && choice.style !== existingStyle)).length;
           usage.textContent = '预计录制 ' + pending + ' 段 · 剩余语音额度 ' + balance + ' 次';
-          start.disabled = !enabled || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
-            || !(choice.speed >= .5 && choice.speed <= 2) || long.length > 0;
+          start.disabled = !enabled || invalidVoice || pending > balance || (rerun && !pending) || (keepReused && invalidGrant)
+            || !(choice.speed >= .5 && choice.speed <= 2) || overLimit.length > 0;
         }
         voice.addEventListener('change', validate);
         speed.addEventListener('input', validate);
@@ -535,6 +601,10 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       if (recording.model === qwen && unit.voice) info.push(unit.voice);
       if (Number.isFinite(unit.estimated_seconds)) info.push('估时 ' + seconds(unit.estimated_seconds));
       if (Number.isFinite(unit.duration_seconds)) info.push('实录 ' + seconds(unit.duration_seconds));
+      if (Number.isFinite(unit.pause_before_seconds) && unit.pause_before_seconds > 0) info.push('段前补停顿 ' + seconds(unit.pause_before_seconds));
+      if (Number.isFinite(unit.pause_after_seconds) && unit.pause_after_seconds > 0) info.push('段后补停顿 ' + seconds(unit.pause_after_seconds));
+      if (Number.isFinite(unit.mix_gain_db)) info.push('混音增益 ' + (unit.mix_gain_db > 0 ? '+' : '') +
+        Math.round(unit.mix_gain_db * 100) / 100 + ' dB');
       if (unit.warning) info.push('估时偏差超过 15%');
       if (unit.status === 'aligned' || unit.status === 'confirmed') info.push(unit.manual ? '人工导入' : '自动对齐');
       const transcript = node('p', unit.narration, 'preserve-whitespace');
@@ -542,7 +612,12 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       if (unit.recording_hint?.unit_plan === 'split') {
         row.append(node('p', '需重新分段 · ' + (unit.recording_hint.reason || '独立录制'), 'field-note'));
       }
-      if (unit.instruction) row.append(node('p', '语气 · ' + unit.instruction, 'field-note'));
+      if (unit.instruction && !recording.narration_style) row.append(node('p', '语气 · ' + unit.instruction, 'field-note'));
+      if (Array.isArray(unit.voice_warnings) && unit.voice_warnings.length) {
+        const issues = [...new Set(unit.voice_warnings.map(code => warningLabels.get(code) ?? '声音可能不一致'))];
+        const retry = editable && balance && status !== 'confirmed' && status !== 'recording' ? '，必要时可重录此段' : '';
+        row.append(node('p', issues.join('、') + '。建议与前后段对比试听' + retry + '。', 'field-note'));
+      }
       if (unit.error) row.append(node('p', recordingErrorLabel(unit.error) ?? unit.error, 'explanation-read-error'));
       const audio = player(row, unit.audio_url, '试听第 ' + (index + 1) + ' 段');
       markOnsets(transcript, audio, unit);
@@ -592,7 +667,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       }
       panel.append(row);
     }
-    if (editable && status === 'awaiting_confirmation' && units.length && !invalidGrant
+    if (editable && status === 'awaiting_confirmation' && units.length && !invalidGrant && !exceedsMaximum
       && units.every(unit => ['aligned', 'confirmed'].includes(unit.status))
       && !(policy?.mode === 'maximum' && !(Number.isFinite(total) && total <= policy.seconds))) {
       command(panel, '确认时间轴，进入画面策划', 'confirm_timeline', () => ({ await_visuals: true }), true);
@@ -601,15 +676,26 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       const revise = node('details', null, 'joint-plan-method');
       revise.open = status === 'needs_segmentation';
       revise.append(node('summary', '退回文稿修改'));
+      const hint = node('p', null, 'field-note');
+      revise.append(hint);
       const input = field(revise, '修改意见', node('textarea'));
       Object.assign(input, { maxLength: 600, rows: 2, disabled: !enabled });
       const actions = node('div', null, 'recording-actions');
       const notes = () => ({ notes: [input.value.trim()] });
       const script = command(actions, '重划剧本分段', 'revise_script', notes);
-      const narration = command(actions, '修改旁白稿', 'revise_narration', notes);
-      const update = () => { script.disabled = narration.disabled = !enabled || !input.value.trim(); };
-      input.addEventListener('input', update);
-      update();
+      const narration = command(actions, '修改旁白稿', 'revise_narration', () => ({ ...notes(), ...revisionEngine }));
+      refreshRevision = () => {
+        script.disabled = !enabled || !input.value.trim();
+        narration.disabled = script.disabled || (revisionEngine !== null && !revisionEngine.voice);
+        if (revisionEngine && hint.hidden) revise.open = true;
+        hint.hidden = !revisionEngine;
+        hint.textContent = !revisionEngine ? '' : revisionEngine.voice
+          ? `点击「修改旁白稿」后将按 Qwen3-TTS 本地 GPU 的字数限制修订，默认音色为 ${revisionEngine.voice}。未提交的分段音色和讲述风格不会保留。`
+          : '请先选择可用的默认音色，再按 Qwen3-TTS 的字数限制修订旁白。';
+      };
+      hint.hidden = true;
+      input.addEventListener('input', refreshRevision);
+      refreshRevision();
       revise.append(actions);
       panel.append(revise);
     }

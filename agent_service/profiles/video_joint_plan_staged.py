@@ -88,7 +88,10 @@ _CREATIVE_PROMPTS = {
         'requests refinement. Preserve its unrelated decisions.'
     ),
     'narration': (
-        'Write natural spoken narration using the validated script output. Return an object with '
+        'Write natural spoken narration using the validated script output. Never quote or compare '
+        'against this episode’s planned running time, number of plays, or remaining minutes. '
+        'Keep meaningful durations of events in the story. Leave natural breathing room at '
+        'segment boundaries. Return an object with '
         'segments in script order. Each segment has exactly segment_id, narration, pronunciation '
         'and duration_seconds. Carry forward the script’s factual content and respect preserve_script. '
         'Keep narration and expanded pronunciation each within 2000 characters. Use a pronunciation '
