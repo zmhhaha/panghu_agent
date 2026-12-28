@@ -8,6 +8,7 @@ import time
 
 from agent_service.contracts import digest
 from .production_correction_retry import inspect, require
+from .production_creative_revision import REPAIR_PRIORITIES, incidental_occlusion
 from .production_preview_choice import compare
 from .production_recording_reuse import _prefix
 from .production_review_retry import _verified_clip
@@ -17,6 +18,7 @@ from .production_clip_review import ProductionClipReview
 
 SCHEMA = 'video.directed-redraw.v1'
 HISTORY = 'directed_redraws'
+REQUEST_POLICY = 'visual-priorities-v1'
 
 
 def _history(run):
@@ -169,6 +171,7 @@ def _paired_target(row):
 def _request(runs, run, index, row, plan):
     req = runs._film_module_request(run, index, row['project_revision'])
     req['base_module_version_id'] = row['version_id']
+    req['instruction'] += '\n' + REPAIR_PRIORITIES
     target = plan['target']
     if 'missing' in plan:
         issue=plan['issue']
@@ -177,8 +180,8 @@ def _request(runs, run, index, row, plan):
             f"审阅记录中的 F 是原对照图版编号，减去 {target['offset']} 才是本段帧号。附件为本段定位参考，"
             f"请自己逐帧预览。第一处仅在本段 {target['start_frame']}–{target['region_end']} 帧处理。"
             f"观察：{issue['problem'][:450]}。修改方向：{issue['change_target'][:350]}。"
-            f"第二处仅在本段 {target['begin']}–{target['end_frame']-1} 帧调整取景，保证观众从头到尾同时看清"
-            f"检查涉及的物体和留隙。条件为「{plan['description'][:500]}」。上一版的问题为「{plan['missing'][-550:]}」。"
+            f"第二处仅在本段 {target['begin']}–{target['end_frame']-1} 帧调整取景，按必检项要求呈现可核对的关系。"
+            f"条件为「{plan['description'][:500]}」。上一版的问题为「{plan['missing'][-550:]}」。"
             "采用连贯的自然构图，适当拉宽并让主体在画幅内尽量大，保持关键细节清晰。不要叠加小窗、分屏或额外解说。")
         require(len(req['instruction'])<=9000)
         return req
@@ -188,15 +191,12 @@ def _request(runs, run, index, row, plan):
     if target['targeted']:
         text=('\n在这份修订稿上局部再修。保留已通过的动作、构图、手势、其他镜头和时钟。'
               f"本段仅第 {target['start_frame']}–{target['end_frame']-1} 帧这一镜可调整。"
-              "逐帧检查整个运动物体与目标的完整轮廓。涉及文字遮挡时，核对握持端、连接件、尖端和影子"
-              "与整行字的间隔，沿文字旁边的空白安排完整的来回路径，往返和停下时都保持文字清楚。"
+              "逐帧核对动作与物体的空间关系，确保观众在需要阅读时能看清关键信息。"
               "保留原节奏和末态。\n")
     if 'keep' in plan:
-        text+=("上两次修订各解决了一项问题。请把两项作为同一构图问题，"
-               "同时满足本次要求并保留上次达成的目标「"+plan['keep'][:520]+"」。"
-               "从整镜考虑主体、动作路径和需看清的区域，给整个运动物体留出连续空白，避免将遮挡转移到别处。"
-               "若分镜要求悬笔对准待写空行，让笔尖往返都对准该空行，握持端和笔杆避开已写内容。"
-               "保留原表演节奏、影子与末态。逐帧检查两项结果再提交。\n")
+        text+=("上两次修订各解决了一项问题。请同时核对两项的实际效果。"
+               "上次修订建议仅供定位「"+plan['keep'][:520]+"」。"
+               "保留自然表演、节奏与末态，确保动作和叙事仍清楚。逐帧检查两项结果再提交。\n")
     req['instruction'] += text + revision_instruction([plan['issue']], row['review_progress']['clip']['frames'], limit=2400)
     require(len(req['instruction']) <= 9000)
     return req
@@ -251,7 +251,8 @@ def _inspect(runs, db, run, expected_revision):
         prior_preview_sha256=digest(row),prior_version_id=row['version_id'],prior_package_sha256=version['package_sha256'],
         prior_request_sha256=prior['request_sha256'],prior_evidence=state['revision_evidence'],
         previous_comparison=choice,expected_revision=expected_revision,previous_finished_at=run['finished_at'],
-        key=key,request_sha256=digest(request),target=plan['target'],evidence=plan['evidence'],checks=plan['checks'],
+        key=key,request_policy=REQUEST_POLICY,request_sha256=digest(request),target=plan['target'],
+        evidence=plan['evidence'],checks=plan['checks'],
         issue_id=plan['issue']['issue_id'],previous_state_sha256=digest(state),prefix_sha256=digest(prefix),
         source=ProductionShotPreviews._correction_source(run,item,row),recordings_sha256=digest(recordings)), plan
 
@@ -326,7 +327,14 @@ def advance(previews, runs, run, index, item, original):
     else:
         plan = _paired_target(prior) if 'paired_parent' in receipt else _target(prior)
     require(state['revision_issues'] == [plan['issue']] and plan['target'] == receipt['target'])
-    request = _request(runs,run,index,prior,plan)
+    if 'request_policy' in receipt:
+        require(receipt['request_policy'] == REQUEST_POLICY)
+        request = _request(runs,run,index,prior,plan)
+    else:
+        # Only pre-existing queued receipts can reach this path. Their original
+        # digest must match before any budget is reserved or work submitted.
+        from .production_directed_redraw_legacy import frozen_request
+        request = frozen_request(runs,run,index,prior,plan)
     require(digest(request) == receipt['request_sha256'])
     if not state.get('revision_attempt_id') and not previews._reserve_revision(run,item,prior,state['revision_issues'],key):
         return False
@@ -341,5 +349,6 @@ def resolved(run, index, state, final):
     clip = final['review_progress']['clip']
     positions = {f['frame_id']:round(f['time_seconds']*24) for f in clip['frames']}
     checks = {c['id']:c for c in clip['visual_checks']}
-    return (not clip['issues'] and all(checks.get(k,{}).get('status') == 'passed' and set(v) <=
+    return (all(incidental_occlusion(i) for i in clip['issues'])
+            and all(checks.get(k,{}).get('status') == 'passed' and set(v) <=
             {positions.get(f) for f in checks[k]['frame_ids']} for k,v in r['checks'].items()))

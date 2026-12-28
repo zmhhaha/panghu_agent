@@ -20,6 +20,7 @@ from .animation_observation import FORMAL_OVERVIEW_SAMPLE_COUNT, load_bundle, va
 from .film_render_adapter import validate_film_render_result
 from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
+from .production_creative_revision import REVIEW_PRIORITIES, REPAIR_PRIORITIES
 from .production_sequence_store import require
 from .production_timeline_review import TimelineReview, SERIAL_WINDOW_SECONDS
 from .production_refinement_service import time_range_intersects
@@ -194,6 +195,7 @@ class ProductionRefinementDriver:
         if len(overlays) > 1:
             result['corrective_overlays'] = deepcopy(overlays)
         result.update(review_goal_revision=CONTINUITY_REVIEW_GOAL_REVISION, subtitles=checked['subtitles'],
+                      review_priorities=REVIEW_PRIORITIES, repair_priorities=REPAIR_PRIORITIES,
                       review_viewport={key: checked[key] for key in ('width', 'height', 'fps')})
         with self.store.transaction() as db:
             staged_draft = freeze_draft_beats(db, result, snapshot)
@@ -256,6 +258,8 @@ class ProductionRefinementDriver:
                      '持物手和道具归属、接触或放手及动作接续；允许局部入镜。前后状态或接触时刻没有画面证据时'
                      '明确记为证据不足，不推测完整连续运动或因姿态报告存在而判通过。')
         revision = context.get('review_goal_revision')
+        if priorities := context.get('review_priorities'):
+            goal = priorities + '\n' + goal
         if revision == CONTINUITY_REVIEW_GOAL_REVISION:
             goal = CONTINUITY_REVIEW_GUIDANCE + goal
         if revision in {'subtitle-checks-v1', CONTINUITY_REVIEW_GOAL_REVISION}:
@@ -647,6 +651,7 @@ class ProductionRefinementDriver:
             issues = [dict(id=issue['id'], start_seconds=issue['start_seconds'], end_seconds=issue['end_seconds'])
                       for issue in issues]
         task = '本轮只修订一次，保留未受影响的表达，响应确切修改要求；下游保持与当前前任边界一致。'
+        task += context.get('repair_priorities', '')
         if 'communication_objective' in scene:
             task += '按 film_context 中本镜的冻结表达目标修改画面，保留对应旁白和画面关系。'
         elif any(row['scene_id'] == scene['scene_id'] for row in context.get('shot_objectives', ())):

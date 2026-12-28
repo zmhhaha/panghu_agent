@@ -15,7 +15,8 @@ from .production_preview_choice import compare
 from .production_review_retry import REVIEW_SECONDS
 from .production_correction_retry import correction_key
 from .production_creative_revision import (
-    POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, partition_findings, positive_evidence, append_optional_text)
+    POLICY_REVISION, LOCAL_REPAIR_GUIDANCE, REPAIR_PRIORITIES, partition_findings, positive_evidence,
+    append_optional_text)
 from .production_layer_revision import prepare, target
 from .production_layer_producers import planned_layers
 from .production_revision_evidence import revision_instruction, revision_issues, revision_selection
@@ -517,6 +518,8 @@ class ProductionShotPreviews:
                 request['base_module_version_id'] = state['original_version_id']
             instruction = ('Author a fresh module addressing the verified preview observations below.' if placed
                 else 'Review the supplied server preview evidence and improve the visible issues below.')
+            if first.get('review_intent', {}).get('review_priorities'):
+                instruction += '\n' + REPAIR_PRIORITIES
             if 'structure_anchors' in state:
                 instruction += (
                     ' For the reported character structure, check the same body part throughout this shot,'
@@ -975,7 +978,7 @@ class ProductionShotPreviews:
         row['deadline_at'] = time.time() + windows * REVIEW_SECONDS + 22
         if row.get('review_stage') == 'independent':
             intent = self.review.freeze(row['owner'], row['project_id'], row['id'] + '-first',
-                clip, narration='', visual_relation=(
+                clip, narration='', independent=True, visual_relation=(
                     '仅据所见画面，在摘要中依次写下最先注意的对象、发生的事、记得的文字与看不懂之处。'
                     '不推测旁白或创作意图。连续动作无法从抽帧确定时明确标为待补证。'),
                 deadline_at=min(row['deadline_at'], time.time() + REVIEW_SECONDS),
@@ -1001,7 +1004,8 @@ class ProductionShotPreviews:
         options = {}
         if sampling := row.get('review_sampling'):
             options['frame_indices'] = sampling['frame_indices']
-            rechecks, anchors = revision_checks(sampling, 8 - len(checks))
+            rechecks, anchors = revision_checks(sampling, 8 - len(checks), check_action=bool(
+                row.get('actor_motion_review') or row.get('pose_binding')))
             row['revision_check_frames'] = anchors
             checks.extend(rechecks)
         if checks:

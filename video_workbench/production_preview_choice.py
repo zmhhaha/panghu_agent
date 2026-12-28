@@ -1,5 +1,9 @@
-"""Compare independent findings on the same sampling clock. Lower penalty wins."""
+"""Check higher-priority risks before comparing same-clock review penalties."""
 from collections import Counter
+
+from .production_creative_revision import (
+    POLICY_REVISION, action_risk, incidental_occlusion, lost_strengths, partition_findings,
+)
 
 
 def compare(second, first=None, *, mandatory=False):
@@ -73,7 +77,6 @@ def compare(second, first=None, *, mandatory=False):
     for prior in (old, original):
         if not prior:
             continue
-        from .production_creative_revision import POLICY_REVISION, lost_strengths
         if not dispute and second.get('creative_revision_policy') == POLICY_REVISION and lost_strengths(prior, new):
             from .production_strength_review import MISSING, confirmed
             if not complete and not confirmed(second, prior, new):
@@ -89,16 +92,30 @@ def compare(second, first=None, *, mandatory=False):
         if any(v == 'visible_harm' and axes(prior).get(k) != v for k,v in axes(new).items()):
             return keep('出现新的美学损害')
 
+    # An edit can remove several local defects at the cost of one broken
+    # gesture. Never let an aggregate score pay for that regression.
+    findings = followup.get('issues', [])
+    current = new.get('issues', [])
+    if any(action_risk(i) for i in [*current, *findings]):
+        return keep('修订后仍有动作、人物结构或物理问题')
+    if second.get('review_intent', {}).get('review_priorities'):
+        if any(i.get('kind') == 'motion' for i in [*current, *findings]):
+            return keep('修订后仍有动作问题')
+        if any(c.get('status') == 'needs_revision' for c in new.get('visual_checks', ())):
+            return keep('必检项未通过')
+        if partition_findings([*current, *findings])[0]:
+            return keep('修订后仍有影响理解、连续性或其他必修问题')
+
     common = sorted(axes(old).keys() & axes(new).keys())
 
     def penalty(r):
-        return (1000 * sum(major(r).values()) + 10 * len(r.get('issues', [])) +
+        ordinary = sum(not incidental_occlusion(i) for i in r.get('issues', []))
+        return (1000 * sum(major(r).values()) + 10 * ordinary +
                 sum({'positive':0, 'advisory':1, 'visible_harm':30}[axes(r)[k]] for k in common))
 
     before, after = penalty(old), penalty(new)
     # Score the additional report once, even when both baselines needed citations.
     # Never lower a penalty because the targeted review did not repeat a finding.
-    findings = followup.get('issues', [])
     if findings:
         from .production_strength_review import separate_findings
         if not all(separate_findings(second, prior, followup) for prior in (old, original) if prior):

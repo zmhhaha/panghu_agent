@@ -11,6 +11,7 @@ from agent_service.profiles import video_animation_review as visual
 
 from .animation_observation import validate_model_frame_receipt
 from .animation_review_gateway import FILM_REVIEW_MAX_SECONDS
+from .production_creative_revision import REVIEW_PRIORITIES
 from .production_sequence_store import prose, require, sha, source_ref, text
 from .visual_sampling_http import FORMAL_SHOT, MAX_MEDIA_BYTES, shot_sampling_layers
 
@@ -66,7 +67,8 @@ class ProductionClipReview:
         self.evaluation_skills = evaluation_skills
 
     def freeze(self, owner, project_id, operation_id, clip, *, narration, visual_relation, deadline_at,
-               baseline=None, required_visual_checks=None, visual_check_scope=None, frame_indices=None):
+               baseline=None, required_visual_checks=None, visual_check_scope=None, frame_indices=None,
+               independent=False):
         require(type(deadline_at) in (int, float) and math.isfinite(deadline_at)
             and 0 < deadline_at - time.time() <= FILM_REVIEW_MAX_SECONDS, 'production_clip_review_deadline_invalid')
         repository = self.evaluation_skills or configured_repository()
@@ -75,6 +77,10 @@ class ProductionClipReview:
             narration='' if narration == '' else prose(narration, 3500),
             visual_relation=prose(visual_relation, 3500), deadline_at=deadline_at,
             evaluation_skill_binding=validate_binding(repository.freeze('production-review'), expected_skill_id='production-review'))
+        # Keep the blind recall free of directing notes. Existing frozen intents
+        # replay their original goals, including the original sampling digest.
+        if not independent:
+            value['review_priorities'] = REVIEW_PRIORITIES
         if frame_indices is not None:
             shot_sampling_layers(frame_indices)
             require(frame_indices[-1] < round(clip['duration_seconds'] * 24)
@@ -135,6 +141,8 @@ class ProductionClipReview:
         if 'visual_check_scope' in intent:
             goal += ('\n必查画面项的证据范围，片段时间从零计：' + intent['visual_check_scope']
                      + '\n只有范围内的帧可以支持必查画面项的通过或需修正结论。')
+        if priorities := intent.get('review_priorities'):
+            goal = priorities + '\n' + goal
         policy = dict(clip_id=review_id, goal=goal, source_sha256=clip['source_sha256'],
                       review_profile=self.reviewer.profile)
         if 'frame_indices' in intent:

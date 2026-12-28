@@ -32,9 +32,9 @@ def structure_finding(finding):
     if text.lstrip().startswith('【人物结构】'):
         return True
     # A reviewer may describe the defect without the optional prefix.
-    return (any(part in text for part in ('上臂', '远臂', '远肩', '袖根', '肩肘', '四肢', '肢体'))
+    return (any(part in text for part in ('手臂', '上臂', '前臂', '远臂', '远肩', '袖根', '肩肘', '肘部', '手腕', '四肢', '肢体'))
             and any(fault in text for fault in ('截断', '脱节', '断开', '穿出', '胸口', '遮挡异常',
-                                               '连接不清', '比例失调', '异常伸缩', '错层')))
+                                               '连接不清', '比例失调', '异常伸缩', '错层', '扭曲', '反折')))
 
 
 def structure_review(row):

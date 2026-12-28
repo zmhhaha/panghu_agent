@@ -65,7 +65,8 @@ def pending(monkeypatch):
     request = redraw._request(runs,run,0,row,plan)
     proof = dict(schema=redraw.SCHEMA,run_id='run',index=0,preview_id='original',expected_revision=5,
         prior_preview_id='revision',prior_preview_sha256=digest(row),original_sha256=digest(baseline),key=key,
-        request_sha256=digest(request),prior_operation_id='B',prior_version_id='version-B',source=dict(proof='B'),
+        request_policy=redraw.REQUEST_POLICY,request_sha256=digest(request),
+        prior_operation_id='B',prior_version_id='version-B',source=dict(proof='B'),
         target=plan['target'],checks=plan['checks'],evidence=plan['evidence'])
     monkeypatch.setattr(redraw,'_inspect',lambda *args:(proof,plan))
     return row,baseline,runs,run,proof,request
@@ -170,6 +171,42 @@ def test_redraw_is_bound_once_and_keeps_original_unselected_until_comparison(mon
     host._follow_correction = lambda *args:args[-2:]
     assert redraw.advance(host,runs,run,0,item,baseline) == (baseline,child)
     assert len(dispatched) == 1
+
+
+def test_redraw_rechecks_reading_without_prescribing_a_path(monkeypatch):
+    row, _, runs, run, _, _ = pending(monkeypatch)
+    plan = redraw._target(row)
+    plan.update(keep='上一项应保留')
+    plan['target']['targeted'] = True
+    instruction = redraw._request(runs, run, 0, row, plan)['instruction']
+    assert '上一项应保留' in instruction and 'Reveal the text.' in instruction
+    assert '不能为避字扭曲肢体' in instruction and '允许自然动作短暂遮住' in instruction
+    assert '笔尖' not in instruction and '完整的来回路径' not in instruction
+
+
+@pytest.mark.parametrize('fault', [None, 'digest', 'policy'])
+def test_only_a_frozen_legacy_digest_can_resume_a_pending_old_redraw(monkeypatch, fault):
+    from video_workbench.production_directed_redraw_legacy import frozen_request
+    row, baseline, runs, run, proof, request = pending(monkeypatch)
+    old = frozen_request(runs, run, 0, row, redraw._target(row))
+    assert old != request
+    proof.pop('request_policy')
+    proof['request_sha256'] = digest(old)
+    if fault == 'digest':
+        proof['request_sha256'] = digest(request)
+    if fault == 'policy':
+        proof['request_policy'] = 'unknown'
+    redraw.resume(runs, 'owner', 'run', 5, 'same-key', digest(proof))
+    dispatched = []
+    host = SimpleNamespace(get=lambda *args: row, _module=lambda *args: None,
+        _reserve_revision=lambda *args: True, _start_correction=lambda *args: dispatched.append(args[3]))
+    args = (host, runs, run, 0, run['items'][0], baseline)
+    if fault:
+        with pytest.raises(ServiceError):
+            redraw.advance(*args)
+        assert not dispatched
+    else:
+        assert redraw.advance(*args) and dispatched == [old]
 
 
 @pytest.mark.parametrize('bad',['request','source','key','selected','digest','frames','cancel','project_state'])

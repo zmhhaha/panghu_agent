@@ -69,6 +69,8 @@ def test_staging_review_is_frozen_for_required_actor_even_without_pose_helper(en
     assert 'pose_character_shots' not in context
     assert context['actor_staging_review'] == ACTOR_STAGING_REVIEW
     goal = real._timeline_goal(context)
+    assert '动作自然' in context['review_priorities'] and context['review_priorities'] in goal
+    assert '【短暂遮字】' in goal
     assert goal.count(VISUAL_MOTION_REVIEW) == 1 and ACTOR_STAGING_REVIEW not in goal
     assert '不能声称连续播放' in goal
     old = dict(context)
@@ -91,6 +93,7 @@ def test_revision_submits_original_exact_module_with_same_target_audio_and_prede
     admitted = submit()
     durable = env.creation.operation('module', admitted['id'])
     request = durable['request']
+    assert context['repair_priorities'] in request['instruction']
     assert digest(request) == checksum
     assert request['base_module_version_id'] == context['module_version_ids'][0]
     assert request['target'] == context['module_targets'][0]

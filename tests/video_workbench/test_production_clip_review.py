@@ -181,6 +181,7 @@ def test_clip_review_keeps_required_checks_on_reopened_render_evidence(env, monk
 
     def checked_result(identity, checksum, document):
         assert document['required_visual_checks'] == intent['required_visual_checks']
+        assert '动作自然' in intent['review_priorities'] and intent['review_priorities'] in document['goal']
         assert 'Review only clip seconds 0.4 through 1.0.' in document['goal']
         assert peer.jobs[identity][1][visual.REVIEW_INPUT_NAME] == canonical_bytes(document)
         frame_id = document['observation']['frames'][0]['frame_id']
