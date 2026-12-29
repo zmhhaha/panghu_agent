@@ -14,26 +14,33 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 JOBS = "/v1/images/jobs"
 MAX_REFERENCE = 4 * 1024 * 1024
 MAX_PNG = 6 * 1024 * 1024
+MAX_PROCESSED_PNG = 24 * 1024 * 1024
 MAX_BODY = 6 * 1024 * 1024
+Operation = Literal["cutout", "upscale", "depth"]
+OUTPUT_MODES = {"cutout": ("RGBA",), "upscale": ("RGB", "RGBA"), "depth": ("L",)}
 JOB_ID = r"^[0-9a-f]{32}$"
 REQUEST_ID = r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
 router = APIRouter(prefix=JOBS, tags=["Local GPU"])
 bearer = HTTPBearer(auto_error=False)
 
 
-def validate_png(data: bytes, *, reference: bool):
+def validate_png(data: bytes, *, reference: bool, operation: Operation | None = None):
+    limit = MAX_REFERENCE if reference else MAX_PROCESSED_PNG if operation else MAX_PNG
+    side = 1536 if reference else 3072 if operation else 1344
     try:
-        if not 0 < len(data) <= (MAX_REFERENCE if reference else MAX_PNG):
+        if not 0 < len(data) <= limit:
             raise ValueError
         with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
-            if image.n_frames != 1 or max(image.size) > (1536 if reference else 1344):
+            if image.n_frames != 1 or max(image.size) > side:
                 raise ValueError
-            if not reference and not valid_dimensions(*image.size):
+            if operation and image.mode not in OUTPUT_MODES[operation]:
+                raise ValueError
+            if not reference and not operation and not valid_dimensions(*image.size):
                 raise ValueError
             image.verify()
         with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
@@ -67,11 +74,27 @@ class ImageRequest(BaseModel):
         return self
 
 
+class ImageProcessRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    request_id: str = Field(pattern=REQUEST_ID)
+    operation: Operation
+    image_base64: str = Field(min_length=1, max_length=4 * ((MAX_REFERENCE + 2) // 3))
+
+    @model_validator(mode="after")
+    def check_input(self):
+        validate_png(base64.b64decode(self.image_base64, validate=True), reference=True)
+        return self
+
+
+REQUEST_BODY = TypeAdapter(ImageRequest | ImageProcessRequest)
+
+
 class ImageJob(BaseModel):
     # Whitelist fields to avoid returning private queue data to callers.
     model_config = ConfigDict(strict=True, allow_inf_nan=False)
     job_id: str = Field(pattern=JOB_ID)
     request_id: str = Field(pattern=REQUEST_ID)
+    operation: Operation | None = None
     state: Literal["queued", "running", "completed", "failed"]
     attempts: int = Field(ge=0)
     error: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,80}$")
@@ -103,8 +126,8 @@ class ImageClient:
         self.url = str(url).rstrip("/") + JOBS
         self.headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
 
-    async def _request(self, path="", *, body=None, png=False):
-        limit = MAX_PNG if png else 16384
+    async def _request(self, path="", *, body=None, png=False, operation=None):
+        limit = (MAX_PROCESSED_PNG if operation else MAX_PNG) if png else 16384
         expected = "image/png" if png else "application/json"
         try:
             async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
@@ -123,7 +146,7 @@ class ImageClient:
                             raise ValueError
                         data.extend(chunk)
                     if png:
-                        validate_png(data, reference=False)
+                        validate_png(data, reference=False, operation=operation)
                         return bytes(data)
                     job = ImageJob.model_validate_json(data)
                     if (job.state == "completed" and not job.image_sha256
@@ -134,11 +157,14 @@ class ImageClient:
         except (httpx.HTTPError, ValueError):
             raise HTTPException(502, "本地生图服务不可用或响应无效") from None
 
-    async def submit(self, item: ImageRequest, *, to_queue=False) -> ImageJob:
+    async def submit(self, item: ImageRequest | ImageProcessRequest, *, to_queue=False) -> ImageJob:
         body = item.model_dump()
         if to_queue:
             body = {"request_id": body.pop("request_id"), "task": body}
-        return await self._request(body=body)
+        job = await self._request(body=body)
+        if job.operation != getattr(item, "operation", None):
+            raise HTTPException(502, "任务类型校验失败")
+        return job
 
     async def status(self, job_id: str) -> ImageJob:
         if not re.fullmatch(JOB_ID, job_id):
@@ -148,7 +174,7 @@ class ImageClient:
     async def download(self, job: ImageJob) -> bytes:
         if job.state != "completed":
             raise HTTPException(409, "图片尚未生成")
-        data = await self._request(f"/{job.job_id}/image", png=True)
+        data = await self._request(f"/{job.job_id}/image", png=True, operation=job.operation)
         if hashlib.sha256(data).hexdigest() != job.image_sha256:
             raise HTTPException(502, "图片校验失败")
         return data
@@ -167,9 +193,11 @@ def queue_client(response: Response,
     return ImageClient(base, producer)
 
 
-@router.post("", status_code=202, openapi_extra={
+@router.post("", status_code=202, response_model_exclude_unset=True, openapi_extra={
     "requestBody": {"required": True, "content": {
-        "application/json": {"schema": ImageRequest.model_json_schema()}
+        "application/json": {"schema": {"oneOf": [
+            ImageRequest.model_json_schema(), ImageProcessRequest.model_json_schema()
+        ]}}
     }}
 })
 async def submit(request: Request, queue: ImageClient = Depends(queue_client)) -> ImageJob:
@@ -182,13 +210,13 @@ async def submit(request: Request, queue: ImageClient = Depends(queue_client)) -
             raise HTTPException(413, "请求超过 6 MiB")
         data.extend(chunk)
     try:
-        item = ImageRequest.model_validate_json(data)
+        item = REQUEST_BODY.validate_json(data)
     except ValueError:
-        raise HTTPException(422, "请检查请求编号、提示词、尺寸、种子、步数或参考 PNG") from None
+        raise HTTPException(422, "请检查请求编号、操作、PNG 输入或生图参数") from None
     return await queue.submit(item, to_queue=True)
 
 
-@router.get("/{job_id}")
+@router.get("/{job_id}", response_model_exclude_unset=True)
 async def status(job_id: str, queue: ImageClient = Depends(queue_client)) -> ImageJob:
     return await queue.status(job_id)
 

@@ -1,11 +1,13 @@
 """Server-side Gradio callbacks. The browser never receives either bearer token."""
 import base64
+import io
 import os
 import uuid
 
 from fastapi import HTTPException
+from PIL import Image
 
-from local_images import ImageClient, ImageRequest, MAX_REFERENCE, token_file
+from local_images import ImageClient, ImageProcessRequest, ImageRequest, MAX_REFERENCE, token_file
 
 DEFAULT_API = "http://txt2img-proxy.txt2img.svc.cluster.local:8000"
 ERRORS = {
@@ -21,6 +23,8 @@ STATES = {
     "failed": "生成失败",
     "completed": "生成完成",
 }
+OPERATIONS = {"cutout": "抠图", "upscale": "2 倍超分", "depth": "相对深度图"}
+PROCESS_STATES = {**STATES, "running": "正在处理", "failed": "处理失败", "completed": "处理完成"}
 
 
 def client():
@@ -28,7 +32,9 @@ def client():
 
 
 def describe(job):
-    text = f"{STATES[job.state]} · 已尝试 {job.attempts} 次"
+    state = (f"{OPERATIONS[job.operation]} · {PROCESS_STATES[job.state]}"
+             if job.operation else STATES[job.state])
+    text = f"{state} · 已尝试 {job.attempts} 次"
     if job.error:
         text += f" · {job.error}"
     return text
@@ -55,6 +61,56 @@ async def submit_local(prompt, width, height, seed, steps, reference, retry_id):
         return "", ERRORS.get(exc.status_code, "提交未确认，请保留重试编号并用原参数重试。"), "", request_id
 
 
+async def submit_processing(operation, source, upload, job_id, retry_id):
+    request_id = (retry_id or "").strip() or "ui-" + uuid.uuid4().hex
+    try:
+        api = client()
+        if source == "job":
+            if not (job_id or "").strip():
+                return "", "请先在上方填写原图的任务编号。", "", retry_id
+            original = await api.status(job_id.strip())
+            if original.state != "completed":
+                return "", "原图暂不可用。" + describe(original), "", retry_id
+            data = await api.download(original)
+        elif source == "upload":
+            data = upload
+        else:
+            raise ValueError
+        if not data or len(data) > MAX_REFERENCE:
+            raise ValueError
+        item = ImageProcessRequest(request_id=request_id, operation=operation,
+                                   image_base64=base64.b64encode(data).decode())
+    except ValueError:
+        return "", "请选择处理方式，使用单张 PNG，最大 4 MiB，每边最多 1536 像素。", "", retry_id
+    except HTTPException as exc:
+        return "", ERRORS.get(exc.status_code, "读取原图失败，请检查上方任务编号并重试。"), "", retry_id
+    try:
+        job = await api.submit(item)
+        return job.job_id, describe(job) + "。请保存处理任务编号，稍后查询取图。", "", ""
+    except HTTPException as exc:
+        return "", ERRORS.get(exc.status_code, "提交未确认，请保留重试编号并用原参数重试。"), "", request_id
+
+
+def result_html(job, data):
+    # Return a single full-resolution copy in the download link. Large previews
+    # are resized in memory and never stored at a shared Gradio path.
+    src = "data:image/png;base64," + base64.b64encode(data).decode()
+    preview = src
+    if len(data) > 512 * 1024:
+        output = io.BytesIO()
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            image.thumbnail((768, 768))
+            image.save(output, format="PNG")
+        preview = "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
+    style = "display:block;max-width:100%;height:auto"
+    if job.operation == "cutout":
+        style += ";background:repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) 0/24px 24px"
+    return (
+        f'<a href="{src}" download="{job.job_id}.png">下载原始 PNG</a>'
+        f'<img alt="图片结果" style="{style}" src="{preview}">'
+    )
+
+
 async def query_local(job_id):
     try:
         api = client()
@@ -62,13 +118,7 @@ async def query_local(job_id):
         if job.state != "completed":
             return describe(job), ""
         data = await api.download(job)
-        # Only validated PNG bytes and a hexadecimal ID are interpolated here.
-        # No shared image path or public Gradio file URL is needed.
-        src = "data:image/png;base64," + base64.b64encode(data).decode()
-        return describe(job), (
-            f'<a href="{src}" download="{job.job_id}.png">下载原始 PNG</a>'
-            f'<img alt="生成结果" style="max-width:100%;height:auto" src="{src}">'
-        )
+        return describe(job), result_html(job, data)
     except HTTPException as exc:
         return ERRORS.get(exc.status_code, "查询或图片校验失败，请核对配置或稍后重试。"), ""
 
@@ -99,3 +149,24 @@ def local_panel(gr):
     submit.click(submit_local, [prompt, width, height, seed, steps, reference, retry_id],
                  [job_id, state, image, retry_id], api_name=False)
     check.click(query_local, [job_id], [state, image], api_name=False)
+    with gr.Accordion("本地图片处理 · 抠图、2 倍超分、相对深度图", open=True):
+        gr.Markdown("抠图保留透明背景，超分把宽高各放大 2 倍。深度图近亮远暗，仅表示相对远近。")
+        with gr.Row():
+            with gr.Column():
+                operation = gr.Radio(label="处理方式", value="cutout",
+                                     choices=[(label, key) for key, label in OPERATIONS.items()])
+                source = gr.Radio(label="图片来源", value="upload",
+                                  choices=[("上传 PNG", "upload"), ("使用上方任务编号的结果", "job")])
+                upload = gr.File(label="原图 · 单张 PNG · 最大 4 MiB · 每边最多 1536 像素",
+                                 file_types=[".png"], type="binary")
+                process_retry = gr.Textbox(label="处理重试编号（新任务留空）")
+                process = gr.Button("提交图片处理", variant="primary")
+            with gr.Column():
+                process_id = gr.Textbox(label="处理任务编号（可粘贴先前的编号）", show_copy_button=True)
+                process_check = gr.Button("查询处理进度并取图")
+                process_state = gr.Textbox(interactive=False, label="处理状态")
+                result = gr.HTML()
+        source.change(lambda value: gr.update(visible=value == "upload"), source, upload, api_name=False)
+        process.click(submit_processing, [operation, source, upload, job_id, process_retry],
+                      [process_id, process_state, result, process_retry], api_name=False)
+        process_check.click(query_local, [process_id], [process_state, result], api_name=False)
