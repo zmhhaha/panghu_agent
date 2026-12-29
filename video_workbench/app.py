@@ -314,6 +314,11 @@ class ProjectFields(Fields):
 class WorkflowConfirmation(Fields):
     checkpoint: Literal['audio', 'assets', 'shots', 'preview', 'draft', 'review']
     audio_evidence_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    image_manifest_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+
+class ImageRetry(Fields):
+    pause_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
 class WorkflowBriefConfirmation(Fields):
@@ -639,6 +644,7 @@ class ProductionRunRequest(Revision):
     reuse_completed_prefix_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     resource_authoring: dict[str, dict] | None = Field(default=None, min_length=1, max_length=8)
     resource_plan: dict | None = Field(default=None)
+    image_budget: dict | None = Field(default=None)
     production_scope: dict | None = Field(default=None)
     art_lock: dict | None = Field(default=None)
 
@@ -880,6 +886,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                joint_plan_enabled=None, production_runs_enabled=None,
                skill_gateway=None, skill_adapter=None, skill_production=True, film_creation=None,
                resource_planning_gateway=None, resource_producer_catalog=None,
+               image_reviewer=None, image_producer_options=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
                sound_learning=None, joint_plan_editorial_gateway=None, joint_plan_editorial_enabled=None,
@@ -1230,6 +1237,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_reference_store = ProductionReferenceStore(store)
     production_layer_store = ProductionLayerStore(store)
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
+        image_reviewer=image_reviewer, image_producer_options=image_producer_options,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace, resource_prefab_store=production_prefab_store,
         reference_store=production_reference_store, layer_store=production_layer_store)
@@ -2550,6 +2558,18 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     def read_production_run(run_id: str, owner=Depends(identity)):
         return production_run_store.get(owner, run_id)
 
+    @app.get('/api/production-runs/{run_id}/images/{sha256}')
+    @app.get('/api/v1/production-runs/{run_id}/images/{sha256}')
+    def read_production_image(run_id: str, sha256: str, owner=Depends(identity)):
+        return Response(production_run_store.image_bytes(owner, run_id, sha256), media_type='image/png',
+                        headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+
+    @app.post('/api/production-runs/{run_id}/images/retry')
+    @app.post('/api/v1/production-runs/{run_id}/images/retry')
+    def retry_production_image(run_id: str, body: ImageRetry, owner=Depends(human_mutation)):
+        production_run_workflow.require_enabled()
+        return production_run_store.retry_image(owner, run_id, body.pause_sha256)
+
     @app.post('/api/production-runs/{run_id}/production-scope')
     @app.post('/api/v1/production-runs/{run_id}/production-scope')
     def apply_production_scope(run_id: str, body: ProductionScopeAction,
@@ -2576,7 +2596,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                             row.get('kind') == 'automatic' for row in work)):
                     raise ServiceError('production_workflow_refinement_active', 409)
         return production_run_store.approve_checkpoint(owner, run_id, body.checkpoint,
-            audio_evidence_sha256=body.audio_evidence_sha256)
+            audio_evidence_sha256=body.audio_evidence_sha256, image_manifest_sha256=body.image_manifest_sha256)
 
     @app.post('/api/production-runs/{run_id}/resume-narration', status_code=202)
     def resume_production_narration(run_id: str, body: ProductionNarrationResume,

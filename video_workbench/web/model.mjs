@@ -66,6 +66,9 @@ export function operationElapsedLabel(operation, now = Date.now() / 1000) {
 }
 
 export function mutationErrorLabel(error) {
+  if (error?.status === 409 && error.code === 'generated_image_manifest_changed') {
+    return '本批图片或使用位置已变化。请核对最新图片和受影响的镜头，再确认本批素材。';
+  }
   if (error?.status === 409 && ['motion_timing_needs_review', 'character_not_published',
       'character_trial_required', 'character_canvas_required', 'character_preview_prefab_conflict'].includes(error.code)
       && typeof error.message === 'string') return error.message;

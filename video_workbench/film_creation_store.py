@@ -29,6 +29,7 @@ from .creative_film_module_contract import (prepare_core_task, build_module_inpu
 from .film_production_assembly import assemble_film_production
 from .film_production_config import FILM_MODULE_TIMEOUTS, FILM_AUTHOR_TIMEOUTS, author_revision
 from .film_render_adapter import validate_film_render_result
+from .generated_image_store import GeneratedImageStore, PREFIX, image_reference, merge_images
 from .hyperframes_film_snapshot import _release, verify_film_execution_snapshot
 from .motion import estimated_alignment
 from .motion_snapshot import _audio
@@ -166,6 +167,7 @@ class FilmCreationStore:
         return cls(store, _mode='recovery')
 
     def _init_schema(self):
+        self.images = GeneratedImageStore(self.store)
         with self.store.transaction() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS film_module_operations (
@@ -267,6 +269,8 @@ class FilmCreationStore:
         require(type(references) is list and len(references) <= 16, 'film_resource_references_invalid')
         result = []
         for reference in references:
+            if image_reference(reference):
+                continue
             require(type(reference) is dict and set(reference) == {'resource_version_id', 'placement'},
                 'film_resource_references_invalid')
             row = db.execute('SELECT owner,project_id,document,envelope FROM film_prepared_resources '
@@ -329,11 +333,24 @@ class FilmCreationStore:
             operation = self._read(db, 'module', operation_id, owner)
             document = operation['document']
             core = document.get('core_task', document)
+            selected, _ = self._scene_images(db, owner, operation['project_id'], operation['film_sha256'],
+                operation['scene_id'], operation.get('resource_references', []))
+            if selected:
+                require(all(core['assets'].get(path) == hashlib.sha256(raw).hexdigest()
+                            for path, raw in selected.items()), 'generated_image_manifest_changed', 409)
+                merge_images(assets, selected)
             if enabled(core):
                 raw = restore_asset(operation.get('pose_asset_source'), core)
                 require(ASSET not in assets or assets[ASSET] == raw, 'film_pose_asset_collision', 409)
                 assets[ASSET] = raw
         return assets
+
+    def _scene_images(self, db, owner, project_id, film_sha256, scene_id, references):
+        refs = [ref for ref in references if image_reference(ref)]
+        require(len(refs) <= 1, 'film_resource_references_invalid')
+        if not refs:
+            return {}, []
+        return self.images.resolve(db, owner, project_id, film_sha256, scene_id, refs[0])
 
     def _art_assets_for_lock(self, lock):
         require(self.art_repository is not None, 'series_art_repository_unavailable', 503)
@@ -1022,6 +1039,21 @@ class FilmCreationStore:
                     f'and the corresponding module.files key, for example {path}.')
                 instruction = '\n\n'.join(filter(None, (instruction, guidance)))
             available_assets = self._assets_for_operations(db, owner, resource_dependencies)
+            # The continuity contract requires checksums for the preceding module.
+            # Only this scene's approved images may be declared by the new module.
+            if any(path.startswith(PREFIX) for path in available_assets):
+                instruction += ('\nGenerated PNGs in predecessor/base source are read-only continuity references. '
+                                'Only use PNGs explicitly assigned to this scene below.')
+            scene_images, placements = self._scene_images(db, owner, project_id, request['film_sha256'],
+                                                         scene_id, references)
+            if placements:
+                require(not request.get('require_online_character') and not request.get('character_drawing'),
+                        'character_preview_prefab_conflict', 409)
+                merge_images(available_assets, scene_images)
+                instruction += ('\nDeclare the following PNG paths in module.assets. Await image.decode() during '
+                    'async mount. Draw each placement with its fit during [start_frame, start_frame + frame_count) '
+                    'on the scene-local 24 fps clock. Use only the frozen paths.\n'
+                    + json.dumps(placements, ensure_ascii=False, separators=(',', ':')))
             from .production_terminal_module_retry import frozen_child
             frozen_retry = frozen_child(db, owner, project_id, scene_id, request, idem)
             legacy_retry = None
@@ -1220,7 +1252,8 @@ class FilmCreationStore:
             require('library_binding' in op, 'production_skill_batch_required', 409)
         require(not op.get('resource_authoring') or op.get('generated_resource'), 'film_resource_not_ready', 409)
         producer = op['configuration'].get('resource_authoring', {}).get('producer') \
-            if op.get('generated_resource') or op.get('resource_references') else None
+            if op.get('generated_resource') or any(not image_reference(ref)
+                for ref in op.get('resource_references', [])) else None
         delivery = adapter.freeze(op['owner'], 'video-film-module:' + op['id'], core, core['constraints']['allowed_engines'],
             **({'resource_authoring': producer} if producer else {}),
             **({'drawing_libraries': op['configuration']['runtime_capabilities']['drawing_libraries']}
@@ -1448,14 +1481,24 @@ class FilmCreationStore:
             require(package['engine'] == spatial_offer['intent']['engine']
                 and package['result']['module']['engine'] == spatial_offer['intent']['engine'],
                 'film_creation_rendering_engine_mismatch', 409)
+        selected = {}
         if op.get('resource_references'):
             with self.store.transaction() as db:
                 resources = self._prepared_records(db, op['owner'], op['project_id'], op['resource_references'])
+                selected, _ = self._scene_images(db, op['owner'], op['project_id'], op['film_sha256'],
+                                                  op['scene_id'], op['resource_references'])
             for resource in resources:
                 required = {resource['descriptor']['manifest_path'], 'assets/manim_frame_layer.mjs',
                     *(row['path'] for row in resource['descriptor']['manifest']['frames'])}
                 require(required <= set(package['result']['module']['assets']),
                     'film_resource_not_declared_by_module', 409)
+        declared = {name for name in package['result']['module']['assets'] if name.startswith(PREFIX)}
+        require(selected.keys() <= declared, 'film_resource_not_declared_by_module', 409)
+        require(declared <= selected.keys(), 'generated_image_scene_not_authorized', 409)
+        transition = (package['result'].get('incoming_boundary') or {}).get('transition')
+        if transition:
+            require(all(not name.startswith(PREFIX) or name in selected
+                        for name in transition['module']['assets']), 'generated_image_scene_not_authorized', 409)
         if op.get('generated_resource'):
             descriptor = op['generated_resource']
             required = {descriptor['manifest_path'], 'assets/manim_frame_layer.mjs',

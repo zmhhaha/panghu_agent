@@ -14,6 +14,8 @@ import time
 from agent_service.contracts import ServiceError, digest
 from .audio_store import narration_binding
 from .film_authoring_resources import expected_scope
+from .generated_image_placement import freeze_placements, validate_placements
+from .generated_image_batch import IMAGE, advance_images, image_manifest, scene_ids
 from .manim_method_coordinator import authoring_request
 from .manim_method_resources import method_resource
 from .manim_resource import MAX_DECODED_BYTES
@@ -31,7 +33,8 @@ def audio_node_id(scene_id):
     return 'audio_' + scene_id
 
 
-def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_mode='narration'):
+def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_mode='narration',
+                    image_budget=None):
     """Add recording dependencies unless the run explicitly requests silence."""
     require(value is None or type(value) is dict and set(value) <= {'nodes', 'budget'},
         'production_resource_plan_invalid')
@@ -52,9 +55,28 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
         return None
     scenes = {scene['id']: scene for scene in frozen['scenes']}
     reserved = {audio_node_id(scene_id) for scene_id in scenes}
+    used_placements = set()
     for node in nodes:
-        require(type(node) is dict and node.get('id') not in reserved)
+        require(type(node) is dict and type(node.get('id')) is str and node['id'] not in reserved)
         placement = node.get('placement', {})
+        if node.get('producer') == IMAGE:
+            from .generated_image_producer import validate_inputs
+            require(node.get('kind') == 'image' and node.get('local_timing') == {}
+                    and type(node.get('objective')) is str and len(node['objective']) <= 500,
+                    'generated_image_plan_invalid')
+            node['inputs'] = validate_inputs(node.get('inputs'))
+            parent = node['inputs'].get('reference_node_id')
+            # Static pixels are independent of narration timing. The stage itself
+            # still waits for every adopted recording before dispatch.
+            node.setdefault('dependencies', [parent] if parent else [])
+            require(node['dependencies'] == ([parent] if parent else []) and
+                    (not parent or any(type(n) is dict and n.get('id') == parent
+                         and n.get('producer') == IMAGE for n in nodes)), 'image_reference_invalid')
+            for row in validate_placements(placement):
+                require(row['scene_id'] in scenes and row['placement_id'] not in used_placements,
+                        'generated_image_placement_invalid')
+                used_placements.add(row['placement_id'])
+            continue
         require(type(placement) is dict and type(placement.get('scene_id')) is str
             and placement['scene_id'] in scenes and type(placement.get('start_frame', 0)) is int
             and placement.get('start_frame', 0) >= 0, 'production_resource_placement_invalid')
@@ -98,8 +120,18 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
                 for key in node['dependencies'] if type(key) is str and key in reserved)
             require(len(guidance) + text_budget + 1500 * len(node['dependencies']) <= 15000,
                 'production_resource_guidance_too_large', 413)
-    require(all(sum(node['placement']['scene_id'] == scene_id for node in nodes) <= 16
+    require(all(sum(scene_id in scene_ids(node) for node in nodes) <= 16
         for scene_id in scenes), 'production_resource_reference_limit', 413)
+    if used_placements:
+        images = {node['id'] for node in nodes if node['producer'] == IMAGE}
+        require(all(node['producer'] == IMAGE or not any(dep in images for dep in node['dependencies'])
+                    for node in nodes), 'image_reference_invalid')
+        require(all(sum(row['scene_id'] == scene_id for n in nodes if n['producer'] == IMAGE
+                        for row in n['placement']['placements']) <= 16 for scene_id in scenes),
+                'production_resource_reference_limit', 413)
+        max_jobs = image_budget['max_jobs'] if image_budget else 3
+        value.setdefault('budget', dict(max_attempts=len(nodes) - len(images) + max(max_jobs, len(images), 2),
+                                        max_attempts_per_node=2))
     for scene_id, scene in scenes.items():
         if silent:
             continue
@@ -216,12 +248,17 @@ class ManimPlanProducer:
 
 class ProductionResourceStage:
     def __init__(self, business_store, film_creation, *, ledger=None, producers=None,
-                 prefab_store=None):
+                 prefab_store=None, image_reviewer=None, image_producer_options=None):
         from .resource_plan_store import ResourcePlanStore
         self.business, self.film_creation = business_store, film_creation
         self.ledger = ledger or ResourcePlanStore(Path(business_store.path).with_suffix('.resources.sqlite3'))
         self.producers = {} if producers is None else dict(producers)
         self.prefab_store = prefab_store
+        self.image_reviewer = image_reviewer
+        if image_producer_options is not None:
+            from .generated_image_producer import GeneratedImageProducer
+            self.producers[IMAGE] = GeneratedImageProducer(images=film_creation.images,
+                ledger=self.ledger, **image_producer_options)
 
     def _producers(self, owner):
         return dict({'manim': ManimPlanProducer(self.film_creation, owner)}, **self.producers)
@@ -233,6 +270,11 @@ class ProductionResourceStage:
             if node['producer'] == 'verified-recording':
                 continue
             require(node['producer'] in producers, 'resource_plan_producer_unavailable', 503)
+            if node['producer'] == IMAGE:
+                require(callable(self.image_reviewer) and getattr(self.film_creation, 'images', None),
+                        'generated_image_review_unavailable', 503)
+                verify_producer(producers[IMAGE].capabilities(), node)
+                continue
             require(node['producer'] == 'manim' or (node['producer'] == 'python2d'
                     and callable(getattr(self.film_creation, 'register_python2d_resource', None))),
                     'production_resource_consumer_unavailable', 503)
@@ -247,13 +289,15 @@ class ProductionResourceStage:
             require(sum(r['width'] * r['height'] * r['frame_count'] for r in python2d) <= MAX_PIXELS,
                     'production_run_resource_budget_exceeded', 413)
         caps = self.film_creation.configuration['runtime_capabilities']
-        for scene_id in {node['placement']['scene_id'] for node in request['nodes']}:
+        for scene_id in {s for node in request['nodes'] for s in scene_ids(node)}:
             selected = [node['inputs']['resource_authoring'] for node in request['nodes']
                 if node['producer'] == 'manim' and node['placement']['scene_id'] == scene_id]
-            require(sum(row['frame_count'] + 1 for row in selected) + (1 if selected else 0) <= 64,
+            count = sum(n['producer'] == IMAGE and scene_id in scene_ids(n) for n in request['nodes'])
+            require(sum(row['frame_count'] + 1 for row in selected) + (1 if selected else 0) + count <= 64,
                 'production_run_resource_module_budget_exceeded', 413)
         require(sum(row['width'] * row['height'] * row['frame_count'] * 4 for row in manim) <= MAX_DECODED_BYTES
-            and sum(row['frame_count'] + 1 for row in manim) + (2 if manim else 0) + len(caps['assets']) <= 128,
+            and sum(row['frame_count'] + 1 for row in manim) + (2 if manim else 0) + len(caps['assets'])
+            + sum(n['producer'] == IMAGE for n in request['nodes']) <= 128,
             'production_run_resource_budget_exceeded', 413)
 
     def ensure(self, run):
@@ -279,6 +323,9 @@ class ProductionResourceStage:
             if node['producer'] == 'verified-recording':
                 continue
             placement = node['placement']
+            if node['producer'] == IMAGE:
+                freeze_placements(run, placement, 'pending')
+                continue
             row = rows[placement['scene_id']]
             frames = node['local_timing'].get('frame_count')
             require(type(frames) is int and frames > 0
@@ -299,7 +346,7 @@ class ProductionResourceStage:
         nodes = view['nodes']
         needed = {key for key, row in nodes.items()
                   if row['definition']['producer'] == 'verified-recording'
-                  or row['definition']['placement']['scene_id'] in scenes}
+                  or scene_ids(row['definition']) & scenes}
         pending = list(needed)
         while pending:
             for dep in nodes[pending.pop()]['definition']['dependencies']:
@@ -345,9 +392,14 @@ class ProductionResourceStage:
             if admit and self.prefab_store is not None:
                 self._reuse_prefabs(run, self.ledger.get(run['owner'], run['id']), permitted)
             workflow = self._workflow(run['owner'])
-            if permitted is None:
+            if any(n['producer'] == IMAGE for n in run['resource_plan']['nodes']):
+                view = advance_images(self, run, workflow, permitted, admit)
+                if permitted is None or view.get('image_pause') or view['status'] == 'reviewing':
+                    return view
+            elif permitted is None:
                 return workflow.advance(run['owner'], run['id'], admit=admit)
-            view = workflow.advance(run['owner'], run['id'], admit=admit, permitted=permitted)
+            else:
+                view = workflow.advance(run['owner'], run['id'], admit=admit, permitted=permitted)
             # Only the authorized subgraph can be handed to the module author.
             # Keep the full ledger intact for later batches.
             batch = {key: value for key, value in view['nodes'].items() if key in permitted}
@@ -367,10 +419,15 @@ class ProductionResourceStage:
         require(view['status'] == 'completed' and view['stop_proven'], 'production_resources_not_ready', 409)
         self._register_prefabs(run, view)
         result = {item['scene_id']: [] for item in run['items']}
+        manifest = image_manifest(run, view)
+        if manifest:
+            run.update(image_manifest=manifest, image_manifest_sha256=digest(manifest))
+            for scene_id in {p['scene_id'] for item in manifest['images'] for p in item['candidate']['placements']}:
+                result[scene_id].append(dict(kind='image', manifest_sha256=run['image_manifest_sha256']))
         rows = {row['scene_id']: row for row in run['film']['scenes']}
         for node in view['nodes'].values():
             definition, output = node['definition'], node['output']
-            if definition['producer'] == 'verified-recording':
+            if definition['producer'] in {'verified-recording', IMAGE}:
                 continue
             if definition['producer'] == 'python2d':
                 from .python2d_resource import placement_for
@@ -460,7 +517,7 @@ class ProductionResourceStage:
         plan = []
         for node in view['nodes'].values():
             definition, output = node['definition'], node.get('output')
-            if output is None:
+            if output is None or definition['producer'] == IMAGE:
                 continue
             identity_source, source_sha = identities[definition['id']]
             dependencies = {dependency: cache_key(dependency)

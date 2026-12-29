@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from agent_service.contracts import ServiceError, digest
 from .audio_store import narration_binding, speech_options
+from .generated_image_batch import IMAGE, scene_ids
 from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
@@ -84,7 +85,8 @@ def _pack_run(run, *, reserve_growth=False, update_db=None):
 class ProductionRunStore:
     def __init__(self, store, joint_plan_store, motion_store, production, *, film_creation=None, sequence_store=None,
             resource_stage=None, scene_space_adapter=None, workspace=None, animatic_store=None,
-            resource_prefab_store=None, reference_store=None, layer_store=None):
+            resource_prefab_store=None, reference_store=None, layer_store=None,
+            image_reviewer=None, image_producer_options=None):
         self.store, self.joint, self.motion, self.production = store, joint_plan_store, motion_store, production
         self.film_creation = film_creation
         self.sequence_store = sequence_store
@@ -97,7 +99,8 @@ class ProductionRunStore:
         if resource_stage is None and film_creation is not None:
             from .production_resource_stage import ProductionResourceStage
             resource_stage = ProductionResourceStage(store, film_creation,
-                prefab_store=resource_prefab_store)
+                prefab_store=resource_prefab_store, image_reviewer=image_reviewer,
+                image_producer_options=image_producer_options)
         self.resource_stage = resource_stage
         with store.transaction() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS production_runs (
@@ -249,6 +252,10 @@ class ProductionRunStore:
         if 'resource_plan_registration' in run:
             result.update(resource_plan_registration=deepcopy(run['resource_plan_registration']),
                 resources=deepcopy(run.get('resource_progress', {})))
+        for key in ('image_budget', 'image_jobs_used', 'image_pause', 'image_manifest',
+                    'image_manifest_sha256', 'adopted_image_manifest_sha256'):
+            if key in run:
+                result[key] = deepcopy(run[key])
         if 'scene_space' in run:
             result['scene_space'] = deepcopy(run['scene_space'])
             preview_prefix = f"/api/production-runs/{run['id']}/scene-previews/"
@@ -646,13 +653,57 @@ class ProductionRunStore:
             run.update(status='running', error=None, workflow_checkpoint=stage)
         return True
 
-    def approve_checkpoint(self, owner, run_id, checkpoint, *, audio_evidence_sha256=None):
+    def image_bytes(self, owner, run_id, sha256):
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            self.store._project(db, owner, run['project_id'])
+            manifest = run.get('image_manifest')
+            require(manifest and digest(manifest) == run['image_manifest_sha256']
+                    and not run.get('cancel_requested')
+                    and any(row['candidate']['png']['sha256'] == sha256 for row in manifest['images']),
+                    'not_found', 404)
+            return self._film_service().images._read(db, owner, run['project_id'], sha256)
+
+    def retry_image(self, owner, run_id, pause_sha256):
+        """Acknowledge one frozen failure. The ledger makes a crash between databases replayable."""
+        with self.store.transaction() as db:
+            run = self._read(db, run_id, owner)
+            project = self.store._project(db, owner, run['project_id'])
+            require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
+            if pause_sha256 == run.get('last_image_retry') and pause_sha256:
+                return self.public(run, current=True)
+            pause = run.get('image_pause')
+            require(pause and pause['sha256'] == pause_sha256 and run['status'] in ACTIVE
+                    and not (run.get('cancel_requested') or run.get('draining'))
+                    and run['resource_progress']['stop_proven'] and pause['retry'] in {'generation', 'review'},
+                    'generated_image_retry_unavailable', 409)
+            # Only a fully stopped batch may exclude human waiting time. Use the
+            # original remaining duration so replays cannot compound an extension.
+            ledger = self.resource_stage.ledger
+            if pause.get('remaining_seconds', 0) > 0:
+                ledger.extend_batch(owner, run_id, ledger.clock() + pause['remaining_seconds'])
+            if pause['retry'] == 'generation':
+                budget = run['image_budget']
+                require(run['image_jobs_used'] < budget['max_jobs'] and pause['attempts'] <= budget['max_repairs'],
+                        'generated_image_budget_exhausted', 409)
+                view = ledger.retry(owner, run_id, pause['node_id'], 'image-' + pause_sha256)
+                self._resource_progress(run, view)
+            run.pop('image_pause')
+            run['last_image_retry'] = pause_sha256
+            self._write(db, run)
+            return self.public(run, current=True)
+
+    def approve_checkpoint(self, owner, run_id, checkpoint, *, audio_evidence_sha256=None,
+                           image_manifest_sha256=None):
         """Confirm exactly the current candidate and preserve retries of the same action."""
         with self.store.transaction() as db:
             run = self._read(db, run_id, owner)
             project = self.store._project(db, owner, run['project_id'])
             require(self._matches(run, project, db), 'production_run_inputs_changed', 409)
             require(run.get('workflow_mode') == 'manual', 'production_workflow_checkpoint_unavailable', 409)
+            if checkpoint == 'assets':
+                require(image_manifest_sha256 == run.get('image_manifest_sha256'),
+                        'generated_image_manifest_changed', 409)
             if checkpoint in run['workflow_approved']:
                 return self.public(run, current=True)
             require(checkpoint is not None and checkpoint == self._checkpoint(run),
@@ -666,6 +717,8 @@ class ProductionRunStore:
                     require(audio_evidence_sha256 == evidence['review_sha256'],
                             'production_run_narration_evidence_changed', 409)
                 evidence['approved_sha256'] = evidence['review_sha256']
+            if checkpoint == 'assets' and 'image_manifest' in run:
+                self._film_service().images.adopt(db, run, image_manifest_sha256, owner)
             run.pop('workflow_checkpoint', None)
             run['workflow_approved'].append(checkpoint)
             self._write(db, run)
@@ -739,6 +792,11 @@ class ProductionRunStore:
                     self._refresh_scope_previews(run, updated)
                     if 'resource_plan_registration' in run:
                         run.pop('prepared_resource_references', None)
+                        if 'image_budget' in run:
+                            for key in ('image_manifest', 'image_manifest_sha256', 'adopted_image_manifest_sha256'):
+                                run.pop(key, None)
+                            if 'assets' in run.get('workflow_approved', []):
+                                run['workflow_approved'].remove('assets')
                         run['resource_batch_deadline'] = now + RESOURCE_PLAN_SECONDS
             elif action == 'retry_preview':
                 require(scope.get('awaiting_decision') and scope.get('blockers')
@@ -1374,12 +1432,17 @@ class ProductionRunStore:
             'reuse_audio_from_run_id', 'resource_authoring', 'resource_plan', 'audio_mode',
             'reuse_completed_prefix_from_run_id', 'word_keywords', 'reuse_staged_recordings_from_run_id',
             'reuse_staged_final_cut_from_run_id', 'production_scope', 'art_lock', 'layer_team_budget',
-            'character_candidate_id', 'direction_id', 'creative_inheritance'}
+            'character_candidate_id', 'direction_id', 'creative_inheritance', 'image_budget'}
             and type(request['expected_revision']) is int and request['expected_revision'] >= 1
             and type(request['joint_plan_version_id']) is str and 1 <= len(request['joint_plan_version_id']) <= 100
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
                 and 1 <= len(request['reuse_audio_from_run_id']) <= 100))
         require('creative_inheritance' not in request or type(request['creative_inheritance']) is bool)
+        image_budget = request.get('image_budget', dict(max_jobs=3, max_repairs=1))
+        require(type(image_budget) is dict and set(image_budget) == {'max_jobs', 'max_repairs'}
+                and type(image_budget['max_jobs']) is int and 1 <= image_budget['max_jobs'] <= 32
+                and type(image_budget['max_repairs']) is int and 0 <= image_budget['max_repairs'] <= 1,
+                'generated_image_budget_invalid')
         if 'reuse_completed_prefix_from_run_id' in request:
             source_id = request['reuse_completed_prefix_from_run_id']
             require(type(source_id) is str and 1 <= len(source_id) <= 100
@@ -1621,14 +1684,14 @@ class ProductionRunStore:
                 resource_plan = production_plan(selected_plan, self._freeze(planning_project, film_aware=True),
                     deadline_at=time.time() + RESOURCE_PLAN_SECONDS,
                     library_binding=planning_project.get('joint_plan', {}).get('library_binding'),
-                    audio_mode=audio_mode)
+                    audio_mode=audio_mode, image_budget=image_budget)
                 if resource_plan is not None:
                     # Required character previews cannot omit an asset. The Pi
                     # preview environment does not serve prefab frame sequences.
                     if direction is None and 'character_candidate_id' in request:
                         first = planning_project['scenes'][0]['id']
-                        require(not any(node['placement']['scene_id'] == first
-                                        and node['producer'] in ('manim', 'python2d')
+                        require(not any(first in scene_ids(node)
+                                        and node['producer'] in ('manim', 'python2d', IMAGE)
                                         for node in resource_plan['nodes']),
                                 'character_preview_prefab_conflict', 409)
                     self.resource_stage.preflight(owner, resource_plan)
@@ -1650,8 +1713,8 @@ class ProductionRunStore:
                 for row, route in zip(direction['scenes'], rendering_route['scenes'], strict=True):
                     if row['actor'] or row['uses']:
                         require('canvas' in route['qualities'], 'direction_canvas_required', 409)
-                        require(not any(n['placement']['scene_id'] == route['scene_id']
-                                        and n['producer'] in ('manim','python2d')
+                        require(not any(route['scene_id'] in scene_ids(n)
+                                        and n['producer'] in ('manim','python2d', IMAGE)
                                         for n in (resource_plan or {}).get('nodes', [])),
                                 'character_preview_prefab_conflict', 409)
         elif rendering_intent is not None:
@@ -1801,6 +1864,8 @@ class ProductionRunStore:
                         scene_space_configuration=deepcopy(configuration),scene_space=dict(status='pending',
                             stop_proven=True,plan_sha256=None,source_sha256=None,render_id=None,error=None))
                 if resource_plan is not None:
+                    if any(n['producer'] == IMAGE for n in resource_plan['nodes']):
+                        run.update(image_budget=deepcopy(image_budget), image_jobs_used=0)
                     run.update(resource_plan=resource_plan,
                         resource_plan_registration=dict(status='pending', operation_id=run['id'],
                             request_sha256=digest(resource_plan)), resource_progress={})
@@ -1868,6 +1933,9 @@ class ProductionRunStore:
                                  and self._uses_film(run))
             if shot_review_ready or silent_handoff is not None:
                 self._freeze_staged_preview_review(db, run)
+            if 'image_budget' in run:
+                require(shot_review_ready and 'staged_review' in run, 'generated_image_clock_invalid', 409)
+            require('image_budget' not in request or 'image_budget' in run, 'generated_image_budget_invalid')
             if requires_shot_review:
                 require(shot_review_ready, 'production_shot_spatial_review_unavailable', 503)
             if shot_review_ready and 'module_reuse' in run and requires_shot_review:
@@ -3086,6 +3154,8 @@ class ProductionRunStore:
             return
         if run['status'] not in ACTIVE:
             return
+        if run.get('image_pause') and run.get('resource_progress', {}).get('stop_proven'):
+            return
         staged_audio = 'staged_narration' in run and run['phase'] == 'audio' and self._audio_ready(run)
         if run.get('workflow_checkpoint') and not staged_audio:
             return
@@ -3277,7 +3347,8 @@ class ProductionRunStore:
         for node in run.get('resource_plan', {}).get('nodes', []):
             if node.get('producer') == 'verified-recording':
                 continue
-            resources.setdefault(node['placement']['scene_id'], []).append(node)
+            for scene_id in scene_ids(node):
+                resources.setdefault(scene_id, []).append(node)
         frames = {}
         for item, segment in zip(run['items'], (run.get('production_timeline') or {}).get('segments', [])):
             frames[item['scene_id']] = segment['frame_count']
@@ -3695,6 +3766,23 @@ class ProductionRunStore:
                 self.resource_stage.validate_timing(run)
                 resources = self.resource_stage.advance(run, admit=admit)
                 self._resource_progress(run, resources)
+                if resources.get('image_pause'):
+                    pause = resources['image_pause']
+                    attempts = len(resources['nodes'][pause['node_id']]['attempts'])
+                    budget = run['image_budget']
+                    if pause['retry'] == 'generation' and (run['image_jobs_used'] >= budget['max_jobs']
+                            or attempts > budget['max_repairs']
+                            or attempts >= resources['budget']['max_attempts_per_node']
+                            or resources['usage']['attempts'] >= resources['budget']['max_attempts']):
+                        pause = dict(pause, retry='budget')
+                    checksum = digest(dict(run_id=run['id'], pause=pause, attempts=attempts,
+                                           previous=run.get('last_image_retry')))
+                    remaining = max(0, resources['deadline_at'] - self.resource_stage.ledger.clock())
+                    run.update(status='running', phase='resources',
+                               image_pause=dict(pause, attempts=attempts, sha256=checksum,
+                                                remaining_seconds=remaining))
+                    self._save(run)
+                    return
                 if resources['status'] in {'blocked', 'cancelled', 'timed_out'}:
                     self._finish(run, 'failed', 'production_run_resource_' + resources['status'])
                     run['draining'] = not resources['stop_proven']
@@ -3710,6 +3798,15 @@ class ProductionRunStore:
                     run['phase'] = 'resources'
                     self._save(run)
                     return
+                if 'image_manifest' in run and run.get('adopted_image_manifest_sha256') != run['image_manifest_sha256']:
+                    require(run.get('workflow_mode') == 'automatic', 'generated_image_not_adopted', 409)
+                    with self.store.transaction() as db:
+                        current = self._read(db, run['id'], run['owner'])
+                        require(not current['cancel_requested'] and current['status'] in ACTIVE
+                                and self._matches(run, self.store._project(db, run['owner'], run['project_id']), db),
+                                'production_run_inputs_changed', 409)
+                        self._film_service().images.adopt(db, run, run['image_manifest_sha256'], 'automatic')
+                        self._write(db, run)
             run['phase'] = 'module'
             scope = run.get('production_scope')
             authorized = list(range(len(run['items']))) if scope is None else list(scope['authorized_indices'])
