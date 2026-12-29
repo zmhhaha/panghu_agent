@@ -4,7 +4,6 @@ The old joint-plan-v1 result remains untouched. This coordinator attaches a
 separate verified candidate sidecar and never produces media or publishes Skill.
 """
 from copy import deepcopy
-import json
 import time
 
 from agent_service.contracts import ServiceError, digest
@@ -52,20 +51,32 @@ def image_shots(version):
     mapping = staged.get('mapping') or {}
     rows = mapping.get('scenes') or []
     result = version.get('result') or {}
-    if (not rows or mapping.get('status') != 'ready' or version.get('direction')
+    if (not rows or mapping.get('status') != 'ready'
             or not all(scene.get('rendering_choices') for scene in result.get('scenes', []))
-            or {row.get('scene_segment_id') for row in rows}
-                != {s.get('segment_id') for s in result.get('scenes', [])}):
+            or [row.get('scene_segment_id') for row in rows]
+                != [s.get('segment_id') for s in result.get('scenes', [])]):
         return []
+    direction = version.get('direction')
+    if direction is not None:
+        # Direction is compiled in scene order. Only character/guide scenes
+        # conflict with prefabs in the mandatory character preview.
+        tracks = direction.get('plan', {}).get('scenes', [])
+        if (direction.get('sha256') != digest({k: v for k, v in direction.items() if k != 'sha256'})
+                or len(tracks) != len(rows)
+                or any(len(track.get('shots', [])) != len(row['shot_ids']) for track, row in zip(tracks, rows))):
+            return []
+        rows = [row for track, row in zip(tracks, rows)
+                if track.get('actor') is False and track.get('uses') == []]
     return [dict(scene_segment_id=row['scene_segment_id'], segment_id=row['segment_id'], shot_id=shot)
             for row in rows for shot in row['shot_ids']]
 
 
 class ResourcePlanningCoordinator:
-    def __init__(self, joint_store, gateway, *, producer_catalog, image_revision=None):
+    def __init__(self, joint_store, gateway, *, producer_catalog, image_revision=None, image_selector=None):
         require(gateway is not None and callable(producer_catalog), 'resource_planning_configuration_invalid')
         self.store, self.gateway, self.producer_catalog = joint_store, gateway, producer_catalog
         self.image_revision = image_revision
+        self.image_selector = image_selector
 
     def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None,
                 staged_technical_gateway=None):
@@ -83,7 +94,7 @@ class ResourcePlanningCoordinator:
         return self.store.recover_resources(owner, project_id, operation_id, request, idem, job,
                                             capabilities=recovery.get('capabilities'))
 
-    def _update(self, operation_id, changes, *, terminal=None, result=None):
+    def _update(self, operation_id, changes, *, terminal=None, result=None, selection=None):
         with self.store.store.transaction() as db:
             op = self.store._op(db, operation_id)
             stage = op['resource_planning']
@@ -114,6 +125,13 @@ class ResourcePlanningCoordinator:
                 annotation['raw_result'] = deepcopy(result)
                 annotation['result_sha256'] = digest(result)
                 stage['result_sha256'] = digest(result)
+                if selection is not None:
+                    plan, evidence = selection
+                    if evidence['status'] == 'selected':
+                        require(evidence['agent_result_sha256'] == digest(result)
+                                and evidence['plan_sha256'] == digest(plan), 'image_selection_changed', 409)
+                        version['resource_plan'] = deepcopy(plan)
+                    annotation['image_selection'] = evidence
             version['resource_planning'] = annotation
             self.store._capacity(db, op['project_id'], extra_bytes=_size(op) - before_op + _size(version) - before_version,
                 active_delta=-1 if terminal else 0,
@@ -129,9 +147,11 @@ class ResourcePlanningCoordinator:
             return op
         version = self.store.version(op['owner'], op['version_id'])
         producers = self.producer_catalog(op['owner'])
+        local = self.image_selector is not None
+        shots = image_shots(version) if self.image_revision else []
         if self.image_revision or any(p.get('id') == 'generated-image' for p in producers):
             from .resource_producer_catalog import with_image_producer
-            producers = with_image_producer(producers, revision=self.image_revision, shots=image_shots(version))
+            producers = with_image_producer(producers, revision=None if local else self.image_revision, shots=shots)
         document = dict(schema_version=('video-resource-plan-input.v2'
             if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video-resource-plan-input.v1'), joint_input=op['document'], joint_input_sha256=op['input_sha256'],
             joint_result=version['result'], joint_result_sha256=digest(version['result']),
@@ -146,9 +166,41 @@ class ResourcePlanningCoordinator:
             stage.update(document=document, input_sha256=digest(document),
                 joint_input_sha256=document['joint_input_sha256'], joint_result_sha256=document['joint_result_sha256'],
                 producer_catalog_sha256=document['producer_catalog_sha256'])
+            if local and shots and document['schema_version'] == 'video-resource-plan-input.v2':
+                stage['image_offer'] = dict(revision=self.image_revision, shots_sha256=digest(shots))
             self.store._capacity(db, current['project_id'], extra_bytes=_size(current) - before)
             self.store._write_op(db, current)
             return current
+
+    def _select(self, op, result, *, enabled):
+        """Fence the optional model POST before leaving the business transaction."""
+        from .generated_image_planning import select_images
+        fallback = (None, dict(status='unavailable'))
+        with self.store.store.transaction() as db:
+            current = self.store._op(db, op['id'])
+            stage = current['resource_planning']
+            now = time.time()
+            if current['status'] not in ACTIVE or current['cancel_requested'] or now >= current['deadline_at']:
+                return None
+            if 'selection_started_at' in stage:
+                # An interrupted request has an unknown outcome. Never bill a replay.
+                return None if now < stage['selection_started_at'] + 90 else fallback
+            timeout = min(60, current['deadline_at'] - now - 5)
+            offer = stage['image_offer']
+            if (not enabled or not self.image_selector or timeout < 1
+                    or self.image_revision != offer['revision']):
+                return fallback
+            version = self.store._version(db, current['owner'], current['version_id'])
+            shots = image_shots(version)
+            if digest(shots) != offer['shots_sha256'] or digest(version['result']) != stage['joint_result_sha256']:
+                return fallback
+            stage['selection_started_at'] = now
+            self.store._write_op(db, current)
+        try:
+            return select_images(stage['document'], result, current.get('staged') or {}, shots,
+                                 offer['revision'], self.image_selector, timeout=timeout)
+        except (ServiceError, ValueError, TypeError, KeyError, OSError, RecursionError):
+            return fallback
 
     def _claim(self, operation_id):
         with self.store.store.transaction() as db:
@@ -211,7 +263,13 @@ class ResourcePlanningCoordinator:
                 if error.status >= 500 and error.code.startswith(('service_', 'http_')):
                     return self._update(operation_id, dict(error=error.code))
                 return self._update(operation_id, dict(stop_proven=True, error=error.code), terminal='failed')
-            return self._update(operation_id, dict(stop_proven=True, error=None), terminal='completed', result=result)
+            selection = None
+            if stage.get('image_offer'):
+                selection = self._select(op, result, enabled=enabled)
+                if selection is None:
+                    return
+            return self._update(operation_id, dict(stop_proven=True, error=None), terminal='completed',
+                                result=result, selection=selection)
         if job['state'] in {'failed', 'needs_input', 'cancelled', 'timed_out', 'quarantined'}:
             if not stopped(job, stage_profile(stage)):
                 return self._update(operation_id, dict(error='resource_planning_stop_unproven'))

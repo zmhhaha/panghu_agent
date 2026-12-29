@@ -1,12 +1,77 @@
 from copy import deepcopy
 
+import pytest
+
+from agent_service.profiles.video_joint_plan_direction import compile_direction, validate_direction
+from video_workbench.mixed_rendering import default_choices
 from video_workbench.resource_planning_coordinator import image_shots
 from video_workbench.resource_producer_catalog import with_image_producer
 from video_workbench.generated_image_placement import freeze_placements
 from video_workbench.production_resource_stage import production_plan
 from agent_service.contracts import digest
 from test_staged_preview_run_store import staged_preview_candidate
+from test_staged_joint_plan_api import direct_track
 from test_resource_planning import environment, OWNER, planning_result
+
+
+def directed_version(*, actor=False, prop=False):
+    # The compiled direction binds to scenes by position.
+    shots = [dict(shot_id=name, start_frame=i * 24, end_frame=(i + 1) * 24)
+             for i, name in enumerate(('cover', 'inside', 'handoff'))]
+    track = direct_track(shots)
+    if actor:
+        track['lead'] = 'The librarian'
+        track['shots'][-1]['actor'] = True
+    if prop:
+        track['guide']['assets'] = [dict(id='book', kind='prop', brief='A green book')]
+        track['shots'][-1]['uses'] = ['book']
+    board = dict(shots=shots, direction=track)
+    validate_direction(board, dict(allowed_engines=['canvas']))
+    rows = [dict(scene_segment_id='opening', segment_id='intro', shot_ids=['cover', 'inside']),
+            dict(scene_segment_id='closing', segment_id='end', shot_ids=['handoff'])]
+    choices = default_choices(['canvas'])
+    groups = [dict(shot_ids=row['shot_ids'], rendering_choices=choices) for row in rows]
+    work = dict(depth='performance' if actor else 'assets' if prop else 'direct', reason='Follow the board')
+    direction = compile_direction(board, dict(scene_groups=groups, direction_work=work))
+    return dict(direction=direction, staged_adaptation=dict(mapping=dict(status='ready', scenes=rows)),
+                result=dict(scenes=[dict(segment_id=row['scene_segment_id'], rendering_choices=choices)
+                                    for row in rows]))
+
+
+def test_directed_board_without_actor_or_props_keeps_all_mapped_shots():
+    version = directed_version()
+    shots = image_shots(version)
+    assert [row['shot_id'] for row in shots] == ['cover', 'inside', 'handoff']
+    del version['direction']
+    assert image_shots(version) == shots
+
+
+@pytest.mark.parametrize('actor,prop', [(True, False), (False, True)])
+def test_image_offer_only_excludes_scenes_requiring_cast_or_assets(actor, prop):
+    version = directed_version(actor=actor, prop=prop)
+    assert image_shots(version) == [
+        dict(scene_segment_id='opening', segment_id='intro', shot_id=name) for name in ('cover', 'inside')]
+
+
+@pytest.mark.parametrize('mismatch', ['scene_count', 'cut_count', 'checksum', 'order', 'choices'])
+def test_directed_offer_rejects_unbound_scenes(mismatch):
+    version = directed_version(actor=True)
+    direction = version['direction']
+    tracks = direction['plan']['scenes']
+    if mismatch == 'scene_count':
+        tracks.pop()
+    elif mismatch == 'cut_count':
+        tracks[0]['shots'].pop()
+    elif mismatch == 'checksum':
+        tracks[1]['actor'] = False
+    elif mismatch == 'order':
+        version['result']['scenes'].reverse()
+    else:
+        del version['result']['scenes'][0]['rendering_choices']
+    if mismatch in ('scene_count', 'cut_count'):
+        # A valid checksum alone cannot prove that the track still fits the mapping.
+        direction['sha256'] = digest({k: v for k, v in direction.items() if k != 'sha256'})
+    assert image_shots(version) == []
 
 
 def test_real_adapted_board_uses_only_host_ids_and_timing(staged_preview_candidate):

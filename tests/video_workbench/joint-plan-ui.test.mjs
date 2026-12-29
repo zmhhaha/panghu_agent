@@ -856,6 +856,33 @@ test('narration mentioning its own runtime is flagged without blocking confirmat
   assert.deepEqual(posts(h), []);
 });
 
+test('expired recorded storyboard needs fresh permission and an explicit confirmation', async () => {
+  const h = recordingHarness('confirmed');
+  h.state.context.planningStep = 'visuals';
+  h.state.context.project.workflow_brief_confirmed = true;
+  const sha = 'a'.repeat(64);
+  Object.assign(h.op, { status: 'timed_out', error: 'joint_plan_creative_review_expired' });
+  Object.assign(h.op.staged, { phase: 'creative', awaiting_step: 'storyboard',
+    creative_steps: [{ step: 'storyboard', status: 'validated', output_sha256: sha, result: { shots: [] } }] });
+  const all = root => [root, ...root.children.flatMap(all)];
+  const button = () => all(h.$('joint-plan-creative-steps')).find(el => el.textContent === '确认原分镜，继续技术策划');
+  await h.load();
+  assert.equal(button(), undefined);
+  h.op.staged.storyboard_resume_available = true;
+  await h.load();
+  const stale = button();
+  assert.equal(stale.disabled, false);
+  h.op.staged.storyboard_resume_available = false;
+  await h.load();
+  await stale.emit('click');
+  assert.equal(h.state.calls.filter(call => call.options.method === 'POST').length, 0);
+  h.op.staged.storyboard_resume_available = true;
+  await h.load();
+  await button().emit('click');
+  const posts = h.state.calls.filter(call => call.options.method === 'POST');
+  assert.deepEqual(posts.map(call => call.options.body), [{ action: 'confirm', expected_output_sha256: sha }]);
+});
+
 test('expired narration can resume only after a fresh preflight and explicit service permission', async () => {
   const h = narrationCheckHarness([160,161,240]);
   h.op.status = 'timed_out';
@@ -2090,6 +2117,27 @@ test('resource sidecar updates the same candidate before overall confirmation an
   assert.match(h.$('joint-plan-review').textContent,/展示轨道逐步展开/);
   assert.equal(h.$('confirm-joint-plan-adoption').disabled,false);
   assert.equal(posts(h).length,0);
+});
+
+test('automatic image selection describes adopted-shot targets, purpose and distinct empty results', async () => {
+  for (const [status, expected] of [['selected', /已自动选出/], ['empty', /没有发现需要生成图片/], ['unavailable', /自动选图暂不可用/]]) {
+    const h = harness(), candidate = version();
+    candidate.resource_planning = { status: 'completed', image_selection: { status } };
+    candidate.resource_plan = { nodes: status === 'selected' ? [{
+      id: 'shell', kind: 'image', producer: 'generated-image', objective: '展示海螺的花纹',
+      placement: { placements: [{ scene_segment_id: 'worker-takes', segment_id: 'raw', shot_id: 'undersea', fit: 'cover' }] },
+    }] : [] };
+    h.state.data = response([candidate]);
+    await h.load();
+    const details = h.$('joint-plan-review').textContent;
+    assert.match(details, expected);
+    if (status === 'selected') {
+      assert.match(details, /生成图片 · shell/);
+      assert.match(details, /段落 2 · 执行器接走 · 镜头 undersea · 裁切铺满/);
+      assert.match(details, /展示海螺的花纹/);
+    }
+    assert.equal(posts(h).length, 0);
+  }
 });
 
 test('recording adoption applies only explicit silent tails, with renewed consent and frame rounding', async () => {

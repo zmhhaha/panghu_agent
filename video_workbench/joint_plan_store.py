@@ -544,9 +544,38 @@ class JointPlanStore:
         return (self.recording_first_enabled and self.staged_independent_enabled
                 and project.get('workflow_mode') == 'manual' and project.get('workflow_brief_confirmed'))
 
+    def _resume_storyboard_allowed(self, db, project, op):
+        """An expired review can only confirm the original, still-authorized recording and board."""
+        staged = op.get('staged', {})
+        independent = staged.get('independent', {})
+        steps = independent.get('steps', {})
+        board = steps.get('storyboard', {})
+        record = board.get('stage', {})
+        if (op['status'] != 'timed_out' or op.get('error') != 'joint_plan_creative_review_expired'
+                or op.get('cancel_requested') or op.get('version_id') or op.get('resource_planning')
+                or op.get('editorial_review') or op.get('storyboard_review_resumed')
+                or not self._narration_review_enabled(project) or not independent.get('manual')
+                or staged.get('phase') != 'creative' or independent.get('current_step') != 'storyboard'
+                or independent.get('awaiting_step') != 'storyboard' or board.get('status') != 'validated'
+                or not record.get('result') or digest(record['result']) != record.get('output_sha256')
+                or any(steps.get(k, {}).get('status') != 'confirmed' for k in ('script', 'narration'))
+                or staged.get('recording_first', {}).get('status') != 'confirmed'
+                or self._binding(project) != op.get('input_binding_sha256')
+                or self._latest_operation(db, op['owner'], op['project_id'])['id'] != op['id']
+                or db.execute('SELECT 1 FROM joint_plan_versions WHERE operation_id=?', (op['id'],)).fetchone()):
+            return False
+        try:
+            visual_planning.check_source(db, op)
+            reviews.require_writing(op)
+        except (ServiceError, KeyError, TypeError, ValueError):
+            return False
+        return True
+
     def _public_for_project(self, db, owner, project, op, *, latest=None, binding=None):
         value = self._public(op)
         staged = value.get('staged', {})
+        if self._resume_storyboard_allowed(db, project, op):
+            staged.update(storyboard_resume_available=True, awaiting_step='storyboard')
         if (staged.get('narration_resume_available') or staged.get('narration_repair_available')
                 or 'narration_revision_available' in staged or staged.get('recording_resume_available')
                 or 'recorded_revision_available' in staged):
@@ -1906,8 +1935,10 @@ class JointPlanStore:
                 and any(row['error'] and request.get('segment_id', row['segment_id']) == row['segment_id']
                         for row in check['segments']))
             resume = request['action'] == 'confirm' and self._can_resume_narration(op, check)
+            board_resume = (step == 'storyboard' and request['action'] == 'confirm'
+                            and self._resume_storyboard_allowed(db, project, op))
             revise = request['action'] == 'revise' and self._can_revise_reviewed_narration(op, check)
-            _require((repair or resume or revise or op['status'] in ACTIVE and time.time() < op['deadline_at'])
+            _require((board_resume or repair or resume or revise or op['status'] in ACTIVE and time.time() < op['deadline_at'])
                 and not op['cancel_requested']
                 and independent.get('awaiting_step') == step, 'joint_plan_creative_step_not_available', 409)
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
@@ -1915,7 +1946,7 @@ class JointPlanStore:
             _require(record['output_sha256'] == request['expected_output_sha256'],
                      'joint_plan_creative_step_conflict', 409)
             previous_size = _size(op) + (op['output_reserve_bytes'] if op['status'] in ACTIVE else 0)
-            if repair or resume or revise:
+            if board_resume or repair or resume or revise:
                 # Reopening a review always requires the latest matching candidate.
                 _require(self._narration_review_enabled(project)
                          and self._latest_operation(db, owner, op['project_id'])['id'] == operation_id,
@@ -1930,7 +1961,10 @@ class JointPlanStore:
                     op['narration_revision'] = dict(job_id=previous['job_id'], stage=record,
                         deadline_at=op['deadline_at'], notes=request.get('notes'),
                         extra_job=independent['jobs'] + 2 > self._creative_limit(op))
-                if resume or (revise and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])):
+                if board_resume:
+                    op['storyboard_review_resumed'] = dict(deadline_at=op['deadline_at'],
+                        output_sha256=record['output_sha256'])
+                if board_resume or resume or (revise and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])):
                     now = time.time()
                     op.update(status='running', error=None, retry_started_at=now,
                               deadline_at=now + JOINT_PLAN_BUDGET_SECONDS)

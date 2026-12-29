@@ -266,6 +266,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/film_creation_store.py',
     'video_workbench/generated_image_batch.py',
     'video_workbench/generated_image_placement.py',
+    'video_workbench/generated_image_planning.py',
     'video_workbench/generated_image_store.py',
     'video_workbench/generated_image_producer.py',
     'video_workbench/generated_image_review.py',

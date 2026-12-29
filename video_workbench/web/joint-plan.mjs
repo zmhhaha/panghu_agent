@@ -193,6 +193,12 @@ function expiredRecording(operation) {
   return operation?.status === 'timed_out' && operation.staged?.recording_resume_available === true;
 }
 
+function expiredStoryboard(operation) {
+  return operation?.status === 'timed_out' && operation.error === 'joint_plan_creative_review_expired'
+    && !operation.version_id && operation.staged?.storyboard_resume_available === true
+    && operation.staged.awaiting_step === 'storyboard' && operation.staged.recording_first?.status === 'confirmed';
+}
+
 function canReviseNarration(operation) {
   const staged = operation?.staged;
   if (operation?.status === 'running') {
@@ -551,6 +557,11 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     confirm.type = 'button';
     confirm.disabled = !enabled || blocked || operation.script_review?.status === 'revision_required';
     confirm.addEventListener('click', () => apply('confirm'));
+    if (step.step === 'storyboard' && expiredStoryboard(operation)) {
+      confirm.textContent = '确认原分镜，继续技术策划';
+      panel.append(text('p', '确认时限已过。继续将沿用当前分镜和已确认的配音。', 'field-note'), confirm);
+      return;
+    }
     const readyNarration = step.step === 'narration' && operation.staged.narration_preflight?.status === 'ready';
     if (readyNarration && !canReviseNarration(operation)) {
       panel.append(confirm);
@@ -654,7 +665,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const showDesign = stage === 'visuals' && !context.readOnly && Boolean(visualPlanning(context.project));
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign, retryStep,
       operation?.script_review?.report_sha256, operation?.script_review?.status, operation?.editorial_review?.review_kind,
-      staged?.narration_preflight, staged?.narration_duration_mentions, expiredNarrationAction(operation), canReviseNarration(operation), context.planningHistory,
+      staged?.narration_preflight, staged?.narration_duration_mentions, expiredNarrationAction(operation), expiredStoryboard(operation), canReviseNarration(operation), context.planningHistory,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
     creativeReviewKey = key;
@@ -875,6 +886,10 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const section = text('section', undefined, 'joint-plan-resources');
       section.append(text('h4', '制作前需要准备的资源'));
       const planning = version.resource_planning;
+      const selection = planning.image_selection?.status;
+      if (selection === 'selected') section.append(text('p', '已自动选出需要配图的镜头。采用方案后再准备图片。'));
+      if (selection === 'empty') section.append(text('p', '本次自动选图没有发现需要生成图片的镜头。'));
+      if (selection === 'unavailable') section.append(text('p', '自动选图暂不可用，本次沿用已有资源方案。'));
       if (planning.status !== 'completed') {
         section.append(text('p', planning.status === 'pending' || planning.status === 'running'
           ? '正在根据整片方案规划资源，完成后再一起确认。'
@@ -884,10 +899,21 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
         const segments = new Map((result.scenes ?? []).map((scene, index) => [scene.segment_id, `段落 ${index + 1} · ${scene.title}`]));
         section.append(text('p', nodes.length
           ? '采用整份方案后，先按依赖准备这些资源，再编排视频。讲解部分以实际配音时长为准。'
-          : '本方案无需提前制作动画资源，将在视频编排时绘制画面；旁白仍先生成。', 'field-note'));
+          : '本方案未安排预制资源，将在视频编排时绘制画面。', 'field-note'));
         for (const node of nodes) {
           const row = text('article');
-          row.append(text('h5', `${node.producer === 'manim' ? 'Manim 动画' : node.producer} · ${segments.get(node.placement?.segment_id) ?? '待核对段落'}`));
+          if (node.producer === 'generated-image' || node.kind === 'image') {
+            const reference = node.inputs?.reference_node_id;
+            row.append(text('h5', reference ? `参考图编辑 · ${node.id}` : `生成图片 · ${node.id}`));
+            if (reference) row.append(text('p', `参考图片 · ${reference}`));
+            const uses = (node.placement?.placements ?? []).map(use => {
+              const key = use.scene_segment_id ?? use.segment_id;
+              return `${segments.get(key) ?? key} · 镜头 ${use.shot_id} · ${use.fit === 'cover' ? '裁切铺满' : '完整显示'}`;
+            });
+            if (uses.length) addList(row, '使用位置', uses);
+          } else {
+            row.append(text('h5', `${node.producer === 'manim' ? 'Manim 动画' : node.producer} · ${segments.get(node.placement?.segment_id) ?? '待核对段落'}`));
+          }
           row.append(text('p', node.objective, 'preserve-whitespace'));
           if (node.key_effects?.length) addList(row, '需要保留的效果', node.key_effects);
           section.append(row);
@@ -1099,6 +1125,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const resume = fresh && resumableTechnicalPlan(operation);
     const retryStep = fresh ? resumableCreativeStep(operation) : null;
     const narrationAction = fresh && expiredNarrationAction(operation);
+    const boardResume = fresh && expiredStoryboard(operation);
     const recordingResume = fresh && expiredRecording(operation);
     const mode = $('joint-plan-duration-mode');
     const duration = $('joint-plan-duration-seconds');
@@ -1182,7 +1209,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       : '请先审阅整片方案，再整体确认。';
     const banner = $('joint-plan-status'); banner.hidden = !operation;
     banner.classList.toggle('active', active);
-    banner.classList.toggle('failed', !recordingResume && narrationAction !== 'confirm'
+    banner.classList.toggle('failed', !boardResume && !recordingResume && narrationAction !== 'confirm'
       && ['failed', 'rejected', 'timed_out', 'needs_input'].includes(operation?.status));
     const elapsed = operationElapsedLabel(Number.isFinite(operation?.retry_started_at)
       ? { ...operation, created_at: operation.retry_started_at } : operation);
@@ -1192,6 +1219,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const taskName = operation?.staged?.phase === 'technical' ? '技术策划' : CREATIVE_STEP_LABELS[unfinished?.step];
     const stageLabel = resume ? (operation.status === 'timed_out' ? '技术策划超时' : '技术策划失败')
       : design?.pending && operation.status === 'cancelled' ? '画面策划已取消，文稿和录音已保留'
+      : boardResume ? '原分镜待确认'
       : narrationAction === 'confirm' ? '旁白稿待确认'
       : narrationAction === 'revise' ? '旁白稿待修改，配音预检未通过'
       : dispatching || ['timed_out', 'failed', 'cancelled', 'cancelling'].includes(operation?.status)
@@ -1211,6 +1239,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const operationLabel = operation?.refinement ? '方案微调' : '整片方案';
     $('joint-plan-status-text').textContent = resume ? stageLabel + '。已保留文稿、配音时间轴和分镜。'
       : recordingResume ? '配音确认已超时，文稿和录音已保留。提交下一步操作即可继续。'
+      : boardResume ? '原分镜待确认。请核对镜头内容，确认后将沿用原录音继续技术策划。'
       : narrationAction === 'confirm' && canReviseNarration(operation) ? stageLabel + '。配音预检已通过，可修改旁白稿或确认原稿进入配音。'
       : narrationAction === 'confirm' ? stageLabel + '。配音预检已通过，可确认原稿后进入配音。'
       : narrationAction === 'revise' ? stageLabel + '。确认已超时，仍可打回修改旁白。'
@@ -1228,7 +1257,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
     renderPlanningSteps(context, operation, fresh && !blocked && !submitting
-      && (operation?.status === 'running' || narrationAction && available), retryStep);
+      && (operation?.status === 'running' || (narrationAction || boardResume) && available), retryStep);
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
     const linked = recording && selected?.id && selected.id === operation.version_id;
     const selectedRecording = linked ? recording : selected?.staged?.recording_first;
@@ -1526,7 +1555,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
           || (step.step === 'narration' && staged?.narration_preflight?.status === 'blocked')))
         || revisions.get(project.id) !== project.revision || latest?.id !== operation.id
         || (step.step === 'narration' && action === 'revise' && !canReviseNarration(latest))
-        || (latest.status !== 'running' && !(step.step === 'narration' && recordingAvailable(context)
+        || (latest.status !== 'running'
+          && !(step.step === 'storyboard' && action === 'confirm' && recordingAvailable(context) && expiredStoryboard(latest))
+          && !(step.step === 'narration' && recordingAvailable(context)
           && (action === 'revise' || action === expiredNarrationAction(latest))))
         || staged?.mode !== 'independent' || staged.awaiting_step !== step.step
         || !staged.creative_steps?.some(row => row.step === step.step && row.status === 'validated'

@@ -1337,7 +1337,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             adapter = production_run_store.resource_stage.producers.get('generated-image')
             capabilities = adapter.capabilities() if adapter else {}
             if capabilities.get('admitted'):
+                from .generated_image_planning import select_from_env
                 resource_planner.image_revision = capabilities['revision']
+                resource_planner.image_selector = select_from_env
 
     from .formal_workflow import FormalWorkflow
     formal_workflow = FormalWorkflow(store, joint_plan_store, production_run_store, production_sequence_store,
