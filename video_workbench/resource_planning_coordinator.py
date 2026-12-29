@@ -14,6 +14,9 @@ from .joint_plan_store import ACTIVE, TERMINAL, OUTPUT_RESERVE_BYTES, _json, _si
 from .agent import _uuid, _sha, _finite_number
 
 
+IMAGE_SELECTION_TIMEOUT = 120
+
+
 def validate_input(document):
     return resource_contract(document).validate_input(document)
 
@@ -186,8 +189,8 @@ class ResourcePlanningCoordinator:
                 return None
             if 'selection_started_at' in stage:
                 # An interrupted request has an unknown outcome. Never bill a replay.
-                return None if now < stage['selection_started_at'] + 90 else fallback
-            timeout = min(60, current['deadline_at'] - now - 5)
+                return None if now < stage['selection_started_at'] + IMAGE_SELECTION_TIMEOUT + 30 else fallback
+            timeout = min(IMAGE_SELECTION_TIMEOUT, current['deadline_at'] - now - 5)
             offer = stage['image_offer']
             if (not enabled or not self.image_selector or timeout < 1
                     or self.image_revision != offer['revision']):

@@ -106,6 +106,7 @@ def test_sixteen_images_keep_independent_repair_allowance(environment, monkeypat
     calls = install(environment, monkeypatch, [dict(FIRST, prompt=f'plate {i}') for i in range(16)])
     candidate = finish(environment, calls, status='selected')
     assert calls[0][0]['max_images'] == 16
+    assert calls[0][1] == 120
     assert candidate['resource_planning']['image_selection']['image_count'] == 16
     assert len(candidate['resource_plan']['nodes']) == 16 + int(animation)
     expected = dict(max_attempts=32, max_attempts_per_node=2)
@@ -206,7 +207,7 @@ def test_interrupted_claim_survives_restart_without_replaying_the_model_request(
     restarted.advance(op['id'])
     assert len(calls) == 1 and not store.project(OWNER, project['id'])['versions'][0]['adoptable']
     monkeypatch.setattr('video_workbench.resource_planning_coordinator.time',
-                        SimpleNamespace(time=lambda: started + 91))
+                        SimpleNamespace(time=lambda: started + 151))
     restarted.advance(op['id'])
     candidate = finish(environment, calls, status='unavailable')
     assert candidate['resource_plan'] == planning_result(planner.document)['resource_plan']
