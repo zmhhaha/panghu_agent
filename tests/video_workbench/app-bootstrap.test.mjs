@@ -119,6 +119,7 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
   let allowProjectDraft = false, allowVoiceSave = false, allowSceneSave = false, draftFailure = null;
   let allowProjectCreate = false, briefBusy = true;
   const briefWrites = [];
+  const imageRetries = [];
   const fetchFixture = async (requestedPath, options) => {
     assert.ok(requestedPath.startsWith('/api/v1/'), 'Browser requests use the public API');
     const path = requestedPath.replace(/^\/api\/v1(?=\/)/, '/api');
@@ -165,10 +166,23 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         editable.revision++;
         return { ok: true, status: 200, json: async () => ({ project: structuredClone(editable) }) };
       }
+      if (path === '/api/production-runs/staged-audit-run/images/retry') {
+        const run = productionRunRows.get(editable.id)[0];
+        assert.equal(options.method, 'POST');
+        const request = JSON.parse(options.body);
+        imageRetries.push(request);
+        assert.deepEqual(request, {pause_sha256: run.image_pause.sha256});
+        delete run.image_pause;
+        return { ok: true, status: 200, json: async () => structuredClone(run) };
+      }
       if (path === '/api/production-runs/staged-audit-run/workflow/confirm') {
         const run = productionRunRows.get(editable.id)[0];
-        const { checkpoint } = JSON.parse(options.body);
+        const { checkpoint, image_manifest_sha256 } = JSON.parse(options.body);
         assert.equal(checkpoint, run.workflow_checkpoint);
+        if (checkpoint === 'assets' && image_manifest_sha256 !== run.image_manifest_sha256) {
+          return { ok: false, status: 409, json: async () => ({ detail: { code: 'generated_image_manifest_changed' } }) };
+        }
+        if (checkpoint !== 'assets') assert.equal(image_manifest_sha256, undefined);
         run.workflow_approved.push(checkpoint);
         run.workflow_checkpoint = run.workflow_stages[run.workflow_approved.length] ?? null;
         run.phase = {
@@ -1093,6 +1107,86 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         assert.equal($('production-formal-versions').open, true);
         assert.equal($('workflow-confirmation').hidden, true);
         assert.deepEqual(run.workflow_approved, stages);
+      } finally {
+        productionRunRows.delete(editable.id);
+      }
+    });
+    await t.test('image confirmation displays each use and binds the reviewed batch across refreshes', async () => {
+      const sha = 'a'.repeat(64);
+      const candidate = { node_id: 'kitchen', objective: '厨房全景', png: { sha256: sha, width: 1024, height: 576 },
+        placements: ['pan', 'plate'].map((shot_id, index) => ({ shot_id, scene_id: editable.scenes[0].id,
+          start_frame: index * 24, frame_count: 24, fit: 'cover' })) };
+      const review = { passed: true, summary: '台面清楚，右侧留白。' };
+      const run = { id: 'staged-audit-run', project_id: editable.id, current: true,
+        joint_plan_version_id: 'editable-plan', status: 'running', phase: 'resources', items: [],
+        workflow_stages: ['assets', 'shots', 'draft'], workflow_checkpoint: 'assets', workflow_approved: [],
+        image_manifest_sha256: 'b'.repeat(64), image_manifest: { images: [{candidate, review}] },
+        resources: { nodes: [{id: 'kitchen', producer: 'generated-image', kind: 'image'}] } };
+      productionRunRows.set(editable.id, [run]);
+      const panel = $('workflow-artifacts');
+      const descendants = el => [el, ...el.children.flatMap(descendants)];
+      const preview = () => descendants(panel).find(el => el.tagName === 'img');
+      try {
+        await $('refresh-all').emit('click');
+        assert.match(panel.textContent, /厨房全景/);
+        assert.match(panel.textContent, /台面清楚/);
+        assert.match(panel.textContent, /镜头 pan · 场景第 0–23 帧/);
+        assert.match(panel.textContent, /镜头 plate · 场景第 24–47 帧/);
+        assert.equal(preview().src, '/api/v1/production-runs/staged-audit-run/images/' + sha);
+        assert.equal(descendants(panel).filter(el => el.tagName === 'input').length, 0);
+        assert.equal($('workflow-confirm').disabled, true);
+        await preview().emit('load');
+        assert.equal($('workflow-confirm').disabled, false);
+        const old = preview();
+        run.image_manifest_sha256 = 'c'.repeat(64);
+        candidate.png.sha256 = 'd'.repeat(64);
+        await $('workflow-confirm').emit('click');
+        assert.deepEqual(run.workflow_approved, []);
+        assert.match($('error-text').textContent, /本批图片或使用位置已变化/);
+        assert.notEqual(preview(), old);
+        await old.emit('load');
+        await preview().emit('error');
+        assert.match(panel.textContent, /图片载入失败/);
+        assert.equal($('workflow-confirm').disabled, true);
+        await preview().emit('load');
+        await $('workflow-confirm').emit('click');
+        assert.deepEqual(run.workflow_approved, ['assets']);
+      } finally {
+        productionRunRows.delete(editable.id);
+      }
+    });
+    await t.test('only a retriable image pause offers an action and it posts the exact pause digest once', async () => {
+      const run = { id: 'staged-audit-run', project_id: editable.id, current: true, status: 'running',
+        joint_plan_version_id: 'editable-plan', phase: 'resources', items: [],
+        workflow_stages: ['assets', 'shots', 'draft'], workflow_approved: [],
+        image_budget: {max_jobs: 3, max_repairs: 1}, image_jobs_used: 2 };
+      productionRunRows.set(editable.id, [run]);
+      const panel = $('workflow-artifacts');
+      const descendants = el => [el, ...el.children.flatMap(descendants)];
+      try {
+        for (const [retry, label] of [['budget', '暂不支持追加额度'], ['revision', '暂不支持修订图片'],
+          ['generation', '重试生成'], ['review', '重新审核']]) {
+          const sha = (retry === 'generation' ? 'a' : 'b').repeat(64);
+          run.image_pause = { retry, sha256: sha, node_id: 'pan', reason: 'test_reason' };
+          if (retry === 'generation') {
+            run.resources = {stop_proven: false};
+            await $('refresh-all').emit('click');
+            assert.match(panel.textContent, /暂不能重试/);
+            assert.equal(descendants(panel).some(el => el.tagName === 'button'), false);
+            run.resources.stop_proven = true;
+          }
+          await $('refresh-all').emit('click');
+          assert.match(panel.textContent, /图片预制已暂停 · pan/);
+          assert.match(panel.textContent, /生图任务已用 2 \/ 3/);
+          assert.ok(panel.textContent.includes(label));
+          const button = descendants(panel).find(el => el.tagName === 'button');
+          if (['generation', 'review'].includes(retry)) {
+            assert.equal(button.textContent, label);
+            await Promise.all([button.emit('click'), button.emit('click')]);
+            assert.doesNotMatch(panel.textContent, /图片预制已暂停/);
+          } else assert.equal(button, undefined);
+        }
+        assert.deepEqual(imageRetries, [{pause_sha256: 'a'.repeat(64)}, {pause_sha256: 'b'.repeat(64)}]);
       } finally {
         productionRunRows.delete(editable.id);
       }

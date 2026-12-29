@@ -138,6 +138,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   let toolsOpen = false, historyOpen = false, historySection = null;
   let briefEdit = null, briefPending = false;
   let artifactAudio = [];
+  const pendingImages = new Set();
+  let retryingImage = false;
   let displayed = null;
 
   function node(tag, value, className) {
@@ -147,12 +149,92 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     return element;
   }
 
+  function renderImage(row, run, { candidate, review }, scenes) {
+    const { png, objective, placements, node_id: id } = candidate;
+    row.className = 'workflow-image';
+    const details = node('div');
+    details.append(node('strong', objective || id),
+      node('p', `图片 ${id} · ${png.width} × ${png.height} · ${placements.length} 处使用`, 'field-note'));
+    const uses = node('ul', null, 'workflow-visual-steps');
+    for (const use of placements) {
+      const scene = scenes.get(use.scene_id)?.title || use.scene_id;
+      const fit = use.fit === 'cover' ? '裁切铺满' : '完整显示';
+      uses.append(node('li', `${scene} · 镜头 ${use.shot_id} · 场景第 ${use.start_frame}–${use.start_frame + use.frame_count - 1} 帧 · ${fit}`));
+    }
+    details.append(uses, node('p', review?.passed ? '视觉审核通过' : '尚未通过视觉审核'));
+    if (review?.summary) details.append(node('p', review.summary, 'workflow-artifact-note'));
+    const link = node('a');
+    link.href = '/api/v1/production-runs/' + encodeURIComponent(run.id) + '/images/' + encodeURIComponent(png.sha256);
+    link.target = '_blank';
+    link.rel = 'noopener';
+    const preview = node('img');
+    preview.alt = '查看原图 · ' + (objective || id);
+    const message = node('span', '正在载入图片…', 'field-note');
+    message.setAttribute('role', 'status');
+    pendingImages.add(preview);
+    preview.addEventListener('load', () => {
+      if (!pendingImages.delete(preview)) return;
+      message.textContent = '查看原图 ↗';
+      if (!pendingImages.size) render();
+    });
+    preview.addEventListener('error', () => {
+      message.textContent = '图片载入失败，请刷新页面后重新核对。';
+    });
+    preview.src = link.href;
+    link.append(preview, message);
+    row.append(link, details);
+  }
+
+  function renderImagePause(run, pause) {
+    const reasons = {
+      generation: '本次图片生成未完成。重试生成将消耗一个新任务名额。',
+      review: '暂时无法完成视觉审核。可使用现有图片重新审核。',
+      revision: '图片未通过视觉审核。当前页面暂不支持修订图片。',
+      budget: '本批图片的生成或修正额度已用完。当前页面暂不支持追加额度。',
+    };
+    const panel = node('div', null, 'workflow-image-pause');
+    panel.setAttribute('role', 'status');
+    panel.append(node('strong', '图片预制已暂停 · ' + pause.node_id),
+      node('p', reasons[pause.retry] ?? '请核对当前素材状态。', 'workflow-artifact-note'));
+    if (pause.summary) panel.append(node('p', pause.summary, 'workflow-artifact-note'));
+    if (pause.reason) panel.append(node('p', '原因代码 · ' + pause.reason, 'field-note'));
+    if (run.resources?.stop_proven === false) {
+      panel.append(node('p', '仍在核对已有任务的结束状态，暂不能重试。', 'field-note'));
+    } else if (['generation', 'review'].includes(pause.retry) && pause.sha256 && run.current) {
+      const action = pause.retry === 'generation' ? '重试生成' : '重新审核';
+      const retry = node('button', retryingImage ? '正在提交…' : action, 'button secondary');
+      retry.type = 'button';
+      retry.disabled = retryingImage;
+      retry.addEventListener('click', async () => {
+        if (retryingImage || !artifacts.contains(retry)) return;
+        retryingImage = true;
+        render();
+        try {
+          await request('/api/v1/production-runs/' + encodeURIComponent(run.id) + '/images/retry',
+            {method: 'POST', body: {pause_sha256: pause.sha256}});
+        } catch (error) { onError(error); }
+        finally {
+          try { await refresh(); } catch (error) { onError(error); }
+          retryingImage = false;
+          render();
+        }
+      });
+      panel.append(retry);
+    }
+    artifacts.append(panel);
+  }
+
   function renderArtifacts(view, project, run) {
     let entries = [];
+    const images = view === 'assets' ? run?.image_manifest?.images ?? [] : [];
+    const pause = view === 'assets' && run?.image_pause;
+    const budget = view === 'assets' && run?.image_budget;
     if (view === 'assets') {
       const plan = new Map((project.joint_plan?.resource_plan?.nodes ?? []).map(item => [item.id, item]));
       const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
-      entries = (run?.resources?.nodes ?? []).filter(item => item.producer !== 'verified-recording').map(item => {
+      const imageIds = new Set(images.map(item => item.candidate.node_id));
+      entries = (run?.resources?.nodes ?? []).filter(item =>
+        item.producer !== 'verified-recording' && !imageIds.has(item.id)).map(item => {
         const planned = plan.get(item.id);
         return { ...item, objective: planned?.objective, scene: scenes.get(planned?.placement?.scene_id)?.title };
       });
@@ -173,14 +255,31 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       });
     }
     const signature = ['audio', 'assets', 'shots'].includes(view)
-      ? JSON.stringify([projectId, view, run?.id, view === 'audio' && run?.current && run?.workflow_checkpoint, entries]) : '';
+      ? JSON.stringify([projectId, view, run?.id, view === 'audio' && run?.current && run?.workflow_checkpoint,
+          entries, view === 'assets' && run?.image_manifest_sha256, images,
+          budget && [budget, run.image_jobs_used], pause && [pause, run.current, run.resources?.stop_proven, retryingImage]]) : '';
     if (artifactSignature === signature) return;
     artifactSignature = signature;
     for (const audio of artifactAudio) audio.pause();
     artifactAudio = [];
-    artifacts.hidden = !signature || !entries.length;
+    pendingImages.clear();
+    artifacts.hidden = !signature || (!entries.length && !images.length && !pause && !budget);
     artifacts.replaceChildren();
     if (artifacts.hidden) return;
+    if (pause) renderImagePause(run, pause);
+    if (budget) artifacts.append(node('p',
+      `生图任务已用 ${run.image_jobs_used ?? 0} / ${budget.max_jobs} · 每张最多自动修正 ${budget.max_repairs} 次`, 'field-note'));
+    if (images.length) {
+      const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
+      const gallery = node('ol', null, 'workflow-artifact-list');
+      for (const image of images) {
+        const row = node('li');
+        renderImage(row, run, image, scenes);
+        gallery.append(row);
+      }
+      artifacts.append(node('h3', `预制图片 · ${images.length} 张`), gallery);
+    }
+    if (!entries.length) return;
     const rows = node('ol', null, 'workflow-artifact-list');
     for (const [index, item] of entries.entries()) {
       const row = node('li');
@@ -398,10 +497,17 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const canConfirm = manual && view === current && ready && Boolean(stages[view]?.action);
     $('workflow-confirmation').hidden = !canConfirm;
     $('workflow-stage-actions').hidden = view !== 'brief' && !canConfirm;
-    settle.disabled = pending || Boolean(value.unsaved);
-    settle.textContent = pending ? '正在确认…' : stages[view]?.action ?? '确认并继续';
-    displayed = { project, run, current, view };
     renderArtifacts(view, project, run);
+    const imageDigest = view === 'assets' ? run?.image_manifest_sha256 : null;
+    const images = view === 'assets' ? run?.image_manifest?.images : null;
+    const needsImages = view === 'assets' && (run?.image_manifest || imageDigest
+      || run?.resources?.nodes?.some(item => item.producer === 'generated-image'));
+    const awaitingImages = needsImages && (!imageDigest || !images?.length || pendingImages.size
+      || !images.every(image => image.review?.passed === true));
+    settle.disabled = pending || Boolean(value.unsaved) || Boolean(awaitingImages) || Boolean(view === 'assets' && run?.image_pause);
+    settle.textContent = pending ? '正在确认…' : awaitingImages ? '等待图片与审核结果'
+      : imageDigest ? '确认本批素材，继续制作' : stages[view]?.action ?? '确认并继续';
+    displayed = { project, run, current, view, imageDigest };
     if (previous !== view) onView(previous, view);
   }
 
@@ -445,7 +551,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
   }
   settle.addEventListener('click', async () => {
     if (!displayed || pending || settle.disabled || $('workflow-confirmation').hidden) return;
-    const { project, run, view } = displayed;
+    const { project, run, view, imageDigest } = displayed;
     const path = view === 'brief'
       ? '/api/v1/projects/' + encodeURIComponent(project.id) + '/workflow/confirm-brief'
       : '/api/v1/production-runs/' + encodeURIComponent(run.id) + '/workflow/confirm';
@@ -456,6 +562,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
       if (view === 'audio' && run.staged_narration?.review_sha256) {
         body.audio_evidence_sha256 = run.staged_narration.review_sha256;
       }
+      if (imageDigest) body.image_manifest_sha256 = imageDigest;
       await request(path, { method: 'POST', body });
     } catch (error) {
       onError(error);
