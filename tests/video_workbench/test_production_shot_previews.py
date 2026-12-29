@@ -43,6 +43,23 @@ def staged_preview(tmp_path):
     return store, previews, run
 
 
+def test_preview_freezes_stream_grant_without_changing_existing_reservations(staged_preview):
+    _, previews, run = staged_preview
+    old = previews.reserve(run, 0, 'module')
+    assert old['render_timeout_seconds'] == 600
+    assert old['deadline_at'] - old['created_at'] == pytest.approx(1200, abs=1)
+    run['film_creation_configuration'] = dict(capture_policy=dict(
+        schema='video.film-capture-policy.v1', capture_mode='streaming-png-v2',
+        capture_lifecycle='persistent-active-modules-v1', short_timeout_seconds=3600,
+        long_timeout_seconds=10800))
+    assert previews.reserve(run, 0, 'module') == old
+    run['items'][0]['preview_generation'] = 1
+    new = previews.reserve(run, 0, 'module')
+    assert new['id'] != old['id']
+    assert new['render_timeout_seconds'] == 3600
+    assert new['deadline_at'] - new['created_at'] == pytest.approx(4200, abs=1)
+
+
 def test_preview_binding_reuses_the_canonical_timeline_digest(staged_preview):
     store, previews, run = staged_preview
     run['production_timeline_sha256'] = 'f' * 64

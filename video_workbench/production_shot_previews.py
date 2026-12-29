@@ -11,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from agent_service.contracts import ServiceError, digest
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
+from .hyperframes_film_limits import validate_ordinary_capture_policy
 from .production_preview_choice import compare
 from .production_review_retry import REVIEW_SECONDS
 from .production_correction_retry import correction_key
@@ -205,13 +206,19 @@ class ProductionShotPreviews:
                 return json.loads(existing[0])
             item = run['items'][index]
             versions = [r['module_version_id'] for r in run['items'][:index]] + [version_id]
+            # Only one scene is captured, even for a long prefix. Freeze its grant
+            # so a restarted worker reconstructs the same execution snapshot.
+            policy = run.get('film_creation_configuration', {}).get('capture_policy')
+            render_seconds = (validate_ordinary_capture_policy(policy)['short_timeout_seconds']
+                              if policy is not None else 600)
             scene = run['film']['scenes'][index]
             frozen_scene = run['frozen']['scenes'][index]
             objective = frozen_scene.get('communication_objective') or scene.get('communication_objective') or {}
             row = dict(id=identity, owner=run['owner'], run_id=run['id'], project_id=run['project_id'],
                        index=index, scene_id=item['scene_id'], version_id=version_id, versions=versions,
                        original_film_sha256=run['film_sha256'], status='queued',
-                       baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+1200,
+                       baseline_id=baseline, created_at=time.time(), deadline_at=time.time()+render_seconds+600,
+                       render_timeout_seconds=render_seconds,
                        narration=scene['narration'], visual_relation=objective.get('visual_relation', scene['visual_intent']))
             # Only new reservations opt in. Retained review intents keep their frozen wording.
             row['character_motion_review_version'] = 'visual-2'
@@ -916,6 +923,7 @@ class ProductionShotPreviews:
             host_files=creation.host_files, trusted_host_sha256=creation.hosts, image=creation.image,
             project_revision=row['project_revision'], production_run_id=row['run_id'],
             preview_release=row['release'], word_keywords=run.get('word_keywords'),
+            timeout_seconds=row.get('render_timeout_seconds', 600),
             ordinary_capture_policy=creation.configuration.get('capture_policy'), cut_placements=cuts,
             production_timeline_sha256=run.get('production_timeline_sha256'))
 
