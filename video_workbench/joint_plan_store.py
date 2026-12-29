@@ -323,6 +323,24 @@ class JointPlanStore:
         return jobs + 2 <= limit or (jobs + 1 == limit and not op.get('script_review_history'))
 
     @staticmethod
+    def _manual_recording_review(op):
+        staged = op.get('staged', {})
+        independent = staged.get('independent', {})
+        state = staged.get('recording_first', {})
+        steps = independent.get('steps', {})
+        return (staged.get('phase') == 'creative' and independent.get('manual')
+                and independent.get('current_step') == 'narration'
+                and independent.get('awaiting_step') == 'recording_first'
+                and all(steps.get(step, {}).get('status') == 'confirmed' for step in ('script', 'narration'))
+                and state.get('narration_sha256') == digest(steps['narration']['stage']['result'])
+                and state.get('status') in ('ready', 'awaiting_confirmation', 'duration_exceeded',
+                                            'failed', 'alignment_required')
+                and not staged.get('recording_timeline') and not op.get('cancel_requested')
+                and not op.get('version_id') and not op.get('editorial_review') and not op.get('job_id')
+                and (op['status'] == 'running' or op['status'] == 'timed_out'
+                     and op.get('error') == 'joint_plan_creative_review_expired'))
+
+    @staticmethod
     def _public_staged(staged, *, operation=None):
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
             'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id',
@@ -353,6 +371,11 @@ class JointPlanStore:
                         # for admission. Only the dispatcher knows its actual state.
                         steps.append(dict(step=step, status=operation['status'], job_id=operation['job_id']))
                 value['creative_steps'] = steps
+                if JointPlanStore._manual_recording_review(operation):
+                    if operation['status'] == 'timed_out':
+                        value['recording_resume_available'] = True
+                    if staged['recording_first']['status'] in ('awaiting_confirmation', 'duration_exceeded'):
+                        value['recorded_revision_available'] = not operation.get('recorded_revision')
                 for entry in steps:
                     if entry['step'] == 'narration' and entry.get('result'):
                         mentions = candidate_recording.duration_mentions(entry['result'])
@@ -525,13 +548,15 @@ class JointPlanStore:
         value = self._public(op)
         staged = value.get('staged', {})
         if (staged.get('narration_resume_available') or staged.get('narration_repair_available')
-                or 'narration_revision_available' in staged):
+                or 'narration_revision_available' in staged or staged.get('recording_resume_available')
+                or 'recorded_revision_available' in staged):
             latest = latest or self._latest_operation(db, owner, op['project_id'])
             if (not self._narration_review_enabled(project) or latest['id'] != op['id']
                     or op.get('input_binding_sha256') != (binding or self._binding(project))):
                 # Keep the previous draft readable without offering an invalid review.
                 for key in ('narration_resume_available', 'narration_repair_available',
-                            'narration_revision_available', 'awaiting_step'):
+                            'narration_revision_available', 'recording_resume_available',
+                            'recorded_revision_available', 'awaiting_step'):
                     staged.pop(key, None)
         return value
 
@@ -1949,7 +1974,8 @@ class JointPlanStore:
         # Each explicit return from a rejected assembly authorizes narration
         # and storyboard again. It never extends the deadline or speech budget.
         return (INDEPENDENT_CREATIVE_JOB_LIMIT + 2 * len(op.get('returned_storyboards', ()))
-                + len(op.get('narration_repairs', ())) + int(op.get('narration_revision', {}).get('extra_job', False)))
+                + len(op.get('narration_repairs', ())) + int(op.get('narration_revision', {}).get('extra_job', False))
+                + int(op.get('recorded_revision', {}).get('extra_job', False)))
 
     def _reopen_narration(self, db, op):
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
@@ -2020,26 +2046,55 @@ class JointPlanStore:
                 return self._public(op)
             independent = staged['independent']
             old_size = _size(op)
-            returned = op['status'] == 'needs_input' and request['action'] == 'revise_narration'
-            if returned:
-                _require(digest(state) == request['expected_sha256'], 'candidate_recording_conflict', 409)
-                self._reopen_narration(db, op)
-            _require(op['status'] in ACTIVE and not op['cancel_requested'] and time.time() < op['deadline_at']
-                     and independent.get('awaiting_step') == 'recording_first'
-                     and (returned or digest(state) == request['expected_sha256']), 'candidate_recording_conflict', 409)
+            was_active = op['status'] in ACTIVE
+            action = request['action']
             project = self.store._project(db, owner, op['project_id'])
             _require(self._binding(project) == op['input_binding_sha256'], 'joint_plan_stale', 409)
-            action = request['action']
+            _require(digest(state) == request['expected_sha256'], 'candidate_recording_conflict', 409)
+            returned = op['status'] == 'needs_input' and request['action'] == 'revise_narration'
+            expired = not returned and (op['status'] == 'timed_out' or time.time() >= op['deadline_at'])
+            targeted = 'segment_id' in request
+            if expired or targeted:
+                _require(action in ('start', 'confirm_timeline', 'revise_narration')
+                         and (not targeted or action == 'revise_narration')
+                         and self._manual_recording_review(op) and self._narration_review_enabled(project)
+                         and self._latest_operation(db, owner, op['project_id'])['id'] == op['id'],
+                         'candidate_recording_conflict', 409)
+                reviews.require_writing(op)
+            if expired:
+                if not was_active:
+                    self._check_operation_capacity(db, owner, op['project_id'], new_operation=False)
+                now = time.time()
+                op.update(status='running', error=None, retry_started_at=now,
+                          deadline_at=now + JOINT_PLAN_BUDGET_SECONDS)
+            if returned:
+                self._reopen_narration(db, op)
+            _require(op['status'] in ACTIVE and not op['cancel_requested'] and time.time() < op['deadline_at']
+                     and independent.get('awaiting_step') == 'recording_first', 'candidate_recording_conflict', 409)
             _require('await_visuals' not in request or action == 'confirm_timeline',
                      'candidate_recording_action_invalid')
             if action in ('revise_script', 'revise_narration'):
                 step = action.removeprefix('revise_')
                 selecting = 'model' in request and step == 'narration' and not returned
                 fields = {'action', 'expected_sha256', 'notes'} | ({'model', 'voice'} if selecting else set())
+                if targeted:
+                    fields.add('segment_id')
                 _require(set(request) == fields and request.get('notes') and state['status'] != 'recording',
                          'candidate_revision_unavailable', 409)
                 steps = independent['steps']
                 feedback = dict(notes=request['notes'], previous_result=steps[step]['stage']['result'])
+                if targeted:
+                    # A post-listening edit may consume one additional narration job.
+                    # Never borrow the last job reserved for the storyboard.
+                    remaining = self._creative_limit(op) - independent['jobs']
+                    _require(not selecting and not op.get('recorded_revision') and remaining >= 1
+                             and state['status'] in ('awaiting_confirmation', 'duration_exceeded')
+                             and any(u['segment_id'] == request['segment_id'] and u['status'] == 'aligned'
+                                     for u in state['units']), 'candidate_revision_unavailable', 409)
+                    feedback['segment_id'] = request['segment_id']
+                    op['recorded_revision'] = dict(segment_id=request['segment_id'], notes=request['notes'],
+                        job_id=steps[step]['job_id'], output_sha256=state['narration_sha256'],
+                        recording_sha256=request['expected_sha256'], extra_job=remaining == 1)
                 if step == 'narration':
                     result = feedback['previous_result']
                     check = (candidate_recording.select_gpu_for_revision(state, request, result) if selecting
@@ -2071,7 +2126,7 @@ class JointPlanStore:
                         op['status'] = 'running'
             history.append(fingerprint)
             self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size,
-                active_delta=int(returned), reserve_bytes=op['output_reserve_bytes'])
+                active_delta=int(not was_active), reserve_bytes=op['output_reserve_bytes'])
             self._write_op(db, op)
             return self._public(op)
 
