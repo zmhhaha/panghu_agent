@@ -15,6 +15,10 @@ _SHA = re.compile(r'[0-9a-f]{64}\Z')
 NODE_FIELDS = frozenset({'id', 'kind', 'producer', 'inputs', 'dependencies', 'objective',
     'required_capabilities', 'key_effects', 'local_timing', 'placement'})
 IMAGE = 'generated-image'
+_MAX_IMAGE_NODES = 16
+_MAX_NON_IMAGE_NODES = 16
+_MAX_ATTEMPTS = 32
+_IMAGE_ATTEMPTS = 2
 _SHOT_KEYS = ('scene_segment_id', 'segment_id', 'shot_id')
 _IMAGE_OPTIONS = {'prompt', 'width', 'height', 'seed', 'steps', 'reference_node_id'}
 
@@ -52,7 +56,7 @@ def _image_offer(row):
     limits = row['limits']
     require(row['kind'] == 'image' and 'static-png' in row['capabilities']
             and set(limits) == {'max_jobs', 'shots'} and type(limits['max_jobs']) is int
-            and 1 <= limits['max_jobs'] <= 3 and type(limits['shots']) is list and limits['shots'],
+            and 1 <= limits['max_jobs'] <= _MAX_IMAGE_NODES and type(limits['shots']) is list and limits['shots'],
             'resource_planning_image_offer_invalid')
     shots = set()
     for shot in limits['shots']:
@@ -150,11 +154,18 @@ def _validate_result(result, input_sha256, context, schema):
     plan = result['resource_plan']
     require(type(plan) is dict and set(plan) == {'nodes', 'budget'})
     budget = plan['budget']
-    require(type(budget) is dict and set(budget) == {'max_attempts', 'max_attempts_per_node'}
-        and all(type(value) is int and 1 <= value <= 32 for value in budget.values())
-        and budget['max_attempts_per_node'] <= budget['max_attempts'])
+    fields = {'max_attempts', 'max_attempts_per_node'}
+    require(type(budget) is dict and set(budget) in (fields, fields | {'max_image_attempts_per_node'})
+            and all(type(value) is int and value > 0 for value in budget.values()))
+    separate = 'max_image_attempts_per_node' in budget
+    if separate:
+        require(budget['max_image_attempts_per_node'] == _IMAGE_ATTEMPTS,
+                'resource_planning_image_budget_invalid')
+    ceiling = _MAX_ATTEMPTS + (_MAX_IMAGE_NODES * _IMAGE_ATTEMPTS if separate else 0)
+    require(budget['max_attempts_per_node'] <= budget['max_attempts'] <= ceiling)
     nodes = plan['nodes']
-    require(type(nodes) is list and len(nodes) <= 16)
+    # Image nodes have their own quota, independent of the original animation count.
+    require(type(nodes) is list and len(nodes) <= _MAX_NON_IMAGE_NODES + _MAX_IMAGE_NODES)
     require(len(nodes) <= budget['max_attempts'], 'resource_planning_budget_insufficient')
     offered = {row['id']: row for row in context['producer_catalog']}
     segments = {row['segment_id'] for row in context['joint_result']['scenes']}
@@ -181,6 +192,7 @@ def _validate_result(result, input_sha256, context, schema):
             _image_node(node, producer, placements, uses)
             continue
         animations.append(node)
+        require(len(animations) <= _MAX_NON_IMAGE_NODES, 'resource_planning_non_image_budget_exceeded')
         placement = node['placement']
         require(type(placement) is dict and set(placement) == {'segment_id', 'start_frame'}
             and type(placement['segment_id']) is str and placement['segment_id'] in segments and type(placement['start_frame']) is int
@@ -202,6 +214,11 @@ def _validate_result(result, input_sha256, context, schema):
             'resource_planning_local_timing_invalid')
         if 'guidance' in node['inputs']:
             text(node['inputs']['guidance'])
+    if separate:
+        # Only a mixed plan can reserve a render and one correction per image.
+        remaining = budget['max_attempts'] - len(images) * _IMAGE_ATTEMPTS
+        require(images and animations and len(animations) <= remaining <= _MAX_ATTEMPTS
+                and budget['max_attempts_per_node'] <= remaining, 'resource_planning_image_budget_invalid')
     visited, visiting = set(), set()
     def visit(identity):
         require(identity in dependencies, 'resource_planning_dependency_missing')

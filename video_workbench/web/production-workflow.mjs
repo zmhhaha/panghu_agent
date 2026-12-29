@@ -257,7 +257,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const signature = ['audio', 'assets', 'shots'].includes(view)
       ? JSON.stringify([projectId, view, run?.id, view === 'audio' && run?.current && run?.workflow_checkpoint,
           entries, view === 'assets' && run?.image_manifest_sha256, images,
-          budget && [budget, run.image_jobs_used], pause && [pause, run.current, run.resources?.stop_proven, retryingImage]]) : '';
+          budget && [budget, run.image_count, run.image_jobs_used, run.image_repairs_used],
+          pause && [pause, run.current, run.resources?.stop_proven, retryingImage]]) : '';
     if (artifactSignature === signature) return;
     artifactSignature = signature;
     for (const audio of artifactAudio) audio.pause();
@@ -267,8 +268,12 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     artifacts.replaceChildren();
     if (artifacts.hidden) return;
     if (pause) renderImagePause(run, pause);
-    if (budget) artifacts.append(node('p',
-      `生图任务已用 ${run.image_jobs_used ?? 0} / ${budget.max_jobs} · 每张最多自动修正 ${budget.max_repairs} 次`, 'field-note'));
+    if (budget) {
+      const usage = budget.max_images != null
+        ? `计划配图 ${run.image_count ?? 0} / ${budget.max_images} 张 · 已重绘 ${run.image_repairs_used ?? 0} 次 · 每张可另重绘 ${budget.max_repairs} 次`
+        : `生图任务已用 ${run.image_jobs_used ?? 0} / ${budget.max_jobs} · 每张最多自动修正 ${budget.max_repairs} 次`;
+      artifacts.append(node('p', usage, 'field-note'));
+    }
     if (images.length) {
       const scenes = new Map((project.scenes ?? []).map(scene => [scene.id, scene]));
       const gallery = node('ol', null, 'workflow-artifact-list');

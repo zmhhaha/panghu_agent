@@ -15,6 +15,7 @@ from agent_service.contracts import ServiceError, digest
 from .audio_store import narration_binding
 from .film_authoring_resources import expected_scope
 from .generated_image_placement import freeze_placements, validate_placements
+from .generated_image_budget import graph_budget, image_budget as resolve_image_budget
 from .generated_image_batch import IMAGE, advance_images, image_manifest, scene_ids
 from .manim_method_coordinator import authoring_request
 from .manim_method_resources import method_resource
@@ -129,9 +130,8 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
         require(all(sum(row['scene_id'] == scene_id for n in nodes if n['producer'] == IMAGE
                         for row in n['placement']['placements']) <= 16 for scene_id in scenes),
                 'production_resource_reference_limit', 413)
-        max_jobs = image_budget['max_jobs'] if image_budget else 3
-        value.setdefault('budget', dict(max_attempts=len(nodes) - len(images) + max(max_jobs, len(images), 2),
-                                        max_attempts_per_node=2))
+        limits = resolve_image_budget({} if image_budget is None else {'image_budget': image_budget})
+        value.setdefault('budget', graph_budget(limits, len(images), len(nodes) - len(images)))
     for scene_id, scene in scenes.items():
         if silent:
             continue

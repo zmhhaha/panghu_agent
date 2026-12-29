@@ -18,6 +18,7 @@ from uuid import uuid4
 from agent_service.contracts import ServiceError, digest
 from .audio_store import narration_binding, speech_options
 from .generated_image_batch import IMAGE, scene_ids
+from .generated_image_budget import can_generate, image_budget as resolve_image_budget
 from .media import MAX_PROJECT_SECONDS, MAX_SCENES
 from .production_film_context import freeze_production_inputs
 from .speech import inspect_wav
@@ -47,6 +48,13 @@ RESOURCE_PLAN_SECONDS = 7200
 MAX_RUN_BYTES = 1024 * 1024
 MAX_RECORDING_FIRST_UPDATE_BYTES = 2 * 1024 * 1024
 RUN_GROWTH_RESERVE_BYTES = 64 * 1024
+
+
+def _resource_seconds(plan, budget):
+    if not budget or 'max_images' not in budget:
+        return RESOURCE_PLAN_SECONDS
+    images = sum(node['producer'] == IMAGE for node in plan['nodes'])
+    return max(RESOURCE_PLAN_SECONDS, 900 * (1 + images * (1 + budget['max_repairs'])))
 
 
 def require(value, code='invalid_production_run_request', status=422):
@@ -252,7 +260,7 @@ class ProductionRunStore:
         if 'resource_plan_registration' in run:
             result.update(resource_plan_registration=deepcopy(run['resource_plan_registration']),
                 resources=deepcopy(run.get('resource_progress', {})))
-        for key in ('image_budget', 'image_jobs_used', 'image_pause', 'image_manifest',
+        for key in ('image_budget', 'image_count', 'image_jobs_used', 'image_repairs_used', 'image_pause', 'image_manifest',
                     'image_manifest_sha256', 'adopted_image_manifest_sha256'):
             if key in run:
                 result[key] = deepcopy(run[key])
@@ -680,12 +688,12 @@ class ProductionRunStore:
             # Only a fully stopped batch may exclude human waiting time. Use the
             # original remaining duration so replays cannot compound an extension.
             ledger = self.resource_stage.ledger
+            if pause['retry'] == 'generation':
+                require(can_generate(run, ledger.get(owner, run_id), pause['node_id']),
+                        'generated_image_budget_exhausted', 409)
             if pause.get('remaining_seconds', 0) > 0:
                 ledger.extend_batch(owner, run_id, ledger.clock() + pause['remaining_seconds'])
             if pause['retry'] == 'generation':
-                budget = run['image_budget']
-                require(run['image_jobs_used'] < budget['max_jobs'] and pause['attempts'] <= budget['max_repairs'],
-                        'generated_image_budget_exhausted', 409)
                 view = ledger.retry(owner, run_id, pause['node_id'], 'image-' + pause_sha256)
                 self._resource_progress(run, view)
             run.pop('image_pause')
@@ -797,7 +805,8 @@ class ProductionRunStore:
                                 run.pop(key, None)
                             if 'assets' in run.get('workflow_approved', []):
                                 run['workflow_approved'].remove('assets')
-                        run['resource_batch_deadline'] = now + RESOURCE_PLAN_SECONDS
+                        run['resource_batch_deadline'] = now + _resource_seconds(
+                            run['resource_plan'], run.get('image_budget'))
             elif action == 'retry_preview':
                 require(scope.get('awaiting_decision') and scope.get('blockers')
                         and not scope.get('paused'), 'production_scope_retry_not_ready', 409)
@@ -1438,11 +1447,7 @@ class ProductionRunStore:
             and ('reuse_audio_from_run_id' not in request or type(request['reuse_audio_from_run_id']) is str
                 and 1 <= len(request['reuse_audio_from_run_id']) <= 100))
         require('creative_inheritance' not in request or type(request['creative_inheritance']) is bool)
-        image_budget = request.get('image_budget', dict(max_jobs=3, max_repairs=1))
-        require(type(image_budget) is dict and set(image_budget) == {'max_jobs', 'max_repairs'}
-                and type(image_budget['max_jobs']) is int and 1 <= image_budget['max_jobs'] <= 32
-                and type(image_budget['max_repairs']) is int and 0 <= image_budget['max_repairs'] <= 1,
-                'generated_image_budget_invalid')
+        image_budget = resolve_image_budget(request)
         if 'reuse_completed_prefix_from_run_id' in request:
             source_id = request['reuse_completed_prefix_from_run_id']
             require(type(source_id) is str and 1 <= len(source_id) <= 100
@@ -1681,11 +1686,13 @@ class ProductionRunStore:
                         requirements_sha256=digest(selected_plan), source_sha256=digest(original_plan),
                         adoption_source=deepcopy(planning_project.get('joint_plan', {}).get('resource_plan_source')))
                 from .production_resource_stage import production_plan
+                resource_start = time.time()
                 resource_plan = production_plan(selected_plan, self._freeze(planning_project, film_aware=True),
-                    deadline_at=time.time() + RESOURCE_PLAN_SECONDS,
+                    deadline_at=resource_start + RESOURCE_PLAN_SECONDS,
                     library_binding=planning_project.get('joint_plan', {}).get('library_binding'),
                     audio_mode=audio_mode, image_budget=image_budget)
                 if resource_plan is not None:
+                    resource_plan['deadline_at'] = resource_start + _resource_seconds(resource_plan, image_budget)
                     # Required character previews cannot omit an asset. The Pi
                     # preview environment does not serve prefab frame sequences.
                     if direction is None and 'character_candidate_id' in request:
@@ -1865,7 +1872,8 @@ class ProductionRunStore:
                             stop_proven=True,plan_sha256=None,source_sha256=None,render_id=None,error=None))
                 if resource_plan is not None:
                     if any(n['producer'] == IMAGE for n in resource_plan['nodes']):
-                        run.update(image_budget=deepcopy(image_budget), image_jobs_used=0)
+                        run.update(image_budget=deepcopy(image_budget), image_jobs_used=0, image_repairs_used=0,
+                                   image_count=sum(n['producer'] == IMAGE for n in resource_plan['nodes']))
                     run.update(resource_plan=resource_plan,
                         resource_plan_registration=dict(status='pending', operation_id=run['id'],
                             request_sha256=digest(resource_plan)), resource_progress={})
@@ -2556,7 +2564,7 @@ class ProductionRunStore:
             previous_deadline = plan['deadline_at']
             require(previous_deadline <= now, 'production_run_resource_resume_unavailable', 409)
             previous_sha256 = registration['request_sha256']
-            plan['deadline_at'] = now + RESOURCE_PLAN_SECONDS
+            plan['deadline_at'] = now + _resource_seconds(plan, run.get('image_budget'))
             registration['request_sha256'] = digest(plan)
             run.setdefault('resource_deadline_resumes', []).append(dict(
                 request_id=idem, expected_revision=expected_revision, created_at=now,
@@ -3769,11 +3777,7 @@ class ProductionRunStore:
                 if resources.get('image_pause'):
                     pause = resources['image_pause']
                     attempts = len(resources['nodes'][pause['node_id']]['attempts'])
-                    budget = run['image_budget']
-                    if pause['retry'] == 'generation' and (run['image_jobs_used'] >= budget['max_jobs']
-                            or attempts > budget['max_repairs']
-                            or attempts >= resources['budget']['max_attempts_per_node']
-                            or resources['usage']['attempts'] >= resources['budget']['max_attempts']):
+                    if pause['retry'] == 'generation' and not can_generate(run, resources, pause['node_id']):
                         pause = dict(pause, retry='budget')
                     checksum = digest(dict(run_id=run['id'], pause=pause, attempts=attempts,
                                            previous=run.get('last_image_retry')))
@@ -3961,7 +3965,7 @@ class ProductionRunStore:
         # The human may confirm recordings long after the run was created.
         # Persist the new deadline before registering the first ledger intent.
         plan = run['resource_plan']
-        plan['deadline_at'] = time.time() + RESOURCE_PLAN_SECONDS
+        plan['deadline_at'] = time.time() + _resource_seconds(plan, run.get('image_budget'))
         registration.update(request_sha256=digest(plan), workflow_clock_started=True)
         self._save(run)
 

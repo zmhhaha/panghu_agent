@@ -1187,6 +1187,10 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
           } else assert.equal(button, undefined);
         }
         assert.deepEqual(imageRetries, [{pause_sha256: 'a'.repeat(64)}, {pause_sha256: 'b'.repeat(64)}]);
+        Object.assign(run, {image_budget: {max_images: 16, max_repairs: 1}, image_count: 12, image_repairs_used: 2});
+        await $('refresh-all').emit('click');
+        assert.match(panel.textContent, /计划配图 12 \/ 16 张 · 已重绘 2 次/);
+        assert.doesNotMatch(panel.textContent, /undefined/);
       } finally {
         productionRunRows.delete(editable.id);
       }

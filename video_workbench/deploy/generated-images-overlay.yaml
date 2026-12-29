@@ -25,6 +25,8 @@ spec:
               value: "1"
             - name: VIDEO_IMAGE_PLANNING
               value: "1"
+            - name: VIDEO_IMAGE_MAX_IMAGES
+              value: "16"
             - name: VIDEO_IMAGE_API_TOKEN_FILE
               value: /run/video-generated-images/api.token
             - name: VIDEO_IMAGE_WORKFLOW_REVISION

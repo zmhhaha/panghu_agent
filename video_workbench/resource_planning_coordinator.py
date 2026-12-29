@@ -167,7 +167,9 @@ class ResourcePlanningCoordinator:
                 joint_input_sha256=document['joint_input_sha256'], joint_result_sha256=document['joint_result_sha256'],
                 producer_catalog_sha256=document['producer_catalog_sha256'])
             if local and shots and document['schema_version'] == 'video-resource-plan-input.v2':
-                stage['image_offer'] = dict(revision=self.image_revision, shots_sha256=digest(shots))
+                from .resource_producer_catalog import image_limit
+                stage['image_offer'] = dict(revision=self.image_revision, shots_sha256=digest(shots),
+                                            max_images=image_limit())
             self.store._capacity(db, current['project_id'], extra_bytes=_size(current) - before)
             self.store._write_op(db, current)
             return current
@@ -198,7 +200,8 @@ class ResourcePlanningCoordinator:
             self.store._write_op(db, current)
         try:
             return select_images(stage['document'], result, current.get('staged') or {}, shots,
-                                 offer['revision'], self.image_selector, timeout=timeout)
+                                 offer['revision'], self.image_selector, timeout=timeout,
+                                 max_images=offer.get('max_images', 3))
         except (ServiceError, ValueError, TypeError, KeyError, OSError, RecursionError):
             return fallback
 

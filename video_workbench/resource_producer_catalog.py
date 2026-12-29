@@ -1,11 +1,20 @@
 """Offer only production resources whose current producer/consumer passed admission."""
 from copy import deepcopy
+import os
 
 from agent_service.contracts import ServiceError
 from agent_service.profiles.video_resource_plan_contract import IMAGE, catalogue
 
 
-def with_image_producer(producers, *, revision, shots):
+def image_limit():
+    """Default per-film count of distinct illustrations, excluding corrections."""
+    value = os.environ.get('VIDEO_IMAGE_MAX_IMAGES', '16').strip()
+    if value not in {str(n) for n in range(1, 17)}:
+        raise ServiceError('generated_image_budget_invalid', 422)
+    return int(value)
+
+
+def with_image_producer(producers, *, revision, shots, max_images=None):
     """The caller supplies an admitted producer revision and this candidate's trusted shot IDs."""
     rows = [row for row in catalogue(producers) if row['id'] != IMAGE]
     if not revision or not shots:
@@ -17,7 +26,7 @@ def with_image_producer(producers, *, revision, shots):
             'Prefer crop, zoom and code overlays for close-ups. Reference editing may retain the original '
             'camera angle. Only require a new angle when the storyboard needs it. '
             'Use the exact shot identifiers in limits.shots. The host binds final frame times.',
-        limits=dict(max_jobs=3, shots=shots))])
+        limits=dict(max_jobs=image_limit() if max_images is None else max_images, shots=shots))])
 
 
 def admitted_resource_producers(film_creation, owner, *, extra_producers=None):

@@ -19,7 +19,7 @@ from test_mixed_rendering_contracts import plan
 SHOT = dict(scene_segment_id='s1', segment_id='original', shot_id='shot-a')
 
 
-def context(contract=plain):
+def context(contract=plain, *, max_jobs=3):
     if contract is mixed:
         source, joint = plan()
     else:
@@ -30,7 +30,7 @@ def context(contract=plain):
              description='Cairo', limits={}),
         dict(id='generated-image', kind='image', revision='image-1', admitted=True,
              capabilities=['static-png', 'reference-edit'], description='A picture',
-             limits=dict(max_jobs=3, shots=[deepcopy(SHOT), dict(SHOT, shot_id='shot-b')]))]
+             limits=dict(max_jobs=max_jobs, shots=[deepcopy(SHOT), dict(SHOT, shot_id='shot-b')]))]
     return dict(schema_version=contract.INPUT_SCHEMA, joint_input=source, joint_input_sha256=digest(source),
                 joint_result=joint, joint_result_sha256=digest(joint), producer_catalog=rows,
                 producer_catalog_sha256=digest(rows))
@@ -44,17 +44,17 @@ def picture(key='base', parent=None):
         placement=dict(placements=[dict(SHOT, placement_id='place-' + key, fit='cover')]))
 
 
-def animation():
-    return dict(id='motion', kind='animation', producer='manim',
+def animation(key='motion', *, frames=24, segment='s1'):
+    return dict(id=key, kind='animation', producer='manim',
         inputs=dict(resource_authoring=dict(kind='manim', width=320, height=180,
-            frame_count=24, global_start_frame=0, seed=1)), dependencies=[], objective='Wave geometry',
-        required_capabilities=['manim'], key_effects=[], local_timing=dict(fps=24, frame_count=24),
-        placement=dict(segment_id='s1', start_frame=0))
+            frame_count=frames, global_start_frame=0, seed=1)), dependencies=[], objective='Wave geometry',
+        required_capabilities=['manim'], key_effects=[], local_timing=dict(fps=24, frame_count=frames),
+        placement=dict(segment_id=segment, start_frame=0))
 
 
-def output(source, nodes, contract=plain):
+def output(source, nodes, contract=plain, *, attempts=5):
     return dict(schema_version=contract.RESULT_SCHEMA, input_sha256=digest(source),
-        resource_plan=dict(nodes=nodes, budget=dict(max_attempts=5, max_attempts_per_node=2)),
+        resource_plan=dict(nodes=nodes, budget=dict(max_attempts=attempts, max_attempts_per_node=2)),
         reason='Illustrate droplets', warnings=[])
 
 
@@ -97,7 +97,10 @@ def test_empty_and_manim_only_plans_stay_supported_without_picture_capability(co
     lambda row: row['limits'].update(shots=[]),
     lambda row: row['limits'].update(shots=[dict(SHOT, scene_segment_id='other')]),
     lambda row: row['limits'].update(shots=[SHOT, SHOT]),
-    lambda row: row['limits'].update(max_jobs=4),
+    lambda row: row['limits'].update(max_jobs=0),
+    lambda row: row['limits'].update(max_jobs=17),
+    lambda row: row['limits'].update(max_jobs=True),
+    lambda row: row['limits'].update(max_jobs=16.0),
     lambda row: row.update(capabilities=['reference-edit']),
     lambda row: row.update(kind='animation'),
 ])
@@ -107,6 +110,93 @@ def test_invalid_image_offers_rejected_even_with_recomputed_digest(change):
     source['producer_catalog_sha256'] = digest(source['producer_catalog'])
     with pytest.raises(ServiceError):
         plain.validate_input(source)
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
+@pytest.mark.parametrize('limit', [1, 3, 4, 16])
+def test_offer_controls_image_count_independently_of_manim(contract, limit):
+    source = context(contract, max_jobs=limit)
+    nodes = [animation(), *(picture(str(i)) for i in range(limit))]
+    value = output(source, nodes, contract, attempts=len(nodes) + 1)
+    assert contract.validate_result(value, digest(source), source) == value
+    value['resource_plan']['nodes'].append(picture('extra'))
+    with pytest.raises(ServiceError, match='image_budget_exceeded'):
+        contract.validate_result(value, digest(source), source)
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
+def test_legacy_budget_shares_32_attempts_with_animation_and_repairs(contract):
+    source = context(contract, max_jobs=16)
+    images = [picture(str(i)) for i in range(16)]
+    animations = [animation(f'motion-{i}', frames=1, segment='s2' if contract is mixed else 's1')
+                  for i in range(16)]
+    for nodes in (images, [*images, *animations]):
+        value = output(source, nodes, contract, attempts=32)
+        assert contract.validate_result(value, digest(source), source) == value
+        value['resource_plan']['budget']['max_attempts'] = 33
+        with pytest.raises(ServiceError):
+            contract.validate_result(value, digest(source), source)
+    value['resource_plan']['budget']['max_attempts'] = 31
+    with pytest.raises(ServiceError, match='budget_insufficient'):
+        contract.validate_result(value, digest(source), source)
+    excessive = output(source, [*images, *animations, picture('extra')], contract, attempts=32)
+    with pytest.raises(ServiceError):
+        contract.validate_result(excessive, digest(source), source)
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
+@pytest.mark.parametrize('count,manim_attempts,per_node', [(1, 1, 1), (16, 1, 1), (16, 32, 32)])
+def test_reserved_image_attempts_preserve_original_animation_limits(contract, count, manim_attempts, per_node):
+    source = context(contract, max_jobs=16)
+    nodes = [animation(), *(picture(str(i)) for i in range(count))]
+    value = output(source, nodes, contract, attempts=manim_attempts + count * 2)
+    value['resource_plan']['budget'].update(max_attempts_per_node=per_node, max_image_attempts_per_node=2)
+    assert contract.validate_result(value, digest(source), source) == value
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
+@pytest.mark.parametrize('pictures,animations,total,per_node,per_image', [
+    (0, 1, 2, 1, 2),       # Manim only
+    (1, 0, 2, 1, 2),       # images only
+    (1, 2, 3, 1, 2),       # not enough for each animation after reserving images
+    (1, 1, 3, 2, 2),       # per-node ceiling exceeds the remaining budget
+    (1, 1, 35, 2, 2),      # animation portion above 32
+    (16, 1, 65, 2, 2),     # combined portion above 64
+    (1, 1, 3, 1, 1),
+    (1, 1, 3, 1, 3),
+    (1, 1, 3, 1, 2.0),
+    (1, 1, 3, 1, True),
+])
+def test_reject_invalid_reserved_image_budget(contract, pictures, animations, total, per_node, per_image):
+    source = context(contract, max_jobs=16)
+    nodes = [animation(f'motion-{i}') for i in range(animations)]
+    nodes.extend(picture(str(i)) for i in range(pictures))
+    value = output(source, nodes, contract, attempts=total)
+    value['resource_plan']['budget'].update(max_attempts_per_node=per_node, max_image_attempts_per_node=per_image)
+    with pytest.raises(ServiceError):
+        contract.validate_result(value, digest(source), source)
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
+def test_image_headroom_cannot_be_spent_on_more_manim_nodes(contract):
+    source = context(contract, max_jobs=16)
+    animations = [animation(f'motion-{i}', frames=1) for i in range(17)]
+    for nodes in (animations, [picture(), *animations]):
+        with pytest.raises(ServiceError, match='non_image_budget_exceeded'):
+            contract.validate_result(output(source, nodes, contract, attempts=32), digest(source), source)
+
+
+def test_image_headroom_preserves_manim_aggregate_and_scene_limits():
+    source = context(mixed, max_jobs=16)
+    nodes = [picture(), animation('a', frames=48), animation('b', frames=48, segment='s2')]
+    value = output(source, nodes, mixed)
+    assert mixed.validate_result(value, digest(source), source) == value
+    nodes[-1] = animation('b', frames=49, segment='s2')
+    with pytest.raises(ServiceError, match='aggregate_budget_exceeded'):
+        mixed.validate_result(value, digest(source), source)
+    nodes[-1] = animation('b', frames=9)
+    with pytest.raises(ServiceError, match='scene_asset_budget_exceeded'):
+        mixed.validate_result(value, digest(source), source)
 
 
 @pytest.mark.parametrize('bad', [

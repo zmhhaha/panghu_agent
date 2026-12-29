@@ -265,6 +265,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/motion_renderer/film_pose.mjs',
     'video_workbench/film_creation_store.py',
     'video_workbench/generated_image_batch.py',
+    'video_workbench/generated_image_budget.py',
     'video_workbench/generated_image_placement.py',
     'video_workbench/generated_image_planning.py',
     'video_workbench/generated_image_store.py',

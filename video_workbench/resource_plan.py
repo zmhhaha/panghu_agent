@@ -94,9 +94,16 @@ def validate_request(value):
     require(type(value) is dict and set(value) == {'nodes', 'budget', 'deadline_at'})
     nodes = validate_nodes(value['nodes'])
     budget = value['budget']
-    require(type(budget) is dict and set(budget) == {'max_attempts', 'max_attempts_per_node'})
+    fields = {'max_attempts', 'max_attempts_per_node'}
+    require(type(budget) is dict and set(budget) in (fields, fields | {'max_image_attempts_per_node'}))
     require(all(type(v) is int and 1 <= v <= 128 for v in budget.values())
         and budget['max_attempts_per_node'] <= budget['max_attempts'])
+    if 'max_image_attempts_per_node' in budget:
+        images = sum(n['producer'] == 'generated-image' for n in nodes.values())
+        other = sum(n['producer'] not in ('generated-image', 'verified-recording') for n in nodes.values())
+        remaining = budget['max_attempts'] - 2 * images
+        require(budget['max_image_attempts_per_node'] == 2 and 1 <= images <= 16
+                and max(other, budget['max_attempts_per_node']) <= remaining <= 32)
     deadline = value['deadline_at']
     require(type(deadline) in (int, float) and math.isfinite(deadline) and deadline > 0)
     result = dict(nodes=list(nodes.values()), budget=deepcopy(budget), deadline_at=deadline)

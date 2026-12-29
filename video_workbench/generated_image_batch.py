@@ -4,6 +4,7 @@ from copy import deepcopy
 import httpx
 
 from agent_service.contracts import ServiceError, digest
+from .generated_image_budget import can_generate, update_counts
 from .generated_image_placement import freeze_placements
 from .generated_image_store import inspect_png
 from .resource_plan import require, text
@@ -75,8 +76,7 @@ def advance_images(stage, run, workflow, permitted, admit):
         return workflow.advance(owner, operation, admit=admit, permitted=permitted)
     reviews = run.setdefault('image_reviews', {})
     budget = run['image_budget']
-    count = sum(len(n['attempts']) for n in nodes.values() if n['definition']['producer'] == IMAGE)
-    run['image_jobs_used'] = count
+    update_counts(run, view)
     stopping = view['cancel_requested'] or run.get('cancel_requested') or run.get('draining')
     expired = stage.ledger.clock() >= view['deadline_at']
     pause = None
@@ -102,8 +102,7 @@ def advance_images(stage, run, workflow, permitted, admit):
                 prompt = reviews[checksum].get('corrected_prompt')
                 inputs = node['definition']['inputs']
                 if (prompt and prompt != inputs['prompt'] and admit and not expired and view['stop_proven']
-                        and count < budget['max_jobs'] and view['usage']['attempts'] < view['budget']['max_attempts']
-                        and len(node['attempts']) < view['budget']['max_attempts_per_node']
+                        and can_generate(run, view, key)
                         and sum(bool(old['output']) for old in node['history']) < budget['max_repairs']):
                     updated = stage.ledger.revise(owner, operation, {key: dict(inputs=dict(inputs, prompt=prompt))},
                         'image-repair-' + checksum, reason=reviews[checksum]['summary'])
@@ -129,14 +128,13 @@ def advance_images(stage, run, workflow, permitted, admit):
                 pause = dict(node_id=key, reason=getattr(error, 'code', 'generated_image_file_changed'),
                              retry='revision')
                 break
-            if count >= budget['max_jobs'] or len(node['attempts']) > budget['max_repairs']:
+            if not can_generate(run, view, key):
                 pause = dict(node_id=key, reason='generated_image_budget_exhausted', retry='budget')
                 break
             permitted_now.add(key)
             break
     result = workflow.advance(owner, operation, admit=admit and not (pause or stopping), permitted=permitted_now)
-    run['image_jobs_used'] = sum(len(n['attempts']) for n in result['nodes'].values()
-                                 if n['definition']['producer'] == IMAGE)
+    update_counts(run, result)
     if result['status'] in {'cancelled', 'cancelling', 'timed_out'}:
         return result
     if pause:

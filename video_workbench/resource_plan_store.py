@@ -16,6 +16,22 @@ from .resource_plan import (ACTIVE, SCHEMA, TERMINAL, content_definition, descen
     identifier, packed, require, text, validate_nodes, validate_output, validate_request, verify_producer)
 
 
+def _check_attempt(plan, node):
+    budget = plan['budget']
+    used = plan['usage']['attempts']
+    limit = budget['max_attempts']
+    per_node = budget['max_attempts_per_node']
+    if 'max_image_attempts_per_node' in budget:
+        if node['definition']['producer'] == 'generated-image':
+            per_node = budget['max_image_attempts_per_node']
+        else:
+            # Do not let an animation retry spend another image's reserved attempts.
+            images = [n for n in plan['nodes'].values() if n['definition']['producer'] == 'generated-image']
+            used -= sum(len(n['attempts']) for n in images)
+            limit -= len(images) * budget['max_image_attempts_per_node']
+    require(used < limit and len(node['attempts']) < per_node, 'resource_plan_budget_exhausted', 409)
+
+
 class ResourcePlanStore:
     def __init__(self, path, *, clock=time.time):
         self.path = Path(path).absolute()
@@ -199,9 +215,7 @@ class ResourcePlanStore:
             if any(value is None for value in dependencies.values()):
                 return None
             descriptor = verify_producer(producer_descriptor, node['definition'])
-            require(plan['usage']['attempts'] < plan['budget']['max_attempts']
-                and len(node['attempts']) < plan['budget']['max_attempts_per_node'],
-                'resource_plan_budget_exhausted', 409)
+            _check_attempt(plan, node)
             task = dict(schema='video.resource-task.v1', task_id=str(uuid4()), owner=owner,
                 project_id=plan['project_id'], operation_id=operation_id, node_id=node_id,
                 generation=node['generation'], deadline_at=plan['deadline_at'],
@@ -349,6 +363,10 @@ class ResourcePlanStore:
                 require(definitions[key].get('id') == key, 'resource_plan_node_identity_changed')
             definitions = validate_nodes(list(definitions.values()))
             old_definitions = {key: row['definition'] for key, row in plan['nodes'].items()}
+            if 'max_image_attempts_per_node' in plan['budget']:
+                require({key for key, n in definitions.items() if n['producer'] == 'generated-image'}
+                        == {key for key, n in old_definitions.items() if n['producer'] == 'generated-image'},
+                        'resource_plan_substitution_forbidden', 409)
             content_changes = set()
             for key in changes:
                 before, after = old_definitions.get(key), definitions[key]
@@ -386,9 +404,10 @@ class ResourcePlanStore:
             require(node is not None, 'resource_plan_node_not_found', 404)
             require(node['status'] in {'failed', 'blocked'} and node['stop_proven'],
                 'resource_plan_retry_not_stopped', 409)
-            require(plan['usage']['attempts'] < plan['budget']['max_attempts']
-                and len(node['attempts']) < plan['budget']['max_attempts_per_node'],
-                'resource_plan_budget_exhausted', 409)
+            _check_attempt(plan, node)
+            if producer is not None and 'max_image_attempts_per_node' in plan['budget']:
+                require((producer == 'generated-image') == (node['definition']['producer'] == 'generated-image'),
+                        'resource_plan_substitution_forbidden', 409)
             # Substitution changes only the producer. Explicit creation goals,
             # required capabilities and key effects cannot be erased here.
             node['history'].append(dict(generation=node['generation'], definition=deepcopy(node['definition']),

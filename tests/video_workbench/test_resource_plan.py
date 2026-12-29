@@ -75,6 +75,40 @@ def setup(tmp_path):
     return store, clock
 
 
+def test_mixed_attempts_cannot_spend_another_images_repair(setup):
+    store, _ = setup
+    peer = Producer(status='failed')
+    picture = lambda k: dict(node(k), producer='generated-image', kind='image')
+    data = request([node('animation'), picture('one'), picture('two')], attempts=5, per_node=1)
+    data['budget']['max_image_attempts_per_node'] = 2
+    store.create(OWNER, PROJECT, OPERATION, data)
+    for key in ('animation', 'one', 'two'):
+        cap = dict(peer.capabilities(), kind='animation' if key == 'animation' else 'image')
+        for index in range(1 if key == 'animation' else 2):
+            if index:
+                store.retry(OWNER, OPERATION, key, 'retry-' + key)
+            task = store.claim(OWNER, OPERATION, key, cap)
+            store.record(OWNER, OPERATION, key, task['task_id'], peer.receipt(task))
+        with pytest.raises(ServiceError, match='budget_exhausted'):
+            store.retry(OWNER, OPERATION, key, 'extra-' + key)
+    assert store.get(OWNER, OPERATION)['usage']['attempts'] == 5
+
+
+def test_mixed_budget_reserves_initial_images_even_when_animation_per_node_limit_is_high(setup):
+    store, _ = setup
+    data = request([node('a'), node('b'), dict(node('still'), producer='generated-image', kind='image')],
+                   attempts=4, per_node=2)
+    data['budget']['max_image_attempts_per_node'] = 2
+    store.create(OWNER, PROJECT, OPERATION, data)
+    peer = Producer(status='failed')
+    for key in ('a', 'b'):
+        task = store.claim(OWNER, OPERATION, key, peer.capabilities())
+        store.record(OWNER, OPERATION, key, task['task_id'], peer.receipt(task))
+    with pytest.raises(ServiceError, match='budget_exhausted'):
+        store.retry(OWNER, OPERATION, 'a', 'extra')
+    assert store.claim(OWNER, OPERATION, 'still', dict(peer.capabilities(), kind='image'))
+
+
 def test_reads_and_replays_never_create_work_and_are_owner_scoped(setup):
     store, _ = setup
     first = store.create(OWNER, PROJECT, OPERATION, request())

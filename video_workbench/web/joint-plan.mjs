@@ -887,7 +887,13 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       section.append(text('h4', '制作前需要准备的资源'));
       const planning = version.resource_planning;
       const selection = planning.image_selection?.status;
-      if (selection === 'selected') section.append(text('p', '已自动选出需要配图的镜头。采用方案后再准备图片。'));
+      if (selection === 'selected') {
+        const limit = planning.image_selection.max_images;
+        const count = planning.image_selection.image_count;
+        section.append(text('p', limit && count
+          ? `本片计划配图 ${count} 张，上限 ${limit} 张。每张可另重绘 1 次，跨镜头复用不占名额。`
+          : '已自动选出需要配图的镜头。采用方案后再准备图片。'));
+      }
       if (selection === 'empty') section.append(text('p', '本次自动选图没有发现需要生成图片的镜头。'));
       if (selection === 'unavailable') section.append(text('p', '自动选图暂不可用，本次沿用已有资源方案。'));
       if (planning.status !== 'completed') {

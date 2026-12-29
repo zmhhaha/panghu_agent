@@ -43,7 +43,8 @@ def test_default_catalog_keeps_manim_limits_and_checks_readiness():
     assert admitted_resource_producers(None, 'owner') == []
 
 
-def test_images_require_explicit_live_revision_and_current_shot_offer():
+def test_images_require_explicit_live_revision_and_current_shot_offer(monkeypatch):
+    monkeypatch.delenv('VIDEO_IMAGE_MAX_IMAGES', raising=False)
     base = admitted_resource_producers(Film(), 'owner')
     shots = [dict(scene_segment_id='scene-a', segment_id='source-a', shot_id='shot-a')]
     assert with_image_producer(base, revision=None, shots=shots) == base
@@ -52,7 +53,12 @@ def test_images_require_explicit_live_revision_and_current_shot_offer():
     assert base == enabled[:-1]
     image = enabled[-1]
     assert image['id'] == 'generated-image' and image['kind'] == 'image'
-    assert image['revision'] == 'model-1' and image['limits'] == dict(max_jobs=3, shots=shots)
+    assert image['revision'] == 'model-1' and image['limits'] == dict(max_jobs=16, shots=shots)
+    monkeypatch.setenv('VIDEO_IMAGE_MAX_IMAGES', '7')
+    assert with_image_producer(base, revision='model-1', shots=shots)[-1]['limits']['max_jobs'] == 7
+    monkeypatch.setenv('VIDEO_IMAGE_MAX_IMAGES', '17')
+    with pytest.raises(ServiceError, match='generated_image_budget_invalid'):
+        with_image_producer(base, revision='model-1', shots=shots)
     assert 'static-png' in image['capabilities'] and 'reference-edit' in image['capabilities']
     shots[0]['shot_id'] = 'changed'
     assert image['limits']['shots'][0]['shot_id'] == 'shot-a'

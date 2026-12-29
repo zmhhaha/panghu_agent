@@ -11,8 +11,10 @@ from PIL import Image
 import pytest
 
 from agent_service.contracts import ServiceError, digest
+from video_workbench.generated_image_budget import image_budget
 from video_workbench.generated_image_store import GeneratedImageStore
 from video_workbench.production_resource_stage import ProductionResourceStage, production_plan
+from video_workbench.production_run_store import ProductionRunStore
 from video_workbench.resource_plan_store import ResourcePlanStore
 from video_workbench.store import Store
 
@@ -87,7 +89,7 @@ class Batch:
             result['seen_sha256'] = hashlib.sha256(self.pixels['A']).hexdigest()
         return result
 
-    def start(self, operation):
+    def start(self, operation, *, limits=None, graph_budget=None):
         scenes, items, beats, clock = [], [], {}, {}
         for index, key in enumerate('ABC'):
             scene, shot = 'scene-' + key, 'shot-' + key
@@ -99,12 +101,17 @@ class Batch:
         film = dict(scenes=scenes, total_seconds=3, fps=24, joint_plan_version_id='plan')
         frozen = dict(scenes=[dict(id=x['scene_id']) for x in scenes],
                       joint_plan=dict(silent_handoff=dict(shot_clock=clock)))
-        plan = production_plan(dict(nodes=[_node(k) for k in 'ABC'],
-            budget=dict(max_attempts=4, max_attempts_per_node=2)), frozen, deadline_at=200, audio_mode='silent')
+        if limits is None:
+            limits = dict(max_jobs=4, max_repairs=1)
+            graph_budget = dict(max_attempts=4, max_attempts_per_node=2)
+        source = dict(nodes=[_node(k) for k in 'ABC'])
+        if graph_budget is not None:
+            source['budget'] = graph_budget
+        plan = production_plan(source, frozen, deadline_at=200, audio_mode='silent', image_budget=limits)
         run = dict(id=operation, owner='owner', project_id=self.project, items=items, audio_mode='silent',
             frozen=frozen, joint_plan_version_id='plan', film=film, film_sha256=digest(film),
             staged_review=dict(candidate_version_id='plan', beats=beats),
-            image_budget=dict(max_jobs=4, max_repairs=1), resource_plan=plan,
+            image_budget=limits, resource_plan=plan,
             resource_plan_registration=dict(status='pending', operation_id=operation, request_sha256=digest(plan)))
         self.stage.preflight('owner', plan)
         self.stage.validate_timing(run)
@@ -112,7 +119,7 @@ class Batch:
         return run
 
     def finish(self, run):
-        for _ in range(15):
+        for _ in range(32):
             view = self.stage.advance(run)
             if view['status'] in ('paused', 'completed'):
                 return view
@@ -125,6 +132,107 @@ class Batch:
     def resolve(self, run, reference, *, owner='owner', project=None, scene='scene-C'):
         with self.business.transaction() as db:
             return self.images.resolve(db, owner, project or self.project, run['film_sha256'], scene, reference)
+
+
+def test_default_budget_reserves_a_repair_per_image(tmp_path, monkeypatch):
+    monkeypatch.delenv('VIDEO_IMAGE_MAX_IMAGES', raising=False)
+    limits = image_budget({})
+    assert limits == dict(max_images=16, max_repairs=1)
+    batch = Batch(tmp_path)
+    run = batch.start('independent', limits=limits)
+    assert run['resource_plan']['budget'] == dict(max_attempts=6, max_attempts_per_node=2)
+
+    def repair(**kwargs):
+        review = batch.review(**kwargs)
+        key = kwargs['candidate']['node_id']
+        if key in ('A', 'B') and batch.reviews.count(key) == 1:
+            return dict(review, passed=False, corrected_prompt='improve ' + key)
+        return review
+
+    batch.stage.image_reviewer = repair
+    done = batch.finish(run)
+    assert done['status'] == 'completed'
+    assert batch.calls == ['A', 'A', 'B', 'B', 'C']
+    assert (run['image_count'], run['image_jobs_used'], run['image_repairs_used']) == (3, 5, 2)
+
+
+def test_explicit_graph_reserves_the_last_first_attempt(tmp_path):
+    batch = Batch(tmp_path)
+    graph = dict(max_attempts=3, max_attempts_per_node=2)
+    run = batch.start('restricted', limits=dict(max_images=3, max_repairs=1), graph_budget=graph)
+    assert run['resource_plan']['budget'] == graph
+
+    def repair(**kwargs):
+        review = batch.review(**kwargs)
+        if kwargs['candidate']['node_id'] == 'B':
+            return dict(review, passed=False, corrected_prompt='improve B')
+        return review
+
+    batch.stage.image_reviewer = repair
+    paused = batch.finish(run)
+    assert paused['status'] == 'paused' and paused['image_pause']['retry'] == 'revision'
+    assert batch.calls == ['A', 'B']
+    assert paused['nodes']['C']['status'] == 'queued' and run['image_repairs_used'] == 0
+
+
+def test_legacy_image_budget_still_caps_total_jobs(tmp_path):
+    batch = Batch(tmp_path)
+    run = batch.start('legacy', limits=dict(max_jobs=2, max_repairs=1))
+    paused = batch.finish(run)
+    assert paused['status'] == 'paused' and paused['image_pause']['retry'] == 'budget'
+    assert batch.calls == ['A', 'B'] and run['image_jobs_used'] == 2
+
+
+@pytest.mark.parametrize('repairs', [0, 1])
+def test_manual_retry_spends_only_the_failed_images_allowance(tmp_path, repairs):
+    batch = Batch(tmp_path)
+    batch.fail_b = True
+    run = batch.start('manual', limits=dict(max_images=3, max_repairs=repairs))
+    paused = batch.finish(run)
+    assert paused['image_pause']['retry'] == 'generation'
+    run.update(status='running', image_pause=dict(paused['image_pause'], attempts=1, sha256='pause1'))
+    ProductionRunStore._resource_progress(run, paused)
+    store = SimpleNamespace(store=batch.business, resource_stage=batch.stage,
+        _read=lambda *args: run, _matches=lambda *args: True, _write=lambda *args: None,
+        public=lambda run, current: run, _resource_progress=ProductionRunStore._resource_progress)
+    if not repairs:
+        with pytest.raises(ServiceError, match='generated_image_budget_exhausted'):
+            ProductionRunStore.retry_image(store, 'owner', 'manual', 'pause1')
+        assert batch.calls == ['A', 'B'] and run['image_repairs_used'] == 0
+        return
+    for _ in range(2):
+        ProductionRunStore.retry_image(store, 'owner', 'manual', 'pause1')
+    batch.fail_b = False
+    assert batch.finish(run)['status'] == 'completed'
+    assert batch.calls == ['A', 'B', 'B', 'C'] and run['image_repairs_used'] == 1
+
+
+def test_image_budget_validates_explicit_limits_and_configured_default(monkeypatch):
+    monkeypatch.setenv('VIDEO_IMAGE_MAX_IMAGES', '2')
+    assert image_budget({}) == dict(max_images=2, max_repairs=1)
+    for invalid in (dict(max_images=True, max_repairs=1), dict(max_images=17, max_repairs=1),
+                    dict(max_jobs=3, max_images=2, max_repairs=1), dict(max_images=2, max_repairs=2)):
+        with pytest.raises(ServiceError, match='generated_image_budget_invalid'):
+            image_budget(dict(image_budget=invalid))
+    with pytest.raises(ServiceError, match='generated_image_budget_exceeded'):
+        production_plan(dict(nodes=[_node(k) for k in 'ABC'], budget=dict(max_attempts=20, max_attempts_per_node=3)),
+                        dict(scenes=[dict(id='scene-' + k) for k in 'ABC']), deadline_at=200, audio_mode='silent')
+
+
+@pytest.mark.parametrize('limits,seconds', [(dict(max_images=16, max_repairs=1), 900 * 11),
+                                          (dict(max_jobs=16, max_repairs=1), 7200)])
+def test_manual_resource_clock_counts_selected_images_once(monkeypatch, limits, seconds):
+    monkeypatch.setattr('video_workbench.production_run_store.time.time', lambda: 100)
+    registration = dict(status='pending')
+    plan = dict(nodes=[_node(k) for k in 'ABCDE'] + [dict(producer='verified-recording')])
+    run = dict(workflow_mode='manual', resource_plan_registration=registration, resource_plan=plan,
+               image_budget=limits)
+    saved = []
+    store = SimpleNamespace(_save=saved.append)
+    ProductionRunStore._start_resource_clock(store, run)
+    ProductionRunStore._start_resource_clock(store, run)
+    assert plan['deadline_at'] == 100 + seconds and registration['request_sha256'] == digest(plan)
+    assert saved == [run]
 
 
 def test_derived_budget_and_one_review_repair(tmp_path):

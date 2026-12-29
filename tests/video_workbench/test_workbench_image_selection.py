@@ -99,7 +99,37 @@ def test_selected_images_preserve_central_result_and_adopt_by_shot(environment, 
         assert 'scene_segment_id' not in use
 
 
+@pytest.mark.parametrize('animation', [False, True])
+def test_sixteen_images_keep_independent_repair_allowance(environment, monkeypatch, animation):
+    monkeypatch.delenv('VIDEO_IMAGE_MAX_IMAGES', raising=False)
+    environment[4].with_node = animation
+    calls = install(environment, monkeypatch, [dict(FIRST, prompt=f'plate {i}') for i in range(16)])
+    candidate = finish(environment, calls, status='selected')
+    assert calls[0][0]['max_images'] == 16
+    assert candidate['resource_planning']['image_selection']['image_count'] == 16
+    assert len(candidate['resource_plan']['nodes']) == 16 + int(animation)
+    expected = dict(max_attempts=32, max_attempts_per_node=2)
+    if animation:
+        expected = dict(max_attempts=33, max_attempts_per_node=1, max_image_attempts_per_node=2)
+    assert candidate['resource_plan']['budget'] == expected
+
+
+def test_custom_limit_frozen_at_submission(environment, monkeypatch):
+    monkeypatch.setenv('VIDEO_IMAGE_MAX_IMAGES', '5')
+    calls = install(environment, monkeypatch, [FIRST] * 6)
+    planner, workflow = environment[4], environment[6]
+    planner.running = True
+    workflow.tick()
+    workflow.tick()
+    monkeypatch.setenv('VIDEO_IMAGE_MAX_IMAGES', '16')
+    planner.running = False
+    planner.jobs[planner.operation_id] = planner.view()
+    finish(environment, calls, status='unavailable')
+    assert calls[0][0]['max_images'] == 5
+
+
 @pytest.mark.parametrize('images,status', [
+    ([FIRST] * 17, 'unavailable'),
     ([], 'empty'),
     (None, 'unavailable'),
     ([dict(FIRST, uses=[True])], 'unavailable'),
