@@ -471,6 +471,7 @@ class RecordingDurationPolicy(Fields):
 
 
 class RecordingAction(Fields):
+    segment_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     narration_style: Literal['conversational', 'neutral', 'lively'] | None = None
     action: Literal['start', 'sample', 'retry_alignment', 'import_alignment', 'rerecord',
                     'revise_script', 'revise_narration', 'confirm_timeline', 'reuse', 'revoke']
