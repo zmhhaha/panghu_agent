@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -17,6 +18,14 @@ _CAPABILITIES = ('generated-image', 'static-png', 'reference-edit')
 _JOB = re.compile(r'[0-9a-f]{32}')
 _SHA = re.compile(r'[0-9a-f]{64}')
 _FIELDS = {'prompt', 'width', 'height', 'steps', 'seed', 'reference_sha256', 'reference_node_id'}
+
+
+def options_from_env():
+    """Enable only the private proxy, with a separately mounted API credential."""
+    if os.environ.get('VIDEO_GENERATED_IMAGES') != '1':
+        return None
+    return dict(base_url=_INTERNAL, token_file=os.environ.get('VIDEO_IMAGE_API_TOKEN_FILE', ''),
+                revision=os.environ.get('VIDEO_IMAGE_WORKFLOW_REVISION', ''))
 
 
 def validate_inputs(inputs):

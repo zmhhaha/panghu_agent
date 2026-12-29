@@ -1,0 +1,31 @@
+# Opt-in strategic merge patch. Provision only api.token in this namespace.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: video-workbench
+  namespace: video-workbench
+spec:
+  template:
+    spec:
+      volumes:
+        - name: generated-image-api
+          secret:
+            secretName: video-workbench-txt2img-api
+            items:
+              - key: api.token
+                path: api.token
+      containers:
+        - name: workbench
+          volumeMounts:
+            - name: generated-image-api
+              mountPath: /run/video-generated-images
+              readOnly: true
+          env:
+            - name: VIDEO_GENERATED_IMAGES
+              value: "1"
+            - name: VIDEO_IMAGE_API_TOKEN_FILE
+              value: /run/video-generated-images/api.token
+            - name: VIDEO_IMAGE_WORKFLOW_REVISION
+              value: qwen-image-2.1-worker-83294ef
+            - name: VIDEO_IMAGE_REVIEW_MODEL
+              value: custom-guarded

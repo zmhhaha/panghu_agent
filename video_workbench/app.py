@@ -1237,6 +1237,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     production_prefab_store = ProductionPrefabStore(store)
     production_reference_store = ProductionReferenceStore(store)
     production_layer_store = ProductionLayerStore(store)
+    if image_producer_options is None and os.environ.get('VIDEO_GENERATED_IMAGES') == '1':
+        from .generated_image_producer import options_from_env
+        from .generated_image_review import reviewer_from_env
+        image_producer_options = options_from_env()
+        if image_reviewer is None:
+            image_reviewer = reviewer_from_env()
     production_run_store = ProductionRunStore(store, joint_plan_store, motion_store, production,
         image_reviewer=image_reviewer, image_producer_options=image_producer_options,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,

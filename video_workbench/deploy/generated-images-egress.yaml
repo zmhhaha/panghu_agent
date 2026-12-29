@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: video-workbench
+  name: video-workbench-txt2img
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: video-workbench
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: txt2img
+          podSelector:
+            matchLabels:
+              app: txt2img-proxy
+      ports:
+        - port: 8000
+          protocol: TCP
