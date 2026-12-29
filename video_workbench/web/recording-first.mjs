@@ -327,9 +327,11 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
 
   function render(projectId, operation, recording, editable, enabled, canRevoke = false, preview = null) {
     const invalidGrant = invalidRecordingGrant(recording);
+    const resuming = operation?.status === 'timed_out' && operation.staged?.recording_resume_available;
+    const targeted = operation?.staged?.recorded_revision_available;
     const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status, recording?.providers,
       recording?.preview_url, recording?.narration_style, recording?.duration_check,
-      editable, enabled, canRevoke, invalidGrant, preview?.source,
+      editable, enabled, canRevoke, invalidGrant, preview?.source, resuming, targeted,
       preview?.shots.map(s => [s.shot_id, s.segment_id, s.start_seconds, s.end_seconds, s.cue])]);
     if (signature === key) return;
     signature = key;
@@ -351,6 +353,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       button.type = 'button';
       button.disabled = !enabled;
       button.dataset.recordingAction = action;
+      if (resuming && !['start', 'confirm_timeline', 'revise_narration'].includes(action)) button.hidden = true;
       button.addEventListener('click', () => {
         if (!button.disabled) return send(action, fields());
       });
@@ -624,7 +627,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       showNarrationReview(row, audio, unit);
       if (unit.grant_id) {
         showGrant(row, unit);
-      } else if (editable && status === 'ready' && unit.status === 'pending' && unit.recording_unit_id
+      } else if (editable && !resuming && status === 'ready' && unit.status === 'pending' && unit.recording_unit_id
         && unit.reuse_options?.length) {
         const choices = node('details', null, 'joint-plan-method');
         choices.append(node('summary', '本项目已有录音 · 默认从头录制'));
@@ -640,7 +643,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
         }
         if (choices.children.length > 1) row.append(choices);
       }
-      if (editable && unit.recording_unit_id && !['recording', 'ready', 'needs_segmentation', 'confirmed'].includes(status)) {
+      if (editable && !resuming && unit.recording_unit_id && !['recording', 'ready', 'needs_segmentation', 'confirmed'].includes(status)) {
         const controls = node('div', null, 'recording-actions');
         const identify = () => ({ recording_unit_id: unit.recording_unit_id });
         if (unit.audio_url && !unit.grant_id && ['manual_required', 'aligned'].includes(unit.status)) {
@@ -678,15 +681,23 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       revise.append(node('summary', '退回文稿修改'));
       const hint = node('p', null, 'field-note');
       revise.append(hint);
+      const target = targeted ? select(revise, '试听后定向修改一次，其他段保持不变',
+        ['', ...units.map(unit => unit.segment_id)], '', id => {
+          if (!id) return '请选择要修改的段落';
+          const i = units.findIndex(unit => unit.segment_id === id);
+          return '第 ' + (i + 1) + ' 段 · ' + units[i].narration.slice(0, 30);
+        }, !enabled) : null;
       const input = field(revise, '修改意见', node('textarea'));
       Object.assign(input, { maxLength: 600, rows: 2, disabled: !enabled });
       const actions = node('div', null, 'recording-actions');
       const notes = () => ({ notes: [input.value.trim()] });
       const script = command(actions, '重划剧本分段', 'revise_script', notes);
-      const narration = command(actions, '修改旁白稿', 'revise_narration', () => ({ ...notes(), ...revisionEngine }));
+      const narration = command(actions, '修改旁白稿', 'revise_narration', () => ({
+        ...notes(), ...(target ? {segment_id: target.value} : revisionEngine),
+      }));
       refreshRevision = () => {
         script.disabled = !enabled || !input.value.trim();
-        narration.disabled = script.disabled || (revisionEngine !== null && !revisionEngine.voice);
+        narration.disabled = script.disabled || (target ? !target.value : revisionEngine !== null && !revisionEngine.voice);
         if (revisionEngine && hint.hidden) revise.open = true;
         hint.hidden = !revisionEngine;
         hint.textContent = !revisionEngine ? '' : revisionEngine.voice
@@ -695,6 +706,7 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
       };
       hint.hidden = true;
       input.addEventListener('input', refreshRevision);
+      target?.addEventListener('change', refreshRevision);
       refreshRevision();
       revise.append(actions);
       panel.append(revise);

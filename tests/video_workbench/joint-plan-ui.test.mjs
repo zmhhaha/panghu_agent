@@ -1191,6 +1191,29 @@ test('expired permission blocks timeline confirmation without hiding the saved r
   assert.equal(posts(h).length, 0);
 });
 
+test('an expired reviewed take resumes only on explicit permission and can target one segment', async () => {
+  const h = recordingHarness('awaiting_confirmation');
+  h.op.status = 'timed_out';
+  h.recording.units[0].status = 'aligned';
+  await h.load();
+  assert.equal(h.action('confirm_timeline'), undefined);
+  Object.assign(h.op.staged, {recording_resume_available: true, recorded_revision_available: true});
+  await h.load();
+  assert.match(h.$('joint-plan-status-text').textContent, /配音确认已超时/);
+  assert.ok(h.action('confirm_timeline'));
+  assert.equal(h.action('rerecord'), undefined);
+  const note = h.controls().find(e => e.tagName === 'textarea');
+  note.value = '删掉片长说明';
+  await note.emit('input');
+  assert.ok(h.action('revise_narration').disabled);
+  const target = h.controls().find(e => e.tagName === 'select' && e.textContent.includes('请选择要修改的段落'));
+  target.value = 'queue';
+  await target.emit('change');
+  await h.action('revise_narration').emit('click');
+  assert.deepEqual(posts(h)[0].options.body, {action: 'revise_narration', segment_id: 'queue',
+    notes: ['删掉片长说明'], expected_sha256: h.recording.sha256});
+});
+
 test('queued revision restores writing progress and old timing cannot be confirmed', async () => {
   const h = recordingHarness('duration_exceeded');
   await h.load();
