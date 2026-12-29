@@ -2,6 +2,7 @@
 import { isActiveOperation, isUnresolvedProductionOperation, operationNeedsRefresh,
   operationElapsedLabel, mutationErrorLabel, operationServiceErrorLabel, statusLabel } from './model.mjs';
 import { createWikiSkillUsage } from './wikiskill-usage.mjs';
+import { imageProcessingLabel } from './production-workflow.mjs';
 import { createRecordingReview, invalidRecordingGrant, recordingAvailable, recordingOptions, recordingLabel,
   recordingErrorLabel, providerLabel, gpuTextGuide, longTextNotice } from './recording-first.mjs';
 
@@ -912,6 +913,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
             const reference = node.inputs?.reference_node_id;
             row.append(text('h5', reference ? `参考图编辑 · ${node.id}` : `生成图片 · ${node.id}`));
             if (reference) row.append(text('p', `参考图片 · ${reference}`));
+            const processing = imageProcessingLabel(node.inputs?.postprocess);
+            if (processing) row.append(text('p', `计划处理 · ${processing}`, 'field-note'));
             const uses = (node.placement?.placements ?? []).map(use => {
               const key = use.scene_segment_id ?? use.segment_id;
               return `${segments.get(key) ?? key} · 镜头 ${use.shot_id} · ${use.fit === 'cover' ? '裁切铺满' : '完整显示'}`;

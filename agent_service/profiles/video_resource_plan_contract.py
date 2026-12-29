@@ -20,7 +20,8 @@ _MAX_NON_IMAGE_NODES = 16
 _MAX_ATTEMPTS = 32
 _IMAGE_ATTEMPTS = 2
 _SHOT_KEYS = ('scene_segment_id', 'segment_id', 'shot_id')
-_IMAGE_OPTIONS = {'prompt', 'width', 'height', 'seed', 'steps', 'reference_node_id'}
+IMAGE_POSTPROCESS = ('cutout', 'upscale', 'depth')
+_IMAGE_OPTIONS = {'prompt', 'width', 'height', 'seed', 'steps', 'reference_node_id', 'postprocess'}
 
 
 def require(value, code='resource_planning_contract_invalid', status=422):
@@ -116,7 +117,15 @@ def _image_node(node, producer, placements, uses):
     text(inputs.get('prompt'), 1000)
     width, height = inputs.get('width', 512), inputs.get('height', 512)
     steps, seed = inputs.get('steps', 25), inputs.get('seed', 42)
-    require(all(type(side) is int and 256 <= side <= 1344 and side % 32 == 0 for side in (width, height))
+    operations = inputs.get('postprocess', [])
+    if 'postprocess' in inputs:
+        require(type(operations) is list and operations
+                and operations == [op for op in IMAGE_POSTPROCESS if op in operations],
+                'resource_planning_image_postprocess_invalid')
+    require(set(operations) == set(node['required_capabilities']).intersection(IMAGE_POSTPROCESS),
+            'resource_planning_image_postprocess_invalid')
+    max_side = 768 if operations else 1344
+    require(all(type(side) is int and 256 <= side <= max_side and side % 32 == 0 for side in (width, height))
             and width * height <= 1048576 and type(steps) is int and 1 <= steps <= 40
             and type(seed) is int and 0 <= seed < 2 ** 31, 'resource_planning_image_limit')
     if 'reference_node_id' in inputs:

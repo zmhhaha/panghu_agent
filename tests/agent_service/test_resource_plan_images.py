@@ -82,6 +82,49 @@ def test_real_planner_collects_mixed_graph_and_preserves_frozen_inputs(tmp_path,
 
 
 @pytest.mark.parametrize('contract', [plain, mixed])
+def test_postprocess_requires_offered_capabilities_and_reserves_no_extra_node(contract):
+    source, node = context(contract), picture()
+    steps = ['cutout', 'upscale', 'depth']
+    node['inputs'].update(width=768, height=768, postprocess=steps)
+    node['required_capabilities'].extend(steps)
+    with pytest.raises(ServiceError, match='unavailable_capability'):
+        contract.validate_result(output(source, [node], contract), digest(source), source)
+    source['producer_catalog'][-1]['capabilities'].extend(steps)
+    source['producer_catalog_sha256'] = digest(source['producer_catalog'])
+    value = output(source, [node], contract)
+    assert contract.validate_result(value, digest(source), source) == value
+    node['required_capabilities'].pop()
+    with pytest.raises(ServiceError, match='postprocess_invalid'):
+        contract.validate_result(value, digest(source), source)
+
+
+@pytest.mark.parametrize('operations', [
+    [], ['depth', 'depth'], ['upscale', 'cutout'], ['custom'], 'cutout', [['depth']], None, 1,
+])
+def test_invalid_postprocess_list_rejected(operations):
+    source, node = context(), picture()
+    source['producer_catalog'][-1]['capabilities'].extend(['cutout', 'upscale', 'depth'])
+    source['producer_catalog_sha256'] = digest(source['producer_catalog'])
+    node['inputs']['postprocess'] = operations
+    with pytest.raises(ServiceError, match='postprocess_invalid'):
+        plain.validate_result(output(source, [node]), digest(source), source)
+
+
+@pytest.mark.parametrize('side', ['width', 'height'])
+def test_only_processed_sources_are_limited_to_768_pixels_per_side(side):
+    source, node = context(), picture()
+    source['producer_catalog'][-1]['capabilities'].append('depth')
+    source['producer_catalog_sha256'] = digest(source['producer_catalog'])
+    node['inputs'][side] = 800
+    value = output(source, [node])
+    assert plain.validate_result(value, digest(source), source) == value
+    node['inputs']['postprocess'] = ['depth']
+    node['required_capabilities'].append('depth')
+    with pytest.raises(ServiceError, match='image_limit'):
+        plain.validate_result(value, digest(source), source)
+
+
+@pytest.mark.parametrize('contract', [plain, mixed])
 def test_empty_and_manim_only_plans_stay_supported_without_picture_capability(contract):
     source = context(contract)
     source['producer_catalog'].pop()

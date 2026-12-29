@@ -10,6 +10,7 @@ import httpx
 
 from agent_service.contracts import ServiceError, digest
 from .generated_image_store import inspect_png
+from . import generated_image_processing as processing
 from .resource_plan import identifier, require, text, verify_producer
 from .speech import _origin_prefix
 
@@ -17,7 +18,7 @@ _INTERNAL = 'http://txt2img-proxy.txt2img.svc.cluster.local:8000'
 _CAPABILITIES = ('generated-image', 'static-png', 'reference-edit')
 _JOB = re.compile(r'[0-9a-f]{32}')
 _SHA = re.compile(r'[0-9a-f]{64}')
-_FIELDS = {'prompt', 'width', 'height', 'steps', 'seed', 'reference_sha256', 'reference_node_id'}
+_FIELDS = {'prompt', 'width', 'height', 'steps', 'seed', 'reference_sha256', 'reference_node_id', 'postprocess'}
 
 
 def options_from_env():
@@ -25,6 +26,7 @@ def options_from_env():
     if os.environ.get('VIDEO_GENERATED_IMAGES') != '1':
         return None
     return dict(base_url=_INTERNAL, token_file=os.environ.get('VIDEO_IMAGE_API_TOKEN_FILE', ''),
+                postprocess=os.getenv('VIDEO_IMAGE_POSTPROCESS') == '1',
                 revision=os.environ.get('VIDEO_IMAGE_WORKFLOW_REVISION', ''))
 
 
@@ -44,6 +46,8 @@ def validate_inputs(inputs):
     if 'reference_sha256' in values:
         require(type(values['reference_sha256']) is str and _SHA.fullmatch(values['reference_sha256']),
                 'image_reference_invalid')
+    if 'postprocess' in values:
+        processing.validate_actions(values)
     return values
 
 
@@ -61,15 +65,18 @@ def _reference(task, values):
 
 
 def _generation(task, values):
+    extra = (dict(postprocess=values['postprocess'], processing_revision=processing.REVISION)
+             if values.get('postprocess') else {})
     return digest(dict(owner=task['owner'], project_id=task['project_id'], revision=task['producer_revision'],
-        reference_sha256=_reference(task, values),
+        reference_sha256=_reference(task, values), **extra,
         **{k: values[k] for k in ('prompt', 'width', 'height', 'seed', 'steps')}))
 
 
 def _output(task, info, **source):
     return dict(content=dict(**info, generation_sha256=_generation(task, validate_inputs(task['inputs'])),
             expression_acceptance='not_assessed', **source),
-        local_timing={}, capabilities=list(_CAPABILITIES), key_effects=list(task['key_effects']))
+        local_timing={}, capabilities=[*_CAPABILITIES, *source.get('postprocess', ())],
+        key_effects=list(task['key_effects']))
 
 
 def _request_id(task):
@@ -78,8 +85,10 @@ def _request_id(task):
 
 
 class GeneratedImageProducer:
-    def __init__(self, *, images, ledger, base_url='', token_file='', revision='', transport=None):
+    def __init__(self, *, images, ledger, base_url='', token_file='', revision='', transport=None,
+                 postprocess=False):
         self.images, self.ledger = images, ledger
+        self.postprocess = postprocess
         self.base_url, self.token_file, self.revision = base_url, token_file, revision
         self.transport = transport
 
@@ -102,8 +111,9 @@ class GeneratedImageProducer:
             self._settings()
         except ServiceError:
             return dict(admitted=False, kind='image', revision='disabled', capabilities=[], key_effects=[])
+        ops = processing.OPERATIONS if self.postprocess else ()
         return dict(admitted=True, kind='image', revision=self.revision,
-                    capabilities=list(_CAPABILITIES), key_effects=[])
+                    capabilities=[*_CAPABILITIES, *ops], key_effects=[])
 
     def _context(self, task):
         plan = self.ledger.get(task['owner'], task['operation_id'])
@@ -159,7 +169,13 @@ class GeneratedImageProducer:
                 'image_cached_review_changed', 409)
         info = inspect_png(self.images.read(owner, project_id, candidate['png']['sha256']))
         require(info == candidate['png'], 'image_cached_png_changed', 409)
-        return info, identifier(candidate['operation_id']), checksum
+        extra = {k: candidate[k] for k in ('postprocess', 'depth_png') if k in candidate}
+        if 'depth_png' in extra:
+            depth = extra['depth_png']
+            require(item['review'].get('depth_sha256') == depth['sha256']
+                    and inspect_png(self.images.read(owner, project_id, depth['sha256'])) == depth,
+                    'image_cached_png_changed', 409)
+        return info, identifier(candidate['operation_id']), checksum, extra
 
     def reuse(self, owner, operation_id, node_id):
         """Before a claim, adopt a verified project PNG without reserving a paid attempt."""
@@ -181,9 +197,11 @@ class GeneratedImageProducer:
         hit = self._adopted(owner, plan['project_id'], _generation(task, values))
         if not hit:
             return False
-        info, source, manifest = hit
-        require(all(info[k] == values[k] for k in ('width', 'height')), 'image_cached_png_changed', 409)
-        output = _output(task, info, operation_id=source, reused_manifest_sha256=manifest)
+        info, source, manifest, extra = hit
+        require(processing.dimensions(info, values) and values.get('postprocess') == extra.get('postprocess')
+                and ('depth' in values.get('postprocess', ())) == ('depth_png' in extra),
+                'image_cached_png_changed', 409)
+        output = _output(task, info, operation_id=source, reused_manifest_sha256=manifest, **extra)
         self.ledger.adopt(owner, operation_id, node_id, output, 'image-reuse-' + digest([node_id, output]))
         return True
 
@@ -210,6 +228,11 @@ class GeneratedImageProducer:
         previous, stopping = self._context(task)
         cancel = cancel or stopping
         key = previous.get('job_id')
+        if 'processing' in previous:
+            def finish(primary, extra):
+                return _output(task, primary, operation_id=task['task_id'], request_id=_request_id(task),
+                               job_id=key, **extra)
+            return processing.advance(self, task, previous, cancel, finish)
         receipt = dict(task_id=task['task_id'], request_sha256=task['request_sha256'],
             request_id=_request_id(task), job_id=key, status='cancelling' if cancel else 'submission_unknown',
             stop_proven=False)
@@ -220,6 +243,8 @@ class GeneratedImageProducer:
             receipt['image_sha256'] = previous['image_sha256']
         try:
             values = validate_inputs(task['inputs'])
+            if values.get('postprocess') and not self.postprocess and not key:
+                return dict(receipt, status='failed', stop_proven=True, error='image_postprocess_disabled')
             if key:
                 require(_JOB.fullmatch(key) and previous.get('request_id') == _request_id(task),
                         'image_job_binding_mismatch')
@@ -270,6 +295,8 @@ class GeneratedImageProducer:
             saved = self.images.put(task['owner'], task['project_id'], data)
             require(all(saved[k] == info[k] for k in ('sha256', 'width', 'height', 'bytes')),
                     'image_store_mismatch')
+            if values.get('postprocess'):
+                return dict(receipt, status='running', processing=dict(original=info, steps=[]))
             output = _output(task, info, operation_id=task['task_id'], request_id=_request_id(task), job_id=key)
             return dict(receipt, status='completed', stop_proven=True, output=output)
         except (ServiceError, httpx.HTTPError, ValueError, OSError, RecursionError) as error:
@@ -291,13 +318,18 @@ class GeneratedImageProducer:
         previous, _ = self._context(task)
         content = output['content']
         require(previous.get('job_id') and previous.get('job_id') == content.get('job_id')
-            and previous.get('request_id') == _request_id(task)
-            and previous.get('image_sha256', content['sha256']) == content['sha256'],
+            and previous.get('request_id') == _request_id(task),
             'image_output_binding_mismatch', 409)
-        data = self.images.read(task['owner'], task['project_id'], content['sha256'])
-        info, values = inspect_png(data), validate_inputs(task['inputs'])
+        values = validate_inputs(task['inputs'])
+        extra = {}
+        if values.get('postprocess'):
+            info, extra = processing.resolved(self, task, previous)
+        else:
+            require(previous.get('image_sha256', content['sha256']) == content['sha256'],
+                    'image_output_binding_mismatch', 409)
+            info = inspect_png(self.images.read(task['owner'], task['project_id'], content['sha256']))
         expected = _output(task, info, operation_id=task['task_id'], request_id=_request_id(task),
-                           job_id=previous['job_id'])
-        require(all(info[k] == values[k] for k in ('width', 'height'))
+                           job_id=previous['job_id'], **extra)
+        require(processing.dimensions(info, values)
             and all(output.get(k) == v for k, v in expected.items()), 'image_output_mismatch', 409)
         return True

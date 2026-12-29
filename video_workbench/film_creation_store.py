@@ -1050,6 +1050,19 @@ class FilmCreationStore:
                 require(not request.get('require_online_character') and not request.get('character_drawing'),
                         'character_preview_prefab_conflict', 409)
                 merge_images(available_assets, scene_images)
+                if any(row.get('postprocess') for row in placements):
+                    instruction += ('\nThe main path already contains the final processed pixels. Preserve cutout '
+                                    'alpha when compositing. Upscaling is already complete when requested.')
+                if any('depth' in row for row in placements):
+                    instruction += ('\nDeclare and decode each auxiliary depth.path alongside its main path. Never '
+                                    'display the depth map. Sample it at matching normalized UV coordinates using '
+                                    'the same fit and crop as the main texture. Brighter means nearer. Use relative '
+                                    'depth for subtle parallax within that placement, respecting the main alpha. '
+                                    "For both images set image.crossOrigin = 'anonymous' before assigning "
+                                    "image.src = '/project/' + path, then await image.decode() during mount. "
+                                    'For canvas, read the map once via getImageData on a regular 2D canvas. '
+                                    'For three, use a WebGL2 texture. For html-svg, use SVG feImage and '
+                                    'feDisplacementMap without creating a canvas. Never use OffscreenCanvas.')
                 instruction += ('\nDeclare the following PNG paths in module.assets. Await image.decode() during '
                     'async mount. Draw each placement with its fit during [start_frame, start_frame + frame_count) '
                     'on the scene-local 24 fps clock. Use only the frozen paths.\n'

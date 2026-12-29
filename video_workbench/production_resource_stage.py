@@ -66,6 +66,11 @@ def production_plan(value, frozen, *, deadline_at, library_binding=None, audio_m
                     and type(node.get('objective')) is str and len(node['objective']) <= 500,
                     'generated_image_plan_invalid')
             node['inputs'] = validate_inputs(node.get('inputs'))
+            if node['inputs'].get('postprocess'):
+                required = node.get('required_capabilities')
+                require(type(required) is list and all(type(cap) is str for cap in required),
+                        'generated_image_plan_invalid')
+                required.extend(op for op in node['inputs']['postprocess'] if op not in required)
             parent = node['inputs'].get('reference_node_id')
             # Static pixels are independent of narration timing. The stage itself
             # still waits for every adopted recording before dispatch.
@@ -289,15 +294,20 @@ class ProductionResourceStage:
             require(sum(r['width'] * r['height'] * r['frame_count'] for r in python2d) <= MAX_PIXELS,
                     'production_run_resource_budget_exceeded', 413)
         caps = self.film_creation.configuration['runtime_capabilities']
+        def image_files(node):
+            if node['producer'] != IMAGE:
+                return 0
+            return 1 + ('depth' in node['inputs'].get('postprocess', ()))
+
         for scene_id in {s for node in request['nodes'] for s in scene_ids(node)}:
             selected = [node['inputs']['resource_authoring'] for node in request['nodes']
                 if node['producer'] == 'manim' and node['placement']['scene_id'] == scene_id]
-            count = sum(n['producer'] == IMAGE and scene_id in scene_ids(n) for n in request['nodes'])
+            count = sum(image_files(n) for n in request['nodes'] if scene_id in scene_ids(n))
             require(sum(row['frame_count'] + 1 for row in selected) + (1 if selected else 0) + count <= 64,
                 'production_run_resource_module_budget_exceeded', 413)
         require(sum(row['width'] * row['height'] * row['frame_count'] * 4 for row in manim) <= MAX_DECODED_BYTES
             and sum(row['frame_count'] + 1 for row in manim) + (2 if manim else 0) + len(caps['assets'])
-            + sum(n['producer'] == IMAGE for n in request['nodes']) <= 128,
+            + sum(image_files(n) for n in request['nodes']) <= 128,
             'production_run_resource_budget_exceeded', 413)
 
     def ensure(self, run):

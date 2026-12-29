@@ -53,8 +53,9 @@ RUN_GROWTH_RESERVE_BYTES = 64 * 1024
 def _resource_seconds(plan, budget):
     if not budget or 'max_images' not in budget:
         return RESOURCE_PLAN_SECONDS
-    images = sum(node['producer'] == IMAGE for node in plan['nodes'])
-    return max(RESOURCE_PLAN_SECONDS, 900 * (1 + images * (1 + budget['max_repairs'])))
+    seconds = sum(900 + 120 * len(node.get('inputs', {}).get('postprocess', ()))
+                  for node in plan['nodes'] if node['producer'] == IMAGE)
+    return max(RESOURCE_PLAN_SECONDS, 900 + seconds * (1 + budget['max_repairs']))
 
 
 def require(value, code='invalid_production_run_request', status=422):
@@ -668,7 +669,12 @@ class ProductionRunStore:
             manifest = run.get('image_manifest')
             require(manifest and digest(manifest) == run['image_manifest_sha256']
                     and not run.get('cancel_requested')
-                    and any(row['candidate']['png']['sha256'] == sha256 for row in manifest['images']),
+                    and manifest.get('run_id', run_id) == run_id
+                    and manifest.get('project_id', run['project_id']) == run['project_id']
+                    and any(candidate['png']['sha256'] == sha256
+                            or ('depth' in candidate.get('postprocess', ())
+                                and (candidate.get('depth_png') or {}).get('sha256') == sha256)
+                            for candidate in (row['candidate'] for row in manifest['images'])),
                     'not_found', 404)
             return self._film_service().images._read(db, owner, run['project_id'], sha256)
 

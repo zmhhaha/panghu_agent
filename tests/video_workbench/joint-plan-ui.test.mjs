@@ -2125,6 +2125,7 @@ test('automatic image selection describes adopted-shot targets, purpose and dist
     candidate.resource_planning = { status: 'completed', image_selection: { status } };
     candidate.resource_plan = { nodes: status === 'selected' ? [{
       id: 'shell', kind: 'image', producer: 'generated-image', objective: '展示海螺的花纹',
+      inputs: { postprocess: ['cutout', 'upscale', 'depth'] },
       placement: { placements: [{ scene_segment_id: 'worker-takes', segment_id: 'raw', shot_id: 'undersea', fit: 'cover' }] },
     }] : [] };
     h.state.data = response([candidate]);
@@ -2133,6 +2134,7 @@ test('automatic image selection describes adopted-shot targets, purpose and dist
     assert.match(details, expected);
     if (status === 'selected') {
       assert.match(details, /生成图片 · shell/);
+      assert.match(details, /计划处理 · 抠图 → 2 倍超分 → 相对深度图（近亮远暗）/);
       assert.match(details, /段落 2 · 执行器接走 · 镜头 undersea · 裁切铺满/);
       assert.match(details, /展示海螺的花纹/);
     }

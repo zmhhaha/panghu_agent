@@ -80,6 +80,7 @@ class ResourcePlanningCoordinator:
         self.store, self.gateway, self.producer_catalog = joint_store, gateway, producer_catalog
         self.image_revision = image_revision
         self.image_selector = image_selector
+        self.image_postprocess = False
 
     def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None,
                 staged_technical_gateway=None):
@@ -173,6 +174,8 @@ class ResourcePlanningCoordinator:
                 from .resource_producer_catalog import image_limit
                 stage['image_offer'] = dict(revision=self.image_revision, shots_sha256=digest(shots),
                                             max_images=image_limit())
+                if self.image_postprocess:
+                    stage['image_offer']['postprocess'] = True
             self.store._capacity(db, current['project_id'], extra_bytes=_size(current) - before)
             self.store._write_op(db, current)
             return current
@@ -204,7 +207,8 @@ class ResourcePlanningCoordinator:
         try:
             return select_images(stage['document'], result, current.get('staged') or {}, shots,
                                  offer['revision'], self.image_selector, timeout=timeout,
-                                 max_images=offer.get('max_images', 3))
+                                 max_images=offer.get('max_images', 3),
+                                 postprocess=self.image_postprocess and offer.get('postprocess') is True)
         except (ServiceError, ValueError, TypeError, KeyError, OSError, RecursionError):
             return fallback
 

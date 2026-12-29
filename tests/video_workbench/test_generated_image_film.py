@@ -17,7 +17,7 @@ from test_film_creation_workflow import env, OWNER, module_request, render_reque
 from test_generated_image_stage import Batch, _png
 
 
-def frozen_image(env):
+def frozen_image(env, *, depth=None):
     raw = _png('orange')
     info = env.creation.images.put(OWNER, env.project['id'], raw)
     scene = env.film['scenes'][0]['scene_id']
@@ -28,14 +28,26 @@ def frozen_image(env):
     manifest = dict(project_id=env.project['id'], run_id='test-run', film_sha256=digest(env.film),
         images=[dict(candidate=candidate, review=dict(passed=True, seen_sha256=info['sha256'],
             candidate_sha256=digest(candidate)))])
+    if depth is not None:
+        aux = env.creation.images.put(OWNER, env.project['id'], depth)
+        candidate.update(postprocess=['upscale', 'depth'], depth_png=aux)
+        manifest['images'][0]['review'].update(candidate_sha256=digest(candidate), depth_sha256=aux['sha256'])
     run = dict(id='test-run', owner=OWNER, project_id=env.project['id'], film=deepcopy(env.film),
                image_manifest=manifest, image_manifest_sha256=digest(manifest))
     ref = dict(kind='image', manifest_sha256=digest(manifest))
     return run, ref, asset_path(info['sha256']), raw
 
 
-def test_offline_png_requires_approval_and_only_reaches_the_selected_scene(env, monkeypatch):
-    run, ref, path, raw = frozen_image(env)
+def depth_png():
+    data = BytesIO()
+    Image.linear_gradient('L').save(data, 'PNG')
+    return data.getvalue()
+
+
+@pytest.mark.parametrize('with_depth', [False, True])
+def test_offline_png_requires_approval_and_only_reaches_the_selected_scene(env, monkeypatch, with_depth):
+    depth = depth_png() if with_depth else None
+    run, ref, path, raw = frozen_image(env, depth=depth)
     request = dict(module_request(env), resource_references=[ref])
     def start():
         return env.workflow.start_module(OWNER, env.project['id'], env.film['scenes'][0]['scene_id'],
@@ -58,12 +70,29 @@ def test_offline_png_requires_approval_and_only_reaches_the_selected_scene(env, 
     core = env.gateway.documents[first['id']]
     assert core['assets'][path] == inspect_png(raw)['sha256']
     assert all(name in core['scene']['instruction'] for name in ('place-0', 'place-1', path, 'image.decode()'))
+    if with_depth:
+        sha = inspect_png(depth)['sha256']
+        aux = asset_path(sha)
+        assert core['assets'][aux] == sha
+        instruction = core['scene']['instruction']
+        assert all(word in instruction for word in
+                   (aux, 'Never display the depth map', 'normalized UV', 'parallax', 'Brighter means nearer',
+                    'getImageData on a regular 2D canvas', 'WebGL2 texture', 'SVG feImage',
+                    'feDisplacementMap without creating a canvas', 'Never use OffscreenCanvas'))
+        assert ("For both images set image.crossOrigin = 'anonymous' before assigning "
+                "image.src = '/project/' + path, then await image.decode()" in instruction)
+        assert not env.creation.images.is_adopted(OWNER, run['project_id'], sha)
+    else:
+        assert 'depth map' not in core['scene']['instruction']
+        assert 'For both images set image.crossOrigin' not in core['scene']['instruction']
     second = film.start_module(env, 1, first['version_id'])
     env.workflow.tick()
     second = env.workflow.get_module(OWNER, second['id'])
     assert second['status'] == 'completed', second
     assert 'read-only continuity' in env.gateway.documents[second['id']]['scene']['instruction']
     assert path not in env.workflow.module_package(OWNER, second['version_id'])['result']['module']['assets']
+    if with_depth:
+        assert aux not in env.workflow.module_package(OWNER, second['version_id'])['result']['module']['assets']
     with env.store.transaction() as db:
         assert env.creation._assets_for_operations(db, OWNER, [first['id'], second['id']])[path] == raw
     render = env.workflow.start_render(OWNER, env.project['id'], render_request(env, [first, second]),
@@ -73,10 +102,22 @@ def test_offline_png_requires_approval_and_only_reaches_the_selected_scene(env, 
     archive = base64.b64decode(env.renderer.calls[0][0]['archive_base64'])
     with tarfile.open(fileobj=BytesIO(archive), mode='r:gz') as files:
         assert files.extractfile('project/' + path).read() == raw
+        if with_depth:
+            assert files.extractfile('project/' + aux).read() == depth
     with env.store.transaction() as db:
         db.execute('UPDATE generated_image_files SET data=?', (b'broken',))
     with env.store.transaction() as db, pytest.raises(ServiceError, match='generated_image_file_changed'):
         env.creation._assets_for_operations(db, OWNER, [first['id']])
+
+
+def test_unreviewed_depth_cannot_be_adopted(env):
+    run, _, _, _ = frozen_image(env, depth=depth_png())
+    manifest = run['image_manifest']
+    manifest['images'][0]['review']['depth_sha256'] = '0' * 64
+    run['image_manifest_sha256'] = digest(manifest)
+    with env.store.transaction() as db, pytest.raises(ServiceError, match='generated_image_manifest_changed'):
+        env.creation.images.adopt(db, run, digest(manifest), OWNER)
+    assert 'adopted_image_manifest_sha256' not in run
 
 
 def test_required_png_must_be_declared_by_module(env):
@@ -126,6 +167,36 @@ def journal(batch, run):
         db.execute('INSERT INTO production_runs VALUES(?,?,?,?,?,?)',
             (run['id'], run['owner'], run['project_id'], 'test', 'sha', json.dumps(run)))
     return runs
+
+
+def test_depth_preview_is_bound_to_this_run_and_project(tmp_path):
+    batch = Batch(tmp_path)
+    run = batch.start('manual')
+    run['prepared_resource_references'] = batch.stage.module_references(run, batch.finish(run))
+    item = run['image_manifest']['images'][0]
+    raw = BytesIO()
+    Image.new('L', (512, 512), 128).save(raw, format='PNG')
+    depth = batch.images.put('owner', batch.project, raw.getvalue())
+    item['candidate'].update(postprocess=['depth'], depth_png=depth)
+    item['review']['candidate_sha256'] = digest(item['candidate'])
+    run['image_manifest_sha256'] = digest(run['image_manifest'])
+    runs = journal(batch, run)
+    assert runs.image_bytes('owner', 'manual', depth['sha256']) == raw.getvalue()
+    with pytest.raises(ServiceError):
+        runs.image_bytes('stranger', 'manual', depth['sha256'])
+    for mutation in ('foreign', 'stale', 'cancelled', 'unlisted'):
+        changed = deepcopy(run)
+        if mutation == 'foreign':
+            changed['image_manifest']['run_id'] = 'another-run'
+        elif mutation == 'cancelled':
+            changed['cancel_requested'] = True
+        elif mutation == 'unlisted':
+            changed['image_manifest']['images'][0]['candidate'].pop('depth_png')
+        changed['image_manifest_sha256'] = '0' * 64 if mutation == 'stale' else digest(changed['image_manifest'])
+        with batch.business.transaction() as db:
+            db.execute('UPDATE production_runs SET document=? WHERE id=?', (json.dumps(changed), 'manual'))
+        with pytest.raises(ServiceError, match='not_found'):
+            runs.image_bytes('owner', 'manual', depth['sha256'])
 
 
 def test_manual_checkpoint_rejects_stale_approval_and_unrelated_image(tmp_path):

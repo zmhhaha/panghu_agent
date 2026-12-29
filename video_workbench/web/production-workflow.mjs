@@ -1,5 +1,10 @@
 import { hasRecordingAdoption } from './recording-first.mjs';
 
+export function imageProcessingLabel(operations) {
+  const labels = { cutout: '抠图', upscale: '2 倍超分', depth: '相对深度图（近亮远暗）' };
+  return Array.isArray(operations) ? operations.map(key => labels[key]).filter(Boolean).join(' → ') : '';
+}
+
 const stages = {
   brief: { label: '需求确认', action: '确认需求，继续策划' },
   plan: { label: '联合策划' },
@@ -155,6 +160,8 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     const details = node('div');
     details.append(node('strong', objective || id),
       node('p', `图片 ${id} · ${png.width} × ${png.height} · ${placements.length} 处使用`, 'field-note'));
+    const processing = imageProcessingLabel(candidate.postprocess);
+    if (processing) details.append(node('p', processing, 'field-note'));
     const uses = node('ul', null, 'workflow-visual-steps');
     for (const use of placements) {
       const scene = scenes.get(use.scene_id)?.title || use.scene_id;
@@ -163,18 +170,27 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     }
     details.append(uses, node('p', review?.passed ? '视觉审核通过' : '尚未通过视觉审核'));
     if (review?.summary) details.append(node('p', review.summary, 'workflow-artifact-note'));
+    const previews = node('div');
+    previews.append(imagePreview(run.id, png, processing ? '查看成图' : '查看原图', objective || id));
+    if (candidate.postprocess?.includes('depth') && candidate.depth_png) {
+      previews.append(imagePreview(run.id, candidate.depth_png, '查看相对深度图', '近亮远暗 · ' + (objective || id)));
+    }
+    row.append(previews, details);
+  }
+
+  function imagePreview(runId, png, label, description) {
     const link = node('a');
-    link.href = '/api/v1/production-runs/' + encodeURIComponent(run.id) + '/images/' + encodeURIComponent(png.sha256);
+    link.href = '/api/v1/production-runs/' + encodeURIComponent(runId) + '/images/' + encodeURIComponent(png.sha256);
     link.target = '_blank';
     link.rel = 'noopener';
     const preview = node('img');
-    preview.alt = '查看原图 · ' + (objective || id);
+    preview.alt = label + ' · ' + description;
     const message = node('span', '正在载入图片…', 'field-note');
     message.setAttribute('role', 'status');
     pendingImages.add(preview);
     preview.addEventListener('load', () => {
       if (!pendingImages.delete(preview)) return;
-      message.textContent = '查看原图 ↗';
+      message.textContent = label + ' ↗';
       if (!pendingImages.size) render();
     });
     preview.addEventListener('error', () => {
@@ -182,7 +198,7 @@ export function createProductionWorkflow({ document, request, refresh, context, 
     });
     preview.src = link.href;
     link.append(preview, message);
-    row.append(link, details);
+    return link;
   }
 
   function renderImagePause(run, pause) {

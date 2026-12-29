@@ -8,6 +8,7 @@ import time
 from PIL import Image
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_resource_plan_contract import IMAGE_POSTPROCESS
 
 
 MAX_PNG = 6 * 1024 * 1024
@@ -36,6 +37,24 @@ def inspect_png(data):
 def require(value, code='generated_image_manifest_changed', status=409):
     if not value:
         raise ServiceError(code, status)
+
+
+def verify_auxiliary(candidate, depth_png):
+    """Validate the optional map against the exact color plate sent for review."""
+    steps = candidate.get('postprocess', [])
+    require(type(steps) is list and steps == [op for op in IMAGE_POSTPROCESS if op in steps])
+    if 'depth' not in steps:
+        require('depth_png' not in candidate and depth_png is None)
+        return None
+    require(depth_png is not None)
+    info = inspect_png(depth_png)
+    main = candidate['png']
+    scale = 2 if 'upscale' in steps else 1
+    require(info == candidate.get('depth_png') and info['sha256'] != main['sha256']
+            and info['width'] * scale == main['width'] and info['height'] * scale == main['height'])
+    with Image.open(BytesIO(depth_png), formats=['PNG']) as image:
+        require(image.mode == 'L' and 'transparency' not in image.info)
+    return info
 
 
 def asset_path(sha256):
@@ -107,10 +126,22 @@ class GeneratedImageStore:
                 and manifest['film_sha256'] == digest(run['film'])
                 and expected_sha256 == digest(manifest) == run['image_manifest_sha256'])
         for item in manifest['images']:
-            require(item['review']['passed'] is True
-                    and item['review']['candidate_sha256'] == digest(item['candidate']))
-            info = item['candidate']['png']
+            candidate, review = item['candidate'], item['review']
+            require(review['passed'] is True and review['candidate_sha256'] == digest(candidate))
+            info = candidate['png']
             require(inspect_png(self._read(db, owner, project_id, info['sha256'])) == info)
+            depth = candidate.get('depth_png')
+            data = None
+            if depth is not None:
+                require(type(depth) is dict and type(depth.get('sha256')) is str
+                        and SHA256.fullmatch(depth['sha256']))
+                data = self._read(db, owner, project_id, depth['sha256'])
+            verified = verify_auxiliary(candidate, data)
+            if verified is not None:
+                require(review.get('seen_sha256') == info['sha256']
+                        and review.get('depth_sha256') == verified['sha256'])
+            else:
+                require('depth_sha256' not in review)
         db.execute('INSERT OR IGNORE INTO generated_image_adoptions VALUES(?,?,?,?,?,?)',
                    (owner, project_id, expected_sha256, json.dumps(manifest), actor, time.time()))
         run['adopted_image_manifest_sha256'] = expected_sha256
@@ -137,9 +168,18 @@ class GeneratedImageStore:
             path = asset_path(info['sha256'])
             if path not in assets:
                 assets[path] = self._read(db, owner, project_id, info['sha256'])
-            instructions.append(dict(path=path, width=info['width'], height=info['height'],
+            instruction = dict(path=path, width=info['width'], height=info['height'],
                 objective=candidate['objective'], placements=[{k: p[k] for k in
-                    ('placement_id', 'shot_id', 'start_frame', 'frame_count', 'fit')} for p in rows]))
+                    ('placement_id', 'shot_id', 'start_frame', 'frame_count', 'fit')} for p in rows])
+            if candidate.get('postprocess'):
+                instruction['postprocess'] = candidate['postprocess']
+            if 'depth_png' in candidate:
+                depth = candidate['depth_png']
+                depth_path = asset_path(depth['sha256'])
+                if depth_path not in assets:
+                    assets[depth_path] = self._read(db, owner, project_id, depth['sha256'])
+                instruction['depth'] = dict(path=depth_path, width=depth['width'], height=depth['height'])
+            instructions.append(instruction)
         require(bool(instructions), 'generated_image_scene_not_authorized')
         return assets, instructions
 

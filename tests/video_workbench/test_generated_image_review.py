@@ -13,7 +13,8 @@ from agent_service.contracts import ServiceError, digest
 from video_workbench import generated_image_review as review
 from video_workbench.animation_lab_model import VisualModel
 from video_workbench.generated_image_batch import _review
-from video_workbench.generated_image_store import inspect_png
+from video_workbench.generated_image_store import asset_path, inspect_png
+import test_generated_image_stage as stage_fixture
 
 
 def png(color):
@@ -71,6 +72,7 @@ def test_batch_receipt_and_isolation(peer, reference):
                           reference_sha256=item['reference_sha256'], reviewer='vision-guarded',
                           passed=True, summary='红色方块')
     request, = peer.requests
+    assert request.extensions['timeout']['read'] == 25
     assert request.headers['Authorization'] == 'Bearer ' + TOKEN
     assert str(request.url) == 'https://llm.invalid/v1/responses'
     payload = json.loads(request.content)
@@ -90,6 +92,122 @@ def test_correction_and_token_rotation(peer):
     actual = reviewer(candidate=candidate(), png=FIRST)
     assert actual['passed'] is False and actual['corrected_prompt'] == '纯红方块，无文字'
     assert peer.requests[0].headers['authorization'] == 'Bearer ' + TOKEN + '-rotated'
+
+
+def depth_png(side):
+    data = BytesIO()
+    Image.linear_gradient('L').resize((side, side)).save(data, 'PNG')
+    return data.getvalue()
+
+
+@pytest.mark.parametrize('reference,steps,side', [
+    (None, ['depth'], 16), (SECOND, ['upscale', 'depth'], 8)])
+def test_depth_review_sends_registered_pixels_and_roles(peer, reference, steps, side):
+    depth = depth_png(side)
+    item = dict(candidate(reference), postprocess=steps, depth_png=inspect_png(depth))
+    actual = review.reviewer_from_env()(candidate=item, png=FIRST, reference_png=reference, depth_png=depth)
+    assert peer.requests[0].extensions['timeout']['read'] == 90
+    assert actual['depth_sha256'] == item['depth_png']['sha256']
+    assert actual['seen_sha256'] == item['png']['sha256']
+    assert actual['reference_sha256'] == item['reference_sha256']
+    parts = json.loads(peer.requests[0].content)['input'][1]['content']
+    purpose = json.loads(parts[0]['text'])
+    assert purpose['image_roles'] == (['main', 'reference', 'depth'] if reference else ['main', 'depth'])
+    assert purpose['postprocess'] == steps
+    actual_images = [base64.b64decode(part['image_url'].split(',')[1]) for part in parts[1:]]
+    assert actual_images == ([FIRST, reference, depth] if reference else [FIRST, depth])
+
+
+@pytest.mark.parametrize('error', ['absent', 'unplanned', 'swapped', 'color', 'size', 'order'])
+def test_unbound_depth_never_reaches_visual_model(peer, error):
+    depth = SECOND if error == 'color' else depth_png(7 if error == 'size' else 16)
+    item = dict(candidate(), postprocess=['depth'], depth_png=inspect_png(depth))
+    if error == 'unplanned':
+        item = candidate()
+    elif error == 'absent':
+        depth = None
+    elif error == 'swapped':
+        depth = depth_png(8)
+    elif error == 'order':
+        item['postprocess'] = ['depth', 'cutout']
+    with pytest.raises(ServiceError, match='generated_image_review_unavailable'):
+        review.reviewer_from_env()(candidate=item, png=FIRST, depth_png=depth)
+    assert not peer.requests
+
+
+def test_full_batch_cutout_upscale_depth_approval_and_reuse(peer, tmp_path, monkeypatch):
+    """The two HTTP peers are fake. Keep the producer, ledger, reviewer and storage real."""
+    original_node = stage_fixture._node
+    steps = ['cutout', 'upscale', 'depth']
+
+    def with_effects(key):
+        node = original_node(key)
+        if key == 'A':
+            node['inputs']['postprocess'] = steps
+            node['required_capabilities'].extend(steps)
+        return node
+
+    monkeypatch.setattr(stage_fixture, '_node', with_effects)
+    foreground = Image.new('RGBA', (512, 512), 'red')
+    foreground.putalpha(Image.linear_gradient('L').resize(foreground.size))
+
+    def encode(image):
+        data = BytesIO()
+        image.save(data, 'PNG')
+        return data.getvalue()
+
+    results = dict(cutout=encode(foreground), upscale=encode(foreground.resize((1024, 1024))),
+                   depth=depth_png(512))
+    jobs = {}
+
+    class PipelineBatch(stage_fixture.Batch):
+        def http(self, request):
+            if request.method == 'POST':
+                body = json.loads(request.content)
+                op = body.get('operation')
+                if op not in steps:
+                    return super().http(request)
+                source = results['cutout'] if op == 'upscale' else self.pixels['A']
+                assert base64.b64decode(body['image_base64']) == source
+                key = f'{100 + len(jobs):032x}'
+                jobs[key] = dict(job_id=key, operation=op, request_id=body['request_id'])
+                return httpx.Response(202, json=dict(jobs[key], state='queued'))
+            key = request.url.path.split('/')[4]
+            if key not in jobs:
+                return super().http(request)
+            job = jobs[key]
+            raw = results[job['operation']]
+            if request.url.path.endswith('/image'):
+                return httpx.Response(200, content=raw, headers={'content-type': 'image/png'})
+            return httpx.Response(200, json=dict(job, state='completed', attempts=1, error=None,
+                                                 image_sha256=inspect_png(raw)['sha256']))
+
+    batch = PipelineBatch(tmp_path)
+    batch.stage.producers['generated-image'].postprocess = True
+    reviewer = review.reviewer_from_env()
+    batch.stage.image_reviewer = lambda **kw: (reviewer if kw['candidate']['node_id'] == 'A'
+                                               else batch.review)(**kw)
+    for i in range(2):
+        run = batch.start(f'fx-{i}')
+        view = batch.finish(run)
+        assert view['status'] == 'completed', view.get('image_pause')
+        assert run['image_jobs_used'] == (3 if i == 0 else 0)
+        assert batch.calls == ['A', 'B', 'C']
+        assert [job['operation'] for job in jobs.values()] == steps
+        references = batch.stage.module_references(run, view)
+        entry = run['image_manifest']['images'][0]
+        main = inspect_png(results['upscale'])
+        depth = inspect_png(results['depth'])
+        assert entry['candidate']['postprocess'] == steps
+        assert entry['candidate']['png'] == main and entry['candidate']['depth_png'] == depth
+        assert entry['review']['depth_sha256'] == depth['sha256']
+        content = json.loads(peer.requests[i].content)['input'][1]['content']
+        assert [base64.b64decode(part['image_url'].split(',')[1]) for part in content[1:]] == [
+            results['upscale'], results['depth']]
+        batch.adopt(run)
+        assets, instructions = batch.resolve(run, references['scene-A'][0], scene='scene-A')
+        assert assets == {asset_path(main['sha256']): results['upscale'], asset_path(depth['sha256']): results['depth']}
+        assert instructions[0]['depth'] == dict(path=asset_path(depth['sha256']), width=512, height=512)
 
 
 @pytest.mark.parametrize('output', [

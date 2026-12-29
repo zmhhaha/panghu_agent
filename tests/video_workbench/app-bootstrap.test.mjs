@@ -1140,15 +1140,24 @@ test('real app bootstrap, project switches and cross-panel busy checks never reb
         const old = preview();
         run.image_manifest_sha256 = 'c'.repeat(64);
         candidate.png.sha256 = 'd'.repeat(64);
+        candidate.postprocess = ['cutout', 'upscale', 'depth'];
+        candidate.depth_png = { sha256: 'e'.repeat(64), width: 1024, height: 576 };
         await $('workflow-confirm').emit('click');
         assert.deepEqual(run.workflow_approved, []);
         assert.match($('error-text').textContent, /本批图片或使用位置已变化/);
         assert.notEqual(preview(), old);
+        assert.match(panel.textContent, /抠图 → 2 倍超分 → 相对深度图（近亮远暗）/);
+        const [, depth] = descendants(panel).filter(el => el.tagName === 'img');
+        assert.equal(depth.src, '/api/v1/production-runs/staged-audit-run/images/' + candidate.depth_png.sha256);
+        assert.match(depth.alt, /近亮远暗/);
         await old.emit('load');
         await preview().emit('error');
         assert.match(panel.textContent, /图片载入失败/);
         assert.equal($('workflow-confirm').disabled, true);
         await preview().emit('load');
+        assert.equal($('workflow-confirm').disabled, true);
+        await depth.emit('load');
+        assert.equal($('workflow-confirm').disabled, false);
         await $('workflow-confirm').emit('click');
         assert.deepEqual(run.workflow_approved, ['assets']);
       } finally {

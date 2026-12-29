@@ -3,7 +3,7 @@ from copy import deepcopy
 import os
 
 from agent_service.contracts import ServiceError
-from agent_service.profiles.video_resource_plan_contract import IMAGE, catalogue
+from agent_service.profiles.video_resource_plan_contract import IMAGE, IMAGE_POSTPROCESS, catalogue
 
 
 def image_limit():
@@ -14,13 +14,16 @@ def image_limit():
     return int(value)
 
 
-def with_image_producer(producers, *, revision, shots, max_images=None):
+def with_image_producer(producers, *, revision, shots, max_images=None, postprocess=False):
     """The caller supplies an admitted producer revision and this candidate's trusted shot IDs."""
     rows = [row for row in catalogue(producers) if row['id'] != IMAGE]
     if not revision or not shots:
         return rows
+    capabilities = ['generated-image', 'static-png', 'reference-edit']
+    if postprocess is True:
+        capabilities.extend(IMAGE_POSTPROCESS)
     return catalogue([*rows, dict(id=IMAGE, kind='image', revision=revision, admitted=True,
-        capabilities=['generated-image', 'static-png', 'reference-edit'],
+        capabilities=capabilities,
         description='Generate a static PNG where visual detail or continuity matters. Reuse one node for '
             'unchanged pixels across shots. Only a reviewed image in the same graph can supply an edit. '
             'Prefer crop, zoom and code overlays for close-ups. Reference editing may retain the original '

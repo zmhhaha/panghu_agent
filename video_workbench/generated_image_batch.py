@@ -35,7 +35,13 @@ def _candidate(run, view, key):
     parent = inputs.get('reference_node_id')
     reference = view['nodes'][parent]['output'] if parent else None
     placements = freeze_placements(run, definition['placement'], output['resource_version_id'])
-    return dict(node_id=key, asset_version_id=output['resource_version_id'],
+    extra = {}
+    if inputs.get('postprocess'):
+        require(content.get('postprocess') == inputs['postprocess']
+                and ('depth' in inputs['postprocess']) == ('depth_png' in content),
+                'generated_image_candidate_invalid', 409)
+        extra = {k: deepcopy(content[k]) for k in ('postprocess', 'depth_png') if k in content}
+    return dict(node_id=key, asset_version_id=output['resource_version_id'], **extra,
         operation_id=content['operation_id'], generation_sha256=content['generation_sha256'],
         png={k: content[k] for k in ('sha256', 'width', 'height', 'bytes')},
         inputs_sha256=digest(inputs), objective=definition['objective'],
@@ -52,7 +58,12 @@ def _review(stage, run, candidate):
     raw = read(candidate['png']['sha256'])
     require(inspect_png(raw) == candidate['png'], 'generated_image_file_changed', 409)
     parent = read(candidate['reference_sha256']) if candidate['reference_sha256'] else None
-    result = stage.image_reviewer(candidate=deepcopy(candidate), png=raw, reference_png=parent)
+    depth = candidate.get('depth_png')
+    extra = {}
+    if depth:
+        extra['depth_png'] = read(depth['sha256'])
+        require(inspect_png(extra['depth_png']) == depth, 'generated_image_file_changed', 409)
+    result = stage.image_reviewer(candidate=deepcopy(candidate), png=raw, reference_png=parent, **extra)
     require(type(result) is dict and result.get('candidate_sha256') == digest(candidate)
             and type(result.get('passed')) is bool and result.get('seen_sha256') == candidate['png']['sha256']
             and result.get('reference_sha256') == candidate['reference_sha256'],
@@ -60,6 +71,9 @@ def _review(stage, run, candidate):
     review = dict(candidate_sha256=digest(candidate), passed=result['passed'],
                 seen_sha256=result['seen_sha256'], reference_sha256=candidate['reference_sha256'],
                 reviewer=text(result.get('reviewer'), 200), summary=text(result.get('summary'), 2000))
+    if depth:
+        require(result.get('depth_sha256') == depth['sha256'], 'generated_image_review_unverified', 409)
+        review['depth_sha256'] = depth['sha256']
     if not review['passed'] and result.get('corrected_prompt'):
         review['corrected_prompt'] = text(result['corrected_prompt'], 1000)
     return review
@@ -159,7 +173,8 @@ def image_manifest(run, view):
         candidate = _candidate(run, view, key)
         review = run.get('image_reviews', {}).get(digest(candidate))
         require(review and review['passed'] is True and review['candidate_sha256'] == digest(candidate)
-                and review['seen_sha256'] == candidate['png']['sha256'],
+                and review['seen_sha256'] == candidate['png']['sha256']
+                and review.get('depth_sha256') == candidate.get('depth_png', {}).get('sha256'),
                 'generated_image_review_required', 409)
         images.append(dict(candidate=candidate, review=deepcopy(review)))
     if images:
