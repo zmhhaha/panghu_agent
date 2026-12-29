@@ -2933,6 +2933,10 @@ class JointPlanStore:
                     segments = {scene['joint_plan']['segment_id']: scene['id'] for scene in scenes}
                     for node in mapped['nodes']:
                         placement = node['placement']
+                        if node['producer'] == 'generated-image':
+                            for use in placement['placements']:
+                                use.update(scene_id=segments[use.pop('scene_segment_id')], timing='whole-shot')
+                            continue
                         node['placement'] = dict(scene_id=segments[placement['segment_id']],
                             start_frame=placement['start_frame'])
                     project['joint_plan'].update(resource_plan=mapped,

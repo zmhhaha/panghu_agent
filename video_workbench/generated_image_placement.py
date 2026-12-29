@@ -19,12 +19,14 @@ def validate_placements(placement):
     require(type(rows) is list and rows, _INVALID)
     seen = set()
     for row in rows:
-        require(type(row) is dict and set(row) == _FIELDS, _INVALID)
+        require(type(row) is dict and (set(row) == _FIELDS or
+                set(row) == _IDS | {'fit', 'timing'} and row['timing'] == 'whole-shot'), _INVALID)
         for key in _IDS:
             identifier(row[key])
-        start, count = row['start_frame'], row['frame_count']
-        require(type(start) is int and type(count) is int and 0 <= start < start + count <= MAX_FRAMES
-                and row['fit'] in ('cover', 'contain'), _INVALID)
+        require(row['fit'] in ('cover', 'contain'), _INVALID)
+        if 'timing' not in row:
+            start, count = row['start_frame'], row['frame_count']
+            require(type(start) is int and type(count) is int and 0 <= start < start + count <= MAX_FRAMES, _INVALID)
         require(row['placement_id'] not in seen, 'generated_image_placement_duplicate')
         seen.add(row['placement_id'])
     return [dict(row) for row in rows]
@@ -92,6 +94,8 @@ def freeze_placements(run, placement, asset_version_id):
                 clocks[scene_id] = windows, checksum
             windows, checksum = clocks[scene_id]
             segment, start, end = windows[row['shot_id']]
+            if row.pop('timing', None) == 'whole-shot':
+                row.update(start_frame=start, frame_count=end - start)
             require(row['segment_id'] == segment and start <= row['start_frame']
                     and row['start_frame'] + row['frame_count'] <= end,
                     'generated_image_outside_shot', 409)

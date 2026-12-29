@@ -2,7 +2,7 @@
 import pytest
 
 from agent_service.contracts import ServiceError
-from video_workbench.resource_producer_catalog import admitted_resource_producers
+from video_workbench.resource_producer_catalog import admitted_resource_producers, with_image_producer
 
 
 class Film:
@@ -41,6 +41,32 @@ def test_default_catalog_keeps_manim_limits_and_checks_readiness():
     assert admitted_resource_producers(Film(ready=False), 'owner') == []
     assert admitted_resource_producers(Film(enabled=False), 'owner') == []
     assert admitted_resource_producers(None, 'owner') == []
+
+
+def test_images_require_explicit_live_revision_and_current_shot_offer():
+    base = admitted_resource_producers(Film(), 'owner')
+    shots = [dict(scene_segment_id='scene-a', segment_id='source-a', shot_id='shot-a')]
+    assert with_image_producer(base, revision=None, shots=shots) == base
+    assert with_image_producer(base, revision='model-1', shots=[]) == base
+    enabled = with_image_producer(base, revision='model-1', shots=shots)
+    assert base == enabled[:-1]
+    image = enabled[-1]
+    assert image['id'] == 'generated-image' and image['kind'] == 'image'
+    assert image['revision'] == 'model-1' and image['limits'] == dict(max_jobs=3, shots=shots)
+    assert 'static-png' in image['capabilities'] and 'reference-edit' in image['capabilities']
+    shots[0]['shot_id'] = 'changed'
+    assert image['limits']['shots'][0]['shot_id'] == 'shot-a'
+    assert with_image_producer(enabled, revision=None, shots=shots) == base
+    assert admitted_resource_producers(Film(), 'owner',
+        extra_producers={'generated-image': lambda owner: image}) == base
+
+
+@pytest.mark.parametrize('shot', [
+    {}, dict(scene_segment_id='s', segment_id='source', shot_id='../other'),
+    dict(scene_segment_id='s', segment_id='source', shot_id='a', start_frame=100)])
+def test_images_reject_malformed_host_offer(shot):
+    with pytest.raises(ServiceError):
+        with_image_producer([], revision='model-1', shots=[shot])
 
 
 def test_extra_admitted_producer_is_offered_with_manim():

@@ -40,6 +40,16 @@ def test_multiple_shots_share_version_and_clock_without_mutating_input(run):
     assert changed == [dict(frozen[1], asset_version_id='version-2')]
 
 
+def test_host_fills_the_real_shot_window_after_recording(run):
+    row = use(shot_id='second', timing='whole-shot')
+    del row['start_frame'], row['frame_count']
+    item, = freeze_placements(run, dict(placements=[row]), 'adopted-image')
+    assert (item['start_frame'], item['frame_count']) == (24, 24)
+    assert 'timing' not in item and 'start_frame' not in row
+    with pytest.raises(ServiceError):
+        freeze_placements(run, dict(placements=[dict(row, start_frame=1)]), 'adopted-image')
+
+
 @pytest.mark.parametrize('placement', [
     None, {}, {'placements': []}, {'placements': [use(), use()]},
     {'placements': [use()], 'scene_id': 'scene'}, {'placements': [use(asset_version_id='v')]},

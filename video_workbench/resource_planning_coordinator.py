@@ -46,10 +46,26 @@ def stopped(job, profile=PROFILE, profile_revision='1'):
         and _finite_number(proof.get('observed_at')) and proof['observed_at'] > 0)
 
 
+def image_shots(version):
+    """Only offer placements from a validated staged mapping on the HyperFrames route."""
+    staged = version.get('staged_adaptation') or {}
+    mapping = staged.get('mapping') or {}
+    rows = mapping.get('scenes') or []
+    result = version.get('result') or {}
+    if (not rows or mapping.get('status') != 'ready' or version.get('direction')
+            or not all(scene.get('rendering_choices') for scene in result.get('scenes', []))
+            or {row.get('scene_segment_id') for row in rows}
+                != {s.get('segment_id') for s in result.get('scenes', [])}):
+        return []
+    return [dict(scene_segment_id=row['scene_segment_id'], segment_id=row['segment_id'], shot_id=shot)
+            for row in rows for shot in row['shot_ids']]
+
+
 class ResourcePlanningCoordinator:
-    def __init__(self, joint_store, gateway, *, producer_catalog):
+    def __init__(self, joint_store, gateway, *, producer_catalog, image_revision=None):
         require(gateway is not None and callable(producer_catalog), 'resource_planning_configuration_invalid')
         self.store, self.gateway, self.producer_catalog = joint_store, gateway, producer_catalog
+        self.image_revision = image_revision
 
     def recover(self, owner, project_id, operation_id, request, idem, *, planner_gateway=None,
                 staged_technical_gateway=None):
@@ -113,6 +129,9 @@ class ResourcePlanningCoordinator:
             return op
         version = self.store.version(op['owner'], op['version_id'])
         producers = self.producer_catalog(op['owner'])
+        if self.image_revision or any(p.get('id') == 'generated-image' for p in producers):
+            from .resource_producer_catalog import with_image_producer
+            producers = with_image_producer(producers, revision=self.image_revision, shots=image_shots(version))
         document = dict(schema_version=('video-resource-plan-input.v2'
             if op['document']['schema_version'] == 'video-joint-plan-input.v2' else 'video-resource-plan-input.v1'), joint_input=op['document'], joint_input_sha256=op['input_sha256'],
             joint_result=version['result'], joint_result_sha256=digest(version['result']),

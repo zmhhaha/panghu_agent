@@ -2,7 +2,22 @@
 from copy import deepcopy
 
 from agent_service.contracts import ServiceError
-from agent_service.profiles.video_resource_plan_contract import catalogue
+from agent_service.profiles.video_resource_plan_contract import IMAGE, catalogue
+
+
+def with_image_producer(producers, *, revision, shots):
+    """The caller supplies an admitted producer revision and this candidate's trusted shot IDs."""
+    rows = [row for row in catalogue(producers) if row['id'] != IMAGE]
+    if not revision or not shots:
+        return rows
+    return catalogue([*rows, dict(id=IMAGE, kind='image', revision=revision, admitted=True,
+        capabilities=['generated-image', 'static-png', 'reference-edit'],
+        description='Generate a static PNG where visual detail or continuity matters. Reuse one node for '
+            'unchanged pixels across shots. Only a reviewed image in the same graph can supply an edit. '
+            'Prefer crop, zoom and code overlays for close-ups. Reference editing may retain the original '
+            'camera angle. Only require a new angle when the storyboard needs it. '
+            'Use the exact shot identifiers in limits.shots. The host binds final frame times.',
+        limits=dict(max_jobs=3, shots=shots))])
 
 
 def admitted_resource_producers(film_creation, owner, *, extra_producers=None):
@@ -29,6 +44,9 @@ def admitted_resource_producers(film_creation, owner, *, extra_producers=None):
             raise ServiceError('resource_producer_admission_invalid', 422)
         seen = {'manim'}
         for key in sorted(extra_producers):
+            if key == IMAGE:
+                # Static images require the per-candidate offer built by with_image_producer.
+                continue
             provider = extra_producers[key]
             if type(key) is not str or not callable(provider):
                 raise ServiceError('resource_producer_admission_invalid', 422)

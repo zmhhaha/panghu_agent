@@ -1332,6 +1332,12 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
         shot_previews.budgets = production_revision_budget_store
         production_run_store.shot_previews = shot_previews
+        if (resource_planner is not None and os.environ.get('VIDEO_IMAGE_PLANNING') == '1'
+                and shot_previews.available and callable(image_reviewer) and image_producer_options):
+            adapter = production_run_store.resource_stage.producers.get('generated-image')
+            capabilities = adapter.capabilities() if adapter else {}
+            if capabilities.get('admitted'):
+                resource_planner.image_revision = capabilities['revision']
 
     from .formal_workflow import FormalWorkflow
     formal_workflow = FormalWorkflow(store, joint_plan_store, production_run_store, production_sequence_store,

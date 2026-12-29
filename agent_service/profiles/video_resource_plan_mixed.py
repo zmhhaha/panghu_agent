@@ -14,7 +14,7 @@ INPUT_NAME, INPUT_ROLE, RESULT_NAME = 'resource-plan-input.json', 'resource_plan
 BUNDLE_REVISION = 'video-resource-plan-v2'
 BUNDLE_ROOT = Path(__file__).resolve().parent.parent / 'resources' / BUNDLE_REVISION
 BUNDLE_FILES = frozenset({'CONTRACT.md', 'LICENSE', 'resource-plan-procedure/SKILL.md'})
-BUNDLE_MANIFEST_SHA256 = '9be6fe88239f1723dc8dc9e9313b7af4d9846d97c5b759daf050671f4406c01e'
+BUNDLE_MANIFEST_SHA256 = 'e0219c780c20c8df0759159d953d96ba25fd81739913fa4e1b7de11746a6694f'
 
 
 def verified_bundle():
