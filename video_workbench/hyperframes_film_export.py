@@ -96,7 +96,7 @@ def _run(command, *, cwd, deadline):
     return stdout
 
 
-def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None):
+def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None, *, gpu_renderer=None):
     source_count, config = project['clock']['frame_count'], bundle['root_config']
     source_frames = film_frame_range(source_count, frame_window)
     count = len(source_frames)
@@ -221,7 +221,8 @@ def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None
                     and value.get('connected') is True and value.get('visible') is True
                     and type(value.get('width')) is int and 0 < value['width'] <= 4096
                     and type(value.get('height')) is int and 0 < value['height'] <= 4096
-                    and (engine != 'three' or (value.get('software') is True
+                    and (engine != 'three' or (value.get('software') is (gpu_renderer is None)
+                        and (gpu_renderer is None or value.get('renderer') == gpu_renderer)
                         and value.get('context_lost') is False and value.get('gl_error') == 0)) for value in contexts),
                     'hyperframes_film_export_native_context_missing', 502)
             seen.add(mid)
@@ -238,7 +239,8 @@ class FilmExport:
 
 def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
         node='node', ffmpeg='ffmpeg', ffprobe='ffprobe', playwright_module=None,
-        chromium_path=None, hyperframes_dist=None, timeout_seconds=600, frame_window=None):
+        chromium_path=None, hyperframes_dist=None, timeout_seconds=600, frame_window=None,
+        desktop_gpu=False):
     """Render one frozen project, encode once, decode-check and return new bytes.
 
     The external bundle digest and release-owned hosts must be selected at the
@@ -269,10 +271,17 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
         'hyperframes_film_export_scratch_invalid')
     binaries = {name: _binary(value) for name, value in dict(node=node, ffmpeg=ffmpeg, ffprobe=ffprobe).items()}
     runner = Path(__file__).parent / 'motion_renderer/hyperframes_film_capture.mjs'
+    if desktop_gpu:
+        _require(streaming and chromium_path and hyperframes_dist, 'gpu_film_runtime_invalid')
+        runner = runner.with_name('gpu_film_capture.mjs')
     _require(runner.is_file() and not runner.is_symlink(), 'hyperframes_film_export_runner_missing', 503)
     sources = {**binaries, 'capture_entry': runner}
     if streaming:
-        sources['stream_encoder'] = runner.with_name('hyperframes_film_stream.mjs')
+        sources['stream_encoder'] = runner.with_name('gpu_film_stream.mjs' if desktop_gpu
+                                                     else 'hyperframes_film_stream.mjs')
+    if desktop_gpu:
+        sources['chromium'] = Path(chromium_path)
+        sources.update({p.name: p for p in runner.parent.glob('gpu_*.mjs')})
     identities = {name: _file_sha(path) for name, path in sources.items()}
     deadline = time.monotonic() + timeout_seconds
     with tempfile.TemporaryDirectory(prefix='hf-film-export-', dir=root) as temporary:
@@ -298,13 +307,30 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
             if value is not None:
                 _require(type(value) is str and bool(value))
                 command_config[key] = value
+        if desktop_gpu:
+            command_config.pop('framesRoot')
+            command_config.pop('streamEncoding')
+            command_config.update(ffmpegPath=str(binaries['ffmpeg']), audioInput=str(work / 'delivery.wav'))
         (work / 'capture-config.json').write_bytes(canonical_bytes(command_config))
+        device = None
         try:
-            capture = json.loads(_run([str(binaries['node']), str(runner), str(work / 'capture-config.json')],
-                cwd=work, deadline=deadline))
+            payload = _run([str(binaries['node']), str(runner), str(work / 'capture-config.json')],
+                cwd=work, deadline=deadline)
+            if desktop_gpu:
+                _require((work / 'capture.json').stat().st_size <= 64 * 1024 * 1024)
+                payload = (work / 'capture.json').read_bytes()
+                device = json.loads((work / 'gpu-device.json').read_bytes())
+                _require(type(device) is dict and 'RTX 2070 SUPER' in device.get('gpu', '')
+                         and 'Direct3D11' in device['gpu'], 'gpu_film_renderer_invalid')
+                (work / 'video.mp4').rename(work / 'film.mp4')
+                (work / 'frames').mkdir(exist_ok=True)
+            capture = json.loads(payload)
         except (ValueError, UnicodeError):
             raise ServiceError('hyperframes_film_export_capture_invalid', 502) from None
-        _validate_frames(capture, work, bundle, expected_bundle_sha256, project, frame_window)
+        _validate_frames(capture, work, bundle, expected_bundle_sha256, project, frame_window,
+                         gpu_renderer=device['gpu'] if desktop_gpu else None)
+        if desktop_gpu:
+            capture['device'] = device
         if not streaming:
             _run([str(binaries['ffmpeg']), '-hide_banner', '-loglevel', 'error', '-nostdin', '-n',
             '-threads', '1', '-filter_threads', '1', '-framerate', '24', '-start_number', '0',

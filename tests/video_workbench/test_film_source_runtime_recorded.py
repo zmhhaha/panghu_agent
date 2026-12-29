@@ -12,8 +12,7 @@ from video_workbench import film_source_runtime_admission_recorded as admission
 from video_workbench.film_source_runtime_admission_export_settings import FilmRecordedExportSettings
 from video_workbench.production_recording_reuse import _recordings
 from video_workbench.production_run_store import packed
-from test_film_author_context_v4_recording import historical_profile
-from test_production_film_runs import env,begin,audio_phase,finish_module,children,OWNER
+from test_production_film_runs import env,begin,audio_phase,finish_module,children,OWNER,current_plan_fixture
 from test_production_runs import seed
 
 
@@ -61,10 +60,9 @@ def build_policy(env,source,target_kwargs,source_execution='1'*64,target_executi
 @pytest.fixture
 def recorded_bridge(env,monkeypatch):
     """Five 35-second recorded scenes, actual v3 prefix and v4 suffix packages."""
-    from video_workbench import film_appearance_context,film_creation_store
-    from video_workbench.creative_film_module_contract import validate_module_package
+    from video_workbench import film_appearance_context
     from video_workbench.production_sequence_store import ProductionSequenceStore
-    env.project=seed(env.store,env.joint,count=5)
+    env.project=current_plan_fixture(env.store,env.joint,seed(env.store,env.joint,count=5))
     with env.store.transaction() as db:
         project=env.store._project(db,OWNER,env.project['id'])
         for scene in project['scenes']:scene['leading_seconds']=scene['trailing_seconds']=0
@@ -75,28 +73,47 @@ def recorded_bridge(env,monkeypatch):
     env.runs.sequence_store=ProductionSequenceStore(env.path/'sequences.db')
     env.creation.runtime_capabilities['runtime_identity']['admission_id']='hyperframes-film-execution-v1@'+'1'*64
     env.creation.configuration['runtime_capabilities']=deepcopy(env.creation.runtime_capabilities)
+    env.creation.configuration.update(profile=role.PROFILE,bundle_manifest_sha256=role.BUNDLE_MANIFEST_SHA256)
     seal(env.creation.configuration);env.facade.identity=env.creation.configuration_sha256
-    current=deepcopy(env.creation.configuration);old=deepcopy(current)
+    old=deepcopy(env.creation.configuration)
     old['bundle_manifest_sha256']=role.HISTORICAL_BUNDLES['animation-film-module-v3'][1];seal(old)
-    collect=film_creation_store.collect_module_result
-    def old_result(*args,**kwargs):
-        result=collect(*args,**kwargs);result['profile']=historical_profile(result,'animation-film-module-v3')
-        return validate_module_package(result)
+    def old_appearance(task,package=None,*,placed_module=None):
+        assert placed_module is None
+        return film_appearance_context.attach_predecessor_appearance(task,package) if package is not None else task
+
+    def finish_recorded_module():
+        # The original v1 author inputs predate the mixed rendering offer.
+        # Recreate a pending row before freezing the input or any package.
+        child=children(env,'film_module_operations')[-1]
+        with env.store.transaction() as db:
+            op=env.creation._read(db,'module',child['id'])
+            assert op['status']=='queued' and op['input_sha256'] is None
+            core=op['document']['core_task']
+            offer=op.pop('spatial_rendering')
+            original=core['constraints'].pop('spatial_rendering')
+            assert original==offer
+            core['scene']['instruction']=core['scene']['instruction'].replace('\n\n'+'\n'.join(offer['instructions']),'',1)
+            env.creation._write(db,op)
+        finish_module(env,child['id'])
     with monkeypatch.context() as legacy:
         legacy.setattr(env.creation,'configuration',old);legacy.setattr(env.facade,'identity',old['sha256'])
-        legacy.setattr(film_appearance_context,'attach_structured_recording_predecessor_appearance',
-            lambda task,package=None:film_appearance_context.attach_predecessor_appearance(task,package) if package is not None else task)
-        legacy.setattr(film_creation_store,'collect_module_result',old_result)
+        legacy.setattr(film_appearance_context,'attach_structured_recording_predecessor_appearance',old_appearance)
         run=begin(env,'recorded-runtime-source')
+        # New projects require scene choices. Model an already queued historical
+        # recording here, before per-shot routing was part of the run journal.
+        with env.store.transaction() as db:
+            historical=env.runs._read(db,run['id'],OWNER)
+            del historical['rendering_route']
+            env.runs._write(db,historical)
         audio_phase(env,seconds=(5,7,12,7,4))
-        finish_module(env,children(env,'film_module_operations')[-1]['id']);env.runs.tick()
-        finish_module(env,children(env,'film_module_operations')[-1]['id'])
+        finish_recorded_module();env.runs.tick()
+        finish_recorded_module()
         def reject(*args,**kwargs):raise ServiceError('film_appearance_reference_instruction_too_large',413)
         legacy.setattr(env.facade,'start_module',reject);env.runs.tick();env.runs.tick()
     revision=env.store.project(OWNER,env.project['id'])['revision']
     env.runs.retry_module(OWNER,run['id'],revision,'recorded-runtime-preparation')
     for index in range(2,5):
-        env.runs.tick();finish_module(env,children(env,'film_module_operations')[-1]['id'])
+        env.runs.tick();finish_recorded_module()
     env.runs.tick()
     with env.store.transaction() as db:
         source=env.runs._read(db,run['id'],OWNER)

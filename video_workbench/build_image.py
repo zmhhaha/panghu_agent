@@ -282,6 +282,8 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/film_production_config.py',
     'video_workbench/film_production_hosts.py',
     'video_workbench/film_render_adapter.py',
+    'video_workbench/gpu_render_client.py',
+    'video_workbench/gpu_render_protocol.py',
     'video_workbench/film_review_client.py',
     'video_workbench/film_review_proxy.py',
     'video_workbench/film_review_proxy_http.py',

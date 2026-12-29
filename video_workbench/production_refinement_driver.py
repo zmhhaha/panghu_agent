@@ -17,7 +17,7 @@ from uuid import uuid4
 from agent_service.contracts import ServiceError, canonical_bytes, digest
 from agent_service.profiles import video_animation_review as visual
 from .animation_observation import FORMAL_OVERVIEW_SAMPLE_COUNT, load_bundle, validate_model_frame_receipt
-from .film_render_adapter import validate_film_render_result
+from .gpu_render_client import validate_saved_result
 from .hyperframes_film_limits import MAX_SECONDS
 from .production_film_context import frozen_shot_objectives
 from .production_creative_revision import REVIEW_PRIORITIES, REPAIR_PRIORITIES
@@ -83,8 +83,7 @@ class ProductionRefinementDriver:
         snapshot = self.film.render_snapshot(operation['id'])
         from .production_corrective_registration import registered_overlays
         overlays = registered_overlays(operation, snapshot)
-        checked = validate_film_render_result(operation['result'], snapshot,
-            runtime_fingerprint=snapshot['runtime_fingerprint'],
+        checked = validate_saved_result(self.film, owner, operation, snapshot,
             operator_receipt_sha256=operation.get('corrective_receipt_sha256'))
         raw = self.film.video(owner, operation['id'])
         require(hashlib.sha256(raw).hexdigest() == source['sha256'] == checked['sha256']
@@ -868,8 +867,7 @@ class ProductionRefinementDriver:
                 receipt['output'] = dict(version_id=operation['version_id'], package_sha256=digest(package))
             else:
                 snapshot = self.film.render_snapshot(operation['id'])
-                checked = validate_film_render_result(operation['result'], snapshot,
-                    runtime_fingerprint=snapshot['runtime_fingerprint'])
+                checked = validate_saved_result(self.film, context['owner'], operation, snapshot)
                 raw = self.film.video(context['owner'], operation['id'])
                 require(len(raw) == checked['bytes'] and hashlib.sha256(raw).hexdigest() == checked['sha256'],
                     'production_refinement_render_changed', 409)

@@ -606,10 +606,12 @@ class FilmCreationWorkflow:
         return False
 
     def _render(self, initial):
+        from . import gpu_render_client
         op = self.creation.operation('render', initial['id'])
         if op['status'] not in ACTIVE:
             return
-        if not op['submit_attempted']:
+        first = not op['submit_attempted']
+        if first:
             if op['cancel_requested'] or time.time() >= op['deadline_at']:
                 self.creation.update_operation('render', op['id'],
                     status='cancelled' if op['cancel_requested'] else 'timed_out', stop_proven=True)
@@ -632,6 +634,24 @@ class FilmCreationWorkflow:
         cancel = _RenderCancellation(cancelled, self.stopping)
         with tempfile.TemporaryDirectory(prefix='film-render-', dir=Path(self.creation.store.path).parent) as directory:
             try:
+                if op.get('gpu_render'):
+                    previous = dict(op['gpu_render'])
+
+                    def save_route():
+                        nonlocal previous
+                        self.creation.save_gpu_route(op['id'], previous, op['gpu_render'])
+                        previous = dict(op['gpu_render'])
+
+                    rendered = gpu_render_client.render(op, snapshot, first=first, cancel=cancel,
+                                                       stopping=self.stopping, save=save_route)
+                    if rendered is not None:
+                        try:
+                            self.creation.complete_render(op['id'], *rendered)
+                        except ServiceError as error:
+                            if error.status < 500:
+                                error.stop_proven = True
+                            raise
+                        return
                 result = renderer.render(snapshot, directory,
                     expected_snapshot_sha256=op['snapshot_sha256'], runtime_fingerprint=configuration['runtime_fingerprint'],
                     trusted_host_sha256=configuration['trusted_host_sha256'], image=configuration['image'],

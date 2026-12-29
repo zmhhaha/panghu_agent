@@ -9,6 +9,7 @@ import time
 from uuid import NAMESPACE_URL, uuid5
 
 from agent_service.contracts import ServiceError, digest
+from . import gpu_render_client
 from .film_cut_placement import admit_render_cuts
 from .film_production_assembly import assemble_film_shot_preview
 from .hyperframes_film_limits import validate_ordinary_capture_policy
@@ -945,14 +946,43 @@ class ProductionShotPreviews:
             raise ServiceError('production_shot_preview_snapshot_changed', 409)
         row.update(snapshot_sha256=snapshot['sha256'], snapshot_manifest=evidence)
         with self.store.transaction() as db:
+            current = db.execute('SELECT document FROM production_shot_previews WHERE id=?',
+                                 (row['id'],)).fetchone()
+            saved = json.loads(current[0])
+            if (saved['status'] != 'rendering' or saved.get('dispatch_started') != row.get('dispatch_started')
+                    or saved.get('gpu_render') != row.get('gpu_render')):
+                return
+            if saved.get('cancel_requested'):
+                row['cancel_requested'] = True
+                cancellation.set()
             if self._paused(db, row) and not row.get('dispatch_started'):
                 row['status'] = 'queued'
                 self._save(db, row)
                 return
+            first = not row.get('dispatch_started')
+            if first and not cancellation.is_set():
+                gpu_render_client.plan(row, snapshot)
             row['dispatch_started'] = True
             self._save(db, row)
-        result, raw = self.film.render_git_preview(snapshot, owner=row['owner'], operation_id=row['id'],
-            deadline_at=row['deadline_at'], stopping=cancellation)
+
+        def save_route():
+            with self.store.transaction() as db:
+                saved = json.loads(db.execute('SELECT document FROM production_shot_previews WHERE id=?',
+                                              (row['id'],)).fetchone()[0])
+                if saved.get('cancel_requested'):
+                    row['cancel_requested'] = True
+                    cancellation.set()
+                if saved['status'] != 'rendering':
+                    raise ServiceError('production_shot_preview_changed', 503)
+                self._save(db, row)
+
+        rendered = gpu_render_client.render(row, snapshot, first=first, cancel=cancellation,
+                                           stopping=self.stopping, save=save_route)
+        if rendered is None:
+            result, raw = self.film.render_git_preview(snapshot, owner=row['owner'], operation_id=row['id'],
+                deadline_at=row['deadline_at'], stopping=cancellation)
+        else:
+            result, raw = rendered
         if cancellation.is_set():
             raise ServiceError('production_shot_preview_cancelled', 409)
         if len(raw) != result.get('bytes') or sha256(raw).hexdigest() != result.get('sha256'):

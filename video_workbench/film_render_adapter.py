@@ -29,7 +29,8 @@ def _require(value):
         raise ServiceError('film_render_response_invalid', 502)
 
 
-def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint, operator_receipt_sha256=None):
+def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint, operator_receipt_sha256=None,
+                                gpu_device_id=None):
     """Validate authenticated executor evidence against the verified input.
 
     Fixed receipt hashes identify executor-owned export records; they confer no
@@ -75,11 +76,18 @@ def validate_film_render_result(metadata, snapshot, *, runtime_fingerprint, oper
             == snapshot['production_timeline_sha256'])
     else:
         _require('production_timeline_sha256' not in export)
-    if operator_receipt_sha256 is None:
+    if gpu_device_id is not None:
+        from .gpu_render_protocol import validate_provenance
+        _require(operator_receipt_sha256 is None and not {'job_binding', 'admission_sha256',
+            'corrective_registration'} & set(export))
+        validate_provenance(metadata, gpu_device_id)
+    elif operator_receipt_sha256 is None:
+        _require('gpu_provenance' not in metadata)
         _require('corrective_registration' not in export)
         for name in ('job_binding', 'admission_sha256'):
             _require(type(export.get(name)) is str and _SHA.fullmatch(export[name]))
     else:
+        _require('gpu_provenance' not in metadata)
         recovery = export.get('corrective_registration')
         _require(type(recovery) is dict and set(recovery) == {'receipt_sha256', 'execution_sha256'}
             and recovery['receipt_sha256'] == operator_receipt_sha256

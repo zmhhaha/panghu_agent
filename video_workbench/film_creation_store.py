@@ -1462,8 +1462,24 @@ class FilmCreationStore:
                 self._write(db, op)
                 return None
             op.update(submit_attempted=True, status='submitting', error=None)
+            if kind == 'render' and 'execution_mode' not in op['request']:
+                # Bind the dispatch destination in the same commit as the
+                # admission claim. A restart must never choose a new route.
+                from .gpu_render_client import plan
+                plan(op, dict(sha256=op['snapshot_sha256']))
             self._write(db, op)
             return op
+
+    def save_gpu_route(self, operation_id, previous, route):
+        """Preserve concurrent cancellation and reject stale pollers."""
+        with self.store.transaction() as db:
+            op = self._read(db, 'render', operation_id)
+            require(op['status'] in ACTIVE and op['submit_attempted']
+                    and op.get('gpu_render') == previous and previous and not previous.get('fallback')
+                    and all(route.get(key) == value for key, value in previous.items()),
+                    'gpu_render_route_changed', 503)
+            op['gpu_render'] = deepcopy(route)
+            self._write(db, op)
 
     def _cancel(self, owner, operation_id, kind):
         with self.store.transaction() as db:
@@ -1595,13 +1611,15 @@ class FilmCreationStore:
                 trusted_host_sha256=configuration['trusted_host_sha256'], image=configuration['image'])
 
     def complete_render(self, operation_id, result, data):
+        from .gpu_render_client import validation_options
         snapshot = self.render_snapshot(operation_id)
+        pending = self.operation('render', operation_id)
+        route = pending.get('gpu_render')
+        options = validation_options(pending, snapshot, result)
         checked = validate_film_render_result({key: value for key, value in result.items() if key != 'path'},
-            snapshot, runtime_fingerprint=snapshot['runtime_fingerprint'])
+            snapshot, runtime_fingerprint=snapshot['runtime_fingerprint'], **options)
         require(type(data) is bytes and len(data) == checked['bytes']
             and hashlib.sha256(data).hexdigest() == checked['sha256'], 'film_creation_video_changed', 409)
-        with self.store.transaction() as db:
-            pending = self._read(db, 'render', operation_id)
         original = None
         if pending.get('overlays') and pending['status'] not in TERMINAL:
             from .production_overlays import apply_layers
@@ -1610,6 +1628,7 @@ class FilmCreationStore:
             checked = dict(checked, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         with self.store.transaction() as db:
             op = self._read(db, 'render', operation_id)
+            require(op.get('gpu_render') == route, 'gpu_render_route_changed', 503)
             if original:
                 op['base_render_result'] = original
             if op['status'] in TERMINAL:
