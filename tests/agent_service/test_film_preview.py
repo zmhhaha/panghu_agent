@@ -54,6 +54,26 @@ def session(tmp_path, monkeypatch):
     return actor, preview, draft
 
 
+def test_render_failure_explains_only_same_final_draft(session, tmp_path, monkeypatch):
+    actor, preview, draft = session
+    original = preview._render
+    request = write(tmp_path, draft)
+    monkeypatch.setattr(preview, '_render', lambda _: {'error': 'preview_mount_failed'})
+    assert preview.request(request)['error'] == 'preview_mount_failed'
+    with pytest.raises(ServiceError, match='final_draft_unseen') as failure:
+        preview.verify_final()
+    assert failure.value.details == {'preview_error': 'preview_mount_failed'}
+    write(tmp_path, dict(draft, strategy={'description': 'new', 'tradeoffs': 'new'}))
+    with pytest.raises(ServiceError, match='final_draft_unseen') as changed:
+        preview.verify_final()
+    assert not getattr(changed.value, 'details', None)
+    assert write(tmp_path, draft) == request
+    monkeypatch.setattr(preview, '_render', original)
+    actor.observe_native_tool_event(event(request, preview.request(request)))
+    assert not preview.render_errors
+    preview.verify_final()
+
+
 def test_admission_and_final_version_are_bound_to_host_returned_images(session, tmp_path):
     actor, preview, draft = session
     assert set(actor.allowed_tools) == set(FILM_PREVIEW_TOOLS) | {'read_inputs','skill_search','skill_read','write'}

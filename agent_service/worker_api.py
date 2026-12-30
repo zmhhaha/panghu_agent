@@ -39,7 +39,8 @@ from .staging import ExecutionContext, stage_inputs
 from .input_inbox import InputInbox
 from .transport import MAX_WORKER_WIRE_BYTES
 from .diagnostics import STAGED_JOINT_PLAN_OUTPUT_CODES, log_execution_failure
-from .worker_events import OUTPUT_FAILURE_STAGES, JSON_FAILURE_REASONS, JAVASCRIPT_OUTPUT_FILE_CODES
+from .worker_events import (OUTPUT_FAILURE_STAGES, JSON_FAILURE_REASONS, JAVASCRIPT_OUTPUT_FILE_CODES,
+                            FILM_COLLECTION_FAILURES, FILM_PREVIEW_FAILURES)
 from .learning_source_validation import SYNTAX_ERROR
 
 
@@ -71,6 +72,14 @@ def _output_failure_diagnostic(stage, error):
         diagnostic['classification'] = 'invalid_output_contract'
     elif isinstance(error, OSError) or (type(code) is str and code in _FILE_OUTPUT_CODES):
         diagnostic['classification'] = 'output_io_failure'
+    elif (diagnostic['stage'] == 'collect_output' and isinstance(error, ServiceError)
+          and type(code) is str and code in FILM_COLLECTION_FAILURES):
+        diagnostic['reason'] = code
+        preview = details.get('preview_error')
+        if (code == 'film_preview_final_draft_unseen' and type(preview) is str
+                and preview in FILM_PREVIEW_FAILURES):
+            diagnostic['preview_error'] = preview
+        return diagnostic
     for key in ('line','column','offset'):
         value = details.get(key, getattr(error, {'line':'lineno','column':'colno','offset':'pos'}[key], None))
         if type(value) is int and 0 <= value <= 2**31-1:
@@ -471,6 +480,9 @@ class WorkerHost:
             if 'reason' in diagnostic:
                 payloads.append(dict(event='output_validation_reason', phase=diagnostic['stage'],
                     code=diagnostic['reason']))
+            if 'preview_error' in diagnostic:
+                payloads.append(dict(event='output_validation_reason', phase=diagnostic['stage'],
+                    code=diagnostic['preview_error']))
             if 'file' in diagnostic:
                 payloads.append(dict(event='output_validation_file', phase=diagnostic['stage'],
                     code=diagnostic['file']))

@@ -59,6 +59,7 @@ class FilmPreview:
             raise ServiceError('film_preview_clock_invalid', 422)
         self.remaining = 2 if context['constraints'].get('canvas_candidate') == 'draft' else RENDERS
         self.pending, self.unavailable = [], set()
+        self.render_errors = {}
         self.character_draws = {}
         self.unreachable_drafts = set()
         self.studies = set()
@@ -200,7 +201,10 @@ class FilmPreview:
                         self.unavailable.add(checksum)
                     else:
                         code = 'preview_renderer_unavailable'
-                return dict(error=code if code in ERRORS else 'preview_renderer_unavailable')
+                code = code if type(code) is str and code in ERRORS else 'preview_renderer_unavailable'
+                if not study:
+                    self.render_errors[checksum] = code
+                return dict(error=code)
             images = result['images']
             if type(images) is not list or len(images) != len(frames):
                 raise ValueError()
@@ -251,6 +255,8 @@ class FilmPreview:
                 view = dict(view='study' if study else 'scene',
                     source_sha256=sha256(module['files'][path].encode()).hexdigest(),
                     painted_frames=art_draws.get(path, []))
+            if not study:
+                self.render_errors.pop(checksum, None)
             self.pending.append((row, drawn, art, view))
             reply = dict(images=images, remaining=self.remaining)
             if report is not None:
@@ -342,7 +348,10 @@ class FilmPreview:
         if checksum not in self.unavailable and not any(
                 row['output_sha256'] == checksum and 'components' not in row
                 for row in self.profile.film_preview_receipts):
-            raise ServiceError('film_preview_final_draft_unseen', 409)
+            error = ServiceError('film_preview_final_draft_unseen', 409)
+            if checksum in self.render_errors:
+                error.details = {'preview_error': self.render_errors[checksum]}
+            raise error
         characters = self.context['constraints'].get('online_characters')
         pose = pose_required(self.context)
         if pose:

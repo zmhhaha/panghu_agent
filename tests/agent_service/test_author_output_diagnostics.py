@@ -13,6 +13,52 @@ from test_event_ingestion import setup, event, ReplayAdapter, public_progress
 from test_dispatcher_worker import setup_chain, submit, CALLER, KEY
 
 
+def test_film_collection_events_preserve_failure_and_never_publish_source(setup_chain, monkeypatch):
+    from agent_service.profiles.text import TextProfile
+    _, _, host, _, adapter, store, app = setup_chain()
+    secret = 'PRIVATE_SCENE_SOURCE'
+
+    def invalid(*args, **kwargs):
+        error = ServiceError('film_preview_final_draft_unseen', 409)
+        error.details = dict(preview_error='preview_mount_failed', path=secret, source=secret)
+        raise error
+
+    monkeypatch.setattr(TextProfile, 'collect_output', invalid)
+    submitted = submit(app)
+    dispatcher = Dispatcher(store, {'pi': adapter})
+    running = dispatcher.dispatch_once()
+    host._thread.join(5)
+    final = dispatcher.poll(running)
+    assert final['state'] == 'failed' and final['outcome']['error_code'] == 'worker_output_invalid'
+    assert not store.get_artifacts('t', 'ppt', submitted['job_id']) and store.active() is None
+    result = WorkerResult.model_validate(host._state['result'])
+    assert verify_receipt(dispatcher._envelope(running), result, KEY, host.clock())
+    page = app.get('/v1/jobs/' + submitted['job_id'] + '/events',
+                   headers={'Authorization': 'Bearer ' + CALLER}).json()
+    reasons = [row['payload']['code'] for row in page['items']
+               if row['payload'].get('event') == 'output_validation_reason']
+    assert reasons == ['film_preview_final_draft_unseen', 'preview_mount_failed']
+    assert secret not in json.dumps(page) + json.dumps(host._state['output_failure'])
+
+
+def test_film_diagnostic_requires_closed_code_and_correct_phase():
+    from agent_service.worker_events import valid_worker_payload
+    for reason in ('film_module_retained_state_changed', 'animation_skill_production_source_anchor_missing'):
+        error = ServiceError(reason)
+        error.details = dict(preview_error='preview_timeout')
+        assert _output_failure_diagnostic('collect_output', error) == dict(
+            stage='collect_output', classification='handoff_failure', reason=reason)
+        assert 'reason' not in _output_failure_diagnostic('release_context', error)
+        event = dict(event='output_validation_reason', phase='collect_output', code=reason)
+        assert valid_worker_payload(event)
+        assert not valid_worker_payload(dict(event, phase='stage_inputs'))
+        assert not valid_worker_payload(dict(event, code='film_module_private'))
+        assert not valid_worker_payload(dict(event, path='private'))
+    error = ServiceError('film_preview_final_draft_unseen')
+    error.details = dict(preview_error='preview_private_path')
+    assert 'preview_error' not in _output_failure_diagnostic('collect_output', error)
+
+
 def test_json_failure_releases_slot_and_preserves_usage_and_public_safe_locations(
         setup_chain,monkeypatch,caplog):
     from agent_service.profiles.text import TextProfile
