@@ -51,9 +51,11 @@ def pack_result(snapshot, exported, elapsed, device_id):
     media, device = receipt['media'], capture['device']
     stats = capture['gpu_stability']
     n = receipt['clock']['frame_count'] + 3
-    check(media['full_decode_passed'] and media['starts_at_zero']
+    extra = stats.get('settle_screenshots', 0)
+    check(type(extra) is int and 0 <= extra <= 2*n and extra % 2 == 0
+          and media['full_decode_passed'] and media['starts_at_zero']
           and stats['schema'] == 'video.gpu-film-stability.v1'
-          and stats['compared_frames'] == n and stats['screenshots'] == 2*n
+          and stats['compared_frames'] == n and stats['screenshots'] == 2*n + extra
           and stats['full_dwell_ms'] == 100 and 4 <= stats['full_dwell_frames'] <= n
           and stats['next_paint_frames'] == n - stats['full_dwell_frames'])
     proof = dict(schema='video.gpu-film.v1', device_id=device_id, gpu=device['gpu'],

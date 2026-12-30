@@ -1,10 +1,23 @@
 import test from 'node:test';
+import { gpuFallbackLabel } from '../../video_workbench/web/production-local-previews.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createProductionRunRequest, createProductionRunsPanel, productionRunErrorLabel, productionRunUnresolved,
   currentProductionRun, productionRunDraftReady, productionRunActualSeconds } from '../../video_workbench/web/production-runs.mjs';
 
 const html = await readFile(new URL('../../video_workbench/web/index.html', import.meta.url), 'utf8');
+test('GPU diagnostics show differences and correlation without exposing renderer output', () => {
+  const job_id = 'a'.repeat(32);
+  const diagnostic = { schema:'video.render-failure.v1', code:'film_capture_repeat_mismatch',
+    stage:'capture', comparison:'repeat', frame:0, changed_pixels:23, max_delta:208, stderr:'untrusted' };
+  const label = gpuFallbackLabel({job_id, error:'render_failed', diagnostic});
+  for (const expected of [job_id, '已转交服务器', '重新绘制', '第 0 帧', '23 像素', '208/255']) {
+    assert.ok(label.includes(expected));
+  }
+  assert.ok(!label.includes('untrusted'));
+  assert.equal(gpuFallbackLabel({job_id:'invalid'}), '');
+  assert.match(gpuFallbackLabel({job_id, error:'claim_timeout'}), /未及时领取/);
+});
 class Element {
   constructor(tag = 'div') { this.tagName = tag; this.children = []; this.listeners = new Map(); this.content = ''; this.value = ''; this.hidden = false; this.disabled = false; this.paused = true; this.pauses = 0; }
   set textContent(value) { this.content = String(value); this.children = []; }
@@ -1273,13 +1286,16 @@ test('completed status is not duplicated, schedule and encoded duration stay dis
   await h.load();
   assert.equal(h.$('production-run-status').textContent.match(/草稿待审阅/g)?.length,1);
   assert.match(h.$('production-run-review-note').textContent,/按录音与留白排程 9 秒.*视频实测时长待读取/);
-  h.state.context.renders=[{id:'draft-render',status:'completed',actual_duration_seconds:9.5}]; h.panel.render();
+  h.state.context.renders=[{id:'draft-render',status:'completed',actual_duration_seconds:9.5,
+    gpu_failure:{job_id:'a'.repeat(32),error:'render_timeout'}}]; h.panel.render();
   assert.match(h.$('production-run-review-note').textContent,/视频实际 9.5 秒/);
+  assert.match(h.$('production-run-review-note').textContent,/GPU 渲染超时，已转交服务器/);
   h.$('production-run-select').value='old';await h.$('production-run-select').emit('change');
   assert.equal(h.panel.currentRun(h.state.context.project).id,'latest');
   assert.equal(h.$('production-run-video').src,'/api/v1/renders/old-render/video');
   assert.equal(h.$('production-run-player-heading').textContent,'历史整片预览');
   assert.match(h.$('production-run-review-note').textContent,/项目内容已变化/);
+  assert.doesNotMatch(h.$('production-run-review-note').textContent,/GPU/);
   assert.deepEqual([...h.panel.managedRenderIds('p1')].sort(),['draft-render','old-render']);
   assert.equal(posts(h).length,0);
 });

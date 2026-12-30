@@ -1,8 +1,7 @@
 // GPU lane for trusted local HyperFrames packages. No browser options are supplied by authored content.
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {startFilmResourceServer} from './hyperframes_film_browser.mjs';
-import {createGpuFilmStability} from './gpu_film_stability.mjs';
+import {probeStableBrowser} from './film_stability.mjs';
 
 const hash=raw=>createHash('sha256').update(raw).digest('hex');
 const check=(ok,code)=>{if(!ok)throw Error(code);};
@@ -48,60 +47,12 @@ export async function launchGpuBrowser(chromium,executablePath) {
  }catch(error){await browser.close();throw error;}
 }
 
-export async function probeGpuFilmBrowser({verified,chromium,executablePath,hyperFramesDist,
- frames,onFrame,reconstructFromOrdinal}) {
- const resources=new Map(verified.resources);
+export async function probeGpuFilmBrowser(options) {
+ const resources=new Map(options.verified.resources);
  const key='/host/'+guardName;
  const guard=gpuRealmGuard(resources.get(key));
  resources.set(key,guard);
- const server=await startFilmResourceServer({...verified,resources},{hyperFramesDist});
- let browser;const errors=[],blocked=[],observations=[];
- try{
-  const launched=await launchGpuBrowser(chromium,executablePath);
-  browser=launched.browser;
-  const device={...launched.device,source_guard_sha256:hash(original),gpu_guard_sha256:hash(guard)};
-  const context=await browser.newContext({viewport:{width:verified.config.width,height:verified.config.height},
-   deviceScaleFactor:1,acceptDownloads:false,permissions:[]});
-  await context.routeWebSocket('**/*',ws=>ws.close());
-  // Playwright's serviceWorkers=block helper reads the accessor on opaque
-  // documents and itself raises SecurityError. Disable it before any script;
-  // opaque origin and worker-src none provide additional independent denial.
-  await context.addInitScript(()=>Object.defineProperty(Navigator.prototype,'serviceWorker',{
-   value:undefined,writable:false,configurable:false}));
-  await context.route('**/*',route=>{
-   if(route.request().method()==='GET'&&server.allows(route.request().url()))return route.continue();
-   if(blocked.length<32)blocked.push('external_or_undeclared_resource');return route.abort();
-  });
-  const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message.slice(0,240)));
-  page.on('console',message=>{if(message.type()==='error'&&/Content Security Policy|violates.*directive|Refused to/i.test(message.text())
-   &&errors.length<32)errors.push('film_browser_security_policy_error:'+message.text().slice(0,500));});
-  page.on('popup',popup=>{errors.push('popup_not_allowed');popup.close();});page.on('dialog',dialog=>dialog.dismiss());
-  await page.goto(server.origin+'/host/index.html',{waitUntil:'networkidle',timeout:30000});
-  await page.waitForFunction(()=>typeof window.__trustedFilmBrowser?.seekFrame==='function',null,{timeout:30000});
-  const serviceWorkerDisabled=await page.evaluate(()=>navigator.serviceWorker===undefined);
-  check(serviceWorkerDisabled,'film_browser_service_worker_exposed');
-  let ordinal=0;
-  const stability=createGpuFilmStability(frames);
-  for(const frame of frames){
-   const fresh=Number.isInteger(reconstructFromOrdinal)&&ordinal>=reconstructFromOrdinal;
-   const observation=reconstructFromOrdinal===undefined
-    ?await page.evaluate(frame=>window.__trustedFilmBrowser.seekFrame(frame),frame)
-    :await page.evaluate(({frame,fresh})=>window.__trustedFilmBrowser.seekFrame(frame,{fresh}),{frame,fresh});
-   check(errors.length===0,'film_browser_page_error:'+JSON.stringify(errors));
-   check(blocked.length===0,'film_browser_network_blocked:'+JSON.stringify(blocked));
-   const image=await stability.capture(page,frame,observation);
-   observations.push({...observation,frame_sha256:hash(image)});if(onFrame)await onFrame(frame,image,observation);
-   ordinal++;
-  }
-  const cleanup=await page.evaluate(()=>window.__trustedFilmBrowser.close());
-  check(cleanup.remaining_iframes===0&&cleanup.pending_cleanup_modules===0,'film_browser_cleanup_incomplete');
-  check(errors.length===0&&blocked.length===0&&server.blocked.length===0,
-   'film_browser_late_failure:'+JSON.stringify({errors,blocked,server:server.blocked}));
-  const probe={schema:'video.hyperframes-film-technical-probe.v1',bundle_sha256:verified.expectedBundleSha256,
-   ...(verified.config.capture_lifecycle?{lifecycle_mode:verified.config.capture_lifecycle}:{}),
-   core_sha256:server.artifact.core_sha256,observations,cleanup,errors,blocked,
-   service_worker_accessor_disabled:serviceWorkerDisabled,
-   loaded_resources:[...server.loaded].sort(),evidence_scope:'real_core_and_technical_fixture_not_agent_visual_or_formal_delivery'};
-  return {probe,device,gpu_stability:stability.finish()};
- }finally{try{await browser?.close();}finally{await server.close();}}
+ const out=await probeStableBrowser({...options,verified:{...options.verified,resources},launch:launchGpuBrowser});
+ Object.assign(out.device,{source_guard_sha256:hash(original),gpu_guard_sha256:hash(guard)});
+ return out;
 }

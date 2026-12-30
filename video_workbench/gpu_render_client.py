@@ -20,6 +20,40 @@ DEVICE = 'gpu2070super'
 MAX_BYTES = 192 * 1024 * 1024
 _INTERNAL = 'http://panghu-gpu-worker.video-workbench.svc.cluster.local:8756'
 _PENDING = 'gpu_render_stop_unconfirmed'
+_GPU_ERRORS = ('render_timeout', 'render_failed', 'input_invalid', 'result_invalid', 'render_transport_failed',
+               'deadline_exceeded', 'claim_timeout', 'lease_expired')
+
+
+def _failure_diagnostic(value):
+    """Whitelist bounded metadata only. Evidence images remain on the device."""
+    if (type(value) is not dict or value.get('schema') != 'video.render-failure.v1'
+            or type(value.get('code')) is not str or not re.fullmatch('[a-z][a-z0-9_]{0,95}', value['code'])
+            or value.get('stage') not in ('capture', 'encode', 'verify', 'input', 'startup', 'audio', 'export')
+            or value.get('comparison') not in ('repeat', 'idle', None)):
+        return None
+    result = {k: value.get(k) for k in ('schema', 'code', 'stage', 'comparison', 'frame')}
+    for field, limit in (('frame', 14399), ('changed_pixels', 2073600), ('max_delta', 255)):
+        if field == 'frame' and value.get(field) is None:
+            continue
+        if field in value:
+            if type(value[field]) is not int or not 0 <= value[field] <= limit:
+                return None
+            result[field] = value[field]
+    return result
+
+
+def public_failure(row):
+    """A previous GPU failure is independent of the final ARM outcome."""
+    route = row.get('gpu_render')
+    if (type(route) is not dict or route.get('fallback') != 'failed'
+            or route.get('device_id') != DEVICE or type(route.get('job_id')) is not str
+            or not re.fullmatch('[a-f0-9]{32}', route['job_id'])):
+        return {}
+    error = route.get('error')
+    failure = dict(job_id=route['job_id'], error=error if error in _GPU_ERRORS else 'render_failed')
+    if detail := _failure_diagnostic(route.get('diagnostic')):
+        failure['diagnostic'] = detail
+    return dict(gpu_failure=failure)
 
 
 def _settings():
@@ -202,6 +236,11 @@ def render(row, snapshot, *, first, cancel, stopping, save):
                 if job.get('stop_proven') is True and state in ('completed', 'failed', 'cancelled'):
                     check_cancelled()
                     if state != 'completed':
+                        if state == 'failed':
+                            if job.get('error') in _GPU_ERRORS:
+                                route['error'] = job['error']
+                            if detail := _failure_diagnostic(job.get('diagnostic')):
+                                route['diagnostic'] = detail
                         return fallback(state)
                     try:
                         result, raw = _download(client, job, snapshot)

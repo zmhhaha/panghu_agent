@@ -3,6 +3,34 @@ const STATUS = { queued: '排队中', rendering: '渲染中', cancelling: '取�
   completed: '可播放', failed: '渲染失败', cancelled: '已取消' };
 const ACTIVE = new Set(['queued', 'rendering', 'cancelling']);
 
+const gpuStages = new Map(Object.entries({
+  input: '校验输入', startup: '启动渲染器', audio: '混音', capture: '采集画面',
+  encode: '编码', verify: '校验结果', export: '导出',
+}));
+const gpuReasons = new Map(Object.entries({
+  claim_timeout: '未及时领取', render_timeout: '渲染超时', lease_expired: '执行租约过期',
+  deadline_exceeded: '超过截止时间', input_invalid: '输入无效', result_invalid: '结果无效',
+  render_transport_failed: '传输失败', render_failed: '渲染失败',
+}));
+
+export function gpuFallbackLabel(failure) {
+  if (typeof failure?.job_id !== 'string' || !/^[a-f0-9]{32}$/.test(failure.job_id)) return '';
+  const parts = [`GPU ${gpuReasons.get(failure.error) ?? '渲染失败'}，已转交服务器`];
+  const d = failure.diagnostic;
+  if (d?.schema === 'video.render-failure.v1' && gpuStages.has(d.stage)
+      && typeof d.code === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(d.code)) {
+    parts.push(gpuStages.get(d.stage));
+    if (d.comparison === 'repeat') parts.push('重新绘制结果不一致');
+    if (d.comparison === 'idle') parts.push('静置后画面仍有变化');
+    const valid = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;
+    if (valid(d.frame, 14399)) parts.push(`全片第 ${d.frame} 帧`);
+    if (valid(d.changed_pixels, 2073600)) parts.push(`差异 ${d.changed_pixels} 像素`);
+    if (valid(d.max_delta, 255)) parts.push(`最大通道差 ${d.max_delta}/255`);
+    parts.push(d.code);
+  }
+  return [...parts, `GPU 任务 ${failure.job_id}`].join(' · ');
+}
+
 export function appendShotPipeline(text, node, pipeline, index) {
   const candidate = pipeline?.candidate;
   if (candidate?.index === index) {
@@ -77,7 +105,8 @@ export function createLocalPreview({text, run, index, request, makeRequestKey, c
     summary.textContent = job ? `局部预览 · ${STATUS[job.status]}` : '局部预览';
     const window = job?.frame_window;
     result.textContent = job ? [job.mode === 'cut' ? (index ? '跨场衔接' : '开头') : '自选区间',
-      window && `[${window.start_frame}, ${window.end_frame})`, STATUS[job.status], job.error].filter(Boolean).join(' · ') : '';
+      window && `[${window.start_frame}, ${window.end_frame})`, STATUS[job.status], job.error,
+      gpuFallbackLabel(job.gpu_failure)].filter(Boolean).join(' · ') : '';
     const next = job?.status === 'completed' && job.video_url ? job.id : null;
     if (source !== next) {
       video.pause();

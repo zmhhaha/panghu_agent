@@ -135,7 +135,7 @@ def stage_film_execution_snapshot(root, snapshot, *, expected_snapshot_sha256, *
 
 def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprint,
         trusted_host_sha256, image, namespace, pvc_name, operation_key, release_id,
-        pvc_workload_selector=None):
+        pvc_workload_selector=None, capture_profile=None):
     """Use exact PVC subPaths; no ConfigMap, URL, shell or caller command."""
     decode_film_execution_snapshot(snapshot, expected_snapshot_sha256=expected_snapshot_sha256,
         runtime_fingerprint=runtime_fingerprint, trusted_host_sha256=trusted_host_sha256, image=image)
@@ -154,6 +154,11 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
         snapshot_sha256=expected_snapshot_sha256, image=image, release_id=release_id,
         namespace=namespace, pvc_name=pvc_name, name=name,
         pvc_workload_selector=deepcopy(pvc_workload_selector))
+    execution_image = image
+    if capture_profile is not None:
+        execution_image = capture_profile['image']
+        identity['capture_profile'] = dict(source_image=image, image=execution_image,
+            profile_sha256=capture_profile['sha256'])
     binding = digest(identity)
     labels = {'app': 'video-hyperframes-film-renderer', LABEL + 'execution': operation_key[:32]}
     annotations = {LABEL + 'binding': binding, LABEL + 'snapshot-sha256': expected_snapshot_sha256,
@@ -163,9 +168,9 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
         capabilities={'drop': ['ALL']}, seccompProfile={'type': 'RuntimeDefault'})
     input_path = INPUT_PREFIX + '/' + expected_snapshot_sha256
     result_path = OUTPUT_PREFIX + '/' + operation_key
-    renderer = dict(name='renderer', image=image, imagePullPolicy='IfNotPresent',
+    renderer = dict(name='renderer', image=execution_image, imagePullPolicy='IfNotPresent',
         command=['python3', '-m', 'video_workbench.hyperframes_film_execution'],
-        args=['--expected-snapshot-sha256', expected_snapshot_sha256, '--image', image],
+        args=['--expected-snapshot-sha256', expected_snapshot_sha256, '--image', execution_image],
         securityContext=security,
         env=[dict(name='PYTHONPATH', value='/app'),
              dict(name='TMPDIR', value='/work'), dict(name='XDG_CACHE_HOME', value='/work/cache'),
@@ -175,6 +180,8 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
         volumeMounts=[dict(name='data', mountPath='/input', subPath=input_path, readOnly=True),
             dict(name='data', mountPath='/output', subPath=result_path),
             dict(name='scratch', mountPath='/work'), dict(name='scratch', mountPath='/tmp')])
+    if capture_profile is not None:
+        renderer['args'].extend(['--source-image', image, '--capture-profile-sha256', capture_profile['sha256']])
     pod = dict(restartPolicy='Never', automountServiceAccountToken=False, enableServiceLinks=False,
         securityContext=dict(runAsNonRoot=True, runAsUser=10001, runAsGroup=10001, fsGroup=10001,
             seccompProfile={'type': 'RuntimeDefault'}),
@@ -201,6 +208,7 @@ def film_job_resources(snapshot, *, expected_snapshot_sha256, runtime_fingerprin
 
 def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio, *, capture_config):
     """Bind every chain to authenticated inputs, not just to its own hashes."""
+    from .hyperframes_film_export import repeat_matches
     source_count = snapshot['clock']['frame_count']
     frame_window = snapshot.get('frame_window')
     frames = film_frame_range(source_count, frame_window)
@@ -290,7 +298,9 @@ def _verify_receipt_bindings(snapshot, project, result, receipt, capture, audio,
             and row['film_sha256'] == snapshot['film_sha256']
             and row['core_seek_count'] == ordinal + 1
             and type(row['dispatch_count']) is int and row['dispatch_count'] > dispatches
-            and row['frame_sha256'] == capture['frames'][frame - frames.start]['sha256'],
+            and (repeat_matches(row, capture['frames'][frame - frames.start]['sha256'],
+                                snapshot['width'], snapshot['height']) if ordinal >= count else
+                 row['frame_sha256'] == capture['frames'][ordinal]['sha256'] and 'repeat_difference' not in row),
             'hyperframes_film_result_capture_mismatch', 409)
         dispatches = row['dispatch_count']
 
@@ -340,21 +350,27 @@ def verify_completed_film_output(directory, *, snapshot, expected_snapshot_sha25
 
 def run_staged_film(input_directory, output_directory, scratch_directory, *,
         expected_snapshot_sha256, runtime_fingerprint, trusted_host_sha256, image,
-        exporter=export_film_browser_bundle, **export_options):
+        exporter=export_film_browser_bundle, capture_profile=None, **export_options):
     """Fixed Job runner. Completion is written last; existing outputs survive."""
     snapshot, files = read_staged_film_snapshot(input_directory,
         expected_snapshot_sha256=expected_snapshot_sha256,
         runtime_fingerprint=runtime_fingerprint, trusted_host_sha256=trusted_host_sha256, image=image)
     output, scratch = _directory(output_directory), _directory(scratch_directory)
     if any(output.iterdir()):
-        return verify_completed_film_output(output, snapshot=snapshot,
+        result = verify_completed_film_output(output, snapshot=snapshot,
             expected_snapshot_sha256=expected_snapshot_sha256,
             runtime_fingerprint=runtime_fingerprint, trusted_host_sha256=trusted_host_sha256, image=image)
+        require(result.get('capture_profile') == capture_profile, 'hyperframes_capture_profile_mismatch', 409)
+        return result
     require('frame_window' not in export_options, 'hyperframes_film_result_frame_window_mismatch', 409)
     if 'frame_window' in snapshot:
         export_options['frame_window'] = snapshot['frame_window']
-    exported = exporter(files, expected_bundle_sha256=snapshot['bundle_sha256'],
-        scratch_dir=scratch, timeout_seconds=snapshot['timeout_seconds'], **export_options)
+    try:
+        exported = exporter(files, expected_bundle_sha256=snapshot['bundle_sha256'],
+            scratch_dir=scratch, timeout_seconds=snapshot['timeout_seconds'], **export_options)
+    except Exception:
+        _preserve_render_failure(output, scratch, expected_snapshot_sha256, capture_profile)
+        raise
     # The Job has a read-only mount; recheck custody anyway before publishing
     # completion so an unexpected storage-side change is never glossed over.
     unchanged, _ = read_staged_film_snapshot(input_directory,
@@ -373,6 +389,8 @@ def run_staged_film(input_directory, output_directory, scratch_directory, *,
         evidence_scope='whole_project_export_not_adoption_or_human_approval')
     if 'frame_window' in snapshot:
         result.update(frame_window=snapshot['frame_window'], evidence_scope='frame_window_export')
+    if capture_profile is not None:
+        result['capture_profile'] = deepcopy(capture_profile)
     result['sha256'] = digest(result)
     try:
         _verify_receipt_bindings(snapshot, json.loads(files['project/manifest.json']), result,
@@ -390,10 +408,42 @@ def run_staged_film(input_directory, output_directory, scratch_directory, *,
         runtime_fingerprint=runtime_fingerprint, trusted_host_sha256=trusted_host_sha256, image=image)
 
 
+def _preserve_render_failure(output, scratch, snapshot_sha256, capture_profile):
+    """Persist bounded diagnostic files on the owner-scoped PVC without a completion marker."""
+    try:
+        info = json.loads(_ordinary(scratch / 'render-failure.json', 4096))
+        require(type(info) is dict and info.get('schema') == 'video.render-failure.v1'
+                and re.fullmatch('[a-z0-9_]{1,100}', info['code'])
+                and info['stage'] in ('capture', 'encode', 'verify', 'input', 'startup', 'audio', 'export'))
+        report = dict(schema=info['schema'], code=info['code'], stage=info['stage'],
+            snapshot_sha256=snapshot_sha256, capture_profile=capture_profile, frames={})
+        for k, limit in [('frame', 14399), ('changed_pixels', 1920 * 1080), ('max_delta', 255)]:
+            if type(info.get(k)) is int and 0 <= info[k] <= limit:
+                report[k] = info[k]
+        if info.get('comparison') in ('repeat', 'idle'):
+            report['comparison'] = info['comparison']
+        for name in ('failure-before.png', 'failure-after.png'):
+            try:
+                data = _ordinary(scratch / name, 12 * 1024 * 1024)
+                if data.startswith(b'\x89PNG\r\n\x1a\n'):
+                    with (output / name).open('xb') as stream:
+                        stream.write(data)
+                    report['frames'][name] = sha(data)
+            except (OSError, ServiceError):
+                continue
+        with (output / 'render-failure.json').open('xb') as stream:
+            stream.write(canonical_bytes(report))
+    except (KeyError, ValueError, TypeError, ServiceError, OSError, RecursionError):
+        # Diagnostic collection must never obscure the original exception.
+        return
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Run exactly one verified full-film PVC input.')
     parser.add_argument('--expected-snapshot-sha256', required=True)
     parser.add_argument('--image', required=True)
+    parser.add_argument('--source-image')
+    parser.add_argument('--capture-profile-sha256')
     arguments = parser.parse_args(argv)
     def terminate(signum, frame):
         # export._run catches this exception and kills its owned process group
@@ -404,11 +454,20 @@ def main(argv=None):
     # a model result or a URL; the Job fixes the only mutable argument identities.
     runtime = json.loads(_run(['node', '/opt/renderer/runtime.mjs'],
         cwd=Path('/work'), deadline=time.monotonic() + 30))
-    runtime['image_digest'] = arguments.image.rsplit('@', 1)[-1]
+    # The execution image is pinned by this Job and verified against the Pod
+    # imageID by the controller. Revalidate the input against its original
+    # base image and the same installed binaries, browser and six host files.
+    source = arguments.source_image or arguments.image
+    profile = None
+    if arguments.source_image is not None or arguments.capture_profile_sha256 is not None:
+        require(arguments.source_image and _SHA.fullmatch(arguments.capture_profile_sha256 or '')
+                and source != arguments.image, 'hyperframes_capture_profile_invalid')
+        profile = dict(image=arguments.image, source_image=source, profile_sha256=arguments.capture_profile_sha256)
+    runtime['image_digest'] = source.rsplit('@', 1)[-1]
     hosts = {name: sha((Path(__file__).parent / 'motion_renderer' / name).read_bytes()) for name in HOST_NAMES}
     result = run_staged_film('/input', '/output', '/work',
         expected_snapshot_sha256=arguments.expected_snapshot_sha256,
-        runtime_fingerprint=runtime, trusted_host_sha256=hosts, image=arguments.image,
+        runtime_fingerprint=runtime, trusted_host_sha256=hosts, image=source, capture_profile=profile,
         playwright_module='/opt/renderer/node_modules/playwright-core/index.mjs',
         chromium_path='/opt/browser/headless_shell',
         hyperframes_dist='/opt/renderer/node_modules/hyperframes/dist')

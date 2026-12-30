@@ -1,3 +1,4 @@
+import { gpuFallbackLabel } from './production-local-previews.mjs';
 import {
   activeOperations, chooseVersion, createIntentKeys, createSceneDraft, createStoryboardRequest, createWorkspaceState,
   acceptProjectRead, isActiveOperation, isUnresolvedProductionOperation, issueProjectRead, latestVersion, orderedVersions,
@@ -1030,6 +1031,8 @@ function renderDelivery(project) {
       : item.purpose === 'draft' ? 'MP4 草稿' : item.visual_mode === 'mixed' ? '动态成片' : item.silent ? '静音视频' : '有声视频';
     label.append(node('strong', `${kind} · ${renderSourceLabel(item)} · ${subtitleLabel} · ${statusLabel(item.status)}`),
       node('small', `文稿版本 ${item.project_revision ?? '未记录'}${item.content_state === 'changed' ? ' · 此产物对应的内容或采用版本已有变化' : item.content_state === 'current' ? ' · 对应内容仍有效' : ''}${item.width && item.height ? ` · ${item.width}×${item.height} · ${item.fps} fps` : ''}${Number.isFinite(item.actual_duration_seconds) && item.actual_duration_seconds > 0 ? ` · 实际 ${seconds(item.actual_duration_seconds)} 秒` : ''}${item.created_at ? ` · ${new Date(item.created_at * 1000).toLocaleString('zh-CN')}` : ''}${item.error ? ` · ${ERROR_LABELS[item.error] ?? (item.error.startsWith('motion_') ? motionErrorLabel(item.error) : '导出未完成，请检查资源后重试。')}` : ''}`));
+    const gpuNote = gpuFallbackLabel(item.gpu_failure);
+    if (gpuNote) label.append(node('small', gpuNote));
     const progress = renderProgressLabel(item);
     if (progress) {
       const display = node('small', progress); label.append(display);

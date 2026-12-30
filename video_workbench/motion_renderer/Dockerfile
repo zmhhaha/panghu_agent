@@ -43,7 +43,7 @@ RUN echo "a19015a1a92d52025a2fb6703b6d67eadd1cc2aeaf880770e96e04cf6aa07be1  /opt
 COPY runtime.mjs run.mjs observe.mjs creative.mjs contract.mjs engine_runtime.mjs hyperframes_project.mjs experiment.py ./
 COPY hyperframes_film.mjs hyperframes_film_browser.mjs hyperframes_film_capture.mjs hyperframes_film_stream.mjs \
     hyperframes_film_root.mjs hyperframes_film_realm.mjs hyperframes_film_realm_guard.mjs \
-    hyperframes_film_channel.mjs ./
+    hyperframes_film_channel.mjs film_stability.mjs ./
 RUN node runtime.mjs > /opt/renderer/runtime.json
 ARG SOURCE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/zmhhaha/panghu_agent" \

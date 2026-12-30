@@ -96,6 +96,37 @@ def _run(command, *, cwd, deadline):
     return stdout
 
 
+def _preserve_failure(work, root):
+    # Copy only the fixed, bounded diagnostic artifacts out of the private
+    # capture directory. Never replace earlier evidence or follow symlinks.
+    for name, limit in [('render-failure.json', 4096), ('failure-before.png', MAX_FRAME_BYTES),
+                        ('failure-after.png', MAX_FRAME_BYTES)]:
+        try:
+            src = work / name
+            if src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= limit:
+                continue
+            with src.open('rb') as source, (root / name).open('xb') as dest:
+                dest.write(source.read(limit))
+        except OSError:
+            continue
+
+
+def repeat_matches(row, expected, width, height):
+    """Allow only measured, sparse rounding differences on reconstruction."""
+    if type(row) is not dict:
+        return False
+    actual = row.get('frame_sha256')
+    if 'repeat_difference' not in row:
+        return actual == expected
+    d = row['repeat_difference']
+    return (type(d) is dict and set(d) == {'reference_sha256', 'observed_sha256', 'changed_pixels', 'max_delta'}
+        and actual != expected and type(actual) is str and re.fullmatch('[0-9a-f]{64}', actual) is not None
+        and d['observed_sha256'] == actual and d['reference_sha256'] == expected
+        and type(d['changed_pixels']) is int and 0 <= d['changed_pixels'] <= width * height // 1000
+        and type(d['max_delta']) is int and 0 <= d['max_delta'] <= 2
+        and bool(d['changed_pixels']) == bool(d['max_delta']))
+
+
 def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None, *, gpu_renderer=None):
     source_count, config = project['clock']['frame_count'], bundle['root_config']
     source_frames = film_frame_range(source_count, frame_window)
@@ -163,7 +194,8 @@ def _validate_frames(receipt, work, bundle, checksum, project, frame_window=None
     prior_instances, observed_instances = {}, set()
     for index, frame in enumerate(order):
         row = observations[index]
-        _require(type(row) is dict and row.get('frame_sha256') == frames[frame - source_frames.start]['sha256']
+        _require(type(row) is dict and (index >= count or 'repeat_difference' not in row)
+            and repeat_matches(row, frames[frame - source_frames.start]['sha256'], config['width'], config['height'])
             and row.get('requested_frame') == frame and row.get('completed_frame') == frame
             and type(row.get('actual_seconds')) in (int, float)
             and abs(row['actual_seconds'] - frame / 24) <= 1e-7
@@ -275,7 +307,7 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
         _require(streaming and chromium_path and hyperframes_dist, 'gpu_film_runtime_invalid')
         runner = runner.with_name('gpu_film_capture.mjs')
     _require(runner.is_file() and not runner.is_symlink(), 'hyperframes_film_export_runner_missing', 503)
-    sources = {**binaries, 'capture_entry': runner}
+    sources = {**binaries, 'capture_entry': runner, 'stability': runner.with_name('film_stability.mjs')}
     if streaming:
         sources['stream_encoder'] = runner.with_name('gpu_film_stream.mjs' if desktop_gpu
                                                      else 'hyperframes_film_stream.mjs')
@@ -325,6 +357,9 @@ def export_film_browser_bundle(files, *, expected_bundle_sha256, scratch_dir,
                 (work / 'video.mp4').rename(work / 'film.mp4')
                 (work / 'frames').mkdir(exist_ok=True)
             capture = json.loads(payload)
+        except ServiceError:
+            _preserve_failure(work, root)
+            raise
         except (ValueError, UnicodeError):
             raise ServiceError('hyperframes_film_export_capture_invalid', 502) from None
         _validate_frames(capture, work, bundle, expected_bundle_sha256, project, frame_window,

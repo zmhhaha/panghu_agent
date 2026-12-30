@@ -1,6 +1,6 @@
 import { createCanvasContinuityControls } from './canvas-continuity-controls.mjs';
 import {layerControls} from './production-layer-panel.mjs';
-import { appendShotPipeline, createLocalPreview } from './production-local-previews.mjs';
+import { appendShotPipeline, createLocalPreview, gpuFallbackLabel } from './production-local-previews.mjs';
 import { createCharacterStudiesPanel } from './character-studies.mjs';
 import { createDirectionPanel } from './film-direction.mjs';
 /** One explicit whole-video production intent; media stays a draft for review. */
@@ -734,6 +734,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       }
       if (item.shot_preview) {
         const preview = item.shot_preview;
+        const gpuNote = gpuFallbackLabel(preview.gpu_failure);
+        if (gpuNote) node.append(text('p', gpuNote));
         for (const [id, report, title] of [
           [preview.preview_id, preview.initial_aesthetics, '初版镜头美学评价'],
           [preview.revised_preview_id, preview.revised_aesthetics, '修订镜头美学评价'],
@@ -832,14 +834,15 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       $('production-run-player').hidden = true;
       return;
     }
-    const actual = (value.renders ?? []).find(item => item.id === run.draft_render_id
-      && item.status === 'completed' && positive(item.actual_duration_seconds))?.actual_duration_seconds;
+    const draft = (value.renders ?? []).find(item => item.id === run.draft_render_id && item.status === 'completed');
+    const actual = draft?.actual_duration_seconds;
     const duration = positive(actual) ? `视频实际 ${seconds(actual)} 秒。`
       : positive(run.duration_seconds) ? `${run.audio_mode==='silent'?'按画面排程':'按录音与留白排程'} ${seconds(run.duration_seconds)} 秒；视频实测时长待读取。` : '';
     const label = run.current === false ? '历史整片预览' : '整片预览';
     const note = `${run.current === false ? '这份草稿对应的项目内容已变化。' : !contentKnown ? '此草稿的内容匹配状态尚未确认。' : ''}${duration}${run.audio_mode==='silent'?'请完整观看画面，静态预演评审不能代表完整视频已审阅。':'请完整观看画面与旁白；制作完成、播放或下载都不代表你已试听、采用或核准时序。'}`;
     const url = `/api/v1/renders/${encodeURIComponent(run.draft_render_id)}/video`;
-    showMedia(JSON.stringify([id, run.id, run.draft_render_id]), url, label, note, `draft-${run.draft_render_id}.mp4`);
+    showMedia(JSON.stringify([id, run.id, run.draft_render_id]), url, label,
+      [note, gpuFallbackLabel(draft?.gpu_failure)].filter(Boolean).join(' '), `draft-${run.draft_render_id}.mp4`);
     $('download-production-run').textContent = '下载整片草稿 MP4 ↓';
   }
 

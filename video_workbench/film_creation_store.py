@@ -209,12 +209,14 @@ class FilmCreationStore:
             if key in op:
                 result[key] = deepcopy(op[key])
         if op['kind'] == 'render':
+            from .gpu_render_client import public_failure
             result.update(renderer_mode='hyperframes-film', visual_mode='hyperframes-film', quality='draft',
                 duration_seconds=op['duration_seconds'], result=deepcopy(op.get('result')),
                 actual_duration_seconds=op['result']['duration_seconds'] if op.get('result') else None,
                 selection='draft_only', content_state='current' if current else 'stale')
             if op.get('result'):
                 result.update({key: value for key, value in op['result'].items() if key != 'path'})
+            result.update(public_failure(op))
             if 'corrective_receipt_sha256' in op:
                 result['corrective_receipt_sha256'] = op['corrective_receipt_sha256']
             if op.get('git_registered') is True:

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import threading
@@ -44,13 +45,34 @@ def verify_execution_admission(value, *, image, runtime_fingerprint, trusted_hos
     evidence = value.get('evidence')
     require(type(evidence) is dict and set(evidence) == {'job', 'media', 'cancellation'},
         'hyperframes_film_admission_required', 503)
-    import re
     for item in evidence.values():
         require(type(item) is dict and type(item.get('reference')) is str
             and 0 < len(item['reference']) <= 1024
             and type(item.get('sha256')) is str and re.fullmatch('[0-9a-f]{64}', item['sha256']),
             'hyperframes_film_admission_required', 503)
     return deepcopy(value)
+
+
+def _capture_profile(image, admission):
+    """Load only operator-supplied, pinned capture extensions for this admitted source."""
+    raw = os.getenv('VIDEO_FILM_CAPTURE_PROFILES')
+    if not raw:
+        return None
+    try:
+        profiles = json.loads(raw)
+        profile = profiles[image]
+        repository = image.split(':latest@')[0]
+        require(set(profile) == {'image', 'source_admission_sha256', 'probe_sha256', 'sha256'}
+            and profile['source_admission_sha256'] == admission['sha256']
+            and re.fullmatch('[0-9a-f]{64}', profile['probe_sha256'])
+            and re.fullmatch(re.escape(repository) + r':[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@sha256:[0-9a-f]{64}',
+                             profile['image'])
+            and profile['image'].split('@')[-1] != image.split('@')[-1]
+            and profile['sha256'] == digest({k: v for k, v in profile.items() if k != 'sha256'}),
+            'hyperframes_capture_profile_invalid', 503)
+        return profile
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        raise ServiceError('hyperframes_capture_profile_invalid', 503) from None
 
 
 def verify_film_media(path, snapshot, *, cancel_event=None):
@@ -100,6 +122,7 @@ class KubeFilmRenderer:
         self.pvc_root, self.root = _directory(pvc_root), Path(root).resolve()
         self.admission = verify_execution_admission(admission, image=image,
             runtime_fingerprint=runtime, trusted_host_sha256=self.hosts)
+        self.capture_profile = _capture_profile(image, self.admission)
         self.poll_seconds, self.cleanup_seconds = poll_seconds, cleanup_seconds
         self.validation_lock = threading.Lock()
 
@@ -156,12 +179,21 @@ class KubeFilmRenderer:
         return True
 
     def _context(self, snapshot, key):
+        handle = key + ':film'
         with self.validation_lock:
             resources = film_job_resources(snapshot, expected_snapshot_sha256=snapshot['sha256'],
                 **self.release, namespace=self.kube.namespace, pvc_name=self.pvc_name,
                 operation_key=key, release_id=self.release_id,
                 pvc_workload_selector=self.pvc_workload_selector)
-        return resources, key + ':film', self.pvc_root / resources['result_sub_path']
+            if self.capture_profile is not None:
+                existing = self.journal.scene(handle)
+                # Never repoint an already issued legacy operation to another image.
+                if existing is None or existing['binding'] != resources['binding']:
+                    resources = film_job_resources(snapshot, expected_snapshot_sha256=snapshot['sha256'],
+                        **self.release, namespace=self.kube.namespace, pvc_name=self.pvc_name,
+                        operation_key=key, release_id=self.release_id,
+                        pvc_workload_selector=self.pvc_workload_selector, capture_profile=self.capture_profile)
+        return resources, handle, self.pvc_root / resources['result_sub_path']
 
     @staticmethod
     def _bound(expected, actual):
@@ -245,6 +277,8 @@ class KubeFilmRenderer:
         with self.validation_lock:
             job_result = verify_completed_film_output(directory, snapshot=snapshot,
                 expected_snapshot_sha256=snapshot['sha256'], **self.release)
+        profile = resources['identity'].get('capture_profile')
+        require(job_result.get('capture_profile') == profile, 'hyperframes_capture_profile_mismatch', 409)
         path = directory / 'video.mp4'
         metadata = verify_film_media(path, snapshot, cancel_event=cancel_event)
         require(metadata['sha256'] == job_result['artifacts']['video.mp4']['sha256'],
@@ -265,6 +299,7 @@ class KubeFilmRenderer:
                 capture_sha256=receipt['capture_sha256'], audio_mix_sha256=receipt['audio_mix_sha256'],
                 job_result_sha256=job_result['sha256'], job_binding=resources['binding'],
                 admission_sha256=self.admission['sha256'], concatenated_scene_videos=False,
+                **({'capture_profile': profile} if profile is not None else {}),
                 clock=dict(fps=24, frame_count=count, sample_rate=48000, sample_count=count * 2000),
                 **({'frame_window': frame_window} if frame_window is not None else {}),
                 **({'production_timeline_sha256': snapshot['production_timeline_sha256']}
@@ -336,6 +371,7 @@ class KubeFilmRenderer:
             raise error from None
 
     def _execute(self, snapshot, resources, handle, directory, record, cancel_event):
+        image_digest = resources['job']['spec']['template']['spec']['containers'][0]['image'].split('@')[-1]
         expected, binding = resources['job'], resources['binding']
         name = expected['metadata']['name']
         cancelled = lambda: cancel_event is not None and cancel_event.is_set()
@@ -375,7 +411,7 @@ class KubeFilmRenderer:
             for pod in pods:
                 for status in pod.get('status', {}).get('containerStatuses', []):
                     if status.get('imageID'):
-                        require(status['imageID'].endswith(self.runtime['image_digest']),
+                        require(status['imageID'].endswith(image_digest),
                             'hyperframes_film_running_image_mismatch', 409)
                     terminated = status.get('state', {}).get('terminated', {})
                     require(terminated.get('reason') != 'OOMKilled', 'hyperframes_film_execution_oom', 502)
@@ -390,7 +426,7 @@ class KubeFilmRenderer:
                 require(len(pods) == 1, 'hyperframes_film_pod_missing', 502)
                 statuses = pods[0].get('status', {}).get('containerStatuses', [])
                 require(len(statuses) == 1 and statuses[0].get('name') == 'renderer'
-                    and statuses[0].get('imageID', '').endswith(self.runtime['image_digest'])
+                    and statuses[0].get('imageID', '').endswith(image_digest)
                     and statuses[0].get('state', {}).get('terminated', {}).get('exitCode') == 0,
                     'hyperframes_film_running_image_mismatch', 409)
                 result = self._recover(snapshot, resources, directory, cancel_event=cancel_event)

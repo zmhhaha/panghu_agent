@@ -67,6 +67,7 @@ def public(row):
         'snapshot_sha256', 'sha256', 'bytes', 'stop_proven', 'evidence_scope')}
     result['video_url'] = ('/api/v1' + PREFIX.format(run_id=row['run_id']) + '/' + row['id'] + '/video'
                            if row['status'] == 'completed' else None)
+    result.update(gpu_render_client.public_failure(row))
     return result
 
 

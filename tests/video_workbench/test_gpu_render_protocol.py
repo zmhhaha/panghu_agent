@@ -6,6 +6,8 @@ import pytest
 from agent_service.contracts import ServiceError
 from video_workbench import gpu_render_protocol as gpu
 from video_workbench.film_render_adapter import validate_film_render_result
+from video_workbench.gpu_render_device import _admitted_release
+from video_workbench.hyperframes_film_export import repeat_matches
 
 
 def fixture():
@@ -50,3 +52,36 @@ def test_reject_missing_dwell_and_invalid_media():
     result.capture['gpu_stability']['screenshots'] = 27
     with pytest.raises(ServiceError):
         gpu.pack_result(snap, result, 5, 'gpu2070super')
+
+
+def test_confirmations_are_bounded_and_paired():
+    snap, result = fixture()
+    stats = result.capture['gpu_stability']
+    stats.update(settle_screenshots=2, screenshots=56)
+    gpu.pack_result(snap, result, 5, 'gpu2070super')
+    for extra, total in [(2, 54), (1, 55), (-2, 52), (56, 110), (True, 55)]:
+        stats.update(settle_screenshots=extra, screenshots=total)
+        with pytest.raises(ServiceError):
+            gpu.pack_result(snap, result, 5, 'gpu2070super')
+
+
+def test_repeat_evidence_binds_both_images_and_limits():
+    first, second = 'a' * 64, 'b' * 64
+    proof = dict(reference_sha256=first, observed_sha256=second, changed_pixels=1, max_delta=2)
+    row = dict(frame_sha256=second, repeat_difference=proof)
+    assert repeat_matches(row, first, 40, 25)
+    assert not repeat_matches(row, first, 39, 25)
+    assert not repeat_matches(dict(frame_sha256=second), first, 40, 25)
+    for bad in [dict(reference_sha256=second), dict(observed_sha256=first),
+                dict(max_delta=3), dict(changed_pixels=True), dict(changed_pixels=0)]:
+        assert not repeat_matches(dict(row, repeat_difference=proof | bad), first, 40, 25)
+
+
+def test_source_admission_is_exact_and_unambiguous():
+    film = dict(image='film', trusted_host_sha256={}, runtime_fingerprint={})
+    preview = dict(film, image='preview')
+    assert _admitted_release(film, film) == film
+    assert _admitted_release([film, preview], preview) == preview
+    for sources in [film, [], [preview, preview], [dict(preview, extra=1)]]:
+        with pytest.raises(ServiceError):
+            _admitted_release(sources, preview)

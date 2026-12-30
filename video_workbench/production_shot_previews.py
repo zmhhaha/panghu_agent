@@ -353,6 +353,7 @@ class ProductionShotPreviews:
 
     @staticmethod
     def _update_staged_assessment(run, index, state, preview):
+        state.update(gpu_render_client.public_failure(preview))
         binding = preview_binding(run, index)
         if binding:
             state['staged_review'], _ = assess_preview(binding, preview)
@@ -471,6 +472,7 @@ class ProductionShotPreviews:
             if not state.get('revision_attempt_id') and not self._reserve_revision(run, item, first, observations, key):
                 return False
             second = self.reserve(run, index, first['version_id'], baseline=first['id'], repair=repair)
+            state.update(gpu_render_client.public_failure(second))
             state.update(status='comparing', revised_preview_id=second['id'], repaired_layer=repair['layer_id'])
             if second['status'] not in TERMINAL:
                 return True
@@ -602,6 +604,7 @@ class ProductionShotPreviews:
                 raise ServiceError('staged_preview_binding_invalid', 409)
         else:
             second = retained if retained is not None else self.reserve(run, index, new_version, baseline=baseline)
+        state.update(gpu_render_client.public_failure(second))
         state.update(status='comparing', revised_preview_id=second['id'])
         if revised_assessment is not None:
             state['revised_staged_review'] = revised_assessment

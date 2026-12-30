@@ -305,3 +305,46 @@ def test_full_packet_mismatch_never_falls_back_or_publishes(whole):
     assert p.saved()['stop_proven'] and not p.env.renderer.calls
     with pytest.raises(ServiceError):
         p.env.creation.video(OWNER, p.row['id'])
+
+
+FAILURE = dict(schema='video.render-failure.v1', code='film_capture_repeat_mismatch', stage='capture',
+               frame=1217, comparison='repeat', changed_pixels=1928, max_delta=222)
+
+
+def test_preview_failure_survives_server_fallback_and_stays_bounded(preview):
+    from video_workbench.production_local_preview import public
+    p = preview
+    p.replies.append(dict(p.job, state='failed', error='render_failed',
+                          diagnostic=dict(FAILURE, stderr='private payload', image='private bytes')))
+    p.run()
+    saved = p.saved()
+    assert 'private' not in json.dumps(saved)
+    assert saved['status'] == 'reviewing' and p.arm == ['preview']
+    detail = dict(error='render_failed', diagnostic=FAILURE, job_id=p.job['job_id'])
+    assert public(saved)['gpu_failure'] == detail
+    state = {}
+    shots.ProductionShotPreviews._update_staged_assessment({}, 0, state, saved)
+    assert state['gpu_failure'] == detail
+    assert 'gpu_render' not in public(saved)
+
+
+@pytest.mark.parametrize('unsafe', [
+    dict(frame=-1), dict(frame=True), dict(frame=14400), dict(comparison='other'),
+    dict(stage='unknown'), dict(max_delta=256), dict(changed_pixels=2073601), dict(code='unsafe/path'),
+])
+def test_invalid_diagnostic_does_not_block_server_fallback(preview, unsafe):
+    p = preview
+    p.replies.append(dict(p.job, state='failed', error='render_failed', diagnostic={**FAILURE, **unsafe}))
+    p.run()
+    assert p.arm == ['preview']
+    assert client.public_failure(p.saved())['gpu_failure'] == dict(job_id=p.job['job_id'], error='render_failed')
+
+
+def test_whole_film_publishes_failure_after_gpu_to_server_recovery(whole):
+    p = whole
+    p.replies.append(dict(p.job, state='failed', error='render_failed', diagnostic=FAILURE))
+    p.env.workflow.tick()
+    item = p.env.creation.get_render(OWNER, p.row['id'])
+    assert item['status'] == 'completed' and 'gpu_render' not in item
+    assert item['gpu_failure'] == dict(error='render_failed', diagnostic=FAILURE, job_id=p.job['job_id'])
+    assert 'gpu_provenance' not in item['result']

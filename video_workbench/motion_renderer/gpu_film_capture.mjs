@@ -5,6 +5,7 @@ import {isAbsolute,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {readFilmBrowserBundle} from './hyperframes_film_browser.mjs';
 import {probeGpuFilmBrowser} from './gpu_film_browser.mjs';
+import {recordFailure} from './film_stability.mjs';
 import {createGpuFilmEncoder,maxFilmFrames} from './gpu_film_stream.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -48,7 +49,7 @@ export async function captureGpuFilm(config,chromium) {
   const {probe,device,gpu_stability}=await probeGpuFilmBrowser({
    verified,chromium,executablePath,hyperFramesDist,frames,
    ...(persistent?{reconstructFromOrdinal:count}:{}),
-   async onFrame(frame,bytes) {
+   async onFrame(frame,bytes,row) {
     const checksum=sha(bytes);
     if(ordinal<count) {
      check(frame===start+ordinal,'film_capture_frame_order');
@@ -57,7 +58,7 @@ export async function captureGpuFilm(config,chromium) {
      samples.push({frame:ordinal,path:'frame-'+String(ordinal).padStart(6,'0')+'.png',
       bytes:bytes.length,sha256:checksum});
     } else {
-     check(frame===repeats[ordinal-count]&&checksum===samples[frame-start].sha256,
+     check(frame===repeats[ordinal-count]&&(row.repeat_difference?.reference_sha256??checksum)===samples[frame-start].sha256,
       'film_capture_repeat_mismatch');
     }
     ordinal++;
@@ -83,5 +84,5 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
  const driver=process.env.PANGHU_LOCAL_PLAYWRIGHT;
  check(driver&&isAbsolute(driver),'gpu_film_local_driver_required');
  const {chromium}=await import(pathToFileURL(driver).href);
- await captureGpuFilm(config,chromium);
+ try{await captureGpuFilm(config,chromium)}catch(error){recordFailure(error);throw error}
 }

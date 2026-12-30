@@ -3,7 +3,8 @@ import {mkdirSync,writeFileSync,readFileSync,lstatSync} from 'node:fs';
 import {resolve,join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
-import {readFilmBrowserBundle,probeFilmBrowser} from './hyperframes_film_browser.mjs';
+import {readFilmBrowserBundle} from './hyperframes_film_browser.mjs';
+import {probeStableBrowser,recordFailure} from './film_stability.mjs';
 import {createFilmPngEncoder,maxFilmFrames} from './hyperframes_film_stream.mjs';
 
 const sha=raw=>createHash('sha256').update(raw).digest('hex');
@@ -46,8 +47,8 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
  try{
  if(streaming)encoder=await createFilmPngEncoder({...streamEncoding,width:verified.config.width,
   height:verified.config.height,frameCount:count});
- probe=await probeFilmBrowser({bundleRoot,expectedBundleSha256,chromium,executablePath,hyperFramesDist,
-  frames:[...frames,...repeats],...(streaming?{reconstructFromOrdinal:count}:{}),async onFrame(frame,bytes){
+ ({probe}=await probeStableBrowser({verified,chromium,executablePath,hyperFramesDist,
+  frames:[...frames,...repeats],...(streaming?{reconstructFromOrdinal:count}:{}),async onFrame(frame,bytes,row){
    const checksum=sha(bytes);
    if(ordinal<count){
     check(frame===start+ordinal,'film_capture_frame_order');total+=bytes.length;
@@ -55,9 +56,9 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
     const path='frame-'+String(ordinal).padStart(6,'0')+'.png';
     if(streaming)await encoder.write(bytes);else writeFileSync(join(framesRoot,path),bytes,{flag:'wx'});
     samples.push({frame:ordinal,path,bytes:bytes.length,sha256:checksum});
-   }else check(frame===repeats[ordinal-count]&&checksum===samples[frame-start].sha256,'film_capture_repeat_mismatch');
+   }else check(frame===repeats[ordinal-count]&&(row.repeat_difference?.reference_sha256??checksum)===samples[frame-start].sha256,'film_capture_repeat_mismatch');
    ordinal++;
-  }});
+  }}));
  if(streaming)storage=await encoder.finish();
  }catch(error){await encoder?.abort();throw error;}
  check(ordinal===count+repeats.length&&samples.length===count,'film_capture_incomplete');
@@ -75,6 +76,7 @@ export async function captureFilmFrames({bundleRoot,expectedBundleSha256,framesR
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
  const config=JSON.parse(readFileSync(process.argv[2],'utf8'));
  const {chromium}=await import(config.playwright_module||'playwright-core');
- const receipt=await captureFilmFrames({...config,chromium});
+ let receipt;
+ try{receipt=await captureFilmFrames({...config,chromium})}catch(error){recordFailure(error);throw error}
  process.stdout.write(JSON.stringify(receipt));
 }
