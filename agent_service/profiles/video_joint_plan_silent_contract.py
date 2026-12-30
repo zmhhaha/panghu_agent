@@ -5,6 +5,7 @@ from itertools import groupby
 import re
 
 from ..video_shot_objective import validate_spatial_review
+from . import video_python2d_contract as python2d
 from .video_explanation_contract import _fields, _require, _strings, _text
 from .video_joint_plan_staged_scenes import (
     MAX_PRODUCTION_SCENES, MAX_STORYBOARD_SHOTS, _scene_options, _shot_selections,
@@ -14,6 +15,7 @@ from .video_joint_plan_staged_scenes import (
 FPS = 24
 MAX_FRAMES = 300 * FPS
 SILENT_TECHNICAL_RESULT_SCHEMA = 'video-joint-plan-silent-technical-result.v1'
+SILENT_PREFAB_RESULT_SCHEMA = 'video-joint-plan-silent-technical-result.v2'
 SKIPPED_NARRATION = dict(status='skipped', reason='silent_brief')
 SILENT_IMPLEMENTATION_MAX_CHARS = 800
 _ID = re.compile('[a-z][a-z0-9_-]{0,39}')
@@ -132,27 +134,66 @@ def silent_production_groups(technical, board, planning, read_packages):
     return selections, projected
 
 
-def validate_silent_technical_resources(placements, goals, board, groups, *, manim):
+def silent_resource_node(row, goal):
+    """Project a validated goal into a definition. The handoff owns its scene and clock."""
+    # Legacy v1 goals were strings and described only Manim.
+    if type(goal) is str:
+        goal = dict(producer='manim', objective=goal)
+    producer = goal['producer']
+    if producer == python2d.PRODUCER:
+        inputs = dict(recipe=goal['recipe'])
+        capabilities = list(python2d.CAPABILITIES)
+    else:
+        inputs = dict(resource_authoring=dict(kind='manim', width=640, height=360,
+            frame_count=row['frame_count'], global_start_frame=0, seed=0))
+        capabilities = ['manim']
+    return dict(id=row['resource_id'], kind='animation', producer=producer,
+                objective=goal['objective'], inputs=inputs, dependencies=[],
+                required_capabilities=capabilities, key_effects=[])
+
+
+def validate_silent_technical_resources(placements, goals, board, groups, *, manim, python2d_offer=None):
     """Bind every proposed resource to an admitted producer and a shot interval."""
     code = 'joint_plan_silent_resource_placement_invalid'
-    _require(type(placements) is list and len(placements) <= 32 and (manim or not placements)
+    prefabs = python2d_offer is not None
+    _require(type(placements) is list and len(placements) <= (16 if prefabs else 32)
+             and (manim or prefabs or not placements)
              and type(goals) is dict and len(goals) == len(placements), code)
     lengths = {row['shot_id']: row['end_frame'] - row['start_frame'] for row in board['shots']}
-    seen = set()
+    seen, assets = set(), []
     for row in placements:
         _fields(row, {'resource_id', 'shot_id', 'start_frame', 'frame_count'})
         resource_id = row['resource_id']
         _identify(resource_id, seen, code)
         _require(resource_id in goals and type(row['shot_id']) is str and row['shot_id'] in lengths, code)
         start, count = row['start_frame'], row['frame_count']
-        _require(type(start) is int and type(count) is int and 1 <= count <= 60, code)
+        _require(type(start) is int and type(count) is int and count >= 1, code)
         _frame_range(start, start + count, lengths[row['shot_id']], code)
-        _text(goals[resource_id], 500, prose=True)
-    asset_counts = {}
-    for row in placements:
-        shot_id = row['shot_id']
-        asset_counts[shot_id] = asset_counts.get(shot_id, 0) + row['frame_count'] + 1
-    _require(sum(asset_counts.values()) <= 126, 'production_run_resource_budget_exceeded')
+        goal = goals[resource_id]
+        if prefabs:
+            _require(type(goal) is dict and goal.get('producer') in ('manim', python2d.PRODUCER)
+                     and not resource_id.startswith('audio_'), code)
+            is_python2d = goal['producer'] == python2d.PRODUCER
+            _fields(goal, {'producer', 'objective'} | ({'recipe'} if is_python2d else set()))
+            _text(goal['objective'], 500, prose=True)
+        else:
+            is_python2d = False
+            _text(goal, 500, prose=True)
+        if is_python2d:
+            node = silent_resource_node(row, goal)
+            node['local_timing'] = dict(fps=FPS, frame_count=count)
+            python2d.validate_node(node, python2d_offer)
+            assets.append((row['shot_id'], python2d.PRODUCER, (count - 1) // python2d.FRAME_CHUNK + 2))
+        else:
+            _require(manim and count <= 60, code)
+            assets.append((row['shot_id'], 'manim', count + 1))
+    if prefabs:
+        _require(sum(row['frame_count'] for row in placements) <= 96, 'production_run_resource_budget_exceeded')
+    else:
+        _require(sum(n for _, _, n in assets) <= 126, 'production_run_resource_budget_exceeded')
     for _, shot_ids, _, _, _ in groups:
-        _require(sum(asset_counts.get(shot_id, 0) for shot_id in shot_ids) <= 63,
-                 'production_run_resource_module_budget_exceeded')
+        slots = sum(n for shot, _, n in assets if shot in shot_ids)
+        if prefabs:
+            producers = {kind for shot, kind, _ in assets if shot in shot_ids}
+            slots += 2 * ('manim' in producers) + (python2d.PRODUCER in producers)
+        _require(slots <= (60 if prefabs else 63), 'production_run_resource_module_budget_exceeded')

@@ -692,14 +692,17 @@ class JointPlanStore:
                        (identity, owner, project_id, version['operation_id'], _json(version)))
             return version
 
-    def _manim_planning_note(self, owner, engines):
+    def _planning_producers(self, owner):
         if self.resource_producer_catalog is None:
-            return ''
+            return []
         from agent_service.profiles.video_resource_plan_mixed_contract import catalogue
         try:
-            producers = catalogue(self.resource_producer_catalog(owner))
+            return catalogue(self.resource_producer_catalog(owner))
         except ServiceError:
-            return ''
+            return []
+
+    @staticmethod
+    def _manim_planning_note(producers, engines):
         for row in producers:
             if (row['id'] == 'manim' and row['kind'] == 'animation'
                     and {'manim', 'transparent-png-sequence', 'local-frame-clock'} <= set(row['capabilities'])):
@@ -795,7 +798,9 @@ class JointPlanStore:
             brief = base_operation['document']['brief']
             user_instruction = base_operation.get('user_instruction', base_operation['document']['instruction'])
         instruction = user_instruction
-        manim_note = self._manim_planning_note(owner, engines) if capabilities is not None else ''
+        producers = self._planning_producers(owner) if capabilities is not None else []
+        manim_note = self._manim_planning_note(producers, engines)
+        python2d_offer = next((row for row in producers if row['id'] == 'python2d'), None)
         if capabilities is not None and type(instruction) is str:
             lines = [f"{row['engine']} ({row['route']}, {'/'.join(row['audio_modes'])}): {', '.join(row['features'])}"
                      for row in capabilities['routes'] if row['engine'] in engines]
@@ -807,6 +812,12 @@ class JointPlanStore:
                 instruction = joined
                 if manim_note and len(instruction) + 1 + len(manim_note) <= 2000:
                     instruction += '\n' + manim_note
+            if python2d_offer:
+                prefab_note = ('Python2D can supply a short transparent layer for evolving silhouettes, '
+                    'masks and particles. Describe the intended change and its timing. '
+                    'The resource planner chooses the backend and placement.')
+                if len(instruction) + 1 + len(prefab_note) <= 2000:
+                    instruction += '\n' + prefab_note
             if motion_tools := capabilities.get('motion_tools'):
                 motion_note = ('Use ' + ' or '.join(motion_tools)
                     + ' where useful for browser motion. Keep it synchronized to the HyperFrames timeline.')
@@ -982,6 +993,10 @@ class JointPlanStore:
                     if locked_facts:
                         silent_brief['locked_facts'] = deepcopy(locked_facts)
                     op['staged']['binding'].update(silent_brief=silent_brief, silent_manim_available=bool(manim_note))
+                    if python2d_offer:
+                        from agent_service.profiles.video_python2d_contract import description
+                        op['staged']['binding']['silent_python2d'] = dict(python2d_offer,
+                            description=description(python2d_offer['limits'], silent=True))
                     op['staged']['silent_version_id'] = str(uuid4())
                     op['output_reserve_bytes'] = SKILL_OUTPUT_RESERVE_BYTES
                 if self.staged_independent_enabled:
@@ -1347,7 +1362,7 @@ class JointPlanStore:
 
     def freeze_staged(self, operation_id, route_bindings):
         from agent_service.profiles.video_joint_plan_staged import (
-            STAGED_INSTRUCTION_REVISION, PROMPT_SHA256S, SILENT_PROMPT_SHA256S,
+            STAGED_INSTRUCTION_REVISION, PROMPT_SHA256S, SILENT_PROMPT_SHA256S, SILENT_PREFAB_PROMPT_SHA256S,
         )
         from agent_service.profiles.video_joint_plan_staged_contract import make_creative_input
 
@@ -1393,7 +1408,8 @@ class JointPlanStore:
                     instruction_revision=STAGED_INSTRUCTION_REVISION, prompt_sha256s=deepcopy(PROMPT_SHA256S),
                     sound_references=sound_references)
                 if 'silent_brief' in staged['binding']:
-                    staged['binding']['silent_prompt_sha256s'] = deepcopy(SILENT_PROMPT_SHA256S)
+                    prompts = SILENT_PREFAB_PROMPT_SHA256S if 'silent_python2d' in staged['binding'] else SILENT_PROMPT_SHA256S
+                    staged['binding']['silent_prompt_sha256s'] = deepcopy(prompts)
                 creative_input = make_creative_input(op['document'], staged['binding'])
                 staged['creative_input_sha256'] = digest(creative_input)
             self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size
@@ -2524,6 +2540,7 @@ class JointPlanStore:
 
     @staticmethod
     def _assemble_silent_candidate(op, checked, evidence):
+        from agent_service.profiles.video_joint_plan_silent_contract import silent_resource_node
         staged = op['staged']
         technical = checked['silent_technical_result']
         content = dict(schema_version=SILENT_INPUT_SCHEMA, project_id=op['project_id'],
@@ -2537,14 +2554,8 @@ class JointPlanStore:
         candidate = make_silent_candidate(content, outputs,
             read_package_sha256s=evidence.get('read_package_sha256s', ()))
         staged['technical_result_sha256'] = digest(technical)
-        nodes = [
-            dict(id=row['resource_id'], kind='animation', producer='manim',
-                 objective=technical['resource_goals'][row['resource_id']],
-                 inputs=dict(resource_authoring=dict(kind='manim', width=640, height=360,
-                     frame_count=row['frame_count'], global_start_frame=0, seed=0)),
-                 dependencies=[], required_capabilities=['manim'], key_effects=[])
-            for row in technical['resource_placements']
-        ]
+        nodes = [silent_resource_node(row, technical['resource_goals'][row['resource_id']])
+                 for row in technical['resource_placements']]
         definitions = (dict(nodes=nodes, budget=dict(max_attempts=len(nodes), max_attempts_per_node=1))
                        if nodes else None)
         return dict(silent_candidate=candidate, silent_input=content, silent_resource_definitions=definitions,

@@ -227,6 +227,10 @@ class FilmCreationStore:
                 envelope_sha256=op.get('generated_resource', {}).get('envelope_sha256'))
         return result
 
+    def register_python2d_resource(self, source, task, output, placement, resource_version_id, *, definition):
+        from .film_python2d_resources import register
+        return register(self.store, source, task, output, placement, resource_version_id, definition)
+
     def register_prepared_resource(self, owner, project_id, output, envelope):
         """Register already verified passive assets; never invoke a producer."""
         from .film_authoring_resources import expected_scope
@@ -278,6 +282,10 @@ class FilmCreationStore:
             require(row is not None and row['owner'] == owner and row['project_id'] == project_id,
                 'film_prepared_resource_not_found', 404)
             record, envelope = json.loads(row['document']), json.loads(row['envelope'])
+            from .film_python2d_resources import SCHEMA as PYTHON2D, restore
+            if record.get('schema') == PYTHON2D:
+                result.append(restore(record, envelope, reference, owner, project_id, frame_count))
+                continue
             output = record['output']
             require(output['resource_version_id'] == reference['resource_version_id']
                 and output['owner'] == owner and output['project_id'] == project_id
@@ -1130,7 +1138,11 @@ class FilmCreationStore:
                 core, drawing_library = _library_block(core, attach_drawing_libraries, caps)
             from .film_authoring_resources import attach_film_resource, merge_film_resources
             merge_film_resources(self.assets, [*self._resource_records(db, owner, resource_dependencies), *prepared])
+            from .film_python2d_resources import SCHEMA as PYTHON2D, attach as attach_python2d
             for resource in prepared:
+                if resource.get('schema') == PYTHON2D:
+                    core = attach_python2d(core, resource)
+                    continue
                 core = attach_film_resource(core, resource['descriptor'], resource['assets'],
                     placement=resource['reference']['placement'],
                     resource_version_id=resource['reference']['resource_version_id'])
@@ -1271,9 +1283,13 @@ class FilmCreationStore:
         if callable(getattr(adapter, 'pin', None)):
             require('library_binding' in op, 'production_skill_batch_required', 409)
         require(not op.get('resource_authoring') or op.get('generated_resource'), 'film_resource_not_ready', 409)
-        producer = op['configuration'].get('resource_authoring', {}).get('producer') \
-            if op.get('generated_resource') or any(not image_reference(ref)
-                for ref in op.get('resource_references', [])) else None
+        placements = [ref['placement'] for ref in op.get('resource_references', []) if not image_reference(ref)]
+        producer = None
+        if op.get('generated_resource') or any(p.get('schema') != 'video.python2d-placement.v1' for p in placements):
+            producer = op['configuration'].get('resource_authoring', {}).get('producer')
+        elif placements:
+            from .python2d_renderer import PRODUCER_REQUIREMENT
+            producer = PRODUCER_REQUIREMENT
         delivery = adapter.freeze(op['owner'], 'video-film-module:' + op['id'], core, core['constraints']['allowed_engines'],
             **({'resource_authoring': producer} if producer else {}),
             **({'drawing_libraries': op['configuration']['runtime_capabilities']['drawing_libraries']}
@@ -1517,22 +1533,32 @@ class FilmCreationStore:
             require(package['engine'] == spatial_offer['intent']['engine']
                 and package['result']['module']['engine'] == spatial_offer['intent']['engine'],
                 'film_creation_rendering_engine_mismatch', 409)
-        selected = {}
+        from .film_python2d_resources import SCHEMA as PYTHON2D, PREFIX as FRAME_PREFIX, HELPER
+        selected, frame_files = {}, set()
         if op.get('resource_references'):
             with self.store.transaction() as db:
                 resources = self._prepared_records(db, op['owner'], op['project_id'], op['resource_references'])
                 selected, _ = self._scene_images(db, op['owner'], op['project_id'], op['film_sha256'],
                                                   op['scene_id'], op['resource_references'])
             for resource in resources:
+                if resource.get('schema') == PYTHON2D:
+                    frame_files.update(resource['assets'])
+                    continue
                 required = {resource['descriptor']['manifest_path'], 'assets/manim_frame_layer.mjs',
                     *(row['path'] for row in resource['descriptor']['manifest']['frames'])}
                 require(required <= set(package['result']['module']['assets']),
                     'film_resource_not_declared_by_module', 409)
+        declared_frames = {name for name in package['result']['module']['assets']
+                           if name.startswith(FRAME_PREFIX) or name == HELPER}
+        require(frame_files <= declared_frames, 'film_resource_not_declared_by_module', 409)
+        require(declared_frames <= frame_files, 'film_python2d_scene_not_authorized', 409)
         declared = {name for name in package['result']['module']['assets'] if name.startswith(PREFIX)}
         require(selected.keys() <= declared, 'film_resource_not_declared_by_module', 409)
         require(declared <= selected.keys(), 'generated_image_scene_not_authorized', 409)
         transition = (package['result'].get('incoming_boundary') or {}).get('transition')
         if transition:
+            require(all(not name.startswith(FRAME_PREFIX) and name != HELPER
+                        for name in transition['module']['assets']), 'film_python2d_scene_not_authorized', 409)
             require(all(not name.startswith(PREFIX) or name in selected
                         for name in transition['module']['assets']), 'generated_image_scene_not_authorized', 409)
         if op.get('generated_resource'):

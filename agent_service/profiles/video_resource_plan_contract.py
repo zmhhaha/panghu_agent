@@ -3,6 +3,7 @@ from copy import deepcopy
 import re
 
 from ..contracts import ServiceError, canonical_bytes, digest
+from . import video_python2d_contract as python2d
 from .video_joint_plan_contract import validate_joint_plan_input, validate_joint_plan_result
 
 
@@ -80,6 +81,8 @@ def catalogue(value):
         require(type(row['limits']) is dict)
         if row['id'] == IMAGE:
             _image_offer(row)
+        elif row['id'] == python2d.PRODUCER:
+            python2d.validate_offer(row)
     require(len(canonical_bytes(value)) <= 128 * 1024, 'resource_planning_catalog_too_large', 413)
     return deepcopy(value)
 
@@ -206,6 +209,9 @@ def _validate_result(result, input_sha256, context, schema):
         require(type(placement) is dict and set(placement) == {'segment_id', 'start_frame'}
             and type(placement['segment_id']) is str and placement['segment_id'] in segments and type(placement['start_frame']) is int
             and 0 <= placement['start_frame'] < 1440, 'resource_planning_placement_invalid')
+        if producer['id'] == python2d.PRODUCER:
+            python2d.validate_node(node, producer)
+            continue
         require(producer['id'] == 'manim', 'resource_planning_producer_contract_unimplemented')
         require(set(node['inputs']) <= {'resource_authoring', 'guidance'}
             and 'resource_authoring' in node['inputs'], 'resource_planning_manim_options_invalid')
@@ -242,11 +248,14 @@ def _validate_result(result, input_sha256, context, schema):
         visited.add(identity)
     for identity in dependencies:
         visit(identity)
-    require(sum(node['inputs']['resource_authoring']['frame_count'] for node in animations) <= 96,
+    require(sum(int(node['local_timing']['frame_count']) for node in animations) <= 96,
         'resource_planning_aggregate_budget_exceeded')
     for segment in segments:
         selected = [node for node in animations if node['placement']['segment_id'] == segment]
-        require(sum(node['inputs']['resource_authoring']['frame_count'] + 1 for node in selected)
-            + (2 if selected else 0) <= 60, 'resource_planning_scene_asset_budget_exceeded')
+        manim = [row['inputs']['resource_authoring']['frame_count'] for row in selected if row['producer'] == 'manim']
+        frames = [row['local_timing']['frame_count'] for row in selected if row['producer'] == python2d.PRODUCER]
+        slots = sum(n + 1 for n in manim) + (2 if manim else 0)
+        slots += sum((n + python2d.FRAME_CHUNK - 1) // python2d.FRAME_CHUNK + 1 for n in frames) + bool(frames)
+        require(slots <= 60, 'resource_planning_scene_asset_budget_exceeded')
     require(len(canonical_bytes(result)) <= OUTPUT_MAX_BYTES, 'resource_planning_output_too_large', 413)
     return deepcopy(result)

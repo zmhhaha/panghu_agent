@@ -1,10 +1,13 @@
 """Exercise the normal HTTP path for a frozen no-narration brief."""
 from copy import deepcopy
+from types import SimpleNamespace
 import pytest
 
 from fastapi.testclient import TestClient
 
-from agent_service.contracts import digest
+from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_joint_plan_staged import technical_task, SILENT_PREFAB_PROMPT_SHA256S, SILENT_PROMPT_SHA256S
+from agent_service.profiles.video_joint_plan_silent_contract import SILENT_PREFAB_RESULT_SCHEMA
 from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
 from agent_service.profiles.video_joint_plan_staged_scenes import visual_setting_sha256
 from test_joint_plan_api import Gateway, start
@@ -15,6 +18,7 @@ from test_staged_silent_candidate import staged
 from video_workbench.app import create_app
 from video_workbench.direction_studio import adopted_direction
 from video_workbench.mixed_rendering import default_choices
+from video_workbench.python2d_renderer import example_recipe
 from video_workbench.staged_silent_candidate import CANDIDATE_SCHEMA, SKIPPED_NARRATION, make_silent_candidate
 
 
@@ -51,6 +55,8 @@ class SilentCreativeGateway(StagedGateway):
         step = document['step']
         creative = document['creative_input']
         assert creative['binding']['silent_brief'] == dict(audio_mode='silent', duration_range_frames=[90, 100])
+        if 'silent_python2d' in creative['binding']:
+            assert 'Python2D can supply' in creative['planning_input']['instruction']
         assert step in {'script', 'storyboard'}
         output = deepcopy(self.outputs[step])
         if step == 'storyboard':
@@ -68,6 +74,20 @@ class SilentTechnicalGateway(StagedGateway):
 
     def collect(self, job_id, input_sha256, document):
         assert input_sha256 == digest(document)
+        binding = document['creative_input']['binding']
+        task = technical_task(document, input_sha256)
+        if 'silent_python2d' in binding:
+            assert binding['silent_prompt_sha256s'] == SILENT_PREFAB_PROMPT_SHA256S
+            assert not binding['silent_manim_available']
+            assert task['silent_prefab_revision'] == SILENT_PREFAB_PROMPT_SHA256S['technical']
+            assert 'resource_goals' in binding['silent_python2d']['description']
+            return dict(deepcopy(self.output), schema_version=SILENT_PREFAB_RESULT_SCHEMA,
+                direction_work=dict(depth='direct', reason='Draw in the shot'),
+                input_sha256=input_sha256, resource_goals=dict(card=dict(producer='python2d',
+                    objective='Highlight the card', recipe=example_recipe(80, 48, 9, backend='skia'))),
+                skill_decisions=[], warnings=[], skill_tool_evidence_sha256='e' * 64)
+        assert binding['silent_prompt_sha256s'] == SILENT_PROMPT_SHA256S
+        assert 'silent_prefab_revision' not in task
         return dict(deepcopy(self.output), schema_version='video-joint-plan-silent-technical-result.v1',
             direction_work=dict(depth='direct',reason='Draw in the shot'),
             input_sha256=input_sha256, resource_placements=[], resource_goals={}, skill_decisions=[],
@@ -76,6 +96,14 @@ class SilentTechnicalGateway(StagedGateway):
 
 @pytest.mark.parametrize('review_enabled', [False, True])
 def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged, env, monkeypatch, tmp_path, review_enabled):
+    _silent_workflow(staged, env, monkeypatch, tmp_path, review_enabled=review_enabled, prefabs=False)
+
+
+def test_silent_brief_automatically_selects_frozen_python2d_offer(staged, env, monkeypatch, tmp_path):
+    _silent_workflow(staged, env, monkeypatch, tmp_path, review_enabled=False, prefabs=True)
+
+
+def _silent_workflow(staged, env, monkeypatch, tmp_path, *, review_enabled, prefabs):
     from test_split_plan_editorial import Reviewer
     reviewer = Reviewer(tmp_path) if review_enabled else None
     content, outputs = staged
@@ -86,13 +114,18 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
     env.facade.identity = env.creation.configuration_sha256
     env.facade.git_preview_available = False
     env.facade.stop = lambda: None
+    def unavailable_manim(owner):
+        raise ServiceError('manim_unavailable', 503)
+    env.facade.preflight_resources = unavailable_manim
+    options = dict(resource_planning_gateway=object(),
+                   python2d_renderer=SimpleNamespace(probe=lambda: None, identity={'test': True})) if prefabs else {}
     app = create_app(db_path=env.store.path, local_mode=True, background=False, motion_enabled=True,
         joint_plan_enabled=True, joint_plan_gateway=legacy, staged_joint_plan_enabled=True,
         staged_creative_gateway=combined, staged_technical_gateway=technical,
         staged_independent_enabled=True, staged_independent_gateway=creative, staged_silent_enabled=True,
         joint_plan_editorial_enabled=review_enabled, joint_plan_editorial_gateway=reviewer,
         production_runs_enabled=True, film_creation=env.facade,
-        trusted_hosts={'testserver'})
+        trusted_hosts={'testserver'}, **options)
     store = app.state.joint_plan_store
     monkeypatch.setattr(store, 'recording_first_enabled', True)
     monkeypatch.setattr(store, '_rendering_capabilities', lambda *_, **__: content['rendering_capabilities'])
@@ -114,6 +147,9 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         origin = start(client, project)
         assert origin.status_code == 202, origin.text
         operation_id = origin.json()['id']
+        # A change to the live catalogue cannot alter this operation's frozen offer.
+        if prefabs:
+            monkeypatch.setattr(store, 'resource_producer_catalog', lambda _: [])
         operation_path = f'/api/v1/joint-plan-operations/{operation_id}/creative-step'
         workflow = app.state.joint_plan_workflow
         workflow.tick()
@@ -146,6 +182,14 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         version_id = version['id']
         stored = store.version(OWNER, version_id)
         candidate = stored['silent_candidate']
+        if prefabs:
+            node, = stored['silent_resource_definitions']['nodes']
+            assert node['producer'] == 'python2d' and node['inputs']['recipe']['backend'] == 'skia'
+            assert node['dependencies'] == []
+            assert candidate['handoff']['resource_placements'][0]['scene_start_frame'] == 28
+            assert stored['resource_planning']['status'] == 'waiting_facts'
+        else:
+            assert stored['silent_resource_definitions'] is None
         assert candidate['schema_version'] == CANDIDATE_SCHEMA
         assert candidate['stages'][1]['result'] == SKIPPED_NARRATION
         assert candidate['handoff']['frame_count'] == 96
@@ -161,6 +205,10 @@ def test_silent_brief_dispatches_visual_steps_and_adopts_the_frozen_film(staged,
         adopted = client.post(path + '/joint-plan/adopt', json=request)
         assert adopted.status_code == 200, adopted.text
         project = client.get(path).json()
+        if prefabs:
+            resource, = project['joint_plan']['resource_plan']['nodes']
+            assert resource['placement'] == dict(scene_id=project['scenes'][0]['id'], start_frame=28)
+            assert resource['local_timing'] == dict(fps=24, frame_count=9)
         assert all(not scene['narration'] for scene in project['scenes'])
         assert project['joint_plan']['direction'] == candidate['handoff']['direction']
         assert project['joint_plan']['direction']['depth'] == 'direct'

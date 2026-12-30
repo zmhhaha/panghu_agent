@@ -92,7 +92,7 @@ class PreviewHost:
     def __init__(self):
         self.resources = {}
 
-    def register_python2d_resource(self, producer, task, output, placement, version):
+    def register_python2d_resource(self, producer, task, output, placement, version, *, definition):
         self.resources[version] = producer, task, output, placement
 
     def export(self, root, version):

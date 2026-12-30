@@ -886,7 +886,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                method_adapter=None, creative_capabilities=None, joint_plan_gateway=None,
                joint_plan_enabled=None, production_runs_enabled=None,
                skill_gateway=None, skill_adapter=None, skill_production=True, film_creation=None,
-               resource_planning_gateway=None, resource_producer_catalog=None,
+               resource_planning_gateway=None, resource_producer_catalog=None, python2d_renderer=None,
                image_reviewer=None, image_producer_options=None,
                refinement_service=None, refinement_enabled=None, scene_space_adapter=None,
                rendering_foundation_enabled=None, evaluation_skills=None, narrative_learning=None,
@@ -1114,10 +1114,11 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
             resource_planning_gateway = ResourcePlanningAgentGateway(
                 owned_resource_planning_client, resource_settings.revision)
     resource_planner = None
+    extra_producers = {}
     if resource_planning_gateway is not None:
         resource_planner = ResourcePlanningCoordinator(joint_plan_store, resource_planning_gateway,
             producer_catalog=resource_producer_catalog or (
-                lambda owner: admitted_resource_producers(film_creation, owner)))
+                lambda owner: admitted_resource_producers(film_creation, owner, extra_producers=extra_producers)))
         joint_plan_store.resource_producer_catalog = resource_planner.producer_catalog
     if joint_plan_editorial_gateway is None:
         editorial_settings = JointPlanEditorialAgentSettings.from_env()
@@ -1248,6 +1249,13 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         film_creation=film_creation, sequence_store=production_sequence_store, scene_space_adapter=scene_space_adapter,
         workspace=production_workspace, resource_prefab_store=production_prefab_store,
         reference_store=production_reference_store, layer_store=production_layer_store)
+    if production_run_store.resource_stage is not None and (
+            python2d_renderer is not None or os.environ.get('VIDEO_PYTHON2D_PREFABS') == '1'):
+        from .python2d_production import create_producer, offer
+        python2d = create_producer(store, runtime=python2d_renderer)
+        if python2d is not None:
+            production_run_store.resource_stage.producers['python2d'] = python2d
+            extra_producers['python2d'] = offer(film_creation, python2d)
     production_animatic_store = ProductionAnimaticStore(store)
     production_run_store.animatic_store = production_animatic_store
     joint_plan_store.animatic_store = production_animatic_store
