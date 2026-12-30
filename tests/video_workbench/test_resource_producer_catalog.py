@@ -2,6 +2,7 @@
 import pytest
 
 from agent_service.contracts import ServiceError
+from agent_service.profiles.video_python2d_contract import CAPABILITIES, default_limits, description
 from video_workbench.resource_producer_catalog import admitted_resource_producers, with_image_producer
 
 
@@ -25,9 +26,10 @@ def extra(identifier='python2d', *, admitted=True, fail=False):
     def provider(owner):
         if fail:
             raise ServiceError('producer_not_ready', 503)
+        limits = default_limits()
         return dict(id=identifier, kind='animation', revision='python2d-1',
-            admitted=admitted, capabilities=['python2d', 'local-frame-clock'],
-            description='Admitted Python2D producer', limits=dict(max_frames=60))
+            admitted=admitted, capabilities=list(CAPABILITIES),
+            description=description(limits), limits=limits)
     return provider
 
 
@@ -80,7 +82,8 @@ def test_extra_admitted_producer_is_offered_with_manim():
     rows = admitted_resource_producers(film, 'owner',
         extra_producers={'python2d': extra()})
     assert [row['id'] for row in rows] == ['manim', 'python2d']
-    assert rows[1]['capabilities'] == ['python2d', 'local-frame-clock']
+    assert rows[1]['capabilities'] == ['python2d', 'transparent-png-sequence', 'local-frame-clock']
+    assert rows[1]['limits']['backends'] == ['pillow', 'skia']
     assert rows[1]['admitted'] is True
     assert rows[0]['limits']['max_frames'] == 60
 
@@ -100,3 +103,9 @@ def test_unready_unadmitted_missing_and_invalid_producers_are_not_offered():
     with pytest.raises(ServiceError, match='resource_producer_admission_duplicate'):
         admitted_resource_producers(film, 'owner',
             extra_producers={'manim': extra('manim')})
+
+
+def test_incomplete_python2d_placeholder_is_not_admitted():
+    def incomplete(owner):
+        return dict(extra()(owner), capabilities=['python2d', 'local-frame-clock'], limits=dict(max_frames=60))
+    assert admitted_resource_producers(None, 'owner', extra_producers={'python2d': incomplete}) == []

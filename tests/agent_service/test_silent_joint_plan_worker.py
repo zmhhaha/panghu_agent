@@ -1,5 +1,6 @@
 """Exercise the silent storyboard and technical planning Worker handoffs."""
 from copy import deepcopy
+import json
 from shutil import copytree
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,8 +12,12 @@ from agent_service.contracts import InlineFile, ServiceError, canonical_bytes, d
 from agent_service.domain_runtime import DomainExecutionProfile
 from agent_service.engines import StopEvidence
 from agent_service.profiles import video_joint_plan_staged as profile
+from agent_service.profiles import video_python2d_contract as py2d
 from agent_service.profiles.video_joint_plan_mixed_contract import planning_method_task
-from agent_service.profiles.video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION
+from agent_service.profiles.video_joint_plan_silent_contract import (
+    SILENT_PREFAB_RESULT_SCHEMA, SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION,
+    validate_silent_technical_resources,
+)
 from agent_service.profiles.video_joint_plan_staged_contract import (
     make_creative_input, make_creative_result, make_creative_step_input, make_technical_input,
     validate_creative_step_result, validate_technical_result,
@@ -24,8 +29,15 @@ from test_joint_plan_profile import document
 from test_joint_plan_staged_scenes import choices
 
 
-@pytest.mark.parametrize('directed', [False, True])
-def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, monkeypatch, directed):
+def prefab(backend='pillow', count=24):
+    limits = dict(py2d.default_limits(), backends=[backend], max_frames=count)
+    return dict(id='python2d', kind='animation', admitted=True, revision='fixture',
+                capabilities=list(py2d.CAPABILITIES), limits=limits,
+                description=py2d.description(limits, silent=True))
+
+
+@pytest.mark.parametrize('directed,backend', [(False, None), (True, None), (True, 'pillow'), (True, 'skia')])
+def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, monkeypatch, directed, backend):
     class FixtureMount:
         def __init__(self, workspace, context):
             self.workspace = workspace
@@ -86,14 +98,16 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
     catalog = freeze_skill_catalog([], recipient_owner='owner', consumer_id='silent-plan',
         task_sha256=digest(planning_method_task(planning)), allowed_engines=planning['allowed_engines'])
     planning['skill_catalog'] = catalog
+    hashes = profile.SILENT_PREFAB_PROMPT_SHA256S if backend else profile.SILENT_PROMPT_SHA256S
     creative = make_creative_input(planning, dict(
         **(dict(direction_prompt_sha256s=profile.DIRECTION_PROMPT_SHA256S,
                 actor_staging_guidance=profile.ACTOR_STAGING_GUIDANCE) if directed else {}),
         instruction_revision=profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION,
         prompt_sha256s=profile._PROMPT_SHA256S_BY_REVISION[profile.VISUAL_CONTINUITY_INSTRUCTION_REVISION],
-        silent_prompt_sha256s=profile.SILENT_PROMPT_SHA256S,
+        silent_prompt_sha256s=hashes,
         silent_brief=dict(audio_mode='silent', duration_range_frames=[48, 48]),
-        silent_manim_available=True,
+        silent_manim_available=not backend,
+        **(dict(silent_python2d=prefab(backend)) if backend else {}),
     ))
     script = dict(summary='水滴带起水波。', understanding_goal='看到水波如何扩散。',
         visual_style='蓝白图解。', continuity='从头到尾保持同一个落点。',
@@ -130,7 +144,8 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         assert ('actor_staging_guidance' in view['binding']) == directed
         assert 'The narration step is skipped.' in prompt and 'visual_beats' in prompt
         assert setting in prompt and canonical_bytes(SKIPPED_NARRATION).decode() in prompt
-        assert view['binding']['silent_prompt_sha256s'] == profile.SILENT_PROMPT_SHA256S
+        assert view['binding']['silent_prompt_sha256s'] == hashes
+        assert 'silent_python2d' not in view['binding']
 
     assert board_task['audio_mode'] == 'silent'
     story = run_worker(profile.CREATIVE_PROFILE, board_task, [storyboard_input], board, inspect_storyboard)
@@ -141,6 +156,13 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
     technical = make_technical_input(creative, full)
     technical_input = InlineFile.from_bytes(profile.TECHNICAL_INPUT_NAME, canonical_bytes(technical))
     tech_task = profile.technical_task(technical, technical_input.sha256)
+    assert ('silent_prefab_revision' in tech_task) == bool(backend)
+    assert profile.SILENT_PROMPT_SHA256S['technical'] == '634026d88b196584e2279f8ae27a9446c8953008853464aa7e5472e56c53acca'
+    changed = dict(tech_task, silent_prefab_revision=profile.SILENT_PREFAB_PROMPT_SHA256S['technical'])
+    if backend:
+        del changed['silent_prefab_revision']
+    with pytest.raises(ServiceError, match='joint_plan_instruction_binding_mismatch'):
+        profile._verify_instruction_binding(creative, changed)
     rendering = choices('html-svg')
     layer_purposes = ['从落点画圆环。', '标出落点位置。', '扩散后保留画面。']
     result = dict(schema_version=SILENT_TECHNICAL_RESULT_SCHEMA, input_sha256=technical_input.sha256,
@@ -155,12 +177,19 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
 
     if directed:
         result['direction_work'] = dict(depth='direct',reason='One ring is enough.')
+    if backend:
+        result['schema_version'] = SILENT_PREFAB_RESULT_SCHEMA
+        result['resource_goals']['wave'] = json.loads(creative['binding']['silent_python2d']['description'].splitlines()[1])
 
     def inspect_technical(prompt, view):
         assert ('direction_work' in prompt) == directed
         assert (profile.ACTOR_STAGING_PROMPT in prompt) == directed
         assert ('actor_staging_guidance' in view['creative_input']['binding']) == directed
-        assert SILENT_TECHNICAL_RESULT_SCHEMA in prompt and technical_input.sha256 in prompt
+        assert result['schema_version'] in prompt and technical_input.sha256 in prompt
+        assert ('silent_python2d.description' in prompt) == bool(backend)
+        if backend:
+            offer = view['creative_input']['binding']['silent_python2d']
+            assert offer == prefab(backend) and 'segment_id' not in offer['description']
         assert 'resource_placements' in prompt and 'relative to the referenced shot' in prompt
         assert view['creative_result']['stages'][1]['result'] == SKIPPED_NARRATION
         assert view['creative_result']['stages'][2]['result'] == board
@@ -178,6 +207,13 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
         validate_technical_result(dict(result, skill_tool_evidence_sha256=evidence['sha256']), technical)
     checked = validate_technical_result(artifact, technical, tool_evidence_sha256=evidence['sha256'])
     assert checked['silent_technical_result'] == artifact
+    if backend:
+        with pytest.raises(ServiceError, match='joint_plan_input_binding_mismatch'):
+            validate_technical_result(dict(artifact, schema_version=SILENT_TECHNICAL_RESULT_SCHEMA), technical)
+        invalid = deepcopy(technical)
+        invalid['creative_input']['binding']['silent_prompt_sha256s'] = profile.SILENT_PROMPT_SHA256S
+        with pytest.raises(ServiceError):
+            profile.technical_task(invalid, digest(invalid))
     if directed:
         assert checked['direction']['plan']['scenes'][0]['shots'] == [dict(at=0,camera='Wide')]
         with pytest.raises(ServiceError, match='joint_plan_direction_depth_mismatch'):
@@ -194,3 +230,36 @@ def test_silent_workers_publish_frozen_visual_and_technical_artifacts(tmp_path, 
             validate_technical_result(invalid, technical)
     with pytest.raises(ServiceError, match='joint_plan_input_binding_mismatch'):
         validate_technical_result(dict(artifact, input_sha256='e' * 64), technical)
+
+
+def test_silent_prefabs_validate_frozen_clock_producer_and_mixed_budget():
+    offer = prefab('skia', 96)
+    goal = json.loads(offer['description'].splitlines()[1])
+    manim = dict(producer='manim', objective='Grow two rings')
+    board = dict(shots=[dict(shot_id=key, start_frame=0, end_frame=120) for key in ('a', 'b')])
+    groups = [(None, [key], None, None, None) for key in ('a', 'b')]
+
+    def check(n, m=0, *, allowed=True, shot='b', recipe=None):
+        rows = [dict(shot_id='a', start_frame=1, frame_count=n, resource_id='wave')]
+        if recipe is None:
+            layer = dict(goal['recipe']['layers'][0], keys=[[0, 0, 0, 1]])
+            recipe = dict(goal['recipe'], frame_count=n, layers=[layer])
+        goals = dict(wave=dict(goal, recipe=recipe))
+        if m:
+            rows.append(dict(shot_id=shot, start_frame=0, frame_count=m, resource_id='rings'))
+            goals.update(rings=manim)
+        validate_silent_technical_resources(rows, goals, board, groups, manim=allowed, python2d_offer=offer)
+
+    check(96, allowed=False)
+    check(48, 48)
+    check(8, 54, shot='a')
+    for n, m, extra, error in [
+        (49, 48, {}, 'resource_budget_exceeded'),
+        (9, 54, dict(shot='a'), 'module_budget_exceeded'),
+        (48, 12, dict(allowed=False), 'resource_placement_invalid'),
+        (35, 0, dict(recipe=goal['recipe']), 'local_timing_invalid'),
+        (36, 0, dict(recipe=dict(goal['recipe'], backend='pillow')), 'python2d_recipe_invalid'),
+        (36, 0, dict(recipe=dict(goal['recipe'], code='no')), 'python2d_recipe_invalid'),
+    ]:
+        with pytest.raises(ServiceError, match=error):
+            check(n, m, **extra)

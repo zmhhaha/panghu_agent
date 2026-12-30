@@ -106,3 +106,36 @@ export function createPython2DFrameLayer({canvas, descriptor, placement, readFra
     },
   };
 }
+
+/** Offline film adapter. Only read batches under the version's own project directory. */
+export async function mountPython2DFrameLayer(canvas, resourceVersionId, placement) {
+  if (typeof resourceVersionId !== 'string' || !SHA256.test(resourceVersionId)) {
+    throw new Error('python2d_resource_invalid');
+  }
+  const base = '/project/assets/python2d/' + resourceVersionId + '/';
+  async function json(name) {
+    const response = await fetch(base + name + '.json');
+    if (!response.ok) throw new Error('python2d_film_asset_missing');
+    return response.json();
+  }
+  const descriptor = await json('manifest');
+  let loaded = -1, batch = null;
+  async function readFrame(local) {
+    const index = Math.floor(local / 8);
+    if (loaded !== index) {
+      loaded = index;
+      batch = json(index);
+    }
+    const rows = await batch;
+    const encoded = rows?.[local % 8];
+    if (!Array.isArray(rows) || typeof encoded !== 'string' || encoded.length > 5592408) {
+      throw new Error('python2d_film_asset_invalid');
+    }
+    return Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+  }
+  const layer = createPython2DFrameLayer({canvas, descriptor, placement, readFrame});
+  return {
+    renderAt(context) { return layer.seek(context.global_frame); },
+    dispose() { layer.dispose(); batch = null; },
+  };
+}

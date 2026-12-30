@@ -10,7 +10,7 @@ WORKDIR /app
 ARG DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian
 RUN sed -i "s|http://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends git openssh-client ffmpeg poppler-utils libpango-1.0-0 libpangoft2-1.0-0 fonts-noto-cjk \
+    && apt-get install -y --no-install-recommends git openssh-client ffmpeg poppler-utils libpango-1.0-0 libpangoft2-1.0-0 fonts-noto-cjk libfontconfig1 libgl1 libegl1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 COPY video_workbench/requirements.txt /app/requirements.txt
 ARG PYPI_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -21,6 +21,11 @@ RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" -r /app/requireme
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin workbench \
     && mkdir /data \
     && chown 10001:10001 /data
+
+# The pinned rendering ABI must not replace the workbench's Pillow/NumPy.
+COPY video_workbench/requirements-python2d-renderer.txt /tmp/python2d-requirements.txt
+RUN python -m pip install --target=/opt/python2d --index-url "${PYPI_INDEX_URL}" \
+    --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/python2d-requirements.txt
 
 # Build context is the repository root; no Agent runtime is started here.
 COPY agent_service /app/agent_service
@@ -35,6 +40,7 @@ LABEL org.opencontainers.image.source="https://github.com/zmhhaha/panghu_agent" 
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 
 USER 10001:10001
+RUN python -c "from video_workbench.python2d_production import PrefabRenderer; PrefabRenderer().probe()"
 VOLUME ["/data"]
 EXPOSE 8089
 CMD ["python", "-m", "video_workbench", "--host", "0.0.0.0", "--port", "8089"]

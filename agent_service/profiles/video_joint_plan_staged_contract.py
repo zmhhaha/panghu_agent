@@ -16,7 +16,7 @@ from .video_joint_plan_recording_contract import (
     CONFIRMED_RECORDING, validate_recording_hint, validate_recording_timeline,
 )
 from .video_joint_plan_silent_contract import (
-    SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION, silent_production_groups,
+    SILENT_PREFAB_RESULT_SCHEMA, SILENT_TECHNICAL_RESULT_SCHEMA, SKIPPED_NARRATION, silent_production_groups,
     validate_silent_brief, validate_silent_storyboard, validate_silent_technical_resources,
 )
 from .video_joint_plan_staged_scenes import adapt_production_scenes, validate_storyboard_shots, visual_setting_sha256
@@ -118,6 +118,10 @@ def validate_creative_input(document):
         validate_silent_brief(binding['silent_brief'])
         _require(type(binding.get('silent_manim_available')) is bool and not binding.get('sound_references'),
                  'joint_plan_silent_brief_required')
+    if 'silent_python2d' in binding:
+        from .video_resource_plan_contract import catalogue
+        offer, = catalogue([binding['silent_python2d']])
+        _require('silent_brief' in binding and offer['id'] == 'python2d', 'joint_plan_creative_binding_invalid')
     if 'direction_prompt_sha256s' in binding:
         _require(binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S
                  and binding.get('instruction_revision') == VISUAL_CONTINUITY_INSTRUCTION_REVISION
@@ -293,6 +297,7 @@ def creative_step_input(creative_input, step):
         binding.pop('director_framing_revision', None)
     if step != 'technical':
         planning.pop('skill_catalog', None)
+        binding.pop('silent_python2d', None)
     return {**_stage_source(creative_input, step), 'planning_input': planning, 'binding': binding}
 
 
@@ -805,7 +810,9 @@ def _validate_silent_technical_result(result, document, *, read_package_sha256s=
         'resource_placements', 'resource_goals', 'skill_decisions', 'warnings', 'skill_tool_evidence_sha256'}
         | ({'direction_work'} if directed else set()))
     evidence = result['skill_tool_evidence_sha256']
-    _require(result['schema_version'] == SILENT_TECHNICAL_RESULT_SCHEMA
+    offer = document['creative_input']['binding'].get('silent_python2d')
+    schema = SILENT_PREFAB_RESULT_SCHEMA if offer is not None else SILENT_TECHNICAL_RESULT_SCHEMA
+    _require(result['schema_version'] == schema
              and result['input_sha256'] == digest(document), 'joint_plan_input_binding_mismatch')
     _require(type(evidence) is str and re.fullmatch('[0-9a-f]{64}', evidence)
              and (tool_evidence_sha256 is None or evidence == tool_evidence_sha256),
@@ -817,7 +824,7 @@ def _validate_silent_technical_result(result, document, *, read_package_sha256s=
     reads = set(read_package_sha256s or ())
     _, groups = silent_production_groups(result, board, planning, reads)
     validate_silent_technical_resources(result['resource_placements'], result['resource_goals'], board, groups,
-        manim=source['binding']['silent_manim_available'])
+        manim=source['binding']['silent_manim_available'], python2d_offer=offer)
     _strings(result['warnings'], 0, 30, 1000, prose=True)
     scenes = [dict(shot_ids=ids, scene_segment_id='shot-' + digest(dict(segment_id=segment, shot_ids=ids))[:32],
                    options=options)

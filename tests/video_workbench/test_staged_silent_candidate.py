@@ -156,6 +156,25 @@ def test_changed_predecessor_or_handoff_receipt_cannot_validate(staged):
         validate_silent_candidate(altered, content)
 
 
+@pytest.mark.parametrize('backend', ['pillow', 'skia'])
+def test_silent_explicit_python2d_uses_frozen_shot_without_audio(staged, backend):
+    from video_workbench.python2d_resource import plan_node
+    content, outputs = staged
+    candidate = make_silent_candidate(content, outputs)
+    place, = candidate['handoff']['resource_placements']
+    recipe = dict(schema='video.python2d-recipe.v1', backend=backend, width=160, height=90, fps=24,
+                  frame_count=9, seed=7, layers=[dict(kind='stroke', width=2, points=[[8, 8], [30, 48]],
+                      color=[25, 150, 80, 224], keys=[[0, 0, 0, 0], [8, 10, 0, 1]])])
+    node = plan_node('card', place['scene_id'], recipe, 'Hold the mark', start_frame=28)
+    definitions = dict(nodes=[node], budget=dict(max_attempts=1, max_attempts_per_node=1))
+    plan = plan_silent_resources(candidate, content, definitions, deadline_at=300)
+    actual, = plan['nodes']
+    assert actual == node and actual['dependencies'] == []
+    node['inputs']['recipe']['frame_count'] = 10
+    with pytest.raises(ServiceError, match='production_resource_local_clock_required'):
+        plan_silent_resources(candidate, content, definitions, deadline_at=300)
+
+
 def test_silent_resource_graph_uses_the_frozen_shot_interval(staged):
     content, outputs = staged
     candidate = make_silent_candidate(content, outputs)

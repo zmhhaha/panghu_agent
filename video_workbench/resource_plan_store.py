@@ -174,6 +174,7 @@ class ResourcePlanStore:
             hit = db.execute("""SELECT p.operation_id FROM resource_plans p, json_each(p.document,'$.nodes') n
                 WHERE p.owner=? AND p.project_id=? AND p.operation_id<>?
                 AND json_extract(n.value,'$.output.source_task_id')=?
+                AND json_extract(n.value,'$.task.operation_id')=p.operation_id
                 AND json_extract(n.value,'$.status')='completed' LIMIT 1""",
                 (owner, current['project_id'], operation_id, task_id)).fetchone()
             if not hit:

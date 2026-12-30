@@ -63,6 +63,7 @@ SOURCE_FILES = frozenset({
     'video_workbench/motion_review.py', 'video_workbench/motion_demo.py',
     'video_workbench/motion_renderer/job.py',
     'video_workbench/requirements.txt',
+    'video_workbench/requirements-python2d-renderer.txt',
     'video_workbench/web/index.html', 'video_workbench/web/app.mjs',
     'video_workbench/web/model.mjs', 'video_workbench/web/styles.css',
     'video_workbench/web/duration.mjs',
@@ -167,6 +168,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'agent_service/profiles/video_reference_learning.py',
     'agent_service/profiles/video_resource_plan.py',
     'agent_service/profiles/video_resource_plan_contract.py',
+    'agent_service/profiles/video_python2d_contract.py',
     'agent_service/profiles/video_resource_plan_mixed.py',
     'agent_service/profiles/video_resource_plan_mixed_contract.py',
     'agent_service/reference_learning_tools.py',
@@ -259,6 +261,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/evaluation_skill_delivery.py',
     'video_workbench/film_appearance_context.py',
     'video_workbench/film_authoring_resources.py',
+    'video_workbench/film_python2d_resources.py',
     'video_workbench/film_composition_library.py',
     'video_workbench/film_pose_library.py',
     'agent_service/film_pose.py',
@@ -420,6 +423,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/project_lifecycle.py',
     'video_workbench/python2d_renderer.py',
     'video_workbench/python2d_resource.py',
+    'video_workbench/python2d_production.py',
     'video_workbench/recording_adoption.py',
     'video_workbench/recording_evidence.py',
     'video_workbench/remote_reference_media.py',
@@ -534,7 +538,7 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'agent_service/resources/evaluation-skills-v1/video-learning-review/provenance.json',
     'agent_service/resources/evaluation-skills-v1/video-learning-review/references/guidance.md',
 })
-MAX_CONTEXT_BYTES = 8 * 1024 * 1024
+MAX_CONTEXT_BYTES = 10 * 1024 * 1024
 LABEL_PREFIX = 'video-workbench.panghuer.top/'
 
 

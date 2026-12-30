@@ -137,6 +137,13 @@ def test_python2d_preview_layer_is_packaged_and_checked_by_docker(source, tmp_pa
     with tarfile.open(destination) as archive:
         assert archive.extractfile(name).read() == (builder.ROOT / name).read_bytes()
         dockerfile = archive.extractfile(builder.DOCKERFILE).read().decode('utf-8')
+        for required in ('video_workbench/python2d_production.py',
+                         'video_workbench/film_python2d_resources.py',
+                         'video_workbench/requirements-python2d-renderer.txt',
+                         'agent_service/profiles/video_python2d_contract.py'):
+            assert archive.extractfile(required).read() == (builder.ROOT / required).read_bytes()
+        assert '--target=/opt/python2d' in dockerfile
+        assert dockerfile.index('USER 10001:10001') < dockerfile.index('PrefabRenderer().probe()')
         # Execute the actual image guard against the packaged source, then prove
         # an incomplete incremental context fails before a release is built.
         guard = next(line for line in dockerfile.splitlines()

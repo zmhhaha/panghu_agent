@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 
 from agent_service.contracts import ServiceError, digest
+from agent_service.profiles.video_python2d_contract import FRAME_CHUNK, MAX_FRAMES as PYTHON2D_FRAMES
 from .audio_store import narration_binding
 from .film_authoring_resources import expected_scope
 from .generated_image_placement import freeze_placements, validate_placements
@@ -288,7 +289,11 @@ class ProductionResourceStage:
                 manim.append(node['inputs']['resource_authoring'])
             else:
                 from .python2d_resource import validate_inputs
-                python2d.append(validate_inputs(node['inputs'], node['local_timing']))
+                recipe = validate_inputs(node['inputs'], node['local_timing'])
+                preflight = getattr(getattr(producers['python2d'], 'renderer', None), 'preflight', None)
+                if preflight is not None:
+                    preflight(recipe)
+                python2d.append(recipe)
         if python2d:
             from .python2d_resource import MAX_PIXELS
             require(sum(r['width'] * r['height'] * r['frame_count'] for r in python2d) <= MAX_PIXELS,
@@ -299,16 +304,27 @@ class ProductionResourceStage:
                 return 0
             return 1 + ('depth' in node['inputs'].get('postprocess', ()))
 
+        def python2d_files(nodes):
+            # Each group of 8 transparent PNG frames shares one bundle.
+            counts = [n['local_timing']['frame_count'] for n in nodes if n['producer'] == 'python2d']
+            return sum((count + FRAME_CHUNK - 1) // FRAME_CHUNK + 1 for count in counts) + bool(counts)
+
         for scene_id in {s for node in request['nodes'] for s in scene_ids(node)}:
             selected = [node['inputs']['resource_authoring'] for node in request['nodes']
                 if node['producer'] == 'manim' and node['placement']['scene_id'] == scene_id]
-            count = sum(image_files(n) for n in request['nodes'] if scene_id in scene_ids(n))
+            local = [n for n in request['nodes'] if scene_id in scene_ids(n)]
+            count = sum(image_files(n) for n in local) + python2d_files(local)
             require(sum(row['frame_count'] + 1 for row in selected) + (1 if selected else 0) + count <= 64,
                 'production_run_resource_module_budget_exceeded', 413)
         require(sum(row['width'] * row['height'] * row['frame_count'] * 4 for row in manim) <= MAX_DECODED_BYTES
             and sum(row['frame_count'] + 1 for row in manim) + (2 if manim else 0) + len(caps['assets'])
-            + sum(image_files(n) for n in request['nodes']) <= 128,
+            + sum(image_files(n) for n in request['nodes']) + python2d_files(request['nodes']) <= 128,
             'production_run_resource_budget_exceeded', 413)
+
+        # The standalone pilot has no business store and keeps its own pixel ceiling.
+        if python2d and self.business is not None:
+            require(sum(r['frame_count'] for r in manim + python2d) <= PYTHON2D_FRAMES,
+                    'production_run_resource_budget_exceeded', 413)
 
     def ensure(self, run):
         registration = run['resource_plan_registration']
@@ -448,7 +464,8 @@ class ProductionResourceStage:
                 row = rows[placement['scene_id']]
                 request = node['task']
                 require(request['project_id'] == run['project_id'] and request['owner'] == run['owner']
-                        and request['operation_id'] == run['id'] and request['node_id'] == definition['id']
+                        and request['operation_id'] == node.get('reused_from_operation_id', run['id'])
+                        and request['node_id'] == definition['id']
                         and request['task_id'] == output['source_task_id'],
                         'production_resource_producer_binding_mismatch', 409)
                 verified = {key: output[key] for key in ('content', 'local_timing', 'capabilities', 'key_effects')}
@@ -456,7 +473,7 @@ class ProductionResourceStage:
                 frozen = placement_for(verified['content']['descriptor'], placement.get('start_frame', 0),
                                        row, run['film']['total_seconds'])
                 self.film_creation.register_python2d_resource(source, request, verified, frozen,
-                                                              output['resource_version_id'])
+                                                              output['resource_version_id'], definition=definition)
                 result[placement['scene_id']].append(dict(resource_version_id=output['resource_version_id'],
                                                           placement=frozen))
                 continue
@@ -509,14 +526,14 @@ class ProductionResourceStage:
     def _reuse_prefabs(self, run, view, permitted):
         _, cache_key = self._prefab_keys(run, view)
         for key, node in view['nodes'].items():
-            if (node['status'] != 'queued' or node['definition']['producer'] != 'manim'
+            if (node['status'] != 'queued' or node['definition']['producer'] not in ('manim', 'python2d')
                     or (permitted is not None and key not in permitted)
                     or any(view['nodes'][dep]['status'] != 'completed'
                            for dep in node['definition']['dependencies'])):
                 continue
             existing = self.prefab_store.find(run['owner'], run['project_id'], cache_key(key))
             if existing:
-                producer = self._producers(run['owner'])['manim']
+                producer = self._producers(run['owner'])[node['definition']['producer']]
                 self.ledger.reuse_verified(run['owner'], run['id'], key, existing['output'],
                     producer.capabilities(), producer)
 

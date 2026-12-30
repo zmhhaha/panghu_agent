@@ -20,7 +20,7 @@ from .video_joint_plan_mixed import (
     BUNDLE_MANIFEST_SHA256, BUNDLE_REVISION, RESULT_NAME as TECHNICAL_RESULT_NAME, verified_bundle,
 )
 from .video_joint_plan_mixed_contract import OBJECTIVE_PROMPT, OUTPUT_MAX_BYTES
-from .video_joint_plan_silent_contract import SILENT_TECHNICAL_RESULT_SCHEMA
+from .video_joint_plan_silent_contract import SILENT_PREFAB_RESULT_SCHEMA, SILENT_TECHNICAL_RESULT_SCHEMA
 from .video_joint_plan_recording_contract import CONFIRMED_RECORDING, stamp_recording_cue_times
 from .video_joint_plan_direction import (
     ACTOR_STAGING_GUIDANCE, ACTOR_STAGING_PROMPT,
@@ -235,12 +235,12 @@ _SILENT_STORYBOARD_PROMPT = (
     'and give a reason for each key shot.'
 )
 
-_SILENT_TECHNICAL_PROMPT = (
+_SILENT_TECHNICAL_BASE = (
     'Read the frozen technical input with read_inputs. This film has no narration. Preserve every '
     'shot and visual cue from creative_result.stages exactly. Write one JSON object to output.json '
     'in the project language. Return exactly schema_version, input_sha256, shot_selections, '
     'scene_groups, resource_placements, resource_goals, skill_decisions and warnings. Use '
-    + SILENT_TECHNICAL_RESULT_SCHEMA + ' and copy the technical task SHA-256 as input_sha256. '
+    '%s and copy the technical task SHA-256 as input_sha256. '
     'Per shot return {shot_id,rendering_choices,layers,resource_needs,implementation} in board order. '
     'Rendering choices are {schema:"video.rendering-choices.v1",preferred_engine,options:[spatial '
     'rendering intent objects]}. Each layer is {engine,purpose}. Choose only engines and features '
@@ -250,7 +250,11 @@ _SILENT_TECHNICAL_PROMPT = (
     'Use null for original implementation or a read case used by a key shot. At most one '
     'skill_search and three skill_read calls total. Account for actually read Skill roots with '
     '{package_sha256,action,reason,shot_ids}, actions apply, adapt or reject. Rejections have '
-    'empty shot_ids. Only if binding.silent_manim_available is true, add optional pre-rendered '
+    'empty shot_ids. '
+)
+
+_SILENT_TECHNICAL_PROMPT = _SILENT_TECHNICAL_BASE % SILENT_TECHNICAL_RESULT_SCHEMA + (
+    'Only if binding.silent_manim_available is true, add optional pre-rendered '
     'Manim resources as {resource_id,shot_id,start_frame,frame_count}. The frame range is relative '
     'to the referenced shot with 1–60 frames within its length. Count one asset per frame plus '
     'one per resource. The total is at most 63 assets per production scene and 126 per film. '
@@ -258,9 +262,23 @@ _SILENT_TECHNICAL_PROMPT = (
     'resource_goals when unused. Never claim resources or previews already exist.'
 )
 
+_SILENT_PREFAB_PROMPT = _SILENT_TECHNICAL_BASE % SILENT_PREFAB_RESULT_SCHEMA + (
+    'Optionally plan up to 16 transparent animation layers. These are resources, never rendering '
+    'engines. Each resource_placements entry is {resource_id,shot_id,start_frame,frame_count}. '
+    'The frame range is relative to the referenced shot and must fit inside it. Use unique lowercase '
+    'resource IDs without the audio_ prefix. For each ID, resource_goals maps it to one object with a '
+    'concrete visible objective. For Python2D use {producer:"python2d",objective,recipe} following '
+    'creative_input.binding.silent_python2d.description and its frozen limits. Only when '
+    'creative_input.binding.silent_manim_available is true, you may also use '
+    '{producer:"manim",objective} for 1–60 frames. Return empty resource_placements and '
+    'resource_goals when unused. Never claim resources or previews already exist.'
+)
+
 SILENT_PROMPT_SHA256S = dict(script=digest(_SILENT_SCRIPT_PROMPT),
     storyboard=digest(dict(prompt=_SILENT_STORYBOARD_PROMPT, continuity=_VISUAL_CONTINUITY_GUIDANCE)),
     technical=digest(dict(prompt=_SILENT_TECHNICAL_PROMPT, continuity=_TECHNICAL_CONTINUITY_GUIDANCE)))
+SILENT_PREFAB_PROMPT_SHA256S = dict(SILENT_PROMPT_SHA256S,
+    technical=digest(dict(prompt=_SILENT_PREFAB_PROMPT, continuity=_TECHNICAL_CONTINUITY_GUIDANCE)))
 
 _TECHNICAL_SHOT_FIELDS = (
     'Call read_inputs to read the frozen technical input with creative_input.planning_input and '
@@ -386,8 +404,11 @@ def _verify_instruction_binding(creative_input, task):
     require(('direction_revision' in task) == ('direction_prompt_sha256s' in binding)
             and ('direction_revision' not in task or binding['direction_prompt_sha256s'] == DIRECTION_PROMPT_SHA256S),
             'joint_plan_instruction_binding_mismatch')
+    prefabs = 'silent_python2d' in binding
+    prompts = SILENT_PREFAB_PROMPT_SHA256S if prefabs else SILENT_PROMPT_SHA256S
     require(silent == (task.get('audio_mode') == 'silent')
-        and (not silent or binding.get('silent_prompt_sha256s') == SILENT_PROMPT_SHA256S),
+        and (not silent or binding.get('silent_prompt_sha256s') == prompts)
+        and ('planning_input_sha256' not in task or ('silent_prefab_revision' in task) == prefabs),
         'joint_plan_instruction_binding_mismatch')
     require(task.get('timing_source') == binding.get('timing_source')
         and ('timing_source' not in task or binding.get('recording_prompt_sha256s') == RECORDING_PROMPT_SHA256S),
@@ -498,7 +519,11 @@ def creative_step_task(document, input_sha256):
 
 
 def _validate_technical_task(task):
-    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'}, optional=('audio_mode', 'technical_visibility_revision'))
+    _validate_task_fields(task, {'input_sha256', 'planning_input_sha256'},
+                          optional=('audio_mode', 'technical_visibility_revision', 'silent_prefab_revision'))
+    if 'silent_prefab_revision' in task:
+        require(task['silent_prefab_revision'] == SILENT_PREFAB_PROMPT_SHA256S['technical']
+                and task.get('audio_mode') == 'silent', 'joint_plan_instruction_binding_mismatch')
     if 'technical_visibility_revision' in task:
         require(task['technical_visibility_revision'] == TECHNICAL_VISIBILITY_REVISION
                 and 'direction_revision' in task,
@@ -514,6 +539,10 @@ def technical_task(document, input_sha256):
     _add_instruction_revision(task, binding)
     if 'silent_brief' in binding:
         task['audio_mode'] = 'silent'
+    if 'silent_python2d' in binding:
+        require(binding.get('silent_prompt_sha256s') == SILENT_PREFAB_PROMPT_SHA256S,
+                'joint_plan_instruction_binding_mismatch')
+        task['silent_prefab_revision'] = SILENT_PREFAB_PROMPT_SHA256S['technical']
     if 'technical_binding' in document:
         task.update(document['technical_binding'])
     _validate_technical_task(task)
@@ -1028,7 +1057,7 @@ class VideoJointPlanTechnicalProfile:
         visibility = ('\n' + TECHNICAL_VISIBILITY_GUIDANCE
                       if 'technical_visibility_revision' in task else '')
         if task.get('audio_mode') == 'silent':
-            prompt = _SILENT_TECHNICAL_PROMPT
+            prompt = _SILENT_PREFAB_PROMPT if 'silent_prefab_revision' in task else _SILENT_TECHNICAL_PROMPT
             if extra:
                 prompt = prompt.replace('input_sha256, shot_selections,', 'input_sha256, direction_work, shot_selections,')
             return (prompt + '\n' + _TECHNICAL_CONTINUITY_GUIDANCE + extra

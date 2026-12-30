@@ -1,0 +1,14 @@
+# Apply as a strategic merge patch only after the matching planning workers are ready.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: video-workbench
+  namespace: video-workbench
+spec:
+  template:
+    spec:
+      containers:
+        - name: workbench
+          env:
+            - name: VIDEO_PYTHON2D_PREFABS
+              value: "1"

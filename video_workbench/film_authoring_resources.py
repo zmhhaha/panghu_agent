@@ -136,8 +136,14 @@ def attach_film_resource(core, descriptor, assets, *, placement=None, resource_v
 
 def merge_film_resources(runtime_assets, records):
     """Check total decoded bytes and final film inventory across all resources."""
+    from .film_python2d_resources import SCHEMA as PYTHON2D
     resources, helpers, seen = [], {}, set()
     for record in records:
+        if record.get('schema') == PYTHON2D:
+            for key, raw in record['assets'].items():
+                require(helpers.get(key, raw) == raw, 'film_resource_asset_collision', 409)
+                helpers[key] = raw
+            continue
         envelope, image = record['envelope'], record['image']
         identity = (envelope['sha256'], image)
         if identity in seen:
