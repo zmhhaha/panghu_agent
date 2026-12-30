@@ -1,4 +1,6 @@
 import {renderAestheticReview} from './aesthetic-review.mjs';
+import {mountCraft} from './visual-craft.mjs';
+import {mountSeries} from './picture-series.mjs';
 import {PICTURE_API, MAX_REFERENCE_BYTES, buildPictureProject, buildPictureExperiment, buildPictureAnimation, validateReferenceFile,
   pictureAssetUrl, pictureCandidates, latestPictureExperiment, pictureProjectState, pictureState,
   pictureIsActive, pictureDefaultCandidate, pictureCandidateRole,
@@ -617,6 +619,8 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
   storage = browserStorage(), uuid, schedule, unschedule, URLObject = globalThis.URL,
   location = doc.defaultView?.location, history = doc.defaultView?.history} = {}) {
   const $ = id => doc.getElementById(id), app = $('picture-library-app'); if (!app) return null;
+  const craft = mountCraft(doc, false);
+  const series = mountSeries(doc, fetcher);
   let formMode = null, shown = 'home', selectedId = null, transferCandidateId = null, transferProjectId = null, animationCandidateId = null, previewUrl = null, detailSignature = '', referencesSignature = '', cardsSignature = '', controller;
   let renderedOwner = null, selectedReference = null, searchTimer, referenceSearchTimer;
   const search = $('picture-search'), referenceSearch = $('picture-reference-search'), referenceSelect = $('picture-saved-reference');
@@ -681,7 +685,13 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     const signature = JSON.stringify([owner, projects]);
     if (signature !== cardsSignature) {
       cardsSignature = signature;
-      $('picture-cards').replaceChildren(...projects.map(project => renderPictureCard(doc, project, {root, onOpen: openDetail})));
+      series?.owner(owner);
+      $('picture-cards').replaceChildren(...projects.map(project => {
+        const card = renderPictureCard(doc, project, {root, onOpen: openDetail});
+        const url = pictureImageUrl(pictureDefaultCandidate(project), project, root) ?? pictureAssetUrl(project.preview_url, root);
+        if (url) series?.choose(card, project, url);
+        return card;
+      }));
     }
     $('picture-count').textContent = catalog ? total + (query ? ' 个匹配项目' : ' 个学习项目') : '';
     $('picture-empty').hidden = !catalog || Boolean(query) || libraryCount > 0;
@@ -752,6 +762,7 @@ export function mountPictureLibrary(doc, {root = new URL('./', globalThis.locati
     if (mode === 'transfer' && !pictureCanTransfer(approved, controller.state.detail, root)) return;
     transferCandidateId = approved?.id ?? null; transferProjectId = approved ? controller.state.detail.id : null;
     formMode = mode; clearPreview(); $('picture-form').reset(); $('picture-reference-preview').replaceChildren(); $('picture-reference-preview').hidden = true;
+    craft?.(!mode);
     selectedReference = null; referenceSelect.value = '';
     $('picture-new-fields').hidden = Boolean(mode); $('picture-feedback-label').hidden = !mode || ['retry', 'transfer'].includes(mode);
     $('picture-transfer-fields').hidden = mode !== 'transfer';

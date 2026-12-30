@@ -415,10 +415,12 @@ function mount(doc) {
     return links;
   }
 
-  function candidateAction(source, candidate, title = false) {
-    const action = library === 'script' ? '生成改稿对照' : '生成剪辑对照';
+  function candidateAction(source, candidate, title = false, visualExperiment = '') {
+    const action = visualExperiment ? (library === 'script' ? '用两种视觉隐喻改稿' : '用连续帧验证镜头语言')
+      : (library === 'script' ? '生成改稿对照' : '生成剪辑对照');
     return button(title ? action + ' · ' + candidate.title : action, () => mutate(
-      () => request(root + '/validations', {source_id: source.id, candidate_id: candidate.id}),
+      () => request(root + '/validations', {source_id: source.id, candidate_id: candidate.id,
+        ...(visualExperiment ? {visual_experiment: visualExperiment} : {})}),
       result => choose('validations', result.id),
     ));
   }
@@ -727,6 +729,7 @@ function mount(doc) {
       const skillLink = candidateSkillLink(candidate);
       if (skillLink) controls.append(skillLink);
       controls.append(candidateAction(source, candidate));
+      if (!skillLink) controls.append(candidateAction(source, candidate, false, library === 'script' ? 'metaphor' : 'camera'));
       item.append(controls);
       if (library === 'script') item.append(connectCandidate(source, candidate));
       list.append(item);
@@ -1009,6 +1012,7 @@ function mount(doc) {
         panel.append(field, button('使用此稿验证', () => mutate(
           () => request(root + '/validations', {
             source_id: row.source_id, candidate_id: row.candidate_id, target_source_id: select.value,
+            ...(row.visual_experiment ? {visual_experiment: row.visual_experiment} : {}),
             ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
           }),
           result => choose('validations', result.id),
@@ -1044,6 +1048,7 @@ function mount(doc) {
         () => request(root + '/validations', {
           source_id: row.source_id, candidate_id: row.candidate_id,
           ...(row.state === 'waiting' ? {replace_pinned_id: row.id} : {}),
+          ...(row.visual_experiment ? {visual_experiment: row.visual_experiment} : {}),
           ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
         }), result => choose('validations', result.id),
       )));
@@ -1057,6 +1062,7 @@ function mount(doc) {
         () => request(root + '/validations', {
           source_id: row.source_id, candidate_id: row.candidate_id,
           ...(row.target_source_id ? {target_source_id: row.target_source_id} : {}),
+          ...(row.visual_experiment ? {visual_experiment: row.visual_experiment} : {}),
           ...(row.group_skill_id ? {group_skill_id: row.group_skill_id, new_use_goal: row.new_use_goal} : {}),
         }),
         result => choose('validations', result.id),
@@ -1067,6 +1073,31 @@ function mount(doc) {
       detail.append(element('p', text, 'message error'));
     }
     const revised = row.revision ?? row.revised;
+    if (row.visual_experiment) {
+      detail.append(element('p', row.visual_experiment === 'camera' ? '专项练习 · 镜头语言' : '专项练习 · 视觉叙事'));
+    }
+    if (rows(revised?.visual_routes).length) {
+      const structures = {cause:'因果展开', contrast:'对照', reveal:'逐步揭示', loop:'首尾呼应'};
+      for (const route of revised.visual_routes) {
+        const card = element('section', null, 'learning-card');
+        card.append(element('h3', route.metaphor + ' · ' + structures[route.structure]),
+          element('p', '原句 ' + route.source_id + ' · ' + route.claim));
+        for (const [name, value] of [['开场', route.opening], ['转折', route.turn], ['收束', route.payoff], ['类比边界', route.limitation]]) {
+          card.append(element('p', name + ' · ' + value));
+        }
+        detail.append(card);
+      }
+    }
+    const camera = row.original?.camera;
+    if (camera) {
+      const labels = {push:'推近', pull:'拉远', pan:'横摇', tilt:'俯仰', track:'跟移', focus:'景深变化', parallax:'视差', occlusion:'遮挡'};
+      const card = element('section', null, 'learning-card');
+      card.append(element('h3', '镜头假设 · ' + labels[camera.technique]),
+        element('p', camera.evidence_ids.map((id,i) => id + ' · ' + timeLabel(camera.times[i])).join('　')),
+        element('p', '近景 · ' + camera.near), element('p', '远景 · ' + camera.far),
+        element('p', '其他可能解释 · ' + camera.alternative), element('p', '编排验证 · ' + camera.test));
+      detail.append(card);
+    }
     if (row.original || revised) {
       if ([row.original, revised].some(version => version?.evidence_scope === 'sampled_target_visual_sequence')) {
         detail.append(element('p', 'A/B 版使用目标原片的抽样画面进行编排对照。', 'learning-muted'));

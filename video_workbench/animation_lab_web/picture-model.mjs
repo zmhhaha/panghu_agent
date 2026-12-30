@@ -1,4 +1,5 @@
 import {learningOptions} from './learning-controls.mjs';
+import {extendCraft} from './visual-craft.mjs';
 export const PICTURE_API = 'api/picture-lab/';
 export const MAX_REFERENCE_BYTES = 8 * 1024 * 1024;
 export const PICTURE_ACTIVE_STATES = new Set(['queued', 'running', 'creating', 'reviewing', 'rendering', 'planning', 'transfer_planning', 'transferring', 'stopping', 'cancelling', 'submission_unknown', 'render_unknown']);
@@ -36,10 +37,10 @@ export function buildPictureProject(fields, referenceIds, id) {
     || new Set(referenceIds).size !== referenceIds.length || referenceIds.some(value => !IDENTIFIER.test(value ?? ''))) throw Error('请先上传有效的参考图片');
   const criteria = text(fields.criteria_text).split(/\r?\n/).map(value => value.trim()).filter(Boolean);
   if (criteria.length > 32 || criteria.some(value => value.length > 2000)) throw Error('验收标准最多 32 项，每项不超过 2000 字');
-  return {request_id: requestId(id), title, goal, reference_ids: [...referenceIds], criteria,
+  return extendCraft({request_id: requestId(id), title, goal, reference_ids: [...referenceIds], criteria,
     width: number(fields.width ?? 1280, 320, 1920, '输出宽度应为 320 至 1920 像素'),
     height: number(fields.height ?? 720, 180, 1080, '输出高度应为 180 至 1080 像素'),
-    use_wikiskill: skillSelection(fields), ...pictureBudget(fields), ...learningOptions(fields)};
+    use_wikiskill: skillSelection(fields), ...pictureBudget(fields), ...learningOptions(fields)}, fields, false);
 }
 export function buildPictureExperiment(fields, id) {
   const mode = fields.mode ?? 'continue';

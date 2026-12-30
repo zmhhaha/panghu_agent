@@ -237,6 +237,10 @@ class NarrativeLearningService:
                     cycle INTEGER NOT NULL, error TEXT NOT NULL, reason TEXT NOT NULL,
                     PRIMARY KEY(validation_id,target_id)
                 );
+                CREATE TABLE IF NOT EXISTS narrative_visual_experiments (
+                    validation_id TEXT PRIMARY KEY REFERENCES narrative_validations(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK(mode IN ('metaphor','camera'))
+                );
                 CREATE TABLE IF NOT EXISTS narrative_requests (
                     owner TEXT NOT NULL, domain TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL,
                     request_sha256 TEXT NOT NULL, entity_id TEXT NOT NULL,
@@ -720,6 +724,9 @@ class NarrativeLearningService:
                                   (validation_id,))
             result = self._validation_public(row) | {'feedback': [json.loads(item['document']) for item in feedback]}
             result['target_pinned'] = bool(row['requested_target_id'])
+            mode = self._visual_mode(db, validation_id)
+            if mode:
+                result['visual_experiment'] = mode
             result['skipped_targets'] = [dict(item) for item in db.execute(
                 'SELECT target_id,error,reason FROM narrative_target_attempts WHERE validation_id=? ORDER BY rowid',
                 (validation_id,))]
@@ -767,10 +774,20 @@ class NarrativeLearningService:
         _require(candidate is not None, 'narrative_learning_candidate_not_found', 404)
         return candidate
 
+    @staticmethod
+    def _visual_mode(db, validation_id):
+        row = db.execute('SELECT mode FROM narrative_visual_experiments WHERE validation_id=?',
+                         (validation_id,)).fetchone()
+        return row[0] if row else None
+
     def begin_validation(self, owner, domain, request_id, source_id, candidate_id, *, target_source_id=None,
-                         group_skill_id=None, new_use_goal=None, replace_pinned_id=None):
+                         group_skill_id=None, new_use_goal=None, replace_pinned_id=None, visual_experiment=None):
         self._scope(owner, domain)
         payload = dict(source_id=source_id, candidate_id=candidate_id, target_source_id=target_source_id)
+        if visual_experiment is not None:
+            _require(visual_experiment == {'script': 'metaphor', 'storyboard': 'camera'}[domain],
+                     'narrative_learning_usage_request_invalid')
+            payload['visual_experiment'] = visual_experiment
         if replace_pinned_id is not None:
             _require(target_source_id is None, 'narrative_learning_target_selection_invalid')
             payload['replace_pinned_id'] = replace_pinned_id
@@ -796,6 +813,8 @@ class NarrativeLearningService:
                                    (owner, domain, source_id, candidate_id)).fetchone()
                 now = self.clock()
                 if found:
+                    _require(visual_experiment == self._visual_mode(db, found['id']),
+                             'narrative_learning_validation_active', 409)
                     usage = db.execute('SELECT group_skill_id, goal FROM narrative_usage_proposals WHERE validation_id=?',
                                        (found['id'],)).fetchone()
                     if group_skill_id is not None or usage is not None:
@@ -823,6 +842,8 @@ class NarrativeLearningService:
                     db.execute('INSERT INTO narrative_validations(id,owner,domain,source_id,candidate_id,requested_target_id,'
                                "state,stage,created_at,updated_at) VALUES (?,?,?,?,?,?,'waiting','waiting',?,?)",
                                (entity, owner, domain, source_id, candidate_id, target_source_id, now, now))
+                    if visual_experiment:
+                        db.execute('INSERT INTO narrative_visual_experiments VALUES (?,?)', (entity, visual_experiment))
                     if group_skill_id is not None:
                         db.execute('INSERT INTO narrative_usage_proposals VALUES (?,?,?)',
                                    (entity, group_skill_id, new_use_goal))
@@ -1547,6 +1568,9 @@ class NarrativeLearningService:
                 (row['id'], row['checked_sequence']))}
         candidate = self._candidate(study, row['candidate_id'])
         with self._db() as db:
+            mode = self._visual_mode(db, row['id'])
+            if mode:
+                candidate = dict(candidate, visual_experiment=mode)
             usage = db.execute('SELECT goal FROM narrative_usage_proposals WHERE validation_id=?',
                                (row['id'],)).fetchone()
         if usage:
