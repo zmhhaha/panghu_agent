@@ -976,13 +976,7 @@ class ProductionShotPreviews:
                     raise ServiceError('production_shot_preview_changed', 503)
                 self._save(db, row)
 
-        rendered = gpu_render_client.render(row, snapshot, first=first, cancel=cancellation,
-                                           stopping=self.stopping, save=save_route)
-        if rendered is None:
-            result, raw = self.film.render_git_preview(snapshot, owner=row['owner'], operation_id=row['id'],
-                deadline_at=row['deadline_at'], stopping=cancellation)
-        else:
-            result, raw = rendered
+        result, raw = self.render_window(row, snapshot, first, cancellation, save_route)
         if cancellation.is_set():
             raise ServiceError('production_shot_preview_cancelled', 409)
         if len(raw) != result.get('bytes') or sha256(raw).hexdigest() != result.get('sha256'):
@@ -1027,6 +1021,15 @@ class ProductionShotPreviews:
             db.execute('UPDATE production_shot_previews SET video=? WHERE id=?', (raw, row['id']))
             row.update(status='reviewing', clip=clip, review_intent=intent)
             self._save(db, row)
+
+    def render_window(self, row, snapshot, first, cancellation, save_route):
+        """Share only the admitted transport. Each caller owns its media and evidence."""
+        rendered = gpu_render_client.render(row, snapshot, first=first, cancel=cancellation,
+                                           stopping=self.stopping, save=save_route)
+        if rendered is not None:
+            return rendered
+        return self.film.render_git_preview(snapshot, owner=row['owner'], operation_id=row['id'],
+            deadline_at=row['deadline_at'], stopping=cancellation)
 
     def _freeze_review(self, row, clip, baseline, *, retry=False):
         review_deadline = min(row['deadline_at'], time.time() + REVIEW_SECONDS)

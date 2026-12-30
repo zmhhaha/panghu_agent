@@ -888,3 +888,13 @@ dialog.preview-viewing { width: min(96vw, 1080px); max-height: 95dvh; color: #ee
     max-height: 24rem;
   }
 }
+
+.production-run-item .shot-handoff-check { color: #8d4c0e; font-weight: 600; }
+.production-run-item .local-preview { margin: 8px 0 0; }
+.local-preview summary { color: #245d4a; font-weight: 600; }
+.local-preview[open] { padding: 12px; border: 1px solid #c6ddd0; border-radius: 10px; background: white; }
+.local-preview-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 12px 0 6px; }
+.local-preview-actions label { width: 7.5rem; font-size: 12px; }
+.local-preview-actions input { width: 100%; margin-top: 4px; }
+.local-preview-actions :is(input, .button) { min-height: 36px; padding: 6px 10px; font-size: 13px; }
+.local-preview video { max-width: 48rem; }

@@ -1,5 +1,6 @@
 import { createCanvasContinuityControls } from './canvas-continuity-controls.mjs';
 import {layerControls} from './production-layer-panel.mjs';
+import { appendShotPipeline, createLocalPreview } from './production-local-previews.mjs';
 import { createCharacterStudiesPanel } from './character-studies.mjs';
 import { createDirectionPanel } from './film-direction.mjs';
 /** One explicit whole-video production intent; media stays a draft for review. */
@@ -238,7 +239,8 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   const scopePending = new Set();
   const audioChoices = new Map();
   let sequence = 0, mediaKey = null, previewRange = null, pendingSeek = null, unavailableSeek = null;
-  let historyItemsKey = null, archivedAudio = [];
+  let renderedItemsKey = null, archivedAudio = [];
+  const localPreviews = new Map();
   let inheritanceProject = null;
   const context = () => getContext();
   const characters = createCharacterStudiesPanel({
@@ -292,6 +294,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
     onResult:async run=>{ lists.set(run.project_id,rowsFor(run.project_id).map(row=>row.id===run.id?run:row));notify();await refresh(); }});
   function pauseArchivedAudio(except) {
     for (const audio of archivedAudio) if (audio !== except) audio.pause();
+    for (const {video} of localPreviews.values()) if (video !== except) video.pause();
   }
   function pause() {
     $('production-run-video').pause();
@@ -655,12 +658,21 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   }
 
   function renderItems(run, history) {
-    const key = history ? JSON.stringify([run.project_id, run.id, run.joint_plan_version_id, run.status, run.audio_mode, run.renderer_mode,
-      run.items, run.staged_preview_review]) : null;
-    if (key !== null && key === historyItemsKey) return;
-    historyItemsKey = key;
-    pauseArchivedAudio();
+    const value = context();
+    const canPreview = () => {
+      const {workflowView, readOnly, enabled} = context();
+      return same(value) && !history && !readOnly && enabled && (!workflowView || ['shots','preview','tools'].includes(workflowView));
+    };
+    const local = canPreview() && run?.renderer_mode === 'hyperframes-film' && run.current === true;
+    const key = run ? JSON.stringify([value.epoch, history, value.readOnly, local, run.project_id, run.id,
+      run.joint_plan_version_id, run.status, run.audio_mode, run.renderer_mode, run.items, run.staged_preview_review,
+      run.production_scope, run.creative_inheritance_contexts, run.shot_pipeline, run.production_timeline_sha256]) : null;
+    if (key !== null && key === renderedItemsKey) return;
+    renderedItemsKey = key;
+    for (const audio of archivedAudio) audio.pause();
     archivedAudio = [];
+    const retained = new Set();
+    const versions = [];
     const items = (run?.items ?? []).map((item,index) => {
       const node = text('li', undefined, 'production-run-item');
       const stopped = TERMINAL.has(run.status) && run.status !== 'completed';
@@ -671,6 +683,7 @@ export function createProductionRunsPanel({ document, getContext, request, refre
       const motion = animationReady(run, item) ? run.renderer_mode==='scene-space' ? '共用场景已准备' : '动画候选已生成'
         : stopped ? '动画尚未完成' : operation ? '正在制作动画' : '动画待制作';
       node.append(text('strong', `段落 ${index+1} · ${item.title ?? ''}`), text('span', `${seconds} · ${motion}`));
+      appendShotPipeline(text, node, run.shot_pipeline, index);
       const inheritance = run.creative_inheritance_contexts?.[item.scene_id];
       if (inheritance) {
         const details = text('details');
@@ -763,9 +776,39 @@ export function createProductionRunsPanel({ document, getContext, request, refre
         }
       }
       if (item.error) node.append(text('p', productionRunErrorLabel(item.error), 'batch-item-error'));
+      versions.push(item.module_version_id);
+      const authorized = run.production_scope?.authorized_indices;
+      if (local && versions.every(Boolean) && (!authorized || authorized.includes(index))) {
+        const identity = JSON.stringify([value.epoch, run.project_id, run.id, run.production_timeline_sha256, item.scene_id, index, versions]);
+        retained.add(identity);
+        let view = localPreviews.get(identity);
+        if (!view) {
+          const control = createLocalPreview({text, run, index, request, makeRequestKey, current:canPreview,
+            onPlay:video => {
+              $('production-run-video').pause();
+              characters.pause();
+              pauseArchivedAudio(video);
+              onMediaPlay();
+            }});
+          view = {...control, container:text('li', null, 'production-run-item'), info:text('div')};
+          view.container.append(view.info, view.root);
+          localPreviews.set(identity, view);
+        }
+        view.info.replaceChildren(...node.children);
+        return view.container;
+      }
       return node;
     });
-    $('production-run-items').replaceChildren(...items);
+    for (const [identity, view] of localPreviews) {
+      if (retained.has(identity)) continue;
+      view.destroy();
+      localPreviews.delete(identity);
+    }
+    const list = $('production-run-items');
+    if (!local || list.children.length !== items.length) list.replaceChildren(...items);
+    else items.forEach((item,index) => {
+      if (list.children[index] !== item) list.replaceChild(item, list.children[index]);
+    });
   }
 
   function renderPlayer(value, run, contentKnown, preview, formal) {
@@ -992,6 +1035,9 @@ export function createProductionRunsPanel({ document, getContext, request, refre
   $('production-run-video').addEventListener('play', clearMissingComparisonTime);
   $('production-run-video').addEventListener('play', () => { characters.pause(); pauseArchivedAudio(); });
   $('production-run-video').addEventListener('play', onMediaPlay);
+  $('workflow-shot-previews').addEventListener('toggle', event => {
+    if (!event.target.open) pauseArchivedAudio();
+  });
   return { render, start, cancel, pause, hasUnresolvedOperation, currentRun, workflowRun,
     hasHistory: projectId => rowsFor(projectId).length > 0 || productionSelection.visible(projectId),
     adoptedWorkflowVersion: project => productionSelection.adoptedVersion(project?.id),

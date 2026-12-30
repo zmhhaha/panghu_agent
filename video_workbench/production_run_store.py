@@ -15,6 +15,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from . import production_shot_pipeline as pipeline
+
 from agent_service.contracts import ServiceError, digest
 from .audio_store import narration_binding, speech_options
 from .generated_image_batch import IMAGE, scene_ids
@@ -299,6 +301,8 @@ class ProductionRunStore:
             result['module_completion_recoveries'] = deepcopy(run['module_completion_recoveries'])
         if 'word_keywords' in run:
             result['word_keywords'] = deepcopy(run['word_keywords'])
+        if run.get('shot_preview_indices'):
+            result['shot_pipeline'] = pipeline.public(run)
         return result
 
     @staticmethod
@@ -2927,8 +2931,13 @@ class ProductionRunStore:
             return child
 
     @staticmethod
-    def _finish(run, status, error=None):
+    def _finish(run, status, error=None, *, stop_all=False):
         run.update(status=status, error=error, finished_at=run.get('finished_at') or time.time())
+        if stop_all:
+            run['draining'] = True
+            run.pop('drain_lookahead_only', None)
+        elif pipeline.pending(run) and not run.get('draining'):
+            run.update(draining=True, drain_lookahead_only=True)
 
     def _sync(self, run, intent, child):
         phase, index = intent['phase'], intent.get('index')
@@ -3076,6 +3085,9 @@ class ProductionRunStore:
             and child.get('input_sha256') == package['input_sha256'],
             'production_run_module_binding_mismatch', 409)
         checksum = digest(package)
+        if index and run.get('image_manifest'):
+            boundary = (package['result'].get('incoming_boundary') or {}).get('boundary') or {}
+            item['incoming_transition'] = bool(boundary.get('transition'))
         if 'direction' in run:
             from .film_direction import bindings
             item['art_components'] = bindings(run, index, package, child['version_id'])
@@ -3112,11 +3124,11 @@ class ProductionRunStore:
         run['render_snapshot_sha256'] = child['snapshot_sha256']
 
     def _stop(self, run):
-        pending = False
+        pending = pipeline.discard(self, run)
         if self.shot_previews is not None:
-            pending = self.shot_previews.cancel(run)
+            pending = self.shot_previews.cancel(run) or pending
         if self._uses_scene_space(run):
-            pending = not self._scene_space_service().cancel(run)
+            pending = not self._scene_space_service().cancel(run) or pending
         registration = run.get('resource_plan_registration')
         # No resource intent exists before the manual run starts its clock.
         resources_started = registration and (run.get('workflow_mode') != 'manual'
@@ -3159,14 +3171,24 @@ class ProductionRunStore:
             project = self.store._project(db, run['owner'], run['project_id'])
             matches = self._matches(run, project, db)
         if not matches and run['status'] in ACTIVE:
-            self._finish(run, 'stale', 'production_run_inputs_changed')
-            run['draining'] = True
+            self._finish(run, 'stale', 'production_run_inputs_changed', stop_all=True)
+        if run.get('drain_lookahead_only') and not run['cancel_requested']:
+            run['draining'] = pipeline.discard(self, run)
+            if not run['draining']:
+                run.pop('drain_lookahead_only')
+            self._save(run)
+            return
         if run['cancel_requested'] or run.get('draining'):
             self._stop(run)
             self._save(run)
             return
         if run['status'] not in ACTIVE:
             return
+        if run.get('shot_lookahead'):
+            waiting = pipeline.withdraw_if_needed(self, run)
+            if waiting or not run.get('shot_lookahead'):
+                self._save(run)
+                return
         if run.get('image_pause') and run.get('resource_progress', {}).get('stop_proven'):
             return
         staged_audio = 'staged_narration' in run and run['phase'] == 'audio' and self._audio_ready(run)
@@ -3827,6 +3849,7 @@ class ProductionRunStore:
             if admit and self.shot_previews is not None and self.shot_previews.advance(self, run, project):
                 run['phase'] = 'shot_preview'
                 run['status'] = 'running'
+                pipeline.advance(self, run, project['revision'])
                 self._save(run)
                 return
             if admit:
@@ -3920,6 +3943,11 @@ class ProductionRunStore:
             with self.store.transaction() as db:
                 freeze_inheritance(db, run, index)
         request = self._film_child_request(run, phase, index, revision)
+        if phase == 'module' and not intent and run.get('shot_lookahead'):
+            if pipeline.promote(self, run, index, request):
+                self._save(run)
+                return
+            intent = run['intents'].get(name)
         if phase == 'module' and run.get('cancelled_preview_retries'):
             from .recorded_preparation_retry import verify_replacement
             with self.store.transaction() as db:
@@ -4000,8 +4028,7 @@ class ProductionRunStore:
                 try:
                     self._step(run)
                 except ServiceError as error:
-                    self._finish(run, 'failed', error.code)
-                    run['draining'] = True
+                    self._finish(run, 'failed', error.code, stop_all=True)
                     if error.code == 'production_resource_ledger_missing':
                         run['blocked_reason'] = error.code
                     self._save(run)

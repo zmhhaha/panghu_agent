@@ -1046,6 +1046,13 @@ class FilmCreationStore:
                                 'Only use PNGs explicitly assigned to this scene below.')
             scene_images, placements = self._scene_images(db, owner, project_id, request['film_sha256'],
                                                          scene_id, references)
+            if predecessor and any(path.startswith(PREFIX) for path in predecessor['module']['assets']):
+                instruction += (
+                    '\nFor a continuing photo or illustrated prop at this cut, keep the exact approved PNG '
+                    'and crop if assigned to both shots. Do not replace it with a hand-drawn imitation. '
+                    'If unavailable here, use an explicit incoming transition: reveal this scene over the '
+                    'still-visible outgoing scene, keeping the original object visible until covered. '
+                    'Never load an unassigned asset. Check the last and first visible frames together.')
             if placements:
                 require(not request.get('require_online_character') and not request.get('character_drawing'),
                         'character_preview_prefab_conflict', 409)

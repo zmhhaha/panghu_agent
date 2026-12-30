@@ -1320,6 +1320,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         enabled=bool(refinement_enabled and refinement_service is not None),
         activation_path=Path(store.path).with_name('production-refinement-activation.json'))
     shot_previews = None
+    local_previews = None
     if film_creation is not None and film_creation.git_preview_available and method_client is not None:
         from .evaluation_skill_delivery import configured_repository
         from .film_review_client import FilmReviewGateway
@@ -1332,6 +1333,8 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         shot_previews = ProductionShotPreviews(store, film_creation, shot_review)
         shot_previews.budgets = production_revision_budget_store
         production_run_store.shot_previews = shot_previews
+        from .production_local_preview import LocalPreviews
+        local_previews = LocalPreviews(production_run_store, shot_previews)
         if (resource_planner is not None and os.environ.get('VIDEO_IMAGE_PLANNING') == '1'
                 and shot_previews.available and callable(image_reviewer) and image_producer_options):
             adapter = production_run_store.resource_stage.producers.get('generated-image')
@@ -1365,6 +1368,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
                 film_creation.start()
             if shot_previews is not None:
                 shot_previews.start()
+                local_previews.start()
             production_run_workflow.start()
             if production_workspace is not None:
                 production_workspace.start()
@@ -1384,6 +1388,7 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
         narrative_learning.close()
         if shot_previews is not None:
             shot_previews.stop()
+            local_previews.stop()
         refinement_workflow.stop()
         if production_workspace is not None:
             production_workspace.stop()
@@ -1558,6 +1563,9 @@ def create_app(*, db_path=None, gateway=None, local_mode=False, background=True,
     register_production_recovery_routes(app, identity=identity, film_creation=film_creation)
 
     from .production_git_preview_http import register_git_preview_routes
+    from .production_local_preview import register_routes as register_local_preview_routes
+    register_local_preview_routes(app, local_previews, identity=identity, mutation=mutation,
+                                  media_response=media_response)
     register_git_preview_routes(app, store=store, workspace=production_workspace, identity=identity,
         mutation=mutation, idempotency=idempotency, media_response=media_response)
 

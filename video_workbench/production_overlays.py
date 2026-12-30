@@ -9,7 +9,7 @@ from .production_layers import require
 from .production_shot_scope import scope_sha256
 
 
-def apply_layers(store, owner, pid, raw, overlays, offset=0):
+def apply_layers(store, owner, pid, raw, overlays, offset=0, *, trim_started=False):
     if not overlays:
         return raw
     with tempfile.TemporaryDirectory() as folder:
@@ -30,8 +30,12 @@ def apply_layers(store, owner, pid, raw, overlays, offset=0):
             command += ['-i',f'{n}.mov']
             start = spec['start_frame'] - offset
             end = spec['end_frame'] - offset
+            trim = ''
+            if trim_started and start < 0:
+                trim = f'trim=start_frame={-start},'
+                start = 0
             require(0 <= start < end,'production_overlay_clock_changed',409)
-            filters.append(f'[{n}:v]setpts=PTS-STARTPTS+{start}/24/TB[o{n}]')
+            filters.append(f'[{n}:v]{trim}setpts=PTS-STARTPTS+{start}/24/TB[o{n}]')
             filters.append(f'[o{n}]scale={width}:{height}[s{n}]')
             filters.append(f"{prev}[s{n}]overlay=repeatlast=0:eof_action=pass:enable='between(n,{start},{end-1})'[v{n}]")
             prev = f'[v{n}]'

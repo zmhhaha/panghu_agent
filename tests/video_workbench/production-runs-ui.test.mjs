@@ -12,6 +12,7 @@ class Element {
   set innerHTML(value) { throw new Error(`Executable markup forbidden: ${value}`); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; this.content = ''; }
+  replaceChild(node, old) { const index = this.children.indexOf(old); assert.ok(index >= 0); this.children[index] = node; }
   setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   pause() { this.paused = true; this.pauses++; }
@@ -111,6 +112,127 @@ const drawing = () => study({mode:'artwork', candidates:study().candidates.map(c
 const performanceStudy = () => study({id:'performance-a', mode:'perform', base_candidate_id:'sun',
   candidates:[{...study().candidates[0], id:'perform-1', kind:'performance', artwork_candidate_id:'sun'}]});
 const action = (parent,text) => parent.children.find(n=>n.tagName==='button' && n.textContent===text);
+
+const localPath = '/api/v1/production-runs/run-1/local-previews';
+const localJob = overrides => ({id:'local-x', run_id:'run-1', index:1, version_id:'b', versions:['a','b'],
+  mode:'cut', status:'completed', video_url:localPath+'/local-x/video',
+  frame_window:{start_frame:128,end_frame:272}, ...overrides});
+async function localPreviewHarness() {
+  const h = harness();
+  h.state.context.workflowView = 'shots';
+  h.production = run({current:true, status:'running', renderer_mode:'hyperframes-film',
+    production_timeline:{segments:[{start_frame:0,end_frame:200},{start_frame:200,end_frame:500}],total_frames:500},
+    items:[{scene_id:'s1',module_version_id:'a'},{scene_id:'s2',module_version_id:'b'}],
+    shot_pipeline:{enabled:true, candidate:{index:1,status:'ready'}, handoffs:[
+      {index:1,status:'check',shared_count:0,image_count:2,detail:'<script>check</script>'}]}});
+  h.state.data.runs = [h.production];
+  h.card = () => h.$('production-run-items').children[1];
+  h.preview = () => h.card().children.find(row => row.className === 'local-preview');
+  await h.load();
+  h.root = h.preview();
+  h.bar = lookup(h.root,'div');
+  return h;
+}
+
+test('local ranges respect scene boundaries, retain playback on refresh and are distinct from formal review', async () => {
+  const h = await localPreviewHarness();
+  assert.equal(h.state.calls.some(c => c.path.includes('local-previews')),false);
+  assert.match(h.card().textContent,/提前创作 · 候选已生成/);
+  assert.match(h.card().textContent,/请核对跨场素材 · <script>check<\/script>/);
+  assert.match(h.root.textContent,/不计入正式预演/);
+  h.state.transport = (path,options) => path !== localPath ? h.state.data : options.method === 'POST'
+    ? localJob({mode:'range',frame_window:{start_frame:190,end_frame:225}})
+    : {items:[localJob({versions:['prev','b']}),localJob({index:0}),localJob({run_id:'old'})]};
+  h.root.open = true;
+  await h.root.emit('toggle');
+  const video = lookup(h.root,'video'), [a,b] = h.bar.children.map(label => lookup(label,'input'));
+  assert.equal(video.hidden,true);
+  assert.deepEqual([a.value,b.value],['200','344']);
+  const button = action(h.bar,'预览所选区间');
+  for (const [start,end] of [[80,200],[201,501],[1,290],[220,220],[222.5,250],['',211]]) {
+    a.value = String(start); b.value = String(end); await button.emit('click');
+    assert.match(h.root.textContent,/区间须覆盖本段/);
+  }
+  assert.equal(posts(h).length,0);
+  a.value = '190'; b.value = '225'; await button.emit('click');
+  assert.deepEqual(posts(h),[{path:localPath,options:{method:'POST',idempotencyKey:'production-run:test-key',
+    body:{index:1,version_id:'b',mode:'range',start_frame:190,end_frame:225}}}]);
+  assert.equal(video.src,localPath+'/local-x/video');
+  assert.equal(video.hidden,false);
+  await video.emit('play');
+  assert.equal(h.state.plays,1);
+  const before = video.pauses;
+  h.production.shot_pipeline.handoffs = [{index:1,status:'shared',shared_count:2}];
+  await h.load();
+  assert.equal(h.root,h.preview());
+  assert.match(h.card().textContent,/跨场复用 2 项素材/);
+  assert.equal(a.value,'190');
+  assert.equal(before,video.pauses);
+  await h.$('production-run-video').emit('play');
+  assert.ok(video.pauses > before);
+  h.production.items[0].module_version_id = 'new';
+  await h.load();
+  assert.notEqual(h.root,h.preview());
+  assert.equal(video.src,undefined);
+  await button.emit('click');
+  assert.equal(posts(h).length,1);
+});
+
+test('cut preview polls only its own job, supports cancel and stops polling after close', async t => {
+  const h = await localPreviewHarness();
+  let poll;
+  t.mock.method(globalThis,'setTimeout', fn => { poll = fn; return 99; });
+  t.mock.method(globalThis,'clearTimeout', id => { if (id === 99) poll = undefined; });
+  h.state.transport = (path,options) => path.endsWith('/cancel') ? localJob({status:'cancelling'})
+    : path !== localPath ? localJob({status:'cancelled'})
+    : options.method === 'POST' ? localJob({status:'queued'}) : {items:[]};
+  h.root.open = true;
+  await h.root.emit('toggle');
+  const cut = action(h.bar,'预览与上段衔接'), cancel = action(h.bar,'取消局部预览');
+  await cut.emit('click');
+  assert.deepEqual(posts(h)[0].options.body,{index:1,version_id:'b',mode:'cut'});
+  assert.equal(cut.disabled,true);
+  assert.equal(typeof poll,'function');
+  await cancel.emit('click');
+  assert.equal(posts(h)[1].path,localPath+'/local-x/cancel');
+  assert.equal(cancel.disabled,true);
+  assert.match(h.root.textContent,/取消中/);
+  await poll();
+  assert.equal(h.state.calls.at(-1).path,localPath+'/local-x');
+  assert.equal(cut.disabled,false);
+  assert.match(h.root.textContent,/已取消/);
+  assert.equal(poll,undefined);
+  await cut.emit('click');
+  h.root.open = false; await h.root.emit('toggle');
+  assert.equal(poll,undefined);
+});
+
+test('local previews reject late responses, unconfirmed status and actions from history', async () => {
+  const h = await localPreviewHarness();
+  h.state.transport = () => { throw new Error('offline'); };
+  h.root.open = true;
+  await h.root.emit('toggle');
+  assert.match(h.root.textContent,/刷新状态后重试/);
+  const cut = action(h.bar,'预览与上段衔接');
+  assert.equal(cut.disabled,true);
+  h.state.transport = () => ({items:[]});
+  await action(h.bar,'刷新状态').emit('click');
+  let resolve;
+  h.state.transport = () => new Promise(done => {resolve = done;});
+  const pending = cut.emit('click');
+  h.state.context.workflowView = 'history';
+  h.panel.render();
+  resolve(localJob());
+  await pending;
+  assert.equal(h.preview(),undefined);
+  assert.equal(lookup(h.root,'video').src,undefined);
+  await cut.emit('click');
+  assert.equal(posts(h).length,1);
+  h.state.context.workflowView = 'shots';
+  h.state.context.readOnly = true;
+  h.panel.render();
+  assert.equal(h.preview(),undefined);
+});
 
 const directionJob = (overrides={}) => ({
   id:'f'.repeat(32), status:'ready', phase:'ready', current:true, version:'approved-plan',
