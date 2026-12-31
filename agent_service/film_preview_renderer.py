@@ -440,6 +440,15 @@ def _capture(browser, resources, entry, frames, required=(), *, pose=False, cloc
         raise PreviewError('preview_policy_blocked' if blocked else stage) from None
 
 
+def _chromium_args(engine):
+    args = ['--disable-background-networking', '--disable-accelerated-2d-canvas',
+            '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
+    # Forcing SwiftShader for plain SVG can stall screenshots on ARM workers.
+    if engine == 'html-svg':
+        return args + ['--disable-gpu']
+    return args + ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+
+
 def render(raw):
     try:
         _require(len(raw) <= MAX_REQUEST)
@@ -471,10 +480,8 @@ def render(raw):
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as api:
-            browser = api.chromium.launch(headless=True, timeout=10000, args=[
-                '--disable-background-networking', '--disable-accelerated-2d-canvas',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-                '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
+            browser = api.chromium.launch(headless=True, timeout=10000,
+                                          args=_chromium_args(request['module']['engine']))
             try:
                 result = _capture(browser, resources, request['module']['entry'], frames, required,
                                   pose=pose, clock=clock,

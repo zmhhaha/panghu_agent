@@ -27,6 +27,18 @@ def preview(request):
     return renderer.render(json.dumps(request).encode())
 
 
+@pytest.mark.parametrize('engine', ['html-svg', 'canvas', 'three'])
+def test_only_html_svg_uses_cpu_compositing(engine):
+    args = renderer._chromium_args(engine)
+    assert '--disable-background-networking' in args
+    assert '--host-resolver-rules=MAP * ~NOTFOUND' in args
+    assert '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' in args
+    assert '--disable-accelerated-2d-canvas' in args
+    assert ('--disable-gpu' in args) == (engine == 'html-svg')
+    for flag in ('--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'):
+        assert (flag in args) == (engine != 'html-svg')
+
+
 @pytest.mark.parametrize('frames', [[], [-1], [24], [1, 1], [False], [1.5], list(range(7))])
 def test_only_distinct_active_local_frames(frames):
     assert preview(dict(scene(), frames=frames)) == {'error': 'preview_invalid_request'}
