@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from agent_service.contracts import ServiceError, digest
 from agent_service.profiles.video_joint_plan_staged import creative_step_task, technical_task
-from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
+from agent_service.profiles.video_joint_plan_staged_contract import creative_step_input, make_creative_step_result
+from video_workbench import whole_film_direction
 from test_joint_plan_api import Gateway, adopt, start
 from test_production_runs import wav
 from test_staged_joint_plan_api import StagedGateway, creative_result, direct_track
@@ -171,6 +172,14 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
         timeline = board['creative_input']['recording_timeline']
         assert timeline['segments'][0]['recording_sha256'] == unit['audio_sha256']
         technical, = run.technical.inputs.values()
+        instructions = script['creative_input']['binding']['whole_film_direction']
+        assert instructions == whole_film_direction.guidance(silent=False)
+        assert run.staged()['whole_film_direction'] == dict(schema=whole_film_direction.SCHEMA)
+        for step, request in zip(('script', 'narration', 'storyboard', 'technical'),
+                                 (script, narration, board, technical), strict=True):
+            view = creative_step_input(request['creative_input'], step)
+            assert view['binding']['whole_film_direction'][step] == instructions[step]
+            assert whole_film_direction.POINTER in view['planning_input']['instruction']
         assert technical_task(technical, digest(technical))['timing_source'] == 'confirmed_recording_v1'
         assert technical['creative_input']['recording_timeline'] == timeline
         shot, = technical['creative_result']['stages'][-1]['result']['shots']
@@ -190,6 +199,16 @@ def test_recording_first_reuses_the_confirmed_wav_and_clock_on_adoption(tmp_path
         project = adopted.json()
         assert project['joint_plan']['recording_first']
         assert project['joint_plan']['direction'] == candidate['direction']
+        narrative = whole_film_direction.checked_plan(project['joint_plan'])
+        assert narrative == candidate['whole_film_direction']
+        validated = board['prior'][0]['result']
+        assert narrative['script_sha256'] == digest(validated)
+        assert narrative['continuity'] == validated['continuity']
+        assert narrative['segments'] == [{k: s[k] for k in ('segment_id', 'title', 'understanding')}
+                                         for s in validated['segments']]
+        from video_workbench.production_film_context import freeze_production_inputs
+        frozen = freeze_production_inputs(run.store.store, project, film_aware=True)
+        assert frozen['joint_plan']['whole_film_direction'] == narrative
         assert candidate['direction']['depth'] == 'direct'
         scene, = project['scenes']
         assert scene['head_audio_version_id']

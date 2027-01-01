@@ -313,6 +313,8 @@ SOURCE_FILES = SOURCE_FILES | frozenset({
     'video_workbench/joint_plan_editorial_stages.py',
     'video_workbench/joint_plan_gateway.py',
     'video_workbench/joint_plan_store.py',
+    'video_workbench/whole_film_direction.py',
+    'video_workbench/whole_film_delivery.py',
     'video_workbench/joint_plan_workflow.py',
     'video_workbench/learning_catalog_page.py',
     'video_workbench/learning_drawing_libraries.py',

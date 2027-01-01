@@ -259,6 +259,10 @@ class ProductionShotPreviews:
                 # A first-shot character trial can precede the director plan.
                 from .film_direction import ACTOR_STAGING_REVIEW
                 row['visual_relation'] = ACTOR_STAGING_REVIEW + '\n' + row['visual_relation'][:3200]
+            if delivery := run.get('whole_film_delivery'):
+                # Keep the unprompted first observation and required beat checks independent.
+                from .whole_film_delivery import scene_notes
+                row['professional_direction'] = scene_notes(delivery, row['scene_id'], review=True)
             if (run.get('production_scope') or {}).get('requires_selection'):
                 row['review_stage'] = 'independent'
             placements = [cut for item, version in zip(run['items'][:index + 1], versions, strict=True)
@@ -1109,6 +1113,9 @@ class ProductionShotPreviews:
             relation = relation[:3320] + (
                 f'\n同时间点比对提示非目标镜头在片段 F{risks} 有明显变化。'
                 '仅以实际提供的图片核对有无回退。缺图时注明证据不足，像素变化不等于画面缺陷。')
+        if notes := row.get('professional_direction'):
+            from .whole_film_delivery import append_notes
+            relation = append_notes(relation, notes, 3500)
         intent = self.review.freeze(row['owner'], row['project_id'], operation_id, clip,
             narration=row['narration'], visual_relation=relation,
             deadline_at=review_deadline, baseline=baseline, **options)

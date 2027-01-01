@@ -1,11 +1,14 @@
 """Reconcile the independent writing and assembled-plan reviews."""
 from copy import deepcopy
 from functools import partial
+from itertools import pairwise
 import time
 
-from agent_service.contracts import ServiceError, digest
+from agent_service.contracts import ServiceError, canonical_bytes, digest
+from agent_service.profiles.video_joint_plan_editorial import INPUT_MAX_BYTES
+from . import joint_plan_editorial_stages as reviews, whole_film_direction
+from .joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
 from .joint_plan_store import ACTIVE, _require
-from . import joint_plan_editorial_stages as reviews
 from .resource_planning_coordinator import stopped
 
 
@@ -67,6 +70,51 @@ def _read_animation_evidence(version):
     return [dict(decision, read_files=reads.get(package, {})) for package, decision in decision_by_package.items()]
 
 
+def _review_direction(document, staged):
+    """Add only this editor's frozen criteria and a playback-order index into the full draft."""
+    draft = document['draft']
+    if draft.get('review_kind') not in ('script', 'storyboard') or not whole_film_direction.enabled(staged or {}):
+        return document
+    frozen = staged['binding']['whole_film_direction']
+    writing = draft['review_kind'] == 'script'
+    key = 'writing_review' if writing else 'visual_review'
+    _require(type(frozen.get(key)) is str and frozen[key].strip(), 'joint_plan_editorial_input_invalid', 422)
+    criteria = {'schema': frozen['schema'], key: frozen[key]}
+    # Use approved segment text, even when adaptation grouped several shots into one
+    # production scene or split a silent segment across different scene IDs.
+    outputs = draft if writing else {row['step']: row['result'] for row in staged['creative_result']['stages']}
+    narrated = (outputs['narration'] or {}).get('segments')
+    segments = narrated or outputs['script']['segments']
+    field = 'narration' if narrated else 'understanding'
+    shots = {}
+    for shot in outputs.get('storyboard', {}).get('shots', ()):
+        shots.setdefault(shot['segment_id'], []).append(shot['shot_id'])
+
+    def edge(segment, previous, limit):
+        segment_id = segment['segment_id']
+        text = segment[field]
+        item = dict(segment_id=segment_id, excerpt=text[-limit:] if previous else text[:limit])
+        if segment_id in shots:
+            item['storyboard_shot_id'] = shots[segment_id][-1 if previous else 0]
+        return item
+
+    # The gateway sends the skill separately. Count the exact UTF-8 input on the
+    # wire and trim duplicate excerpts equally at all cuts before omitting them.
+    model_input = JointPlanEditorialAgentGateway._model_input(document)
+    brief = model_input['brief']
+    brief_budget = INPUT_MAX_BYTES - len(canonical_bytes(model_input)) + len(canonical_bytes(brief))
+    for limit in (240, 64, 0):
+        context = criteria
+        if limit:
+            context = dict(criteria, excerpt_source=field, transitions=[
+                dict(previous=edge(a, True, limit), next=edge(b, False, limit))
+                for a, b in pairwise(segments)])
+        candidate = dict(brief, whole_film_direction=context)
+        if len(canonical_bytes(candidate)) <= brief_budget:
+            return dict(document, brief=candidate)
+    return document
+
+
 class JointPlanEditorialReview:
     def __init__(self, store, gateway):
         self.store = store
@@ -82,7 +130,8 @@ class JointPlanEditorialReview:
             draft = reviews.writing_draft(op)
             _require(draft['sha256'] == op['editorial_review']['draft_sha256'],
                      'joint_plan_editorial_draft_changed', 409)
-            return self.gateway.document(brief, draft, op['script_editorial_skill'])
+            document = self.gateway.document(brief, draft, op['script_editorial_skill'])
+            return _review_direction(document, op['staged'])
         from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
         policy = (op.get('staged') or {}).get('binding', {}).get('actor_staging_guidance')
         if policy == ACTOR_STAGING_GUIDANCE and rules.get('visual_cast') != 'none':
@@ -108,7 +157,8 @@ class JointPlanEditorialReview:
             draft['review_kind'] = 'storyboard'
         if op.get('staged') is not None and ('script_editorial_skill' in op or version.get('fact_review') is not None):
             draft['staged_context'] = self._staged_context(op, version, brief)
-        return self.gateway.document(brief, draft, op['editorial_skill'])
+        document = self.gateway.document(brief, draft, op['editorial_skill'])
+        return _review_direction(document, op.get('staged'))
 
     def _staged_context(self, op, version, brief):
         technical, technical_input_sha256 = self.store.staged_input(op)

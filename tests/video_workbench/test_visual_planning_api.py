@@ -69,6 +69,8 @@ def _start_visuals(run, style, *, new_candidate):
     assert narration == original_narration
     assert board['creative_input']['planning_input']['project']['style'] == style
     creative_input = board['creative_input']
+    assert (creative_input['binding']['whole_film_direction']
+            == run.store.operation(source_id)['staged']['binding']['whole_film_direction'])
     if creative_input['planning_input'].get('visual_cast') == 'none':
         assert 'actor_staging_guidance' not in creative_input['binding']
     else:
@@ -153,6 +155,8 @@ def test_confirm_recording_waits_for_art_direction_and_keeps_writing_approval(tm
         plan = _plan(run)
         assert plan['operation']['status'] == 'completed', plan['operation']
         assert plan['versions'][0]['result']['visual_style'] == style
+        narrative = plan['versions'][0]['whole_film_direction']
+        assert narrative['script_sha256'] == plan['operation']['staged']['creative_steps'][0]['output_sha256']
         assert [row['draft']['review_kind'] for row in reviewer.documents] == ['script', 'storyboard']
         context = reviewer.documents[-1]['draft']['staged_context']
         assert context['script_approval']['operation_id'] == approval['operation_id']
