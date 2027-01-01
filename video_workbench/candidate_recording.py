@@ -207,12 +207,12 @@ def writing_guidance(state):
         return ''
     if state.get('model') != gpu_speech.MODEL:
         return NARRATION_GUIDANCE
-    return (f'本地 Qwen3-TTS：每段旁白建议 80～{GPU_TEXT_WARNING} 个字符、15～45 秒，允许短句。'
-            f'超过 {GPU_TEXT_WARNING} 个字符仅提醒，内容需要时可保留。'
-            f'每段应用 pronunciation 后的实际播读文本最多 {GPU_TEXT_LIMIT} 个字符，录音不得超过 60 秒。'
-            '标点、空格和展开的数字都计入。每段须单行可打印，逐段检查。'
-            '剧本提前在自然语义边界分段，每段独立录制。写旁白时保持剧本段 ID 和顺序，'
-            '精简口播，把非必要的日期、出处和编号留给画面，保留重要归因与事实限定。'
+    return (f'本地 Qwen3-TTS 每段建议 80～{GPU_TEXT_WARNING} 字、15～45 秒，允许短句。'
+            f'超过 {GPU_TEXT_WARNING} 字仅提醒。应用 pronunciation 后每段最多 {GPU_TEXT_LIMIT} 个字符，'
+            '含标点、空格和展开的数字。每段须单行可打印，录音不超过 60 秒。'
+            '剧本按自然语义分段录制，旁白保持段 ID 和顺序，前后连贯。'
+            '涉及时序时，口播按资料交代关键事件先后和时间间隔，区分事件发生时间与资料发布时间。'
+            '超限先精简重复表述，保留关键日期、重要归因与事实限定。'
             + NARRATION_GUIDANCE)
 
 

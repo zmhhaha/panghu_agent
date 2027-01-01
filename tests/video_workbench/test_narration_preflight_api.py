@@ -7,7 +7,7 @@ from agent_service.profiles.video_joint_plan_staged_contract import make_creativ
 from test_joint_plan_api import start
 from test_recording_first_api import RecordingGateway, recording_run
 from test_split_plan_editorial import Reviewer
-from video_workbench import gpu_speech
+from video_workbench import candidate_recording, gpu_speech
 
 
 class Overlong(RecordingGateway):
@@ -40,7 +40,9 @@ def test_approved_overflow_repair_and_rereview(gpu, tmp_path, expired):
         def op():
             return run.store.operation(run.operation_id)
         first = op()
-        assert all('240' in doc['creative_input']['planning_input']['instruction']
+        guidance = candidate_recording.writing_guidance(run.recording())
+        assert '240' in guidance and '留给画面' not in guidance
+        assert all(guidance in doc['creative_input']['planning_input']['instruction']
                    for doc in run.independent.inputs.values())
         assert view()['instruction'] == 'Keep the joke.'
         assert view()['recording_models'][-1] == dict(model=gpu_speech.MODEL,voice='Serena',limit=240,warning_threshold=160)
@@ -83,6 +85,7 @@ def test_approved_overflow_repair_and_rereview(gpu, tmp_path, expired):
         doc = run.store.staged_input(changed)[0]
         assert doc['feedback']['previous_result'] == narration['result']
         assert doc['feedback']['notes'][0] == edit['notes'][0]
+        assert doc['feedback']['notes'][1].startswith(guidance)
         assert '241' in doc['feedback']['notes'][1] and '240' in doc['feedback']['notes'][1]
         run.workflow.tick()
         assert 'awaiting_step' not in run.staged()
@@ -102,7 +105,7 @@ def test_full_instruction_and_legacy_provider(gpu, tmp_path):
                        instruction=source, use_wikiskill=False) as run:
         op = run.store.operation(run.operation_id)
         assert op['document']['instruction'] == source
-        assert '240' in op['document']['brief']['goal']
+        assert candidate_recording.writing_guidance(run.recording()) in op['document']['brief']['goal']
         url = '/api/projects/'+run.project['id']
         assert run.client.get(url+'/joint-plan').json()['brief']['goal'] == ''
         assert run.client.post(run.path+'/cancel').is_success
@@ -130,6 +133,7 @@ def test_switch_to_gpu_from_recording_before_any_synthesis(gpu, tmp_path):
         assert response.status_code == 200, response.text
         doc = run.store.staged_input(run.store.operation(run.operation_id))[0]
         assert '241' in doc['feedback']['notes'][-1]
+        assert '事件先后' in doc['feedback']['notes'][-1]
         assert run.recording()['voice']=='Serena'
         run.workflow.tick()
         assert run.staged()['narration_preflight']['status']=='ready'
@@ -243,6 +247,8 @@ def test_explicit_narration_revision_keeps_storyboard_and_requires_new_review(
         step_input = run.store.staged_input(current)[0]
         assert step_input['feedback']['previous_result'] == narration['result']
         assert step_input['feedback']['notes'][0] == request['notes'][0]
+        assert '事件先后' in step_input['feedback']['notes'][-1]
+        assert '留给画面' not in step_input['feedback']['notes'][-1]
         run.workflow.tick()
         assert 'awaiting_step' not in run.staged()
         run.workflow.tick()

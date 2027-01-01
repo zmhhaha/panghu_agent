@@ -19,6 +19,25 @@ def test_preflight_ignores_non_gpu_projects(state):
     assert rec.narration_preflight(state, dict(segments=[line('one', '甲'*161)])) is None
 
 
+def test_gpu_guidance_preserves_spoken_chronology_even_when_repairing_all_segments():
+    text = '1961年4月发生了猪湾事件。次年10月爆发了古巴导弹危机。'
+    notes = ['保持原有先后关系。']
+    before = notes.copy()
+    for length in (160, 2000):
+        rows = [line(f's{i}', text.ljust(length, '甲')) for i in range(24)]
+        check = rec.narration_preflight(gpu_state(), dict(segments=rows))
+        assert check['status'] == ('ready' if length == 160 else 'blocked')
+        feedback = rec.revision_notes(notes, check)
+        assert feedback[:-1] == notes == before
+        guidance = feedback[-1]
+        assert guidance.startswith(rec.writing_guidance(gpu_state()))
+        assert '留给画面' not in guidance
+        assert '事件先后' in guidance and '时间间隔' in guidance and '资料发布时间' in guidance
+        assert '重要归因' in guidance and '事实限定' in guidance
+        assert len(guidance) <= 600
+        assert ('第24段2000字' in guidance) == (length == 2000)
+
+
 def test_preflight_uses_expanded_spoken_text_and_checks_every_segment(monkeypatch):
     monkeypatch.setattr(gpu_speech, 'exchange', lambda **kw: pytest.fail('speech request'))
     state = gpu_state(status='writing', units=[], calls=0, alignment_calls=0, revision=2)
