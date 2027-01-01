@@ -18,7 +18,7 @@ const warningLabels = new Map([
 const gpuTextLimit = 240;
 const gpuWarningThreshold = 160;
 export function gpuTextGuide({ limit = gpuTextLimit, warning_threshold = gpuWarningThreshold }) {
-  return `每段建议 80～${warning_threshold} 个字符、15～45 秒，最多 ${limit} 个字符，单段音频最长 60 秒。`;
+  return `每段超过 ${warning_threshold} 个字符仅提醒，最多 ${limit} 个字符，单段音频最长 60 秒。`;
 }
 
 export function longTextNotice(positions, threshold = gpuWarningThreshold) {

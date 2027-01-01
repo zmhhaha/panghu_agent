@@ -2151,7 +2151,7 @@ class JointPlanStore:
                              else candidate_recording.narration_preflight(state, result))
                     if check and check['status'] == 'blocked' and not returned:
                         self._reserve_narration_repair(op, check)
-                    feedback['notes'] = candidate_recording.revision_notes(request['notes'], check)
+                    feedback['notes'] = candidate_recording.revision_notes(request['notes'], check, request.get('segment_id'))
                 _require(independent['jobs'] + 2 <= self._creative_limit(op), 'candidate_revision_unavailable', 409)
                 reviews.clear_writing(op)
                 steps.pop('narration')

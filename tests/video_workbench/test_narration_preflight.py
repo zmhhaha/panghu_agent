@@ -19,23 +19,30 @@ def test_preflight_ignores_non_gpu_projects(state):
     assert rec.narration_preflight(state, dict(segments=[line('one', '甲'*161)])) is None
 
 
-def test_gpu_guidance_preserves_spoken_chronology_even_when_repairing_all_segments():
+def test_device_only_adds_speech_limits_and_reports_actual_errors_in_scope():
+    common = rec.writing_guidance(dict(model='kokoro-rk3588'))
+    assert rec.writing_guidance(gpu_state()) == common + '\n' + rec.GPU_INPUT_LIMITS
+    assert not any(term in rec.GPU_INPUT_LIMITS for term in
+                   ('留给画面', '时间间隔', '事件', '资料', '日期', '精简', '建议', '剧本', '出处'))
     text = '1961年4月发生了猪湾事件。次年10月爆发了古巴导弹危机。'
     notes = ['保持原有先后关系。']
     before = notes.copy()
-    for length in (160, 2000):
+    for length in (160, 161, 240, 2000):
         rows = [line(f's{i}', text.ljust(length, '甲')) for i in range(24)]
         check = rec.narration_preflight(gpu_state(), dict(segments=rows))
-        assert check['status'] == ('ready' if length == 160 else 'blocked')
+        assert check['status'] == ('ready' if length <= 240 else 'blocked')
         feedback = rec.revision_notes(notes, check)
+        if length <= 240:
+            assert feedback == notes == before
+            continue
         assert feedback[:-1] == notes == before
         guidance = feedback[-1]
-        assert guidance.startswith(rec.writing_guidance(gpu_state()))
-        assert '留给画面' not in guidance
-        assert '事件先后' in guidance and '时间间隔' in guidance and '资料发布时间' in guidance
-        assert '重要归因' in guidance and '事实限定' in guidance
+        assert guidance.startswith(rec.GPU_INPUT_LIMITS)
         assert len(guidance) <= 600
-        assert ('第24段2000字' in guidance) == (length == 2000)
+        assert '第24段2000字' in guidance
+        assert rec.revision_notes(notes, check, 'unrelated') == notes
+        scoped = rec.revision_notes(notes, check, 's1')[-1]
+        assert '第2段2000字' in scoped and '第24段' not in scoped
 
 
 def test_preflight_uses_expanded_spoken_text_and_checks_every_segment(monkeypatch):

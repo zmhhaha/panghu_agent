@@ -552,7 +552,7 @@ test('Qwen warns only above 160, permits exactly 240 and keeps long text out of 
     await h.load();
     await h.change('配音引擎', qwen);
     const content = h.$('joint-plan-recording').textContent;
-    assert.match(content, /80～160 个字符、15～45 秒，最多 240 个字符，单段音频最长 60 秒/);
+    assert.match(content, /超过 160 个字符仅提醒，最多 240 个字符，单段音频最长 60 秒/);
     assert.equal(content.includes('第 2 段超过 160 个字符，仍可录制'), length > 160);
     assert.doesNotMatch(content, /默认音色为|退回文稿精简/);
     assert.equal(h.action('start').disabled, false);
@@ -727,7 +727,7 @@ test('manual writing allows an explicit recording model and keeps inheritance as
   const select = h.$('joint-plan-recording-model');
   assert.equal(h.$('joint-plan-recording-model-field').hidden, false);
   assert.equal(select.value, '');
-  assert.match(select.textContent, /本地 GPU.*80～160 个字符、15～45 秒，最多 240 个字符.*60 秒/);
+  assert.match(select.textContent, /本地 GPU.*超过 160 个字符仅提醒，最多 240 个字符.*60 秒/);
   select.value = qwen;
   await select.emit('change');
   await h.load();

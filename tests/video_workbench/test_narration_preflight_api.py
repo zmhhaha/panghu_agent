@@ -85,7 +85,7 @@ def test_approved_overflow_repair_and_rereview(gpu, tmp_path, expired):
         doc = run.store.staged_input(changed)[0]
         assert doc['feedback']['previous_result'] == narration['result']
         assert doc['feedback']['notes'][0] == edit['notes'][0]
-        assert doc['feedback']['notes'][1].startswith(guidance)
+        assert doc['feedback']['notes'][1].startswith(candidate_recording.GPU_INPUT_LIMITS)
         assert '241' in doc['feedback']['notes'][1] and '240' in doc['feedback']['notes'][1]
         run.workflow.tick()
         assert 'awaiting_step' not in run.staged()
@@ -133,7 +133,7 @@ def test_switch_to_gpu_from_recording_before_any_synthesis(gpu, tmp_path):
         assert response.status_code == 200, response.text
         doc = run.store.staged_input(run.store.operation(run.operation_id))[0]
         assert '241' in doc['feedback']['notes'][-1]
-        assert '事件先后' in doc['feedback']['notes'][-1]
+        assert doc['feedback']['notes'][-1].startswith(candidate_recording.GPU_INPUT_LIMITS)
         assert run.recording()['voice']=='Serena'
         run.workflow.tick()
         assert run.staged()['narration_preflight']['status']=='ready'
@@ -247,8 +247,7 @@ def test_explicit_narration_revision_keeps_storyboard_and_requires_new_review(
         step_input = run.store.staged_input(current)[0]
         assert step_input['feedback']['previous_result'] == narration['result']
         assert step_input['feedback']['notes'][0] == request['notes'][0]
-        assert '事件先后' in step_input['feedback']['notes'][-1]
-        assert '留给画面' not in step_input['feedback']['notes'][-1]
+        assert step_input['feedback']['notes'] == request['notes']
         run.workflow.tick()
         assert 'awaiting_step' not in run.staged()
         run.workflow.tick()
