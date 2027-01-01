@@ -26,8 +26,10 @@ from .word_alignment import validate_word_alignment
 
 GPU_TEXT_WARNING = 160
 GPU_TEXT_LIMIT = 240
-NARRATION_GUIDANCE = ('不要在旁白中提及本片的预计时长、剩余分钟或能循环播放几遍。'
-                      '保留故事中的真实时长和日期，给转场和呼吸留出时间。')
+NARRATION_GUIDANCE = '不要在旁白中提及本片的预计时长、剩余分钟或能循环播放几遍。事件本身的时长不受此限。'
+GPU_INPUT_LIMITS = (f'本地 Qwen3-TTS 每段应用 pronunciation 后最多 {GPU_TEXT_LIMIT} 个字符，'
+                    f'超过 {GPU_TEXT_WARNING} 个字符仅提醒。标点、空格和展开的数字计入字符数。'
+                    '每段须为单行可打印文本，录音不超过 60 秒。')
 _SELF_TIMING = re.compile(
     r'(?:本片|本视频|本期|这(?:部|条|个)视频|这期(?:节目)?|这部片子|这段视频)'
     r'(?:的?(?:片长|时长|长度|节目|视频))?(?:只有|仅有|有|为|约|大概|总共|一共|就|才|大约|用时|是|共|仅|长|，|：)*'
@@ -129,7 +131,13 @@ def initial(speech, policy, *, previous=None, model=None):
     return state
 
 
-def public(state, *, operation_id=None):
+def _preview_clock(state):
+    clock = production_timeline.build(continuity.clock_rows(state['units'], state.get('holds', [])))
+    require(clock['total_seconds'] == state['total_seconds'], 'candidate_timeline_changed')
+    return clock
+
+
+def public(state, *, operation_id=None, direction=False):
     result = dict(deepcopy(state), sha256=digest(state))
     result.pop('narration_skill_binding', None)
     result.pop('base_provider', None)
@@ -137,6 +145,17 @@ def public(state, *, operation_id=None):
     if (operation_id and state['status'] in ('awaiting_confirmation', 'confirmed')
             and state.get('total_seconds', MAX_SECONDS+1) <= MAX_SECONDS):
         result['preview_url'] = f"/api/v1/joint-plan-operations/{operation_id}/recording-preview/{result['sha256']}"
+        if direction:
+            # Display only. Use the WAV preview's exact clock, including holds and per-segment rounding.
+            try:
+                clock = _preview_clock(state)
+            except ServiceError:
+                # A stale preview must not prevent the user from revising the recording.
+                del result['preview_url']
+            else:
+                result['preview_clock'] = dict(fps=clock['fps'], segments=[
+                    {key: row[key] for key in ('segment_id', 'start_frame', 'end_frame')}
+                    for row in clock['segments']])
     for provider in result['providers']:
         if provider['model'] == gpu_speech.MODEL:
             provider.update(_text_limits(provider['model']))
@@ -207,13 +226,7 @@ def writing_guidance(state):
         return ''
     if state.get('model') != gpu_speech.MODEL:
         return NARRATION_GUIDANCE
-    return (f'本地 Qwen3-TTS：每段旁白建议 80～{GPU_TEXT_WARNING} 个字符、15～45 秒，允许短句。'
-            f'超过 {GPU_TEXT_WARNING} 个字符仅提醒，内容需要时可保留。'
-            f'每段应用 pronunciation 后的实际播读文本最多 {GPU_TEXT_LIMIT} 个字符，录音不得超过 60 秒。'
-            '标点、空格和展开的数字都计入。每段须单行可打印，逐段检查。'
-            '剧本提前在自然语义边界分段，每段独立录制。写旁白时保持剧本段 ID 和顺序，'
-            '精简口播，把非必要的日期、出处和编号留给画面，保留重要归因与事实限定。'
-            + NARRATION_GUIDANCE)
+    return NARRATION_GUIDANCE + '\n' + GPU_INPUT_LIMITS
 
 
 def select_gpu_for_revision(state, request, narration):
@@ -237,15 +250,15 @@ def revision_notes(notes, check, segment_id=None):
     """Only enrich a newly requested edit. Frozen retries must keep their original bytes."""
     if not check:
         return notes
-    guidance = writing_guidance(check)
     problems = []
     for i, row in enumerate(check['segments'], 1):
         if row['error'] and (segment_id is None or row['segment_id'] == segment_id):
             label = (str(row['spoken_length']) + '字' if row['error'] == 'candidate_gpu_text_too_long'
                      else '非法输入')
             problems.append(f'第{i}段{label}')
-    if problems:
-        guidance += '原稿预检未通过（按原稿顺序）：' + '、'.join(problems) + '。请按本次修改范围修正，保持其余段落。'
+    if not problems:
+        return notes
+    guidance = GPU_INPUT_LIMITS + '原稿预检未通过（按原稿顺序）：' + '、'.join(problems) + '。请按本次修改范围修正，保持其余段落。'
     if len(notes) < 12:
         return [*notes, guidance]
     # Keep every user note, even if all twelve note slots have been used.
@@ -587,8 +600,7 @@ def preview(db, op, checksum):
     state = op.get('staged', {}).get('recording_first')
     require(state and state['status'] in ('awaiting_confirmation', 'confirmed')
             and digest(state) == checksum, 'candidate_recording_conflict')
-    clock = production_timeline.build(continuity.clock_rows(state['units'], state.get('holds', [])))
-    require(clock['total_seconds'] == state['total_seconds'], 'candidate_timeline_changed')
+    clock = _preview_clock(state)
     return continuity.preview_pcm(clock, (_row(db, op, u)['wav'] for u in state['units']))
 
 

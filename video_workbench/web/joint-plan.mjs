@@ -10,6 +10,7 @@ const TONES = new Set(['conversational', 'precise', 'storytelling']);
 const MAX_REFINEMENT_NOTES = 12;
 const MAX_REFINEMENT_NOTE_LENGTH = 600;
 const CREATIVE_STEP_LABELS = { script: '剧本', narration: '旁白稿', storyboard: '创意分镜' };
+const WHOLE_FILM_DIRECTION = 'video.whole-film-direction.v1';
 const REFINEMENT_STEP_LABELS = { ...CREATIVE_STEP_LABELS, technical: '技术策划' };
 const VISUAL_STEP_LABELS = { storyboard: '4.2 创意分镜', technical: '4.3 技术策划' };
 const PLANNING_STEP_STATUS = { pending: '待开始', running: '正在生成', validated: '待确认', skipped: '按需求跳过',
@@ -494,12 +495,35 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     panel.append(section);
   }
 
-  function appendCreativeStepResult(panel, step, result, titles, preflight) {
+  function appendDirection(panel, script) {
+    addText(panel, '叙事主线', script.summary);
+    addText(panel, '观众看完应理解什么', script.understanding_goal);
+    addText(panel, '讲述顺序与段落衔接', script.continuity);
+  }
+
+  function directionDetails(script, label) {
+    const detail = text('details', undefined, 'joint-plan-method');
+    detail.append(text('summary', label),
+      text('p', '逐镜核对观众何时看到关键信息。切换时间或场景时，画面能让观众跟上吗？', 'field-note'));
+    appendDirection(detail, script);
+    addList(detail, '各段作用', script.segments.map(row => row.title + ' · ' + row.understanding), true);
+    return detail;
+  }
+
+  function appendCreativeStepResult(panel, step, result, titles, preflight, direction) {
     if (step === 'script') {
-      panel.append(text('p', result.summary, 'preserve-whitespace'));
-      addText(panel, '理解目标', result.understanding_goal);
+      if (direction) {
+        panel.append(text('h4', '导演 · 全片叙事方案'));
+        appendDirection(panel, direction);
+        panel.append(text('p', '确认前请检查每段为什么放在这里，结尾是否回应了开头。调整主线或段落顺序时，请选择修改整个步骤。', 'field-note'));
+      } else {
+        panel.append(text('p', result.summary, 'preserve-whitespace'));
+        addText(panel, '理解目标', result.understanding_goal);
+      }
       addText(panel, '初始视觉偏好', result.visual_style);
-      addText(panel, '段落衔接', result.continuity);
+      if (!direction) addText(panel, '段落衔接', result.continuity);
+    } else if (direction && step === 'narration') {
+      panel.append(text('p', '按播放顺序连读旁白。只凭前面听到的内容，观众能跟上接下来的转折或追问吗？', 'field-note'));
     }
     const rows = step === 'storyboard' ? result.shots ?? result.scenes : result.segments;
     for (const [index, row] of (rows ?? []).entries()) {
@@ -508,10 +532,13 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       const label = step === 'storyboard' ? `镜头 ${index + 1} · ${title}` : title;
       section.append(text('h5', label));
       if (step === 'script') {
-        section.append(text('p', row.understanding, 'preserve-whitespace'));
+        if (direction) addText(section, '本段作用', row.understanding);
+        else section.append(text('p', row.understanding, 'preserve-whitespace'));
         addList(section, '关键点', row.key_points);
         addList(section, '来源摘录', row.source_quotes);
       } else if (step === 'narration') {
+        const purpose = direction?.segments?.find(segment => segment.segment_id === row.segment_id)?.understanding;
+        if (purpose) section.append(text('p', '本段作用 · ' + purpose, 'field-note'));
         section.append(text('p', row.narration, 'preserve-whitespace'));
         const segment = preflight?.segments.find(s => s.segment_id === row.segment_id);
         const info = [];
@@ -633,7 +660,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     panel.append(confirm, revise);
   }
 
-  function renderPlanningSteps(context, operation, enabled, retryStep) {
+  function renderPlanningSteps(context, operation, enabled, retryStep, direction) {
     const target = $('joint-plan-creative-steps');
     const staged = operation?.staged;
     const rows = [];
@@ -665,7 +692,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const stage = context.planningStep;
     const showDesign = stage === 'visuals' && !context.readOnly && Boolean(visualPlanning(context.project));
     const key = JSON.stringify([context.project.id, operation?.id, staged?.awaiting_step, stage, context.readOnly, enabled, showDesign, retryStep,
-      operation?.script_review?.report_sha256, operation?.script_review?.status, operation?.editorial_review?.review_kind,
+      Boolean(direction), operation?.script_review?.report_sha256, operation?.script_review?.status, operation?.editorial_review?.review_kind,
       staged?.narration_preflight, staged?.narration_duration_mentions, expiredNarrationAction(operation), expiredStoryboard(operation), canReviseNarration(operation), context.planningHistory,
       rows.map(row => [row.step, row.status, row.output_sha256, row.job_id, row.error, Boolean(row.result)])]);
     if (creativeReviewKey === key) return;
@@ -700,6 +727,9 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     const script = rows.find(row => row.step === 'script')?.result;
     const titles = new Map((script?.segments ?? []).map(row => [row.segment_id, row.title]));
+    if (direction && stage === 'visuals') {
+      target.append(directionDetails(direction, '导演 · 全片叙事方案'));
+    }
     for (const row of rows) {
       if (stage === 'writing' && !['script', 'narration'].includes(row.step)) continue;
       if (stage === 'visuals' && ['script', 'narration'].includes(row.step)) continue;
@@ -716,7 +746,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       detail.append(text('summary', headline));
       if (row.error) detail.append(text('p', jointPlanErrorLabel(row.error), 'field-note'));
       if (row.result) {
-        appendCreativeStepResult(detail, row.step, row.result, titles, preflight);
+        appendCreativeStepResult(detail, row.step, row.result, titles, preflight, direction);
         if (awaiting && row.output_sha256 && !context.readOnly && !(stage && context.planningHistory)) {
           creativeStepActions(detail, operation, row, titles, enabled);
         }
@@ -725,7 +755,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
   }
 
-  function review(project, version, key, editable, returnedPlan, allowPauses) {
+  function review(project, version, key, editable, returnedPlan, allowPauses, versionDirection) {
     if (reviewKey === key) return;
     reviewKey = key;
     objectiveEditors = [];
@@ -738,6 +768,7 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     const adaptation = version.staged_adaptation;
     const adaptationPending = adaptation?.mapping?.status === 'pending_adaptation';
     target.append(text('h3', passed && !adaptationPending ? '整片方案' : '联合策划草案'));
+    if (versionDirection) target.append(directionDetails(versionDirection, '导演 · 本版叙事方案'));
     if (adaptationPending) {
       const section = text('section', undefined, 'joint-plan-method');
       section.append(text('strong', '待制作适配'),
@@ -1265,9 +1296,14 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     $('cancel-joint-plan').hidden = !active;
     $('cancel-joint-plan').disabled = submitting || ['cancelling', 'cancel_requested'].includes(operation?.status);
     $('cancel-joint-plan').textContent = ['cancelling', 'cancel_requested'].includes(operation?.status) ? '已申请取消' : '申请取消';
-    renderPlanningSteps(context, operation, fresh && !blocked && !submitting
-      && (operation?.status === 'running' || (narrationAction || boardResume) && available), retryStep);
     const selected = selectedPlan(context, data), versions = orderedJointPlanVersions(data);
+    const direction = operation?.staged?.whole_film_direction?.schema === WHOLE_FILM_DIRECTION
+      && (!selected || selected.id === operation.version_id || !context.readOnly && active)
+      ? operation.staged.creative_steps?.find(row => row.step === 'script')?.result : null;
+    const versionDirection = selected?.whole_film_direction?.schema === WHOLE_FILM_DIRECTION
+      && (!direction || selected.id !== operation.version_id) ? selected.whole_film_direction : null;
+    renderPlanningSteps(context, operation, fresh && !blocked && !submitting
+      && (operation?.status === 'running' || (narrationAction || boardResume) && available), retryStep, direction);
     const linked = recording && selected?.id && selected.id === operation.version_id;
     const selectedRecording = linked ? recording : selected?.staged?.recording_first;
     const activeRecording = !context.readOnly && (active || recordingResume) && recording;
@@ -1290,7 +1326,8 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
     }
     recordingReview.render(project.id, operation, visibleRecording,
       Boolean(activeRecording && (operation.status === 'running' || recordingResume) && available && !context.planningHistory),
-      Boolean((activeRecording || canRevoke) && fresh && !blocked && !submitting && recording.sha256), canRevoke, preview);
+      Boolean((activeRecording || canRevoke) && fresh && !blocked && !submitting && recording.sha256), canRevoke, preview,
+      visibleRecording === recording ? direction : null);
     const operationReferences = selected?.whole_script_references && selected.id === operation?.version_id
       ? null : operation?.whole_script_references;
     const caseKey = JSON.stringify([operation?.id, operationReferences]);
@@ -1353,12 +1390,12 @@ export function createJointPlanPanel({ document, getContext, request, refresh, o
       ? operation : null;
     review(project, selected, JSON.stringify([project.id, project.revision, selected?.id, admission?.scene_choices,
       returnedPlan?.id, returnedPlan?.staged?.recording_first?.sha256, selected?.trailing_seconds_by_segment,
-      selected?.whole_script_references, selected?.staged_adaptation?.draft_sha256,
+      selected?.whole_script_references, versionDirection?.sha256, selected?.staged_adaptation?.draft_sha256,
       selected?.staged_adaptation?.confirmation?.confirmed_at, selected?.fact_review,
       context.readOnly,
       selected?.editorial_review?.status, selected?.editorial_review?.report_sha256,
       selected?.resource_planning?.status, selected?.resource_planning?.result_sha256, eligible]),
-      eligible && !selected?.staged_adaptation, returnedPlan, eligible);
+      eligible && !selected?.staged_adaptation, returnedPlan, eligible, versionDirection);
     renderRefinement(context, selected, fresh && !blocked && !unresolved && !submitting && !noEngines);
     for (const input of objectiveEditors) input.disabled = blocked || unresolved || submitting;
     for (const { input } of tailEditors) input.disabled = blocked || unresolved || submitting;

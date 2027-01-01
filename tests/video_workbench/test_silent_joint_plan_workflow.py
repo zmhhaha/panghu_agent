@@ -58,6 +58,8 @@ class SilentCreativeGateway(StagedGateway):
         if 'silent_python2d' in creative['binding']:
             assert 'Python2D can supply' in creative['planning_input']['instruction']
         assert step in {'script', 'storyboard'}
+        direction = creative['binding']['whole_film_direction']
+        assert 'narration' not in direction and '无声' in direction['storyboard']
         output = deepcopy(self.outputs[step])
         if step == 'storyboard':
             output['direction'] = direct_track(output['shots'])
@@ -169,6 +171,10 @@ def _silent_workflow(staged, env, monkeypatch, tmp_path, *, review_enabled, pref
         if review_enabled:
             workflow.tick()
             assert reviewer.documents[1]['draft']['staged_context']['recording_timeline'] is None
+            assert reviewer.documents[0]['brief']['whole_film_direction']['excerpt_source'] == 'understanding'
+            cut, = reviewer.documents[1]['brief']['whole_film_direction']['transitions']
+            assert cut['previous']['storyboard_shot_id'] == 'hold'
+            assert cut['next']['storyboard_shot_id'] == 'take'
             assert store.operation(operation_id)['editorial_review']['status'] == 'approved'
         operation = store.public_operation(OWNER, operation_id)['staged']
         script, narration, storyboard = operation['creative_steps']
@@ -211,6 +217,7 @@ def _silent_workflow(staged, env, monkeypatch, tmp_path, *, review_enabled, pref
             assert resource['local_timing'] == dict(fps=24, frame_count=9)
         assert all(not scene['narration'] for scene in project['scenes'])
         assert project['joint_plan']['direction'] == candidate['handoff']['direction']
+        assert project['joint_plan']['whole_film_direction']['script_sha256'] == script['output_sha256']
         assert project['joint_plan']['direction']['depth'] == 'direct'
         started = client.post(path + '/production-runs',
             json=dict(expected_revision=project['revision'], joint_plan_version_id=version_id),

@@ -552,7 +552,7 @@ test('Qwen warns only above 160, permits exactly 240 and keeps long text out of 
     await h.load();
     await h.change('配音引擎', qwen);
     const content = h.$('joint-plan-recording').textContent;
-    assert.match(content, /80～160 个字符、15～45 秒，最多 240 个字符，单段音频最长 60 秒/);
+    assert.match(content, /超过 160 个字符仅提醒，最多 240 个字符，单段音频最长 60 秒/);
     assert.equal(content.includes('第 2 段超过 160 个字符，仍可录制'), length > 160);
     assert.doesNotMatch(content, /默认音色为|退回文稿精简/);
     assert.equal(h.action('start').disabled, false);
@@ -727,7 +727,7 @@ test('manual writing allows an explicit recording model and keeps inheritance as
   const select = h.$('joint-plan-recording-model');
   assert.equal(h.$('joint-plan-recording-model-field').hidden, false);
   assert.equal(select.value, '');
-  assert.match(select.textContent, /本地 GPU.*80～160 个字符、15～45 秒，最多 240 个字符.*60 秒/);
+  assert.match(select.textContent, /本地 GPU.*超过 160 个字符仅提醒，最多 240 个字符.*60 秒/);
   select.value = qwen;
   await select.emit('change');
   await h.load();
@@ -1127,6 +1127,121 @@ test('continuous preview uses the current digest, excludes revoked recordings, a
   await h.load();
   assert.equal(audios().length, 1);
   assert.equal(h.action('confirm_timeline'), undefined);
+  assert.deepEqual(posts(h), []);
+});
+
+function directedRecordingHarness() {
+  const h = recordingHarness('awaiting_confirmation');
+  const segments = [
+    { segment_id: 'queue', title: '任务入队', understanding: '说明等待的原因' },
+    { segment_id: 'worker', title: '接取任务', understanding: '解释什么让队列前进' },
+  ];
+  Object.assign(h.op.staged, { whole_film_direction: { schema: 'video.whole-film-direction.v1' },
+    creative_steps: [
+      { step: 'script', status: 'confirmed', output_sha256: 'a'.repeat(64), result: {
+        summary: '跟踪同一张任务卡', understanding_goal: '理解任务的生命周期',
+        continuity: '用卡片交接串起等待和执行', segments } },
+      { step: 'narration', status: 'confirmed', output_sha256: 'b'.repeat(64), result: {
+        segments: [{ segment_id: 'queue', narration: '先排队。' }, { segment_id: 'worker', narration: '等到有空位。' }] } },
+    ] });
+  Object.assign(h.recording.units[0], { status: 'aligned', duration_seconds: 59.99 });
+  h.recording.units.push({ status: 'aligned', duration_seconds: 2, segment_id: 'worker',
+    recording_unit_id: 'unit-2', narration: '等到有空位。' });
+  Object.assign(h.recording, { total_seconds: 1500 / 24,
+    preview_url: '/api/v1/joint-plan-operations/op%2Fone/recording-preview/' + h.recording.sha256,
+    preview_clock: { fps: 24, segments: [
+      { segment_id: 'queue', start_frame: 0, end_frame: 1440 },
+      { segment_id: 'worker', start_frame: 1440, end_frame: 1500 },
+    ] } });
+  return h;
+}
+
+test('only versioned plans explain the narrative and segment purposes in writing and visual planning', async () => {
+  const h = directedRecordingHarness();
+  const panel = h.$('joint-plan-creative-steps');
+  h.state.context.planningStep = 'writing';
+  await h.load();
+  assert.match(panel.textContent, /导演 · 全片叙事方案[\s\S]*跟踪同一张任务卡[\s\S]*理解任务的生命周期[\s\S]*用卡片交接/);
+  assert.match(panel.textContent, /按播放顺序连读[\s\S]*本段作用 · 说明等待的原因\s*先排队。/);
+  assert.match(panel.textContent, /本段作用 · 解释什么让队列前进\s*等到有空位。/);
+  h.state.context.planningStep = 'visuals';
+  h.panel.render();
+  assert.match(panel.textContent, /逐镜核对[\s\S]*用卡片交接[\s\S]*接取任务 · 解释什么让队列前进/);
+  assert.doesNotMatch(panel.textContent, /按播放顺序连读|先排队。/);
+  delete h.op.staged.whole_film_direction;
+  await h.load();
+  assert.doesNotMatch(panel.textContent, /全片叙事方案|逐镜核对/);
+  h.state.context.planningStep = 'writing';
+  h.panel.render();
+  assert.match(panel.textContent, /段落衔接[\s\S]*用卡片交接/);
+  assert.doesNotMatch(panel.textContent, /全片叙事方案|本段作用|按播放顺序连读/);
+  assert.deepEqual(posts(h), []);
+});
+
+test('the listening guide uses preview frames and segment identities, never assumes playback or approval', async () => {
+  const h = directedRecordingHarness();
+  const panel = h.$('joint-plan-recording');
+  const { preview_url } = h.recording;
+  h.op.staged.creative_steps[0].result.segments.reverse();
+  delete h.recording.preview_url;
+  await h.load();
+  assert.match(panel.textContent, /当前没有可用的全片试听/);
+  assert.doesNotMatch(panel.textContent, /00:00|全片叙事与段落时码/);
+  h.recording.preview_url = preview_url;
+  await h.load();
+  assert.match(panel.textContent, /重音和情绪.*自动检测不能判断/);
+  assert.match(panel.textContent, /00:00\.000–01:00\.000 · 第 1 段 · 任务入队\s*说明等待的原因/);
+  assert.match(panel.textContent, /01:00\.000–01:02\.500 · 第 2 段 · 接取任务\s*解释什么让队列前进/);
+  assert.doesNotMatch(panel.textContent, /已试听|听评通过|当前没有可用/);
+  assert.equal(h.controls().filter(e => e.tagName === 'audio').length, 1);
+  h.recording.preview_clock.segments[1].segment_id = 'replaced';
+  await h.load();
+  assert.doesNotMatch(panel.textContent, /全片叙事与段落时码/);
+  h.recording.preview_clock.segments[1].segment_id = 'worker';
+  h.recording.preview_url += 'stale';
+  await h.load();
+  assert.doesNotMatch(panel.textContent, /全片叙事与段落时码/);
+  h.recording.preview_url = preview_url;
+  Object.assign(h.recording.units[1], { grant_id: 'expired', grant_revoked: true });
+  await h.load();
+  assert.doesNotMatch(panel.textContent, /全片叙事与段落时码/);
+  assert.deepEqual(posts(h), []);
+});
+
+test('a historical recording never borrows the latest director guide, even with matching segment IDs', async () => {
+  const h = directedRecordingHarness();
+  Object.assign(h.op, { status: 'completed', version_id: 'v2' });
+  h.state.data.versions = [
+    { ...version('v1', 1), staged: { recording_first: structuredClone(h.recording) } },
+    { ...version('v2', 2), staged: { recording_first: h.recording } },
+  ];
+  await h.load();
+  const panel = h.$('joint-plan-recording');
+  assert.match(panel.textContent, /全片叙事与段落时码/);
+  h.$('joint-plan-version').value = 'v1';
+  await h.$('joint-plan-version').emit('change');
+  assert.doesNotMatch(panel.textContent, /全片叙事与段落时码|用卡片交接|解释什么让队列前进/);
+  assert.deepEqual(posts(h), []);
+});
+
+test('the version review shows its own saved direction only when the current step does not already show it', async () => {
+  const h = directedRecordingHarness();
+  h.state.context.planningStep = 'visuals';
+  Object.assign(h.op, { status: 'completed', version_id: 'v2' });
+  const plan = { ...h.op.staged.whole_film_direction, ...h.op.staged.creative_steps[0].result };
+  h.state.data.versions = [
+    { ...version('v1', 1), whole_film_direction: { ...plan, sha256: '1'.repeat(64), summary: '旧稿从空位讲起' } },
+    { ...version('v2', 2), whole_film_direction: { ...plan, sha256: '2'.repeat(64) } },
+  ];
+  await h.load();
+  const steps = h.$('joint-plan-creative-steps'), review = h.$('joint-plan-review');
+  assert.match(steps.textContent, /导演 · 全片叙事方案/);
+  assert.doesNotMatch(review.textContent, /导演 · 本版叙事方案/);
+  h.$('joint-plan-version').value = 'v1';
+  await h.$('joint-plan-version').emit('change');
+  assert.doesNotMatch(steps.textContent, /导演 · 全片叙事方案/);
+  assert.match(review.textContent, /导演 · 本版叙事方案[\s\S]*旧稿从空位讲起/);
+  assert.doesNotMatch(review.textContent, /跟踪同一张任务卡/);
   assert.deepEqual(posts(h), []);
 });
 

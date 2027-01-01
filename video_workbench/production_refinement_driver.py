@@ -108,6 +108,9 @@ class ProductionRefinementDriver:
                         'production_refinement_module_changed', 409)
             revision = project['revision']
             goals = frozen_shot_objectives(request['film'], project)
+            # _film checked the render's content digest against this exact adopted project.
+            from .whole_film_delivery import freeze
+            delivery = freeze(project)
         modules = []
         pose_shots = []
         performance_shots = []
@@ -189,6 +192,8 @@ class ProductionRefinementDriver:
             result['actor_staging_review'] = ACTOR_STAGING_REVIEW
         if goals:
             result['shot_objectives'] = goals
+        if delivery:
+            result['whole_film_delivery'] = delivery
         if len(overlays) == 1:
             result['corrective_overlay'] = deepcopy(overlays[0])
         if len(overlays) > 1:
@@ -263,6 +268,9 @@ class ProductionRefinementDriver:
             goal = CONTINUITY_REVIEW_GUIDANCE + goal
         if revision in {'subtitle-checks-v1', CONTINUITY_REVIEW_GOAL_REVISION}:
             goal = (production_review_geometry.SUBTITLE_REVIEW_GUIDANCE + goal)[:8000]
+        if delivery := context.get('whole_film_delivery'):
+            from .whole_film_delivery import review_goal
+            goal = review_goal(goal, delivery)
         return goal
 
     @staticmethod
@@ -555,6 +563,10 @@ class ProductionRefinementDriver:
                 'staged_draft_binding_invalid', 409)
         if 'timeline_batch_seconds' not in context:
             frozen.pop('timeline_batch_seconds', None)
+        if 'whole_film_delivery' not in context:
+            frozen.pop('whole_film_delivery', None)
+        else:
+            require(frozen.get('whole_film_delivery') == context['whole_film_delivery'], 'direction_changed', 409)
         return dict(frozen, staged_verification=True)
 
     def review_frame(self, state, frame_id, expected_sha256, *, verification=False):
@@ -666,6 +678,12 @@ class ProductionRefinementDriver:
             for strength in scene_strengths(state['review'], scene['start_seconds'], scene['end_seconds']):
                 if add_optional_field(payload, 'preserve_observed_strengths', retained + [strength]):
                     retained.append(strength)
+        if delivery := context.get('whole_film_delivery'):
+            from .whole_film_delivery import scene_notes
+            for note in scene_notes(delivery, scene['scene_id']):
+                if add_optional_field(payload, 'whole_film_direction', note, limit=MAX_USER_CHANGE_PAYLOAD):
+                    break
+        if protect or delivery:
             instruction = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
         return instruction
 

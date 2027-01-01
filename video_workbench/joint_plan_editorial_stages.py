@@ -6,6 +6,7 @@ from agent_service.contracts import ServiceError, digest
 from agent_service.evaluation_skills import (
     SCRIPT_SKILL_ID, STORYBOARD_SKILL_ID, validate_binding,
 )
+from . import whole_film_direction
 
 
 def bind(op, bindings):
@@ -55,9 +56,12 @@ def writing_draft(op):
         # may differ. All text, narration, facts and duration inputs are still
         # read from this candidate and covered by the original review digest.
         draft['script'] = dict(draft['script'], visual_style=source['visual_style'])
-    draft['sha256'] = digest(dict(operation_id=source['operation_id'] if source else op['id'],
+    identity = dict(operation_id=source['operation_id'] if source else op['id'],
         input_sha256=source['input_sha256'] if source else op['input_binding_sha256'],
-        planning_input_sha256=source['planning_input_sha256'] if source else digest(op['document']), draft=draft))
+        planning_input_sha256=source['planning_input_sha256'] if source else digest(op['document']), draft=draft)
+    if whole_film_direction.enabled(staged):
+        identity['whole_film_direction_sha256'] = digest(staged['binding']['whole_film_direction'])
+    draft['sha256'] = digest(identity)
     return draft
 
 

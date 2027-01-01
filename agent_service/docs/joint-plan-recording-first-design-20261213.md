@@ -2,6 +2,8 @@
 
 2026-12-13 · 设计修改稿 v0.5 · 实现基线候选，未实施
 
+后续增补见[全片导演从剧本到交付](whole-film-direction.md)。八个主阶段保持不变。现行第 4 阶段按视觉表现设计、创意分镜、技术策划三个子步骤执行。本文原有子步骤编号保留用于追溯。
+
 基线：[四步联合策划设计](joint-plan-staged-design.md) · [DeepSeek 对 v0.2 的评审原文](joint-plan-recording-first-design-review-20261213.md) · [DeepSeek 对 v0.3 的复评原文](joint-plan-recording-first-design-follow-up-20261213.md) · [DeepSeek 对 v0.4 的基线复评](joint-plan-recording-first-design-baseline-review-20261213.md)
 
 **本轮澄清：** 首期仍采用方案 A。重录生成新单元与新录音版本，剧本段身份不变；录音前检查不通过只暂停本次提交，已验证的既有单元不作废（§5.4、§6.2）。自动判定策略和待制作适配的恢复路径在 M2 校准（§7.2）。文中的 2.2、3.1、4.1 等流程编号均指下方八阶段表中的子步骤。

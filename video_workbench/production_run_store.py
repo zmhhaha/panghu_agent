@@ -1872,6 +1872,10 @@ class ProductionRunStore:
                     character_author_guidance=CHARACTER_AUTHOR_GUIDANCE,
                     film_creation_configuration=configuration,
                     module_targets=self._module_targets(run['id'], len(run['items'])))
+                if not use_scene_space:
+                    from .whole_film_delivery import freeze
+                    if delivery := freeze(frozen):
+                        run['whole_film_delivery'] = delivery
                 for item in run['items']:
                     item.update(module_operation_id=None, module_version_id=None, module_status='queued',
                         module_sha256=None, module_package_sha256=None, module_engine=None)
@@ -3713,6 +3717,12 @@ class ProductionRunStore:
         inheritance = inheritance_instruction(run, index, available_chars=max(0, 12000 - len(result['instruction'])))
         if inheritance:
             result['instruction'] = '\n\n'.join(filter(None, (result['instruction'], inheritance)))
+        if delivery := run.get('whole_film_delivery'):
+            from .whole_film_delivery import append_notes, scene_notes
+            # Reserve room for the mandatory correction text and up to 6k of preview evidence.
+            limit = 1600 if run.get('creative_inheritance') and run.get('art_lock_sha256') else 8000
+            result['instruction'] = append_notes(result['instruction'],
+                scene_notes(delivery, run['items'][index]['scene_id']), limit)
         return result
 
     @staticmethod
