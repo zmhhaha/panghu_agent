@@ -325,12 +325,38 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     return finish;
   }
 
-  function render(projectId, operation, recording, editable, enabled, canRevoke = false, preview = null) {
+  function listeningGuide(script, recording) {
+    const { preview_clock: clock, units } = recording;
+    panel.append(node('p', '请连续试听，判断停顿、重音和情绪能否让人听懂故事的转折。自动检测不能判断这些听感。', 'field-note'));
+    // Show boundaries from this exact preview. A WAV stream may not support seeking.
+    const byId = new Map(script.segments.map(row => [row.segment_id, row]));
+    if (!Number.isInteger(clock?.fps) || clock.fps <= 0 || !Array.isArray(clock.segments)
+        || clock.segments.length !== units.length || !clock.segments.every((row, i) =>
+          row.segment_id === units[i].segment_id && byId.has(row.segment_id)
+          && Number.isInteger(row.start_frame) && Number.isInteger(row.end_frame) && row.end_frame > row.start_frame
+          && row.start_frame === (i ? clock.segments[i - 1].end_frame : 0))
+        || clock.segments.at(-1)?.end_frame / clock.fps !== recording.total_seconds) return;
+    const time = frame => {
+      const ms = Math.round(frame * 1000 / clock.fps);
+      return String(Math.floor(ms / 60000)).padStart(2, '0') + ':' + (ms % 60000 / 1000).toFixed(3).padStart(6, '0');
+    };
+    const guide = node('details', null, 'joint-plan-method');
+    guide.append(node('summary', '导演 · 全片叙事与段落时码（含停顿）'),
+      node('p', script.continuity, 'preserve-whitespace'));
+    for (const [i, row] of clock.segments.entries()) {
+      const segment = byId.get(row.segment_id);
+      guide.append(node('h5', `${time(row.start_frame)}–${time(row.end_frame)} · 第 ${i + 1} 段 · ${segment.title}`),
+        node('p', segment.understanding, 'preserve-whitespace'));
+    }
+    panel.append(guide);
+  }
+
+  function render(projectId, operation, recording, editable, enabled, canRevoke = false, preview = null, direction = null) {
     const invalidGrant = invalidRecordingGrant(recording);
     const resuming = operation?.status === 'timed_out' && operation.staged?.recording_resume_available;
     const targeted = operation?.staged?.recorded_revision_available;
     const key = JSON.stringify([projectId, operation?.id, recording?.sha256, recording?.status, recording?.providers,
-      recording?.preview_url, recording?.narration_style, recording?.duration_check,
+      recording?.preview_url, recording?.preview_clock, direction, recording?.narration_style, recording?.duration_check,
       editable, enabled, canRevoke, invalidGrant, preview?.source, resuming, targeted,
       preview?.shots.map(s => [s.shot_id, s.segment_id, s.start_seconds, s.end_seconds, s.cue])]);
     if (signature === key) return;
@@ -446,6 +472,9 @@ export function createRecordingReview({ document, submit, refresh, onError }) {
     if (!invalidGrant && recording.preview_url === previewPath && ['awaiting_confirmation', 'duration_exceeded', 'confirmed'].includes(status)) {
       panel.append(node('h4', '全片连续试听'), node('p', '可听完整的段落衔接和音量变化，也可以在下方逐段试听。', 'field-note'));
       player(panel, previewPath, '全片连续试听');
+      if (direction) listeningGuide(direction, recording);
+    } else if (direction) {
+      panel.append(node('p', '当前没有可用的全片试听。预览就绪后，可对照各段时码连续试听。', 'field-note'));
     }
     const balance = Math.max(0, 54 - (recording.calls ?? 0));
     const sampleBalance = Math.min(balance, 6 - (recording.sample_calls ?? 0));

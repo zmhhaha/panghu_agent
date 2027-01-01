@@ -118,6 +118,8 @@ def test_full_instruction_and_legacy_provider(gpu, tmp_path):
         other=run.store.operation(response.json()['id'])
         assert 'Qwen3-TTS' not in other['document']['instruction']
         assert other['staged']['recording_first']['model']=='kokoro-rk3588'
+        assert (other['staged']['binding']['whole_film_direction']
+                == op['staged']['binding']['whole_film_direction'])
 
 
 def test_switch_to_gpu_from_recording_before_any_synthesis(gpu, tmp_path):

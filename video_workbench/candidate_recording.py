@@ -131,7 +131,13 @@ def initial(speech, policy, *, previous=None, model=None):
     return state
 
 
-def public(state, *, operation_id=None):
+def _preview_clock(state):
+    clock = production_timeline.build(continuity.clock_rows(state['units'], state.get('holds', [])))
+    require(clock['total_seconds'] == state['total_seconds'], 'candidate_timeline_changed')
+    return clock
+
+
+def public(state, *, operation_id=None, direction=False):
     result = dict(deepcopy(state), sha256=digest(state))
     result.pop('narration_skill_binding', None)
     result.pop('base_provider', None)
@@ -139,6 +145,17 @@ def public(state, *, operation_id=None):
     if (operation_id and state['status'] in ('awaiting_confirmation', 'confirmed')
             and state.get('total_seconds', MAX_SECONDS+1) <= MAX_SECONDS):
         result['preview_url'] = f"/api/v1/joint-plan-operations/{operation_id}/recording-preview/{result['sha256']}"
+        if direction:
+            # Display only. Use the WAV preview's exact clock, including holds and per-segment rounding.
+            try:
+                clock = _preview_clock(state)
+            except ServiceError:
+                # A stale preview must not prevent the user from revising the recording.
+                del result['preview_url']
+            else:
+                result['preview_clock'] = dict(fps=clock['fps'], segments=[
+                    {key: row[key] for key in ('segment_id', 'start_frame', 'end_frame')}
+                    for row in clock['segments']])
     for provider in result['providers']:
         if provider['model'] == gpu_speech.MODEL:
             provider.update(_text_limits(provider['model']))
@@ -583,8 +600,7 @@ def preview(db, op, checksum):
     state = op.get('staged', {}).get('recording_first')
     require(state and state['status'] in ('awaiting_confirmation', 'confirmed')
             and digest(state) == checksum, 'candidate_recording_conflict')
-    clock = production_timeline.build(continuity.clock_rows(state['units'], state.get('holds', [])))
-    require(clock['total_seconds'] == state['total_seconds'], 'candidate_timeline_changed')
+    clock = _preview_clock(state)
     return continuity.preview_pcm(clock, (_row(db, op, u)['wav'] for u in state['units']))
 
 

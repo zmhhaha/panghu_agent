@@ -5,15 +5,17 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_service.contracts import ServiceError
+from agent_service.contracts import ServiceError, digest
 from agent_service.profiles import video_joint_plan_editorial as profile
 from combined_review_fixture import repository
 from test_joint_plan_api import EditorialGateway, Gateway, start
 from test_recording_first_api import recording_run
 from test_staged_joint_plan_api import StagedGateway
 from test_staged_joint_plan_independent_api import IndependentGateway
+from video_workbench import joint_plan_editorial_stages as reviews, whole_film_direction
 from video_workbench.app import create_app
 from video_workbench.joint_plan_editorial_gateway import JointPlanEditorialAgentGateway
+from video_workbench.joint_plan_editorial_review import _review_direction
 
 
 class Reviewer(EditorialGateway):
@@ -22,6 +24,8 @@ class Reviewer(EditorialGateway):
         self.documents = []
         self.root = root
         self.skill_repository = repository(root)
+        self.finding = dict(severity='blocking', category='meaning', shot_id=None,
+            evidence='[task] A task enters the queue.', impact='Missing step', recommendation='Explain queue order')
 
     freeze_skill = JointPlanEditorialAgentGateway.freeze_skill
 
@@ -35,7 +39,7 @@ class Reviewer(EditorialGateway):
         root.mkdir(parents=True)
         (root / profile.INPUT_NAME).write_bytes(raw)
         agent = profile.VideoJointPlanEditorialProfile()
-        agent.validate_inputs(root.parent, task)
+        assert agent._input(root.parent, task) == adapter._model_input(document)
         prompt = agent.build_prompt(task)
         assert all(text in prompt for text in task['evaluation_skill_binding']['files'].values())
         job = dict(job_id=str(uuid4()), state='running')
@@ -48,8 +52,7 @@ class Reviewer(EditorialGateway):
         assert document == self.documents[-1]
         report = dict(verdict=self.verdict, summary='Review of the submitted evidence', findings=[])
         if self.verdict == 'revise':
-            report['findings'].append(dict(severity='blocking', category='meaning', shot_id=None,
-                evidence='[task] A task enters the queue.', impact='Missing step', recommendation='Explain queue order'))
+            report['findings'].append(deepcopy(self.finding))
         return JointPlanEditorialAgentGateway.result_validator(
             dict(schema_version=profile.OUTPUT_SCHEMA, input_sha256=checksum, skill_sha256=document['skill_sha256'],
                  review=report), checksum, document)
@@ -88,10 +91,16 @@ def test_real_recording_flow_has_two_frozen_jobs_and_no_paid_retry(tmp_path):
         assert op()['status'] == 'completed', op()['error']
         assert len(reviewer.documents) == 2 and len(run.speech.calls) == 1
         board = reviewer.documents[1]
+        frozen = op()['staged']['binding']['whole_film_direction']
+        for document, key in zip(reviewer.documents, ('writing_review', 'visual_review'), strict=True):
+            assert document['brief']['instruction'] == op()['user_instruction']
+            assert document['brief']['whole_film_direction'] == dict(schema=whole_film_direction.SCHEMA,
+                excerpt_source='narration', transitions=[], **{key: frozen[key]})
         from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
         assert board['brief']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
         assert board['evaluation_skill_binding']['skill_id'] == 'storyboard-editorial-review'
         context = board['draft']['staged_context']
+        assert 'whole_film_direction' not in context['frozen_brief']
         assert context['frozen_brief']['actor_staging_guidance'] == ACTOR_STAGING_GUIDANCE
         assert context['script_approval']['operation_id'] == initial['operation_id']
         assert context['recording_timeline'] == op()['staged']['recording_timeline']
@@ -102,14 +111,89 @@ def test_real_recording_flow_has_two_frozen_jobs_and_no_paid_retry(tmp_path):
             profile.validate_input(JointPlanEditorialAgentGateway._model_input(board))
 
 
-def test_writing_rejection_blocks_confirm_and_recheck_fences_old_job(tmp_path):
+def test_queued_writing_review_binds_policy_and_preserves_a_legacy_digest(tmp_path):
+    reviewer = Reviewer(tmp_path)
+    with recording_run(tmp_path, editorial_gateway=reviewer) as run:
+        op = run.store.operation(run.operation_id)
+        review = run.workflow.editorial_review
+        op['staged']['binding']['whole_film_direction']['writing_review'] = 'Changed after queuing.'
+        with pytest.raises(ServiceError, match='editorial_draft_changed'):
+            review._document(op)
+        del op['staged']['binding']['whole_film_direction']
+        legacy = reviews.writing_draft(op)
+        checksum = legacy.pop('sha256')
+        assert checksum == digest(dict(operation_id=op['id'], input_sha256=op['input_binding_sha256'],
+            planning_input_sha256=digest(op['document']), draft=legacy))
+        op['editorial_review']['draft_sha256'] = checksum
+        legacy_input = review._document(op)
+        assert 'whole_film_direction' not in legacy_input['brief']
+        op['staged']['binding']['whole_film_direction'] = {'schema': 'unknown'}
+        assert review._document(op) == legacy_input
+
+
+def test_transition_excerpts_fit_remaining_wire_budget_without_trimming_source(tmp_path):
+    frozen = whole_film_direction.guidance(silent=False)
+    staged = dict(binding=dict(whole_film_direction=frozen))
+    adapter = JointPlanEditorialAgentGateway(None)
+    before, after = '甲' * 245 + '说完。', '回到昨天。' + '乙' * 245
+    scripts = [dict(segment_id=key) for key in ('last', 'first')]
+    narration = [dict(scripts[0], narration=before), dict(scripts[1], narration=after)]
+    draft = dict(review_kind='script', shots=[], sha256='a' * 64, audio_mode='narrated',
+        script=dict(segments=scripts), narration=dict(segments=narration), source='')
+    original = adapter.document(dict(title='倒叙'), draft, Reviewer(tmp_path).freeze_skill()['script'])
+    criteria = dict(schema=frozen['schema'], writing_review=frozen['writing_review'])
+    for length in (240, 64, 0, None):
+        expected = deepcopy(original)
+        if length is not None:
+            context = expected['brief']['whole_film_direction'] = dict(criteria)
+            if length:
+                context.update(excerpt_source='narration', transitions=[
+                    dict(previous=dict(segment_id='last', excerpt=before[-length:]),
+                         next=dict(segment_id='first', excerpt=after[:length]))])
+        filler = 'x' * (profile.INPUT_MAX_BYTES - len(adapter._document_bytes(expected)))
+        submitted = deepcopy(original)
+        submitted['draft']['source'] = expected['draft']['source'] = filler
+        actual = _review_direction(submitted, staged)
+        assert actual == expected
+        assert len(adapter._document_bytes(actual)) == profile.INPUT_MAX_BYTES
+
+
+def test_writing_rejection_blocks_confirm_and_recheck_fences_old_job(tmp_path, monkeypatch):
+    from agent_service.profiles.video_joint_plan_staged_contract import make_creative_step_result
+    from test_recording_first_api import RecordingGateway
+
+    first = 'A task enters the queue.'
+    question = 'Where did the other 638 tasks go?'
+    corrected = 'A worker accepts it.'
+    original = RecordingGateway.collect
+
+    def writing(self, job_id, checksum, document):
+        if document['step'] == 'script':
+            script = original(self, job_id, checksum, document)['stage']['result']
+            script['segments'].append(dict(script['segments'][0], segment_id='question', title='Acceptance',
+                                           understanding='A worker takes the task.'))
+            return make_creative_step_result(document, script)
+        text = corrected if 'feedback' in document else question
+        return make_creative_step_result(document, dict(segments=[
+            dict(segment_id=segment_id, narration=line, pronunciation={}, duration_seconds=5,
+                 recording_hint=dict(multi_shot_expected=False, unit_plan='single', reason='', break_offsets=[]))
+            for segment_id, line in [('task', first), ('question', text)]]))
+
+    monkeypatch.setattr(RecordingGateway, 'collect', writing)
     reviewer = Reviewer(tmp_path)
     reviewer.verdict = 'revise'
+    reviewer.finding.update(evidence='[question] ' + question, impact=f'[task] {first} 尚未提出被追问的数字。',
+                            recommendation='退回 2.2，补足追问前的铺垫。')
     with recording_run(tmp_path, editorial_gateway=reviewer) as run:
         run.workflow.tick()
         state = run.store.public_operation('local-developer', run.operation_id)
         assert state['script_review']['status'] == 'revision_required'
-        for invented in ('[wrong] A task enters the queue.', '[task] fabricated passage'):
+        transition, = reviewer.documents[0]['brief']['whole_film_direction']['transitions']
+        assert transition == dict(previous=dict(segment_id='task', excerpt=first),
+                                  next=dict(segment_id='question', excerpt=question))
+        assert state['script_review']['report']['findings'] == [reviewer.finding]
+        for invented in ('[wrong] ' + first, '[task] fabricated passage', '[task] ' + question,
+                         f'[task] {first} [question] {question}'):
             report = deepcopy(state['script_review']['report'])
             report['findings'][0]['evidence'] = invented
             with pytest.raises(ServiceError, match='evidence_invalid'):
@@ -119,7 +203,7 @@ def test_writing_rejection_blocks_confirm_and_recheck_fences_old_job(tmp_path):
         assert run.client.post(path, json=dict(action='confirm', expected_output_sha256=sha)).status_code == 409
         assert run.action('start').status_code == 409 and not run.speech.calls
         assert run.client.post(path, json=dict(action='revise', expected_output_sha256=sha,
-            notes=['Clarify the queue.'])).status_code == 200
+            notes=['补足追问前的铺垫。'])).status_code == 200
         reviewer.verdict = 'approve'
         run.workflow.tick()
         assert 'script_review' not in run.store.operation(run.operation_id)
@@ -128,6 +212,8 @@ def test_writing_rejection_blocks_confirm_and_recheck_fences_old_job(tmp_path):
         op = run.store.operation(run.operation_id)
         assert op['script_review']['operation_id'] != op['script_review_history'][0]['operation_id']
         assert len(reviewer.jobs) == 2 and not run.speech.calls
+        changed, = reviewer.documents[1]['brief']['whole_film_direction']['transitions']
+        assert changed['previous'] == transition['previous'] and changed['next']['excerpt'] == corrected
 
 
 def test_auto_mode_waits_for_writing_before_storyboard(tmp_path):
@@ -218,11 +304,22 @@ def test_rejected_assembly_reopens_only_changed_recordings_twice(tmp_path, monke
             run.confirm('storyboard')
             run.workflow.tick()
             reviewer.verdict = 'revise' if replacement else 'approve'
+            if replacement:
+                first, second = reviewer.documents[-1]['draft']['narration']['segments']
+                reviewer.finding.update(category='narration', shot_id='second',
+                    evidence=f"[task] shot-1 {first['narration']} [second] second-shot {second['narration']}",
+                    impact='Both scenes introduce the same action without explaining who takes over.',
+                    recommendation='Return to 2.2 and re-record only the second segment.')
             run.workflow.tick()
             op = run.store.operation(run.operation_id)
             if replacement:
                 assert op['status'] == 'needs_input', op['error']
                 old = op['version_id']
+                report = run.store.version('local-developer', old)['editorial_review']['report']
+                assert report['findings'] == [reviewer.finding]
+                report['findings'][0]['shot_id'] = 'second-shot'
+                with pytest.raises(ServiceError, match='editorial_result_invalid'):
+                    profile.validate_review(report, reviewer.documents[-1])
                 response = run.action('revise_narration', notes=[replacement])
                 assert response.status_code == 200, response.text
                 assert run.store.version('local-developer', old)['adoptable'] is False
@@ -232,5 +329,11 @@ def test_rejected_assembly_reopens_only_changed_recordings_twice(tmp_path, monke
                 assert op['status'] == 'completed' and len(op['returned_storyboards']) == 2
         assert len(run.speech.calls) == 4 and len(run.technical.inputs) == 3
         assert len(reviewer.documents) == 6
+        for writing, board in zip(reviewer.documents[::2], reviewer.documents[1::2], strict=True):
+            before, after = writing['draft']['narration']['segments']
+            cut, = board['brief']['whole_film_direction']['transitions']
+            assert cut == dict(
+                previous=dict(segment_id='task', excerpt=before['narration'], storyboard_shot_id='shot-1'),
+                next=dict(segment_id='second', excerpt=after['narration'], storyboard_shot_id='second-shot'))
         assert len({d['draft']['staged_context']['recording_timeline_sha256']
                     for d in reviewer.documents[1::2]}) == 3

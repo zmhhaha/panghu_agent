@@ -32,6 +32,7 @@ from .agent import _finite_number, _sha, _uuid
 from .spatial_rendering_route import planning_admission
 from .hyperframes_film_limits import FPS, MAX_SECONDS, SILENT_MAX_SECONDS
 from . import candidate_recording, joint_plan_editorial_stages as reviews, production_timeline, visual_planning
+from . import whole_film_direction
 from .staged_plan_facts import (
     build_staged_fact_review, confirm_staged_facts, staged_facts_confirmed, validate_staged_fact_locks,
 )
@@ -345,9 +346,12 @@ class JointPlanStore:
         value = {key: staged[key] for key in ('phase', 'creative_job_id', 'creative_input_sha256',
             'creative_result_sha256', 'technical_input_sha256', 'technical_result_sha256', 'technical_job_id',
             'technical_binding') if key in staged}
+        direction = whole_film_direction.enabled(staged)
+        if direction:
+            value['whole_film_direction'] = dict(schema=whole_film_direction.SCHEMA)
         if 'recording_first' in staged:
             value['recording_first'] = candidate_recording.public(staged['recording_first'],
-                operation_id=operation['id'] if operation else None)
+                operation_id=operation['id'] if operation else None, direction=direction)
         independent = staged.get('independent')
         if independent is not None:
             value['mode'] = 'independent'
@@ -893,6 +897,11 @@ class JointPlanStore:
                                                             **narrative_options)
                        if use_wikiskill else [])
             document = validate_joint_plan_input(document)
+            direct_film = staged and (recording or silent)
+            if direct_film:
+                guided = '\n\n'.join(filter(None, (document['instruction'], whole_film_direction.POINTER)))
+                if len(guided) <= 2000 and _size(dict(document, instruction=guided)) <= INPUT_MAX_BYTES:
+                    document['instruction'] = guided
             has_wikiskill_guidance = False
             if use_wikiskill:
                 # Reserve space before adding optional case locators. Those locators
@@ -942,7 +951,7 @@ class JointPlanStore:
                 op['whole_script_references'] = whole_script_references
             if recording_state and brief != request['brief']:
                 op['user_brief'] = request['brief']
-            if recording_state or has_wikiskill_guidance or has_target_hints or capabilities is not None or whole_script_references:
+            if direct_film or has_wikiskill_guidance or has_target_hints or capabilities is not None or whole_script_references:
                 op['user_instruction'] = user_instruction
             if capabilities is not None:
                 op['rendering_capabilities'] = capabilities
@@ -977,6 +986,8 @@ class JointPlanStore:
                     rendering_capabilities=capabilities, library_binding=library_binding,
                     use_wikiskill=use_wikiskill, whole_script_guidance=whole_script_guidance,
                     narrative_reference_versions=reference_versions))
+                if direct_film:
+                    op['staged']['binding']['whole_film_direction'] = whole_film_direction.guidance(silent=silent)
                 if document.get('visual_cast') != 'none':
                     from agent_service.profiles.video_joint_plan_direction import ACTOR_STAGING_GUIDANCE
                     op['staged']['binding']['actor_staging_guidance'] = ACTOR_STAGING_GUIDANCE
@@ -1410,6 +1421,8 @@ class JointPlanStore:
                 if 'silent_brief' in staged['binding']:
                     prompts = SILENT_PREFAB_PROMPT_SHA256S if 'silent_python2d' in staged['binding'] else SILENT_PROMPT_SHA256S
                     staged['binding']['silent_prompt_sha256s'] = deepcopy(prompts)
+                if whole_film_direction.enabled(staged):
+                    whole_film_direction.fit_references(staged['binding'])
                 creative_input = make_creative_input(op['document'], staged['binding'])
                 staged['creative_input_sha256'] = digest(creative_input)
             self._capacity(db, op['project_id'], extra_bytes=_size(op) - old_size
@@ -2472,6 +2485,9 @@ class JointPlanStore:
                     version['holds'] = deepcopy(op['visual_replan']['holds'])
                 if staged:
                     version['staged'] = self._public_staged(staged)
+                    narrative = whole_film_direction.from_staged(staged)
+                    if narrative:
+                        version['whole_film_direction'] = narrative
                     if staged['binding'].get('segment_revision'):
                         version['segment_revision'] = deepcopy(staged['binding']['segment_revision'])
                     if 'direction' in checked:
@@ -2945,6 +2961,12 @@ class JointPlanStore:
                 project['joint_plan'] = dict(version_id=version['id'],
                     **{key: result[key] for key in ('summary', 'understanding_goal', 'visual_style',
                                                   'continuity', 'method_decision')})
+                if 'whole_film_direction' in version or 'whole_film_direction' in version.get('staged', {}):
+                    plan = whole_film_direction.checked_plan(version)
+                    origin = self._op(db, version['operation_id'], owner)
+                    _require(plan and plan == whole_film_direction.from_staged(origin['staged']),
+                             'direction_changed', 409)
+                    project['joint_plan']['whole_film_direction'] = deepcopy(plan)
                 if 'direction' in version:
                     direction = version['direction']
                     _require(direction['sha256'] == digest({key:value for key,value in direction.items()
